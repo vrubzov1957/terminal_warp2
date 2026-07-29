@@ -5,6 +5,7 @@ use std::{
     collections::HashMap,
     env,
     ffi::{OsStr, OsString},
+    fs,
     io::Read,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -316,13 +317,21 @@ fn query_context(
     let timeout = timeout.clamp(Duration::from_millis(50), Duration::from_secs(5));
     let root = match run_git(cwd, ["rev-parse", "--show-toplevel"], timeout) {
         Ok(value) => PathBuf::from(value.trim()),
-        Err(GitError::CommandFailed(_)) => return Ok(GitContext::default()),
-        Err(error) => return Err(error),
+        Err(error) => {
+            if let Some(context) = filesystem_git_fallback(cwd) {
+                tracing::debug!(%error, cwd = %cwd.display(), "using filesystem Git fallback");
+                return Ok(context);
+            }
+            if matches!(error, GitError::CommandFailed(_)) {
+                return Ok(GitContext::default());
+            }
+            return Err(error);
+        }
     };
     let git_dir = run_git(cwd, ["rev-parse", "--absolute-git-dir"], timeout)
         .ok()
         .map(|value| PathBuf::from(value.trim()));
-    let status = run_git(
+    let status = match run_git(
         cwd,
         [
             "status",
@@ -331,13 +340,61 @@ fn query_context(
             "--untracked-files=normal",
         ],
         timeout,
-    )?;
+    ) {
+        Ok(status) => status,
+        Err(error) => {
+            let mut context = filesystem_git_fallback(&root).unwrap_or_default();
+            context.repository_root = Some(root);
+            context.stale = true;
+            tracing::debug!(%error, cwd = %cwd.display(), "Git status unavailable");
+            return Ok(context);
+        }
+    };
     let mut context = parse_porcelain_v2(&status, include_ahead_behind);
     context.repository_root = Some(root);
     if let Some(git_dir) = git_dir {
         context.operation = detect_operation(&git_dir);
     }
     Ok(context)
+}
+
+fn filesystem_git_fallback(cwd: &Path) -> Option<GitContext> {
+    let root = cwd
+        .ancestors()
+        .find(|candidate| candidate.join(".git").exists())?
+        .to_path_buf();
+    let git_marker = root.join(".git");
+    let git_dir = if git_marker.is_dir() {
+        git_marker
+    } else {
+        let marker = fs::read_to_string(&git_marker).ok()?;
+        let raw = marker.trim().strip_prefix("gitdir:")?.trim();
+        let path = PathBuf::from(raw);
+        if path.is_absolute() {
+            path
+        } else {
+            root.join(path)
+        }
+    };
+    let head = fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let head = head.trim();
+    let mut context = GitContext {
+        repository_root: Some(root),
+        stale: true,
+        ..GitContext::default()
+    };
+    if let Some(reference) = head.strip_prefix("ref: ") {
+        context.branch = Some(
+            reference
+                .strip_prefix("refs/heads/")
+                .unwrap_or(reference)
+                .to_owned(),
+        );
+    } else if !head.is_empty() {
+        context.detached_head = Some(head.chars().take(12).collect());
+    }
+    context.operation = detect_operation(&git_dir);
+    Some(context)
 }
 
 fn parse_porcelain_v2(output: &str, include_ahead_behind: bool) -> GitContext {
@@ -550,6 +607,20 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         std::fs::write(temp.path().join("MERGE_HEAD"), "abc").expect("write");
         assert_eq!(detect_operation(temp.path()), GitOperation::Merge);
+    }
+
+    #[test]
+    fn filesystem_fallback_reads_branch() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let git = temp.path().join(".git");
+        std::fs::create_dir(&git).expect("create git dir");
+        std::fs::write(git.join("HEAD"), "ref: refs/heads/feature/ui\n").expect("write head");
+        let nested = temp.path().join("src/deep");
+        std::fs::create_dir_all(&nested).expect("create nested");
+        let context = filesystem_git_fallback(&nested).expect("fallback context");
+        assert_eq!(context.branch.as_deref(), Some("feature/ui"));
+        assert_eq!(context.repository_root.as_deref(), Some(temp.path()));
+        assert!(context.stale);
     }
     #[test]
     fn sanitized_environment_has_an_explicit_allowlist() {

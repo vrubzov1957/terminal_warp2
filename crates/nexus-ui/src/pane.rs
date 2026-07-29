@@ -26,7 +26,8 @@ use nexus_history::{HistoryCompletion, HistoryEntry, HistoryRecordDraft, History
 use nexus_intelligence::{
     CancellationToken, FileCandidate, FileScanBatch, FileScanOptions, FileScanRequest, GitContext,
     GitRequest, PathDecoration, PathValidationRequest, PathValidationState, QuoteContext,
-    ShellCatalog as IntelligenceShellCatalog, quoter_for, token_at_cursor,
+    ShellCatalog as IntelligenceShellCatalog, ShellHistoryEntry, ShellHistoryRequest,
+    ShellHistorySource, SyntaxKind, analyze_shell, quoter_for, token_at_cursor,
 };
 use nexus_picker::{OverlayKind, PickerItem, PickerState};
 use nexus_session::{SessionCommand, SessionEvent, SessionHandle, SessionManager};
@@ -40,6 +41,7 @@ use std::{
 #[derive(Clone, Debug)]
 enum OverlayPayload {
     History(HistoryEntry),
+    ShellHistory(ShellHistoryEntry),
     Completion(CompletionCandidate),
     File {
         candidate: FileCandidate,
@@ -48,12 +50,21 @@ enum OverlayPayload {
     },
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum OverlayBadgeTone {
+    #[default]
+    Neutral,
+    Bash,
+    Zsh,
+}
+
 #[derive(Clone, Debug)]
 struct OverlayItem {
     id: String,
     primary: String,
     secondary: String,
     badge: String,
+    badge_tone: OverlayBadgeTone,
     payload: OverlayPayload,
 }
 
@@ -1220,7 +1231,7 @@ impl PaneView {
         let generation = overlay.request_generation;
         let request = HistorySearchRequest {
             request_generation: generation,
-            query,
+            query: query.clone(),
             cwd: overlay
                 .cwd_filter
                 .then(|| self.snapshot.cwd.clone())
@@ -1229,11 +1240,16 @@ impl PaneView {
                 .repository_filter
                 .then(|| self.controller.git_context.repository_root.clone())
                 .flatten(),
-            limit: 500,
+            limit: 420,
         };
-        let receiver = self.services.history.search(request);
+        let native_receiver = self.services.history.search(request);
+        let shell_receiver = self.services.shell_history.search(ShellHistoryRequest {
+            generation,
+            query,
+            limit: 80,
+        });
         let task = cx.spawn_in(window, async move |this, cx| {
-            if let Ok(result) = receiver.recv_async().await {
+            if let Ok(result) = native_receiver.recv_async().await {
                 let _ = this.update_in(cx, |this, _, cx| {
                     if let Some(overlay) = this.overlay.as_mut()
                         && overlay.picker.kind == OverlayKind::History
@@ -1245,17 +1261,57 @@ impl PaneView {
                                 overlay.picker.replace_items(
                                     result.entries.into_iter().map(history_item).collect(),
                                 );
-                                overlay.picker.loading = false;
                             }
                             Ok(_) => {}
                             Err(error) => {
-                                overlay.picker.loading = false;
                                 this.status_message = Some(error.to_string());
                             }
                         }
                     }
                     cx.notify();
                 });
+            }
+
+            match shell_receiver {
+                Ok(receiver) => {
+                    if let Ok(result) = receiver.recv_async().await {
+                        let _ = this.update_in(cx, |this, _, cx| {
+                            if let Some(overlay) = this.overlay.as_mut()
+                                && overlay.picker.kind == OverlayKind::History
+                            {
+                                match result {
+                                    Ok(result)
+                                        if result.generation == overlay.request_generation =>
+                                    {
+                                        overlay.picker.append_items(
+                                            result.entries.into_iter().map(shell_history_item),
+                                        );
+                                        overlay.picker.truncated |= result.truncated;
+                                        overlay.picker.loading = false;
+                                    }
+                                    Ok(_) => {}
+                                    Err(error) => {
+                                        overlay.picker.loading = false;
+                                        this.status_message = Some(error.to_string());
+                                    }
+                                }
+                            }
+                            cx.notify();
+                        });
+                    }
+                }
+                Err(error) => {
+                    let _ = this.update_in(cx, |this, _, cx| {
+                        if let Some(overlay) = this.overlay.as_mut()
+                            && overlay.picker.kind == OverlayKind::History
+                            && overlay.request_generation == generation
+                        {
+                            overlay.picker.loading = false;
+                        }
+                        this.status_message = Some(error.to_string());
+                        cx.notify();
+                    });
+                }
             }
         });
         self._tasks.push(task);
@@ -1376,6 +1432,27 @@ impl PaneView {
         }
     }
 
+    fn clear_prompt_input(
+        &mut self,
+        _: &ClearPromptInput,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.overlay.is_some() {
+            self.close_overlay(true, window, cx);
+            return;
+        }
+        self.composer
+            .update(cx, |input, cx| set_input_value(input, "", window, cx));
+        self.last_editor_text.clear();
+        self.path_decorations.clear();
+        self.apply_path_diagnostics(cx);
+        self.controller.hide_suggestion();
+        self.update_editor_snapshot(window, cx);
+        self.status_message = Some("Draft cleared".to_owned());
+        cx.notify();
+    }
+
     fn close_overlay(&mut self, restore: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(overlay) = self.overlay.take()
             && restore
@@ -1425,21 +1502,17 @@ impl PaneView {
     }
 
     fn accept_picker(&mut self, _: &PickerAccept, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(item) = self
-            .overlay
-            .as_ref()
-            .and_then(|overlay| overlay.picker.selected())
-            .cloned()
-        else {
+        let Some(mut overlay) = self.overlay.take() else {
             return;
         };
-        let original = self
-            .overlay
-            .as_ref()
-            .map(|overlay| overlay.picker.original_draft.clone())
-            .unwrap_or_default();
+        let Some(item) = overlay.picker.selected().cloned() else {
+            self.overlay = Some(overlay);
+            return;
+        };
+        let original = overlay.picker.original_draft.clone();
         let replacement = match item.payload {
             OverlayPayload::History(entry) => Some(entry.command),
+            OverlayPayload::ShellHistory(entry) => Some(entry.command),
             OverlayPayload::Completion(candidate) => candidate.apply(&original),
             OverlayPayload::File {
                 candidate,
@@ -1448,11 +1521,7 @@ impl PaneView {
             } => {
                 let token = strip_matching_quotes(&token_raw);
                 let prefix = typed_directory_prefix(token);
-                let insertion = if Path::new(token).is_absolute() {
-                    format!("{}{}", prefix, candidate.relative_path.to_string_lossy())
-                } else {
-                    format!("{}{}", prefix, candidate.relative_path.to_string_lossy())
-                };
+                let insertion = format!("{}{}", prefix, candidate.relative_path.to_string_lossy());
                 let context = QuoteContext {
                     append_separator: candidate.is_directory,
                     ..QuoteContext::default()
@@ -1466,12 +1535,27 @@ impl PaneView {
                     .and_then(|quoted| apply_range(&original, replacement, &quoted))
             }
         };
-        if let Some(value) = replacement {
-            self.composer
-                .update(cx, |input, cx| set_input_value(input, &value, window, cx));
-            self.close_overlay(false, window, cx);
-            self.update_editor_snapshot(window, cx);
-        }
+        let Some(value) = replacement else {
+            self.overlay = Some(overlay);
+            return;
+        };
+
+        overlay.picker.loading = false;
+        self.controller.cancel_all();
+        self.overlay_query.update(cx, |input, cx| {
+            set_input_value(input, "", window, cx);
+        });
+        self.composer
+            .update(cx, |input, cx| set_input_value(input, &value, window, cx));
+        self.last_editor_text = value;
+        self.controller.transition(ErgonomicsMode::from_interaction(
+            self.effective_mode(),
+            true,
+        ));
+        self.composer
+            .update(cx, |input, cx| input.focus(window, cx));
+        self.update_editor_snapshot(window, cx);
+        cx.notify();
     }
 
     fn delete_history_entry(
@@ -1771,6 +1855,7 @@ impl PaneView {
                     .into_any_element()
             })
             .collect();
+
         div()
             .flex()
             .flex_col()
@@ -1781,18 +1866,17 @@ impl PaneView {
             .child(
                 div()
                     .id("block-timeline")
+                    .flex()
+                    .flex_col()
                     .flex_1()
                     .w_full()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .child(
-                        div()
-                            .min_h_full()
-                            .flex()
-                            .flex_col()
-                            .justify_end()
-                            .when(omitted_blocks > 0, |this| {
-                                this.child(
+                    // A shrinking flex spacer anchors short timelines to the composer while
+                    // collapsing to zero when blocks need the full scrollable viewport.
+                    .child(div().flex_1().min_h(px(0.0)))
+                    .when(omitted_blocks > 0, |this| {
+                        this.child(
                             div()
                                 .px_4()
                                 .py_2()
@@ -1832,9 +1916,8 @@ impl PaneView {
                                     )
                                 })),
                         )
-                            })
-                            .children(rendered_blocks),
-                    ),
+                    })
+                    .children(rendered_blocks),
             )
             .child(self.render_composer(cwd, window, cx))
             .when_some(self.overlay.as_ref(), |this, _| {
@@ -2002,7 +2085,7 @@ impl PaneView {
                                 this.child(
                                     div()
                                         .absolute()
-                                        .top(px(31.0))
+                                        .bottom(px(31.0))
                                         .right_0()
                                         .w(px(188.0))
                                         .rounded_lg()
@@ -2258,6 +2341,7 @@ impl PaneView {
             .on_action(cx.listener(Self::accept_suggestion))
             .on_action(cx.listener(Self::accept_suggestion_word))
             .on_action(cx.listener(Self::cancel_overlay))
+            .on_action(cx.listener(Self::clear_prompt_input))
             .flex()
             .flex_col()
             .flex_shrink_0()
@@ -2284,7 +2368,7 @@ impl PaneView {
                             .child(chip("⑂", branch))
                             .child(chip("±", dirty))
                             .when(!path_summary.is_empty(), |this| {
-                                this.child(chip("↗", path_summary))
+                                this.child(path_chip(path_summary))
                             }),
                     )
                     .child(
@@ -2418,8 +2502,8 @@ impl PaneView {
             .absolute()
             .left(px(12.0))
             .right(px(12.0))
-            .bottom(px(104.0))
-            .max_h(px(330.0))
+            .bottom(px(112.0))
+            .max_h(px(360.0))
             .key_context("NexusOverlay")
             .on_action(cx.listener(Self::open_history))
             .on_action(cx.listener(Self::picker_next))
@@ -2427,6 +2511,7 @@ impl PaneView {
             .on_action(cx.listener(Self::picker_previous_page))
             .on_action(cx.listener(Self::accept_picker))
             .on_action(cx.listener(Self::cancel_overlay))
+            .on_action(cx.listener(Self::clear_prompt_input))
             .on_action(cx.listener(Self::delete_history_entry))
             .on_action(cx.listener(Self::toggle_cwd_filter))
             .on_action(cx.listener(Self::toggle_repository_filter))
@@ -2483,6 +2568,13 @@ impl PaneView {
                     .children(rows.into_iter().enumerate().map(|(index, row)| {
                         let id = row.item.id.clone();
                         let is_selected = selected.as_ref() == Some(&id);
+                        let is_history_command = matches!(
+                            &row.item.payload,
+                            OverlayPayload::History(_) | OverlayPayload::ShellHistory(_)
+                        );
+                        let primary = row.item.primary.clone();
+                        let (badge_background, badge_foreground) =
+                            overlay_badge_colors(row.item.badge_tone);
                         div()
                             .id(("overlay-row", index))
                             .flex()
@@ -2506,7 +2598,15 @@ impl PaneView {
                                             .font_family(font_family.clone())
                                             .text_size(px(11.5))
                                             .text_color(Palette::foreground())
-                                            .child(row.item.primary.clone()),
+                                            .when(is_history_command, |this| {
+                                                this.child(render_shell_command_preview(
+                                                    primary.clone(),
+                                                    font_family.clone(),
+                                                ))
+                                            })
+                                            .when(!is_history_command, |this| {
+                                                this.child(primary.clone())
+                                            }),
                                     )
                                     .when(!row.item.secondary.is_empty(), |this| {
                                         this.child(
@@ -2521,11 +2621,11 @@ impl PaneView {
                                 div()
                                     .ml_3()
                                     .rounded_md()
-                                    .bg(Palette::surface_muted())
+                                    .bg(badge_background)
                                     .px_2()
                                     .py_1()
                                     .text_size(px(9.5))
-                                    .text_color(Palette::faint())
+                                    .text_color(badge_foreground)
                                     .child(row.item.badge.clone()),
                             )
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -2583,6 +2683,67 @@ impl Render for PaneView {
     }
 }
 
+fn overlay_badge_colors(tone: OverlayBadgeTone) -> (gpui::Rgba, gpui::Rgba) {
+    match tone {
+        OverlayBadgeTone::Neutral => (Palette::surface_muted(), Palette::faint()),
+        OverlayBadgeTone::Bash => (Palette::accent_soft(), Palette::foreground()),
+        OverlayBadgeTone::Zsh => (Palette::block_tint(), Palette::success()),
+    }
+}
+
+fn render_shell_command_preview(command: String, font_family: SharedString) -> impl IntoElement {
+    let mut spans = analyze_shell(&command).spans;
+    spans.sort_by_key(|span| (span.range.start, span.range.end));
+    let mut cursor = 0usize;
+    let mut segments = Vec::new();
+    for span in spans {
+        if span.range.start < cursor
+            || span.range.start > span.range.end
+            || span.range.end > command.len()
+            || !command.is_char_boundary(span.range.start)
+            || !command.is_char_boundary(span.range.end)
+        {
+            continue;
+        }
+        if span.range.start > cursor {
+            segments.push((
+                command[cursor..span.range.start].to_owned(),
+                Palette::foreground(),
+            ));
+        }
+        let color = match span.kind {
+            SyntaxKind::Command | SyntaxKind::AliasOrFunction => Palette::success(),
+            SyntaxKind::Option | SyntaxKind::GitRef => Palette::accent(),
+            SyntaxKind::String | SyntaxKind::Escape => Palette::warning(),
+            SyntaxKind::Variable | SyntaxKind::CommandSubstitution => Palette::accent(),
+            SyntaxKind::Pipe | SyntaxKind::Operator | SyntaxKind::Redirection => Palette::warning(),
+            SyntaxKind::Comment => Palette::faint(),
+            SyntaxKind::ParseError => Palette::danger(),
+            SyntaxKind::ExistingPath => Palette::success(),
+            SyntaxKind::Argument | SyntaxKind::Glob => Palette::foreground(),
+        };
+        segments.push((command[span.range.start..span.range.end].to_owned(), color));
+        cursor = span.range.end;
+    }
+    if cursor < command.len() {
+        segments.push((command[cursor..].to_owned(), Palette::foreground()));
+    }
+    if segments.is_empty() {
+        segments.push((command, Palette::foreground()));
+    }
+
+    div()
+        .flex()
+        .items_center()
+        .min_w_0()
+        .font_family(font_family)
+        .children(
+            segments
+                .into_iter()
+                .map(|(text, color)| div().text_color(color).child(text)),
+        )
+}
+
 fn history_item(entry: HistoryEntry) -> OverlayItem {
     let secondary = format!(
         "{} · {} · {} ms · {}×",
@@ -2604,8 +2765,35 @@ fn history_item(entry: HistoryEntry) -> OverlayItem {
         secondary,
         badge: entry
             .exit_code
-            .map_or_else(|| "history".to_owned(), |code| format!("exit {code}")),
+            .map_or_else(|| "Nexus".to_owned(), |code| format!("Nexus · exit {code}")),
+        badge_tone: OverlayBadgeTone::Neutral,
         payload: OverlayPayload::History(entry),
+    }
+}
+
+fn shell_history_item(entry: ShellHistoryEntry) -> OverlayItem {
+    let source = entry.source;
+    let badge_tone = match source {
+        ShellHistorySource::Bash => OverlayBadgeTone::Bash,
+        ShellHistorySource::Zsh => OverlayBadgeTone::Zsh,
+    };
+    let file_name = entry
+        .path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("shell history");
+    OverlayItem {
+        id: format!(
+            "shell:{}:{}:{}",
+            source.label(),
+            entry.path.display(),
+            entry.line_number
+        ),
+        primary: entry.command.clone(),
+        secondary: format!("{} · line {}", file_name, entry.line_number),
+        badge: format!("{} · L{}", source.label(), entry.line_number),
+        badge_tone,
+        payload: OverlayPayload::ShellHistory(entry),
     }
 }
 
@@ -2620,6 +2808,7 @@ fn completion_item(candidate: CompletionCandidate) -> OverlayItem {
             .map(ToString::to_string)
             .unwrap_or_default(),
         badge,
+        badge_tone: OverlayBadgeTone::Neutral,
         payload: OverlayPayload::Completion(candidate),
     }
 }
@@ -2635,6 +2824,7 @@ fn file_item(candidate: FileCandidate, replacement: ByteRange, token_raw: &str) 
         primary: candidate.display_text.clone(),
         secondary: candidate.absolute_path.display().to_string(),
         badge: badge.to_owned(),
+        badge_tone: OverlayBadgeTone::Neutral,
         payload: OverlayPayload::File {
             candidate,
             replacement,
@@ -2826,6 +3016,23 @@ fn chip(icon: &'static str, value: impl Into<String>) -> impl IntoElement {
         .child(value.into())
 }
 
+fn path_chip(value: impl Into<String>) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .rounded_md()
+        .border_1()
+        .border_color(Palette::success())
+        .bg(Palette::surface_muted())
+        .px_2()
+        .py_1()
+        .text_size(px(10.0))
+        .text_color(Palette::success())
+        .child("✓")
+        .child(value.into())
+}
+
 fn render_output_line(
     id: impl Into<gpui::ElementId>,
     line: &StyledLine,
@@ -2851,6 +3058,7 @@ fn render_output_line(
             } else {
                 run.style.foreground.map(domain_color).unwrap_or(fallback)
             };
+            let highlight_ipv4 = !linked && run.style.foreground.is_none();
             div()
                 .text_color(color)
                 .when(linked, |this| {
@@ -2858,8 +3066,70 @@ fn render_output_line(
                         .border_b_1()
                         .border_color(Palette::accent_soft())
                 })
-                .child(run.text.clone())
+                .when(highlight_ipv4, |this| {
+                    this.children(
+                        ipv4_segments(&run.text)
+                            .into_iter()
+                            .map(|(text, is_address)| {
+                                div()
+                                    .text_color(if is_address {
+                                        Palette::accent()
+                                    } else {
+                                        fallback
+                                    })
+                                    .child(text)
+                            }),
+                    )
+                })
+                .when(!highlight_ipv4, |this| this.child(run.text.clone()))
         }))
+}
+
+fn ipv4_segments(text: &str) -> Vec<(String, bool)> {
+    let mut segments = Vec::new();
+    let mut cursor = 0usize;
+    let bytes = text.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if !bytes[index].is_ascii_digit() {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < bytes.len() && (bytes[index].is_ascii_digit() || bytes[index] == b'.') {
+            index += 1;
+        }
+        let candidate = &text[start..index];
+        if is_ipv4_address(candidate) {
+            if start > cursor {
+                segments.push((text[cursor..start].to_owned(), false));
+            }
+            segments.push((candidate.to_owned(), true));
+            cursor = index;
+        }
+    }
+    if cursor < text.len() {
+        segments.push((text[cursor..].to_owned(), false));
+    }
+    if segments.is_empty() {
+        segments.push((text.to_owned(), false));
+    }
+    segments
+}
+
+fn is_ipv4_address(candidate: &str) -> bool {
+    let mut count = 0usize;
+    for octet in candidate.split('.') {
+        if octet.is_empty()
+            || octet.len() > 3
+            || !octet.bytes().all(|byte| byte.is_ascii_digit())
+            || octet.parse::<u8>().is_err()
+        {
+            return false;
+        }
+        count += 1;
+    }
+    count == 4
 }
 
 fn byte_range_to_input_positions(
@@ -2951,19 +3221,6 @@ fn path_decoration_summary(decorations: &[PathDecoration]) -> String {
     }
 }
 
-fn path_state_visual(state: PathValidationState) -> (&'static str, gpui::Rgba) {
-    match state {
-        PathValidationState::ExistingFile => ("file", Palette::accent()),
-        PathValidationState::ExistingDirectory => ("directory", Palette::accent()),
-        PathValidationState::ExistingExecutable => ("executable", Palette::success()),
-        PathValidationState::ExistingSymlink => ("symlink", Palette::accent()),
-        PathValidationState::BrokenSymlink => ("broken", Palette::danger()),
-        PathValidationState::PermissionDenied => ("permission denied", Palette::warning()),
-        PathValidationState::TimedOut => ("timed out", Palette::faint()),
-        PathValidationState::NotFound => ("new or missing", Palette::faint()),
-        PathValidationState::Unknown => ("unknown", Palette::faint()),
-    }
-}
 
 fn format_duration(milliseconds: u64) -> String {
     if milliseconds < 1_000 {
@@ -2990,7 +3247,9 @@ fn on_off(value: bool) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{byte_range_to_input_positions, git_context_summary};
+    use super::{
+        byte_range_to_input_positions, git_context_summary, ipv4_segments, is_ipv4_address,
+    };
     use gpui_component::input::Position;
     use nexus_domain::ByteRange;
     use nexus_intelligence::{GitContext, GitOperation};
@@ -3030,6 +3289,21 @@ mod tests {
         assert_eq!(
             git_context_summary(&context, true),
             "+2 ~3 ?1 !1 ↑4 ↓2 rebase"
+        );
+    }
+    #[test]
+    fn ipv4_highlighting_accepts_only_valid_octets() {
+        assert!(is_ipv4_address("95.182.114.99"));
+        assert!(!is_ipv4_address("999.182.114.99"));
+        assert!(!is_ipv4_address("1.2.3"));
+        let segments = ipv4_segments("from 95.182.114.99:22 to 10.0.0.1");
+        assert_eq!(
+            segments
+                .iter()
+                .filter(|(_, is_address)| *is_address)
+                .map(|(text, _)| text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["95.182.114.99", "10.0.0.1"]
         );
     }
 }

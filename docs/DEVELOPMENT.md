@@ -6,8 +6,10 @@
 ./scripts/bootstrap-macos.sh
 just check
 just test
-just run
+just dev
 ```
+
+`just dev` builds a temporary macOS `.app` bundle under `target/dev/` and launches its executable, so the development process uses the repository icon in the Dock. `just run` remains the raw `cargo run` path for debugging bundle-independent startup.
 
 ## Quality commands
 

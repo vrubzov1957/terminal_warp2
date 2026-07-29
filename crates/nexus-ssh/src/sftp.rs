@@ -239,6 +239,17 @@ impl SftpClient {
                 started,
             ));
         }
+        progress(snapshot(
+            transfer_id,
+            host,
+            TransferDirection::Upload,
+            local_path,
+            &destination,
+            TransferState::Finalizing,
+            offset,
+            Some(total),
+            started,
+        ));
         self.close_handle(&handle)?;
         if conflict == ConflictStrategy::Overwrite && destination_exists {
             self.remove(&destination)?;
@@ -317,6 +328,17 @@ impl SftpClient {
                 None => break,
             }
         }
+        progress(snapshot(
+            transfer_id,
+            host,
+            TransferDirection::Download,
+            &destination,
+            remote_path,
+            TransferState::Finalizing,
+            offset,
+            None,
+            started,
+        ));
         self.close_handle(&handle)?;
         file.flush()?;
         if destination.exists() {

@@ -157,6 +157,12 @@ impl ConnectionBroker {
         }
 
         let connection_id = ConnectionId::new();
+        let _ = self.event_tx.try_send(SshEvent::ConnectionStatus {
+            host_id: host.id,
+            connection_id: Some(connection_id),
+            status: ConnectionStatus::Resolving,
+            detail: Some("Preparing the OpenSSH profile and private control socket".to_owned()),
+        });
         let socket_path = self.socket_directory.path().join(control_socket_name(&key));
         validate_unix_socket_path(&socket_path)?;
         let _ = fs::remove_file(&socket_path);
@@ -170,7 +176,9 @@ impl ConnectionBroker {
             host_id: host.id,
             connection_id: Some(connection_id),
             status: ConnectionStatus::Authenticating,
-            detail: None,
+            detail: Some(
+                "Starting OpenSSH ControlMaster and waiting for host-key/authentication".to_owned(),
+            ),
         });
         let mut command = Command::new(&self.capabilities.executable);
         command
@@ -191,12 +199,26 @@ impl ConnectionBroker {
             spawn_stderr_drain(host.id, stderr, Arc::clone(&stderr_capture));
         }
         let deadline = Instant::now() + Duration::from_millis(self.config.connect_timeout_ms);
+        let mut socket_stage_emitted = false;
         loop {
             // Avoid spawning `ssh -O check` repeatedly before OpenSSH has even
             // created the control socket. This also makes connection startup
             // noticeably less process-heavy on macOS.
-            if socket_path.exists() && self.check_socket(&socket_path, &host) {
-                break;
+            if socket_path.exists() {
+                if !socket_stage_emitted {
+                    socket_stage_emitted = true;
+                    let _ = self.event_tx.try_send(SshEvent::ConnectionStatus {
+                        host_id: host.id,
+                        connection_id: Some(connection_id),
+                        status: ConnectionStatus::Authenticating,
+                        detail: Some(
+                            "Control socket created; verifying the authenticated master".to_owned(),
+                        ),
+                    });
+                }
+                if self.check_socket(&socket_path, &host) {
+                    break;
+                }
             }
             if let Some(status) = child.try_wait()? {
                 let diagnostic = captured_stderr(&stderr_capture);
@@ -238,7 +260,7 @@ impl ConnectionBroker {
             host_id: host.id,
             connection_id: Some(connection_id),
             status: ConnectionStatus::Connected,
-            detail: None,
+            detail: Some("Authenticated OpenSSH master is ready".to_owned()),
         });
         Ok(connection)
     }

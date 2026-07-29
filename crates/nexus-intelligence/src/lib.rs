@@ -6,10 +6,12 @@ pub mod filesystem;
 pub mod git;
 pub mod path;
 pub mod shell_catalog;
+pub mod shell_history;
 pub mod syntax;
 
 pub use filesystem::*;
 pub use git::*;
 pub use path::*;
 pub use shell_catalog::*;
+pub use shell_history::*;
 pub use syntax::*;

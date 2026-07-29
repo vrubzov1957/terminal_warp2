@@ -425,6 +425,10 @@ fn run_worker(
                 cancellations
                     .lock()
                     .insert(request.id, (request.host_id, Arc::clone(&cancelled)));
+                let _ = event_tx.try_send(SshEvent::TransferUpdated(transfer_snapshot(
+                    &request,
+                    TransferState::Queued,
+                )));
                 let event_for_transfer = event_tx.clone();
                 let cancellations_for_transfer = Arc::clone(&cancellations);
                 let chunk_size = config.transfer_chunk_bytes;

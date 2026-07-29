@@ -5,12 +5,14 @@ use gpui::{
 };
 use gpui_component::input::{Input, InputState};
 use gpui_component::scroll::ScrollableElement;
+use gpui_component::spinner::Spinner;
 use nexus_domain::{AppConfig, SessionStatus, TabId};
 use nexus_history::HistoryClearScope;
 use nexus_session::{IntegrationInstaller, IntegrationPlan};
 use nexus_ssh::{
     AuthPrompt, AuthPromptKind, ConnectionStatus, RemotePath, SshEvent, SshHost, SshHostDraft,
-    SshHostId, TransferId, TransferRequest, TransferSnapshot, session_command,
+    SshHostId, TransferDirection, TransferId, TransferRequest, TransferSnapshot, TransferState,
+    session_command,
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -54,6 +56,7 @@ pub struct WorkspaceView {
     ssh_hosts: Vec<SshHost>,
     ssh_status: HashMap<SshHostId, ConnectionStatus>,
     ssh_status_detail: HashMap<SshHostId, String>,
+    ssh_connection_log: HashMap<SshHostId, VecDeque<String>>,
     ssh_filter: Entity<InputState>,
     ssh_form_open: bool,
     ssh_label: Entity<InputState>,
@@ -149,6 +152,7 @@ impl WorkspaceView {
             ssh_hosts: Vec::new(),
             ssh_status: HashMap::new(),
             ssh_status_detail: HashMap::new(),
+            ssh_connection_log: HashMap::new(),
             ssh_filter,
             ssh_form_open: false,
             ssh_label,
@@ -258,8 +262,129 @@ impl WorkspaceView {
         self.ssh_connecting = None;
         self.ssh_status.insert(host_id, ConnectionStatus::Connected);
         self.ssh_status_detail.remove(&host_id);
+        self.push_ssh_log(host_id, "Interactive terminal channel is ready");
         self.focus_active(window, cx);
         cx.notify();
+    }
+
+    fn push_ssh_log(&mut self, host_id: SshHostId, message: impl Into<String>) {
+        let log = self.ssh_connection_log.entry(host_id).or_default();
+        let message = message.into();
+        if log.back().is_some_and(|last| last == &message) {
+            return;
+        }
+        log.push_back(message);
+        while log.len() > 8 {
+            log.pop_front();
+        }
+    }
+
+    fn reset_ssh_log(&mut self, host_id: SshHostId, message: impl Into<String>) {
+        let mut log = VecDeque::new();
+        log.push_back(message.into());
+        self.ssh_connection_log.insert(host_id, log);
+    }
+
+    fn replace_ssh_tab(
+        &mut self,
+        index: usize,
+        host_id: SshHostId,
+        spec: nexus_ssh::SshTerminalSpec,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let command = session_command(&spec);
+        let pane = cx.new(|cx| {
+            PaneView::new_ssh(
+                window,
+                cx,
+                self.config.clone(),
+                Arc::clone(&self.services),
+                command,
+            )
+        });
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        tab.pane = pane;
+        tab.ssh_host_id = Some(host_id);
+        self.active_tab = index;
+        self.screen = WorkspaceScreen::Terminal;
+        self.ssh_connecting = None;
+        self.ssh_status.insert(host_id, ConnectionStatus::Connected);
+        self.ssh_status_detail.remove(&host_id);
+        self.push_ssh_log(host_id, "New interactive terminal channel is ready");
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    fn reconnect_ssh_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(host_id) = self.tabs.get(index).and_then(|tab| tab.ssh_host_id) else {
+            return;
+        };
+        if self.ssh_connecting.is_some() {
+            return;
+        }
+        self.ssh_connecting = Some(host_id);
+        self.ssh_status
+            .insert(host_id, ConnectionStatus::Reconnecting);
+        self.ssh_status_detail.insert(
+            host_id,
+            "Re-establishing the managed SSH connection".to_owned(),
+        );
+        self.reset_ssh_log(host_id, "Reconnect requested");
+        self.push_ssh_log(host_id, "Checking reusable ControlMaster connection");
+        let receiver = match self.services.ssh.open_terminal(host_id) {
+            Ok(receiver) => receiver,
+            Err(error) => {
+                let detail = error.to_string();
+                self.ssh_connecting = None;
+                self.ssh_status.insert(host_id, ConnectionStatus::Failed);
+                self.ssh_status_detail.insert(host_id, detail.clone());
+                self.push_ssh_log(host_id, format!("Reconnect failed: {detail}"));
+                cx.notify();
+                return;
+            }
+        };
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let result = receiver.recv_async().await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(Ok(spec)) => this.replace_ssh_tab(index, host_id, spec, window, cx),
+                Ok(Err(error)) => {
+                    let detail = error.to_string();
+                    this.ssh_connecting = None;
+                    this.ssh_status.insert(host_id, ConnectionStatus::Failed);
+                    this.ssh_status_detail.insert(host_id, detail.clone());
+                    this.push_ssh_log(host_id, format!("Reconnect failed: {detail}"));
+                    cx.notify();
+                }
+                Err(_) => {
+                    let detail = "SSH service stopped before reconnect completed".to_owned();
+                    this.ssh_connecting = None;
+                    this.ssh_status.insert(host_id, ConnectionStatus::Failed);
+                    this.ssh_status_detail.insert(host_id, detail.clone());
+                    this.push_ssh_log(host_id, detail);
+                    cx.notify();
+                }
+            });
+        });
+        self._tasks.push(task);
+        cx.notify();
+    }
+
+    fn reconnect_active_ssh_if_needed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        if tab.ssh_host_id.is_none() || self.ssh_connecting.is_some() {
+            return;
+        }
+        if matches!(
+            tab.pane.read(cx).status(),
+            SessionStatus::Exited | SessionStatus::Disconnected | SessionStatus::Failed
+        ) {
+            self.reconnect_ssh_tab(self.active_tab, window, cx);
+        }
     }
 
     fn toggle_ssh_manager_action(
@@ -284,9 +409,12 @@ impl WorkspaceView {
             return;
         }
         self.ssh_connecting = Some(host_id);
-        self.ssh_status
-            .insert(host_id, ConnectionStatus::Authenticating);
-        self.ssh_status_detail.remove(&host_id);
+        self.ssh_status.insert(host_id, ConnectionStatus::Resolving);
+        self.ssh_status_detail.insert(
+            host_id,
+            "Resolving SSH profile and OpenSSH capabilities".to_owned(),
+        );
+        self.reset_ssh_log(host_id, "Connection requested");
         let receiver = match self.services.ssh.open_terminal(host_id) {
             Ok(receiver) => receiver,
             Err(error) => {
@@ -644,6 +772,40 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    fn cancel_transfer(&mut self, id: TransferId, cx: &mut Context<Self>) {
+        if self.services.ssh.cancel_transfer(id) {
+            self.settings_notice = Some("Transfer cancellation requested".to_owned());
+        } else {
+            self.settings_notice = Some("Transfer is no longer active".to_owned());
+        }
+        cx.notify();
+    }
+
+    fn retry_transfer(&mut self, transfer: TransferSnapshot, cx: &mut Context<Self>) {
+        let request = match transfer.direction {
+            TransferDirection::Upload => TransferRequest::upload(
+                transfer.host_id,
+                transfer.local_path.clone(),
+                transfer.remote_path.clone(),
+            ),
+            TransferDirection::Download => TransferRequest::download(
+                transfer.host_id,
+                transfer.remote_path.clone(),
+                transfer.local_path.clone(),
+            ),
+        };
+        match self.services.ssh.start_transfer(request) {
+            Ok(_) => {
+                self.settings_notice = Some(format!(
+                    "Retry queued for {}",
+                    transfer_display_name(&transfer)
+                ));
+            }
+            Err(error) => self.settings_notice = Some(error.to_string()),
+        }
+        cx.notify();
+    }
+
     fn upload_to_active_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(host_id) = self
             .tabs
@@ -710,22 +872,38 @@ impl WorkspaceView {
                 ..
             } => {
                 self.ssh_status.insert(host_id, status);
+                let stage = connection_status_stage(status);
                 if let Some(detail) = detail {
+                    self.push_ssh_log(host_id, format!("{stage}: {}", brief_ssh_detail(&detail)));
                     self.ssh_status_detail.insert(host_id, detail.clone());
                     self.settings_notice = Some(detail);
-                } else if matches!(
-                    status,
-                    ConnectionStatus::Connected | ConnectionStatus::Offline
-                ) {
-                    self.ssh_status_detail.remove(&host_id);
+                } else {
+                    self.push_ssh_log(host_id, stage);
+                    if matches!(
+                        status,
+                        ConnectionStatus::Connected | ConnectionStatus::Offline
+                    ) {
+                        self.ssh_status_detail.remove(&host_id);
+                    }
                 }
             }
             SshEvent::AuthenticationPrompt(prompt) => {
+                let status = if prompt.kind == AuthPromptKind::HostKeyConfirmation {
+                    ConnectionStatus::TrustRequired
+                } else {
+                    ConnectionStatus::Authenticating
+                };
+                let detail = auth_prompt_log(prompt.kind, &prompt.message);
+                self.ssh_status.insert(prompt.host_id, status);
+                self.ssh_status_detail
+                    .insert(prompt.host_id, detail.clone());
+                self.push_ssh_log(prompt.host_id, detail);
                 self.ssh_auth_prompt = Some(prompt);
                 self.ssh_auth_response
                     .update(cx, |input, cx| input.focus(window, cx));
             }
             SshEvent::AuthenticationCancelled { host_id } => {
+                self.push_ssh_log(host_id, "Authentication was cancelled");
                 self.ssh_status.insert(host_id, ConnectionStatus::Failed);
                 self.ssh_status_detail
                     .insert(host_id, "Authentication was cancelled".to_owned());
@@ -736,6 +914,13 @@ impl WorkspaceView {
                 // observers, but must not bypass stale-response protection in this view.
             }
             SshEvent::TransferUpdated(snapshot) => {
+                if matches!(snapshot.state, TransferState::Completed) {
+                    self.settings_notice = Some(format!(
+                        "{} completed: {}",
+                        transfer_direction_label(snapshot.direction),
+                        transfer_display_name(&snapshot)
+                    ));
+                }
                 self.transfers.insert(snapshot.id, snapshot);
             }
             SshEvent::ForwardStatus { detail, .. } => {
@@ -1095,7 +1280,9 @@ impl WorkspaceView {
             .tabs
             .get(self.active_tab)
             .is_some_and(|tab| tab.ssh_host_id.is_some());
-        let transfers = self.transfers.values().cloned().collect::<Vec<_>>();
+        let mut transfers = self.transfers.values().cloned().collect::<Vec<_>>();
+        transfers.sort_by_key(|transfer| transfer_state_rank(transfer.state));
+        let transfers_for_files = transfers.clone();
 
         div()
             .flex()
@@ -1346,11 +1533,15 @@ impl WorkspaceView {
                                 .when(remote_browser_loading, |this| {
                                     this.child(
                                         div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
                                             .px_3()
                                             .py_3()
                                             .text_size(px(10.0))
                                             .text_color(Palette::accent())
-                                            .child("Loading directory…"),
+                                            .child(Spinner::new())
+                                            .child("Reading remote directory…"),
                                     )
                                 })
                                 .when_some(remote_browser_error, |this, error| {
@@ -1389,11 +1580,24 @@ impl WorkspaceView {
                                             let download_name = entry.name.clone();
                                             let display_name = entry.name.clone();
                                             let size = entry.metadata.size.map(format_bytes);
+                                            let file_transfer_state = remote_browser_host.and_then(|host_id| {
+                                                transfers_for_files
+                                                    .iter()
+                                                    .find(|transfer| {
+                                                        transfer.host_id == host_id
+                                                            && transfer.direction
+                                                                == TransferDirection::Download
+                                                            && transfer.remote_path == entry.path
+                                                    })
+                                                    .map(|transfer| transfer.state)
+                                            });
+                                            let file_transfer_active = file_transfer_state
+                                                .is_some_and(transfer_state_is_active);
                                             let icon = match kind {
-                                                nexus_ssh::RemoteFileKind::Directory => "▸",
-                                                nexus_ssh::RemoteFileKind::Symlink => "↗",
-                                                nexus_ssh::RemoteFileKind::File => "▤",
-                                                nexus_ssh::RemoteFileKind::Other => "·",
+                                                nexus_ssh::RemoteFileKind::Directory => "DIR",
+                                                nexus_ssh::RemoteFileKind::Symlink => "LINK",
+                                                nexus_ssh::RemoteFileKind::File => "FILE",
+                                                nexus_ssh::RemoteFileKind::Other => "?",
                                             };
 
                                             div()
@@ -1426,7 +1630,7 @@ impl WorkspaceView {
                                                         } else {
                                                             Palette::faint()
                                                         })
-                                                        .child(icon)
+                                                        .child(remote_file_kind_badge(icon, kind))
                                                         .child(display_name)
                                                         .on_click(cx.listener(
                                                             move |this, _, window, cx| {
@@ -1468,8 +1672,23 @@ impl WorkspaceView {
                                                                     .child(size),
                                                             )
                                                         })
+                                                        .when(file_transfer_active, |this| {
+                                                            this.child(
+                                                                div()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap_1()
+                                                                    .text_size(px(8.5))
+                                                                    .text_color(Palette::accent())
+                                                                    .child(Spinner::new())
+                                                                    .child(file_transfer_state
+                                                                        .map(transfer_state_label)
+                                                                        .unwrap_or("working")),
+                                                            )
+                                                        })
                                                         .when(
                                                             operable
+                                                                && !file_transfer_active
                                                                 && kind
                                                                     == nexus_ssh::RemoteFileKind::File,
                                                             |this| {
@@ -1484,13 +1703,25 @@ impl WorkspaceView {
                                                                         .px_2()
                                                                         .py_1()
                                                                         .text_size(px(10.0))
-                                                                        .text_color(Palette::accent())
+                                                                        .text_color(if file_transfer_state
+                                                                            == Some(TransferState::Completed)
+                                                                        {
+                                                                            Palette::success()
+                                                                        } else {
+                                                                            Palette::accent()
+                                                                        })
                                                                         .hover(|this| {
                                                                             this.bg(
                                                                                 Palette::surface_raised(),
                                                                             )
                                                                         })
-                                                                        .child("↓")
+                                                                        .child(if file_transfer_state
+                                                                            == Some(TransferState::Completed)
+                                                                        {
+                                                                            "✓ Saved"
+                                                                        } else {
+                                                                            "↓ Save"
+                                                                        })
                                                                         .on_click(cx.listener(
                                                                             move |this, _, _, cx| {
                                                                                 if let Some(host_id) =
@@ -1620,38 +1851,213 @@ impl WorkspaceView {
                         .py_2()
                         .child(
                             div()
-                                .mb_1()
-                                .text_size(px(10.0))
-                                .text_color(Palette::muted())
-                                .child("Transfers"),
-                        )
-                        .children(transfers.into_iter().take(4).map(|transfer| {
-                            let percent = transfer.bytes_total.map_or_else(
-                                || format_bytes(transfer.bytes_done),
-                                |total| {
-                                    format!(
-                                        "{} / {}",
-                                        format_bytes(transfer.bytes_done),
-                                        format_bytes(total)
-                                    )
-                                },
-                            );
-                            div()
+                                .mb_2()
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .py_1()
-                                .text_size(px(9.5))
-                                .text_color(Palette::muted())
                                 .child(
-                                    transfer
-                                        .local_path
-                                        .file_name()
-                                        .map(|value| value.to_string_lossy().into_owned())
-                                        .unwrap_or_else(|| "transfer".to_owned()),
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(Palette::muted())
+                                        .child("Transfers"),
                                 )
-                                .child(percent)
-                        })),
+                                .child(
+                                    div()
+                                        .text_size(px(9.0))
+                                        .text_color(Palette::faint())
+                                        .child("SFTP queue"),
+                                ),
+                        )
+                        .children(transfers.into_iter().take(6).enumerate().map(
+                            |(index, transfer)| {
+                                let state = transfer.state;
+                                let active = transfer_state_is_active(state);
+                                let name = transfer_display_name(&transfer);
+                                let progress = transfer_progress_fraction(&transfer);
+                                let progress_width = px((270.0 * progress) as f32);
+                                let amount = transfer.bytes_total.map_or_else(
+                                    || format_bytes(transfer.bytes_done),
+                                    |total| {
+                                        format!(
+                                            "{} / {}",
+                                            format_bytes(transfer.bytes_done),
+                                            format_bytes(total)
+                                        )
+                                    },
+                                );
+                                let speed = if transfer.bytes_per_second > 0.0 {
+                                    format!(" · {}/s", format_bytes(transfer.bytes_per_second as u64))
+                                } else {
+                                    String::new()
+                                };
+                                let eta = transfer
+                                    .eta
+                                    .map(|eta| format!(" · {}s left", eta.as_secs()))
+                                    .unwrap_or_default();
+                                let error = transfer.error.clone();
+                                let transfer_id = transfer.id;
+                                let retry = transfer.clone();
+                                div()
+                                    .id(("transfer-row", index))
+                                    .mb_2()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(Palette::border())
+                                    .bg(Palette::background())
+                                    .p_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .min_w_0()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .size(px(20.0))
+                                                            .rounded_full()
+                                                            .bg(Palette::surface_raised())
+                                                            .when(active, |this| {
+                                                                this.child(Spinner::new())
+                                                            })
+                                                            .when(!active, |this| {
+                                                                this.text_size(px(10.0))
+                                                                    .text_color(transfer_state_color(state))
+                                                                    .child(transfer_state_icon(state))
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .min_w_0()
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(9.8))
+                                                                    .text_color(Palette::foreground())
+                                                                    .child(name),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(8.6))
+                                                                    .text_color(Palette::faint())
+                                                                    .child(format!(
+                                                                        "{} · {}",
+                                                                        transfer_direction_label(
+                                                                            transfer.direction
+                                                                        ),
+                                                                        transfer_state_label(state)
+                                                                    )),
+                                                            ),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .when(active, |this| {
+                                                        this.child(
+                                                            div()
+                                                                .id(("cancel-transfer", index))
+                                                                .cursor_pointer()
+                                                                .rounded_md()
+                                                                .px_2()
+                                                                .py_1()
+                                                                .text_size(px(9.0))
+                                                                .text_color(Palette::warning())
+                                                                .hover(|this| {
+                                                                    this.bg(Palette::surface_raised())
+                                                                })
+                                                                .child("Cancel")
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.cancel_transfer(
+                                                                            transfer_id,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                        )
+                                                    })
+                                                    .when(
+                                                        matches!(
+                                                            state,
+                                                            TransferState::Failed
+                                                                | TransferState::Cancelled
+                                                        ),
+                                                        |this| {
+                                                            this.child(
+                                                                div()
+                                                                    .id(("retry-transfer", index))
+                                                                    .cursor_pointer()
+                                                                    .rounded_md()
+                                                                    .px_2()
+                                                                    .py_1()
+                                                                    .text_size(px(9.0))
+                                                                    .text_color(Palette::accent())
+                                                                    .hover(|this| {
+                                                                        this.bg(
+                                                                            Palette::surface_raised(),
+                                                                        )
+                                                                    })
+                                                                    .child("Retry")
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            this.retry_transfer(
+                                                                                retry.clone(),
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    )),
+                                                            )
+                                                        },
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .mt_2()
+                                            .h(px(3.0))
+                                            .w_full()
+                                            .rounded_full()
+                                            .bg(Palette::surface_raised())
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .w(progress_width)
+                                                    .rounded_full()
+                                                    .bg(transfer_state_color(state)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .mt_1()
+                                            .flex()
+                                            .justify_between()
+                                            .text_size(px(8.5))
+                                            .text_color(Palette::faint())
+                                            .child(format!("{amount}{speed}{eta}"))
+                                            .child(format!("attempt {}", transfer.attempts.max(1))),
+                                    )
+                                    .when_some(error, |this, error| {
+                                        this.child(
+                                            div()
+                                                .mt_1()
+                                                .text_size(px(8.5))
+                                                .text_color(Palette::danger())
+                                                .child(brief_ssh_detail(&error)),
+                                        )
+                                    })
+                            },
+                        )),
                 )
             })
     }
@@ -1752,6 +2158,166 @@ impl WorkspaceView {
             )
     }
 
+    fn render_ssh_connection_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return div().id("empty-ssh-connection-overlay");
+        };
+        let Some(host_id) = tab.ssh_host_id else {
+            return div().id("empty-ssh-connection-overlay");
+        };
+        let pane_status = tab.pane.read(cx).status();
+        let connection_status = self
+            .ssh_status
+            .get(&host_id)
+            .copied()
+            .unwrap_or(ConnectionStatus::Offline);
+        let connecting = self.ssh_connecting == Some(host_id)
+            || matches!(
+                connection_status,
+                ConnectionStatus::Resolving
+                    | ConnectionStatus::TrustRequired
+                    | ConnectionStatus::Authenticating
+                    | ConnectionStatus::Reconnecting
+            );
+        let disconnected = matches!(
+            pane_status,
+            SessionStatus::Exited | SessionStatus::Disconnected | SessionStatus::Failed
+        );
+        if !connecting && !disconnected {
+            return div().id("empty-ssh-connection-overlay");
+        }
+        let host_title = self
+            .ssh_hosts
+            .iter()
+            .find(|host| host.id == host_id)
+            .map(|host| format!("{} · {}", host.label, host.display_address()))
+            .unwrap_or_else(|| "SSH session".to_owned());
+        let detail = if disconnected && !connecting {
+            "Interactive SSH channel exited. Press any key to reconnect.".to_owned()
+        } else {
+            self.ssh_status_detail
+                .get(&host_id)
+                .cloned()
+                .unwrap_or_else(|| connection_status_stage(connection_status).to_owned())
+        };
+        let logs = self
+            .ssh_connection_log
+            .get(&host_id)
+            .cloned()
+            .unwrap_or_default();
+
+        div()
+            .id("ssh-connection-overlay")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(Palette::background())
+            .child(
+                div()
+                    .id("ssh-reconnect-card")
+                    .w(px(500.0))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(Palette::border())
+                    .bg(Palette::surface_muted())
+                    .shadow_lg()
+                    .p_4()
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(34.0))
+                                    .rounded_full()
+                                    .bg(Palette::accent_soft())
+                                    .when(connecting, |this| this.child(Spinner::new()))
+                                    .when(!connecting, |this| {
+                                        this.text_size(px(17.0))
+                                            .text_color(Palette::accent())
+                                            .child("↻")
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .text_color(Palette::foreground())
+                                            .child(if connecting {
+                                                "Restoring SSH connection"
+                                            } else {
+                                                "SSH connection closed"
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .mt_1()
+                                            .text_size(px(10.0))
+                                            .text_color(Palette::muted())
+                                            .child(host_title),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .mt_3()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(Palette::border())
+                            .bg(Palette::background())
+                            .px_3()
+                            .py_2()
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(if connecting {
+                                        Palette::accent()
+                                    } else {
+                                        Palette::warning()
+                                    })
+                                    .child(detail),
+                            )
+                            .children(logs.into_iter().map(|entry| {
+                                div()
+                                    .mt_1()
+                                    .font_family(
+                                        self.config.terminal.resolved_font_family().to_owned(),
+                                    )
+                                    .text_size(px(9.5))
+                                    .text_color(Palette::muted())
+                                    .child(format!("• {entry}"))
+                            })),
+                    )
+                    .child(
+                        div()
+                            .mt_3()
+                            .text_size(px(10.5))
+                            .text_color(Palette::faint())
+                            .child(if connecting {
+                                "Keep this tab open; no command will be replayed automatically."
+                            } else {
+                                "Press any key or click this panel to reconnect in the same tab."
+                            }),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if !connecting {
+                            this.reconnect_ssh_tab(this.active_tab, window, cx);
+                        }
+                    })),
+            )
+    }
+
     fn render_top_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let active_tab = self.active_tab;
         div()
@@ -1799,6 +2365,21 @@ impl WorkspaceView {
                 let failed = pane.last_exit_failed();
                 let unread = pane.unread_output();
                 let remote = tab.ssh_host_id.is_some();
+                let connection_status = tab
+                    .ssh_host_id
+                    .and_then(|host_id| self.ssh_status.get(&host_id).copied())
+                    .unwrap_or(ConnectionStatus::Offline);
+                let connection_busy = status == SessionStatus::Starting
+                    || tab.ssh_host_id.is_some_and(|host_id| {
+                        self.ssh_connecting == Some(host_id)
+                            || matches!(
+                                connection_status,
+                                ConnectionStatus::Resolving
+                                    | ConnectionStatus::TrustRequired
+                                    | ConnectionStatus::Authenticating
+                                    | ConnectionStatus::Reconnecting
+                            )
+                    });
                 let status_color = match status {
                     SessionStatus::Ready if failed => Palette::danger(),
                     SessionStatus::Ready => Palette::success(),
@@ -1838,12 +2419,29 @@ impl WorkspaceView {
                             .min_w_0()
                             .h_full()
                             .items_center()
-                            .justify_center()
+                            .justify_start()
                             .gap_2()
-                            .px_2()
+                            .px_3()
                             .cursor_pointer()
                             .when(tab.pinned, |this| this.child("⌖"))
-                            .when(remote, |this| this.child("⌁"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(18.0))
+                                    .flex_shrink_0()
+                                    .when(connection_busy, |this| this.child(Spinner::new()))
+                                    .when(!connection_busy, |this| {
+                                        this.text_size(px(10.0))
+                                            .text_color(if remote {
+                                                Palette::accent()
+                                            } else {
+                                                Palette::muted()
+                                            })
+                                            .child(if remote { "↗" } else { ">_" })
+                                    }),
+                            )
                             .child(div().size(px(6.0)).rounded_full().bg(status_color))
                             .child(div().flex().flex_col().min_w_0().child(title).when_some(
                                 branch,
@@ -2412,8 +3010,9 @@ impl WorkspaceView {
 }
 
 impl Render for WorkspaceView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active_pane = self.tabs.get(self.active_tab).map(|tab| tab.pane.clone());
+        let ssh_connection_overlay = self.render_ssh_connection_overlay(cx).into_any_element();
         div()
             .relative()
             .key_context("NexusWorkspace")
@@ -2431,6 +3030,9 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::previous_block))
             .on_action(cx.listener(Self::next_block))
             .on_action(cx.listener(Self::toggle_ssh_manager_action))
+            .on_key_down(cx.listener(|this, _, window, cx| {
+                this.reconnect_active_ssh_if_needed(window, cx);
+            }))
             .flex()
             .flex_col()
             .size_full()
@@ -2448,6 +3050,7 @@ impl Render for WorkspaceView {
                         .when_some(active_pane, |this, pane| {
                             this.child(
                                 div()
+                                    .relative()
                                     .flex()
                                     .flex_col()
                                     .w_full()
@@ -2456,7 +3059,8 @@ impl Render for WorkspaceView {
                                     .min_w_0()
                                     .min_h_0()
                                     .overflow_hidden()
-                                    .child(pane),
+                                    .child(pane)
+                                    .child(ssh_connection_overlay),
                             )
                         })
                         .when(self.ssh_panel_open, |this| {
@@ -2724,7 +3328,7 @@ fn ellipsize_middle(value: &str, max_chars: usize) -> String {
 
 fn remote_nav_button(
     id: &'static str,
-    _label: &'static str,
+    label: &'static str,
     enabled: bool,
     listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
@@ -2741,6 +3345,7 @@ fn remote_nav_button(
         } else {
             Palette::faint()
         })
+        .child(label)
         .when(enabled, |this| {
             this.cursor_pointer()
                 .hover(|this| this.bg(Palette::surface_raised()))
@@ -2824,6 +3429,157 @@ fn status_color(status: ConnectionStatus) -> gpui::Rgba {
         ConnectionStatus::TrustRequired => Palette::accent(),
         ConnectionStatus::Degraded | ConnectionStatus::Failed => Palette::danger(),
         ConnectionStatus::Offline | ConnectionStatus::Closing => Palette::faint(),
+    }
+}
+
+fn connection_status_stage(status: ConnectionStatus) -> &'static str {
+    match status {
+        ConnectionStatus::Offline => "Connection is offline",
+        ConnectionStatus::Resolving => "Resolving SSH profile",
+        ConnectionStatus::TrustRequired => "Waiting for host-key confirmation",
+        ConnectionStatus::Authenticating => "Authenticating with OpenSSH",
+        ConnectionStatus::Connected => "Managed SSH connection is ready",
+        ConnectionStatus::Degraded => "SSH connection is degraded",
+        ConnectionStatus::Reconnecting => "Reconnecting managed SSH connection",
+        ConnectionStatus::Failed => "SSH connection failed",
+        ConnectionStatus::Closing => "Closing SSH connection",
+    }
+}
+
+fn transfer_direction_label(direction: TransferDirection) -> &'static str {
+    match direction {
+        TransferDirection::Upload => "Upload",
+        TransferDirection::Download => "Download",
+    }
+}
+
+fn transfer_state_rank(state: TransferState) -> u8 {
+    match state {
+        TransferState::Running | TransferState::Finalizing => 0,
+        TransferState::Connecting | TransferState::Queued => 1,
+        TransferState::Failed => 2,
+        TransferState::Completed => 3,
+        TransferState::Cancelled => 4,
+    }
+}
+
+fn transfer_state_is_active(state: TransferState) -> bool {
+    matches!(
+        state,
+        TransferState::Queued
+            | TransferState::Connecting
+            | TransferState::Running
+            | TransferState::Finalizing
+    )
+}
+
+fn transfer_state_label(state: TransferState) -> &'static str {
+    match state {
+        TransferState::Queued => "queued",
+        TransferState::Connecting => "connecting",
+        TransferState::Running => "transferring",
+        TransferState::Finalizing => "finalizing",
+        TransferState::Completed => "completed",
+        TransferState::Failed => "failed",
+        TransferState::Cancelled => "cancelled",
+    }
+}
+
+fn transfer_state_icon(state: TransferState) -> &'static str {
+    match state {
+        TransferState::Completed => "✓",
+        TransferState::Failed => "!",
+        TransferState::Cancelled => "×",
+        TransferState::Queued
+        | TransferState::Connecting
+        | TransferState::Running
+        | TransferState::Finalizing => "•",
+    }
+}
+
+fn transfer_state_color(state: TransferState) -> gpui::Rgba {
+    match state {
+        TransferState::Completed => Palette::success(),
+        TransferState::Failed => Palette::danger(),
+        TransferState::Cancelled => Palette::faint(),
+        TransferState::Finalizing => Palette::warning(),
+        TransferState::Queued | TransferState::Connecting | TransferState::Running => {
+            Palette::accent()
+        }
+    }
+}
+
+fn transfer_display_name(transfer: &TransferSnapshot) -> String {
+    match transfer.direction {
+        TransferDirection::Upload => transfer
+            .local_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| transfer.local_path.display().to_string()),
+        TransferDirection::Download => transfer
+            .remote_path
+            .as_str()
+            .rsplit('/')
+            .find(|component| !component.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| transfer.remote_path.as_str().to_owned()),
+    }
+}
+
+fn transfer_progress_fraction(transfer: &TransferSnapshot) -> f64 {
+    if transfer.state == TransferState::Completed {
+        return 1.0;
+    }
+    if let Some(total) = transfer.bytes_total.filter(|total| *total > 0) {
+        return (transfer.bytes_done as f64 / total as f64).clamp(0.0, 1.0);
+    }
+    if transfer_state_is_active(transfer.state) {
+        0.12
+    } else {
+        0.0
+    }
+}
+
+fn remote_file_kind_badge(
+    label: &'static str,
+    kind: nexus_ssh::RemoteFileKind,
+) -> impl IntoElement {
+    let color = match kind {
+        nexus_ssh::RemoteFileKind::Directory => Palette::accent(),
+        nexus_ssh::RemoteFileKind::Symlink => Palette::warning(),
+        nexus_ssh::RemoteFileKind::File => Palette::muted(),
+        nexus_ssh::RemoteFileKind::Other => Palette::faint(),
+    };
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .min_w(px(30.0))
+        .h(px(18.0))
+        .rounded_md()
+        .border_1()
+        .border_color(Palette::border())
+        .bg(Palette::surface_muted())
+        .text_size(px(7.5))
+        .text_color(color)
+        .child(label)
+}
+
+fn auth_prompt_log(kind: AuthPromptKind, message: &str) -> String {
+    let stage = match kind {
+        AuthPromptKind::Password => "Waiting for SSH password",
+        AuthPromptKind::Passphrase => "Waiting for private-key passphrase",
+        AuthPromptKind::OneTimeCode => "Waiting for one-time authentication code",
+        AuthPromptKind::HostKeyConfirmation => "Checking remote host key",
+        AuthPromptKind::SecurityKeyTouch => "Waiting for security-key touch",
+        AuthPromptKind::Other => "Waiting for SSH authentication response",
+    };
+    let detail = brief_ssh_detail(message);
+    if detail.is_empty() {
+        stage.to_owned()
+    } else {
+        format!("{stage}: {detail}")
     }
 }
 
