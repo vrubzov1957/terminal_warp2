@@ -1,0 +1,390 @@
+use nexus_domain::{RgbColor, StyledLine, StyledRun, TextStyle};
+use unicode_width::UnicodeWidthChar;
+
+#[derive(Clone, Copy, Debug)]
+pub struct TranscriptLimits {
+    pub max_lines: usize,
+    pub max_columns: usize,
+}
+
+impl Default for TranscriptLimits {
+    fn default() -> Self {
+        Self {
+            max_lines: 20_000,
+            max_columns: 4_096,
+        }
+    }
+}
+
+/// A bounded, rewrite-capable transcript used by the block projection.
+///
+/// It is deliberately not a full VT grid. The real terminal core still owns
+/// cursor modes, reflow, alternate-screen state and replies. This structure
+/// preserves the output most useful in a completed command card, including
+/// carriage-return progress updates and common erase/cursor operations.
+#[derive(Clone, Debug)]
+pub struct TranscriptBuffer {
+    lines: Vec<Vec<Cell>>,
+    cursor_row: usize,
+    cursor_col: usize,
+    saved_cursor: Option<(usize, usize)>,
+    style: TextStyle,
+    limits: TranscriptLimits,
+    truncated_before: bool,
+    suppress_output: bool,
+}
+
+#[derive(Clone, Debug)]
+struct Cell {
+    ch: char,
+    style: TextStyle,
+}
+
+impl TranscriptBuffer {
+    #[must_use]
+    pub fn new(limits: TranscriptLimits) -> Self {
+        Self {
+            lines: vec![Vec::new()],
+            cursor_row: 0,
+            cursor_col: 0,
+            saved_cursor: None,
+            style: TextStyle::default(),
+            limits,
+            truncated_before: false,
+            suppress_output: false,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.lines.clear();
+        self.lines.push(Vec::new());
+        self.cursor_row = 0;
+        self.cursor_col = 0;
+        self.saved_cursor = None;
+        self.truncated_before = false;
+    }
+
+    pub fn set_suppressed(&mut self, suppressed: bool) {
+        self.suppress_output = suppressed;
+    }
+
+    #[must_use]
+    pub fn truncated_before(&self) -> bool {
+        self.truncated_before
+    }
+
+    pub fn print(&mut self, ch: char) {
+        if self.suppress_output {
+            return;
+        }
+        self.ensure_cursor_line();
+        let width = ch.width().unwrap_or(0).max(1);
+        let line = &mut self.lines[self.cursor_row];
+        while line.len() < self.cursor_col {
+            line.push(Cell {
+                ch: ' ',
+                style: TextStyle::default(),
+            });
+        }
+        let cell = Cell {
+            ch,
+            style: self.style,
+        };
+        if self.cursor_col < line.len() {
+            line[self.cursor_col] = cell;
+        } else {
+            line.push(cell);
+        }
+        self.cursor_col = (self.cursor_col + width).min(self.limits.max_columns);
+        if self.cursor_col >= self.limits.max_columns {
+            self.line_feed();
+            self.carriage_return();
+        }
+    }
+
+    pub fn line_feed(&mut self) {
+        if self.suppress_output {
+            return;
+        }
+        self.cursor_row = self.cursor_row.saturating_add(1);
+        self.ensure_cursor_line();
+        self.enforce_line_limit();
+    }
+
+    pub fn carriage_return(&mut self) {
+        if !self.suppress_output {
+            self.cursor_col = 0;
+        }
+    }
+
+    pub fn backspace(&mut self) {
+        if !self.suppress_output {
+            self.cursor_col = self.cursor_col.saturating_sub(1);
+        }
+    }
+
+    pub fn tab(&mut self) {
+        if self.suppress_output {
+            return;
+        }
+        let next = ((self.cursor_col / 8) + 1) * 8;
+        while self.cursor_col < next {
+            self.print(' ');
+        }
+    }
+
+    pub fn cursor_up(&mut self, amount: usize) {
+        self.cursor_row = self.cursor_row.saturating_sub(amount);
+    }
+
+    pub fn cursor_down(&mut self, amount: usize) {
+        self.cursor_row = self.cursor_row.saturating_add(amount);
+        self.ensure_cursor_line();
+    }
+
+    pub fn cursor_forward(&mut self, amount: usize) {
+        self.cursor_col = (self.cursor_col + amount).min(self.limits.max_columns);
+    }
+
+    pub fn cursor_back(&mut self, amount: usize) {
+        self.cursor_col = self.cursor_col.saturating_sub(amount);
+    }
+
+    pub fn cursor_position(&mut self, row_one_based: usize, col_one_based: usize) {
+        self.cursor_row = row_one_based.saturating_sub(1);
+        self.cursor_col = col_one_based.saturating_sub(1).min(self.limits.max_columns);
+        self.ensure_cursor_line();
+    }
+
+    pub fn erase_in_line(&mut self, mode: u16) {
+        if self.suppress_output {
+            return;
+        }
+        self.ensure_cursor_line();
+        let line = &mut self.lines[self.cursor_row];
+        match mode {
+            0 => line.truncate(self.cursor_col),
+            1 => {
+                let end = self.cursor_col.min(line.len().saturating_sub(1));
+                for cell in line.iter_mut().take(end.saturating_add(1)) {
+                    *cell = Cell {
+                        ch: ' ',
+                        style: TextStyle::default(),
+                    };
+                }
+            }
+            2 => line.clear(),
+            _ => {}
+        }
+    }
+
+    pub fn erase_in_display(&mut self, mode: u16) {
+        if self.suppress_output {
+            return;
+        }
+        match mode {
+            0 => {
+                self.erase_in_line(0);
+                self.lines.truncate(self.cursor_row.saturating_add(1));
+            }
+            1 => {
+                for line in self.lines.iter_mut().take(self.cursor_row) {
+                    line.clear();
+                }
+                self.erase_in_line(1);
+            }
+            2 | 3 => self.clear(),
+            _ => {}
+        }
+    }
+
+    pub fn save_cursor(&mut self) {
+        self.saved_cursor = Some((self.cursor_row, self.cursor_col));
+    }
+
+    pub fn restore_cursor(&mut self) {
+        if let Some((row, col)) = self.saved_cursor {
+            self.cursor_row = row;
+            self.cursor_col = col;
+            self.ensure_cursor_line();
+        }
+    }
+
+    pub fn reset_style(&mut self) {
+        self.style = TextStyle::default();
+    }
+
+    pub fn apply_sgr(&mut self, params: &[u16]) {
+        let params = if params.is_empty() { &[0][..] } else { params };
+        let mut i = 0;
+        while i < params.len() {
+            match params[i] {
+                0 => self.reset_style(),
+                1 => self.style.bold = true,
+                2 => self.style.faint = true,
+                3 => self.style.italic = true,
+                4 => self.style.underline = true,
+                7 => self.style.inverse = true,
+                9 => self.style.strikethrough = true,
+                22 => {
+                    self.style.bold = false;
+                    self.style.faint = false;
+                }
+                23 => self.style.italic = false,
+                24 => self.style.underline = false,
+                27 => self.style.inverse = false,
+                29 => self.style.strikethrough = false,
+                30..=37 => self.style.foreground = Some(ansi_color(params[i] - 30, false)),
+                39 => self.style.foreground = None,
+                40..=47 => self.style.background = Some(ansi_color(params[i] - 40, false)),
+                49 => self.style.background = None,
+                90..=97 => self.style.foreground = Some(ansi_color(params[i] - 90, true)),
+                100..=107 => self.style.background = Some(ansi_color(params[i] - 100, true)),
+                38 | 48 => {
+                    let foreground = params[i] == 38;
+                    if params.get(i + 1) == Some(&5) {
+                        if let Some(index) = params.get(i + 2).copied() {
+                            let color = xterm_color(index as u8);
+                            if foreground {
+                                self.style.foreground = Some(color);
+                            } else {
+                                self.style.background = Some(color);
+                            }
+                            i += 2;
+                        }
+                    } else if params.get(i + 1) == Some(&2) && i + 4 < params.len() {
+                        let color = RgbColor::new(
+                            params[i + 2].min(255) as u8,
+                            params[i + 3].min(255) as u8,
+                            params[i + 4].min(255) as u8,
+                        );
+                        if foreground {
+                            self.style.foreground = Some(color);
+                        } else {
+                            self.style.background = Some(color);
+                        }
+                        i += 4;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
+    #[must_use]
+    pub fn styled_lines(&self) -> Vec<StyledLine> {
+        let mut result = Vec::with_capacity(self.lines.len());
+        for cells in &self.lines {
+            let mut runs: Vec<StyledRun> = Vec::new();
+            for cell in cells {
+                if let Some(last) = runs.last_mut() {
+                    if last.style == cell.style {
+                        last.text.push(cell.ch);
+                        continue;
+                    }
+                }
+                runs.push(StyledRun {
+                    text: cell.ch.to_string(),
+                    style: cell.style,
+                });
+            }
+            while runs.last().is_some_and(|run| run.text.trim_end().is_empty()) {
+                runs.pop();
+            }
+            result.push(StyledLine {
+                runs,
+                wrapped: false,
+            });
+        }
+        while result
+            .last()
+            .is_some_and(|line| line.runs.is_empty())
+        {
+            result.pop();
+        }
+        result
+    }
+
+    fn ensure_cursor_line(&mut self) {
+        while self.lines.len() <= self.cursor_row {
+            self.lines.push(Vec::new());
+        }
+    }
+
+    fn enforce_line_limit(&mut self) {
+        if self.lines.len() <= self.limits.max_lines {
+            return;
+        }
+        let overflow = self.lines.len() - self.limits.max_lines;
+        self.lines.drain(0..overflow);
+        self.cursor_row = self.cursor_row.saturating_sub(overflow);
+        self.truncated_before = true;
+    }
+}
+
+fn ansi_color(index: u16, bright: bool) -> RgbColor {
+    const NORMAL: [u32; 8] = [
+        0x1d2430, 0xf7768e, 0x9ece6a, 0xe0af68, 0x7aa2f7, 0xbb9af7, 0x2ac3de, 0xc0caf5,
+    ];
+    const BRIGHT: [u32; 8] = [
+        0x414868, 0xff899d, 0xb9f27c, 0xffc777, 0x89b4fa, 0xcba6f7, 0x7dcfff, 0xffffff,
+    ];
+    let palette = if bright { &BRIGHT } else { &NORMAL };
+    RgbColor::from_hex(palette[index.min(7) as usize])
+}
+
+fn xterm_color(index: u8) -> RgbColor {
+    if index < 8 {
+        return ansi_color(index as u16, false);
+    }
+    if index < 16 {
+        return ansi_color((index - 8) as u16, true);
+    }
+    if index < 232 {
+        let value = index - 16;
+        let r = value / 36;
+        let g = (value % 36) / 6;
+        let b = value % 6;
+        let component = |v: u8| if v == 0 { 0 } else { 55 + 40 * v };
+        return RgbColor::new(component(r), component(g), component(b));
+    }
+    let gray = 8 + (index - 232) * 10;
+    RgbColor::new(gray, gray, gray)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn carriage_return_rewrites_progress_line() {
+        let mut transcript = TranscriptBuffer::new(TranscriptLimits::default());
+        for c in "10%".chars() {
+            transcript.print(c);
+        }
+        transcript.carriage_return();
+        transcript.erase_in_line(2);
+        for c in "100%".chars() {
+            transcript.print(c);
+        }
+        assert_eq!(transcript.styled_lines()[0].plain_text(), "100%");
+    }
+
+    #[test]
+    fn line_limit_is_bounded() {
+        let mut transcript = TranscriptBuffer::new(TranscriptLimits {
+            max_lines: 2,
+            max_columns: 80,
+        });
+        for value in ["one", "two", "three"] {
+            for c in value.chars() {
+                transcript.print(c);
+            }
+            transcript.line_feed();
+            transcript.carriage_return();
+        }
+        assert!(transcript.truncated_before());
+        assert!(transcript.styled_lines().len() <= 2);
+    }
+}

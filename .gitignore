@@ -1,0 +1,12 @@
+/target
+.DS_Store
+*.log
+*.profraw
+*.trace
+.idea/
+.vscode/
+result/
+dist/
+*.app
+*.dmg
+.env

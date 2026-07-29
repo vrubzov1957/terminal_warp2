@@ -1,0 +1,39 @@
+[shell]
+# executable = "/bin/zsh"
+args = []
+login = true
+# initial_cwd = "/Users/me/Developer"
+integration_enabled = true
+
+[terminal]
+font_family = "SF Mono"
+font_size = 14.0
+line_height = 1.22
+scrollback_lines = 100000
+cursor_blink = true
+cursor_style = "beam"
+term = "xterm-256color"
+
+[appearance]
+theme = "nexus-eva-dim"
+sync_with_os = false
+window_opacity = 1.0
+window_blur_radius = 1.0
+show_in_dock = true
+zoom = 1.0
+
+[history]
+persist_commands = true
+persist_output = false
+max_commands = 50000
+
+[security]
+osc52 = "ask"
+allow_file_links = true
+redact_environment_in_logs = true
+
+[blocks]
+compact = true
+show_cwd = true
+show_duration = true
+max_live_lines = 20000

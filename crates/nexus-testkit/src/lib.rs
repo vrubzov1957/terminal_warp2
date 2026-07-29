@@ -1,0 +1,61 @@
+//! Deterministic PTY/VT fixtures shared by unit tests, benchmarks and manual QA.
+
+use nexus_domain::{PaneId, ProjectionSnapshot};
+use nexus_terminal::ProjectionEngine;
+
+pub const OSC_ST: &str = "\x1b\\";
+
+#[must_use]
+pub fn semantic_command(command: &str, output: &str, exit_code: i32) -> Vec<u8> {
+    format!(
+        "\x1b]133;A{st}\x1b]7;file://localhost/tmp{st}\x1b]133;B{st}{command}\r\n\x1b]133;C{st}{output}\x1b]133;D;{exit_code}{st}\x1b]133;A{st}\x1b]133;B{st}",
+        st = OSC_ST,
+    )
+    .into_bytes()
+}
+
+#[must_use]
+pub fn progress_fixture(iterations: usize) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(iterations.saturating_mul(40));
+    for index in 0..iterations {
+        bytes.extend_from_slice(format!("\r\x1b[2Kbuilding {index}/{iterations}").as_bytes());
+    }
+    bytes.extend_from_slice(b"\r\x1b[2Kdone\r\n");
+    bytes
+}
+
+#[must_use]
+pub fn alternate_screen_fixture() -> Vec<u8> {
+    b"\x1b[?1049h\x1b[2J\x1b[Hinteractive screen\x1b[?1049l".to_vec()
+}
+
+#[must_use]
+pub fn project(bytes: &[u8]) -> ProjectionSnapshot {
+    let mut engine = ProjectionEngine::new(PaneId::new(), 20_000);
+    engine.advance(bytes);
+    engine.snapshot()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nexus_domain::{BlockStatus, InteractionMode};
+
+    #[test]
+    fn semantic_fixture_closes_block() {
+        let snapshot = project(&semantic_command("printf ok", "ok\r\n", 0));
+        assert_eq!(snapshot.blocks.len(), 1);
+        assert_eq!(snapshot.blocks[0].status, BlockStatus::Completed);
+        assert_eq!(snapshot.blocks[0].exit_code, Some(0));
+    }
+
+    #[test]
+    fn alternate_screen_returns_to_prompt_projection() {
+        let mut engine = ProjectionEngine::new(PaneId::new(), 20_000);
+        engine.submit_command("htop".to_owned());
+        engine.advance(&alternate_screen_fixture());
+        let snapshot = engine.snapshot();
+        assert_ne!(snapshot.interaction_mode, InteractionMode::AlternateScreenCapture);
+        assert!(snapshot.blocks[0].flags.used_alternate_screen);
+    }
+}
