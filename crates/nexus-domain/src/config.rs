@@ -29,6 +29,7 @@ pub struct AppConfig {
     pub security: SecurityConfig,
     pub blocks: BlockUiConfig,
     pub ergonomics: ErgonomicsConfig,
+    pub ssh: SshConfig,
 }
 
 impl Default for AppConfig {
@@ -40,6 +41,7 @@ impl Default for AppConfig {
             security: SecurityConfig::default(),
             blocks: BlockUiConfig::default(),
             ergonomics: ErgonomicsConfig::default(),
+            ssh: SshConfig::default(),
         }
     }
 }
@@ -52,6 +54,8 @@ pub struct ShellConfig {
     pub login: bool,
     pub initial_cwd: Option<PathBuf>,
     pub integration_enabled: bool,
+    pub integration_mode: ShellIntegrationMode,
+    pub integration_timeout_ms: u64,
 }
 
 impl Default for ShellConfig {
@@ -62,8 +66,22 @@ impl Default for ShellConfig {
             login: true,
             initial_cwd: None,
             integration_enabled: true,
+            integration_mode: ShellIntegrationMode::SessionWrapper,
+            integration_timeout_ms: 1_500,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShellIntegrationMode {
+    /// Inject the bundled integration only into the spawned shell process.
+    /// User rc files are not modified.
+    #[default]
+    SessionWrapper,
+    /// Use the explicit installer-managed source block in the user's rc file.
+    Persistent,
+    Disabled,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -146,7 +164,7 @@ impl Default for SecurityConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Osc52Policy {
     Deny,
@@ -340,6 +358,44 @@ impl Default for FilePickerConfig {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
+pub struct SshConfig {
+    pub enabled: bool,
+    pub openssh_path: Option<PathBuf>,
+    pub connect_timeout_ms: u64,
+    pub keepalive_interval_seconds: u64,
+    pub keepalive_count_max: u32,
+    pub control_persist_seconds: u64,
+    pub idle_disconnect_seconds: u64,
+    pub max_connections: usize,
+    pub max_transfers: usize,
+    pub max_transfers_per_host: usize,
+    pub transfer_chunk_bytes: usize,
+    pub default_remote_mode: String,
+    pub accept_new_hosts: bool,
+}
+
+impl Default for SshConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            openssh_path: None,
+            connect_timeout_ms: 20_000,
+            keepalive_interval_seconds: 30,
+            keepalive_count_max: 3,
+            control_persist_seconds: 600,
+            idle_disconnect_seconds: 600,
+            max_connections: 32,
+            max_transfers: 4,
+            max_transfers_per_host: 2,
+            transfer_chunk_bytes: 64 * 1024,
+            default_remote_mode: "classic".to_owned(),
+            accept_new_hosts: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PathHighlightingConfig {
     pub enabled: bool,
     pub safe_env_expansion: bool,
@@ -470,6 +526,16 @@ impl AppConfig {
             .clamp(1_000, 1_000_000);
         self.ergonomics.file_picker.max_depth = self.ergonomics.file_picker.max_depth.clamp(1, 100);
         self.ergonomics.git.timeout_ms = self.ergonomics.git.timeout_ms.clamp(50, 5_000);
+        self.shell.integration_timeout_ms = self.shell.integration_timeout_ms.clamp(250, 15_000);
+        self.ssh.connect_timeout_ms = self.ssh.connect_timeout_ms.clamp(1_000, 120_000);
+        self.ssh.keepalive_interval_seconds = self.ssh.keepalive_interval_seconds.clamp(5, 600);
+        self.ssh.keepalive_count_max = self.ssh.keepalive_count_max.clamp(1, 20);
+        self.ssh.control_persist_seconds = self.ssh.control_persist_seconds.clamp(30, 86_400);
+        self.ssh.idle_disconnect_seconds = self.ssh.idle_disconnect_seconds.clamp(30, 86_400);
+        self.ssh.max_connections = self.ssh.max_connections.clamp(1, 256);
+        self.ssh.max_transfers = self.ssh.max_transfers.clamp(1, 32);
+        self.ssh.max_transfers_per_host = self.ssh.max_transfers_per_host.clamp(1, 16);
+        self.ssh.transfer_chunk_bytes = self.ssh.transfer_chunk_bytes.clamp(8 * 1024, 1024 * 1024);
         Ok(self)
     }
 

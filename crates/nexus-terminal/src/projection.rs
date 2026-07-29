@@ -1,7 +1,8 @@
 use crate::{TranscriptBuffer, TranscriptLimits};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use nexus_domain::{
     BlockId, BlockRecord, BlockStatus, CommandSource, IntegrationTrust, InteractionMode, PaneId,
-    ProjectionSnapshot, SessionId, SessionStatus,
+    PaneKind, ProjectionSnapshot, RemoteCwdConfidence, SessionId, SessionStatus,
 };
 use std::{collections::BTreeSet, path::PathBuf};
 use url::Url;
@@ -44,6 +45,7 @@ impl ProjectionEngine {
         pane_id: PaneId,
         max_live_lines: usize,
         max_osc_payload_bytes: usize,
+        allow_file_links: bool,
     ) -> Self {
         Self {
             parser: Parser::new(),
@@ -55,17 +57,55 @@ impl ProjectionEngine {
                     ..TranscriptLimits::default()
                 },
                 max_osc_payload_bytes.clamp(1_024, 1_048_576),
+                allow_file_links,
             ),
         }
     }
 
     #[must_use]
     pub fn with_defaults(session_id: SessionId, pane_id: PaneId, max_live_lines: usize) -> Self {
-        Self::new(session_id, pane_id, max_live_lines, DEFAULT_OSC_LIMIT)
+        Self::new(session_id, pane_id, max_live_lines, DEFAULT_OSC_LIMIT, true)
     }
 
     pub fn advance(&mut self, bytes: &[u8]) {
         self.parser.advance(&mut self.performer, bytes);
+    }
+
+    pub fn set_pane_kind(&mut self, pane_kind: PaneKind) {
+        self.performer.snapshot.pane_kind = pane_kind;
+        self.performer.bump_generation(true);
+    }
+
+    pub fn acknowledge_clipboard_request(&mut self, request_id: u64) {
+        if self
+            .performer
+            .snapshot
+            .clipboard_request
+            .as_ref()
+            .is_some_and(|request| request.id == request_id)
+        {
+            self.performer.snapshot.clipboard_request = None;
+            self.performer.bump_generation(true);
+        }
+    }
+
+    /// Completes startup when the shell did not emit a trusted integration
+    /// marker. The terminal remains fully usable in classic mode.
+    pub fn integration_timeout(&mut self) -> bool {
+        if !matches!(
+            self.performer.protocol_state,
+            ProtocolState::WaitingForIntegration
+        ) {
+            return false;
+        }
+        self.performer.snapshot.status = SessionStatus::Ready;
+        self.performer.snapshot.interaction_mode = InteractionMode::ClassicTerminalFallback;
+        self.performer.protocol_state = ProtocolState::AwaitingPrompt;
+        self.performer.push_diagnostic(
+            "Shell integration handshake timed out; continuing in classic terminal mode".to_owned(),
+        );
+        self.performer.bump_generation(true);
+        true
     }
 
     pub fn submit_command(&mut self, command: String, source: CommandSource) -> BlockId {
@@ -227,6 +267,7 @@ struct SemanticPerformer {
     in_command_echo: bool,
     replies: Vec<Vec<u8>>,
     max_osc_payload_bytes: usize,
+    allow_file_links: bool,
     authorized_standard_marker: Option<String>,
     critical_dirty: bool,
 }
@@ -237,6 +278,7 @@ impl SemanticPerformer {
         pane_id: PaneId,
         limits: TranscriptLimits,
         max_osc_payload_bytes: usize,
+        allow_file_links: bool,
     ) -> Self {
         Self {
             session_id,
@@ -251,6 +293,7 @@ impl SemanticPerformer {
             in_command_echo: false,
             replies: Vec::new(),
             max_osc_payload_bytes,
+            allow_file_links,
             authorized_standard_marker: None,
             critical_dirty: true,
         }
@@ -312,6 +355,7 @@ impl SemanticPerformer {
             "133" => self.handle_osc_133(params),
             "633" => self.handle_osc_633(params),
             "7" => self.handle_osc_7(params),
+            "8" => self.handle_osc_8(params),
             "0" | "1" | "2" => {
                 if let Some(value) = params
                     .get(1)
@@ -321,12 +365,7 @@ impl SemanticPerformer {
                     self.bump_generation(true);
                 }
             }
-            "52" => {
-                self.push_diagnostic(
-                    "OSC 52 clipboard request requires UI policy approval".to_owned(),
-                );
-                self.bump_generation(false);
-            }
+            "52" => self.handle_osc_52(params),
             _ => {}
         }
     }
@@ -441,8 +480,18 @@ impl SemanticPerformer {
             }
             self.authorized_standard_marker = None;
         } else {
+            // Third-party OSC 133 may provide visual marks, but it cannot grant
+            // native-editor authority. This is especially important for SSH,
+            // tmux and nested shells where the byte stream is untrusted.
             self.snapshot.shell_integration.detected = true;
             self.snapshot.shell_integration.trust = IntegrationTrust::ThirdPartyOsc133;
+            self.snapshot.status = SessionStatus::Ready;
+            self.snapshot.interaction_mode = InteractionMode::ClassicTerminalFallback;
+            self.push_diagnostic(format!(
+                "Observed advisory OSC 133 {marker}; native prompt remains disabled until a matching Nexus session marker is received"
+            ));
+            self.bump_generation(false);
+            return;
         }
         self.snapshot.status = SessionStatus::Ready;
 
@@ -543,6 +592,68 @@ impl SemanticPerformer {
         self.push_diagnostic(message.to_owned());
     }
 
+    fn handle_osc_52(&mut self, params: &[&[u8]]) {
+        let selection = params
+            .get(1)
+            .and_then(|value| std::str::from_utf8(value).ok())
+            .unwrap_or("c")
+            .chars()
+            .take(16)
+            .collect::<String>();
+        let Some(encoded) = params
+            .get(2)
+            .and_then(|value| std::str::from_utf8(value).ok())
+        else {
+            self.push_diagnostic("Rejected malformed OSC 52 request".to_owned());
+            return;
+        };
+        if encoded == "?" {
+            self.push_diagnostic("OSC 52 clipboard reads are not supported".to_owned());
+            return;
+        }
+        let Ok(decoded) = BASE64.decode(encoded.as_bytes()) else {
+            self.push_diagnostic("Rejected invalid OSC 52 base64 payload".to_owned());
+            return;
+        };
+        if decoded.len() > self.max_osc_payload_bytes {
+            self.push_diagnostic("Rejected oversized OSC 52 clipboard payload".to_owned());
+            return;
+        }
+        let Ok(text) = String::from_utf8(decoded) else {
+            self.push_diagnostic("Rejected non-UTF-8 OSC 52 clipboard payload".to_owned());
+            return;
+        };
+        let id = self.snapshot.generation.wrapping_add(1);
+        self.snapshot.clipboard_request = Some(nexus_domain::ClipboardRequest {
+            id,
+            selection,
+            text,
+        });
+        self.bump_generation(true);
+    }
+
+    fn handle_osc_8(&mut self, params: &[&[u8]]) {
+        let uri = params
+            .get(2)
+            .and_then(|value| std::str::from_utf8(value).ok())
+            .unwrap_or_default();
+        if uri.is_empty() {
+            self.output_buffer().set_hyperlink(None);
+            return;
+        }
+        let accepted = Url::parse(uri).ok().is_some_and(|url| {
+            matches!(url.scheme(), "http" | "https" | "mailto")
+                || (url.scheme() == "file" && self.allow_file_links)
+        });
+        if accepted {
+            self.output_buffer()
+                .set_hyperlink(Some(uri.chars().take(2_048).collect()));
+        } else {
+            self.push_diagnostic("Rejected unsupported OSC 8 hyperlink".to_owned());
+        }
+        self.bump_generation(false);
+    }
+
     fn handle_osc_7(&mut self, params: &[&[u8]]) {
         let Some(raw) = params
             .get(1)
@@ -557,6 +668,18 @@ impl SemanticPerformer {
         };
         self.snapshot.cwd = Some(path.clone());
         self.snapshot.cwd_is_remote = remote;
+        self.snapshot.remote_cwd_confidence = if remote {
+            if matches!(
+                self.snapshot.shell_integration.trust,
+                IntegrationTrust::NexusVerified
+            ) {
+                RemoteCwdConfidence::VerifiedByNexusIntegration
+            } else {
+                RemoteCwdConfidence::Osc7Advisory
+            }
+        } else {
+            RemoteCwdConfidence::Unknown
+        };
         if let Some(block) = self.current_block_mut() {
             block.cwd_after = Some(path);
             block.flags.remote_context = remote;
@@ -754,6 +877,19 @@ mod tests {
         format!("\x1b]{value}\x1b\\").into_bytes()
     }
 
+    fn trusted_marker(engine: &ProjectionEngine, marker: &str) -> Vec<u8> {
+        osc(&format!(
+            "633;Nexus;session={};version=2;shell=zsh;event={marker};caps=osc133,osc7,catalog",
+            engine.performer.session_id
+        ))
+    }
+
+    fn advance_trusted_marker(engine: &mut ProjectionEngine, marker: &str) {
+        let private = trusted_marker(engine, marker);
+        engine.advance(&private);
+        engine.advance(&osc(&format!("133;{marker}")));
+    }
+
     fn engine() -> ProjectionEngine {
         ProjectionEngine::with_defaults(SessionId::new(), PaneId::new(), 100)
     }
@@ -761,11 +897,13 @@ mod tests {
     #[test]
     fn semantic_markers_create_and_finish_block() {
         let mut engine = engine();
-        engine.advance(&osc("133;A"));
-        engine.advance(&osc("133;B"));
+        advance_trusted_marker(&mut engine, "A");
+        advance_trusted_marker(&mut engine, "B");
         engine.submit_command("printf hello".to_owned(), CommandSource::Typed);
-        engine.advance(&osc("133;C"));
+        advance_trusted_marker(&mut engine, "C");
         engine.advance(b"hello\r\n");
+        let private_done = trusted_marker(&engine, "D");
+        engine.advance(&private_done);
         engine.advance(&osc("133;D;0"));
         let snapshot = engine.snapshot();
         assert!(snapshot.shell_integration_detected());
@@ -809,6 +947,22 @@ mod tests {
             );
             assert!(snapshot.blocks[0].flags.used_alternate_screen);
         }
+    }
+
+    #[test]
+    fn third_party_osc133_is_advisory_and_does_not_enable_native_input() {
+        let mut engine = engine();
+        engine.advance(&osc("133;A"));
+        engine.advance(&osc("133;B"));
+        let snapshot = engine.snapshot();
+        assert_eq!(
+            snapshot.interaction_mode,
+            InteractionMode::ClassicTerminalFallback
+        );
+        assert_eq!(
+            snapshot.shell_integration.trust,
+            IntegrationTrust::ThirdPartyOsc133
+        );
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use crate::{ChannelReader, ChannelWriter, ShellProfile};
+use crate::{ChannelReader, ChannelWriter, SessionCommand, ShellProfile};
 use nexus_domain::{
     AppConfig, BlockId, CommandSource, PaneId, ProjectionSnapshot, SessionId, TerminalDimensions,
 };
@@ -11,6 +11,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use tempfile::TempDir;
 use thiserror::Error;
 
 const PTY_CHUNK_SIZE: usize = 32 * 1024;
@@ -32,6 +33,8 @@ pub enum SessionEvent {
 
 #[derive(Debug, Error)]
 pub enum SessionSpawnError {
+    #[error("failed to resolve session profile: {0}")]
+    ResolveProfile(#[source] anyhow::Error),
     #[error("failed to create PTY: {0}")]
     OpenPty(#[source] anyhow::Error),
     #[error("failed to spawn shell: {0}")]
@@ -80,6 +83,7 @@ struct SessionControl {
     core_tx: flume::Sender<CoreCommand>,
     writer_tx: flume::Sender<Vec<u8>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+    _bootstrap_guard: Option<Arc<TempDir>>,
 }
 
 impl Drop for SessionControl {
@@ -91,7 +95,7 @@ impl Drop for SessionControl {
 
 impl SessionHandle {
     pub fn submit(&self, command: String) -> io::Result<BlockId> {
-        validate_command(&command)?;
+        let command = prepare_command(command)?;
         let (ack_tx, ack_rx) = flume::bounded(1);
         self.inner
             .core_tx
@@ -123,7 +127,7 @@ impl SessionHandle {
         command: String,
         source: CommandSource,
     ) -> io::Result<()> {
-        validate_command(&command)?;
+        let command = prepare_command(command)?;
         self.inner
             .core_tx
             .try_send(CoreCommand::QueueSubmit { command, source })
@@ -189,6 +193,13 @@ impl SessionHandle {
             })
     }
 
+    pub fn acknowledge_clipboard_request(&self, request_id: u64) {
+        let _ = self
+            .inner
+            .core_tx
+            .try_send(CoreCommand::AcknowledgeClipboard(request_id));
+    }
+
     pub fn terminate(&self) -> io::Result<()> {
         self.inner.killer.lock().kill()
     }
@@ -231,9 +242,28 @@ pub struct SessionManager;
 impl SessionManager {
     pub fn spawn(config: &AppConfig) -> Result<SessionIo, SessionSpawnError> {
         let session_id = SessionId::new();
+        let profile = ShellProfile::resolve(&config.shell, session_id, &config.terminal.term)
+            .map_err(SessionSpawnError::ResolveProfile)?
+            .into_command();
+        Self::spawn_resolved(config, session_id, profile)
+    }
+
+    pub fn spawn_command(
+        config: &AppConfig,
+        mut command: SessionCommand,
+    ) -> Result<SessionIo, SessionSpawnError> {
+        let session_id = SessionId::new();
+        command.bind_runtime(session_id, &config.terminal.term);
+        Self::spawn_resolved(config, session_id, command)
+    }
+
+    fn spawn_resolved(
+        config: &AppConfig,
+        session_id: SessionId,
+        profile: SessionCommand,
+    ) -> Result<SessionIo, SessionSpawnError> {
         let pane_id = PaneId::new();
         let dimensions = TerminalDimensions::default();
-        let profile = ShellProfile::resolve(&config.shell, session_id, &config.terminal.term);
         let system = native_pty_system();
         let pair = system
             .openpty(PtySize {
@@ -250,7 +280,7 @@ impl SessionManager {
         drop(pair.slave);
         let killer = child.clone_killer();
         let process_id = child.process_id();
-        tracing::info!(?process_id, %session_id, "spawned shell session");
+        tracing::info!(?process_id, %session_id, pane_kind = ?profile.pane_kind, "spawned terminal session");
 
         let mut pty_reader = pair
             .master
@@ -283,8 +313,11 @@ impl SessionManager {
         spawn_projection_worker(
             session_id,
             pane_id,
+            profile.pane_kind.clone(),
+            profile.integration_timeout,
             config.blocks.max_live_lines,
             config.security.max_osc_payload_bytes,
+            config.security.allow_file_links,
             projection_rx,
             core_rx,
             snapshot_tx,
@@ -300,6 +333,7 @@ impl SessionManager {
             core_tx,
             writer_tx: writer_tx.clone(),
             killer: Mutex::new(killer),
+            _bootstrap_guard: profile.bootstrap_guard(),
         });
         Ok(SessionIo {
             session_id,
@@ -337,6 +371,7 @@ enum CoreCommand {
     InterruptActive,
     ClearVisualHistory,
     RemoveBlock(BlockId),
+    AcknowledgeClipboard(u64),
     ChildExited(Option<i32>),
     PublishSnapshot,
     Shutdown,
@@ -430,8 +465,11 @@ fn spawn_snapshot_tick() -> flume::Receiver<()> {
 fn spawn_projection_worker(
     session_id: SessionId,
     pane_id: PaneId,
+    pane_kind: nexus_domain::PaneKind,
+    integration_timeout: Duration,
     max_live_lines: usize,
     max_osc_payload_bytes: usize,
+    allow_file_links: bool,
     bytes_rx: flume::Receiver<Vec<u8>>,
     core_rx: flume::Receiver<CoreCommand>,
     snapshot_tx: flume::Sender<ProjectionSnapshot>,
@@ -447,8 +485,12 @@ fn spawn_projection_worker(
                 pane_id,
                 max_live_lines,
                 max_osc_payload_bytes,
+                allow_file_links,
             );
+            engine.set_pane_kind(pane_kind);
             let tick_rx = spawn_snapshot_tick();
+            let started_at = Instant::now();
+            let mut integration_timed_out = false;
             let mut snapshot_dirty = false;
             let mut pending_unconfirmed: Option<(BlockId, Instant)> = None;
             publish_latest(&snapshot_tx, &snapshot_drain, engine.snapshot());
@@ -472,6 +514,10 @@ fn spawn_projection_worker(
                     }
                     WorkerMessage::Bytes(Err(_)) => break,
                     WorkerMessage::SnapshotTick(Ok(())) => {
+                        if !integration_timed_out && started_at.elapsed() >= integration_timeout {
+                            integration_timed_out = true;
+                            snapshot_dirty |= engine.integration_timeout();
+                        }
                         if let Some((block_id, submitted_at)) = pending_unconfirmed
                             && submitted_at.elapsed() >= SUBMIT_CONFIRMATION_TIMEOUT
                         {
@@ -541,6 +587,11 @@ fn spawn_projection_worker(
                     }
                     WorkerMessage::Command(Ok(CoreCommand::RemoveBlock(block_id))) => {
                         engine.remove_block(block_id);
+                        publish_latest(&snapshot_tx, &snapshot_drain, engine.snapshot());
+                        snapshot_dirty = false;
+                    }
+                    WorkerMessage::Command(Ok(CoreCommand::AcknowledgeClipboard(request_id))) => {
+                        engine.acknowledge_clipboard_request(request_id);
                         publish_latest(&snapshot_tx, &snapshot_drain, engine.snapshot());
                         snapshot_dirty = false;
                     }
@@ -623,7 +674,7 @@ fn publish_latest(
     }
 }
 
-fn validate_command(command: &str) -> io::Result<()> {
+fn prepare_command(command: String) -> io::Result<String> {
     if command.as_bytes().contains(&0) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -636,7 +687,26 @@ fn validate_command(command: &str) -> io::Result<()> {
             format!("command exceeds the {MAX_COMMAND_BYTES} byte limit"),
         ));
     }
-    Ok(())
+
+    // The native editor may receive CRLF from clipboard/file sources. The PTY
+    // submit contract is UTF-8 with LF inside the command and one final CR.
+    let bytes = command.as_bytes();
+    if !bytes.contains(&b'\r') {
+        return Ok(command);
+    }
+    let mut normalized = String::with_capacity(command.len());
+    let mut chars = command.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            normalized.push('\n');
+        } else {
+            normalized.push(ch);
+        }
+    }
+    Ok(normalized)
 }
 
 fn encode_command(command: &str, bracketed_paste: bool) -> Vec<u8> {
@@ -655,6 +725,14 @@ fn encode_command(command: &str, bracketed_paste: bool) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalizes_crlf_before_submission() {
+        assert_eq!(
+            prepare_command("echo one\r\necho two\r".to_owned()).unwrap(),
+            "echo one\necho two\n"
+        );
+    }
 
     #[test]
     fn enter_is_carriage_return() {

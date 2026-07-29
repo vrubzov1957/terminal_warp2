@@ -1,0 +1,31 @@
+[package]
+name = "nexus-ssh"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+nexus-domain = { path = "../nexus-domain" }
+nexus-session = { path = "../nexus-session" }
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+time.workspace = true
+directories.workspace = true
+rusqlite.workspace = true
+flume.workspace = true
+parking_lot.workspace = true
+tempfile.workspace = true
+tracing.workspace = true
+sha2.workspace = true
+zeroize.workspace = true
+keyring.workspace = true
+
+[dev-dependencies]
+pretty_assertions.workspace = true
+
+[lints]
+workspace = true

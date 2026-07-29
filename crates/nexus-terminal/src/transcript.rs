@@ -29,6 +29,7 @@ pub struct TranscriptBuffer {
     cursor_col: usize,
     saved_cursor: Option<(usize, usize)>,
     style: TextStyle,
+    hyperlink: Option<String>,
     limits: TranscriptLimits,
     truncated_before: bool,
     suppress_output: bool,
@@ -38,6 +39,7 @@ pub struct TranscriptBuffer {
 struct Cell {
     ch: char,
     style: TextStyle,
+    hyperlink: Option<String>,
 }
 
 impl TranscriptBuffer {
@@ -49,6 +51,7 @@ impl TranscriptBuffer {
             cursor_col: 0,
             saved_cursor: None,
             style: TextStyle::default(),
+            hyperlink: None,
             limits,
             truncated_before: false,
             suppress_output: false,
@@ -84,11 +87,13 @@ impl TranscriptBuffer {
             line.push(Cell {
                 ch: ' ',
                 style: TextStyle::default(),
+                hyperlink: None,
             });
         }
         let cell = Cell {
             ch,
             style: self.style,
+            hyperlink: self.hyperlink.clone(),
         };
         if self.cursor_col < line.len() {
             line[self.cursor_col] = cell;
@@ -170,6 +175,7 @@ impl TranscriptBuffer {
                     *cell = Cell {
                         ch: ' ',
                         style: TextStyle::default(),
+                        hyperlink: None,
                     };
                 }
             }
@@ -212,6 +218,10 @@ impl TranscriptBuffer {
 
     pub fn reset_style(&mut self) {
         self.style = TextStyle::default();
+    }
+
+    pub fn set_hyperlink(&mut self, hyperlink: Option<String>) {
+        self.hyperlink = hyperlink;
     }
 
     pub fn apply_sgr(&mut self, params: &[u16]) {
@@ -279,7 +289,7 @@ impl TranscriptBuffer {
             let mut runs: Vec<StyledRun> = Vec::new();
             for cell in cells {
                 if let Some(last) = runs.last_mut() {
-                    if last.style == cell.style {
+                    if last.style == cell.style && last.hyperlink == cell.hyperlink {
                         last.text.push(cell.ch);
                         continue;
                     }
@@ -287,6 +297,7 @@ impl TranscriptBuffer {
                 runs.push(StyledRun {
                     text: cell.ch.to_string(),
                     style: cell.style,
+                    hyperlink: cell.hyperlink.clone(),
                 });
             }
             while runs

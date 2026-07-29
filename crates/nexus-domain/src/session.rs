@@ -12,6 +12,41 @@ pub enum InteractionMode {
     AlternateScreenCapture,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum PaneKind {
+    LocalShell,
+    Ssh {
+        host_id: String,
+        connection_id: String,
+        remote_mode: RemoteInteractionMode,
+    },
+}
+
+impl Default for PaneKind {
+    fn default() -> Self {
+        Self::LocalShell
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteInteractionMode {
+    #[default]
+    Classic,
+    Enhanced,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteCwdConfidence {
+    VerifiedByNexusIntegration,
+    Osc7Advisory,
+    SftpBrowserDirectory,
+    #[default]
+    Unknown,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionStatus {
@@ -88,13 +123,22 @@ pub struct TerminalModes {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ClipboardRequest {
+    pub id: u64,
+    pub selection: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProjectionSnapshot {
     pub generation: u64,
     pub pane_id: PaneId,
+    pub pane_kind: PaneKind,
     pub status: SessionStatus,
     pub interaction_mode: InteractionMode,
     pub cwd: Option<PathBuf>,
     pub cwd_is_remote: bool,
+    pub remote_cwd_confidence: RemoteCwdConfidence,
     pub title: Option<String>,
     pub active_block: Option<BlockId>,
     pub blocks: Vec<crate::BlockRecord>,
@@ -103,6 +147,7 @@ pub struct ProjectionSnapshot {
     pub shell_integration: ShellIntegrationInfo,
     pub shell_catalog: crate::ShellCatalog,
     pub diagnostics: Vec<String>,
+    pub clipboard_request: Option<ClipboardRequest>,
     pub visual_epoch: u64,
 }
 
@@ -112,10 +157,12 @@ impl ProjectionSnapshot {
         Self {
             generation: 0,
             pane_id,
+            pane_kind: PaneKind::LocalShell,
             status: SessionStatus::Starting,
             interaction_mode: InteractionMode::ClassicTerminalFallback,
             cwd: None,
             cwd_is_remote: false,
+            remote_cwd_confidence: RemoteCwdConfidence::Unknown,
             title: None,
             active_block: None,
             blocks: Vec::new(),
@@ -124,6 +171,7 @@ impl ProjectionSnapshot {
             shell_integration: ShellIntegrationInfo::default(),
             shell_catalog: crate::ShellCatalog::default(),
             diagnostics: Vec::new(),
+            clipboard_request: None,
             visual_epoch: 0,
         }
     }

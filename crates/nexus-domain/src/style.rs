@@ -39,6 +39,7 @@ pub struct TextStyle {
 pub struct StyledRun {
     pub text: String,
     pub style: TextStyle,
+    pub hyperlink: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]

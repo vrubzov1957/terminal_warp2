@@ -3,6 +3,7 @@ members = [
   "crates/nexus-app",
   "crates/nexus-domain",
   "crates/nexus-session",
+  "crates/nexus-ssh",
   "crates/nexus-terminal",
   "crates/nexus-ui",
   "crates/nexus-ergonomics",
@@ -56,6 +57,10 @@ percent-encoding = "2.3.2"
 url = "2.5.7"
 wait-timeout = "0.2.1"
 once_cell = "1.21.3"
+base64 = "0.22.1"
+sha2 = "0.10.9"
+zeroize = { version = "1.9.0", features = ["derive"] }
+keyring = { version = "3.6.3", features = ["apple-native"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

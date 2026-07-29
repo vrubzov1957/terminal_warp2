@@ -4,6 +4,8 @@ args = []
 login = true
 # initial_cwd = "/Users/me/Developer"
 integration_enabled = true
+integration_mode = "session_wrapper"
+integration_timeout_ms = 1500
 
 [terminal]
 font_family = "SF Mono"
@@ -101,3 +103,19 @@ show_context_chip = true
 show_dirty_counts = true
 show_ahead_behind = false
 timeout_ms = 300
+
+
+[ssh]
+enabled = true
+# openssh_path = "/usr/bin/ssh"
+connect_timeout_ms = 20000
+keepalive_interval_seconds = 30
+keepalive_count_max = 3
+control_persist_seconds = 600
+idle_disconnect_seconds = 600
+max_connections = 32
+max_transfers = 4
+max_transfers_per_host = 2
+transfer_chunk_bytes = 65536
+default_remote_mode = "classic"
+accept_new_hosts = false

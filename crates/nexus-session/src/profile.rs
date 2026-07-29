@@ -1,18 +1,108 @@
-use nexus_domain::{SessionId, ShellConfig};
+use crate::bootstrap;
+use nexus_domain::{PaneKind, SessionId, ShellConfig};
 use portable_pty::CommandBuilder;
-use std::{env, ffi::OsString, path::PathBuf};
+use std::{env, ffi::OsString, path::PathBuf, sync::Arc, time::Duration};
+use tempfile::TempDir;
 
 #[derive(Clone, Debug)]
-pub struct ShellProfile {
+pub struct SessionCommand {
     pub executable: PathBuf,
     pub args: Vec<OsString>,
     pub cwd: PathBuf,
     pub environment: Vec<(OsString, OsString)>,
+    pub pane_kind: PaneKind,
+    pub integration_timeout: Duration,
+    bootstrap_guard: Option<Arc<TempDir>>,
+}
+
+impl SessionCommand {
+    pub const SESSION_ID_PLACEHOLDER: &'static str = "__NEXUS_SESSION_ID__";
+
+    #[must_use]
+    pub fn external(
+        executable: impl Into<PathBuf>,
+        args: impl IntoIterator<Item = OsString>,
+        cwd: impl Into<PathBuf>,
+        pane_kind: PaneKind,
+    ) -> Self {
+        Self {
+            executable: executable.into(),
+            args: args.into_iter().collect(),
+            cwd: cwd.into(),
+            environment: Vec::new(),
+            pane_kind,
+            integration_timeout: Duration::from_millis(1_500),
+            bootstrap_guard: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_environment(
+        mut self,
+        environment: impl IntoIterator<Item = (OsString, OsString)>,
+    ) -> Self {
+        self.environment.extend(environment);
+        self
+    }
+
+    #[must_use]
+    pub fn with_integration_timeout(mut self, timeout: Duration) -> Self {
+        self.integration_timeout = timeout;
+        self
+    }
+
+    pub(crate) fn bind_runtime(&mut self, session_id: SessionId, term: &str) {
+        let session_id = session_id.to_string();
+        for argument in &mut self.args {
+            let Some(value) = argument.to_str() else {
+                continue;
+            };
+            if value.contains(Self::SESSION_ID_PLACEHOLDER) {
+                *argument =
+                    OsString::from(value.replace(Self::SESSION_ID_PLACEHOLDER, &session_id));
+            }
+        }
+        self.environment.extend([
+            (
+                OsString::from("NEXUS_SESSION_ID"),
+                OsString::from(session_id),
+            ),
+            (OsString::from("TERM"), OsString::from(term)),
+            (OsString::from("COLORTERM"), OsString::from("truecolor")),
+            (
+                OsString::from("TERM_PROGRAM"),
+                OsString::from("NexusTerminal"),
+            ),
+        ]);
+    }
+
+    #[must_use]
+    pub fn command(&self) -> CommandBuilder {
+        let mut command = CommandBuilder::new(&self.executable);
+        command.args(&self.args);
+        command.cwd(&self.cwd);
+        for (key, value) in &self.environment {
+            command.env(key, value);
+        }
+        command
+    }
+
+    pub(crate) fn bootstrap_guard(&self) -> Option<Arc<TempDir>> {
+        self.bootstrap_guard.clone()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ShellProfile {
+    command: SessionCommand,
 }
 
 impl ShellProfile {
-    #[must_use]
-    pub fn resolve(config: &ShellConfig, session_id: SessionId, term: &str) -> Self {
+    pub fn resolve(
+        config: &ShellConfig,
+        session_id: SessionId,
+        term: &str,
+    ) -> anyhow::Result<Self> {
         let executable = config
             .executable
             .clone()
@@ -22,8 +112,14 @@ impl ShellProfile {
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or_default();
-        let mut args: Vec<OsString> = config.args.iter().map(OsString::from).collect();
-        if config.login && args.is_empty() && matches!(shell_name, "zsh" | "bash") {
+        let configured_args: Vec<OsString> = config.args.iter().map(OsString::from).collect();
+        let bootstrap = bootstrap::prepare(&executable, config, configured_args)?;
+        let mut args = bootstrap.args;
+        if bootstrap.guard.is_none()
+            && config.login
+            && args.is_empty()
+            && matches!(shell_name, "zsh" | "bash")
+        {
             args.push(OsString::from("-l"));
         }
         let cwd = config
@@ -58,22 +154,22 @@ impl ShellProfile {
                 OsString::from("1"),
             ));
         }
-        Self {
-            executable,
-            args,
-            cwd,
-            environment,
-        }
+        environment.extend(bootstrap.environment);
+        Ok(Self {
+            command: SessionCommand {
+                executable,
+                args,
+                cwd,
+                environment,
+                pane_kind: PaneKind::LocalShell,
+                integration_timeout: Duration::from_millis(config.integration_timeout_ms),
+                bootstrap_guard: bootstrap.guard,
+            },
+        })
     }
 
     #[must_use]
-    pub fn command(&self) -> CommandBuilder {
-        let mut command = CommandBuilder::new(&self.executable);
-        command.args(&self.args);
-        command.cwd(&self.cwd);
-        for (key, value) in &self.environment {
-            command.env(key, value);
-        }
-        command
+    pub fn into_command(self) -> SessionCommand {
+        self.command
     }
 }
