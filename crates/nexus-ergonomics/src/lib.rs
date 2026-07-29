@@ -482,15 +482,15 @@ impl ErgonomicsController {
         {
             return None;
         }
-        let suffix = &entry.command[snapshot.text.len()..];
-        if suffix.len() > max_suggestion_bytes || suffix.chars().any(char::is_control) {
+        let suffix_text = entry.command[snapshot.text.len()..].to_owned();
+        if suffix_text.len() > max_suggestion_bytes || suffix_text.chars().any(char::is_control) {
             return None;
         }
         Some(Suggestion {
             generation: snapshot.generation,
             replacement: ByteRange::new(0, snapshot.text.len()),
-            full_text: Arc::from(entry.command),
-            suffix: Arc::from(suffix),
+            full_text: Arc::from(entry.command.as_str()),
+            suffix: Arc::from(suffix_text.as_str()),
             source: CompletionSource::History,
         })
     }
@@ -713,7 +713,7 @@ fn catalog_candidates(
 }
 
 fn environment_candidates(
-    request: &CompletionRequest,
+    _request: &CompletionRequest,
     token: &TokenContext,
 ) -> Vec<CompletionCandidate> {
     if !(token.query.starts_with('$') || token.query.starts_with("${")) {

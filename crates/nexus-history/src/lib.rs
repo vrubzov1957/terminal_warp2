@@ -4,9 +4,9 @@
 use directories::ProjectDirs;
 use flume::{Receiver, Sender};
 use nexus_domain::{BlockId, CommandSource, HistoryConfig, HistoryEntryId, ProfileId, SessionId};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 use regex::Regex;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashSet, VecDeque},

@@ -4,8 +4,8 @@ use crate::{
     theme::{Palette, domain_color, terminal_palette},
 };
 use gpui::{
-    ClipboardItem, Context, Edges, Entity, EntityInputHandler, IntoElement, Render, Role, Task,
-    Window, div, prelude::*, px,
+    AnyElement, ClipboardItem, Context, Edges, Entity, EntityInputHandler, IntoElement, Render,
+    Task, Window, div, prelude::*, px,
 };
 use gpui_component::input::{Input, InputEvent, InputState, Position};
 use gpui_terminal::{TerminalConfig as GpuiTerminalConfig, TerminalView};
@@ -104,6 +104,22 @@ pub struct PaneView {
     paste_suppressed_until: Option<Instant>,
     history_incognito: bool,
     _tasks: Vec<Task<()>>,
+}
+
+impl std::fmt::Debug for PaneView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PaneView")
+            .field("session_id", &self.session_id)
+            .field("status", &self.snapshot.status)
+            .field("interaction_mode", &self.snapshot.interaction_mode)
+            .field("block_count", &self.snapshot.blocks.len())
+            .field("has_session", &self.session.is_some())
+            .field("has_terminal", &self.terminal.is_some())
+            .field("overlay_open", &self.overlay.is_some())
+            .field("force_classic", &self.force_classic)
+            .field("unread_output", &self.unread_output)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PaneView {
@@ -1379,6 +1395,14 @@ impl PaneView {
             .as_ref()
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "~".to_owned());
+        let rendered_blocks: Vec<AnyElement> = blocks
+            .iter()
+            .enumerate()
+            .map(|(index, block)| {
+                self.render_block(index, block, window, cx)
+                    .into_any_element()
+            })
+            .collect();
         div()
             .flex()
             .flex_col()
@@ -1406,9 +1430,7 @@ impl PaneView {
                     .children(startup_lines.iter().enumerate().map(|(index, line)| {
                         render_output_line(("startup-line", index), line, Palette::muted(), None)
                     }))
-                    .children(blocks.iter().enumerate().map(|(index, block)| {
-                        self.render_block(index, block, window, cx)
-                    })),
+                    .children(rendered_blocks),
             )
             .child(self.render_composer(cwd, window, cx))
             .when_some(self.overlay.as_ref(), |this, _| {
@@ -1849,7 +1871,7 @@ impl PaneView {
 
     fn render_overlay(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(overlay) = self.overlay.as_ref() else {
-            return div();
+            return div().id("empty-overlay");
         };
         let rows = overlay
             .picker
@@ -1878,7 +1900,6 @@ impl PaneView {
         };
         div()
             .id("native-picker-overlay")
-            .role(Role::ListBox)
             .absolute()
             .left(px(80.0))
             .right(px(80.0))
@@ -1943,13 +1964,13 @@ impl PaneView {
                     .flex_col()
                     .mt_2()
                     .max_h(px(330.0))
+                    .id("overlay-scroll")
                     .overflow_y_scroll()
                     .children(rows.into_iter().enumerate().map(|(index, row)| {
                         let id = row.item.id.clone();
                         let is_selected = selected.as_ref() == Some(&id);
                         div()
                             .id(("overlay-row", index))
-                            .role(Role::ListBoxOption)
                             .flex()
                             .items_center()
                             .justify_between()
@@ -2198,7 +2219,14 @@ fn set_input_value(
         .unwrap_or_default()
         .chars()
         .count();
-    input.set_cursor_position(Position { line, character }, window, cx);
+    input.set_cursor_position(
+        Position {
+            line: line as u32,
+            character: character as u32,
+        },
+        window,
+        cx,
+    );
 }
 
 fn apply_range(buffer: &str, range: ByteRange, replacement: &str) -> Option<String> {
@@ -2223,7 +2251,6 @@ fn action_button(
 ) -> impl IntoElement {
     div()
         .id(id)
-        .role(Role::Button)
         .cursor_pointer()
         .rounded_md()
         .px_2()

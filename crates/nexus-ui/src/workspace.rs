@@ -1,6 +1,7 @@
 use crate::{PaneView, actions::*, services::AppServices, theme::Palette};
 use gpui::{
-    Context, Entity, IntoElement, Render, Role, Window, WindowControlArea, div, prelude::*, px,
+    Context, Entity, IntoElement, Render, SharedString, Window, WindowControlArea, div, prelude::*,
+    px,
 };
 use gpui_component::input::{Input, InputState};
 use nexus_domain::{AppConfig, SessionStatus, TabId};
@@ -39,6 +40,24 @@ pub struct WorkspaceView {
     pending_integration_plan: Option<IntegrationPlan>,
     history_clear_pending: bool,
     close_confirmation: Option<usize>,
+}
+
+impl std::fmt::Debug for WorkspaceView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkspaceView")
+            .field("tab_count", &self.tabs.len())
+            .field("active_tab", &self.active_tab)
+            .field("recently_closed_count", &self.recently_closed.len())
+            .field("screen", &self.screen)
+            .field("menu_open", &self.menu_open)
+            .field(
+                "integration_plan_pending",
+                &self.pending_integration_plan.is_some(),
+            )
+            .field("history_clear_pending", &self.history_clear_pending)
+            .field("close_confirmation", &self.close_confirmation)
+            .finish_non_exhaustive()
+    }
 }
 
 impl WorkspaceView {
@@ -419,10 +438,9 @@ impl WorkspaceView {
         let active_tab = self.active_tab;
         div()
             .id("workspace-tab-list")
-            .role(Role::TabList)
             .relative()
             .flex()
-            .items_stretch()
+            .items_center()
             .h(px(42.0))
             .bg(Palette::surface_muted())
             .border_b_1()
@@ -471,8 +489,7 @@ impl WorkspaceView {
                     }
                 };
                 div()
-                    .id(tab.id.to_string())
-                    .role(Role::Tab)
+                    .id(SharedString::from(tab.id.to_string()))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -538,7 +555,6 @@ impl WorkspaceView {
             .child(
                 div()
                     .id("new-tab")
-                    .role(Role::Button)
                     .flex()
                     .items_center()
                     .justify_center()
@@ -559,7 +575,6 @@ impl WorkspaceView {
             .child(
                 div()
                     .id("workspace-menu")
-                    .role(Role::Button)
                     .flex()
                     .items_center()
                     .justify_center()
@@ -886,7 +901,7 @@ impl WorkspaceView {
                                     .child(
                                         div()
                                             .id("install-integration")
-                                            .inline_flex()
+                                            .flex()
                                             .rounded_md()
                                             .bg(Palette::accent())
                                             .px_4()
@@ -907,7 +922,7 @@ impl WorkspaceView {
                                         this.child(
                                             div()
                                                 .id("cancel-integration")
-                                                .inline_flex()
+                                                .flex()
                                                 .rounded_md()
                                                 .border_1()
                                                 .border_color(Palette::border())
@@ -925,7 +940,7 @@ impl WorkspaceView {
                                     .child(
                                         div()
                                             .id("uninstall-integration")
-                                            .inline_flex()
+                                            .flex()
                                             .rounded_md()
                                             .border_1()
                                             .border_color(Palette::border())
@@ -1075,7 +1090,6 @@ fn menu_item(
 ) -> impl IntoElement {
     div()
         .id(id)
-        .role(Role::Button)
         .rounded_md()
         .px_3()
         .py_2()
@@ -1161,7 +1175,6 @@ fn toggle_row(
         .child(
             div()
                 .id(id)
-                .role(Role::Switch)
                 .relative()
                 .w(px(42.0))
                 .h(px(22.0))
@@ -1220,7 +1233,6 @@ fn settings_action_button(
 ) -> impl IntoElement {
     div()
         .id(id)
-        .role(Role::Button)
         .rounded_md()
         .border_1()
         .border_color(if destructive {
@@ -1250,7 +1262,6 @@ fn dialog_button(
 ) -> impl IntoElement {
     div()
         .id(id)
-        .role(Role::Button)
         .rounded_md()
         .px_3()
         .py_2()

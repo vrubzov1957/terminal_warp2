@@ -4,7 +4,7 @@ use nexus_domain::{
 };
 use nexus_terminal::ProjectionEngine;
 use parking_lot::Mutex;
-use portable_pty::{ChildKiller, MasterPty, PtySize, PtySystem, native_pty_system};
+use portable_pty::{ChildKiller, MasterPty, PtySize, native_pty_system};
 use std::{
     io::{self, Read, Write},
     sync::Arc,
@@ -235,7 +235,7 @@ impl SessionManager {
         let dimensions = TerminalDimensions::default();
         let profile = ShellProfile::resolve(&config.shell, session_id, &config.terminal.term);
         let system = native_pty_system();
-        let mut pair = system
+        let pair = system
             .openpty(PtySize {
                 rows: dimensions.rows,
                 cols: dimensions.cols,
@@ -243,7 +243,7 @@ impl SessionManager {
                 pixel_height: dimensions.pixel_height,
             })
             .map_err(SessionSpawnError::OpenPty)?;
-        let mut child = pair
+        let child = pair
             .slave
             .spawn_command(profile.command())
             .map_err(SessionSpawnError::SpawnShell)?;

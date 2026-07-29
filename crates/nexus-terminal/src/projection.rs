@@ -1,7 +1,7 @@
 use crate::{TranscriptBuffer, TranscriptLimits};
 use nexus_domain::{
     BlockId, BlockRecord, BlockStatus, CommandSource, IntegrationTrust, InteractionMode, PaneId,
-    ProjectionSnapshot, SessionId, SessionStatus, TerminalModes,
+    ProjectionSnapshot, SessionId, SessionStatus,
 };
 use std::{collections::BTreeSet, path::PathBuf};
 use url::Url;
@@ -24,6 +24,17 @@ pub enum ProjectionEvent {
 pub struct ProjectionEngine {
     parser: Parser,
     performer: SemanticPerformer,
+}
+
+impl std::fmt::Debug for ProjectionEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProjectionEngine")
+            .field("session_id", &self.performer.session_id)
+            .field("status", &self.performer.snapshot.status)
+            .field("generation", &self.performer.snapshot.generation)
+            .field("blocks", &self.performer.snapshot.blocks.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl ProjectionEngine {
