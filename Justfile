@@ -41,3 +41,4 @@ icons:
 
 stress mode="lines":
     ./scripts/stress.sh {{mode}}
+

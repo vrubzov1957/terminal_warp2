@@ -110,3 +110,4 @@ if [[ -z "$(trap -p DEBUG)" ]]; then
 else
   __NEXUS_BASH_DEBUG_TRAP_CONFLICT=1
 fi
+

@@ -1,13 +1,22 @@
 use crate::{PaneView, actions::*, services::AppServices, theme::Palette};
 use gpui::{
-    Context, Entity, IntoElement, Render, SharedString, Window, WindowControlArea, div, prelude::*,
-    px,
+    Context, Entity, IntoElement, Render, SharedString, Task, Window, WindowControlArea, div,
+    prelude::*, px,
 };
 use gpui_component::input::{Input, InputState};
+use gpui_component::scroll::ScrollableElement;
 use nexus_domain::{AppConfig, SessionStatus, TabId};
 use nexus_history::HistoryClearScope;
 use nexus_session::{IntegrationInstaller, IntegrationPlan};
-use std::{collections::VecDeque, sync::Arc};
+use nexus_ssh::{
+    AuthPrompt, AuthPromptKind, ConnectionStatus, RemotePath, SshEvent, SshHost, SshHostDraft,
+    SshHostId, TransferId, TransferRequest, TransferSnapshot, session_command,
+};
+use std::{
+    collections::{HashMap, VecDeque},
+    path::PathBuf,
+    sync::Arc,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum WorkspaceScreen {
@@ -19,6 +28,7 @@ struct Tab {
     id: TabId,
     pane: Entity<PaneView>,
     pinned: bool,
+    ssh_host_id: Option<SshHostId>,
 }
 
 #[derive(Clone, Debug)]
@@ -40,6 +50,23 @@ pub struct WorkspaceView {
     pending_integration_plan: Option<IntegrationPlan>,
     history_clear_pending: bool,
     close_confirmation: Option<usize>,
+    ssh_panel_open: bool,
+    ssh_hosts: Vec<SshHost>,
+    ssh_status: HashMap<SshHostId, ConnectionStatus>,
+    ssh_filter: Entity<InputState>,
+    ssh_form_open: bool,
+    ssh_label: Entity<InputState>,
+    ssh_hostname: Entity<InputState>,
+    ssh_username: Entity<InputState>,
+    ssh_auth_prompt: Option<AuthPrompt>,
+    ssh_auth_response: Entity<InputState>,
+    ssh_remember_password: bool,
+    ssh_connecting: Option<SshHostId>,
+    transfers: HashMap<TransferId, TransferSnapshot>,
+    remote_browser_host: Option<SshHostId>,
+    remote_browser_path: Option<RemotePath>,
+    remote_entries: Vec<nexus_ssh::RemoteEntry>,
+    _tasks: Vec<Task<()>>,
 }
 
 impl std::fmt::Debug for WorkspaceView {
@@ -73,13 +100,29 @@ impl WorkspaceView {
                 .placeholder("Search settings")
                 .clean_on_escape()
         });
-        Self {
+        let ssh_filter = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Search hosts")
+                .clean_on_escape()
+        });
+        let ssh_label = cx.new(|cx| InputState::new(window, cx).placeholder("Production API"));
+        let ssh_hostname =
+            cx.new(|cx| InputState::new(window, cx).placeholder("server.example.com"));
+        let ssh_username = cx.new(|cx| InputState::new(window, cx).placeholder("deploy"));
+        let ssh_auth_response = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Authentication response")
+                .masked(true)
+                .clean_on_escape()
+        });
+        let mut view = Self {
             config,
-            services,
+            services: Arc::clone(&services),
             tabs: vec![Tab {
                 id: TabId::new(),
                 pane,
                 pinned: false,
+                ssh_host_id: None,
             }],
             active_tab: 0,
             recently_closed: VecDeque::with_capacity(20),
@@ -90,7 +133,56 @@ impl WorkspaceView {
             pending_integration_plan: None,
             history_clear_pending: false,
             close_confirmation: None,
+            ssh_panel_open: false,
+            ssh_hosts: Vec::new(),
+            ssh_status: HashMap::new(),
+            ssh_filter,
+            ssh_form_open: false,
+            ssh_label,
+            ssh_hostname,
+            ssh_username,
+            ssh_auth_prompt: None,
+            ssh_auth_response,
+            ssh_remember_password: false,
+            ssh_connecting: None,
+            transfers: HashMap::new(),
+            remote_browser_host: None,
+            remote_browser_path: None,
+            remote_entries: Vec::new(),
+            _tasks: Vec::new(),
+        };
+
+        let events = services.ssh.events();
+        let event_task = cx.spawn_in(window, async move |this, cx| {
+            while let Ok(event) = events.recv_async().await {
+                if this
+                    .update_in(cx, |this, window, cx| {
+                        this.handle_ssh_event(event, window, cx);
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        view._tasks.push(event_task);
+
+        if let Ok(hosts) = services.ssh.list_hosts() {
+            let host_task = cx.spawn_in(window, async move |this, cx| {
+                if let Ok(result) = hosts.recv_async().await {
+                    let _ = this.update_in(cx, |this, _, cx| {
+                        match result {
+                            Ok(hosts) => this.ssh_hosts = hosts,
+                            Err(error) => this.settings_notice = Some(error.to_string()),
+                        }
+                        cx.notify();
+                    });
+                }
+            });
+            view._tasks.push(host_task);
         }
+        view
     }
 
     fn create_tab(
@@ -109,6 +201,7 @@ impl WorkspaceView {
                 id: TabId::new(),
                 pane,
                 pinned,
+                ssh_host_id: None,
             },
         );
         self.active_tab = index;
@@ -116,6 +209,342 @@ impl WorkspaceView {
         self.menu_open = false;
         self.focus_active(window, cx);
         cx.notify();
+    }
+
+    fn create_ssh_tab(
+        &mut self,
+        host_id: SshHostId,
+        spec: nexus_ssh::SshTerminalSpec,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let command = session_command(&spec);
+        let pane = cx.new(|cx| {
+            PaneView::new_ssh(
+                window,
+                cx,
+                self.config.clone(),
+                Arc::clone(&self.services),
+                command,
+            )
+        });
+        self.tabs.push(Tab {
+            id: TabId::new(),
+            pane,
+            pinned: false,
+            ssh_host_id: Some(host_id),
+        });
+        self.active_tab = self.tabs.len().saturating_sub(1);
+        self.screen = WorkspaceScreen::Terminal;
+        self.ssh_connecting = None;
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    fn toggle_ssh_manager_action(
+        &mut self,
+        _: &ToggleSshManager,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ssh_panel_open = !self.ssh_panel_open;
+        self.screen = WorkspaceScreen::Terminal;
+        self.menu_open = false;
+        cx.notify();
+    }
+
+    fn connect_ssh_host(
+        &mut self,
+        host_id: SshHostId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ssh_connecting.is_some() {
+            return;
+        }
+        self.ssh_connecting = Some(host_id);
+        self.ssh_status
+            .insert(host_id, ConnectionStatus::Authenticating);
+        let receiver = match self.services.ssh.open_terminal(host_id) {
+            Ok(receiver) => receiver,
+            Err(error) => {
+                self.ssh_connecting = None;
+                self.settings_notice = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let task = cx.spawn_in(window, async move |this, cx| {
+            if let Ok(result) = receiver.recv_async().await {
+                let _ = this.update_in(cx, |this, window, cx| match result {
+                    Ok(spec) => this.create_ssh_tab(host_id, spec, window, cx),
+                    Err(error) => {
+                        this.ssh_connecting = None;
+                        this.ssh_status.insert(host_id, ConnectionStatus::Failed);
+                        this.settings_notice = Some(error.to_string());
+                        cx.notify();
+                    }
+                });
+            }
+        });
+        self._tasks.push(task);
+    }
+
+    fn save_ssh_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let label = self.ssh_label.read(cx).value().trim().to_owned();
+        let hostname = self.ssh_hostname.read(cx).value().trim().to_owned();
+        let username = self.ssh_username.read(cx).value().trim().to_owned();
+        let draft = SshHostDraft {
+            label,
+            hostname,
+            username,
+            port: 22,
+            ..SshHostDraft::default()
+        };
+        let receiver = match self.services.ssh.save_host(draft) {
+            Ok(receiver) => receiver,
+            Err(error) => {
+                self.settings_notice = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let task = cx.spawn_in(window, async move |this, cx| {
+            if let Ok(result) = receiver.recv_async().await {
+                let _ = this.update_in(cx, |this, window, cx| match result {
+                    Ok(host) => {
+                        this.ssh_form_open = false;
+                        this.ssh_hosts.retain(|item| item.id != host.id);
+                        this.ssh_hosts.push(host.clone());
+                        this.ssh_hosts
+                            .sort_by(|left, right| left.label.cmp(&right.label));
+                        clear_input(&this.ssh_label, window, cx);
+                        clear_input(&this.ssh_hostname, window, cx);
+                        clear_input(&this.ssh_username, window, cx);
+                        this.settings_notice = Some("SSH host saved locally.".to_owned());
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        this.settings_notice = Some(error.to_string());
+                        cx.notify();
+                    }
+                });
+            }
+        });
+        self._tasks.push(task);
+    }
+
+    fn import_ssh_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let path = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".ssh/config");
+        let receiver = match self.services.ssh.import_ssh_config(path) {
+            Ok(receiver) => receiver,
+            Err(error) => {
+                self.settings_notice = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let task = cx.spawn_in(window, async move |this, cx| {
+            if let Ok(result) = receiver.recv_async().await {
+                let _ = this.update_in(cx, |this, _, cx| {
+                    this.settings_notice = Some(match result {
+                        Ok(0) => "No new concrete aliases were found in ~/.ssh/config.".to_owned(),
+                        Ok(count) => format!("Imported {count} SSH config aliases."),
+                        Err(error) => error.to_string(),
+                    });
+                    cx.notify();
+                });
+            }
+        });
+        self._tasks.push(task);
+    }
+
+    fn answer_ssh_prompt(&mut self, accepted: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(prompt) = self.ssh_auth_prompt.take() else {
+            return;
+        };
+        let response = if accepted {
+            if prompt.kind == AuthPromptKind::HostKeyConfirmation {
+                Some("yes".to_owned())
+            } else {
+                Some(self.ssh_auth_response.read(cx).value().to_string())
+            }
+        } else {
+            None
+        };
+        let _ = self.services.ssh.respond_to_prompt(
+            prompt.id,
+            response,
+            self.ssh_remember_password && prompt.kind == AuthPromptKind::Password,
+        );
+        clear_input(&self.ssh_auth_response, window, cx);
+        self.ssh_remember_password = false;
+        cx.notify();
+    }
+
+    fn browse_remote_home(
+        &mut self,
+        host_id: SshHostId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.browse_remote_path(host_id, RemotePath::home(), window, cx);
+    }
+
+    fn browse_remote_path(
+        &mut self,
+        host_id: SshHostId,
+        path: RemotePath,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let receiver = match self.services.ssh.list_directory(host_id, path.clone()) {
+            Ok(receiver) => receiver,
+            Err(error) => {
+                self.settings_notice = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        self.remote_browser_host = Some(host_id);
+        self.remote_browser_path = Some(path);
+        let task = cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Err(error)) = receiver.recv_async().await {
+                let _ = this.update_in(cx, |this, _, cx| {
+                    this.settings_notice = Some(error.to_string());
+                    cx.notify();
+                });
+            }
+        });
+        self._tasks.push(task);
+    }
+
+    fn download_remote_file(
+        &mut self,
+        host_id: SshHostId,
+        remote_path: RemotePath,
+        file_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        let downloads = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("Downloads");
+        let local_path = downloads.join(file_name);
+        match self.services.ssh.start_transfer(TransferRequest::download(
+            host_id,
+            remote_path,
+            local_path.clone(),
+        )) {
+            Ok(_) => {
+                self.settings_notice =
+                    Some(format!("Download queued for {}.", local_path.display()));
+            }
+            Err(error) => self.settings_notice = Some(error.to_string()),
+        }
+        cx.notify();
+    }
+
+    fn upload_to_active_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(host_id) = self
+            .tabs
+            .get(self.active_tab)
+            .and_then(|tab| tab.ssh_host_id)
+        else {
+            self.settings_notice = Some("Open an SSH tab before uploading a file.".to_owned());
+            cx.notify();
+            return;
+        };
+        let (sender, receiver) = flume::bounded(1);
+        std::thread::Builder::new()
+            .name("nexus-file-dialog".to_owned())
+            .spawn(move || {
+                let selected = choose_local_file();
+                let _ = sender.send(selected);
+            })
+            .ok();
+        let task = cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Some(local_path)) = receiver.recv_async().await {
+                let _ = this.update_in(cx, |this, _, cx| {
+                    let file_name = local_path
+                        .file_name()
+                        .map(|value| value.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "upload".to_owned());
+                    let destination_directory = if this.remote_browser_host == Some(host_id) {
+                        this.remote_browser_path
+                            .clone()
+                            .unwrap_or_else(RemotePath::home)
+                    } else {
+                        RemotePath::home()
+                    };
+                    let remote_path = destination_directory.join(&file_name);
+                    match remote_path.and_then(|remote_path| {
+                        this.services
+                            .ssh
+                            .start_transfer(TransferRequest::upload(
+                                host_id,
+                                local_path,
+                                remote_path,
+                            ))
+                            .map_err(|error| error.to_string())
+                    }) {
+                        Ok(_) => {
+                            this.settings_notice =
+                                Some(format!("Upload queued for {destination_directory}."));
+                        }
+                        Err(error) => this.settings_notice = Some(error),
+                    }
+                    cx.notify();
+                });
+            }
+        });
+        self._tasks.push(task);
+    }
+
+    fn handle_ssh_event(&mut self, event: SshEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            SshEvent::HostsChanged(hosts) => self.ssh_hosts = hosts,
+            SshEvent::ConnectionStatus {
+                host_id,
+                status,
+                detail,
+                ..
+            } => {
+                self.ssh_status.insert(host_id, status);
+                if let Some(detail) = detail {
+                    self.settings_notice = Some(detail);
+                }
+            }
+            SshEvent::AuthenticationPrompt(prompt) => {
+                self.ssh_auth_prompt = Some(prompt);
+                self.ssh_auth_response
+                    .update(cx, |input, cx| input.focus(window, cx));
+            }
+            SshEvent::AuthenticationCancelled { host_id } => {
+                self.ssh_status.insert(host_id, ConnectionStatus::Failed);
+            }
+            SshEvent::RemoteDirectory {
+                host_id,
+                path,
+                entries,
+            } => {
+                self.remote_browser_host = Some(host_id);
+                self.remote_browser_path = Some(path);
+                self.remote_entries = entries;
+            }
+            SshEvent::TransferUpdated(snapshot) => {
+                self.transfers.insert(snapshot.id, snapshot);
+            }
+            SshEvent::ForwardStatus { detail, .. } => {
+                if let Some(detail) = detail {
+                    self.settings_notice = Some(detail);
+                }
+            }
+            SshEvent::Warning(message) => self.settings_notice = Some(message),
+        }
     }
 
     fn new_tab_action(&mut self, _: &NewTab, window: &mut Window, cx: &mut Context<Self>) {
@@ -128,31 +557,28 @@ impl WorkspaceView {
     }
 
     fn request_close_active(&mut self, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get(self.active_tab) else {
+        self.request_close_at(self.active_tab, cx);
+    }
+
+    fn request_close_at(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(index) else {
             return;
         };
-        if tab.pane.read(cx).has_running_job() {
-            self.close_confirmation = Some(self.active_tab);
+        if tab.pane.read(cx).requires_close_confirmation() {
+            self.close_confirmation = Some(index);
             cx.notify();
             return;
         }
-        self.close_tab_at(self.active_tab, cx);
+        self.close_tab_at(index, cx);
     }
 
     fn close_tab_at(&mut self, index: usize, cx: &mut Context<Self>) {
         if self.tabs.is_empty() || index >= self.tabs.len() {
             return;
         }
-        if self.tabs.len() == 1 {
-            self.settings_notice = Some(
-                "The last tab stays open. Close the application window to terminate it.".to_owned(),
-            );
-            self.close_confirmation = None;
-            cx.notify();
-            return;
-        }
         let tab = self.tabs.remove(index);
         let title = tab.pane.read(cx).title();
+        tab.pane.update(cx, |pane, _| pane.terminate_session());
         self.recently_closed.push_front(ClosedTab {
             title,
             pinned: tab.pinned,
@@ -434,6 +860,481 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    fn render_ssh_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let query = self.ssh_filter.read(cx).value().to_lowercase();
+        let hosts = self
+            .ssh_hosts
+            .iter()
+            .filter(|host| {
+                query.is_empty()
+                    || host.label.to_lowercase().contains(&query)
+                    || host.display_address().to_lowercase().contains(&query)
+                    || host
+                        .tags
+                        .iter()
+                        .any(|tag| tag.to_lowercase().contains(&query))
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let remote_entries = self.remote_entries.clone();
+        let remote_path = self.remote_browser_path.clone();
+        let remote_browser_host = self.remote_browser_host;
+        let active_is_remote = self
+            .tabs
+            .get(self.active_tab)
+            .is_some_and(|tab| tab.ssh_host_id.is_some());
+        let transfers = self.transfers.values().cloned().collect::<Vec<_>>();
+
+        div()
+            .flex()
+            .flex_col()
+            .w(px(310.0))
+            .min_h_0()
+            .border_r_1()
+            .border_color(Palette::border())
+            .bg(Palette::surface_muted())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_3()
+                    .py_3()
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(Palette::foreground())
+                            .child("SSH Manager"),
+                    )
+                    .child(
+                        div()
+                            .id("close-ssh-panel")
+                            .cursor_pointer()
+                            .rounded_md()
+                            .px_2()
+                            .py_1()
+                            .text_color(Palette::muted())
+                            .hover(|this| this.bg(Palette::surface_raised()))
+                            .child("×")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.ssh_panel_open = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .mx_3()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(Palette::border())
+                    .bg(Palette::background())
+                    .px_2()
+                    .py_1()
+                    .child(Input::new(&self.ssh_filter).appearance(false)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_3()
+                    .child(sidebar_button(
+                        "add-ssh-host",
+                        if self.ssh_form_open { "Cancel" } else { "+ Host" },
+                        cx.listener(|this, _, _, cx| {
+                            this.ssh_form_open = !this.ssh_form_open;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(sidebar_button(
+                        "import-ssh-config",
+                        "Import config",
+                        cx.listener(|this, _, window, cx| {
+                            this.import_ssh_config(window, cx);
+                        }),
+                    ))
+                    .when(active_is_remote, |this| {
+                        this.child(sidebar_button(
+                            "upload-active-ssh",
+                            "Upload…",
+                            cx.listener(|this, _, window, cx| {
+                                this.upload_to_active_host(window, cx);
+                            }),
+                        ))
+                    }),
+            )
+            .when(self.ssh_form_open, |this| {
+                this.child(
+                    div()
+                        .mx_3()
+                        .mb_3()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(Palette::border())
+                        .bg(Palette::background())
+                        .p_3()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(form_input("Label", &self.ssh_label))
+                        .child(form_input("Hostname", &self.ssh_hostname))
+                        .child(form_input("Username", &self.ssh_username))
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .child(sidebar_button(
+                                    "save-ssh-host",
+                                    "Save host",
+                                    cx.listener(|this, _, window, cx| {
+                                        this.save_ssh_host(window, cx);
+                                    }),
+                                )),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .when_some(remote_path, |this, path| {
+                        this.child(
+                            div()
+                                .px_3()
+                                .pb_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .when_some(path.parent(), |this, parent| {
+                                                    this.child(
+                                                        div()
+                                                            .id("remote-parent")
+                                                            .cursor_pointer()
+                                                            .text_size(px(10.0))
+                                                            .text_color(Palette::accent())
+                                                            .child("Up")
+                                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                                if let Some(host_id) = remote_browser_host {
+                                                                    this.browse_remote_path(
+                                                                        host_id,
+                                                                        parent.clone(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                }
+                                                            })),
+                                                    )
+                                                })
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.5))
+                                                        .text_color(Palette::muted())
+                                                        .child(format!("Remote · {path}")),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("close-remote-browser")
+                                                .cursor_pointer()
+                                                .text_size(px(10.0))
+                                                .text_color(Palette::accent())
+                                                .child("Hosts")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.remote_browser_host = None;
+                                                    this.remote_browser_path = None;
+                                                    this.remote_entries.clear();
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                                .children(remote_entries.into_iter().enumerate().map(
+                                    |(index, entry)| {
+                                        let kind = entry.kind;
+                                        let operable = entry.operable;
+                                        let entry_path = entry.path.clone();
+                                        let entry_name = entry.name.clone();
+                                        let icon = match kind {
+                                            nexus_ssh::RemoteFileKind::Directory => "▸",
+                                            nexus_ssh::RemoteFileKind::Symlink => "↗",
+                                            nexus_ssh::RemoteFileKind::File => "▤",
+                                            nexus_ssh::RemoteFileKind::Other => "·",
+                                        };
+                                        div()
+                                            .id(("remote-entry", index))
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .rounded_md()
+                                            .px_2()
+                                            .py_2()
+                                            .when(operable, |this| this.cursor_pointer())
+                                            .text_size(px(10.5))
+                                            .text_color(if operable {
+                                                Palette::foreground()
+                                            } else {
+                                                Palette::faint()
+                                            })
+                                            .hover(|this| this.bg(Palette::surface()))
+                                            .child(icon)
+                                            .child(entry.name)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                if !operable {
+                                                    this.settings_notice = Some(
+                                                        "This remote filename is not valid UTF-8; the MVP shows it read-only to avoid addressing the wrong byte path."
+                                                            .to_owned(),
+                                                    );
+                                                    cx.notify();
+                                                    return;
+                                                }
+                                                if let Some(host_id) = remote_browser_host {
+                                                    if kind == nexus_ssh::RemoteFileKind::Directory {
+                                                        this.browse_remote_path(
+                                                            host_id,
+                                                            entry_path.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    } else if kind == nexus_ssh::RemoteFileKind::File {
+                                                        this.download_remote_file(
+                                                            host_id,
+                                                            entry_path.clone(),
+                                                            entry_name.clone(),
+                                                            cx,
+                                                        );
+                                                    }
+                                                }
+                                            }))
+                                    },
+                                )),
+                        )
+                    })
+                    .when(self.remote_browser_path.is_none(), |this| {
+                        this.children(hosts.into_iter().enumerate().map(|(index, host)| {
+                            let host_id = host.id;
+                            let status = self
+                                .ssh_status
+                                .get(&host_id)
+                                .copied()
+                                .unwrap_or(ConnectionStatus::Offline);
+                            let connecting = self.ssh_connecting == Some(host_id);
+                            div()
+                                .id(("ssh-host", index))
+                                .mx_2()
+                                .mb_1()
+                                .rounded_md()
+                                .px_3()
+                                .py_2()
+                                .hover(|this| this.bg(Palette::surface()))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.0))
+                                                        .text_color(Palette::foreground())
+                                                        .child(host.label.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(9.5))
+                                                        .text_color(Palette::faint())
+                                                        .child(host.display_address()),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(9.0))
+                                                .text_color(status_color(status))
+                                                .child(if connecting {
+                                                    "connecting"
+                                                } else {
+                                                    connection_status_label(status)
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .mt_2()
+                                        .flex()
+                                        .gap_2()
+                                        .child(sidebar_button(
+                                            ("connect-ssh-host", index),
+                                            "Open",
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.connect_ssh_host(host_id, window, cx);
+                                            }),
+                                        ))
+                                        .when(status == ConnectionStatus::Connected, |this| {
+                                            this.child(sidebar_button(
+                                                ("browse-ssh-host", index),
+                                                "Files",
+                                                cx.listener(move |this, _, window, cx| {
+                                                    this.browse_remote_home(host_id, window, cx);
+                                                }),
+                                            ))
+                                        }),
+                                )
+                        }))
+                    }),
+            )
+            .when(!transfers.is_empty(), |this| {
+                this.child(
+                    div()
+                        .border_t_1()
+                        .border_color(Palette::border())
+                        .px_3()
+                        .py_2()
+                        .child(
+                            div()
+                                .mb_1()
+                                .text_size(px(10.0))
+                                .text_color(Palette::muted())
+                                .child("Transfers"),
+                        )
+                        .children(transfers.into_iter().take(4).map(|transfer| {
+                            let percent = transfer.bytes_total.map_or_else(
+                                || format_bytes(transfer.bytes_done),
+                                |total| {
+                                    format!(
+                                        "{} / {}",
+                                        format_bytes(transfer.bytes_done),
+                                        format_bytes(total)
+                                    )
+                                },
+                            );
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .py_1()
+                                .text_size(px(9.5))
+                                .text_color(Palette::muted())
+                                .child(
+                                    transfer
+                                        .local_path
+                                        .file_name()
+                                        .map(|value| value.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| "transfer".to_owned()),
+                                )
+                                .child(percent)
+                        })),
+                )
+            })
+    }
+
+    fn render_ssh_auth_prompt(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let prompt = self
+            .ssh_auth_prompt
+            .clone()
+            .expect("prompt checked by caller");
+        let secret = prompt.kind.is_secret();
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::rgba(0x000000aa))
+            .child(
+                div()
+                    .w(px(470.0))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(Palette::border())
+                    .bg(Palette::surface_raised())
+                    .p_5()
+                    .child(
+                        div()
+                            .text_size(px(14.0))
+                            .text_color(Palette::foreground())
+                            .child(auth_prompt_title(prompt.kind)),
+                    )
+                    .child(
+                        div()
+                            .mt_2()
+                            .text_size(px(10.5))
+                            .text_color(Palette::muted())
+                            .child(prompt.message),
+                    )
+                    .when(prompt.kind != AuthPromptKind::HostKeyConfirmation, |this| {
+                        this.child(
+                            div()
+                                .mt_4()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(Palette::border())
+                                .bg(Palette::background())
+                                .px_3()
+                                .py_2()
+                                .child(Input::new(&self.ssh_auth_response).appearance(false)),
+                        )
+                    })
+                    .when(secret && prompt.kind == AuthPromptKind::Password, |this| {
+                        this.child(
+                            div()
+                                .id("remember-ssh-password")
+                                .mt_3()
+                                .cursor_pointer()
+                                .text_size(px(10.5))
+                                .text_color(Palette::muted())
+                                .child(if self.ssh_remember_password {
+                                    "☑ Remember in system keychain"
+                                } else {
+                                    "☐ Remember in system keychain"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.ssh_remember_password = !this.ssh_remember_password;
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .child(
+                        div()
+                            .mt_5()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(dialog_button(
+                                "cancel-ssh-auth",
+                                "Cancel",
+                                false,
+                                cx.listener(|this, _, window, cx| {
+                                    this.answer_ssh_prompt(false, window, cx);
+                                }),
+                            ))
+                            .child(dialog_button(
+                                "confirm-ssh-auth",
+                                if prompt.kind == AuthPromptKind::HostKeyConfirmation {
+                                    "Trust and connect"
+                                } else {
+                                    "Continue"
+                                },
+                                false,
+                                cx.listener(|this, _, window, cx| {
+                                    this.answer_ssh_prompt(true, window, cx);
+                                }),
+                            )),
+                    ),
+            )
+    }
+
     fn render_top_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let active_tab = self.active_tab;
         div()
@@ -480,6 +1381,7 @@ impl WorkspaceView {
                 let running = pane.has_running_job();
                 let failed = pane.last_exit_failed();
                 let unread = pane.unread_output();
+                let remote = tab.ssh_host_id.is_some();
                 let status_color = match status {
                     SessionStatus::Ready if failed => Palette::danger(),
                     SessionStatus::Ready => Palette::success(),
@@ -492,12 +1394,9 @@ impl WorkspaceView {
                     .id(SharedString::from(tab.id.to_string()))
                     .flex()
                     .items_center()
-                    .justify_center()
-                    .gap_2()
                     .min_w(px(176.0))
                     .max_w(px(280.0))
-                    .px_3()
-                    .cursor_pointer()
+                    .h_full()
                     .text_size(px(11.0))
                     .text_color(if selected {
                         Palette::foreground()
@@ -511,32 +1410,67 @@ impl WorkspaceView {
                     })
                     .border_r_1()
                     .border_color(Palette::border())
-                    .hover(|this| this.bg(Palette::surface_raised()))
-                    .when(tab.pinned, |this| this.child("⌖"))
-                    .child(div().size(px(6.0)).rounded_full().bg(status_color))
-                    .child(div().flex().flex_col().min_w_0().child(title).when_some(
-                        branch,
-                        |this, branch| {
-                            this.child(
-                                div()
-                                    .text_size(px(8.5))
-                                    .text_color(Palette::faint())
-                                    .child(branch),
-                            )
-                        },
-                    ))
-                    .when(running, |this| this.child("◌"))
-                    .when(draft, |this| this.child("✎"))
-                    .when(unread, |this| {
-                        this.child(div().size(px(5.0)).rounded_full().bg(Palette::accent()))
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.active_tab = index;
-                        this.screen = WorkspaceScreen::Terminal;
-                        this.menu_open = false;
-                        this.focus_active(window, cx);
-                        cx.notify();
-                    }))
+                    .child(
+                        div()
+                            .id(("select-tab", index))
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .items_center()
+                            .justify_center()
+                            .gap_2()
+                            .px_2()
+                            .cursor_pointer()
+                            .hover(|this| this.bg(Palette::surface_raised()))
+                            .when(tab.pinned, |this| this.child("⌖"))
+                            .when(remote, |this| this.child("⌁"))
+                            .child(div().size(px(6.0)).rounded_full().bg(status_color))
+                            .child(div().flex().flex_col().min_w_0().child(title).when_some(
+                                branch,
+                                |this, branch| {
+                                    this.child(
+                                        div()
+                                            .text_size(px(8.5))
+                                            .text_color(Palette::faint())
+                                            .child(branch),
+                                    )
+                                },
+                            ))
+                            .when(running, |this| this.child("◌"))
+                            .when(draft, |this| this.child("✎"))
+                            .when(unread, |this| {
+                                this.child(div().size(px(5.0)).rounded_full().bg(Palette::accent()))
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.active_tab = index;
+                                this.screen = WorkspaceScreen::Terminal;
+                                this.menu_open = false;
+                                this.focus_active(window, cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id(("close-tab-button", index))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(22.0))
+                            .mr_1()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .text_size(px(15.0))
+                            .text_color(Palette::faint())
+                            .hover(|this| {
+                                this.bg(Palette::surface_raised())
+                                    .text_color(Palette::foreground())
+                            })
+                            .child("×")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.request_close_at(index, cx);
+                            })),
+                    )
             }))
             .when(self.screen == WorkspaceScreen::Settings, |this| {
                 this.child(
@@ -572,6 +1506,30 @@ impl WorkspaceView {
                     })),
             )
             .child(div().flex_1().window_control_area(WindowControlArea::Drag))
+            .child(
+                div()
+                    .id("ssh-manager-toggle")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(42.0))
+                    .h_full()
+                    .cursor_pointer()
+                    .text_size(px(15.0))
+                    .text_color(if self.ssh_panel_open {
+                        Palette::accent()
+                    } else {
+                        Palette::muted()
+                    })
+                    .hover(|this| this.bg(Palette::surface_raised()))
+                    .child("⌁")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.ssh_panel_open = !this.ssh_panel_open;
+                        this.screen = WorkspaceScreen::Terminal;
+                        this.menu_open = false;
+                        cx.notify();
+                    })),
+            )
             .child(
                 div()
                     .id("workspace-menu")
@@ -1051,6 +2009,7 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::clear_visual_history))
             .on_action(cx.listener(Self::previous_block))
             .on_action(cx.listener(Self::next_block))
+            .on_action(cx.listener(Self::toggle_ssh_manager_action))
             .flex()
             .flex_col()
             .size_full()
@@ -1058,7 +2017,18 @@ impl Render for WorkspaceView {
             .text_color(Palette::foreground())
             .child(self.render_top_bar(cx))
             .when(self.screen == WorkspaceScreen::Terminal, |this| {
-                this.when_some(active_pane, |this, pane| this.child(pane))
+                this.child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_h_0()
+                        .when(self.ssh_panel_open, |this| {
+                            this.child(self.render_ssh_panel(cx))
+                        })
+                        .when_some(active_pane, |this, pane| {
+                            this.child(div().flex_1().min_w_0().min_h_0().child(pane))
+                        }),
+                )
             })
             .when(self.screen == WorkspaceScreen::Settings, |this| {
                 this.child(self.render_settings(cx))
@@ -1066,6 +2036,9 @@ impl Render for WorkspaceView {
             .when(self.menu_open, |this| this.child(self.render_menu(cx)))
             .when(self.close_confirmation.is_some(), |this| {
                 this.child(self.render_close_confirmation(cx))
+            })
+            .when(self.ssh_auth_prompt.is_some(), |this| {
+                this.child(self.render_ssh_auth_prompt(cx))
             })
     }
 }
@@ -1279,4 +2252,132 @@ fn dialog_button(
         })
         .child(label)
         .on_click(listener)
+}
+
+fn sidebar_button(
+    id: impl Into<gpui::ElementId>,
+    label: &'static str,
+    listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .rounded_md()
+        .border_1()
+        .border_color(Palette::border())
+        .bg(Palette::surface())
+        .px_3()
+        .py_1()
+        .cursor_pointer()
+        .text_size(px(9.5))
+        .text_color(Palette::muted())
+        .hover(|this| {
+            this.bg(Palette::surface_raised())
+                .text_color(Palette::foreground())
+        })
+        .child(label)
+        .on_click(listener)
+}
+
+fn form_input(label: &'static str, input: &Entity<InputState>) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .text_size(px(9.5))
+                .text_color(Palette::faint())
+                .child(label),
+        )
+        .child(
+            div()
+                .rounded_md()
+                .border_1()
+                .border_color(Palette::border())
+                .bg(Palette::surface_muted())
+                .px_2()
+                .py_1()
+                .child(Input::new(input).appearance(false)),
+        )
+}
+
+fn clear_input(input: &Entity<InputState>, window: &mut Window, cx: &mut gpui::App) {
+    input.update(cx, |input, cx| {
+        input.set_value(String::new(), window, cx);
+    });
+}
+
+fn connection_status_label(status: ConnectionStatus) -> &'static str {
+    match status {
+        ConnectionStatus::Offline => "offline",
+        ConnectionStatus::Resolving => "resolving",
+        ConnectionStatus::TrustRequired => "trust required",
+        ConnectionStatus::Authenticating => "authenticating",
+        ConnectionStatus::Connected => "connected",
+        ConnectionStatus::Degraded => "degraded",
+        ConnectionStatus::Reconnecting => "reconnecting",
+        ConnectionStatus::Failed => "failed",
+        ConnectionStatus::Closing => "closing",
+    }
+}
+
+fn status_color(status: ConnectionStatus) -> gpui::Rgba {
+    match status {
+        ConnectionStatus::Connected => Palette::success(),
+        ConnectionStatus::Resolving
+        | ConnectionStatus::Authenticating
+        | ConnectionStatus::Reconnecting => Palette::warning(),
+        ConnectionStatus::TrustRequired => Palette::accent(),
+        ConnectionStatus::Degraded | ConnectionStatus::Failed => Palette::danger(),
+        ConnectionStatus::Offline | ConnectionStatus::Closing => Palette::faint(),
+    }
+}
+
+fn auth_prompt_title(kind: AuthPromptKind) -> &'static str {
+    match kind {
+        AuthPromptKind::Password => "SSH password",
+        AuthPromptKind::Passphrase => "Private-key passphrase",
+        AuthPromptKind::OneTimeCode => "One-time authentication code",
+        AuthPromptKind::HostKeyConfirmation => "Verify SSH host key",
+        AuthPromptKind::SecurityKeyTouch => "Touch security key",
+        AuthPromptKind::Other => "SSH authentication",
+    }
+}
+
+fn choose_local_file() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let output = std::process::Command::new("/usr/bin/osascript")
+            .args([
+                "-e",
+                r#"POSIX path of (choose file with prompt "Choose a file to upload")"#,
+            ])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        (!path.is_empty()).then(|| PathBuf::from(path))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    let bytes = bytes as f64;
+    if bytes >= GIB {
+        format!("{:.1} GiB", bytes / GIB)
+    } else if bytes >= MIB {
+        format!("{:.1} MiB", bytes / MIB)
+    } else if bytes >= KIB {
+        format!("{:.1} KiB", bytes / KIB)
+    } else {
+        format!("{} B", bytes as u64)
+    }
 }

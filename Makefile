@@ -22,3 +22,4 @@ package-macos:
 	./scripts/package-macos.sh
 icons:
 	python3 scripts/generate-icons.py
+

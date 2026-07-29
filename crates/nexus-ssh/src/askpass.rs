@@ -1,9 +1,235 @@
-//! Native askpass IPC for SSH authentication prompts.
-//!
-//! This module handles password, OTP, passphrase, and host-key confirmation
-//! prompts through native OS dialogs rather than terminal-based TTY prompts.
+use crate::model::{AuthPrompt, AuthPromptKind, PasswordReference, PromptId, SshEvent, SshHostId};
+use flume::Sender;
+use keyring::Entry;
+use parking_lot::Mutex;
+use std::{
+    collections::HashMap,
+    env,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
+use tempfile::TempDir;
+use zeroize::Zeroizing;
 
-pub fn maybe_run_askpass_helper() -> Option<String> {
-    // Stub: returns None, indicating no askpass helper is active in this build.
-    None
+const ASKPASS_TIMEOUT: Duration = Duration::from_secs(120);
+
+#[derive(Debug)]
+struct PromptResponse {
+    value: Option<Zeroizing<String>>,
+    remember: bool,
+}
+
+#[derive(Debug)]
+pub(crate) struct AskpassBroker {
+    socket_path: PathBuf,
+    _directory: Arc<TempDir>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct PromptRouter {
+    pending: Mutex<HashMap<PromptId, Sender<PromptResponse>>>,
+}
+
+impl PromptRouter {
+    pub fn respond(&self, prompt_id: PromptId, value: Option<String>, remember: bool) -> bool {
+        self.pending
+            .lock()
+            .remove(&prompt_id)
+            .is_some_and(|sender| {
+                sender
+                    .send(PromptResponse {
+                        value: value.map(Zeroizing::new),
+                        remember,
+                    })
+                    .is_ok()
+            })
+    }
+}
+
+impl AskpassBroker {
+    pub fn start(
+        host_id: SshHostId,
+        password_reference: PasswordReference,
+        event_tx: Sender<SshEvent>,
+        prompt_router: Arc<PromptRouter>,
+    ) -> anyhow::Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::net::UnixListener;
+
+            let directory = Arc::new(
+                tempfile::Builder::new()
+                    .prefix("nexus-askpass-")
+                    .tempdir()?,
+            );
+            let socket_path = directory.path().join("askpass.sock");
+            let listener = UnixListener::bind(&socket_path)?;
+            listener.set_nonblocking(false)?;
+            let pending_for_thread = Arc::clone(&prompt_router);
+            let reference_for_thread = password_reference.clone();
+            thread::Builder::new()
+                .name(format!("nexus-askpass-{host_id}"))
+                .spawn(move || {
+                    for connection in listener.incoming() {
+                        let Ok(mut stream) = connection else {
+                            break;
+                        };
+                        let mut prompt_bytes = Vec::with_capacity(256);
+                        if stream.read_to_end(&mut prompt_bytes).is_err() {
+                            continue;
+                        }
+                        let prompt_text = String::from_utf8_lossy(&prompt_bytes).trim().to_owned();
+                        let kind = classify_prompt(&prompt_text);
+
+                        if kind == AuthPromptKind::Password
+                            && let Ok(entry) = Entry::new(
+                                &reference_for_thread.service,
+                                &reference_for_thread.account,
+                            )
+                            && let Ok(password) = entry.get_password()
+                        {
+                            let _ = stream.write_all(password.as_bytes());
+                            continue;
+                        }
+
+                        if kind == AuthPromptKind::SecurityKeyTouch {
+                            let _ = event_tx.try_send(SshEvent::AuthenticationPrompt(AuthPrompt {
+                                id: PromptId::new(),
+                                host_id,
+                                kind,
+                                message: prompt_text,
+                                deadline: Instant::now() + ASKPASS_TIMEOUT,
+                            }));
+                            let _ = stream.write_all(b"");
+                            continue;
+                        }
+
+                        let prompt_id = PromptId::new();
+                        let (response_tx, response_rx) = flume::bounded(1);
+                        pending_for_thread
+                            .pending
+                            .lock()
+                            .insert(prompt_id, response_tx);
+                        let event = SshEvent::AuthenticationPrompt(AuthPrompt {
+                            id: prompt_id,
+                            host_id,
+                            kind,
+                            message: prompt_text,
+                            deadline: Instant::now() + ASKPASS_TIMEOUT,
+                        });
+                        if event_tx.send(event).is_err() {
+                            pending_for_thread.pending.lock().remove(&prompt_id);
+                            continue;
+                        }
+                        let response = response_rx.recv_timeout(ASKPASS_TIMEOUT).ok();
+                        pending_for_thread.pending.lock().remove(&prompt_id);
+                        let Some(response) = response else {
+                            continue;
+                        };
+                        if response.remember
+                            && kind == AuthPromptKind::Password
+                            && let Some(value) = response.value.as_ref()
+                            && let Ok(entry) = Entry::new(
+                                &reference_for_thread.service,
+                                &reference_for_thread.account,
+                            )
+                        {
+                            let _ = entry.set_password(value.as_str());
+                        }
+                        if let Some(value) = response.value {
+                            let _ = stream.write_all(value.as_bytes());
+                        }
+                    }
+                })?;
+            Ok(Self {
+                socket_path,
+                _directory: directory,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (host_id, password_reference, event_tx, prompt_router);
+            anyhow::bail!("native askpass broker is not implemented on this platform")
+        }
+    }
+
+    #[must_use]
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+}
+
+#[must_use]
+pub fn maybe_run_askpass_helper() -> bool {
+    let Some(socket_path) = env::var_os("NEXUS_ASKPASS_SOCKET") else {
+        return false;
+    };
+    let prompt = env::args()
+        .nth(1)
+        .unwrap_or_else(|| "SSH authentication".to_owned());
+    #[cfg(unix)]
+    {
+        use std::os::unix::net::UnixStream;
+        let Ok(mut stream) = UnixStream::connect(PathBuf::from(socket_path)) else {
+            std::process::exit(1);
+        };
+        let _ = stream.write_all(prompt.as_bytes());
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        let mut response = Vec::new();
+        if stream.read_to_end(&mut response).is_ok() && !response.is_empty() {
+            let _ = std::io::stdout().write_all(&response);
+            true
+        } else {
+            std::process::exit(1);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (socket_path, prompt);
+        std::process::exit(1);
+    }
+}
+
+fn classify_prompt(prompt: &str) -> AuthPromptKind {
+    let lower = prompt.to_ascii_lowercase();
+    if lower.contains("are you sure you want to continue connecting")
+        || lower.contains("authenticity of host")
+    {
+        AuthPromptKind::HostKeyConfirmation
+    } else if lower.contains("verification code")
+        || lower.contains("one-time")
+        || lower.contains("otp")
+        || lower.contains("token")
+    {
+        AuthPromptKind::OneTimeCode
+    } else if lower.contains("passphrase") {
+        AuthPromptKind::Passphrase
+    } else if lower.contains("password") {
+        AuthPromptKind::Password
+    } else if lower.contains("touch") && lower.contains("security key") {
+        AuthPromptKind::SecurityKeyTouch
+    } else {
+        AuthPromptKind::Other
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_common_prompts() {
+        assert_eq!(classify_prompt("Password:"), AuthPromptKind::Password);
+        assert_eq!(
+            classify_prompt("Enter verification code:"),
+            AuthPromptKind::OneTimeCode
+        );
+        assert_eq!(
+            classify_prompt("Are you sure you want to continue connecting (yes/no)?"),
+            AuthPromptKind::HostKeyConfirmation
+        );
+    }
 }

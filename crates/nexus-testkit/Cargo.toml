@@ -11,3 +11,4 @@ nexus-terminal = { path = "../nexus-terminal" }
 
 [lints]
 workspace = true
+

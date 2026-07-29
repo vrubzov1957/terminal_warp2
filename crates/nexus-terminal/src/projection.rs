@@ -877,6 +877,10 @@ mod tests {
         format!("\x1b]{value}\x1b\\").into_bytes()
     }
 
+    fn engine() -> ProjectionEngine {
+        ProjectionEngine::with_defaults(SessionId::new(), PaneId::new(), 100)
+    }
+
     fn trusted_marker(engine: &ProjectionEngine, marker: &str) -> Vec<u8> {
         osc(&format!(
             "633;Nexus;session={};version=2;shell=zsh;event={marker};caps=osc133,osc7,catalog",
@@ -888,10 +892,6 @@ mod tests {
         let private = trusted_marker(engine, marker);
         engine.advance(&private);
         engine.advance(&osc(&format!("133;{marker}")));
-    }
-
-    fn engine() -> ProjectionEngine {
-        ProjectionEngine::with_defaults(SessionId::new(), PaneId::new(), 100)
     }
 
     #[test]

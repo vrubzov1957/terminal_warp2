@@ -4,6 +4,9 @@ use nexus_ui::WorkspaceView;
 use tracing_subscriber::EnvFilter;
 
 fn main() -> anyhow::Result<()> {
+    if nexus_ssh::maybe_run_askpass_helper() {
+        return Ok(());
+    }
     init_tracing();
 
     Application::new().run(move |cx: &mut App| {
@@ -32,7 +35,9 @@ fn main() -> anyhow::Result<()> {
 
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        EnvFilter::new("nexus_app=info,nexus_session=info,nexus_terminal=info,nexus_ui=info")
+        EnvFilter::new(
+            "nexus_app=info,nexus_session=info,nexus_terminal=info,nexus_ssh=info,nexus_ui=info",
+        )
     });
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)

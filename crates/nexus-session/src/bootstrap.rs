@@ -23,7 +23,7 @@ pub(crate) struct BootstrapResult {
 pub(crate) fn prepare(
     executable: &Path,
     config: &ShellConfig,
-    mut args: Vec<OsString>,
+    args: Vec<OsString>,
 ) -> io::Result<BootstrapResult> {
     let mode = if config.integration_enabled {
         config.integration_mode

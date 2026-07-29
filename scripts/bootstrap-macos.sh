@@ -35,3 +35,4 @@ python3 scripts/generate-icons.py
 cargo fetch
 
 echo "Nexus Terminal development environment is ready."
+

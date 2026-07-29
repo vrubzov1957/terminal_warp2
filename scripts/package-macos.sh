@@ -28,3 +28,4 @@ mkdir -p dist
 
 ditto -c -k --sequesterRsrc --keepParent "$BUNDLE" "dist/Nexus-Terminal-macos-unsigned.zip"
 echo "Created dist/Nexus-Terminal-macos-unsigned.zip"
+

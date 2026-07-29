@@ -101,3 +101,4 @@ else
   # wrapped as zero-width prompt text.
   PROMPT="${PROMPT}"$'%{\e]633;Nexus;session='"${NEXUS_SESSION_ID}"$';version=2;shell=zsh;event=B;caps=osc133,osc7,catalog\e\\\e]133;B\e\\%}'
 fi
+

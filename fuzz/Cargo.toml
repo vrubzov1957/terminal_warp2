@@ -27,3 +27,4 @@ path = "fuzz_targets/path_tokenizer.rs"
 test = false
 doc = false
 bench = false
+

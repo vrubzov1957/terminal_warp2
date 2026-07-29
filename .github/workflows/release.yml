@@ -31,3 +31,4 @@ jobs:
           name: Nexus-Terminal-${{ inputs.version }}-macOS-unsigned
           path: dist/Nexus-Terminal-macos-unsigned.zip
           if-no-files-found: error
+

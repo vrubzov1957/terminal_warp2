@@ -727,16 +727,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn enter_is_carriage_return() {
+        assert_eq!(encode_command("pwd", false), b"pwd\r");
+    }
+
+    #[test]
     fn normalizes_crlf_before_submission() {
         assert_eq!(
             prepare_command("echo one\r\necho two\r".to_owned()).unwrap(),
             "echo one\necho two\n"
         );
-    }
-
-    #[test]
-    fn enter_is_carriage_return() {
-        assert_eq!(encode_command("pwd", false), b"pwd\r");
     }
 
     #[test]

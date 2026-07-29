@@ -39,3 +39,4 @@ jobs:
           zsh -n assets/shell-integration/nexus-zsh-integration.zsh
           bash -n scripts/bootstrap-macos.sh
           bash -n scripts/package-macos.sh
+

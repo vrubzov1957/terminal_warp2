@@ -94,3 +94,4 @@ for points, scale in ((16, 1), (16, 2), (32, 1), (32, 2), (128, 1), (128, 2), (2
     build_icon(pixels).save(iconset / name)
 
 print(f"Generated icons in {OUT}")
+

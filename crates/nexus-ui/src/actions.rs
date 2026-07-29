@@ -35,6 +35,7 @@ actions!(
         ClearVisualHistory,
         PreviousBlock,
         NextBlock,
+        ToggleSshManager,
     ]
 );
 
@@ -68,5 +69,6 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-k", ClearVisualHistory, Some("NexusWorkspace")),
         KeyBinding::new("cmd-up", PreviousBlock, Some("NexusWorkspace")),
         KeyBinding::new("cmd-down", NextBlock, Some("NexusWorkspace")),
+        KeyBinding::new("cmd-shift-s", ToggleSshManager, Some("NexusWorkspace")),
     ]);
 }

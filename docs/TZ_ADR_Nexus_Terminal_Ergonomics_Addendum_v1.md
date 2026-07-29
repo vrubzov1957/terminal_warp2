@@ -1,14 +1,14 @@
 # Дополнение к ТЗ и ADR
 ## Nexus Terminal — нативная эргономика командной строки, история, completion, fuzzy-навигация и Git-контекст
 
-**Версия документа:** 1.0
-**Статус:** Proposed / Ready for Engineering Review
-**Дата:** 29 июля 2026
-**Базовый документ:** `TZ_ADR_Nexus_Terminal_Block_Architecture_v2.md`, версия 2.0
-**Источник требований к эргономике:** `чатгпт тз плюс 202607.md`
-**Этап применения:** после выполнения и стабилизации базового MVP Nexus Terminal
-**Приоритетная платформа первого релиза дополнения:** macOS
-**Основной стек:** Rust, GPUI, `portable-pty`, `alacritty_terminal`, SQLite/FTS5
+**Версия документа:** 1.0  
+**Статус:** Proposed / Ready for Engineering Review  
+**Дата:** 29 июля 2026  
+**Базовый документ:** `TZ_ADR_Nexus_Terminal_Block_Architecture_v2.md`, версия 2.0  
+**Источник требований к эргономике:** `чатгпт тз плюс 202607.md`  
+**Этап применения:** после выполнения и стабилизации базового MVP Nexus Terminal  
+**Приоритетная платформа первого релиза дополнения:** macOS  
+**Основной стек:** Rust, GPUI, `portable-pty`, `alacritty_terminal`, SQLite/FTS5  
 **Аудитория:** Rust-разработчики, системные инженеры, UI-инженеры, QA, Product Manager
 
 ---

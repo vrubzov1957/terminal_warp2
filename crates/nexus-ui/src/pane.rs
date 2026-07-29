@@ -8,11 +8,12 @@ use gpui::{
     Task, Window, div, prelude::*, px,
 };
 use gpui_component::input::{Input, InputEvent, InputState, Position};
+use gpui_component::scroll::ScrollableElement;
 use gpui_terminal::{TerminalConfig as GpuiTerminalConfig, TerminalView};
 use nexus_domain::{
-    AppConfig, BlockId, BlockRecord, BlockStatus, ByteRange, CommandSource, HistoryEntryId,
-    InteractionMode, ProjectionSnapshot, RequestId, SessionId, SessionStatus, ShellFamily,
-    StyledLine, TerminalDimensions,
+    AppConfig, BlockId, BlockRecord, BlockStatus, ByteRange, ClipboardRequest, CommandSource,
+    HistoryEntryId, InteractionMode, Osc52Policy, PaneKind, ProjectionSnapshot, RequestId,
+    SessionId, SessionStatus, ShellFamily, StyledLine, TerminalDimensions,
 };
 use nexus_ergonomics::{
     CompletionBatch, CompletionCandidate, CompletionRequest, CompletionTrigger, EditorSnapshot,
@@ -25,7 +26,7 @@ use nexus_intelligence::{
     ShellCatalog as IntelligenceShellCatalog, quoter_for, token_at_cursor,
 };
 use nexus_picker::{OverlayKind, PickerItem, PickerState};
-use nexus_session::{SessionEvent, SessionHandle, SessionManager};
+use nexus_session::{SessionCommand, SessionEvent, SessionHandle, SessionManager};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -99,6 +100,8 @@ pub struct PaneView {
     last_git_completed_block: Option<BlockId>,
     unread_output: bool,
     focused_block: Option<BlockId>,
+    open_block_menu: Option<BlockId>,
+    clipboard_confirmation: Option<ClipboardRequest>,
     pending_history_delete: Option<(HistoryEntryId, Instant)>,
     last_editor_text: String,
     paste_suppressed_until: Option<Instant>,
@@ -128,6 +131,26 @@ impl PaneView {
         cx: &mut Context<Self>,
         config: AppConfig,
         services: Arc<AppServices>,
+    ) -> Self {
+        Self::new_with_command(window, cx, config, services, None)
+    }
+
+    pub fn new_ssh(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        config: AppConfig,
+        services: Arc<AppServices>,
+        command: SessionCommand,
+    ) -> Self {
+        Self::new_with_command(window, cx, config, services, Some(command))
+    }
+
+    fn new_with_command(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        config: AppConfig,
+        services: Arc<AppServices>,
+        session_command: Option<SessionCommand>,
     ) -> Self {
         let composer = cx.new(|cx| {
             InputState::new(window, cx)
@@ -174,6 +197,8 @@ impl PaneView {
             last_git_completed_block: None,
             unread_output: false,
             focused_block: None,
+            open_block_menu: None,
+            clipboard_confirmation: None,
             pending_history_delete: None,
             last_editor_text: String::new(),
             paste_suppressed_until: None,
@@ -181,7 +206,11 @@ impl PaneView {
             _tasks: Vec::new(),
         };
 
-        match SessionManager::spawn(&config) {
+        let spawned = match session_command {
+            Some(command) => SessionManager::spawn_command(&config, command),
+            None => SessionManager::spawn(&config),
+        };
+        match spawned {
             Ok(io) => {
                 view.session_id = io.session_id;
                 view.controller = ErgonomicsController::new(io.session_id);
@@ -195,7 +224,7 @@ impl PaneView {
                     rows: 36,
                     scrollback: config.terminal.scrollback_lines,
                     line_height_multiplier: config.terminal.line_height,
-                    padding: Edges::all(px(12.0)),
+                    padding: Edges::all(px(0.0)),
                     colors: terminal_palette(),
                 };
                 let terminal = cx.new(|cx| {
@@ -220,6 +249,7 @@ impl PaneView {
                                 let old_generation = this.snapshot.generation;
                                 let old_mode = this.effective_mode();
                                 this.snapshot = snapshot;
+                                this.handle_clipboard_request(cx);
                                 this.reconcile_history();
                                 this.refresh_shell_catalog();
                                 this.request_git_refresh(window, cx);
@@ -344,6 +374,26 @@ impl PaneView {
     #[must_use]
     pub fn has_running_job(&self) -> bool {
         self.snapshot.blocks.iter().any(BlockRecord::is_running)
+    }
+
+    #[must_use]
+    pub fn requires_close_confirmation(&self) -> bool {
+        self.has_running_job()
+            || matches!(
+                self.effective_mode(),
+                InteractionMode::InlinePassthrough | InteractionMode::AlternateScreenCapture
+            )
+            || (matches!(&self.snapshot.pane_kind, PaneKind::Ssh { .. })
+                && !matches!(
+                    self.snapshot.status,
+                    SessionStatus::Exited | SessionStatus::Disconnected | SessionStatus::Failed
+                ))
+    }
+
+    pub fn terminate_session(&mut self) {
+        if let Some(session) = self.session.take() {
+            let _ = session.terminate();
+        }
     }
 
     #[must_use]
@@ -698,6 +748,129 @@ impl PaneView {
                 );
             }
         }
+    }
+
+    fn handle_clipboard_request(&mut self, cx: &mut Context<Self>) {
+        let Some(request) = self.snapshot.clipboard_request.clone() else {
+            return;
+        };
+        match self.config.security.osc52 {
+            Osc52Policy::Deny => {
+                if let Some(session) = &self.session {
+                    session.acknowledge_clipboard_request(request.id);
+                }
+                self.status_message =
+                    Some("Blocked an OSC 52 clipboard write by policy.".to_owned());
+            }
+            Osc52Policy::Allow => {
+                cx.write_to_clipboard(ClipboardItem::new_string(request.text));
+                if let Some(session) = &self.session {
+                    session.acknowledge_clipboard_request(request.id);
+                }
+                self.status_message =
+                    Some("Copied terminal-provided text to the clipboard.".to_owned());
+            }
+            Osc52Policy::Ask => {
+                if self
+                    .clipboard_confirmation
+                    .as_ref()
+                    .is_none_or(|pending| pending.id != request.id)
+                {
+                    self.clipboard_confirmation = Some(request);
+                }
+            }
+        }
+    }
+
+    fn resolve_clipboard_request(&mut self, allow: bool, cx: &mut Context<Self>) {
+        let Some(request) = self.clipboard_confirmation.take() else {
+            return;
+        };
+        if allow {
+            cx.write_to_clipboard(ClipboardItem::new_string(request.text));
+            self.status_message =
+                Some("Copied terminal-provided text to the clipboard.".to_owned());
+        } else {
+            self.status_message = Some("Declined the OSC 52 clipboard request.".to_owned());
+        }
+        if let Some(session) = &self.session {
+            session.acknowledge_clipboard_request(request.id);
+        }
+        cx.notify();
+    }
+
+    fn render_clipboard_confirmation(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let request = self
+            .clipboard_confirmation
+            .as_ref()
+            .expect("clipboard request checked by caller");
+        let preview = request.text.chars().take(240).collect::<String>();
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::rgba(0x00000099))
+            .child(
+                div()
+                    .w(px(460.0))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(Palette::border())
+                    .bg(Palette::surface_raised())
+                    .p_5()
+                    .child(
+                        div()
+                            .text_size(px(14.0))
+                            .text_color(Palette::foreground())
+                            .child("Allow terminal clipboard write?"),
+                    )
+                    .child(
+                        div()
+                            .mt_2()
+                            .text_size(px(10.5))
+                            .text_color(Palette::muted())
+                            .child(format!(
+                                "The foreground program requested OSC 52 selection {}.",
+                                request.selection
+                            )),
+                    )
+                    .child(
+                        div()
+                            .mt_3()
+                            .max_h(px(120.0))
+                            .overflow_y_scrollbar()
+                            .rounded_md()
+                            .bg(Palette::background())
+                            .p_3()
+                            .font_family("SF Mono")
+                            .text_size(px(10.5))
+                            .text_color(Palette::muted())
+                            .child(preview),
+                    )
+                    .child(
+                        div()
+                            .mt_4()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(action_button(
+                                "deny-osc52",
+                                "Deny",
+                                cx.listener(|this, _, _, cx| {
+                                    this.resolve_clipboard_request(false, cx);
+                                }),
+                            ))
+                            .child(action_button(
+                                "allow-osc52",
+                                "Allow once",
+                                cx.listener(|this, _, _, cx| {
+                                    this.resolve_clipboard_request(true, cx);
+                                }),
+                            )),
+                    ),
+            )
     }
 
     fn handle_session_event(&mut self, event: SessionEvent) {
@@ -1447,6 +1620,7 @@ impl PaneView {
     ) -> impl IntoElement {
         let id = block.id;
         let collapsed = self.collapsed.contains(&id);
+        let menu_open = self.open_block_menu == Some(id);
         let command = block.command.clone();
         let command_for_rerun = command.clone();
         let block_for_copy = block.clone();
@@ -1498,12 +1672,23 @@ impl PaneView {
 
         div()
             .id(("block", index))
+            .relative()
             .flex()
             .flex_col()
             .border_b_1()
-            .border_color(if focused { Palette::accent() } else { Palette::border() })
-            .when(block.flags.used_alternate_screen, |this| this.bg(Palette::block_tint()))
-            .when(focused, |this| this.bg(Palette::surface()))
+            .border_color(if focused {
+                Palette::accent_soft()
+            } else {
+                Palette::border()
+            })
+            .bg(if focused {
+                Palette::block_tint()
+            } else {
+                Palette::background()
+            })
+            .when(block.flags.used_alternate_screen && !focused, |this| {
+                this.bg(Palette::surface_muted())
+            })
             .child(
                 div()
                     .flex()
@@ -1514,10 +1699,17 @@ impl PaneView {
                     .pb_2()
                     .child(
                         div()
+                            .id(("focus-block", index))
                             .flex()
                             .flex_col()
                             .min_w_0()
                             .gap_1()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.focused_block = Some(id);
+                                this.open_block_menu = None;
+                                cx.notify();
+                            }))
                             .child(
                                 div()
                                     .text_size(px(10.5))
@@ -1538,98 +1730,150 @@ impl PaneView {
                     )
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(action_button(
-                                ("collapse", index),
-                                if collapsed { "Expand" } else { "Collapse" },
-                                cx.listener(move |this, _, _, cx| {
-                                    if !this.collapsed.insert(id) {
-                                        this.collapsed.remove(&id);
-                                    }
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(action_button(
-                                ("copy-command-output", index),
-                                "Copy all",
-                                cx.listener(move |this, _, _, cx| {
-                                    this.copy_block(&block_for_copy, true, cx);
-                                }),
-                            ))
-                            .child(action_button(
-                                ("copy-command", index),
-                                "Copy command",
-                                cx.listener(move |this, _, _, cx| {
-                                    this.copy_command(&block_for_command_copy, cx);
-                                }),
-                            ))
-                            .child(action_button(
-                                ("copy-output", index),
-                                "Copy output",
-                                cx.listener(move |this, _, _, cx| {
-                                    this.copy_block(&block_for_output_copy, false, cx);
-                                }),
-                            ))
-                            .when(visible_start > 0, |this| {
-                                this.child(action_button(
-                                    ("copy-visible-output", index),
-                                    "Copy visible",
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.copy_visible_output(
-                                            &block_for_visible_copy,
-                                            visible_start,
-                                            cx,
-                                        );
-                                    }),
-                                ))
-                            })
-                            .child(action_button(
-                                ("search", index),
-                                "Search",
-                                cx.listener(move |this, _, window, cx| {
-                                    this.active_search_block = Some(id);
-                                    let query = this.block_search_queries.get(&id).cloned().unwrap_or_default();
-                                    this.block_search.update(cx, |input, cx| {
-                                        set_input_value(input, &query, window, cx);
-                                        input.focus(window, cx);
-                                    });
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(action_button(
-                                ("rerun", index),
-                                "Run again",
-                                cx.listener(move |this, _, _, cx| {
-                                    this.rerun(command_for_rerun.clone(), cx);
-                                }),
-                            ))
-                            .when(block.is_running(), |this| {
-                                this.child(action_button(
-                                    ("interrupt", index),
-                                    "Interrupt",
-                                    cx.listener(|this, _, _, cx| {
-                                        if let Some(session) = &this.session
-                                            && let Err(error) = session.interrupt()
-                                        {
-                                            this.status_message = Some(error.to_string());
-                                        }
+                            .relative()
+                            .child(
+                                div()
+                                    .id(("block-menu-toggle", index))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(28.0))
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .text_size(px(17.0))
+                                    .text_color(Palette::muted())
+                                    .hover(|this| {
+                                        this.bg(Palette::surface_raised())
+                                            .text_color(Palette::foreground())
+                                    })
+                                    .child("⋮")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_block_menu =
+                                            (this.open_block_menu != Some(id)).then_some(id);
                                         cx.notify();
-                                    }),
-                                ))
-                            })
-                            .child(action_button(
-                                ("hide", index),
-                                "Hide",
-                                cx.listener(move |this, _, _, cx| {
-                                    this.hidden_blocks.insert(id);
-                                    if let Some(session) = &this.session {
-                                        let _ = session.remove_block(id);
-                                    }
-                                    cx.notify();
-                                }),
-                            )),
+                                    })),
+                            )
+                            .when(menu_open, |this| {
+                                this.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(31.0))
+                                        .right_0()
+                                        .w(px(188.0))
+                                        .rounded_lg()
+                                        .border_1()
+                                        .border_color(Palette::border())
+                                        .bg(Palette::surface_raised())
+                                        .shadow_lg()
+                                        .p_1()
+                                        .child(block_menu_action(
+                                            ("collapse", index),
+                                            if collapsed { "Expand output" } else { "Collapse output" },
+                                            cx.listener(move |this, _, _, cx| {
+                                                if !this.collapsed.insert(id) {
+                                                    this.collapsed.remove(&id);
+                                                }
+                                                this.open_block_menu = None;
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(block_menu_action(
+                                            ("copy-command-output", index),
+                                            "Copy command and output",
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.copy_block(&block_for_copy, true, cx);
+                                                this.open_block_menu = None;
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(block_menu_action(
+                                            ("copy-command", index),
+                                            "Copy command",
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.copy_command(&block_for_command_copy, cx);
+                                                this.open_block_menu = None;
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(block_menu_action(
+                                            ("copy-output", index),
+                                            "Copy full output",
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.copy_block(&block_for_output_copy, false, cx);
+                                                this.open_block_menu = None;
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .when(visible_start > 0, |this| {
+                                            this.child(block_menu_action(
+                                                ("copy-visible-output", index),
+                                                "Copy visible output",
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.copy_visible_output(
+                                                        &block_for_visible_copy,
+                                                        visible_start,
+                                                        cx,
+                                                    );
+                                                    this.open_block_menu = None;
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                        })
+                                        .child(block_menu_action(
+                                            ("search", index),
+                                            "Search in block",
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.active_search_block = Some(id);
+                                                let query = this
+                                                    .block_search_queries
+                                                    .get(&id)
+                                                    .cloned()
+                                                    .unwrap_or_default();
+                                                this.block_search.update(cx, |input, cx| {
+                                                    set_input_value(input, &query, window, cx);
+                                                    input.focus(window, cx);
+                                                });
+                                                this.open_block_menu = None;
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(block_menu_action(
+                                            ("rerun", index),
+                                            "Run again",
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.rerun(command_for_rerun.clone(), cx);
+                                                this.open_block_menu = None;
+                                            }),
+                                        ))
+                                        .when(block.is_running(), |this| {
+                                            this.child(block_menu_action(
+                                                ("interrupt", index),
+                                                "Interrupt",
+                                                cx.listener(|this, _, _, cx| {
+                                                    if let Some(session) = &this.session
+                                                        && let Err(error) = session.interrupt()
+                                                    {
+                                                        this.status_message = Some(error.to_string());
+                                                    }
+                                                    this.open_block_menu = None;
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                        })
+                                        .child(block_menu_action(
+                                            ("hide", index),
+                                            "Remove from timeline",
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.hidden_blocks.insert(id);
+                                                if let Some(session) = &this.session {
+                                                    let _ = session.remove_block(id);
+                                                }
+                                                this.open_block_menu = None;
+                                                cx.notify();
+                                            }),
+                                        )),
+                                )
+                            }),
                     ),
             )
             .when(search_open, |this| {
@@ -1659,7 +1903,9 @@ impl PaneView {
                                     .py_1()
                                     .text_size(px(10.5))
                                     .text_color(Palette::faint())
-                                    .child(format!("{visible_start} older lines virtualized in this block")),
+                                    .child(format!(
+                                        "{visible_start} older lines virtualized in this block"
+                                    )),
                             )
                         })
                         .children(
@@ -1675,15 +1921,21 @@ impl PaneView {
                                     )
                                 }),
                         )
-                        .when(block.flags.output_truncated_before || block.flags.output_truncated_after, |this| {
-                            this.child(
-                                div()
-                                    .mt_2()
-                                    .text_size(px(10.5))
-                                    .text_color(Palette::warning())
-                                    .child("Output was truncated by the configured retention limit"),
-                            )
-                        })
+                        .when(
+                            block.flags.output_truncated_before
+                                || block.flags.output_truncated_after,
+                            |this| {
+                                this.child(
+                                    div()
+                                        .mt_2()
+                                        .text_size(px(10.5))
+                                        .text_color(Palette::warning())
+                                        .child(
+                                            "Output was truncated by the configured retention limit",
+                                        ),
+                                )
+                            },
+                        )
                         .when(block.flags.used_alternate_screen, |this| {
                             this.child(
                                 div()
@@ -2055,6 +2307,9 @@ impl Render for PaneView {
             .when(matches!(mode, InteractionMode::NativePrompt), |this| {
                 this.child(self.render_timeline(window, cx))
             })
+            .when(self.clipboard_confirmation.is_some(), |this| {
+                this.child(self.render_clipboard_confirmation(cx))
+            })
     }
 }
 
@@ -2265,6 +2520,25 @@ fn action_button(
         .on_click(listener)
 }
 
+fn block_menu_action(
+    id: impl Into<gpui::ElementId>,
+    label: &'static str,
+    listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .w_full()
+        .cursor_pointer()
+        .rounded_md()
+        .px_3()
+        .py_2()
+        .text_size(px(10.5))
+        .text_color(Palette::foreground())
+        .hover(|this| this.bg(Palette::surface()))
+        .child(label)
+        .on_click(listener)
+}
+
 fn chip(icon: &'static str, value: impl Into<String>) -> impl IntoElement {
     div()
         .flex()
@@ -2300,8 +2574,20 @@ fn render_output_line(
         .text_size(px(12.0))
         .when(matched, |this| this.bg(Palette::accent_soft()))
         .children(line.runs.iter().map(|run| {
-            let color = run.style.foreground.map(domain_color).unwrap_or(fallback);
-            div().text_color(color).child(run.text.clone())
+            let linked = run.hyperlink.is_some();
+            let color = if linked {
+                Palette::accent()
+            } else {
+                run.style.foreground.map(domain_color).unwrap_or(fallback)
+            };
+            div()
+                .text_color(color)
+                .when(linked, |this| {
+                    this.cursor_pointer()
+                        .border_b_1()
+                        .border_color(Palette::accent_soft())
+                })
+                .child(run.text.clone())
         }))
 }
 

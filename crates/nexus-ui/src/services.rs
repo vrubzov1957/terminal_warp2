@@ -2,6 +2,7 @@ use nexus_domain::AppConfig;
 use nexus_ergonomics::CompletionBroker;
 use nexus_history::HistoryService;
 use nexus_intelligence::{FileScanner, GitContextService, PathIntelligenceService};
+use nexus_ssh::SshService;
 
 #[derive(Clone, Debug)]
 pub struct AppServices {
@@ -10,6 +11,7 @@ pub struct AppServices {
     pub git: GitContextService,
     pub paths: PathIntelligenceService,
     pub completion: CompletionBroker,
+    pub ssh: SshService,
 }
 
 impl AppServices {
@@ -20,12 +22,14 @@ impl AppServices {
         let git = GitContextService::default();
         let paths = PathIntelligenceService::default();
         let completion = CompletionBroker::new(history.clone(), filesystem.clone(), git.clone());
+        let ssh = SshService::open(config.ssh.clone());
         Self {
             history,
             filesystem,
             git,
             paths,
             completion,
+            ssh,
         }
     }
 }

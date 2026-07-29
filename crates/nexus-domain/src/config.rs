@@ -358,44 +358,6 @@ impl Default for FilePickerConfig {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
-pub struct SshConfig {
-    pub enabled: bool,
-    pub openssh_path: Option<PathBuf>,
-    pub connect_timeout_ms: u64,
-    pub keepalive_interval_seconds: u64,
-    pub keepalive_count_max: u32,
-    pub control_persist_seconds: u64,
-    pub idle_disconnect_seconds: u64,
-    pub max_connections: usize,
-    pub max_transfers: usize,
-    pub max_transfers_per_host: usize,
-    pub transfer_chunk_bytes: usize,
-    pub default_remote_mode: String,
-    pub accept_new_hosts: bool,
-}
-
-impl Default for SshConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            openssh_path: None,
-            connect_timeout_ms: 20_000,
-            keepalive_interval_seconds: 30,
-            keepalive_count_max: 3,
-            control_persist_seconds: 600,
-            idle_disconnect_seconds: 600,
-            max_connections: 32,
-            max_transfers: 4,
-            max_transfers_per_host: 2,
-            transfer_chunk_bytes: 64 * 1024,
-            default_remote_mode: "classic".to_owned(),
-            accept_new_hosts: false,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default)]
 pub struct PathHighlightingConfig {
     pub enabled: bool,
     pub safe_env_expansion: bool,
@@ -432,6 +394,44 @@ impl Default for GitConfig {
             show_dirty_counts: true,
             show_ahead_behind: false,
             timeout_ms: 300,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SshConfig {
+    pub enabled: bool,
+    pub openssh_path: Option<PathBuf>,
+    pub connect_timeout_ms: u64,
+    pub keepalive_interval_seconds: u64,
+    pub keepalive_count_max: u32,
+    pub control_persist_seconds: u64,
+    pub idle_disconnect_seconds: u64,
+    pub max_connections: usize,
+    pub max_transfers: usize,
+    pub max_transfers_per_host: usize,
+    pub transfer_chunk_bytes: usize,
+    pub default_remote_mode: String,
+    pub accept_new_hosts: bool,
+}
+
+impl Default for SshConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            openssh_path: None,
+            connect_timeout_ms: 20_000,
+            keepalive_interval_seconds: 30,
+            keepalive_count_max: 3,
+            control_persist_seconds: 600,
+            idle_disconnect_seconds: 600,
+            max_connections: 32,
+            max_transfers: 4,
+            max_transfers_per_host: 2,
+            transfer_chunk_bytes: 64 * 1024,
+            default_remote_mode: "classic".to_owned(),
+            accept_new_hosts: false,
         }
     }
 }

@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fmt,
     path::{Path, PathBuf},
+    time::Duration,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -218,167 +219,246 @@ impl RemotePath {
         if child.is_empty() || child == "." || child == ".." || child.contains('/') {
             return Err("remote child name is not a single safe path component".to_owned());
         }
-        let mut joined = self.0.clone();
-        if !joined.ends_with('/') {
-            joined.push('/');
-        }
-        joined.push_str(child);
-        Ok(Self(joined))
+        let base = self.0.trim_end_matches('/');
+        Self::new(format!("{base}/{child}"))
+    }
+
+    #[must_use]
+    pub fn parent(&self) -> Option<Self> {
+        let trimmed = self.0.trim_end_matches('/');
+        let index = trimmed.rfind('/')?;
+        let parent = if index == 0 { "/" } else { &trimmed[..index] };
+        Self::new(parent.to_owned()).ok()
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RemoteFileKind {
-    File,
-    Directory,
-    Symlink,
-    Other,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct RemoteMetadata {
-    pub path: RemotePath,
-    pub kind: RemoteFileKind,
-    pub size: u64,
-    pub permissions: u32,
-    pub modified_at: Option<OffsetDateTime>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct RemoteEntry {
-    pub name: String,
-    pub path: RemotePath,
-    pub metadata: RemoteMetadata,
-    pub utf8_safe: bool,
+impl fmt::Display for RemotePath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum ConnectionStatus {
+    #[default]
+    Offline,
+    Resolving,
+    TrustRequired,
+    Authenticating,
+    Connected,
+    Degraded,
+    Reconnecting,
+    Failed,
+    Closing,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub struct ConnectionKey {
+    pub host_id: SshHostId,
+    pub target: String,
+    pub port: u16,
+    pub identity_file: Option<PathBuf>,
+    pub proxy_jump: Option<String>,
+    pub host_key_policy: HostKeyPolicy,
+}
+
+#[derive(Clone, Debug)]
+pub struct OpenSshCapabilities {
+    pub executable: PathBuf,
+    pub version: String,
+    pub control_master: bool,
+    pub control_persist: bool,
+    pub sftp_subsystem: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AuthPromptKind {
+    Password,
+    Passphrase,
+    OneTimeCode,
+    HostKeyConfirmation,
+    SecurityKeyTouch,
+    Other,
+}
+
+impl AuthPromptKind {
+    #[must_use]
+    pub const fn is_secret(self) -> bool {
+        matches!(self, Self::Password | Self::Passphrase | Self::OneTimeCode)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct AuthPrompt {
+    pub id: PromptId,
+    pub host_id: SshHostId,
+    pub kind: AuthPromptKind,
+    pub message: String,
+    pub deadline: std::time::Instant,
+}
+
+#[derive(Clone, Debug)]
+pub struct SshTerminalSpec {
+    pub host: SshHost,
+    pub connection_id: ConnectionId,
+    pub executable: PathBuf,
+    pub args: Vec<std::ffi::OsString>,
+    pub environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    pub cwd: PathBuf,
+    pub enhanced_requested: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RemoteFileKind {
+    File,
+    Directory,
+    Symlink,
+    #[default]
+    Other,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RemoteMetadata {
+    pub size: Option<u64>,
+    pub permissions: Option<u32>,
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+    pub accessed_at: Option<u32>,
+    pub modified_at: Option<u32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RemoteEntry {
+    pub name: String,
+    pub path: RemotePath,
+    pub kind: RemoteFileKind,
+    pub metadata: RemoteMetadata,
+    /// False when the server returned a filename that cannot be represented
+    /// losslessly by the UTF-8-only MVP path model. Such rows remain visible
+    /// but destructive/download actions are disabled.
+    pub operable: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum TransferDirection {
     #[default]
     Upload,
     Download,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ConflictStrategy {
-    #[default]
-    Prompt,
-    Overwrite,
-    Skip,
-    Rename,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum TransferState {
     #[default]
-    Pending,
+    Queued,
     Connecting,
-    Transferring,
-    Verifying,
+    Running,
+    Finalizing,
     Completed,
-    Failed(String),
+    Failed,
     Cancelled,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ConflictStrategy {
+    #[default]
+    Ask,
+    Overwrite,
+    Skip,
+    Rename,
+    Resume,
+}
+
+#[derive(Clone, Debug)]
 pub struct TransferSnapshot {
     pub id: TransferId,
-    pub connection_id: ConnectionId,
+    pub host_id: SshHostId,
     pub direction: TransferDirection,
     pub local_path: PathBuf,
     pub remote_path: RemotePath,
     pub state: TransferState,
-    pub total_bytes: u64,
-    pub transferred_bytes: u64,
-    pub error_message: Option<String>,
-    pub started_at: Option<OffsetDateTime>,
-    pub completed_at: Option<OffsetDateTime>,
+    pub bytes_done: u64,
+    pub bytes_total: Option<u64>,
+    pub bytes_per_second: f64,
+    pub eta: Option<Duration>,
+    pub attempts: u32,
+    pub error: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ConnectionStatus {
-    #[default]
-    Disconnected,
-    Connecting,
-    Authenticating,
-    Connected,
-    Disconnecting,
-    Failed(String),
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SshEvent {
-    Connected(ConnectionId),
-    Disconnected(ConnectionId),
-    TransferStarted(TransferSnapshot),
-    TransferProgress(TransferId, u64, u64),
-    TransferCompleted(TransferId),
-    TransferFailed(TransferId, String),
-    HostKeyPrompt(PromptId, String, String),
-    AuthPrompt(PromptId, AuthPromptKind, String),
-    Error(String),
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct AuthPrompt {
-    pub id: PromptId,
-    pub kind: AuthPromptKind,
-    pub prompt: String,
-    pub echo: bool,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AuthPromptKind {
-    #[default]
-    Password,
-    Passphrase,
-    OTP,
-    Confirmation,
-    KeyboardInteractive,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct OpenSshCapabilities {
-    pub version: String,
-    pub supports_control_master: bool,
-    pub supports_sftp: bool,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SshTerminalSpec {
-    pub host_id: SshHostId,
-    pub connection_id: ConnectionId,
-    pub remote_cwd: Option<RemotePath>,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ForwardKind {
-    #[default]
     Local,
     Remote,
     Dynamic,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct ForwardSpec {
+    pub id: ForwardId,
+    pub host_id: SshHostId,
     pub kind: ForwardKind,
-    pub local_host: String,
-    pub local_port: u16,
-    pub remote_host: String,
-    pub remote_port: u16,
+    pub bind_address: String,
+    pub bind_port: u16,
+    pub target_host: Option<String>,
+    pub target_port: Option<u16>,
 }
 
-pub fn local_file_name(local_path: &Path) -> String {
-    local_path
-        .file_name()
-        .map(|name| name.to_string_lossy().to_string())
-        .unwrap_or_else(|| "unnamed".to_owned())
+impl ForwardSpec {
+    #[must_use]
+    pub fn exposes_publicly(&self) -> bool {
+        !matches!(
+            self.bind_address.as_str(),
+            "127.0.0.1" | "::1" | "localhost"
+        )
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum SshEvent {
+    HostsChanged(Vec<SshHost>),
+    ConnectionStatus {
+        host_id: SshHostId,
+        connection_id: Option<ConnectionId>,
+        status: ConnectionStatus,
+        detail: Option<String>,
+    },
+    AuthenticationPrompt(AuthPrompt),
+    AuthenticationCancelled {
+        host_id: SshHostId,
+    },
+    RemoteDirectory {
+        host_id: SshHostId,
+        path: RemotePath,
+        entries: Vec<RemoteEntry>,
+    },
+    TransferUpdated(TransferSnapshot),
+    ForwardStatus {
+        id: ForwardId,
+        running: bool,
+        detail: Option<String>,
+    },
+    Warning(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct PasswordReference {
+    pub service: String,
+    pub account: String,
+}
+
+impl PasswordReference {
+    #[must_use]
+    pub fn for_host(host: &SshHost) -> Self {
+        Self {
+            service: "dev.nexus.NexusTerminal.ssh".to_owned(),
+            account: host.id.to_string(),
+        }
+    }
+}
+
+#[must_use]
+pub fn local_file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "transfer".to_owned())
 }
