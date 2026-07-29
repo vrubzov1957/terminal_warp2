@@ -469,8 +469,7 @@ where
 }
 
 fn sanitized_git_environment() -> Vec<(&'static str, OsString)> {
-    [
-        "PATH",
+    let mut environment = [
         "HOME",
         "TMPDIR",
         "TMP",
@@ -484,7 +483,14 @@ fn sanitized_git_environment() -> Vec<(&'static str, OsString)> {
     ]
     .into_iter()
     .filter_map(|key| env::var_os(key).map(|value| (key, value)))
-    .collect()
+    .collect::<Vec<_>>();
+    environment.push((
+        "PATH",
+        env::var_os("PATH").unwrap_or_else(|| {
+            OsString::from("/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
+        }),
+    ));
+    environment
 }
 
 fn read_capped(mut reader: impl Read) -> Result<Vec<u8>, GitError> {
@@ -554,5 +560,6 @@ mod tests {
         assert!(!keys.contains(&"AWS_SECRET_ACCESS_KEY"));
         assert!(!keys.contains(&"GITHUB_TOKEN"));
         assert!(!keys.contains(&"SSH_AUTH_SOCK"));
+        assert_eq!(keys.iter().filter(|key| **key == "PATH").count(), 1);
     }
 }

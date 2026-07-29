@@ -2,7 +2,8 @@ use crate::{TranscriptBuffer, TranscriptLimits};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use nexus_domain::{
     BlockId, BlockRecord, BlockStatus, IntegrationTrust, InteractionMode, PaneId, PaneKind,
-    PreparedCommand, ProjectionSnapshot, RemoteCwdConfidence, SessionId, SessionStatus,
+    PreparedCommand, ProjectionSnapshot, RemoteCwdConfidence, RemoteInteractionMode, SessionId,
+    SessionStatus,
 };
 use std::{collections::BTreeSet, path::PathBuf};
 use url::Url;
@@ -72,7 +73,23 @@ impl ProjectionEngine {
     }
 
     pub fn set_pane_kind(&mut self, pane_kind: PaneKind) {
+        let classic_remote = matches!(
+            &pane_kind,
+            PaneKind::Ssh {
+                remote_mode: RemoteInteractionMode::Classic,
+                ..
+            }
+        );
         self.performer.snapshot.pane_kind = pane_kind;
+        if classic_remote {
+            self.performer.snapshot.status = SessionStatus::Ready;
+            self.performer.snapshot.interaction_mode = InteractionMode::ClassicTerminalFallback;
+            self.performer.protocol_state = ProtocolState::AwaitingPrompt;
+            self.performer.push_diagnostic(
+                "Classic SSH session uses direct terminal capture; remote shell integration is not required"
+                    .to_owned(),
+            );
+        }
         self.performer.bump_generation(true);
     }
 
@@ -1013,5 +1030,22 @@ mod tests {
         let (path, remote) = decode_file_uri("file://localhost/Users/dev/My%20Project").unwrap();
         assert_eq!(path, PathBuf::from("/Users/dev/My Project"));
         assert!(!remote);
+    }
+
+    #[test]
+    fn classic_ssh_is_ready_without_waiting_for_shell_integration() {
+        let mut engine = engine();
+        engine.set_pane_kind(PaneKind::Ssh {
+            host_id: "host-1".to_owned(),
+            connection_id: "connection-1".to_owned(),
+            remote_mode: RemoteInteractionMode::Classic,
+        });
+        let snapshot = engine.snapshot();
+        assert_eq!(snapshot.status, SessionStatus::Ready);
+        assert_eq!(
+            snapshot.interaction_mode,
+            InteractionMode::ClassicTerminalFallback
+        );
+        assert!(!engine.integration_timeout());
     }
 }

@@ -133,15 +133,11 @@ impl SftpClient {
                         let raw_name = cursor.string()?;
                         let _long_name = cursor.string()?;
                         let metadata = read_attrs(&mut cursor)?;
-                        let (name, operable) = display_remote_name(&raw_name);
-                        if operable && (name == "." || name == "..") {
+                        let (name, utf8_operable) = display_remote_name(&raw_name);
+                        if utf8_operable && (name == "." || name == "..") {
                             continue;
                         }
-                        let remote_path = if operable {
-                            path.join(&name).unwrap_or_else(|_| path.clone())
-                        } else {
-                            path.clone()
-                        };
+                        let (remote_path, operable) = remote_entry_path(path, &name, utf8_operable);
                         entries.push(RemoteEntry {
                             name,
                             path: remote_path,
@@ -651,6 +647,16 @@ fn kind_from_permissions(permissions: Option<u32>) -> RemoteFileKind {
     }
 }
 
+fn remote_entry_path(parent: &RemotePath, name: &str, utf8_operable: bool) -> (RemotePath, bool) {
+    if !utf8_operable {
+        return (parent.clone(), false);
+    }
+    match parent.join(name) {
+        Ok(path) => (path, true),
+        Err(_) => (parent.clone(), false),
+    }
+}
+
 fn display_remote_name(bytes: &[u8]) -> (String, bool) {
     match String::from_utf8(bytes.to_vec()) {
         Ok(value) => (value, true),
@@ -773,6 +779,14 @@ mod tests {
             kind_from_permissions(metadata.permissions),
             RemoteFileKind::Directory
         );
+    }
+
+    #[test]
+    fn unsafe_directory_names_are_visible_but_not_operable() {
+        let parent = RemotePath::new("/srv").unwrap();
+        let (path, operable) = remote_entry_path(&parent, "../etc", true);
+        assert_eq!(path, parent);
+        assert!(!operable);
     }
 
     #[test]

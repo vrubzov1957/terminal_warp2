@@ -14,6 +14,10 @@ The `0.3.0` source tree contains the required implementation paths for the base 
 - native overlays, ghost text and tab isolation;
 - configuration, theme, accessibility roles, logging constraints, stress/fuzz fixtures and CI.
 
+## Current UI and intelligence hardening
+
+The current source additionally anchors short block timelines at the bottom, provides browser-style SFTP navigation with stale-response protection, retries Git context safely across transient failures/CWD changes, and marks validated existing paths directly in the native editor. The authoritative terminal screen remains `gpui-terminal` backed by `alacritty_terminal`; the local `vte` parser is only a semantic metadata projection.
+
 ## Approved optional or excluded scope
 
 The following are not blockers because the source specifications classify them as Should/Post-MVP or explicitly exclude them:

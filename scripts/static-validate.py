@@ -173,6 +173,35 @@ def check_balanced_rust(path: Path, text: str) -> None:
         fail(f"{path.relative_to(ROOT)}:{opened_line}: unclosed {char}")
 
 
+
+def terminal_core_contract() -> None:
+    try:
+        root_manifest = tomllib.loads((ROOT / "Cargo.toml").read_text())
+        ui_manifest = tomllib.loads((ROOT / "crates/nexus-ui/Cargo.toml").read_text())
+    except Exception as error:  # noqa: BLE001
+        fail(f"terminal-core contract could not parse manifests: {error}")
+        return
+
+    workspace_dependencies = root_manifest.get("workspace", {}).get("dependencies", {})
+    for dependency in ("gpui-terminal", "alacritty_terminal"):
+        if dependency not in workspace_dependencies:
+            fail(f"terminal-core contract: missing workspace dependency {dependency}")
+
+    ui_dependencies = ui_manifest.get("dependencies", {})
+    terminal_dependency = ui_dependencies.get("gpui-terminal")
+    if not (isinstance(terminal_dependency, dict) and terminal_dependency.get("workspace") is True):
+        fail("terminal-core contract: nexus-ui must depend on workspace gpui-terminal")
+
+    pane_source = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(errors="replace")
+    if "use gpui_terminal::{TerminalConfig as GpuiTerminalConfig, TerminalView};" not in pane_source:
+        fail("terminal-core contract: pane adapter no longer imports gpui-terminal TerminalView")
+    if "TerminalView::new(" not in pane_source:
+        fail("terminal-core contract: pane adapter no longer constructs the authoritative terminal view")
+
+    projection_docs = (ROOT / "crates/nexus-terminal/src/lib.rs").read_text(errors="replace")
+    if "extracts only presentation-safe semantic metadata" not in projection_docs:
+        fail("terminal-core contract: semantic projection boundary is no longer documented")
+
 def required_assets() -> None:
     required = [
         "assets/icons/NexusTerminal.icns",
@@ -208,6 +237,7 @@ def main() -> int:
     parse_toml()
     parse_plists()
     local_dependencies()
+    terminal_core_contract()
     rust_source_sanity()
     required_assets()
     shell_syntax()

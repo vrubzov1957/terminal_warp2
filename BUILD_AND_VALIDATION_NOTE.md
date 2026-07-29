@@ -39,3 +39,8 @@ The follow-up pass is documented in `docs/FIX_CURRENT_3_4_2026-07-29.md`. Static
 ## Iteration 1 UI/SSH hardening
 
 The 2026-07-29 iteration adds the full-height bottom-composer layout, global monospace theme propagation for native inputs, bottom-anchored native picker UX, immediate Classic SSH capture readiness and deterministic askpass worker/socket teardown. Details are in `docs/ITERATION_1_UI_SSH_HARDENING_2026-07-29.md`.
+
+## Iteration 2 UI/intelligence hardening
+
+The 2026-07-29 follow-up adds bottom-aligned short timelines, a nested browser-style SFTP panel, generation-safe Git refresh, exact-range existing-path diagnostics and corrected tab hover targets. It also records that the authoritative terminal surface already uses `gpui-terminal`/`alacritty_terminal`; the `vte` dependency is a semantic projection parser only. Details are in `docs/ITERATION_2_TIMELINE_SFTP_GIT_TABS_2026-07-29.md`. Rust/macOS release gates remain required in the target environment.
+

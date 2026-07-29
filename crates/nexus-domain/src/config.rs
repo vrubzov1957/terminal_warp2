@@ -410,7 +410,7 @@ impl Default for GitConfig {
             show_context_chip: true,
             show_dirty_counts: true,
             show_ahead_behind: false,
-            timeout_ms: 300,
+            timeout_ms: 1_000,
         }
     }
 }

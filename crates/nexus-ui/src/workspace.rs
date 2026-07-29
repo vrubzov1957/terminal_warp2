@@ -68,6 +68,11 @@ pub struct WorkspaceView {
     remote_browser_host: Option<SshHostId>,
     remote_browser_path: Option<RemotePath>,
     remote_entries: Vec<nexus_ssh::RemoteEntry>,
+    remote_history: Vec<RemotePath>,
+    remote_history_index: Option<usize>,
+    remote_browser_loading: bool,
+    remote_browser_error: Option<String>,
+    remote_browser_generation: u64,
     _tasks: Vec<Task<()>>,
 }
 
@@ -95,6 +100,10 @@ impl WorkspaceView {
             tracing::warn!(%error, "using default configuration");
             AppConfig::default()
         });
+        Self::new_with_config(window, cx, config)
+    }
+
+    pub fn new_with_config(window: &mut Window, cx: &mut Context<Self>, config: AppConfig) -> Self {
         let services = Arc::new(AppServices::new(&config));
         let pane = cx.new(|cx| PaneView::new(window, cx, config.clone(), Arc::clone(&services)));
         let settings_search = cx.new(|cx| {
@@ -154,6 +163,11 @@ impl WorkspaceView {
             remote_browser_host: None,
             remote_browser_path: None,
             remote_entries: Vec::new(),
+            remote_history: Vec::new(),
+            remote_history_index: None,
+            remote_browser_loading: false,
+            remote_browser_error: None,
+            remote_browser_generation: 0,
             _tasks: Vec::new(),
         };
 
@@ -470,6 +484,8 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.remote_history.clear();
+        self.remote_history_index = None;
         self.browse_remote_path(host_id, RemotePath::home(), window, cx);
     }
 
@@ -480,25 +496,126 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let receiver = match self.services.ssh.list_directory(host_id, path.clone()) {
+        if self.remote_browser_host != Some(host_id) {
+            self.remote_history.clear();
+            self.remote_history_index = None;
+        }
+        if self
+            .remote_history_index
+            .and_then(|index| self.remote_history.get(index))
+            != Some(&path)
+        {
+            let keep = self.remote_history_index.map_or(0, |index| index + 1);
+            self.remote_history.truncate(keep);
+            self.remote_history.push(path.clone());
+            const MAX_REMOTE_HISTORY: usize = 128;
+            if self.remote_history.len() > MAX_REMOTE_HISTORY {
+                let remove = self.remote_history.len() - MAX_REMOTE_HISTORY;
+                self.remote_history.drain(..remove);
+            }
+            self.remote_history_index = Some(self.remote_history.len() - 1);
+        }
+        self.load_remote_path(host_id, path, window, cx);
+    }
+
+    fn load_remote_path(
+        &mut self,
+        host_id: SshHostId,
+        path: RemotePath,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let requested_path = path.clone();
+        self.remote_browser_generation = self.remote_browser_generation.wrapping_add(1);
+        let request_generation = self.remote_browser_generation;
+        self.remote_browser_host = Some(host_id);
+        self.remote_browser_path = Some(path.clone());
+        self.remote_browser_loading = true;
+        self.remote_browser_error = None;
+        self.remote_entries.clear();
+
+        let receiver = match self.services.ssh.list_directory(host_id, path) {
             Ok(receiver) => receiver,
             Err(error) => {
-                self.settings_notice = Some(error.to_string());
+                self.remote_browser_loading = false;
+                self.remote_browser_error = Some(error.to_string());
                 cx.notify();
                 return;
             }
         };
-        self.remote_browser_host = Some(host_id);
-        self.remote_browser_path = Some(path);
         let task = cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Err(error)) = receiver.recv_async().await {
-                let _ = this.update_in(cx, |this, _, cx| {
-                    this.settings_notice = Some(error.to_string());
-                    cx.notify();
-                });
-            }
+            let result = receiver.recv_async().await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                if this.remote_browser_generation != request_generation
+                    || this.remote_browser_host != Some(host_id)
+                    || this.remote_browser_path.as_ref() != Some(&requested_path)
+                {
+                    return;
+                }
+                match result {
+                    Ok(Ok(entries)) => {
+                        // Apply the generation-bound direct response. The broadcast event
+                        // channel is bounded and may drop non-critical duplicates, so it must not
+                        // own the browser loading lifecycle.
+                        this.remote_entries = entries;
+                        this.remote_browser_loading = false;
+                        this.remote_browser_error = None;
+                    }
+                    Ok(Err(error)) => {
+                        this.remote_browser_loading = false;
+                        this.remote_browser_error = Some(error.to_string());
+                    }
+                    Err(error) => {
+                        this.remote_browser_loading = false;
+                        this.remote_browser_error = Some(format!(
+                            "SFTP directory request ended before a result was returned: {error}"
+                        ));
+                    }
+                }
+                cx.notify();
+            });
         });
         self._tasks.push(task);
+        cx.notify();
+    }
+
+    fn browse_remote_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(host_id) = self.remote_browser_host else {
+            return;
+        };
+        let Some(index) = self.remote_history_index.filter(|index| *index > 0) else {
+            return;
+        };
+        let next = index - 1;
+        let Some(path) = self.remote_history.get(next).cloned() else {
+            return;
+        };
+        self.remote_history_index = Some(next);
+        self.load_remote_path(host_id, path, window, cx);
+    }
+
+    fn browse_remote_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(host_id) = self.remote_browser_host else {
+            return;
+        };
+        let Some(index) = self.remote_history_index else {
+            return;
+        };
+        let next = index + 1;
+        let Some(path) = self.remote_history.get(next).cloned() else {
+            return;
+        };
+        self.remote_history_index = Some(next);
+        self.load_remote_path(host_id, path, window, cx);
+    }
+
+    fn refresh_remote_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(host_id), Some(path)) =
+            (self.remote_browser_host, self.remote_browser_path.clone())
+        else {
+            return;
+        };
+        self.load_remote_path(host_id, path, window, cx);
     }
 
     fn download_remote_file(
@@ -613,14 +730,10 @@ impl WorkspaceView {
                 self.ssh_status_detail
                     .insert(host_id, "Authentication was cancelled".to_owned());
             }
-            SshEvent::RemoteDirectory {
-                host_id,
-                path,
-                entries,
-            } => {
-                self.remote_browser_host = Some(host_id);
-                self.remote_browser_path = Some(path);
-                self.remote_entries = entries;
+            SshEvent::RemoteDirectory { .. } => {
+                // Directory contents are applied through the generation-bound request/reply
+                // channel in `load_remote_path`. The broadcast event remains available for
+                // observers, but must not bypass stale-response protection in this view.
             }
             SshEvent::TransferUpdated(snapshot) => {
                 self.transfers.insert(snapshot.id, snapshot);
@@ -966,6 +1079,18 @@ impl WorkspaceView {
         let remote_entries = self.remote_entries.clone();
         let remote_path = self.remote_browser_path.clone();
         let remote_browser_host = self.remote_browser_host;
+        let remote_browser_loading = self.remote_browser_loading;
+        let remote_browser_error = self.remote_browser_error.clone();
+        let remote_host_title = remote_browser_host.and_then(|host_id| {
+            self.ssh_hosts
+                .iter()
+                .find(|host| host.id == host_id)
+                .map(|host| format!("{} · {}", host.label, host.display_address()))
+        });
+        let remote_can_back = self.remote_history_index.is_some_and(|index| index > 0);
+        let remote_can_forward = self
+            .remote_history_index
+            .is_some_and(|index| index + 1 < self.remote_history.len());
         let active_is_remote = self
             .tabs
             .get(self.active_tab)
@@ -1089,121 +1214,306 @@ impl WorkspaceView {
                     .min_h_0()
                     .overflow_y_scrollbar()
                     .when_some(remote_path, |this, path| {
+                        let path_label = ellipsize_middle(&remote_path_display(&path), 42);
+                        let parent = path.parent();
                         this.child(
                             div()
-                                .px_3()
-                                .pb_2()
+                                .mx_3()
+                                .mb_3()
+                                .rounded_lg()
+                                .border_1()
+                                .border_color(Palette::border())
+                                .bg(Palette::background())
+                                .overflow_hidden()
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
                                         .justify_between()
+                                        .px_3()
+                                        .py_2()
+                                        .border_b_1()
+                                        .border_color(Palette::border())
                                         .child(
                                             div()
                                                 .flex()
-                                                .items_center()
-                                                .gap_2()
-                                                .when_some(path.parent(), |this, parent| {
-                                                    this.child(
-                                                        div()
-                                                            .id("remote-parent")
-                                                            .cursor_pointer()
-                                                            .text_size(px(10.0))
-                                                            .text_color(Palette::accent())
-                                                            .child("Up")
-                                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                                if let Some(host_id) = remote_browser_host {
-                                                                    this.browse_remote_path(
-                                                                        host_id,
-                                                                        parent.clone(),
-                                                                        window,
-                                                                        cx,
-                                                                    );
-                                                                }
-                                                            })),
-                                                    )
-                                                })
+                                                .flex_col()
+                                                .min_w_0()
                                                 .child(
                                                     div()
                                                         .text_size(px(10.5))
-                                                        .text_color(Palette::muted())
-                                                        .child(format!("Remote · {path}")),
+                                                        .text_color(Palette::foreground())
+                                                        .child(
+                                                            remote_host_title.unwrap_or_else(|| {
+                                                                "Remote server".to_owned()
+                                                            }),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .mt_1()
+                                                        .text_size(px(9.0))
+                                                        .text_color(Palette::faint())
+                                                        .child("SFTP browser"),
                                                 ),
                                         )
                                         .child(
                                             div()
                                                 .id("close-remote-browser")
                                                 .cursor_pointer()
+                                                .rounded_md()
+                                                .px_2()
+                                                .py_1()
                                                 .text_size(px(10.0))
                                                 .text_color(Palette::accent())
+                                                .hover(|this| this.bg(Palette::surface_raised()))
                                                 .child("Hosts")
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.remote_browser_host = None;
                                                     this.remote_browser_path = None;
                                                     this.remote_entries.clear();
+                                                    this.remote_history.clear();
+                                                    this.remote_history_index = None;
+                                                    this.remote_browser_loading = false;
+                                                    this.remote_browser_error = None;
                                                     cx.notify();
                                                 })),
                                         ),
                                 )
-                                .children(remote_entries.into_iter().enumerate().map(
-                                    |(index, entry)| {
-                                        let kind = entry.kind;
-                                        let operable = entry.operable;
-                                        let entry_path = entry.path.clone();
-                                        let entry_name = entry.name.clone();
-                                        let icon = match kind {
-                                            nexus_ssh::RemoteFileKind::Directory => "▸",
-                                            nexus_ssh::RemoteFileKind::Symlink => "↗",
-                                            nexus_ssh::RemoteFileKind::File => "▤",
-                                            nexus_ssh::RemoteFileKind::Other => "·",
-                                        };
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .px_2()
+                                        .py_2()
+                                        .border_b_1()
+                                        .border_color(Palette::border())
+                                        .child(remote_nav_button(
+                                            "remote-back",
+                                            "‹",
+                                            remote_can_back,
+                                            cx.listener(|this, _, window, cx| {
+                                                this.browse_remote_back(window, cx);
+                                            }),
+                                        ))
+                                        .child(remote_nav_button(
+                                            "remote-forward",
+                                            "›",
+                                            remote_can_forward,
+                                            cx.listener(|this, _, window, cx| {
+                                                this.browse_remote_forward(window, cx);
+                                            }),
+                                        ))
+                                        .child(remote_nav_button(
+                                            "remote-up",
+                                            "↑",
+                                            parent.is_some(),
+                                            cx.listener(move |this, _, window, cx| {
+                                                if let (Some(host_id), Some(parent)) =
+                                                    (remote_browser_host, parent.clone())
+                                                {
+                                                    this.browse_remote_path(
+                                                        host_id, parent, window, cx,
+                                                    );
+                                                }
+                                            }),
+                                        ))
+                                        .child(remote_nav_button(
+                                            "remote-refresh",
+                                            "↻",
+                                            !remote_browser_loading,
+                                            cx.listener(|this, _, window, cx| {
+                                                this.refresh_remote_browser(window, cx);
+                                            }),
+                                        ))
+                                        .child(
+                                            div()
+                                                .ml_1()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .rounded_md()
+                                                .border_1()
+                                                .border_color(Palette::border())
+                                                .bg(Palette::surface_muted())
+                                                .px_2()
+                                                .py_1()
+                                                .text_size(px(9.5))
+                                                .text_color(Palette::muted())
+                                                .child(path_label),
+                                        ),
+                                )
+                                .when(remote_browser_loading, |this| {
+                                    this.child(
                                         div()
-                                            .id(("remote-entry", index))
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
+                                            .px_3()
+                                            .py_3()
+                                            .text_size(px(10.0))
+                                            .text_color(Palette::accent())
+                                            .child("Loading directory…"),
+                                    )
+                                })
+                                .when_some(remote_browser_error, |this, error| {
+                                    this.child(
+                                        div()
+                                            .mx_2()
+                                            .my_2()
                                             .rounded_md()
+                                            .bg(Palette::surface_muted())
+                                            .border_1()
+                                            .border_color(Palette::danger())
                                             .px_2()
                                             .py_2()
-                                            .when(operable, |this| this.cursor_pointer())
-                                            .text_size(px(10.5))
-                                            .text_color(if operable {
-                                                Palette::foreground()
-                                            } else {
-                                                Palette::faint()
-                                            })
-                                            .hover(|this| this.bg(Palette::surface()))
-                                            .child(icon)
-                                            .child(entry.name)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                if !operable {
-                                                    this.settings_notice = Some(
-                                                        "This remote filename is not valid UTF-8; the MVP shows it read-only to avoid addressing the wrong byte path."
-                                                            .to_owned(),
-                                                    );
-                                                    cx.notify();
-                                                    return;
-                                                }
-                                                if let Some(host_id) = remote_browser_host {
-                                                    if kind == nexus_ssh::RemoteFileKind::Directory {
-                                                        this.browse_remote_path(
-                                                            host_id,
-                                                            entry_path.clone(),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    } else if kind == nexus_ssh::RemoteFileKind::File {
-                                                        this.download_remote_file(
-                                                            host_id,
-                                                            entry_path.clone(),
-                                                            entry_name.clone(),
-                                                            cx,
-                                                        );
-                                                    }
-                                                }
-                                            }))
-                                    },
-                                )),
+                                            .text_size(px(9.5))
+                                            .text_color(Palette::danger())
+                                            .child(error),
+                                    )
+                                })
+                                .when(!remote_browser_loading && remote_entries.is_empty(), |this| {
+                                    this.child(
+                                        div()
+                                            .px_3()
+                                            .py_4()
+                                            .text_size(px(10.0))
+                                            .text_color(Palette::faint())
+                                            .child("This directory is empty"),
+                                    )
+                                })
+                                .children(
+                                    remote_entries.into_iter().enumerate().map(
+                                        |(index, entry)| {
+                                            let kind = entry.kind;
+                                            let operable = entry.operable;
+                                            let browse_path = entry.path.clone();
+                                            let download_path = entry.path.clone();
+                                            let download_name = entry.name.clone();
+                                            let display_name = entry.name.clone();
+                                            let size = entry.metadata.size.map(format_bytes);
+                                            let icon = match kind {
+                                                nexus_ssh::RemoteFileKind::Directory => "▸",
+                                                nexus_ssh::RemoteFileKind::Symlink => "↗",
+                                                nexus_ssh::RemoteFileKind::File => "▤",
+                                                nexus_ssh::RemoteFileKind::Other => "·",
+                                            };
+
+                                            div()
+                                                .id(("remote-entry", index))
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .px_2()
+                                                .py_2()
+                                                .border_b_1()
+                                                .border_color(Palette::border())
+                                                .hover(|this| this.bg(Palette::surface()))
+                                                .child(
+                                                    div()
+                                                        .id(("remote-entry-name", index))
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .min_w_0()
+                                                        .when(
+                                                            operable
+                                                                && kind
+                                                                    == nexus_ssh::RemoteFileKind::Directory,
+                                                            |this| this.cursor_pointer(),
+                                                        )
+                                                        .text_size(px(10.5))
+                                                        .text_color(if operable {
+                                                            Palette::foreground()
+                                                        } else {
+                                                            Palette::faint()
+                                                        })
+                                                        .child(icon)
+                                                        .child(display_name)
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                if !operable {
+                                                                    this.settings_notice = Some(
+                                                                        "This remote filename is not a safe UTF-8 path component; it is read-only to avoid addressing the wrong remote object."
+                                                                            .to_owned(),
+                                                                    );
+                                                                    cx.notify();
+                                                                    return;
+                                                                }
+                                                                if kind
+                                                                    == nexus_ssh::RemoteFileKind::Directory
+                                                                {
+                                                                    if let Some(host_id) =
+                                                                        remote_browser_host
+                                                                    {
+                                                                        this.browse_remote_path(
+                                                                            host_id,
+                                                                            browse_path.clone(),
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    }
+                                                                }
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .when_some(size, |this, size| {
+                                                            this.child(
+                                                                div()
+                                                                    .text_size(px(8.5))
+                                                                    .text_color(Palette::faint())
+                                                                    .child(size),
+                                                            )
+                                                        })
+                                                        .when(
+                                                            operable
+                                                                && kind
+                                                                    == nexus_ssh::RemoteFileKind::File,
+                                                            |this| {
+                                                                this.child(
+                                                                    div()
+                                                                        .id((
+                                                                            "download-remote-entry",
+                                                                            index,
+                                                                        ))
+                                                                        .cursor_pointer()
+                                                                        .rounded_md()
+                                                                        .px_2()
+                                                                        .py_1()
+                                                                        .text_size(px(10.0))
+                                                                        .text_color(Palette::accent())
+                                                                        .hover(|this| {
+                                                                            this.bg(
+                                                                                Palette::surface_raised(),
+                                                                            )
+                                                                        })
+                                                                        .child("↓")
+                                                                        .on_click(cx.listener(
+                                                                            move |this, _, _, cx| {
+                                                                                if let Some(host_id) =
+                                                                                    remote_browser_host
+                                                                                {
+                                                                                    this.download_remote_file(
+                                                                                        host_id,
+                                                                                        download_path
+                                                                                            .clone(),
+                                                                                        download_name
+                                                                                            .clone(),
+                                                                                        cx,
+                                                                                    );
+                                                                                }
+                                                                            },
+                                                                        )),
+                                                                )
+                                                            },
+                                                        ),
+                                                )
+                                        },
+                                    ),
+                                )
                         )
                     })
                     .when(self.remote_browser_path.is_none(), |this| {
@@ -1497,8 +1807,10 @@ impl WorkspaceView {
                         Palette::danger()
                     }
                 };
+                let tab_group: SharedString = format!("tab-hover-{index}").into();
                 div()
                     .id(SharedString::from(tab.id.to_string()))
+                    .group(tab_group.clone())
                     .flex()
                     .items_center()
                     .min_w(px(176.0))
@@ -1517,6 +1829,7 @@ impl WorkspaceView {
                     })
                     .border_r_1()
                     .border_color(Palette::border())
+                    .hover(|this| this.bg(Palette::surface_raised()))
                     .child(
                         div()
                             .id(("select-tab", index))
@@ -1529,7 +1842,6 @@ impl WorkspaceView {
                             .gap_2()
                             .px_2()
                             .cursor_pointer()
-                            .hover(|this| this.bg(Palette::surface_raised()))
                             .when(tab.pinned, |this| this.child("⌖"))
                             .when(remote, |this| this.child("⌁"))
                             .child(div().size(px(6.0)).rounded_full().bg(status_color))
@@ -1569,10 +1881,11 @@ impl WorkspaceView {
                             .cursor_pointer()
                             .text_size(px(15.0))
                             .text_color(Palette::faint())
-                            .hover(|this| {
-                                this.bg(Palette::surface_raised())
-                                    .text_color(Palette::foreground())
+                            .opacity(0.0)
+                            .group_hover(tab_group, |this| {
+                                this.opacity(1.0).text_color(Palette::foreground())
                             })
+                            .hover(|this| this.bg(Palette::background()))
                             .child("×")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.request_close_at(index, cx);
@@ -1600,6 +1913,7 @@ impl WorkspaceView {
                     .items_center()
                     .justify_center()
                     .w(px(42.0))
+                    .h_full()
                     .cursor_pointer()
                     .text_size(px(20.0))
                     .text_color(Palette::muted())
@@ -2128,12 +2442,15 @@ impl Render for WorkspaceView {
                     div()
                         .flex()
                         .flex_1()
+                        .w_full()
+                        .h_full()
                         .min_h_0()
                         .when_some(active_pane, |this, pane| {
                             this.child(
                                 div()
                                     .flex()
                                     .flex_col()
+                                    .w_full()
                                     .h_full()
                                     .flex_1()
                                     .min_w_0()
@@ -2382,6 +2699,55 @@ fn dialog_button(
         .on_click(listener)
 }
 
+fn remote_path_display(path: &RemotePath) -> String {
+    match path.as_str() {
+        "." => "~".to_owned(),
+        value if value.starts_with("./") => format!("~/{}", &value[2..]),
+        value => value.to_owned(),
+    }
+}
+
+fn ellipsize_middle(value: &str, max_chars: usize) -> String {
+    let chars = value.chars().collect::<Vec<_>>();
+    if chars.len() <= max_chars || max_chars < 5 {
+        return value.to_owned();
+    }
+    let available = max_chars - 1;
+    let left = available / 2;
+    let right = available - left;
+    format!(
+        "{}…{}",
+        chars[..left].iter().collect::<String>(),
+        chars[chars.len() - right..].iter().collect::<String>()
+    )
+}
+
+fn remote_nav_button(
+    id: &'static str,
+    _label: &'static str,
+    enabled: bool,
+    listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(24.0))
+        .rounded_md()
+        .text_size(px(15.0))
+        .text_color(if enabled {
+            Palette::foreground()
+        } else {
+            Palette::faint()
+        })
+        .when(enabled, |this| {
+            this.cursor_pointer()
+                .hover(|this| this.bg(Palette::surface_raised()))
+                .on_click(listener)
+        })
+}
+
 fn sidebar_button(
     id: impl Into<gpui::ElementId>,
     label: &'static str,
@@ -2507,5 +2873,45 @@ fn format_bytes(bytes: u64) -> String {
         format!("{:.1} KiB", bytes / KIB)
     } else {
         format!("{} B", bytes as u64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ellipsize_middle, format_bytes, remote_path_display};
+    use nexus_ssh::RemotePath;
+
+    #[test]
+    fn middle_ellipsis_preserves_both_path_ends() {
+        let value = ellipsize_middle("/srv/releases/2026/07/application/build/output", 20);
+        assert_eq!(value.chars().count(), 20);
+        assert!(value.starts_with("/srv/rele"));
+        assert!(value.ends_with("ild/output"));
+        assert!(value.contains('…'));
+    }
+
+    #[test]
+    fn middle_ellipsis_keeps_short_values() {
+        assert_eq!(ellipsize_middle("/var/log", 20), "/var/log");
+    }
+
+    #[test]
+    fn remote_home_is_presented_as_tilde_path() {
+        assert_eq!(remote_path_display(&RemotePath::home()), "~");
+        assert_eq!(
+            remote_path_display(&RemotePath::new("./.config/nexus").unwrap()),
+            "~/.config/nexus"
+        );
+        assert_eq!(
+            remote_path_display(&RemotePath::new("/srv/releases").unwrap()),
+            "/srv/releases"
+        );
+    }
+
+    #[test]
+    fn byte_sizes_use_binary_units() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1_536), "1.5 KiB");
+        assert_eq!(format_bytes(2 * 1024 * 1024), "2.0 MiB");
     }
 }

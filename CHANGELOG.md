@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.3 — bottom-anchored blocks, SFTP navigation and Git/path feedback (2026-07-29)
+
+- Anchored short block histories above the bottom composer while preserving normal scrolling for long timelines.
+- Rebuilt the remote SFTP browser as a nested host-aware surface with middle path ellipsis, Back/Forward/Up/Refresh controls, bounded navigation history, stale-response protection, file sizes and explicit downloads.
+- Fixed Git refresh retry/CWD generation behavior, added a visible detecting state, raised the background timeout budget and added a safe GUI-launch PATH fallback.
+- Added exact-range existing-path diagnostics in the native command editor without executing shell expansion.
+- Made each tab a single hover group so its close control is hidden at rest and appears inside the tab; expanded the plus target to the full bar height.
+- Documented and statically guarded the existing authoritative `gpui-terminal`/`alacritty_terminal` core; `vte` remains semantic projection only.
+- Added regression tests for middle ellipsis, byte-size rendering, UTF-8 path ranges and Git status summaries.
+
 ## 0.3.2 — bottom composer, native history sheet and SSH lifecycle hardening (2026-07-29)
 
 - Made the workspace, pane and native timeline explicitly own the full available height; the block list consumes remaining space and the composer is non-shrinking at the bottom edge.

@@ -7,8 +7,11 @@ use gpui::{
     AnyElement, ClipboardItem, Context, Edges, Entity, EntityInputHandler, IntoElement, Render,
     SharedString, Task, Window, div, prelude::*, px,
 };
-use gpui_component::input::{Input, InputEvent, InputState, Position};
 use gpui_component::scroll::ScrollableElement;
+use gpui_component::{
+    highlighter::{Diagnostic, DiagnosticSeverity},
+    input::{Input, InputEvent, InputState, Position},
+};
 use gpui_terminal::{TerminalConfig as GpuiTerminalConfig, TerminalView};
 use nexus_domain::{
     AppConfig, BlockId, BlockRecord, BlockStatus, ByteRange, ClipboardRequest, CommandSource,
@@ -96,6 +99,7 @@ pub struct PaneView {
     force_classic: bool,
     status_message: Option<String>,
     last_git_cwd: Option<PathBuf>,
+    git_request_pending: bool,
     last_catalog_generation: u64,
     last_git_completed_block: Option<BlockId>,
     unread_output: bool,
@@ -193,6 +197,7 @@ impl PaneView {
             force_classic: false,
             status_message: None,
             last_git_cwd: None,
+            git_request_pending: false,
             last_catalog_generation: 0,
             last_git_completed_block: None,
             unread_output: false,
@@ -335,6 +340,7 @@ impl PaneView {
                 }
                 InputEvent::Focus => {
                     this.unread_output = false;
+                    this.request_git_refresh(window, cx);
                     cx.notify();
                 }
                 InputEvent::Blur | InputEvent::PressEnter { secondary: true } => {}
@@ -631,9 +637,12 @@ impl PaneView {
     fn request_path_validation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.config.ergonomics.path_highlighting.enabled {
             self.path_decorations.clear();
+            self.apply_path_diagnostics(cx);
             return;
         }
         let tokens = nexus_ergonomics::likely_path_decorations(&self.controller.editor_snapshot);
+        self.path_decorations.clear();
+        self.apply_path_diagnostics(cx);
         let cancellation = CancellationToken::new();
         self.controller
             .register_cancellation("path", cancellation.clone());
@@ -661,6 +670,7 @@ impl PaneView {
                         && generation == this.controller.editor_generation
                     {
                         this.path_decorations = batch.decorations;
+                        this.apply_path_diagnostics(cx);
                         cx.notify();
                     }
                 });
@@ -689,9 +699,16 @@ impl PaneView {
     fn request_git_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.config.ergonomics.git.enabled || self.snapshot.cwd_is_remote {
             self.controller.git_context = GitContext::default();
+            self.last_git_cwd = None;
+            self.last_git_completed_block = None;
+            self.git_request_pending = false;
             return;
         }
         let Some(cwd) = self.snapshot.cwd.clone() else {
+            self.controller.git_context = GitContext::default();
+            self.last_git_cwd = None;
+            self.last_git_completed_block = None;
+            self.git_request_pending = false;
             return;
         };
         let completed_block = self
@@ -703,43 +720,96 @@ impl PaneView {
             .map(|block| block.id);
         let cwd_unchanged = self.last_git_cwd.as_ref() == Some(&cwd);
         let completion_unchanged = self.last_git_completed_block == completed_block;
-        if cwd_unchanged && completion_unchanged {
+        if self.git_request_pending || (cwd_unchanged && completion_unchanged) {
             return;
         }
-        self.last_git_cwd = Some(cwd.clone());
-        self.last_git_completed_block = completed_block;
+        if !cwd_unchanged {
+            self.controller.git_context = GitContext::default();
+        }
         let generation = self.snapshot.generation;
         let request = GitRequest {
             request_id: RequestId::new(),
             session_id: self.session_id,
             generation,
-            cwd,
+            cwd: cwd.clone(),
             timeout: Duration::from_millis(self.config.ergonomics.git.timeout_ms),
             include_ahead_behind: self.config.ergonomics.git.show_ahead_behind,
         };
         let Ok(receiver) = self.services.git.request(request) else {
             return;
         };
+        self.git_request_pending = true;
         let task = cx.spawn_in(window, async move |this, cx| {
             if let Ok(result) = receiver.recv_async().await {
-                let _ = this.update_in(cx, |this, _, cx| {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.git_request_pending = false;
                     match result {
                         Ok(response)
                             if response.session_id == this.session_id
-                                && response.generation <= this.snapshot.generation =>
+                                && response.generation <= this.snapshot.generation
+                                && this.snapshot.cwd.as_ref() == Some(&cwd) =>
                         {
                             this.controller.git_context = response.context;
+                            this.last_git_cwd = Some(cwd.clone());
+                            this.last_git_completed_block = completed_block;
                         }
-                        Ok(_) => {}
+                        Ok(_) => {
+                            this.request_git_refresh(window, cx);
+                        }
                         Err(error) => {
+                            // Keep the successful refresh key unchanged so focus or the next
+                            // session snapshot can retry a transient timeout/busy failure.
                             tracing::debug!(%error, "Git context unavailable");
                         }
                     }
                     cx.notify();
                 });
+            } else {
+                let _ = this.update_in(cx, |this, _, cx| {
+                    this.git_request_pending = false;
+                    cx.notify();
+                });
             }
         });
         self._tasks.push(task);
+    }
+
+    fn apply_path_diagnostics(&mut self, cx: &mut Context<Self>) {
+        let text = self.composer.read(cx).value().to_string();
+        let diagnostics = self
+            .path_decorations
+            .iter()
+            .filter(|decoration| {
+                matches!(
+                    decoration.state,
+                    PathValidationState::ExistingFile
+                        | PathValidationState::ExistingDirectory
+                        | PathValidationState::ExistingExecutable
+                        | PathValidationState::ExistingSymlink
+                )
+            })
+            .filter_map(|decoration| {
+                let range = byte_range_to_input_positions(&text, decoration.range)?;
+                let kind = match decoration.state {
+                    PathValidationState::ExistingDirectory => "directory",
+                    PathValidationState::ExistingExecutable => "executable",
+                    PathValidationState::ExistingSymlink => "symlink",
+                    _ => "file",
+                };
+                Some(
+                    Diagnostic::new(range, format!("Existing {kind}"))
+                        .with_severity(DiagnosticSeverity::Info)
+                        .with_source("Nexus path validation"),
+                )
+            })
+            .collect::<Vec<_>>();
+        self.composer.update(cx, |input, cx| {
+            if let Some(set) = input.diagnostics_mut() {
+                set.clear();
+                set.extend(diagnostics);
+                cx.notify();
+            }
+        });
     }
 
     fn reconcile_history(&mut self) {
@@ -1565,7 +1635,7 @@ impl PaneView {
 
     fn render_inline_capture(
         &mut self,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let block = self
@@ -1594,6 +1664,9 @@ impl PaneView {
         div()
             .flex()
             .flex_col()
+            .flex_1()
+            .w_full()
+            .h_full()
             .size_full()
             .min_h_0()
             .overflow_hidden()
@@ -1709,10 +1782,17 @@ impl PaneView {
                 div()
                     .id("block-timeline")
                     .flex_1()
+                    .w_full()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .when(omitted_blocks > 0, |this| {
-                        this.child(
+                    .child(
+                        div()
+                            .min_h_full()
+                            .flex()
+                            .flex_col()
+                            .justify_end()
+                            .when(omitted_blocks > 0, |this| {
+                                this.child(
                             div()
                                 .px_4()
                                 .py_2()
@@ -1752,8 +1832,9 @@ impl PaneView {
                                     )
                                 })),
                         )
-                    })
-                    .children(rendered_blocks),
+                            })
+                            .children(rendered_blocks),
+                    ),
             )
             .child(self.render_composer(cwd, window, cx))
             .when_some(self.overlay.as_ref(), |this, _| {
@@ -2146,11 +2227,17 @@ impl PaneView {
             .to_owned()
             .into();
         let git = &self.controller.git_context;
-        let branch = git.display_branch().unwrap_or("no repository").to_owned();
-        let dirty = if git.is_repository() {
-            format!("+{} ~{} ?{}", git.staged, git.modified, git.untracked)
+        let branch = if self.git_request_pending {
+            "detecting…".to_owned()
         } else {
-            "—".to_owned()
+            git.display_branch()
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| "not a repository".to_owned())
+        };
+        let dirty = if self.git_request_pending {
+            "detecting…".to_owned()
+        } else {
+            git_context_summary(git, self.config.ergonomics.git.show_ahead_behind)
         };
         let ghost = self
             .config
@@ -2173,6 +2260,9 @@ impl PaneView {
             .on_action(cx.listener(Self::cancel_overlay))
             .flex()
             .flex_col()
+            .flex_shrink_0()
+            .w_full()
+            .min_h(px(96.0))
             .border_t_1()
             .border_color(Palette::border())
             .bg(Palette::background())
@@ -2250,20 +2340,27 @@ impl PaneView {
                             .child("❯"),
                     )
                     .child(
-                        Input::new(&self.composer)
-                            .appearance(false)
-                            .when_some(ghost, |input, ghost| {
-                                input.suffix(
-                                    div()
-                                        .absolute()
-                                        .max_w(px(360.0))
-                                        .overflow_hidden()
-                                        .font_family(font_family.clone())
-                                        .text_size(px(11.5))
-                                        .text_color(Palette::faint())
-                                        .child(ghost),
-                                )
-                            }),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_family(font_family.clone())
+                            .text_size(px(self.config.terminal.font_size))
+                            .child(
+                                Input::new(&self.composer)
+                                    .appearance(false)
+                                    .when_some(ghost, |input, ghost| {
+                                        input.suffix(
+                                            div()
+                                                .absolute()
+                                                .max_w(px(360.0))
+                                                .overflow_hidden()
+                                                .font_family(font_family.clone())
+                                                .text_size(px(11.5))
+                                                .text_color(Palette::faint())
+                                                .child(ghost),
+                                        )
+                                    }),
+                            ),
                     ),
             )
             .child(
@@ -2319,10 +2416,10 @@ impl PaneView {
         div()
             .id("native-picker-overlay")
             .absolute()
-            .left(px(80.0))
-            .right(px(80.0))
-            .bottom(px(116.0))
-            .max_h(px(440.0))
+            .left(px(12.0))
+            .right(px(12.0))
+            .bottom(px(104.0))
+            .max_h(px(330.0))
             .key_context("NexusOverlay")
             .on_action(cx.listener(Self::open_history))
             .on_action(cx.listener(Self::picker_next))
@@ -2337,7 +2434,6 @@ impl PaneView {
             .border_1()
             .border_color(Palette::border())
             .bg(Palette::surface_raised())
-            .shadow_lg()
             .p_2()
             .child(
                 div()
@@ -2381,7 +2477,7 @@ impl PaneView {
                     .flex()
                     .flex_col()
                     .mt_2()
-                    .max_h(px(330.0))
+                    .max_h(px(220.0))
                     .id("overlay-scroll")
                     .overflow_y_scroll()
                     .children(rows.into_iter().enumerate().map(|(index, row)| {
@@ -2458,6 +2554,9 @@ impl Render for PaneView {
             .relative()
             .flex()
             .flex_col()
+            .flex_1()
+            .w_full()
+            .h_full()
             .size_full()
             .min_h_0()
             .overflow_hidden()
@@ -2763,6 +2862,71 @@ fn render_output_line(
         }))
 }
 
+fn byte_range_to_input_positions(
+    text: &str,
+    range: ByteRange,
+) -> Option<std::ops::Range<Position>> {
+    if range.start > range.end || range.end > text.len() {
+        return None;
+    }
+    if !text.is_char_boundary(range.start) || !text.is_char_boundary(range.end) {
+        return None;
+    }
+    Some(
+        byte_offset_to_input_position(text, range.start)
+            ..byte_offset_to_input_position(text, range.end),
+    )
+}
+
+fn byte_offset_to_input_position(text: &str, offset: usize) -> Position {
+    let prefix = &text[..offset];
+    let line = prefix.bytes().filter(|byte| *byte == b'\n').count() as u32;
+    let column = prefix
+        .rsplit_once('\n')
+        .map_or(prefix, |(_, tail)| tail)
+        .chars()
+        .count() as u32;
+    Position::new(line, column)
+}
+
+fn git_context_summary(git: &GitContext, include_ahead_behind: bool) -> String {
+    if !git.is_repository() {
+        return "—".to_owned();
+    }
+    let mut parts = Vec::new();
+    if git.staged > 0 {
+        parts.push(format!("+{}", git.staged));
+    }
+    if git.modified > 0 {
+        parts.push(format!("~{}", git.modified));
+    }
+    if git.untracked > 0 {
+        parts.push(format!("?{}", git.untracked));
+    }
+    if git.conflicted > 0 {
+        parts.push(format!("!{}", git.conflicted));
+    }
+    if include_ahead_behind {
+        if let Some(ahead) = git.ahead.filter(|value| *value > 0) {
+            parts.push(format!("↑{ahead}"));
+        }
+        if let Some(behind) = git.behind.filter(|value| *value > 0) {
+            parts.push(format!("↓{behind}"));
+        }
+    }
+    if git.operation != nexus_intelligence::GitOperation::None {
+        parts.push(format!("{:?}", git.operation).to_lowercase());
+    }
+    if git.stale {
+        parts.push("stale".to_owned());
+    }
+    if parts.is_empty() {
+        "clean".to_owned()
+    } else {
+        parts.join(" ")
+    }
+}
+
 fn path_decoration_summary(decorations: &[PathDecoration]) -> String {
     let mut existing = 0usize;
     let mut denied = 0usize;
@@ -2822,4 +2986,50 @@ fn mode_label(mode: InteractionMode) -> &'static str {
 
 fn on_off(value: bool) -> &'static str {
     if value { "on" } else { "off" }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{byte_range_to_input_positions, git_context_summary};
+    use gpui_component::input::Position;
+    use nexus_domain::ByteRange;
+    use nexus_intelligence::{GitContext, GitOperation};
+    use std::path::PathBuf;
+
+    #[test]
+    fn path_byte_ranges_map_to_unicode_positions() {
+        let text = "cat ./папка/file.txt\nprintf ok";
+        let start = text.find("./папка").expect("path start");
+        let end = start + "./папка/file.txt".len();
+        assert_eq!(
+            byte_range_to_input_positions(text, ByteRange { start, end }),
+            Some(Position::new(0, 4)..Position::new(0, 20))
+        );
+    }
+
+    #[test]
+    fn path_byte_ranges_reject_invalid_utf8_boundaries() {
+        let text = "é";
+        assert!(byte_range_to_input_positions(text, ByteRange { start: 1, end: 2 }).is_none());
+    }
+
+    #[test]
+    fn git_summary_reports_worktree_state() {
+        let context = GitContext {
+            repository_root: Some(PathBuf::from("/tmp/repo")),
+            branch: Some("main".to_owned()),
+            staged: 2,
+            modified: 3,
+            untracked: 1,
+            conflicted: 1,
+            ahead: Some(4),
+            behind: Some(2),
+            operation: GitOperation::Rebase,
+            ..GitContext::default()
+        };
+        assert_eq!(
+            git_context_summary(&context, true),
+            "+2 ~3 ?1 !1 ↑4 ↓2 rebase"
+        );
+    }
 }
