@@ -3753,6 +3753,7 @@ dependencies = [
  "anyhow",
  "gpui",
  "gpui-component",
+ "nexus-domain",
  "nexus-ssh",
  "nexus-ui",
  "tracing",

@@ -35,3 +35,7 @@ The 2026-07-29 corrective pass additionally applied the UI, submit-pipeline, wor
 ## current-3/current-4 correction
 
 The follow-up pass is documented in `docs/FIX_CURRENT_3_4_2026-07-29.md`. Static source/TOML/shell/archive checks were executed in the packaging environment. Rust compilation and macOS GPUI/OpenSSH execution still require the release-gate commands above because the packaging environment has no Rust toolchain or macOS runtime.
+
+## Iteration 1 UI/SSH hardening
+
+The 2026-07-29 iteration adds the full-height bottom-composer layout, global monospace theme propagation for native inputs, bottom-anchored native picker UX, immediate Classic SSH capture readiness and deterministic askpass worker/socket teardown. Details are in `docs/ITERATION_1_UI_SSH_HARDENING_2026-07-29.md`.

@@ -30,6 +30,8 @@ qa:
 run:
     RUST_LOG=${RUST_LOG:-nexus=info} cargo run -p nexus-app
 
+dev: run
+
 release:
     cargo build -p nexus-app --release
 

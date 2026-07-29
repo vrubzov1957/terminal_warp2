@@ -286,6 +286,13 @@ mod tests {
     }
 
     #[test]
+    fn first_result_is_selected_for_immediate_enter_acceptance() {
+        let mut picker = PickerState::new(OverlayKind::History, "git ".to_owned(), 4);
+        picker.replace_items(vec![Item("git status"), Item("git log")]);
+        assert_eq!(picker.selected().map(|item| item.0), Some("git status"));
+    }
+
+    #[test]
     fn selection_is_stable_when_late_batches_arrive() {
         let mut picker = PickerState::new(OverlayKind::Completion, String::new(), 0);
         picker.replace_items(vec![Item("alpha"), Item("beta")]);

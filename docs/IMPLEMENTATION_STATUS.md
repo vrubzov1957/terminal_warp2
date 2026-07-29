@@ -26,6 +26,22 @@ The following are not blockers because the source specifications classify them a
 - Kitty/Sixel/iTerm image protocols;
 - AI, cloud sync, plugin marketplace and JavaScript completion specs.
 
+## SSH Manager stage
+
+The current tree contains a functional Stage 3 foundation rather than the complete SSH Manager 1.0 scope:
+
+- saved hosts and `~/.ssh/config` alias import;
+- system OpenSSH capability discovery;
+- dedicated ControlMaster broker with short private runtime sockets;
+- native askpass/keychain routing;
+- managed SSH tabs using the existing PTY/terminal path;
+- structured SFTP directory listing and file transfer;
+- transfer progress/cancellation models;
+- local, remote and dynamic forwarding backend;
+- remote browser and upload/download actions in the SSH sidebar.
+
+The remaining Stage 3 product gaps include Quick Connect, full folders/tags/favorites CRUD, dedicated unknown/changed host-key dialogs, drag-and-drop upload, complete transfer retry/resume/queue UX, forwarding management UI, reconnect/sleep-wake orchestration and the full Enhanced Remote integration flow. These are not claimed as complete by this source archive.
+
 ## Release validation still required
 
 This repository was assembled in an environment without Rust or a macOS runtime. Therefore cargo compilation, GPUI execution, PTY/TUI conformance, IME, Instruments budgets and the 24-hour soak are release gates rather than completed claims. See `VALIDATION_REPORT.md`.

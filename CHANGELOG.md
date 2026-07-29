@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.2 — bottom composer, native history sheet and SSH lifecycle hardening (2026-07-29)
+
+- Made the workspace, pane and native timeline explicitly own the full available height; the block list consumes remaining space and the composer is non-shrinking at the bottom edge.
+- Applied the configured terminal monospace family and size to the global `gpui-component` mono theme so the native command editor and picker query no longer fall back to proportional UI typography.
+- Reworked history/completion/file results into a compact bottom-anchored sheet above the composer while preserving native draft ownership and insert-without-execution semantics.
+- Marked Classic SSH panes ready immediately in direct terminal capture mode instead of waiting for a local shell-integration timeout.
+- Added deterministic askpass broker shutdown, prompt-wait cancellation and socket cleanup to prevent worker/socket leaks across failed or repeated SSH connection attempts.
+- Added regression coverage for immediate history acceptance, Classic SSH startup mode and askpass teardown.
+- Restored `just dev` as an alias of the normal application run recipe used by the existing workflow.
+
 ## 0.3.1 — current-3/current-4 runtime correction (2026-07-29)
 
 - Fixed full-height pane ownership so the native composer is pinned to the bottom of the window.

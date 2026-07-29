@@ -10,8 +10,11 @@ use std::{
     env,
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::Arc,
-    thread,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 use tempfile::TempDir;
@@ -29,6 +32,8 @@ struct PromptResponse {
 pub(crate) struct AskpassBroker {
     socket_path: PathBuf,
     _directory: Arc<TempDir>,
+    running: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
 }
 
 #[derive(Debug, Default)]
@@ -70,10 +75,15 @@ impl AskpassBroker {
             listener.set_nonblocking(false)?;
             let pending_for_thread = Arc::clone(&prompt_router);
             let reference_for_thread = password_reference.clone();
-            thread::Builder::new()
+            let running = Arc::new(AtomicBool::new(true));
+            let running_for_thread = Arc::clone(&running);
+            let worker = thread::Builder::new()
                 .name(format!("nexus-askpass-{host_id}"))
                 .spawn(move || {
                     for connection in listener.incoming() {
+                        if !running_for_thread.load(Ordering::Acquire) {
+                            break;
+                        }
                         let Ok(mut stream) = connection else {
                             break;
                         };
@@ -120,11 +130,11 @@ impl AskpassBroker {
                             message: prompt_text,
                             deadline: Instant::now() + ASKPASS_TIMEOUT,
                         });
-                        if event_tx.send(event).is_err() {
+                        if !send_event(&event_tx, event, &running_for_thread) {
                             pending_for_thread.pending.lock().remove(&prompt_id);
                             continue;
                         }
-                        let response = response_rx.recv_timeout(ASKPASS_TIMEOUT).ok();
+                        let response = wait_for_response(&response_rx, &running_for_thread);
                         pending_for_thread.pending.lock().remove(&prompt_id);
                         let Some(response) = response else {
                             continue;
@@ -147,6 +157,8 @@ impl AskpassBroker {
             Ok(Self {
                 socket_path,
                 _directory: directory,
+                running,
+                worker: Some(worker),
             })
         }
         #[cfg(not(unix))]
@@ -160,6 +172,60 @@ impl AskpassBroker {
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
     }
+}
+
+impl Drop for AskpassBroker {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::Release);
+        #[cfg(unix)]
+        {
+            use std::os::unix::net::UnixStream;
+
+            if let Ok(stream) = UnixStream::connect(&self.socket_path) {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+        }
+        if let Some(worker) = self.worker.take()
+            && worker.join().is_err()
+        {
+            tracing::warn!("askpass broker worker panicked while shutting down");
+        }
+    }
+}
+
+fn wait_for_response(
+    receiver: &flume::Receiver<PromptResponse>,
+    running: &AtomicBool,
+) -> Option<PromptResponse> {
+    let deadline = Instant::now() + ASKPASS_TIMEOUT;
+    while running.load(Ordering::Acquire) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        match receiver.recv_timeout(remaining.min(Duration::from_millis(100))) {
+            Ok(response) => return Some(response),
+            Err(flume::RecvTimeoutError::Timeout) => {}
+            Err(flume::RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+    None
+}
+
+fn send_event(sender: &Sender<SshEvent>, mut event: SshEvent, running: &AtomicBool) -> bool {
+    let deadline = Instant::now() + ASKPASS_TIMEOUT;
+    while running.load(Ordering::Acquire) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        match sender.send_timeout(event, remaining.min(Duration::from_millis(100))) {
+            Ok(()) => return true,
+            Err(flume::SendTimeoutError::Timeout(returned)) => event = returned,
+            Err(flume::SendTimeoutError::Disconnected(_)) => return false,
+        }
+    }
+    false
 }
 
 #[must_use]
@@ -231,5 +297,26 @@ mod tests {
             classify_prompt("Are you sure you want to continue connecting (yes/no)?"),
             AuthPromptKind::HostKeyConfirmation
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_broker_stops_worker_and_removes_socket() {
+        let (event_tx, _event_rx) = flume::bounded(1);
+        let prompt_router = Arc::new(PromptRouter::default());
+        let broker = AskpassBroker::start(
+            SshHostId::new(),
+            PasswordReference {
+                service: "dev.nexus.test".to_owned(),
+                account: "askpass-drop".to_owned(),
+            },
+            event_tx,
+            prompt_router,
+        )
+        .expect("start askpass broker");
+        let socket_path = broker.socket_path().to_path_buf();
+        assert!(socket_path.exists());
+        drop(broker);
+        assert!(!socket_path.exists());
     }
 }

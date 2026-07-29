@@ -38,4 +38,6 @@ Legend: **Implemented** means the source path exists; **Core delegated** means b
 
 ## Explicitly excluded or post-MVP
 
-AI, cloud sync, output persistence, plugin marketplace, JavaScript specs, deep remote/tmux semantics, remote filesystem browsing, full shell grammar, arbitrary previews, shell-owned buffer, Git fetch/pull, split panes, process restoration and terminal image protocols are not implemented because both specifications exclude or defer them.
+AI, cloud sync, output persistence, plugin marketplace, JavaScript specs, full shell grammar, arbitrary previews, shell-owned buffer, Git fetch/pull, split panes, process restoration and terminal image protocols remain excluded or deferred by the base and ergonomics specifications.
+
+Remote filesystem browsing is no longer an excluded item: the Stage 3 source includes a structured SFTP implementation and sidebar browser. Deep remote/tmux semantics and complete Enhanced Remote integration remain subsequent work.
