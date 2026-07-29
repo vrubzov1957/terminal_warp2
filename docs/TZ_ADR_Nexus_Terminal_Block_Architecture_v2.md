@@ -1,12 +1,12 @@
 # Техническое задание и Architecture Decision Record
 ## Nexus Terminal — нативный терминал с семантической блочной архитектурой
 
-**Версия документа:** 2.0  
-**Статус:** Proposed / Ready for Engineering Review  
-**Дата актуализации:** 29 июля 2026  
-**Основной стек:** Rust, GPUI, `portable-pty`, `alacritty_terminal` (`vte` внутри терминального ядра)  
-**Приоритетная платформа MVP:** macOS  
-**Аудитория:** Rust-разработчики, системные инженеры, UI-инженеры, QA, Product Manager  
+**Версия документа:** 2.0
+**Статус:** Proposed / Ready for Engineering Review
+**Дата актуализации:** 29 июля 2026
+**Основной стек:** Rust, GPUI, `portable-pty`, `alacritty_terminal` (`vte` внутри терминального ядра)
+**Приоритетная платформа MVP:** macOS
+**Аудитория:** Rust-разработчики, системные инженеры, UI-инженеры, QA, Product Manager
 **Основание:** переработка черновика `TZ_ADR_Terminal_Block_Architecture.md` с сохранением его продуктовой концепции и уточнением критичных архитектурных решений.
 
 ---

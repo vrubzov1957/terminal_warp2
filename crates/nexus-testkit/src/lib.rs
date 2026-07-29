@@ -1,6 +1,6 @@
 //! Deterministic PTY/VT fixtures shared by unit tests, benchmarks and manual QA.
 
-use nexus_domain::{PaneId, ProjectionSnapshot};
+use nexus_domain::{CommandSource, PaneId, ProjectionSnapshot, SessionId};
 use nexus_terminal::ProjectionEngine;
 
 pub const OSC_ST: &str = "\x1b\\";
@@ -31,7 +31,7 @@ pub fn alternate_screen_fixture() -> Vec<u8> {
 
 #[must_use]
 pub fn project(bytes: &[u8]) -> ProjectionSnapshot {
-    let mut engine = ProjectionEngine::new(PaneId::new(), 20_000);
+    let mut engine = ProjectionEngine::with_defaults(SessionId::new(), PaneId::new(), 20_000);
     engine.advance(bytes);
     engine.snapshot()
 }
@@ -43,7 +43,11 @@ mod tests {
 
     #[test]
     fn semantic_fixture_closes_block() {
-        let snapshot = project(&semantic_command("printf ok", "ok\r\n", 0));
+        let mut engine = ProjectionEngine::with_defaults(SessionId::new(), PaneId::new(), 20_000);
+        engine.advance(format!("\x1b]133;A{OSC_ST}\x1b]133;B{OSC_ST}").as_bytes());
+        engine.submit_command("printf ok".to_owned(), CommandSource::Typed);
+        engine.advance(format!("\x1b]133;C{OSC_ST}ok\r\n\x1b]133;D;0{OSC_ST}").as_bytes());
+        let snapshot = engine.snapshot();
         assert_eq!(snapshot.blocks.len(), 1);
         assert_eq!(snapshot.blocks[0].status, BlockStatus::Completed);
         assert_eq!(snapshot.blocks[0].exit_code, Some(0));
@@ -51,11 +55,14 @@ mod tests {
 
     #[test]
     fn alternate_screen_returns_to_prompt_projection() {
-        let mut engine = ProjectionEngine::new(PaneId::new(), 20_000);
-        engine.submit_command("htop".to_owned());
+        let mut engine = ProjectionEngine::with_defaults(SessionId::new(), PaneId::new(), 20_000);
+        engine.submit_command("htop".to_owned(), CommandSource::Typed);
         engine.advance(&alternate_screen_fixture());
         let snapshot = engine.snapshot();
-        assert_ne!(snapshot.interaction_mode, InteractionMode::AlternateScreenCapture);
+        assert_ne!(
+            snapshot.interaction_mode,
+            InteractionMode::AlternateScreenCapture
+        );
         assert!(snapshot.blocks[0].flags.used_alternate_screen);
     }
 }

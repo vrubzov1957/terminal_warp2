@@ -1,6 +1,9 @@
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
-use std::{fs, io, path::{Path, PathBuf}};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -13,6 +16,8 @@ pub enum ConfigError {
     Parse(#[from] toml::de::Error),
     #[error("failed to serialize configuration: {0}")]
     Serialize(#[from] toml::ser::Error),
+    #[error("configuration validation failed: {0}")]
+    Validation(String),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -21,9 +26,9 @@ pub struct AppConfig {
     pub shell: ShellConfig,
     pub terminal: TerminalConfig,
     pub appearance: AppearanceConfig,
-    pub history: HistoryConfig,
     pub security: SecurityConfig,
     pub blocks: BlockUiConfig,
+    pub ergonomics: ErgonomicsConfig,
 }
 
 impl Default for AppConfig {
@@ -32,9 +37,9 @@ impl Default for AppConfig {
             shell: ShellConfig::default(),
             terminal: TerminalConfig::default(),
             appearance: AppearanceConfig::default(),
-            history: HistoryConfig::default(),
             security: SecurityConfig::default(),
             blocks: BlockUiConfig::default(),
+            ergonomics: ErgonomicsConfig::default(),
         }
     }
 }
@@ -104,6 +109,7 @@ pub struct AppearanceConfig {
     pub window_blur_radius: f32,
     pub show_in_dock: bool,
     pub zoom: f32,
+    pub reduced_motion: bool,
 }
 
 impl Default for AppearanceConfig {
@@ -115,24 +121,7 @@ impl Default for AppearanceConfig {
             window_blur_radius: 1.0,
             show_in_dock: true,
             zoom: 1.0,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default)]
-pub struct HistoryConfig {
-    pub persist_commands: bool,
-    pub persist_output: bool,
-    pub max_commands: usize,
-}
-
-impl Default for HistoryConfig {
-    fn default() -> Self {
-        Self {
-            persist_commands: true,
-            persist_output: false,
-            max_commands: 50_000,
+            reduced_motion: false,
         }
     }
 }
@@ -143,6 +132,7 @@ pub struct SecurityConfig {
     pub osc52: Osc52Policy,
     pub allow_file_links: bool,
     pub redact_environment_in_logs: bool,
+    pub max_osc_payload_bytes: usize,
 }
 
 impl Default for SecurityConfig {
@@ -151,6 +141,7 @@ impl Default for SecurityConfig {
             osc52: Osc52Policy::Ask,
             allow_file_links: true,
             redact_environment_in_logs: true,
+            max_osc_payload_bytes: 32 * 1024,
         }
     }
 }
@@ -170,6 +161,8 @@ pub struct BlockUiConfig {
     pub show_cwd: bool,
     pub show_duration: bool,
     pub max_live_lines: usize,
+    pub max_materialized_blocks: usize,
+    pub max_materialized_lines_per_block: usize,
 }
 
 impl Default for BlockUiConfig {
@@ -179,6 +172,210 @@ impl Default for BlockUiConfig {
             show_cwd: true,
             show_duration: true,
             max_live_lines: 20_000,
+            max_materialized_blocks: 50,
+            max_materialized_lines_per_block: 500,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ErgonomicsConfig {
+    pub enabled: bool,
+    pub mode: String,
+    pub prompt_context: bool,
+    pub autosuggestions: AutosuggestionsConfig,
+    pub completion: CompletionConfig,
+    pub history: HistoryConfig,
+    pub file_picker: FilePickerConfig,
+    pub path_highlighting: PathHighlightingConfig,
+    pub git: GitConfig,
+}
+
+impl Default for ErgonomicsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            mode: "native".to_owned(),
+            prompt_context: true,
+            autosuggestions: AutosuggestionsConfig::default(),
+            completion: CompletionConfig::default(),
+            history: HistoryConfig::default(),
+            file_picker: FilePickerConfig::default(),
+            path_highlighting: PathHighlightingConfig::default(),
+            git: GitConfig::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutosuggestionsConfig {
+    pub enabled: bool,
+    pub accept_key: String,
+    pub partial_accept_key: String,
+    pub sources: Vec<String>,
+    pub max_buffer_bytes: usize,
+    pub max_suggestion_bytes: usize,
+    pub opacity: f32,
+    pub ignore_patterns: Vec<String>,
+}
+
+impl Default for AutosuggestionsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            accept_key: "Tab".to_owned(),
+            partial_accept_key: "Alt+Right".to_owned(),
+            sources: vec![
+                "session_history".to_owned(),
+                "cwd_history".to_owned(),
+                "repo_history".to_owned(),
+                "global_history".to_owned(),
+                "completion".to_owned(),
+            ],
+            max_buffer_bytes: 8_192,
+            max_suggestion_bytes: 32_768,
+            opacity: 0.45,
+            ignore_patterns: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CompletionConfig {
+    pub enabled: bool,
+    pub explicit_key: String,
+    pub show_descriptions: bool,
+    pub group_results: bool,
+    pub late_batches: bool,
+    pub max_visible_rows: usize,
+    pub ranking: String,
+    pub shell_sidecar: bool,
+}
+
+impl Default for CompletionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            explicit_key: "Ctrl+Space".to_owned(),
+            show_descriptions: true,
+            group_results: true,
+            late_batches: true,
+            max_visible_rows: 14,
+            ranking: "balanced".to_owned(),
+            shell_sidecar: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HistoryConfig {
+    pub enabled: bool,
+    pub key: String,
+    pub record: bool,
+    pub ignore_space: bool,
+    pub deduplicate: bool,
+    pub max_entries: usize,
+    pub max_database_mib: usize,
+    pub redact_secrets: bool,
+    pub redaction_allowlist: Vec<String>,
+    pub additional_secret_patterns: Vec<String>,
+    pub store_cwd: bool,
+    pub store_git_context: bool,
+    pub hot_cache_entries: usize,
+    pub hot_cache_mib: usize,
+    pub persist_output: bool,
+}
+
+impl Default for HistoryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            key: "Ctrl+R".to_owned(),
+            record: true,
+            ignore_space: true,
+            deduplicate: true,
+            max_entries: 1_000_000,
+            max_database_mib: 256,
+            redact_secrets: true,
+            redaction_allowlist: Vec::new(),
+            additional_secret_patterns: Vec::new(),
+            store_cwd: true,
+            store_git_context: true,
+            hot_cache_entries: 30_000,
+            hot_cache_mib: 32,
+            persist_output: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FilePickerConfig {
+    pub enabled: bool,
+    pub key: String,
+    pub respect_gitignore: bool,
+    pub show_hidden: bool,
+    pub follow_symlinks: bool,
+    pub max_candidates: usize,
+    pub max_depth: usize,
+}
+
+impl Default for FilePickerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            key: "Ctrl+T".to_owned(),
+            respect_gitignore: true,
+            show_hidden: false,
+            follow_symlinks: false,
+            max_candidates: 100_000,
+            max_depth: 25,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PathHighlightingConfig {
+    pub enabled: bool,
+    pub safe_env_expansion: bool,
+    pub network_mount_timeout_ms: u64,
+    pub missing_path_style: String,
+}
+
+impl Default for PathHighlightingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            safe_env_expansion: true,
+            network_mount_timeout_ms: 250,
+            missing_path_style: "neutral".to_owned(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitConfig {
+    pub enabled: bool,
+    pub show_context_chip: bool,
+    pub show_dirty_counts: bool,
+    pub show_ahead_behind: bool,
+    pub timeout_ms: u64,
+}
+
+impl Default for GitConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            show_context_chip: true,
+            show_dirty_counts: true,
+            show_ahead_behind: false,
+            timeout_ms: 300,
         }
     }
 }
@@ -190,17 +387,90 @@ impl AppConfig {
         Ok(dirs.config_dir().join("config.toml"))
     }
 
+    pub fn data_dir() -> Result<PathBuf, ConfigError> {
+        let dirs = ProjectDirs::from("dev", "nexus", "NexusTerminal")
+            .ok_or(ConfigError::NoProjectDirectory)?;
+        Ok(dirs.data_local_dir().to_path_buf())
+    }
+
     pub fn load_or_default() -> Result<Self, ConfigError> {
         let path = Self::config_path()?;
         if !path.exists() {
-            return Ok(Self::default());
+            return Ok(Self::default().validated()?);
         }
         Self::load_from(path)
     }
 
     pub fn load_from(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let content = fs::read_to_string(path)?;
-        Ok(toml::from_str(&content)?)
+        let config: Self = toml::from_str(&content)?;
+        config.validated()
+    }
+
+    pub fn validated(mut self) -> Result<Self, ConfigError> {
+        if self.terminal.font_size <= 0.0 || !self.terminal.font_size.is_finite() {
+            return Err(ConfigError::Validation(
+                "terminal.font_size must be a positive finite number".to_owned(),
+            ));
+        }
+        self.terminal.font_size = self.terminal.font_size.clamp(8.0, 72.0);
+        self.terminal.line_height = self.terminal.line_height.clamp(0.9, 2.5);
+        self.terminal.scrollback_lines = self.terminal.scrollback_lines.clamp(1_000, 2_000_000);
+        self.appearance.window_opacity = self.appearance.window_opacity.clamp(0.25, 1.0);
+        self.appearance.zoom = self.appearance.zoom.clamp(0.5, 3.0);
+        self.security.max_osc_payload_bytes =
+            self.security.max_osc_payload_bytes.clamp(1_024, 1_048_576);
+        self.blocks.max_live_lines = self.blocks.max_live_lines.clamp(1_000, 1_000_000);
+        self.blocks.max_materialized_blocks = self.blocks.max_materialized_blocks.clamp(10, 500);
+        self.blocks.max_materialized_lines_per_block = self
+            .blocks
+            .max_materialized_lines_per_block
+            .clamp(100, 5_000);
+        self.ergonomics.autosuggestions.max_buffer_bytes = self
+            .ergonomics
+            .autosuggestions
+            .max_buffer_bytes
+            .clamp(256, 1_048_576);
+        self.ergonomics.autosuggestions.max_suggestion_bytes = self
+            .ergonomics
+            .autosuggestions
+            .max_suggestion_bytes
+            .clamp(256, 1_048_576);
+        self.ergonomics.autosuggestions.opacity =
+            self.ergonomics.autosuggestions.opacity.clamp(0.1, 0.9);
+        self.ergonomics.completion.max_visible_rows =
+            self.ergonomics.completion.max_visible_rows.clamp(4, 50);
+        self.ergonomics.history.max_entries =
+            self.ergonomics.history.max_entries.clamp(1_000, 10_000_000);
+        self.ergonomics.history.max_database_mib =
+            self.ergonomics.history.max_database_mib.clamp(16, 4_096);
+        self.ergonomics.history.hot_cache_entries = self
+            .ergonomics
+            .history
+            .hot_cache_entries
+            .clamp(1_000, 100_000);
+        self.ergonomics.history.hot_cache_mib = self.ergonomics.history.hot_cache_mib.clamp(4, 256);
+        self.ergonomics.history.redaction_allowlist.truncate(256);
+        self.ergonomics
+            .history
+            .additional_secret_patterns
+            .truncate(64);
+        self.ergonomics
+            .history
+            .redaction_allowlist
+            .retain(|value| !value.is_empty() && value.len() <= 4_096);
+        self.ergonomics
+            .history
+            .additional_secret_patterns
+            .retain(|value| !value.is_empty() && value.len() <= 1_024);
+        self.ergonomics.file_picker.max_candidates = self
+            .ergonomics
+            .file_picker
+            .max_candidates
+            .clamp(1_000, 1_000_000);
+        self.ergonomics.file_picker.max_depth = self.ergonomics.file_picker.max_depth.clamp(1, 100);
+        self.ergonomics.git.timeout_ms = self.ergonomics.git.timeout_ms.clamp(50, 5_000);
+        Ok(self)
     }
 
     pub fn save(&self) -> Result<PathBuf, ConfigError> {
@@ -209,7 +479,11 @@ impl AppConfig {
             fs::create_dir_all(parent)?;
         }
         let temp = path.with_extension("toml.tmp");
-        fs::write(&temp, toml::to_string_pretty(self)?)?;
+        let backup = path.with_extension("toml.last-good");
+        if path.exists() {
+            let _ = fs::copy(&path, &backup);
+        }
+        fs::write(&temp, toml::to_string_pretty(&self.clone().validated()?)?)?;
         fs::rename(temp, &path)?;
         Ok(path)
     }
@@ -227,5 +501,14 @@ mod tests {
         let decoded: AppConfig = toml::from_str(&encoded).expect("parse");
         assert_eq!(decoded.terminal.term, "xterm-256color");
         assert_eq!(decoded.blocks.max_live_lines, 20_000);
+        assert_eq!(decoded.ergonomics.history.max_entries, 1_000_000);
+    }
+
+    #[test]
+    fn unsafe_limits_are_clamped() {
+        let mut config = AppConfig::default();
+        config.ergonomics.file_picker.max_candidates = usize::MAX;
+        let config = config.validated().expect("valid");
+        assert_eq!(config.ergonomics.file_picker.max_candidates, 1_000_000);
     }
 }

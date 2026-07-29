@@ -1,0 +1,297 @@
+//! Shared, UI-framework-independent picker state used by history, completion
+//! and filesystem overlays.
+
+use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
+use std::{cmp::Ordering, collections::HashSet, hash::Hash};
+use unicode_normalization::UnicodeNormalization;
+
+pub const MAX_MATERIALIZED_ROWS: usize = 500;
+
+pub trait PickerItem: Clone + Send + Sync + 'static {
+    type Id: Clone + Eq + Hash + Send + Sync + 'static;
+
+    fn stable_id(&self) -> Self::Id;
+    fn search_text(&self) -> &str;
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayKind {
+    Completion,
+    History,
+    Files,
+}
+
+#[derive(Clone, Debug)]
+pub struct RankedItem<T: PickerItem> {
+    pub item: T,
+    pub score: i64,
+    pub matched_positions: SmallVec<[u32; 16]>,
+    pub ordinal: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct PickerState<T: PickerItem> {
+    pub kind: OverlayKind,
+    pub query: String,
+    pub original_draft: String,
+    pub original_cursor_byte: usize,
+    pub selected_id: Option<T::Id>,
+    pub ranked: Vec<RankedItem<T>>,
+    pub loading: bool,
+    pub truncated: bool,
+    pub progress: Option<(usize, usize)>,
+    source_items: Vec<T>,
+}
+
+impl<T: PickerItem> PickerState<T> {
+    #[must_use]
+    pub fn new(kind: OverlayKind, original_draft: String, original_cursor_byte: usize) -> Self {
+        Self {
+            kind,
+            query: String::new(),
+            original_draft,
+            original_cursor_byte,
+            selected_id: None,
+            ranked: Vec::new(),
+            loading: false,
+            truncated: false,
+            progress: None,
+            source_items: Vec::new(),
+        }
+    }
+
+    pub fn replace_items(&mut self, items: Vec<T>) {
+        self.source_items = dedupe(items);
+        self.refilter();
+    }
+
+    pub fn append_items(&mut self, items: impl IntoIterator<Item = T>) {
+        let selected = self.selected_id.clone();
+        let mut known: HashSet<T::Id> = self
+            .source_items
+            .iter()
+            .map(PickerItem::stable_id)
+            .collect();
+        for item in items {
+            if known.insert(item.stable_id()) {
+                self.source_items.push(item);
+            }
+        }
+        self.refilter();
+        if let Some(selected) = selected
+            && self
+                .ranked
+                .iter()
+                .any(|row| row.item.stable_id() == selected)
+        {
+            self.selected_id = Some(selected);
+        }
+    }
+
+    pub fn set_query(&mut self, query: impl Into<String>) {
+        self.query = query.into();
+        self.refilter();
+    }
+
+    pub fn select_next(&mut self) {
+        if self.ranked.is_empty() {
+            self.selected_id = None;
+            return;
+        }
+        let current = self.selected_index().unwrap_or(usize::MAX);
+        let next = if current == usize::MAX {
+            0
+        } else {
+            (current + 1) % self.ranked.len()
+        };
+        self.selected_id = Some(self.ranked[next].item.stable_id());
+    }
+
+    pub fn select_previous(&mut self) {
+        if self.ranked.is_empty() {
+            self.selected_id = None;
+            return;
+        }
+        let current = self.selected_index().unwrap_or(0);
+        let previous = current.checked_sub(1).unwrap_or(self.ranked.len() - 1);
+        self.selected_id = Some(self.ranked[previous].item.stable_id());
+    }
+
+    #[must_use]
+    pub fn selected(&self) -> Option<&T> {
+        let id = self.selected_id.as_ref()?;
+        self.ranked
+            .iter()
+            .find(|row| row.item.stable_id() == *id)
+            .map(|row| &row.item)
+    }
+
+    #[must_use]
+    pub fn visible_rows(&self, max_rows: usize) -> &[RankedItem<T>] {
+        &self.ranked[..self.ranked.len().min(max_rows)]
+    }
+
+    fn selected_index(&self) -> Option<usize> {
+        let selected = self.selected_id.as_ref()?;
+        self.ranked
+            .iter()
+            .position(|row| row.item.stable_id() == *selected)
+    }
+
+    fn refilter(&mut self) {
+        let old_selected = self.selected_id.clone();
+        let query = normalize(&self.query);
+        let mut ranked = self
+            .source_items
+            .iter()
+            .cloned()
+            .enumerate()
+            .filter_map(|(ordinal, item)| {
+                fuzzy_match(&query, item.search_text()).map(|(score, positions)| RankedItem {
+                    item,
+                    score,
+                    matched_positions: positions,
+                    ordinal,
+                })
+            })
+            .collect::<Vec<_>>();
+        ranked.sort_by(|left, right| {
+            right
+                .score
+                .cmp(&left.score)
+                .then_with(|| left.ordinal.cmp(&right.ordinal))
+                .then_with(|| {
+                    normalize(left.item.search_text()).cmp(&normalize(right.item.search_text()))
+                })
+        });
+        ranked.truncate(MAX_MATERIALIZED_ROWS);
+        self.ranked = ranked;
+        self.selected_id =
+            old_selected.filter(|id| self.ranked.iter().any(|row| row.item.stable_id() == *id));
+        if self.selected_id.is_none() {
+            self.selected_id = self.ranked.first().map(|row| row.item.stable_id());
+        }
+    }
+}
+
+fn dedupe<T: PickerItem>(items: Vec<T>) -> Vec<T> {
+    let mut seen = HashSet::new();
+    items
+        .into_iter()
+        .filter(|item| seen.insert(item.stable_id()))
+        .collect()
+}
+
+#[must_use]
+pub fn fuzzy_match(query: &str, candidate: &str) -> Option<(i64, SmallVec<[u32; 16]>)> {
+    let query = normalize(query);
+    let candidate_normalized = normalize(candidate);
+    if query.is_empty() {
+        return Some((0, SmallVec::new()));
+    }
+    if candidate_normalized == query {
+        return Some((20_000, (0..query.chars().count() as u32).collect()));
+    }
+    if candidate_normalized.starts_with(&query) {
+        let positions = (0..query.chars().count() as u32).collect();
+        return Some((15_000 - candidate_normalized.len() as i64, positions));
+    }
+
+    let query_chars = query.chars().collect::<Vec<_>>();
+    let candidate_chars = candidate_normalized.chars().collect::<Vec<_>>();
+    let mut positions = SmallVec::<[u32; 16]>::new();
+    let mut query_index = 0;
+    let mut score = 0_i64;
+    let mut previous_match = None;
+    for (candidate_index, ch) in candidate_chars.iter().enumerate() {
+        if query_index >= query_chars.len() {
+            break;
+        }
+        if *ch != query_chars[query_index] {
+            continue;
+        }
+        positions.push(candidate_index as u32);
+        score += 100;
+        if candidate_index == 0
+            || candidate_chars
+                .get(candidate_index.wrapping_sub(1))
+                .is_some_and(|previous| matches!(previous, '/' | '-' | '_' | ' ' | '.'))
+        {
+            score += 80;
+        }
+        if previous_match.is_some_and(|previous| previous + 1 == candidate_index) {
+            score += 120;
+        }
+        previous_match = Some(candidate_index);
+        query_index += 1;
+    }
+    if query_index != query_chars.len() {
+        return None;
+    }
+    score -= candidate_chars.len() as i64;
+    Some((score, positions))
+}
+
+fn normalize(value: &str) -> String {
+    value.nfkc().flat_map(char::to_lowercase).collect()
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PickerAction {
+    Next,
+    Previous,
+    Accept,
+    Cancel,
+}
+
+impl Ord for PickerAction {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (*self as u8).cmp(&(*other as u8))
+    }
+}
+
+impl PartialOrd for PickerAction {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Clone, Debug)]
+    struct Item(&'static str);
+
+    impl PickerItem for Item {
+        type Id = &'static str;
+
+        fn stable_id(&self) -> Self::Id {
+            self.0
+        }
+
+        fn search_text(&self) -> &str {
+            self.0
+        }
+    }
+
+    #[test]
+    fn prefix_is_ranked_above_sparse_match() {
+        let mut picker = PickerState::new(OverlayKind::Completion, String::new(), 0);
+        picker.replace_items(vec![Item("git checkout"), Item("grep integration test")]);
+        picker.set_query("git");
+        assert_eq!(picker.ranked[0].item.0, "git checkout");
+    }
+
+    #[test]
+    fn selection_is_stable_when_late_batches_arrive() {
+        let mut picker = PickerState::new(OverlayKind::Completion, String::new(), 0);
+        picker.replace_items(vec![Item("alpha"), Item("beta")]);
+        picker.select_next();
+        let selected = picker.selected_id;
+        picker.append_items([Item("aardvark")]);
+        assert_eq!(picker.selected_id, selected);
+    }
+}

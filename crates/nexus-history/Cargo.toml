@@ -1,0 +1,26 @@
+[package]
+name = "nexus-history"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+nexus-domain = { path = "../nexus-domain" }
+rusqlite.workspace = true
+regex.workspace = true
+flume.workspace = true
+parking_lot.workspace = true
+directories.workspace = true
+time.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+pretty_assertions.workspace = true
+
+[lints]
+workspace = true

@@ -6,9 +6,10 @@ use tracing_subscriber::EnvFilter;
 fn main() -> anyhow::Result<()> {
     init_tracing();
 
-    let app = gpui_platform::application();
+    let app = gpui::application();
     app.run(move |cx| {
         gpui_component::init(cx);
+        nexus_ui::init(cx);
 
         cx.spawn(async move |cx| {
             let bounds = Bounds::centered(None, size(px(1500.0), px(860.0)), cx);

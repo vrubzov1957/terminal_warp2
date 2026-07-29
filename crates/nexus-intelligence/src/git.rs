@@ -1,0 +1,558 @@
+use flume::{Receiver, Sender};
+use nexus_domain::{RequestId, SessionId};
+use parking_lot::Mutex;
+use std::{
+    collections::HashMap,
+    env,
+    ffi::{OsStr, OsString},
+    io::Read,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
+use thiserror::Error;
+use wait_timeout::ChildExt;
+
+const REQUEST_QUEUE_CAPACITY: usize = 32;
+const OUTPUT_CAP: usize = 2 * 1024 * 1024;
+const FAILURE_BACKOFF: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum GitOperation {
+    #[default]
+    None,
+    Merge,
+    Rebase,
+    CherryPick,
+    Revert,
+    Bisect,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct GitContext {
+    pub repository_root: Option<PathBuf>,
+    pub branch: Option<String>,
+    pub detached_head: Option<String>,
+    pub staged: u32,
+    pub modified: u32,
+    pub untracked: u32,
+    pub conflicted: u32,
+    pub ahead: Option<u32>,
+    pub behind: Option<u32>,
+    pub operation: GitOperation,
+    pub stale: bool,
+}
+
+impl GitContext {
+    #[must_use]
+    pub fn is_repository(&self) -> bool {
+        self.repository_root.is_some()
+    }
+
+    #[must_use]
+    pub fn display_branch(&self) -> Option<&str> {
+        self.branch.as_deref().or(self.detached_head.as_deref())
+    }
+
+    #[must_use]
+    pub fn is_clean(&self) -> bool {
+        self.staged == 0 && self.modified == 0 && self.untracked == 0 && self.conflicted == 0
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct GitRequest {
+    pub request_id: RequestId,
+    pub session_id: SessionId,
+    pub generation: u64,
+    pub cwd: PathBuf,
+    pub timeout: Duration,
+    pub include_ahead_behind: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct GitResponse {
+    pub request_id: RequestId,
+    pub session_id: SessionId,
+    pub generation: u64,
+    pub context: GitContext,
+    pub from_cache: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct GitRefRequest {
+    pub cwd: PathBuf,
+    pub prefix: String,
+    pub timeout: Duration,
+}
+
+#[derive(Debug, Error)]
+pub enum GitError {
+    #[error("Git context queue is busy")]
+    Busy,
+    #[error("Git context service is unavailable")]
+    Unavailable,
+    #[error("Git executable could not be started: {0}")]
+    Spawn(#[source] std::io::Error),
+    #[error("Git command timed out")]
+    TimedOut,
+    #[error("Git command failed: {0}")]
+    CommandFailed(String),
+    #[error("Git output exceeded the configured cap")]
+    OutputTooLarge,
+    #[error("Git output is not valid UTF-8")]
+    InvalidUtf8,
+    #[error("Git service circuit breaker is open")]
+    CircuitOpen,
+}
+
+#[derive(Clone, Debug)]
+pub struct GitContextService {
+    sender: Sender<GitJob>,
+    cache: Arc<Mutex<HashMap<PathBuf, CachedContext>>>,
+    failures: Arc<Mutex<HashMap<PathBuf, FailureState>>>,
+}
+
+#[derive(Debug)]
+struct GitJob {
+    request: GitRequest,
+    result: Sender<Result<GitResponse, GitError>>,
+}
+
+#[derive(Clone, Debug)]
+struct CachedContext {
+    value: GitContext,
+    stored_at: Instant,
+}
+
+#[derive(Clone, Debug)]
+struct FailureState {
+    failures: u32,
+    retry_after: Instant,
+}
+
+impl GitContextService {
+    #[must_use]
+    pub fn new(worker_count: usize) -> Self {
+        let (sender, receiver) = flume::bounded::<GitJob>(REQUEST_QUEUE_CAPACITY);
+        let cache = Arc::new(Mutex::new(HashMap::new()));
+        let failures = Arc::new(Mutex::new(HashMap::new()));
+        for index in 0..worker_count.clamp(1, 8) {
+            let receiver = receiver.clone();
+            let cache = Arc::clone(&cache);
+            let failures = Arc::clone(&failures);
+            thread::Builder::new()
+                .name(format!("nexus-git-{index}"))
+                .spawn(move || worker_loop(&receiver, &cache, &failures))
+                .expect("spawn Git worker");
+        }
+        Self {
+            sender,
+            cache,
+            failures,
+        }
+    }
+
+    pub fn request(
+        &self,
+        request: GitRequest,
+    ) -> Result<Receiver<Result<GitResponse, GitError>>, GitError> {
+        let (result, receiver) = flume::bounded(1);
+        self.sender
+            .try_send(GitJob { request, result })
+            .map_err(|error| match error {
+                flume::TrySendError::Full(_) => GitError::Busy,
+                flume::TrySendError::Disconnected(_) => GitError::Unavailable,
+            })?;
+        Ok(receiver)
+    }
+
+    #[must_use]
+    pub fn cached(&self, cwd: &Path) -> Option<GitContext> {
+        self.cache.lock().get(cwd).map(|entry| entry.value.clone())
+    }
+
+    pub fn refresh_sync(
+        &self,
+        cwd: &Path,
+        timeout: Duration,
+        include_ahead_behind: bool,
+    ) -> Result<GitContext, GitError> {
+        if circuit_open(&self.failures, cwd) {
+            return Err(GitError::CircuitOpen);
+        }
+        let context = query_context(cwd, timeout, include_ahead_behind)?;
+        self.cache.lock().insert(
+            cwd.to_path_buf(),
+            CachedContext {
+                value: context.clone(),
+                stored_at: Instant::now(),
+            },
+        );
+        self.failures.lock().remove(cwd);
+        Ok(context)
+    }
+
+    pub fn complete_refs(&self, request: &GitRefRequest) -> Result<Vec<String>, GitError> {
+        let output = run_git(
+            &request.cwd,
+            [
+                "for-each-ref",
+                "--format=%(refname:short)",
+                "refs/heads",
+                "refs/tags",
+            ],
+            request.timeout,
+        )?;
+        let prefix = request.prefix.to_lowercase();
+        let mut refs = output
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .filter(|line| prefix.is_empty() || line.to_lowercase().contains(&prefix))
+            .map(ToOwned::to_owned)
+            .take(10_000)
+            .collect::<Vec<_>>();
+        refs.sort();
+        refs.dedup();
+        Ok(refs)
+    }
+}
+
+impl Default for GitContextService {
+    fn default() -> Self {
+        Self::new(2)
+    }
+}
+
+fn worker_loop(
+    receiver: &Receiver<GitJob>,
+    cache: &Arc<Mutex<HashMap<PathBuf, CachedContext>>>,
+    failures: &Arc<Mutex<HashMap<PathBuf, FailureState>>>,
+) {
+    while let Ok(job) = receiver.recv() {
+        let ttl = Duration::from_millis(750);
+        if let Some(cached) = cache.lock().get(&job.request.cwd).cloned() {
+            if cached.stored_at.elapsed() <= ttl {
+                let _ = job.result.send(Ok(GitResponse {
+                    request_id: job.request.request_id,
+                    session_id: job.request.session_id,
+                    generation: job.request.generation,
+                    context: cached.value,
+                    from_cache: true,
+                }));
+                continue;
+            }
+        }
+        if circuit_open(failures, &job.request.cwd) {
+            let mut stale = cache
+                .lock()
+                .get(&job.request.cwd)
+                .map(|entry| entry.value.clone())
+                .unwrap_or_default();
+            stale.stale = true;
+            let _ = job.result.send(Ok(GitResponse {
+                request_id: job.request.request_id,
+                session_id: job.request.session_id,
+                generation: job.request.generation,
+                context: stale,
+                from_cache: true,
+            }));
+            continue;
+        }
+
+        match query_context(
+            &job.request.cwd,
+            job.request.timeout,
+            job.request.include_ahead_behind,
+        ) {
+            Ok(context) => {
+                cache.lock().insert(
+                    job.request.cwd.clone(),
+                    CachedContext {
+                        value: context.clone(),
+                        stored_at: Instant::now(),
+                    },
+                );
+                failures.lock().remove(&job.request.cwd);
+                let _ = job.result.send(Ok(GitResponse {
+                    request_id: job.request.request_id,
+                    session_id: job.request.session_id,
+                    generation: job.request.generation,
+                    context,
+                    from_cache: false,
+                }));
+            }
+            Err(error) => {
+                note_failure(failures, &job.request.cwd);
+                if let Some(mut stale) = cache
+                    .lock()
+                    .get(&job.request.cwd)
+                    .map(|entry| entry.value.clone())
+                {
+                    stale.stale = true;
+                    let _ = job.result.send(Ok(GitResponse {
+                        request_id: job.request.request_id,
+                        session_id: job.request.session_id,
+                        generation: job.request.generation,
+                        context: stale,
+                        from_cache: true,
+                    }));
+                } else {
+                    let _ = job.result.send(Err(error));
+                }
+            }
+        }
+    }
+}
+
+fn query_context(
+    cwd: &Path,
+    timeout: Duration,
+    include_ahead_behind: bool,
+) -> Result<GitContext, GitError> {
+    let timeout = timeout.clamp(Duration::from_millis(50), Duration::from_secs(5));
+    let root = match run_git(cwd, ["rev-parse", "--show-toplevel"], timeout) {
+        Ok(value) => PathBuf::from(value.trim()),
+        Err(GitError::CommandFailed(_)) => return Ok(GitContext::default()),
+        Err(error) => return Err(error),
+    };
+    let git_dir = run_git(cwd, ["rev-parse", "--absolute-git-dir"], timeout)
+        .ok()
+        .map(|value| PathBuf::from(value.trim()));
+    let status = run_git(
+        cwd,
+        [
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "--untracked-files=normal",
+        ],
+        timeout,
+    )?;
+    let mut context = parse_porcelain_v2(&status, include_ahead_behind);
+    context.repository_root = Some(root);
+    if let Some(git_dir) = git_dir {
+        context.operation = detect_operation(&git_dir);
+    }
+    Ok(context)
+}
+
+fn parse_porcelain_v2(output: &str, include_ahead_behind: bool) -> GitContext {
+    let mut context = GitContext::default();
+    for line in output.lines() {
+        if let Some(value) = line.strip_prefix("# branch.head ") {
+            if value == "(detached)" {
+                context.detached_head = Some("detached".to_owned());
+            } else {
+                context.branch = Some(value.to_owned());
+            }
+            continue;
+        }
+        if let Some(value) = line.strip_prefix("# branch.oid ") {
+            if context.detached_head.is_some() {
+                context.detached_head = Some(value.chars().take(12).collect());
+            }
+            continue;
+        }
+        if include_ahead_behind {
+            if let Some(value) = line.strip_prefix("# branch.ab ") {
+                for part in value.split_ascii_whitespace() {
+                    if let Some(ahead) = part.strip_prefix('+').and_then(|raw| raw.parse().ok()) {
+                        context.ahead = Some(ahead);
+                    }
+                    if let Some(behind) = part.strip_prefix('-').and_then(|raw| raw.parse().ok()) {
+                        context.behind = Some(behind);
+                    }
+                }
+                continue;
+            }
+        }
+        if line.starts_with("? ") {
+            context.untracked = context.untracked.saturating_add(1);
+            continue;
+        }
+        if line.starts_with("u ") {
+            context.conflicted = context.conflicted.saturating_add(1);
+            continue;
+        }
+        if line.starts_with("1 ") || line.starts_with("2 ") {
+            let status = line.split_ascii_whitespace().nth(1).unwrap_or("..");
+            let mut chars = status.chars();
+            let index = chars.next().unwrap_or('.');
+            let worktree = chars.next().unwrap_or('.');
+            if index != '.' {
+                context.staged = context.staged.saturating_add(1);
+            }
+            if worktree != '.' {
+                context.modified = context.modified.saturating_add(1);
+            }
+        }
+    }
+    context
+}
+
+fn detect_operation(git_dir: &Path) -> GitOperation {
+    if git_dir.join("MERGE_HEAD").exists() {
+        GitOperation::Merge
+    } else if git_dir.join("rebase-merge").exists() || git_dir.join("rebase-apply").exists() {
+        GitOperation::Rebase
+    } else if git_dir.join("CHERRY_PICK_HEAD").exists() {
+        GitOperation::CherryPick
+    } else if git_dir.join("REVERT_HEAD").exists() {
+        GitOperation::Revert
+    } else if git_dir.join("BISECT_LOG").exists() {
+        GitOperation::Bisect
+    } else {
+        GitOperation::None
+    }
+}
+
+fn run_git<I, S>(cwd: &Path, args: I, timeout: Duration) -> Result<String, GitError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut command = Command::new("git");
+    command.env_clear();
+    for (key, value) in sanitized_git_environment() {
+        command.env(key, value);
+    }
+    command
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never")
+        .env("GIT_ASKPASS", "/usr/bin/false")
+        .env("SSH_ASKPASS", "/usr/bin/false")
+        .env("GIT_PAGER", "cat")
+        .env("PAGER", "cat")
+        .env("NO_COLOR", "1")
+        .env("LC_ALL", "C");
+    let mut child = command.spawn().map_err(GitError::Spawn)?;
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let stdout_reader = thread::spawn(move || read_capped(stdout));
+    let stderr_reader = thread::spawn(move || read_capped(stderr));
+
+    let status = match child.wait_timeout(timeout).map_err(GitError::Spawn)? {
+        Some(status) => status,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
+            return Err(GitError::TimedOut);
+        }
+    };
+    let stdout = stdout_reader
+        .join()
+        .map_err(|_| GitError::CommandFailed("stdout reader panicked".to_owned()))??;
+    let stderr = stderr_reader
+        .join()
+        .map_err(|_| GitError::CommandFailed("stderr reader panicked".to_owned()))??;
+    if !status.success() {
+        let message = String::from_utf8_lossy(&stderr)
+            .trim()
+            .chars()
+            .take(512)
+            .collect();
+        return Err(GitError::CommandFailed(message));
+    }
+    String::from_utf8(stdout).map_err(|_| GitError::InvalidUtf8)
+}
+
+fn sanitized_git_environment() -> Vec<(&'static str, OsString)> {
+    [
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        "LANG",
+        "LC_CTYPE",
+        "XDG_CONFIG_HOME",
+        "XDG_CONFIG_DIRS",
+        "SYSTEMROOT",
+        "WINDIR",
+    ]
+    .into_iter()
+    .filter_map(|key| env::var_os(key).map(|value| (key, value)))
+    .collect()
+}
+
+fn read_capped(mut reader: impl Read) -> Result<Vec<u8>, GitError> {
+    let mut value = Vec::new();
+    let mut chunk = [0_u8; 16 * 1024];
+    loop {
+        let amount = reader.read(&mut chunk).map_err(GitError::Spawn)?;
+        if amount == 0 {
+            break;
+        }
+        if value.len().saturating_add(amount) > OUTPUT_CAP {
+            return Err(GitError::OutputTooLarge);
+        }
+        value.extend_from_slice(&chunk[..amount]);
+    }
+    Ok(value)
+}
+
+fn circuit_open(failures: &Arc<Mutex<HashMap<PathBuf, FailureState>>>, cwd: &Path) -> bool {
+    failures
+        .lock()
+        .get(cwd)
+        .is_some_and(|state| state.failures >= 3 && Instant::now() < state.retry_after)
+}
+
+fn note_failure(failures: &Arc<Mutex<HashMap<PathBuf, FailureState>>>, cwd: &Path) {
+    let mut failures = failures.lock();
+    let state = failures.entry(cwd.to_path_buf()).or_insert(FailureState {
+        failures: 0,
+        retry_after: Instant::now(),
+    });
+    state.failures = state.failures.saturating_add(1);
+    state.retry_after = Instant::now() + FAILURE_BACKOFF;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_porcelain_status_and_branch() {
+        let context = parse_porcelain_v2(
+            "# branch.oid abcdef1234567890\n# branch.head main\n# branch.ab +2 -1\n1 M. N... 100644 100644 100644 a b src/lib.rs\n1 .M N... 100644 100644 100644 a b README.md\n? new.txt\nu UU N... 100644 100644 100644 100644 a b c conflict.txt\n",
+            true,
+        );
+        assert_eq!(context.branch.as_deref(), Some("main"));
+        assert_eq!(context.staged, 1);
+        assert_eq!(context.modified, 1);
+        assert_eq!(context.untracked, 1);
+        assert_eq!(context.conflicted, 1);
+        assert_eq!(context.ahead, Some(2));
+        assert_eq!(context.behind, Some(1));
+    }
+
+    #[test]
+    fn detects_operation_files() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(temp.path().join("MERGE_HEAD"), "abc").expect("write");
+        assert_eq!(detect_operation(temp.path()), GitOperation::Merge);
+    }
+    #[test]
+    fn sanitized_environment_has_an_explicit_allowlist() {
+        let keys = sanitized_git_environment()
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect::<Vec<_>>();
+        assert!(!keys.contains(&"AWS_SECRET_ACCESS_KEY"));
+        assert!(!keys.contains(&"GITHUB_TOKEN"));
+        assert!(!keys.contains(&"SSH_AUTH_SOCK"));
+    }
+}

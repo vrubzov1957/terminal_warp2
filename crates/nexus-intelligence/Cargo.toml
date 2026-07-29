@@ -1,0 +1,27 @@
+[package]
+name = "nexus-intelligence"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+nexus-domain = { path = "../nexus-domain" }
+ignore.workspace = true
+flume.workspace = true
+parking_lot.workspace = true
+regex.workspace = true
+percent-encoding.workspace = true
+wait-timeout.workspace = true
+time.workspace = true
+tracing.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+pretty_assertions.workspace = true
+
+[lints]
+workspace = true

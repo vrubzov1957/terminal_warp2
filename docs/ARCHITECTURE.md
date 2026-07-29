@@ -1,63 +1,59 @@
-# Nexus Terminal architecture
+# Architecture
 
-## Runtime topology
+## Authoritative runtime
 
-Each tab owns one `PaneView`, one long-lived shell process and one authoritative terminal surface. The PTY stream is fanned out into two consumers:
-
-```text
-portable-pty master
-   ├── lossless bounded byte channel ──> gpui-terminal / alacritty terminal state
-   └── lossless bounded byte channel ──> semantic OSC projection ──> latest-only UI snapshot
-
-UI composer ──> bounded CoreCommand queue ──> projection worker ──> bounded PTY writer
-UI resize   ──> coalescing resize queue ──> MasterPty::resize
-```
-
-The UI never reads or writes the PTY file descriptor directly. Blocking reads, writes, child waits and resizes are isolated from the GPUI event loop.
-
-## Crates
-
-- `nexus-domain`: framework-independent IDs, configuration, block records and snapshots.
-- `nexus-terminal`: rewrite-capable transcript plus a `vte::Perform` semantic projection for OSC 133, OSC 7 and terminal mode changes.
-- `nexus-session`: PTY lifecycle, process ownership, bounded queues, shutdown and shell-integration installation.
-- `nexus-ui`: custom title/tab bar, semantic block timeline, native composer, capture surface and settings.
-- `nexus-app`: logging and GPUI composition root.
-- `nexus-testkit`: deterministic VT fixtures and stress streams.
-
-## Interaction state machine
+Each pane owns one shell process and one PTY session. The PTY byte stream is duplicated only at a controlled fan-out boundary: one path feeds the authoritative terminal renderer, while a second ordered path feeds semantic projection. Blocks are a semantic view of the same continuous session, not independent terminal emulators.
 
 ```text
-Starting
-  ├─ OSC 133;B ──────────────> NativePrompt
-  └─ no semantic integration ─> ClassicTerminalFallback
-
-NativePrompt
-  └─ submit command ─────────> InlinePassthrough / Running block
-
-Running block
-  ├─ DECSET 1049 ────────────> AlternateScreenCapture
-  ├─ foreground input needed ─> InlinePassthrough
-  └─ OSC 133;D + 133;B ──────> NativePrompt
-
-AlternateScreenCapture
-  └─ DECRST 1049 ────────────> Running block / NativePrompt
+GPUI UI
+  ├─ PaneView / NativeInputEditor / overlays
+  └─ bounded control commands
+          ↓
+Pane session runtime
+  ├─ PTY reader thread ── raw bytes ──> terminal surface
+  │                              └────> semantic ProjectionEngine
+  ├─ PTY writer thread <── FIFO writes/replies/input
+  ├─ resize worker
+  └─ child waiter
 ```
 
-A block is a semantic projection of the continuous terminal session. It is not a separate terminal grid. This preserves terminal modes, primary/alternate screen semantics, cursor state and compatibility with real programs.
+The UI never owns a PTY descriptor and never locks terminal state. Runtime snapshots are immutable, capacity-one, latest-wins projections; raw PTY queues are bounded and lossless by backpressure.
 
-## Backpressure
+## Interaction state
 
-PTY bytes are never intentionally dropped. Reader fan-out blocks when either bounded consumer is saturated, which keeps memory bounded and applies kernel-level backpressure. Render snapshots are replaceable: the UI only needs the newest coherent projection, so the snapshot channel is capacity one and follows latest-wins semantics.
+- `NativePrompt`: native editor owns the draft; no draft bytes reach PTY.
+- `InlinePassthrough`: an active primary-screen foreground command owns terminal keys.
+- `AlternateScreenCapture`: full terminal surface owns keyboard/mouse and geometry.
+- `ClassicTerminalFallback`: ordinary terminal behavior when semantic integration is absent or disabled.
 
-## Security boundaries
+Prompt ergonomics only operate in `NativePrompt`. A mode transition closes overlays, cancels providers, hides ghost text and routes focus to the appropriate surface.
 
-- No shell RC file is modified without an explicit UI action.
-- Integration uses a delimited, reversible block and writes a separately versioned script.
-- OSC metadata is treated as untrusted terminal input.
-- OSC 52 is denied/asked/allowed according to local configuration; the semantic parser does not execute OSC payloads.
-- File links are resolved relative to the block CWD and must pass local policy before opening.
-- Logs avoid serializing the complete environment or command output by default.
+## Semantic protocol
 
-## Performance model
+`ProjectionEngine` parses OSC 7, OSC 133 A/B/C/D, title sequences and a private versioned OSC 633 capability/catalog marker. The private marker is accepted only when it contains the current `NEXUS_SESSION_ID`; remote or nested mismatches are ignored. Standard OSC 133 remains interoperable and is validated by a lifecycle state machine.
 
-The authoritative terminal renderer handles high-frequency cell mutation. Semantic projection snapshots are coarse-grained and coalesced. Completed blocks retain styled lines while limiting live mutable transcript rows. The current UI caps immediate rendering to the newest 300 lines per block; the domain retains older lines for future full virtual-list integration.
+A 350 ms submit watchdog marks a block `RunningUnconfirmed` when no `OSC 133;C` arrives. It does not infer command completion from silence.
+
+## Ergonomics
+
+`NativeInputEditor` remains the sole draft owner. Each pane has an `ErgonomicsController` with generation-bound state. Services are bulkheaded:
+
+- history writer/readers;
+- filesystem scanners;
+- Git workers;
+- completion ranking;
+- path validation and syntax analysis.
+
+Responses are applied only when session, request and generation still match. Provider failure degrades the feature without blocking the prompt or PTY.
+
+## Storage
+
+SQLite stores command metadata only. WAL and FTS5 are enabled, writes are short and serialized, and corruption is quarantined before creating a fresh database. Full block output persistence remains disabled by design.
+
+## Framework boundaries
+
+- `nexus-domain`: no GPUI, PTY or SQLite.
+- `nexus-terminal`: no GPUI.
+- `nexus-session`: no GPUI.
+- `nexus-history`, `nexus-intelligence`, `nexus-ergonomics`, `nexus-picker`: no mutable terminal access.
+- `nexus-ui`: adapters, presentation and input routing only.

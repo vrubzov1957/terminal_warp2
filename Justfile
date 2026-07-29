@@ -6,6 +6,9 @@ _default:
 bootstrap:
     ./scripts/bootstrap-macos.sh
 
+static:
+    python3 scripts/static-validate.py
+
 fmt:
     cargo fmt --all
 
@@ -21,6 +24,9 @@ test:
 clippy:
     cargo clippy --workspace --all-targets -- -D warnings
 
+qa:
+    ./scripts/check.sh
+
 run:
     RUST_LOG=${RUST_LOG:-nexus=info} cargo run -p nexus-app
 
@@ -32,3 +38,6 @@ package-macos:
 
 icons:
     python3 scripts/generate-icons.py
+
+stress mode="lines":
+    ./scripts/stress.sh {{mode}}

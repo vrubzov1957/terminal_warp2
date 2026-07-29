@@ -1,10 +1,15 @@
 use crate::{TranscriptBuffer, TranscriptLimits};
 use nexus_domain::{
-    BlockId, BlockRecord, BlockStatus, InteractionMode, PaneId, ProjectionSnapshot, SessionStatus,
-    StyledLine, TerminalModes,
+    BlockId, BlockRecord, BlockStatus, CommandSource, IntegrationTrust, InteractionMode, PaneId,
+    ProjectionSnapshot, SessionId, SessionStatus, TerminalModes,
 };
-use std::{borrow::Cow, path::PathBuf};
+use std::{collections::BTreeSet, path::PathBuf};
+use url::Url;
 use vte::{Params, Parser, Perform};
+
+const DEFAULT_OSC_LIMIT: usize = 32 * 1024;
+const MAX_DIAGNOSTICS: usize = 100;
+const MAX_CATALOG_ITEMS: usize = 10_000;
 
 #[derive(Clone, Debug)]
 pub enum ProjectionEvent {
@@ -13,8 +18,9 @@ pub enum ProjectionEvent {
     ProtocolWarning(String),
 }
 
-/// Parses a duplicate of the PTY stream and projects OSC semantics into blocks.
-/// It never replaces the authoritative terminal emulator.
+/// Semantic projection of the same byte stream consumed by the authoritative
+/// terminal emulator. It tracks command lifecycle and a bounded textual
+/// transcript, but never replaces the terminal grid.
 pub struct ProjectionEngine {
     parser: Parser,
     performer: SemanticPerformer,
@@ -22,53 +28,155 @@ pub struct ProjectionEngine {
 
 impl ProjectionEngine {
     #[must_use]
-    pub fn new(pane_id: PaneId, max_live_lines: usize) -> Self {
+    pub fn new(
+        session_id: SessionId,
+        pane_id: PaneId,
+        max_live_lines: usize,
+        max_osc_payload_bytes: usize,
+    ) -> Self {
         Self {
             parser: Parser::new(),
             performer: SemanticPerformer::new(
+                session_id,
                 pane_id,
                 TranscriptLimits {
                     max_lines: max_live_lines,
                     ..TranscriptLimits::default()
                 },
+                max_osc_payload_bytes.clamp(1_024, 1_048_576),
             ),
         }
+    }
+
+    #[must_use]
+    pub fn with_defaults(session_id: SessionId, pane_id: PaneId, max_live_lines: usize) -> Self {
+        Self::new(session_id, pane_id, max_live_lines, DEFAULT_OSC_LIMIT)
     }
 
     pub fn advance(&mut self, bytes: &[u8]) {
         self.parser.advance(&mut self.performer, bytes);
     }
 
-    pub fn submit_command(&mut self, command: String) -> BlockId {
+    pub fn submit_command(&mut self, command: String, source: CommandSource) -> BlockId {
         self.performer.flush_active_output();
-        let cwd = self.performer.snapshot.cwd.clone();
-        let block = BlockRecord::submitted(command, cwd);
+        let block = BlockRecord::submitted(
+            self.performer.session_id,
+            self.performer.snapshot.pane_id,
+            command,
+            source,
+            self.performer.snapshot.cwd.clone(),
+            self.performer.snapshot.visual_epoch,
+        );
         let id = block.id;
         self.performer.snapshot.blocks.push(block);
         self.performer.snapshot.active_block = Some(id);
         self.performer.active_transcript.clear();
         self.performer.active_transcript.set_suppressed(false);
-        self.performer.bump_generation();
+        self.performer.protocol_state = ProtocolState::Submitted;
+        self.performer.snapshot.interaction_mode = InteractionMode::InlinePassthrough;
+        self.performer.bump_generation(true);
         id
+    }
+
+    pub fn fail_submission(&mut self, block_id: BlockId, reason: impl Into<String>) {
+        if let Some(block) = self
+            .performer
+            .snapshot
+            .blocks
+            .iter_mut()
+            .find(|block| block.id == block_id)
+        {
+            block.fail_submission();
+        }
+        if self.performer.snapshot.active_block == Some(block_id) {
+            self.performer.snapshot.active_block = None;
+            self.performer.protocol_state = ProtocolState::AwaitingPrompt;
+        }
+        self.performer.push_diagnostic(reason.into());
+        self.performer.bump_generation(true);
+    }
+
+    pub fn mark_running_unconfirmed(&mut self, block_id: BlockId) -> bool {
+        if self.performer.snapshot.active_block != Some(block_id) {
+            return false;
+        }
+        let Some(block) = self
+            .performer
+            .snapshot
+            .blocks
+            .iter_mut()
+            .find(|block| block.id == block_id)
+        else {
+            return false;
+        };
+        if !matches!(block.status, BlockStatus::Submitted) {
+            return false;
+        }
+        block.mark_running(false);
+        block.flags.metadata_unreliable = true;
+        self.performer.protocol_state = ProtocolState::Running;
+        self.performer.snapshot.interaction_mode = InteractionMode::InlinePassthrough;
+        self.performer.push_diagnostic(
+            "OSC 133;C was not received before the submit watchdog; execution continues with unconfirmed metadata"
+                .to_owned(),
+        );
+        self.performer.bump_generation(true);
+        true
+    }
+
+    pub fn interrupt_active(&mut self) {
+        self.performer.flush_active_output();
+        if let Some(block) = self.performer.current_block_mut() {
+            block.interrupt();
+        }
+        self.performer.snapshot.active_block = None;
+        self.performer.protocol_state = ProtocolState::AwaitingPrompt;
+        self.performer.bump_generation(true);
     }
 
     pub fn child_exited(&mut self, code: Option<i32>) {
         self.performer.flush_active_output();
+        let cwd = self.performer.snapshot.cwd.clone();
         if let Some(block) = self.performer.current_block_mut() {
-            if !matches!(block.status, BlockStatus::Completed) {
-                block.complete(code);
+            if !matches!(
+                block.status,
+                BlockStatus::Completed | BlockStatus::Interrupted
+            ) {
+                block.complete(code, cwd);
             }
         }
         self.performer.snapshot.status = SessionStatus::Exited;
         self.performer.snapshot.interaction_mode = InteractionMode::ClassicTerminalFallback;
         self.performer.snapshot.active_block = None;
-        self.performer.bump_generation();
+        self.performer.protocol_state = ProtocolState::Disconnected;
+        self.performer.bump_generation(true);
     }
 
     pub fn mark_failed(&mut self, message: impl Into<String>) {
         self.performer.snapshot.status = SessionStatus::Failed;
-        self.performer.snapshot.diagnostics.push(message.into());
-        self.performer.bump_generation();
+        self.performer.push_diagnostic(message.into());
+        self.performer.bump_generation(true);
+    }
+
+    pub fn clear_visual_history(&mut self) {
+        for block in &mut self.performer.snapshot.blocks {
+            block.flags.removed_from_timeline = true;
+        }
+        self.performer.snapshot.visual_epoch = self.performer.snapshot.visual_epoch.wrapping_add(1);
+        self.performer.bump_generation(true);
+    }
+
+    pub fn remove_block(&mut self, block_id: BlockId) {
+        if let Some(block) = self
+            .performer
+            .snapshot
+            .blocks
+            .iter_mut()
+            .find(|block| block.id == block_id)
+        {
+            block.flags.removed_from_timeline = true;
+            self.performer.bump_generation(true);
+        }
     }
 
     #[must_use]
@@ -80,34 +188,73 @@ impl ProjectionEngine {
     pub fn take_replies(&mut self) -> Vec<Vec<u8>> {
         std::mem::take(&mut self.performer.replies)
     }
+
+    pub fn take_critical_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.performer.critical_dirty)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum ProtocolState {
+    #[default]
+    WaitingForIntegration,
+    AwaitingPrompt,
+    Prompt,
+    Submitted,
+    Running,
+    Disconnected,
+    Desynchronized,
 }
 
 struct SemanticPerformer {
+    session_id: SessionId,
     snapshot: ProjectionSnapshot,
     active_transcript: TranscriptBuffer,
     startup_transcript: TranscriptBuffer,
+    protocol_state: ProtocolState,
     in_prompt: bool,
     in_command_echo: bool,
     replies: Vec<Vec<u8>>,
+    max_osc_payload_bytes: usize,
+    authorized_standard_marker: Option<String>,
+    critical_dirty: bool,
 }
 
 impl SemanticPerformer {
-    fn new(pane_id: PaneId, limits: TranscriptLimits) -> Self {
+    fn new(
+        session_id: SessionId,
+        pane_id: PaneId,
+        limits: TranscriptLimits,
+        max_osc_payload_bytes: usize,
+    ) -> Self {
         Self {
+            session_id,
             snapshot: ProjectionSnapshot::empty(pane_id),
             active_transcript: TranscriptBuffer::new(limits),
             startup_transcript: TranscriptBuffer::new(TranscriptLimits {
                 max_lines: 1_000,
                 ..limits
             }),
+            protocol_state: ProtocolState::WaitingForIntegration,
             in_prompt: false,
             in_command_echo: false,
             replies: Vec::new(),
+            max_osc_payload_bytes,
+            authorized_standard_marker: None,
+            critical_dirty: true,
         }
     }
 
-    fn bump_generation(&mut self) {
+    fn bump_generation(&mut self, critical: bool) {
         self.snapshot.generation = self.snapshot.generation.wrapping_add(1);
+        self.critical_dirty |= critical;
+    }
+
+    fn push_diagnostic(&mut self, message: String) {
+        if self.snapshot.diagnostics.len() >= MAX_DIAGNOSTICS {
+            self.snapshot.diagnostics.remove(0);
+        }
+        self.snapshot.diagnostics.push(message);
     }
 
     fn current_block_mut(&mut self) -> Option<&mut BlockRecord> {
@@ -135,103 +282,289 @@ impl SemanticPerformer {
     }
 
     fn handle_osc(&mut self, params: &[&[u8]]) {
-        let Some(command) = params.first().and_then(|p| std::str::from_utf8(p).ok()) else {
+        let total = params.iter().map(|value| value.len()).sum::<usize>();
+        if total > self.max_osc_payload_bytes {
+            self.push_diagnostic(format!(
+                "OSC payload rejected: {total} bytes exceeds {} byte policy",
+                self.max_osc_payload_bytes
+            ));
+            self.bump_generation(false);
+            return;
+        }
+        let Some(command) = params
+            .first()
+            .and_then(|value| std::str::from_utf8(value).ok())
+        else {
             return;
         };
         match command {
             "133" => self.handle_osc_133(params),
+            "633" => self.handle_osc_633(params),
             "7" => self.handle_osc_7(params),
-            "0" | "2" => {
-                if let Some(value) = params.get(1).and_then(|p| std::str::from_utf8(p).ok()) {
+            "0" | "1" | "2" => {
+                if let Some(value) = params
+                    .get(1)
+                    .and_then(|value| std::str::from_utf8(value).ok())
+                {
                     self.snapshot.title = Some(value.chars().take(512).collect());
-                    self.bump_generation();
+                    self.bump_generation(true);
                 }
             }
             "52" => {
-                self.snapshot
-                    .diagnostics
-                    .push("OSC 52 clipboard request blocked by projection layer".to_owned());
-                self.bump_generation();
+                self.push_diagnostic(
+                    "OSC 52 clipboard request requires UI policy approval".to_owned(),
+                );
+                self.bump_generation(false);
             }
             _ => {}
         }
     }
 
+    fn handle_osc_633(&mut self, params: &[&[u8]]) {
+        let fields = params
+            .iter()
+            .skip(1)
+            .filter_map(|value| std::str::from_utf8(value).ok())
+            .collect::<Vec<_>>();
+        if fields.first().copied() != Some("Nexus") {
+            return;
+        }
+        let mut session = None;
+        let mut version = None;
+        let mut shell = None;
+        let mut event = None;
+        let mut capabilities = BTreeSet::new();
+        let mut catalog_kind = None;
+        let mut catalog_values = Vec::new();
+        for field in fields.iter().skip(1) {
+            let Some((key, value)) = field.split_once('=') else {
+                continue;
+            };
+            match key {
+                "session" => session = Some(value),
+                "version" => version = Some(value),
+                "shell" => shell = Some(value),
+                "event" => event = Some(value),
+                "caps" => {
+                    capabilities.extend(value.split(',').filter_map(sanitize_catalog_value));
+                }
+                "catalog" => catalog_kind = Some(value),
+                "values" => {
+                    catalog_values.extend(
+                        value
+                            .split(',')
+                            .filter_map(sanitize_catalog_value)
+                            .take(MAX_CATALOG_ITEMS),
+                    );
+                }
+                _ => {}
+            }
+        }
+        let expected_session = self.session_id.to_string();
+        let matches = session.is_some_and(|value| value == expected_session);
+        if !matches {
+            self.push_diagnostic(
+                "Ignored Nexus private marker for a different or missing session identifier"
+                    .to_owned(),
+            );
+            if let Some(block) = self.current_block_mut() {
+                block.flags.metadata_unreliable = true;
+            }
+            self.bump_generation(false);
+            return;
+        }
+        self.snapshot.shell_integration.detected = true;
+        self.snapshot.shell_integration.session_matches = true;
+        self.snapshot.shell_integration.version = version.map(ToOwned::to_owned);
+        self.snapshot.shell_integration.shell = shell.map(ToOwned::to_owned);
+        self.snapshot.shell_integration.capabilities = capabilities;
+        self.snapshot.shell_integration.trust = IntegrationTrust::NexusVerified;
+        self.snapshot.status = SessionStatus::Ready;
+        if let Some(event) = event {
+            self.authorized_standard_marker = Some(event.to_owned());
+        }
+        if let Some(kind) = catalog_kind {
+            match kind {
+                "aliases" => self.snapshot.shell_catalog.aliases = catalog_values,
+                "functions" => self.snapshot.shell_catalog.functions = catalog_values,
+                "builtins" => self.snapshot.shell_catalog.builtins = catalog_values,
+                "env" => self.snapshot.shell_catalog.environment_names = catalog_values,
+                _ => {}
+            }
+            self.snapshot.shell_integration.catalog_generation = self
+                .snapshot
+                .shell_integration
+                .catalog_generation
+                .wrapping_add(1);
+        }
+        self.bump_generation(true);
+    }
+
     fn handle_osc_133(&mut self, params: &[&[u8]]) {
         let marker = params
             .get(1)
-            .and_then(|p| std::str::from_utf8(p).ok())
+            .and_then(|value| std::str::from_utf8(value).ok())
             .unwrap_or_default();
-        self.snapshot.shell_integration_detected = true;
-        self.snapshot.status = SessionStatus::Ready;
-        match marker {
-            "A" => {
-                self.finish_active_block(None);
-                self.in_prompt = true;
-                self.in_command_echo = false;
-                self.snapshot.interaction_mode = InteractionMode::NativePrompt;
-            }
-            "B" => {
-                self.in_prompt = false;
-                self.in_command_echo = true;
-                self.snapshot.interaction_mode = InteractionMode::NativePrompt;
-            }
-            "C" => {
-                self.in_prompt = false;
-                self.in_command_echo = false;
-                if let Some(block) = self.current_block_mut() {
-                    block.mark_running(true);
+        if !matches!(marker, "A" | "B" | "C" | "D") {
+            self.push_diagnostic(format!("Unknown OSC 133 marker: {marker:?}"));
+            self.bump_generation(false);
+            return;
+        }
+
+        if matches!(
+            self.snapshot.shell_integration.trust,
+            IntegrationTrust::NexusVerified
+        ) {
+            if self.authorized_standard_marker.as_deref() != Some(marker) {
+                // Ignore likely nested/forged markers while preserving terminal correctness.
+                self.push_diagnostic(format!(
+                    "Ignored OSC 133 {marker}: missing matching Nexus session marker"
+                ));
+                if self.snapshot.active_block.is_some() {
+                    if let Some(block) = self.current_block_mut() {
+                        block.flags.metadata_unreliable = true;
+                    }
                 }
-                self.active_transcript.clear();
-                self.snapshot.interaction_mode = InteractionMode::InlinePassthrough;
+                self.bump_generation(false);
+                return;
             }
+            self.authorized_standard_marker = None;
+        } else {
+            self.snapshot.shell_integration.detected = true;
+            self.snapshot.shell_integration.trust = IntegrationTrust::ThirdPartyOsc133;
+        }
+        self.snapshot.status = SessionStatus::Ready;
+
+        match marker {
+            "A" => self.prompt_start(),
+            "B" => self.prompt_ready(),
+            "C" => self.command_started(),
             "D" => {
                 let exit_code = params
                     .get(2)
-                    .and_then(|p| std::str::from_utf8(p).ok())
+                    .and_then(|value| std::str::from_utf8(value).ok())
                     .and_then(|value| value.parse::<i32>().ok());
-                self.finish_active_block(exit_code);
+                self.command_finished(exit_code);
             }
-            _ => self.snapshot.diagnostics.push(format!(
-                "Unknown OSC 133 marker: {marker:?}"
-            )),
+            _ => unreachable!(),
         }
-        self.bump_generation();
+        self.bump_generation(true);
     }
 
-    fn finish_active_block(&mut self, exit_code: Option<i32>) {
-        self.flush_active_output();
+    fn prompt_start(&mut self) {
+        if matches!(
+            self.protocol_state,
+            ProtocolState::Running | ProtocolState::Submitted
+        ) {
+            self.finish_active_block(None, true);
+        }
+        self.in_prompt = true;
+        self.in_command_echo = false;
+        self.protocol_state = ProtocolState::Prompt;
+        self.snapshot.interaction_mode = InteractionMode::NativePrompt;
+    }
+
+    fn prompt_ready(&mut self) {
+        if !matches!(
+            self.protocol_state,
+            ProtocolState::Prompt
+                | ProtocolState::AwaitingPrompt
+                | ProtocolState::WaitingForIntegration
+        ) {
+            self.mark_desynchronized("OSC 133 B arrived outside prompt state");
+        }
+        self.in_prompt = false;
+        self.in_command_echo = true;
+        self.protocol_state = ProtocolState::Prompt;
+        self.snapshot.interaction_mode = InteractionMode::NativePrompt;
+    }
+
+    fn command_started(&mut self) {
+        if !matches!(
+            self.protocol_state,
+            ProtocolState::Submitted | ProtocolState::Prompt
+        ) {
+            self.mark_desynchronized("OSC 133 C arrived without a submitted command");
+        }
+        self.in_prompt = false;
+        self.in_command_echo = false;
         if let Some(block) = self.current_block_mut() {
-            if !matches!(block.status, BlockStatus::Completed) {
-                block.complete(exit_code);
+            block.mark_running(true);
+        }
+        self.active_transcript.clear();
+        self.protocol_state = ProtocolState::Running;
+        self.snapshot.interaction_mode = InteractionMode::InlinePassthrough;
+    }
+
+    fn command_finished(&mut self, exit_code: Option<i32>) {
+        if !matches!(
+            self.protocol_state,
+            ProtocolState::Running | ProtocolState::Submitted | ProtocolState::Desynchronized
+        ) {
+            self.mark_desynchronized("OSC 133 D arrived without an active command");
+        }
+        self.finish_active_block(exit_code, false);
+        self.protocol_state = ProtocolState::AwaitingPrompt;
+    }
+
+    fn finish_active_block(&mut self, exit_code: Option<i32>, unreliable: bool) {
+        self.flush_active_output();
+        let cwd = self.snapshot.cwd.clone();
+        if let Some(block) = self.current_block_mut() {
+            if !matches!(
+                block.status,
+                BlockStatus::Completed | BlockStatus::Interrupted
+            ) {
+                block.flags.metadata_unreliable |= unreliable;
+                block.complete(exit_code, cwd);
             }
         }
         self.snapshot.active_block = None;
         self.active_transcript.clear();
     }
 
+    fn mark_desynchronized(&mut self, message: &str) {
+        self.protocol_state = ProtocolState::Desynchronized;
+        self.snapshot.shell_integration.trust = IntegrationTrust::Desynchronized;
+        if let Some(block) = self.current_block_mut() {
+            block.flags.metadata_unreliable = true;
+        }
+        self.push_diagnostic(message.to_owned());
+    }
+
     fn handle_osc_7(&mut self, params: &[&[u8]]) {
-        let Some(raw) = params.get(1).and_then(|p| std::str::from_utf8(p).ok()) else {
+        let Some(raw) = params
+            .get(1)
+            .and_then(|value| std::str::from_utf8(value).ok())
+        else {
             return;
         };
-        if let Some(path) = decode_file_uri_path(raw) {
-            self.snapshot.cwd = Some(path);
-            self.bump_generation();
+        let Some((path, remote)) = decode_file_uri(raw) else {
+            self.push_diagnostic("Rejected malformed OSC 7 working directory".to_owned());
+            self.bump_generation(false);
+            return;
+        };
+        self.snapshot.cwd = Some(path.clone());
+        self.snapshot.cwd_is_remote = remote;
+        if let Some(block) = self.current_block_mut() {
+            block.cwd_after = Some(path);
+            block.flags.remote_context = remote;
         }
+        self.bump_generation(true);
     }
 
     fn set_private_mode(&mut self, params: &[u16], enabled: bool) {
         for param in params {
             match *param {
                 1 => self.snapshot.modes.application_cursor = enabled,
-                66 => self.snapshot.modes.application_keypad = enabled,
-                1000 | 1002 | 1003 | 1006 => self.snapshot.modes.mouse_reporting = enabled,
-                1047 | 1048 | 1049 => {
+                47 | 1047 | 1049 => {
                     self.snapshot.modes.alternate_screen = enabled;
                     self.snapshot.interaction_mode = if enabled {
                         InteractionMode::AlternateScreenCapture
-                    } else if self.snapshot.shell_integration_detected {
+                    } else if self.snapshot.active_block.is_some() {
                         InteractionMode::InlinePassthrough
+                    } else if self.snapshot.shell_integration.detected {
+                        InteractionMode::NativePrompt
                     } else {
                         InteractionMode::ClassicTerminalFallback
                     };
@@ -241,53 +574,65 @@ impl SemanticPerformer {
                         block.flags.interactive = true;
                     }
                 }
+                66 => self.snapshot.modes.application_keypad = enabled,
+                1000 | 1002 | 1003 | 1006 => self.snapshot.modes.mouse_reporting = enabled,
+                1004 => self.snapshot.modes.focus_reporting = enabled,
                 2004 => self.snapshot.modes.bracketed_paste = enabled,
                 2026 => self.snapshot.modes.synchronized_output = enabled,
                 _ => {}
             }
         }
-        self.bump_generation();
+        self.bump_generation(true);
+    }
+
+    fn ensure_unconfirmed_running_for_output(&mut self) {
+        if matches!(self.protocol_state, ProtocolState::Submitted) {
+            if let Some(block) = self.current_block_mut() {
+                block.mark_running(false);
+                block.flags.metadata_unreliable = true;
+            }
+            self.protocol_state = ProtocolState::Running;
+            self.in_command_echo = false;
+            self.snapshot.interaction_mode = InteractionMode::InlinePassthrough;
+            self.bump_generation(true);
+        }
     }
 }
 
 impl Perform for SemanticPerformer {
-    fn print(&mut self, c: char) {
+    fn print(&mut self, character: char) {
         if self.in_prompt || self.in_command_echo {
             return;
         }
-        self.output_buffer().print(c);
+        self.ensure_unconfirmed_running_for_output();
+        self.output_buffer().print(character);
+        self.bump_generation(false);
     }
 
     fn execute(&mut self, byte: u8) {
         if self.in_prompt || self.in_command_echo {
             return;
         }
+        self.ensure_unconfirmed_running_for_output();
         match byte {
             b'\n' | 0x0b | 0x0c => self.output_buffer().line_feed(),
             b'\r' => self.output_buffer().carriage_return(),
             0x08 => self.output_buffer().backspace(),
             b'\t' => self.output_buffer().tab(),
-            _ => {}
+            _ => return,
         }
+        self.bump_generation(false);
     }
 
     fn hook(&mut self, _params: &Params, _intermediates: &[u8], _ignore: bool, _action: char) {}
-
     fn put(&mut self, _byte: u8) {}
-
     fn unhook(&mut self) {}
 
     fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
         self.handle_osc(params);
     }
 
-    fn csi_dispatch(
-        &mut self,
-        params: &Params,
-        intermediates: &[u8],
-        _ignore: bool,
-        action: char,
-    ) {
+    fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], _ignore: bool, action: char) {
         let values = param_values(params);
         let private = intermediates.contains(&b'?');
         if private && matches!(action, 'h' | 'l') {
@@ -297,6 +642,7 @@ impl Perform for SemanticPerformer {
         if self.in_prompt || self.in_command_echo {
             return;
         }
+        self.ensure_unconfirmed_running_for_output();
         let first = values.first().copied().unwrap_or(1).max(1) as usize;
         match action {
             'A' => self.output_buffer().cursor_up(first),
@@ -311,47 +657,42 @@ impl Perform for SemanticPerformer {
                 self.output_buffer().cursor_up(first);
                 self.output_buffer().carriage_return();
             }
-            'G' => {
-                let row = self.output_buffer_cursor_row().saturating_add(1);
-                self.output_buffer().cursor_position(row, first);
-            }
+            'G' => self.output_buffer().cursor_position(1, first),
             'H' | 'f' => {
                 let row = values.first().copied().unwrap_or(1).max(1) as usize;
                 let col = values.get(1).copied().unwrap_or(1).max(1) as usize;
                 self.output_buffer().cursor_position(row, col);
             }
-            'J' => self
-                .output_buffer()
-                .erase_in_display(values.first().copied().unwrap_or(0)),
+            'J' => {
+                let mode = values.first().copied().unwrap_or(0);
+                self.output_buffer().erase_in_display(mode);
+                if mode == 3 {
+                    self.snapshot.visual_epoch = self.snapshot.visual_epoch.wrapping_add(1);
+                }
+            }
             'K' => self
                 .output_buffer()
                 .erase_in_line(values.first().copied().unwrap_or(0)),
             'm' => self.output_buffer().apply_sgr(&values),
             's' => self.output_buffer().save_cursor(),
             'u' => self.output_buffer().restore_cursor(),
-            'n' => {
-                // Device status reports belong to the authoritative terminal core.
-                // We intentionally do not synthesize a duplicate reply here.
-            }
-            _ => {}
+            'n' => {}
+            _ => return,
         }
+        self.bump_generation(false);
     }
 
     fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
+        if self.in_prompt || self.in_command_echo {
+            return;
+        }
         match (intermediates, byte) {
             (_, b'7') => self.output_buffer().save_cursor(),
             (_, b'8') => self.output_buffer().restore_cursor(),
             (_, b'c') => self.output_buffer().reset_style(),
-            _ => {}
+            _ => return,
         }
-    }
-}
-
-impl SemanticPerformer {
-    fn output_buffer_cursor_row(&self) -> usize {
-        // CSI G is rare in block output; positioning to row 1 is a safe
-        // projection fallback. The authoritative terminal remains exact.
-        0
+        self.bump_generation(false);
     }
 }
 
@@ -362,38 +703,36 @@ fn param_values(params: &Params) -> Vec<u16> {
         .collect()
 }
 
-fn decode_file_uri_path(raw: &str) -> Option<PathBuf> {
-    let value = raw.strip_prefix("file://")?;
-    let slash = value.find('/')?;
-    let encoded = &value[slash..];
-    let decoded = percent_decode(encoded.as_bytes());
-    Some(PathBuf::from(decoded.into_owned()))
+fn decode_file_uri(raw: &str) -> Option<(PathBuf, bool)> {
+    let url = Url::parse(raw).ok()?;
+    if url.scheme() != "file" {
+        return None;
+    }
+    let host = url.host_str().unwrap_or_default();
+    let local_host = std::env::var("HOSTNAME").unwrap_or_default();
+    let remote = !host.is_empty()
+        && host != "localhost"
+        && host != "127.0.0.1"
+        && (local_host.is_empty() || host != local_host);
+    let path = url
+        .to_file_path()
+        .ok()
+        .unwrap_or_else(|| PathBuf::from(url.path()));
+    Some((path, remote))
 }
 
-fn percent_decode(input: &[u8]) -> Cow<'_, str> {
-    let mut output = Vec::with_capacity(input.len());
-    let mut index = 0;
-    while index < input.len() {
-        if input[index] == b'%' && index + 2 < input.len() {
-            if let (Some(high), Some(low)) = (hex(input[index + 1]), hex(input[index + 2])) {
-                output.push((high << 4) | low);
-                index += 3;
-                continue;
-            }
-        }
-        output.push(input[index]);
-        index += 1;
+fn sanitize_catalog_value(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() || value.len() > 256 {
+        return None;
     }
-    String::from_utf8_lossy(&output)
-}
-
-fn hex(value: u8) -> Option<u8> {
-    match value {
-        b'0'..=b'9' => Some(value - b'0'),
-        b'a'..=b'f' => Some(value - b'a' + 10),
-        b'A'..=b'F' => Some(value - b'A' + 10),
-        _ => None,
+    if value
+        .bytes()
+        .any(|byte| byte.is_ascii_control() || matches!(byte, b';' | b',' | b'='))
+    {
+        return None;
     }
+    Some(value.to_owned())
 }
 
 #[cfg(test)]
@@ -404,36 +743,77 @@ mod tests {
         format!("\x1b]{value}\x1b\\").into_bytes()
     }
 
+    fn engine() -> ProjectionEngine {
+        ProjectionEngine::with_defaults(SessionId::new(), PaneId::new(), 100)
+    }
+
     #[test]
     fn semantic_markers_create_and_finish_block() {
-        let pane = PaneId::new();
-        let mut engine = ProjectionEngine::new(pane, 100);
+        let mut engine = engine();
         engine.advance(&osc("133;A"));
         engine.advance(&osc("133;B"));
-        engine.submit_command("printf hello".to_owned());
+        engine.submit_command("printf hello".to_owned(), CommandSource::Typed);
         engine.advance(&osc("133;C"));
         engine.advance(b"hello\r\n");
         engine.advance(&osc("133;D;0"));
         let snapshot = engine.snapshot();
-        assert!(snapshot.shell_integration_detected);
+        assert!(snapshot.shell_integration_detected());
         assert_eq!(snapshot.blocks.len(), 1);
         assert_eq!(snapshot.blocks[0].exit_code, Some(0));
         assert_eq!(snapshot.blocks[0].plain_output(), "hello");
     }
 
     #[test]
-    fn alternate_screen_switches_capture_mode() {
-        let mut engine = ProjectionEngine::new(PaneId::new(), 100);
-        engine.submit_command("htop".to_owned());
-        engine.advance(b"\x1b[?1049h");
+    fn output_before_c_marks_running_unconfirmed() {
+        let mut engine = engine();
+        engine.submit_command("echo hello".to_owned(), CommandSource::Typed);
+        engine.advance(b"hello\r\n");
         let snapshot = engine.snapshot();
-        assert_eq!(snapshot.interaction_mode, InteractionMode::AlternateScreenCapture);
-        assert!(snapshot.blocks[0].flags.used_alternate_screen);
+        assert_eq!(snapshot.blocks[0].status, BlockStatus::RunningUnconfirmed);
+    }
+
+    #[test]
+    fn submit_watchdog_marks_silent_command_unconfirmed() {
+        let mut engine = engine();
+        let block_id = engine.submit_command("sleep 1".to_owned(), CommandSource::Typed);
+        assert!(engine.mark_running_unconfirmed(block_id));
+        let snapshot = engine.snapshot();
+        assert_eq!(snapshot.blocks[0].status, BlockStatus::RunningUnconfirmed);
+        assert_eq!(
+            snapshot.interaction_mode,
+            InteractionMode::InlinePassthrough
+        );
+    }
+
+    #[test]
+    fn alternate_screen_variants_switch_capture_mode() {
+        for mode in [47, 1047, 1049] {
+            let mut engine = engine();
+            engine.submit_command("htop".to_owned(), CommandSource::Typed);
+            engine.advance(format!("\x1b[?{mode}h").as_bytes());
+            let snapshot = engine.snapshot();
+            assert_eq!(
+                snapshot.interaction_mode,
+                InteractionMode::AlternateScreenCapture
+            );
+            assert!(snapshot.blocks[0].flags.used_alternate_screen);
+        }
+    }
+
+    #[test]
+    fn private_marker_for_another_session_is_ignored() {
+        let mut engine = engine();
+        engine.advance(&osc(
+            "633;Nexus;session=00000000-0000-0000-0000-000000000000;version=2;shell=zsh;event=A",
+        ));
+        let snapshot = engine.snapshot();
+        assert!(!snapshot.shell_integration.detected);
     }
 
     #[test]
     fn parses_percent_encoded_cwd() {
-        let path = decode_file_uri_path("file://host/Users/dev/My%20Project").unwrap();
+        let (path, remote) = decode_file_uri("file://localhost/Users/dev/My%20Project").unwrap();
         assert_eq!(path, PathBuf::from("/Users/dev/My Project"));
+        assert!(!remote);
     }
 }

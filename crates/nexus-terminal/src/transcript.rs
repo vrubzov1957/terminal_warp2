@@ -289,7 +289,10 @@ impl TranscriptBuffer {
                     style: cell.style,
                 });
             }
-            while runs.last().is_some_and(|run| run.text.trim_end().is_empty()) {
+            while runs
+                .last()
+                .is_some_and(|run| run.text.trim_end().is_empty())
+            {
                 runs.pop();
             }
             result.push(StyledLine {
@@ -297,10 +300,7 @@ impl TranscriptBuffer {
                 wrapped: false,
             });
         }
-        while result
-            .last()
-            .is_some_and(|line| line.runs.is_empty())
-        {
+        while result.last().is_some_and(|line| line.runs.is_empty()) {
             result.pop();
         }
         result

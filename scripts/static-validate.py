@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""Dependency-free static validation for source archives.
+
+This does not replace cargo check or macOS runtime testing. It catches malformed
+metadata, missing local crates, unfinished macros, common source corruption and
+packaging errors before the Rust toolchain is invoked.
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+import plistlib
+import re
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+ERRORS: list[str] = []
+
+
+def fail(message: str) -> None:
+    ERRORS.append(message)
+
+
+def parse_toml() -> None:
+    for path in sorted(ROOT.rglob("*.toml")):
+        if ".git" in path.parts:
+            continue
+        try:
+            with path.open("rb") as stream:
+                tomllib.load(stream)
+        except Exception as error:  # noqa: BLE001 - diagnostic tool
+            fail(f"TOML {path.relative_to(ROOT)}: {error}")
+
+
+def parse_plists() -> None:
+    for path in sorted(ROOT.rglob("*.plist")):
+        try:
+            with path.open("rb") as stream:
+                plistlib.load(stream)
+        except Exception as error:  # noqa: BLE001
+            fail(f"plist {path.relative_to(ROOT)}: {error}")
+
+
+def local_dependencies() -> None:
+    for manifest in sorted((ROOT / "crates").glob("*/Cargo.toml")):
+        try:
+            data = tomllib.loads(manifest.read_text())
+        except Exception:
+            continue
+        for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+            for name, value in data.get(section, {}).items():
+                if isinstance(value, dict) and "path" in value:
+                    target = (manifest.parent / value["path"]).resolve()
+                    if not (target / "Cargo.toml").is_file():
+                        fail(f"{manifest.relative_to(ROOT)}: missing local dependency {name} -> {target}")
+
+
+def rust_source_sanity() -> None:
+    unfinished = re.compile(r"\b(?:todo|unimplemented)!\s*\(|panic!\s*\(\s*\"not implemented", re.I)
+    for path in sorted((ROOT / "crates").rglob("*.rs")):
+        text = path.read_text(errors="replace")
+        if "\x00" in text:
+            fail(f"{path.relative_to(ROOT)} contains a NUL byte")
+        if unfinished.search(text):
+            fail(f"{path.relative_to(ROOT)} contains unfinished implementation macro")
+        check_balanced_rust(path, text)
+
+
+def check_balanced_rust(path: Path, text: str) -> None:
+    """Lightweight delimiter scan aware of comments and Rust string forms."""
+    stack: list[tuple[str, int]] = []
+    i = 0
+    line = 1
+    pairs = {")": "(", "]": "[", "}": "{"}
+    while i < len(text):
+        char = text[i]
+        next_char = text[i + 1] if i + 1 < len(text) else ""
+        if char == "\n":
+            line += 1
+            i += 1
+            continue
+        if char == "/" and next_char == "/":
+            newline = text.find("\n", i + 2)
+            i = len(text) if newline < 0 else newline
+            continue
+        if char == "/" and next_char == "*":
+            depth = 1
+            i += 2
+            while i < len(text) and depth:
+                if text.startswith("/*", i):
+                    depth += 1
+                    i += 2
+                elif text.startswith("*/", i):
+                    depth -= 1
+                    i += 2
+                else:
+                    if text[i] == "\n":
+                        line += 1
+                    i += 1
+            if depth:
+                fail(f"{path.relative_to(ROOT)}:{line}: unterminated block comment")
+            continue
+        raw_start = None
+        if text.startswith(("br", "rb"), i):
+            raw_start = i + 2
+        elif char == "r":
+            raw_start = i + 1
+        if raw_start is not None:
+            cursor = raw_start
+            hashes = 0
+            while cursor < len(text) and text[cursor] == "#":
+                hashes += 1
+                cursor += 1
+            if cursor < len(text) and text[cursor] == '"':
+                terminator = '"' + "#" * hashes
+                end = text.find(terminator, cursor + 1)
+                if end < 0:
+                    fail(f"{path.relative_to(ROOT)}:{line}: unterminated raw string")
+                    return
+                line += text[cursor + 1 : end].count("\n")
+                i = end + len(terminator)
+                continue
+        if char == '"' or (char == "b" and next_char == '"'):
+            if char == "b":
+                i += 1
+            i += 1
+            while i < len(text):
+                if text[i] == "\\":
+                    i += 2
+                elif text[i] == '"':
+                    i += 1
+                    break
+                else:
+                    if text[i] == "\n":
+                        line += 1
+                    i += 1
+            else:
+                fail(f"{path.relative_to(ROOT)}:{line}: unterminated string")
+            continue
+        if char == "'":
+            if i + 1 < len(text) and (text[i + 1].isalpha() or text[i + 1] == "_"):
+                cursor = i + 2
+                while cursor < len(text) and (text[cursor].isalnum() or text[cursor] == "_"):
+                    cursor += 1
+                if cursor >= len(text) or text[cursor] != "'":
+                    i = cursor
+                    continue
+            i += 1
+            while i < len(text):
+                if text[i] == "\\":
+                    i += 2
+                elif text[i] == "'":
+                    i += 1
+                    break
+                elif text[i] == "\n":
+                    fail(f"{path.relative_to(ROOT)}:{line}: newline in character literal")
+                    i += 1
+                    break
+                else:
+                    i += 1
+            continue
+        if char in "([{":
+            stack.append((char, line))
+        elif char in ")]}" and (not stack or stack[-1][0] != pairs[char]):
+            fail(f"{path.relative_to(ROOT)}:{line}: unmatched {char}")
+        elif char in ")]}":
+            stack.pop()
+        i += 1
+    for char, opened_line in stack:
+        fail(f"{path.relative_to(ROOT)}:{opened_line}: unclosed {char}")
+
+
+def required_assets() -> None:
+    required = [
+        "assets/icons/NexusTerminal.icns",
+        "assets/shell-integration/nexus-zsh-integration.zsh",
+        "assets/shell-integration/nexus-bash-integration.bash",
+        "docs/TZ_ADR_Nexus_Terminal_Block_Architecture_v2.md",
+        "docs/TZ_ADR_Nexus_Terminal_Ergonomics_Addendum_v1.md",
+        "packaging/macos/Info.plist",
+    ]
+    for relative in required:
+        if not (ROOT / relative).is_file():
+            fail(f"missing required asset: {relative}")
+
+
+def shell_syntax() -> None:
+    bash_files = [
+        ROOT / "assets/shell-integration/nexus-bash-integration.bash",
+        *sorted((ROOT / "scripts").glob("*.sh")),
+    ]
+    for path in bash_files:
+        result = subprocess.run(["bash", "-n", str(path)], capture_output=True, text=True, check=False)
+        if result.returncode:
+            fail(f"bash -n {path.relative_to(ROOT)}: {result.stderr.strip()}")
+
+
+def executable_bits() -> None:
+    for path in [*sorted((ROOT / "scripts").glob("*.sh")), *sorted((ROOT / "scripts").glob("*.py"))]:
+        if not os.access(path, os.X_OK):
+            fail(f"script is not executable: {path.relative_to(ROOT)}")
+
+
+def main() -> int:
+    parse_toml()
+    parse_plists()
+    local_dependencies()
+    rust_source_sanity()
+    required_assets()
+    shell_syntax()
+    executable_bits()
+    if ERRORS:
+        print("Static validation failed:", file=sys.stderr)
+        for error in ERRORS:
+            print(f"- {error}", file=sys.stderr)
+        return 1
+    file_count = sum(1 for path in ROOT.rglob("*") if path.is_file())
+    digest = hashlib.sha256((ROOT / "Cargo.toml").read_bytes()).hexdigest()[:12]
+    print(f"Static validation passed: {file_count} files; workspace manifest {digest}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,29 @@
+[package]
+name = "nexus-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+nexus-domain = { path = "../crates/nexus-domain" }
+nexus-history = { path = "../crates/nexus-history" }
+nexus-intelligence = { path = "../crates/nexus-intelligence" }
+nexus-terminal = { path = "../crates/nexus-terminal" }
+
+[[bin]]
+name = "projection_bytes"
+path = "fuzz_targets/projection_bytes.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "path_tokenizer"
+path = "fuzz_targets/path_tokenizer.rs"
+test = false
+doc = false
+bench = false

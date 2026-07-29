@@ -62,8 +62,15 @@ impl ChannelWriter {
 impl Write for ChannelWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.sender
-            .send(bytes.to_vec())
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "PTY writer is closed"))?;
+            .try_send(bytes.to_vec())
+            .map_err(|error| match error {
+                flume::TrySendError::Full(_) => {
+                    io::Error::new(io::ErrorKind::WouldBlock, "PTY writer queue is full")
+                }
+                flume::TrySendError::Disconnected(_) => {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "PTY writer is closed")
+                }
+            })?;
         Ok(bytes.len())
     }
 

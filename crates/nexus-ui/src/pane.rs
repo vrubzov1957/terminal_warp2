@@ -1,50 +1,174 @@
-use crate::theme::{Palette, domain_color, terminal_palette};
-use gpui::{
-    ClipboardItem, Context, Edges, Entity, IntoElement, Render, Task, Window, div, prelude::*, px,
+use crate::{
+    actions::*,
+    services::AppServices,
+    theme::{Palette, domain_color, terminal_palette},
 };
-use gpui_component::input::{Input, InputEvent, InputState};
+use gpui::{
+    ClipboardItem, Context, Edges, Entity, EntityInputHandler, IntoElement, Render, Role, Task,
+    Window, div, prelude::*, px,
+};
+use gpui_component::input::{Input, InputEvent, InputState, Position};
 use gpui_terminal::{TerminalConfig as GpuiTerminalConfig, TerminalView};
 use nexus_domain::{
-    AppConfig, BlockId, BlockRecord, BlockStatus, InteractionMode, ProjectionSnapshot,
-    SessionStatus, StyledLine, TerminalDimensions,
+    AppConfig, BlockId, BlockRecord, BlockStatus, ByteRange, CommandSource, HistoryEntryId,
+    InteractionMode, ProjectionSnapshot, RequestId, SessionId, SessionStatus, ShellFamily,
+    StyledLine, TerminalDimensions,
 };
+use nexus_ergonomics::{
+    CompletionBatch, CompletionCandidate, CompletionRequest, CompletionTrigger, EditorSnapshot,
+    ErgonomicsController, ErgonomicsMode,
+};
+use nexus_history::{HistoryCompletion, HistoryEntry, HistoryRecordDraft, HistorySearchRequest};
+use nexus_intelligence::{
+    CancellationToken, FileCandidate, FileScanBatch, FileScanOptions, FileScanRequest, GitContext,
+    GitRequest, PathDecoration, PathValidationRequest, PathValidationState, QuoteContext,
+    ShellCatalog as IntelligenceShellCatalog, quoter_for, token_at_cursor,
+};
+use nexus_picker::{OverlayKind, PickerItem, PickerState};
 use nexus_session::{SessionEvent, SessionHandle, SessionManager};
-use std::collections::HashSet;
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Debug)]
+enum OverlayPayload {
+    History(HistoryEntry),
+    Completion(CompletionCandidate),
+    File {
+        candidate: FileCandidate,
+        replacement: ByteRange,
+        token_raw: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct OverlayItem {
+    id: String,
+    primary: String,
+    secondary: String,
+    badge: String,
+    payload: OverlayPayload,
+}
+
+impl PickerItem for OverlayItem {
+    type Id = String;
+
+    fn stable_id(&self) -> Self::Id {
+        self.id.clone()
+    }
+
+    fn search_text(&self) -> &str {
+        &self.primary
+    }
+}
+
+#[derive(Clone, Debug)]
+struct OverlayModel {
+    picker: PickerState<OverlayItem>,
+    request_generation: u64,
+    cwd_filter: bool,
+    repository_filter: bool,
+}
 
 pub struct PaneView {
     config: AppConfig,
+    services: Arc<AppServices>,
     snapshot: ProjectionSnapshot,
+    session_id: SessionId,
     session: Option<SessionHandle>,
     terminal: Option<Entity<TerminalView>>,
     composer: Entity<InputState>,
+    overlay_query: Entity<InputState>,
+    block_search: Entity<InputState>,
+    controller: ErgonomicsController,
+    overlay: Option<OverlayModel>,
     collapsed: HashSet<BlockId>,
+    hidden_blocks: HashSet<BlockId>,
+    history_recorded: HashSet<BlockId>,
+    history_completed: HashSet<BlockId>,
+    block_search_queries: HashMap<BlockId, String>,
+    active_search_block: Option<BlockId>,
+    path_decorations: Vec<PathDecoration>,
     force_classic: bool,
     status_message: Option<String>,
+    last_git_cwd: Option<PathBuf>,
+    last_catalog_generation: u64,
+    last_git_completed_block: Option<BlockId>,
+    unread_output: bool,
+    focused_block: Option<BlockId>,
+    pending_history_delete: Option<(HistoryEntryId, Instant)>,
+    last_editor_text: String,
+    paste_suppressed_until: Option<Instant>,
+    history_incognito: bool,
     _tasks: Vec<Task<()>>,
 }
 
 impl PaneView {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>, config: AppConfig) -> Self {
+    pub fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        config: AppConfig,
+        services: Arc<AppServices>,
+    ) -> Self {
         let composer = cx.new(|cx| {
             InputState::new(window, cx)
-                .auto_grow(1, 5)
+                .code_editor("bash")
+                .line_number(false)
+                .rows(4)
                 .soft_wrap(true)
                 .placeholder("Type a command…  Shift+Enter for a new line")
         });
+        let overlay_query = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Filter results")
+                .clean_on_escape()
+        });
+        let block_search = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Search in block")
+                .clean_on_escape()
+        });
+        let initial_session = SessionId::new();
         let mut view = Self {
             snapshot: ProjectionSnapshot::empty(nexus_domain::PaneId::new()),
+            session_id: initial_session,
             config: config.clone(),
+            services,
             session: None,
             terminal: None,
             composer: composer.clone(),
+            overlay_query: overlay_query.clone(),
+            block_search: block_search.clone(),
+            controller: ErgonomicsController::new(initial_session),
+            overlay: None,
             collapsed: HashSet::new(),
+            hidden_blocks: HashSet::new(),
+            history_recorded: HashSet::new(),
+            history_completed: HashSet::new(),
+            block_search_queries: HashMap::new(),
+            active_search_block: None,
+            path_decorations: Vec::new(),
             force_classic: false,
             status_message: None,
+            last_git_cwd: None,
+            last_catalog_generation: 0,
+            last_git_completed_block: None,
+            unread_output: false,
+            focused_block: None,
+            pending_history_delete: None,
+            last_editor_text: String::new(),
+            paste_suppressed_until: None,
+            history_incognito: false,
             _tasks: Vec::new(),
         };
 
         match SessionManager::spawn(&config) {
             Ok(io) => {
+                view.session_id = io.session_id;
+                view.controller = ErgonomicsController::new(io.session_id);
                 view.snapshot = ProjectionSnapshot::empty(io.pane_id);
                 view.session = Some(io.handle.clone());
                 let resize = io.resize.clone();
@@ -77,11 +201,25 @@ impl PaneView {
                     while let Ok(snapshot) = snapshots.recv_async().await {
                         if this
                             .update_in(cx, |this, window, cx| {
+                                let old_generation = this.snapshot.generation;
                                 let old_mode = this.effective_mode();
                                 this.snapshot = snapshot;
+                                this.reconcile_history();
+                                this.refresh_shell_catalog();
+                                this.request_git_refresh(window, cx);
                                 let new_mode = this.effective_mode();
                                 if old_mode != new_mode {
+                                    this.close_overlay(false, window, cx);
+                                    this.controller.transition(ErgonomicsMode::from_interaction(
+                                        new_mode,
+                                        !this.composer.read(cx).value().is_empty(),
+                                    ));
                                     this.route_focus(new_mode, window, cx);
+                                }
+                                if this.snapshot.generation > old_generation
+                                    && !matches!(new_mode, InteractionMode::NativePrompt)
+                                {
+                                    this.unread_output = true;
                                 }
                                 cx.notify();
                             })
@@ -115,22 +253,49 @@ impl PaneView {
             }
         }
 
-        cx.subscribe_in(&composer, window, |this, state, event, window, cx| {
-            if let InputEvent::PressEnter { secondary: false } = event {
-                let command = state.read(cx).value().to_string();
-                if command.trim().is_empty() {
-                    return;
+        cx.subscribe_in(
+            &composer,
+            window,
+            |this, state, event, window, cx| match event {
+                InputEvent::PressEnter { secondary: false } => {
+                    let command = state.read(cx).value().to_string();
+                    this.submit(command, CommandSource::Typed, state, window, cx);
                 }
-                if let Some(session) = &this.session {
-                    match session.queue_submit(command) {
-                        Ok(()) => {
-                            state.update(cx, |input, cx| input.replace("", window, cx));
-                            this.status_message = None;
-                        }
-                        Err(error) => this.status_message = Some(error.to_string()),
+                InputEvent::Change => {
+                    let new_text = state.read(cx).value().to_string();
+                    let delta = new_text.len().abs_diff(this.last_editor_text.len());
+                    if delta >= 32 || (delta > 1 && new_text.contains('\n')) {
+                        this.paste_suppressed_until =
+                            Some(Instant::now() + Duration::from_millis(180));
                     }
+                    this.last_editor_text = new_text;
+                    this.update_editor_snapshot(window, cx);
+                    cx.notify();
                 }
-                cx.notify();
+                InputEvent::Focus => {
+                    this.unread_output = false;
+                    cx.notify();
+                }
+                InputEvent::Blur | InputEvent::PressEnter { secondary: true } => {}
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(&overlay_query, window, |this, state, event, window, cx| {
+            if matches!(event, InputEvent::Change) {
+                let query = state.read(cx).value().to_string();
+                this.overlay_query_changed(query, window, cx);
+            }
+        })
+        .detach();
+
+        cx.subscribe_in(&block_search, window, |this, state, event, _window, cx| {
+            if matches!(event, InputEvent::Change) {
+                if let Some(block_id) = this.active_search_block {
+                    this.block_search_queries
+                        .insert(block_id, state.read(cx).value().to_string());
+                    cx.notify();
+                }
             }
         })
         .detach();
@@ -160,6 +325,118 @@ impl PaneView {
         self.snapshot.status
     }
 
+    #[must_use]
+    pub fn has_running_job(&self) -> bool {
+        self.snapshot.blocks.iter().any(BlockRecord::is_running)
+    }
+
+    #[must_use]
+    pub fn has_draft(&self, cx: &gpui::App) -> bool {
+        !self.composer.read(cx).value().is_empty()
+    }
+
+    #[must_use]
+    pub fn last_exit_failed(&self) -> bool {
+        self.snapshot
+            .blocks
+            .iter()
+            .rev()
+            .find(|block| matches!(block.status, BlockStatus::Completed))
+            .and_then(|block| block.exit_code)
+            .is_some_and(|code| code != 0)
+    }
+
+    #[must_use]
+    pub fn unread_output(&self) -> bool {
+        self.unread_output
+    }
+
+    #[must_use]
+    pub fn git_branch(&self) -> Option<&str> {
+        self.controller.git_context.display_branch()
+    }
+
+    #[must_use]
+    pub fn current_cwd(&self) -> Option<PathBuf> {
+        self.snapshot.cwd.clone()
+    }
+
+    #[must_use]
+    pub fn current_git_root(&self) -> Option<PathBuf> {
+        self.controller.git_context.repository_root.clone()
+    }
+
+    pub fn focus_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.unread_output = false;
+        self.route_focus(self.effective_mode(), window, cx);
+    }
+
+    pub fn clear_visual_history(&mut self, cx: &mut Context<Self>) {
+        if let Some(session) = &self.session {
+            if let Err(error) = session.clear_visual_history() {
+                self.status_message = Some(error.to_string());
+            }
+        }
+        self.hidden_blocks.clear();
+        cx.notify();
+    }
+
+    pub fn navigate_block(&mut self, previous: bool, cx: &mut Context<Self>) {
+        let blocks = self
+            .snapshot
+            .blocks
+            .iter()
+            .filter(|block| {
+                !block.flags.removed_from_timeline && !self.hidden_blocks.contains(&block.id)
+            })
+            .map(|block| block.id)
+            .collect::<Vec<_>>();
+        if blocks.is_empty() {
+            self.focused_block = None;
+            return;
+        }
+        let current = self
+            .focused_block
+            .and_then(|id| blocks.iter().position(|candidate| *candidate == id));
+        let index = match (current, previous) {
+            (Some(index), true) => index.saturating_sub(1),
+            (Some(index), false) => (index + 1).min(blocks.len() - 1),
+            (None, true) => blocks.len() - 1,
+            (None, false) => 0,
+        };
+        self.focused_block = Some(blocks[index]);
+        self.status_message = Some(format!(
+            "Focused block {} of {}. Use the block actions or search control.",
+            index + 1,
+            blocks.len()
+        ));
+        cx.notify();
+    }
+
+    pub fn apply_config(&mut self, config: AppConfig, window: &mut Window, cx: &mut Context<Self>) {
+        let ergonomics_was_enabled = self.config.ergonomics.enabled;
+        self.config = config;
+        if ergonomics_was_enabled && !self.config.ergonomics.enabled {
+            self.close_overlay(false, window, cx);
+            self.controller.cancel_all();
+            self.controller.suggestion = None;
+            self.path_decorations.clear();
+        }
+        self.update_editor_snapshot(window, cx);
+        cx.notify();
+    }
+
+    fn shell_family(&self) -> ShellFamily {
+        self.config
+            .shell
+            .executable
+            .as_ref()
+            .and_then(|path| path.file_name())
+            .and_then(|name| name.to_str())
+            .map(ShellFamily::from_executable_name)
+            .unwrap_or(ShellFamily::Zsh)
+    }
+
     fn effective_mode(&self) -> InteractionMode {
         if self.force_classic {
             InteractionMode::ClassicTerminalFallback
@@ -168,16 +445,242 @@ impl PaneView {
         }
     }
 
-    fn route_focus(
-        &self,
-        mode: InteractionMode,
+    fn route_focus(&self, mode: InteractionMode, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(mode, InteractionMode::NativePrompt) {
+            self.composer
+                .update(cx, |input, cx| input.focus(window, cx));
+        } else if let Some(terminal) = &self.terminal {
+            terminal.read(cx).focus_handle().focus(window);
+        }
+    }
+
+    fn submit(
+        &mut self,
+        command: String,
+        source: CommandSource,
+        state: &Entity<InputState>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(mode, InteractionMode::NativePrompt) {
-            self.composer.update(cx, |input, cx| input.focus(window, cx));
-        } else if let Some(terminal) = &self.terminal {
-            terminal.read(cx).focus_handle().focus(window);
+        if command.trim().is_empty() {
+            return;
+        }
+        if let Some(session) = &self.session {
+            match session.queue_submit_with_source(command, source) {
+                Ok(()) => {
+                    state.update(cx, |input, cx| set_input_value(input, "", window, cx));
+                    self.controller.transition(ErgonomicsMode::Submitting);
+                    self.close_overlay(false, window, cx);
+                    self.status_message = None;
+                }
+                Err(error) => self.status_message = Some(error.to_string()),
+            }
+        }
+        cx.notify();
+    }
+
+    fn update_editor_snapshot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (text, cursor, selection, ime_active) = self.composer.update(cx, |input, cx| {
+            let text = input.value().to_string();
+            let cursor = input_cursor_byte(input);
+            let selection =
+                <InputState as EntityInputHandler>::selected_text_range(input, false, window, cx)
+                    .and_then(|selection| {
+                        utf16_range_to_byte_range(&text, selection.range.start, selection.range.end)
+                    })
+                    .filter(|range| !range.is_empty());
+            let ime_active =
+                <InputState as EntityInputHandler>::marked_text_range(input, window, cx).is_some();
+            (text, cursor, selection, ime_active)
+        });
+        let paste_active = self
+            .paste_suppressed_until
+            .is_some_and(|deadline| Instant::now() < deadline);
+        if !paste_active {
+            self.paste_suppressed_until = None;
+        }
+        self.last_editor_text = text.clone();
+        let password_like = likely_sensitive_draft(&text);
+        let snapshot = EditorSnapshot {
+            session_id: self.session_id,
+            generation: self.controller.editor_generation,
+            text: Arc::from(text),
+            cursor_byte: cursor,
+            selection,
+            cwd: self.snapshot.cwd.clone().map(Arc::new),
+            git_root: self
+                .controller
+                .git_context
+                .repository_root
+                .clone()
+                .map(Arc::new),
+            shell_family: self.shell_family(),
+            prompt_confirmed: self.snapshot.shell_integration_detected(),
+            interaction_mode: self.effective_mode(),
+            ime_active,
+            paste_active,
+            password_like,
+            remote_context: self.snapshot.cwd_is_remote,
+        };
+        self.controller.update_snapshot(
+            snapshot,
+            &self.services.history,
+            self.config.ergonomics.autosuggestions.max_buffer_bytes,
+            self.config.ergonomics.autosuggestions.max_suggestion_bytes,
+        );
+        self.request_path_validation(window, cx);
+    }
+
+    fn request_path_validation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.config.ergonomics.path_highlighting.enabled {
+            self.path_decorations.clear();
+            return;
+        }
+        let tokens = nexus_ergonomics::likely_path_decorations(&self.controller.editor_snapshot);
+        let cancellation = CancellationToken::new();
+        self.controller
+            .register_cancellation("path", cancellation.clone());
+        let request = PathValidationRequest {
+            session_id: self.session_id,
+            generation: self.controller.editor_generation,
+            tokens,
+            timeout: Duration::from_millis(
+                self.config
+                    .ergonomics
+                    .path_highlighting
+                    .network_mount_timeout_ms,
+            ),
+            cancellation,
+        };
+        let Ok(receiver) = self.services.paths.validate(request) else {
+            return;
+        };
+        let generation = self.controller.editor_generation;
+        let task = cx.spawn_in(window, async move |this, cx| {
+            if let Ok(batch) = receiver.recv_async().await {
+                let _ = this.update_in(cx, |this, _, cx| {
+                    if batch.session_id == this.session_id
+                        && batch.generation == generation
+                        && generation == this.controller.editor_generation
+                    {
+                        this.path_decorations = batch.decorations;
+                        cx.notify();
+                    }
+                });
+            }
+        });
+        self._tasks.push(task);
+    }
+
+    fn refresh_shell_catalog(&mut self) {
+        if self.snapshot.shell_integration.catalog_generation == self.last_catalog_generation {
+            return;
+        }
+        self.last_catalog_generation = self.snapshot.shell_integration.catalog_generation;
+        let catalog = IntelligenceShellCatalog::from_lists(
+            self.shell_family(),
+            self.snapshot.shell_integration.version.clone(),
+            self.snapshot.shell_catalog.aliases.clone(),
+            self.snapshot.shell_catalog.functions.clone(),
+            self.snapshot.shell_catalog.builtins.clone(),
+            Vec::<String>::new(),
+            self.snapshot.shell_catalog.environment_names.clone(),
+        );
+        self.services.completion.update_shell_catalog(catalog);
+    }
+
+    fn request_git_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.config.ergonomics.git.enabled || self.snapshot.cwd_is_remote {
+            self.controller.git_context = GitContext::default();
+            return;
+        }
+        let Some(cwd) = self.snapshot.cwd.clone() else {
+            return;
+        };
+        let completed_block = self
+            .snapshot
+            .blocks
+            .iter()
+            .rev()
+            .find(|block| !block.is_running())
+            .map(|block| block.id);
+        let cwd_unchanged = self.last_git_cwd.as_ref() == Some(&cwd);
+        let completion_unchanged = self.last_git_completed_block == completed_block;
+        if cwd_unchanged && completion_unchanged {
+            return;
+        }
+        self.last_git_cwd = Some(cwd.clone());
+        self.last_git_completed_block = completed_block;
+        let generation = self.snapshot.generation;
+        let request = GitRequest {
+            request_id: RequestId::new(),
+            session_id: self.session_id,
+            generation,
+            cwd,
+            timeout: Duration::from_millis(self.config.ergonomics.git.timeout_ms),
+            include_ahead_behind: self.config.ergonomics.git.show_ahead_behind,
+        };
+        let Ok(receiver) = self.services.git.request(request) else {
+            return;
+        };
+        let task = cx.spawn_in(window, async move |this, cx| {
+            if let Ok(result) = receiver.recv_async().await {
+                let _ = this.update_in(cx, |this, _, cx| {
+                    match result {
+                        Ok(response)
+                            if response.session_id == this.session_id
+                                && response.generation <= this.snapshot.generation =>
+                        {
+                            this.controller.git_context = response.context;
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            tracing::debug!(%error, "Git context unavailable");
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        });
+        self._tasks.push(task);
+    }
+
+    fn reconcile_history(&mut self) {
+        if !self.config.ergonomics.history.enabled || !self.config.ergonomics.history.record {
+            return;
+        }
+        for block in &self.snapshot.blocks {
+            if self.history_recorded.insert(block.id) {
+                let draft = HistoryRecordDraft {
+                    command: block.command.clone(),
+                    shell_family: self.shell_family().as_str().to_owned(),
+                    profile_id: None,
+                    session_id: block.session_id,
+                    block_id: block.id,
+                    source: block.source,
+                    cwd: block.cwd_before.clone(),
+                    git_root: self.controller.git_context.repository_root.clone(),
+                    git_branch: self
+                        .controller
+                        .git_context
+                        .display_branch()
+                        .map(ToOwned::to_owned),
+                    started_at: block.started_at.unwrap_or(block.created_at),
+                    incognito: self.history_incognito,
+                };
+                let _ = self.services.history.record(draft);
+            }
+            if !block.is_running() && self.history_completed.insert(block.id) {
+                let _ = self.services.history.complete(
+                    block.id,
+                    HistoryCompletion {
+                        duration_ms: block.duration_ms,
+                        exit_code: block.exit_code,
+                        signal: block.signal,
+                        cwd_after: block.cwd_after.clone(),
+                    },
+                );
+            }
         }
     }
 
@@ -198,18 +701,583 @@ impl PaneView {
         }
     }
 
-    fn copy_block(&self, block: &BlockRecord, cx: &mut Context<Self>) {
+    fn open_history(&mut self, _: &OpenHistory, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(overlay) = self.overlay.as_mut()
+            && overlay.picker.kind == OverlayKind::History
+        {
+            overlay.picker.select_next();
+            cx.notify();
+            return;
+        }
+        if !self.can_open_prompt_overlay() || !self.config.ergonomics.history.enabled {
+            return;
+        }
+        let draft = self.composer.read(cx).value().to_string();
+        self.overlay = Some(OverlayModel {
+            picker: PickerState::new(
+                OverlayKind::History,
+                draft,
+                input_cursor_byte(&self.composer.read(cx)),
+            ),
+            request_generation: self.controller.overlay_generation.saturating_add(1),
+            cwd_filter: false,
+            repository_filter: false,
+        });
+        self.controller.transition(ErgonomicsMode::HistoryOpen);
+        self.overlay_query.update(cx, |input, cx| {
+            set_input_value(input, "", window, cx);
+            input.focus(window, cx);
+        });
+        self.refresh_history(String::new(), window, cx);
+    }
+
+    fn open_files(&mut self, _: &OpenFiles, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_open_prompt_overlay() || !self.config.ergonomics.file_picker.enabled {
+            return;
+        }
+        let input = self.composer.read(cx);
+        let draft = input.value().to_string();
+        let cursor = input_cursor_byte(&input);
+        let cwd = self
+            .snapshot
+            .cwd
+            .as_deref()
+            .unwrap_or_else(|| Path::new("."));
+        let token = token_at_cursor(
+            &draft,
+            cursor,
+            Some(cwd),
+            self.config.ergonomics.path_highlighting.safe_env_expansion,
+        )
+        .unwrap_or_else(|| nexus_intelligence::PathToken {
+            range: ByteRange::new(cursor, cursor),
+            raw: String::new(),
+            expanded: Some(cwd.to_path_buf()),
+            explicit_directory: Some(cwd.to_path_buf()),
+            probable: true,
+        });
+        let root = token
+            .explicit_directory
+            .clone()
+            .or_else(|| self.snapshot.cwd.clone())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let request_generation = self.controller.overlay_generation.saturating_add(1);
+        self.overlay = Some(OverlayModel {
+            picker: PickerState::new(OverlayKind::Files, draft.clone(), cursor),
+            request_generation,
+            cwd_filter: false,
+            repository_filter: false,
+        });
+        self.controller.transition(ErgonomicsMode::FilePickerOpen);
+        self.overlay_query.update(cx, |input, cx| {
+            set_input_value(input, "", window, cx);
+            input.focus(window, cx);
+        });
+        let cancellation = CancellationToken::new();
+        self.controller
+            .register_cancellation("files", cancellation.clone());
+        let request = FileScanRequest {
+            request_id: RequestId::new(),
+            session_id: self.session_id,
+            generation: request_generation,
+            root,
+            replacement: token.range,
+            typed_prefix: file_name_query(&token.raw),
+            remote_context: self.snapshot.cwd_is_remote,
+            options: FileScanOptions {
+                respect_gitignore: self.config.ergonomics.file_picker.respect_gitignore,
+                show_hidden: self.config.ergonomics.file_picker.show_hidden,
+                follow_symlinks: self.config.ergonomics.file_picker.follow_symlinks,
+                max_candidates: self.config.ergonomics.file_picker.max_candidates,
+                max_depth: self.config.ergonomics.file_picker.max_depth,
+                ..FileScanOptions::default()
+            },
+            cancellation,
+        };
+        let replacement = token.range;
+        let token_raw = token.raw;
+        match self.services.filesystem.request(request) {
+            Ok(receiver) => {
+                if let Some(overlay) = self.overlay.as_mut() {
+                    overlay.picker.loading = true;
+                }
+                let task = cx.spawn_in(window, async move |this, cx| {
+                    while let Ok(batch) = receiver.recv_async().await {
+                        let finished = batch.complete;
+                        if this
+                            .update_in(cx, |this, _, cx| {
+                                this.apply_file_batch(batch, replacement, &token_raw);
+                                cx.notify();
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                        if finished {
+                            break;
+                        }
+                    }
+                });
+                self._tasks.push(task);
+            }
+            Err(error) => self.status_message = Some(error.to_string()),
+        }
+        cx.notify();
+    }
+
+    fn open_completion(&mut self, _: &OpenCompletion, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_completion_with_trigger(CompletionTrigger::Explicit, window, cx);
+    }
+
+    fn open_completion_with_trigger(
+        &mut self,
+        trigger: CompletionTrigger,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_open_prompt_overlay() || !self.config.ergonomics.completion.enabled {
+            return;
+        }
+        let input = self.composer.read(cx);
+        let draft = input.value().to_string();
+        let cursor = input_cursor_byte(&input);
+        let Some(cwd) = self.snapshot.cwd.clone() else {
+            self.status_message =
+                Some("Completion requires a current working directory".to_owned());
+            return;
+        };
+        let request_generation = self.controller.overlay_generation.saturating_add(1);
+        self.overlay = Some(OverlayModel {
+            picker: PickerState::new(OverlayKind::Completion, draft.clone(), cursor),
+            request_generation,
+            cwd_filter: false,
+            repository_filter: false,
+        });
+        self.controller.transition(ErgonomicsMode::CompletionOpen);
+        self.overlay_query.update(cx, |input, cx| {
+            set_input_value(input, "", window, cx);
+            input.focus(window, cx);
+        });
+        let cancellation = CancellationToken::new();
+        self.controller
+            .register_cancellation("completion", cancellation.clone());
+        let request = CompletionRequest {
+            request_id: RequestId::new(),
+            generation: request_generation,
+            session_id: self.session_id,
+            shell_family: self.shell_family(),
+            buffer: Arc::from(draft),
+            cursor_byte: cursor,
+            cwd: Arc::new(cwd),
+            git_root: self
+                .controller
+                .git_context
+                .repository_root
+                .clone()
+                .map(Arc::new),
+            trigger,
+            deadline: Instant::now() + Duration::from_millis(250),
+            remote_context: self.snapshot.cwd_is_remote,
+            cancellation,
+        };
+        match self.services.completion.request(request) {
+            Ok(receiver) => {
+                if let Some(overlay) = self.overlay.as_mut() {
+                    overlay.picker.loading = true;
+                }
+                let task = cx.spawn_in(window, async move |this, cx| {
+                    while let Ok(batch) = receiver.recv_async().await {
+                        let complete = batch.complete;
+                        if this
+                            .update_in(cx, |this, _, cx| {
+                                this.apply_completion_batch(batch);
+                                cx.notify();
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                        if complete {
+                            break;
+                        }
+                    }
+                });
+                self._tasks.push(task);
+            }
+            Err(error) => self.status_message = Some(error.to_string()),
+        }
+        cx.notify();
+    }
+
+    fn can_open_prompt_overlay(&self) -> bool {
+        matches!(self.effective_mode(), InteractionMode::NativePrompt)
+            && self.config.ergonomics.enabled
+            && !self.snapshot.cwd_is_remote
+    }
+
+    fn refresh_history(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(overlay) = self.overlay.as_mut() else {
+            return;
+        };
+        overlay.request_generation = overlay.request_generation.saturating_add(1);
+        overlay.picker.loading = true;
+        overlay.picker.set_query("");
+        let generation = overlay.request_generation;
+        let request = HistorySearchRequest {
+            request_generation: generation,
+            query,
+            cwd: overlay
+                .cwd_filter
+                .then(|| self.snapshot.cwd.clone())
+                .flatten(),
+            git_root: overlay
+                .repository_filter
+                .then(|| self.controller.git_context.repository_root.clone())
+                .flatten(),
+            limit: 500,
+        };
+        let receiver = self.services.history.search(request);
+        let task = cx.spawn_in(window, async move |this, cx| {
+            if let Ok(result) = receiver.recv_async().await {
+                let _ = this.update_in(cx, |this, _, cx| {
+                    if let Some(overlay) = this.overlay.as_mut()
+                        && overlay.picker.kind == OverlayKind::History
+                    {
+                        match result {
+                            Ok(result)
+                                if result.request_generation == overlay.request_generation =>
+                            {
+                                overlay.picker.replace_items(
+                                    result.entries.into_iter().map(history_item).collect(),
+                                );
+                                overlay.picker.loading = false;
+                            }
+                            Ok(_) => {}
+                            Err(error) => {
+                                overlay.picker.loading = false;
+                                this.status_message = Some(error.to_string());
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        });
+        self._tasks.push(task);
+    }
+
+    fn apply_file_batch(&mut self, batch: FileScanBatch, replacement: ByteRange, token_raw: &str) {
+        let Some(overlay) = self.overlay.as_mut() else {
+            return;
+        };
+        if overlay.picker.kind != OverlayKind::Files
+            || batch.generation != overlay.request_generation
+            || batch.session_id != self.session_id
+        {
+            return;
+        }
+        let items = batch
+            .candidates
+            .into_iter()
+            .map(|candidate| file_item(candidate, replacement, token_raw))
+            .collect::<Vec<_>>();
+        overlay.picker.append_items(items);
+        overlay.picker.loading = !batch.complete;
+        overlay.picker.truncated = batch.truncated || batch.timed_out;
+        overlay.picker.progress = Some((
+            batch.scanned,
+            self.config.ergonomics.file_picker.max_candidates,
+        ));
+    }
+
+    fn apply_completion_batch(&mut self, batch: CompletionBatch) {
+        let Some(overlay) = self.overlay.as_mut() else {
+            return;
+        };
+        if overlay.picker.kind != OverlayKind::Completion
+            || batch.generation != overlay.request_generation
+        {
+            return;
+        }
+        overlay
+            .picker
+            .append_items(batch.candidates.into_iter().map(completion_item));
+        overlay.picker.loading = !batch.complete;
+    }
+
+    fn overlay_query_changed(
+        &mut self,
+        query: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(kind) = self.overlay.as_ref().map(|overlay| overlay.picker.kind) else {
+            return;
+        };
+        match kind {
+            OverlayKind::History => self.refresh_history(query, window, cx),
+            OverlayKind::Completion | OverlayKind::Files => {
+                if let Some(overlay) = self.overlay.as_mut() {
+                    overlay.picker.set_query(query);
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    fn accept_suggestion(
+        &mut self,
+        _: &AcceptSuggestion,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.overlay.is_some() {
+            self.accept_picker(&PickerAccept, window, cx);
+            return;
+        }
+        if self.controller.suggestion_is_current() {
+            let buffer = self.composer.read(cx).value().to_string();
+            if let Some(value) = self
+                .controller
+                .suggestion
+                .as_ref()
+                .and_then(|suggestion| suggestion.accept_all(&buffer))
+            {
+                self.composer
+                    .update(cx, |input, cx| set_input_value(input, &value, window, cx));
+                self.update_editor_snapshot(window, cx);
+            }
+        } else {
+            self.open_completion_with_trigger(CompletionTrigger::Tab, window, cx);
+        }
+    }
+
+    fn accept_suggestion_word(
+        &mut self,
+        _: &AcceptSuggestionWord,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let buffer = self.composer.read(cx).value().to_string();
+        if let Some(value) = self
+            .controller
+            .suggestion
+            .as_ref()
+            .filter(|suggestion| suggestion.generation == self.controller.editor_generation)
+            .and_then(|suggestion| suggestion.accept_next_word(&buffer))
+        {
+            self.composer
+                .update(cx, |input, cx| set_input_value(input, &value, window, cx));
+            self.update_editor_snapshot(window, cx);
+        }
+    }
+
+    fn cancel_overlay(&mut self, _: &CancelOverlay, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay.is_some() {
+            self.close_overlay(true, window, cx);
+        } else {
+            self.controller.hide_suggestion();
+            cx.notify();
+        }
+    }
+
+    fn close_overlay(&mut self, restore: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(overlay) = self.overlay.take()
+            && restore
+        {
+            let draft = overlay.picker.original_draft;
+            self.composer
+                .update(cx, |input, cx| set_input_value(input, &draft, window, cx));
+        }
+        self.controller.cancel_all();
+        self.controller.transition(ErgonomicsMode::from_interaction(
+            self.effective_mode(),
+            !self.composer.read(cx).value().is_empty(),
+        ));
+        if matches!(self.effective_mode(), InteractionMode::NativePrompt) {
+            self.composer
+                .update(cx, |input, cx| input.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    fn picker_next(&mut self, _: &PickerNext, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(overlay) = self.overlay.as_mut() {
+            overlay.picker.select_next();
+            cx.notify();
+        }
+    }
+
+    fn picker_previous(&mut self, _: &PickerPrevious, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(overlay) = self.overlay.as_mut() {
+            overlay.picker.select_previous();
+            cx.notify();
+        }
+    }
+
+    fn picker_previous_page(
+        &mut self,
+        _: &PickerPreviousPage,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(overlay) = self.overlay.as_mut() {
+            for _ in 0..5 {
+                overlay.picker.select_previous();
+            }
+            cx.notify();
+        }
+    }
+
+    fn accept_picker(&mut self, _: &PickerAccept, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self
+            .overlay
+            .as_ref()
+            .and_then(|overlay| overlay.picker.selected())
+            .cloned()
+        else {
+            return;
+        };
+        let original = self
+            .overlay
+            .as_ref()
+            .map(|overlay| overlay.picker.original_draft.clone())
+            .unwrap_or_default();
+        let replacement = match item.payload {
+            OverlayPayload::History(entry) => Some(entry.command),
+            OverlayPayload::Completion(candidate) => candidate.apply(&original),
+            OverlayPayload::File {
+                candidate,
+                replacement,
+                token_raw,
+            } => {
+                let token = strip_matching_quotes(&token_raw);
+                let prefix = typed_directory_prefix(token);
+                let insertion = if Path::new(token).is_absolute() {
+                    format!("{}{}", prefix, candidate.relative_path.to_string_lossy())
+                } else {
+                    format!("{}{}", prefix, candidate.relative_path.to_string_lossy())
+                };
+                let context = QuoteContext {
+                    append_separator: candidate.is_directory,
+                    ..QuoteContext::default()
+                };
+                quoter_for(self.shell_family())
+                    .and_then(|quoter| {
+                        quoter
+                            .quote_path(std::ffi::OsStr::new(&insertion), context)
+                            .ok()
+                    })
+                    .and_then(|quoted| apply_range(&original, replacement, &quoted))
+            }
+        };
+        if let Some(value) = replacement {
+            self.composer
+                .update(cx, |input, cx| set_input_value(input, &value, window, cx));
+            self.close_overlay(false, window, cx);
+            self.update_editor_snapshot(window, cx);
+        }
+    }
+
+    fn delete_history_entry(
+        &mut self,
+        _: &DeleteHistoryEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self
+            .overlay
+            .as_ref()
+            .and_then(|overlay| overlay.picker.selected())
+            .and_then(|item| match &item.payload {
+                OverlayPayload::History(entry) => Some(entry.id),
+                _ => None,
+            });
+        let Some(id) = id else {
+            return;
+        };
+        let confirmed = self
+            .pending_history_delete
+            .is_some_and(|(pending, deadline)| pending == id && Instant::now() <= deadline);
+        if !confirmed {
+            self.pending_history_delete = Some((id, Instant::now() + Duration::from_secs(4)));
+            self.status_message = Some(
+                "Press Shift+Delete again within four seconds to remove this history record."
+                    .to_owned(),
+            );
+            cx.notify();
+            return;
+        }
+        self.pending_history_delete = None;
+        if let Err(error) = self.services.history.delete(id) {
+            self.status_message = Some(error.to_string());
+        }
+        let query = self.overlay_query.read(cx).value().to_string();
+        self.refresh_history(query, window, cx);
+    }
+
+    fn toggle_cwd_filter(
+        &mut self,
+        _: &ToggleCwdFilter,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(overlay) = self.overlay.as_mut()
+            && overlay.picker.kind == OverlayKind::History
+        {
+            overlay.cwd_filter = !overlay.cwd_filter;
+            let query = self.overlay_query.read(cx).value().to_string();
+            self.refresh_history(query, window, cx);
+        }
+    }
+
+    fn toggle_repository_filter(
+        &mut self,
+        _: &ToggleRepositoryFilter,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(overlay) = self.overlay.as_mut()
+            && overlay.picker.kind == OverlayKind::History
+        {
+            overlay.repository_filter = !overlay.repository_filter;
+            let query = self.overlay_query.read(cx).value().to_string();
+            self.refresh_history(query, window, cx);
+        }
+    }
+
+    fn copy_block(&self, block: &BlockRecord, include_command: bool, cx: &mut Context<Self>) {
         let mut text = String::new();
-        text.push_str("$ ");
-        text.push_str(&block.command);
-        text.push('\n');
+        if include_command {
+            text.push_str("$ ");
+            text.push_str(&block.command);
+            text.push('\n');
+        }
         text.push_str(&block.plain_output());
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+    }
+
+    fn copy_command(&self, block: &BlockRecord, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(block.command.clone()));
+    }
+
+    fn copy_visible_output(
+        &self,
+        block: &BlockRecord,
+        visible_start: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let text = block.output[visible_start..]
+            .iter()
+            .map(StyledLine::plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
         cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
 
     fn rerun(&mut self, command: String, cx: &mut Context<Self>) {
         if let Some(session) = &self.session {
-            if let Err(error) = session.queue_submit(command) {
+            if let Err(error) = session.queue_submit_with_source(command, CommandSource::Rerun) {
                 self.status_message = Some(error.to_string());
             }
         }
@@ -224,8 +1292,86 @@ impl PaneView {
             .when_some(self.terminal.clone(), |this, terminal| this.child(terminal))
     }
 
+    fn render_inline_capture(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let block = self
+            .snapshot
+            .active_block
+            .and_then(|id| self.snapshot.blocks.iter().find(|block| block.id == id));
+        let command = block
+            .map(|block| block.command.clone())
+            .unwrap_or_else(|| "interactive command".to_owned());
+        let cwd = block
+            .and_then(|block| block.cwd_before.as_ref())
+            .or(self.snapshot.cwd.as_ref())
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "~".to_owned());
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .bg(Palette::background())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(Palette::border())
+                    .bg(Palette::surface_muted())
+                    .px_4()
+                    .py_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(Palette::muted())
+                                    .child(format!("{cwd} · interactive capture")),
+                            )
+                            .child(
+                                div()
+                                    .font_family("SF Mono")
+                                    .text_size(px(12.5))
+                                    .text_color(Palette::success())
+                                    .child(command),
+                            ),
+                    )
+                    .child(action_button(
+                        "interrupt-inline-capture",
+                        "Interrupt",
+                        cx.listener(|this, _, _, cx| {
+                            if let Some(session) = &this.session
+                                && let Err(error) = session.interrupt()
+                            {
+                                this.status_message = Some(error.to_string());
+                            }
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .child(self.render_capture())
+    }
+
     fn render_timeline(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let blocks = self.snapshot.blocks.clone();
+        let mut blocks = self
+            .snapshot
+            .blocks
+            .iter()
+            .filter(|block| {
+                !self.hidden_blocks.contains(&block.id) && !block.flags.removed_from_timeline
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let omitted_blocks = blocks
+            .len()
+            .saturating_sub(self.config.blocks.max_materialized_blocks);
+        if omitted_blocks > 0 {
+            blocks.drain(..omitted_blocks);
+        }
         let startup_lines = self.snapshot.startup_lines.clone();
         let cwd = self
             .snapshot
@@ -245,14 +1391,29 @@ impl PaneView {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .when(omitted_blocks > 0, |this| {
+                        this.child(
+                            div()
+                                .px_4()
+                                .py_2()
+                                .text_size(px(10.5))
+                                .text_color(Palette::faint())
+                                .child(format!(
+                                    "{omitted_blocks} older blocks virtualized · use history search to retrieve commands"
+                                )),
+                        )
+                    })
                     .children(startup_lines.iter().enumerate().map(|(index, line)| {
-                        render_output_line(("startup-line", index), line, Palette::muted())
+                        render_output_line(("startup-line", index), line, Palette::muted(), None)
                     }))
                     .children(blocks.iter().enumerate().map(|(index, block)| {
                         self.render_block(index, block, window, cx)
                     })),
             )
             .child(self.render_composer(cwd, window, cx))
+            .when_some(self.overlay.as_ref(), |this, _| {
+                this.child(self.render_overlay(window, cx))
+            })
     }
 
     fn render_block(
@@ -267,33 +1428,60 @@ impl PaneView {
         let command = block.command.clone();
         let command_for_rerun = command.clone();
         let block_for_copy = block.clone();
+        let block_for_command_copy = block.clone();
+        let block_for_output_copy = block.clone();
+        let block_for_visible_copy = block.clone();
         let status_color = match block.status {
-            BlockStatus::Completed if block.exit_code.unwrap_or_default() == 0 => Palette::success(),
+            BlockStatus::Completed if block.exit_code.unwrap_or_default() == 0 => {
+                Palette::success()
+            }
             BlockStatus::Completed => Palette::danger(),
             BlockStatus::Running | BlockStatus::RunningUnconfirmed | BlockStatus::Submitted => {
                 Palette::accent()
             }
-            BlockStatus::Cancelled | BlockStatus::FailedToSubmit => Palette::warning(),
+            BlockStatus::Cancelled | BlockStatus::Interrupted | BlockStatus::FailedToSubmit => {
+                Palette::warning()
+            }
+        };
+        let status_text = match block.status {
+            BlockStatus::Completed => block
+                .exit_code
+                .map_or_else(|| "done".to_owned(), |code| format!("exit {code}")),
+            BlockStatus::Running => "running".to_owned(),
+            BlockStatus::RunningUnconfirmed => "running · metadata unconfirmed".to_owned(),
+            BlockStatus::Submitted => "submitted".to_owned(),
+            BlockStatus::Cancelled => "cancelled".to_owned(),
+            BlockStatus::Interrupted => "interrupted".to_owned(),
+            BlockStatus::FailedToSubmit => "submit failed".to_owned(),
         };
         let duration = block
             .duration_ms
             .map(format_duration)
             .unwrap_or_else(|| "running".to_owned());
         let cwd = block
-            .cwd
+            .cwd_before
             .as_ref()
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "~".to_owned());
         let output_len = block.output.len();
-        let visible_start = output_len.saturating_sub(300);
+        let visible_start =
+            output_len.saturating_sub(self.config.blocks.max_materialized_lines_per_block);
+        let search_query = self
+            .block_search_queries
+            .get(&id)
+            .cloned()
+            .unwrap_or_default();
+        let search_open = self.active_search_block == Some(id);
+        let focused = self.focused_block == Some(id);
 
         div()
             .id(("block", index))
             .flex()
             .flex_col()
             .border_b_1()
-            .border_color(Palette::border())
+            .border_color(if focused { Palette::accent() } else { Palette::border() })
             .when(block.flags.used_alternate_screen, |this| this.bg(Palette::block_tint()))
+            .when(focused, |this| this.bg(Palette::surface()))
             .child(
                 div()
                     .flex()
@@ -310,9 +1498,9 @@ impl PaneView {
                             .gap_1()
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(px(10.5))
                                     .text_color(Palette::muted())
-                                    .child(format!("{cwd}  ·  {duration}")),
+                                    .child(format!("{cwd}  ·  {duration}  ·  {status_text}")),
                             )
                             .child(
                                 div()
@@ -322,17 +1510,8 @@ impl PaneView {
                                     .text_size(px(13.5))
                                     .font_family("SF Mono")
                                     .text_color(Palette::foreground())
-                                    .child(
-                                        div()
-                                            .text_color(Palette::success())
-                                            .child(command),
-                                    )
-                                    .child(
-                                        div()
-                                            .size(px(6.0))
-                                            .rounded_full()
-                                            .bg(status_color),
-                                    ),
+                                    .child(div().text_color(Palette::success()).child(command))
+                                    .child(div().size(px(6.0)).rounded_full().bg(status_color)),
                             ),
                     )
                     .child(
@@ -340,38 +1519,111 @@ impl PaneView {
                             .flex()
                             .items_center()
                             .gap_1()
-                            .child(
-                                action_button(
-                                    ("collapse", index),
-                                    if collapsed { "Expand" } else { "Collapse" },
+                            .child(action_button(
+                                ("collapse", index),
+                                if collapsed { "Expand" } else { "Collapse" },
+                                cx.listener(move |this, _, _, cx| {
+                                    if !this.collapsed.insert(id) {
+                                        this.collapsed.remove(&id);
+                                    }
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(action_button(
+                                ("copy-command-output", index),
+                                "Copy all",
+                                cx.listener(move |this, _, _, cx| {
+                                    this.copy_block(&block_for_copy, true, cx);
+                                }),
+                            ))
+                            .child(action_button(
+                                ("copy-command", index),
+                                "Copy command",
+                                cx.listener(move |this, _, _, cx| {
+                                    this.copy_command(&block_for_command_copy, cx);
+                                }),
+                            ))
+                            .child(action_button(
+                                ("copy-output", index),
+                                "Copy output",
+                                cx.listener(move |this, _, _, cx| {
+                                    this.copy_block(&block_for_output_copy, false, cx);
+                                }),
+                            ))
+                            .when(visible_start > 0, |this| {
+                                this.child(action_button(
+                                    ("copy-visible-output", index),
+                                    "Copy visible",
                                     cx.listener(move |this, _, _, cx| {
-                                        if !this.collapsed.insert(id) {
-                                            this.collapsed.remove(&id);
+                                        this.copy_visible_output(
+                                            &block_for_visible_copy,
+                                            visible_start,
+                                            cx,
+                                        );
+                                    }),
+                                ))
+                            })
+                            .child(action_button(
+                                ("search", index),
+                                "Search",
+                                cx.listener(move |this, _, window, cx| {
+                                    this.active_search_block = Some(id);
+                                    let query = this.block_search_queries.get(&id).cloned().unwrap_or_default();
+                                    this.block_search.update(cx, |input, cx| {
+                                        set_input_value(input, &query, window, cx);
+                                        input.focus(window, cx);
+                                    });
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(action_button(
+                                ("rerun", index),
+                                "Run again",
+                                cx.listener(move |this, _, _, cx| {
+                                    this.rerun(command_for_rerun.clone(), cx);
+                                }),
+                            ))
+                            .when(block.is_running(), |this| {
+                                this.child(action_button(
+                                    ("interrupt", index),
+                                    "Interrupt",
+                                    cx.listener(|this, _, _, cx| {
+                                        if let Some(session) = &this.session
+                                            && let Err(error) = session.interrupt()
+                                        {
+                                            this.status_message = Some(error.to_string());
                                         }
                                         cx.notify();
                                     }),
-                                ),
-                            )
-                            .child(
-                                action_button(
-                                    ("copy", index),
-                                    "Copy",
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.copy_block(&block_for_copy, cx);
-                                    }),
-                                ),
-                            )
-                            .child(
-                                action_button(
-                                    ("rerun", index),
-                                    "Run again",
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.rerun(command_for_rerun.clone(), cx);
-                                    }),
-                                ),
-                            ),
+                                ))
+                            })
+                            .child(action_button(
+                                ("hide", index),
+                                "Hide",
+                                cx.listener(move |this, _, _, cx| {
+                                    this.hidden_blocks.insert(id);
+                                    if let Some(session) = &this.session {
+                                        let _ = session.remove_block(id);
+                                    }
+                                    cx.notify();
+                                }),
+                            )),
                     ),
             )
+            .when(search_open, |this| {
+                this.child(
+                    div()
+                        .mx_4()
+                        .mb_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(Palette::border())
+                        .bg(Palette::surface_muted())
+                        .px_2()
+                        .py_1()
+                        .child(Input::new(&self.block_search).appearance(false)),
+                )
+            })
             .when(!collapsed, |this| {
                 this.child(
                     div()
@@ -383,12 +1635,9 @@ impl PaneView {
                             this.child(
                                 div()
                                     .py_1()
-                                    .text_size(px(11.0))
+                                    .text_size(px(10.5))
                                     .text_color(Palette::faint())
-                                    .child(format!(
-                                        "{} older lines virtualized in this view",
-                                        visible_start
-                                    )),
+                                    .child(format!("{visible_start} older lines virtualized in this block")),
                             )
                         })
                         .children(
@@ -400,9 +1649,19 @@ impl PaneView {
                                         ("output-line", index * 100_000 + line_index),
                                         line,
                                         Palette::muted(),
+                                        (!search_query.is_empty()).then_some(search_query.as_str()),
                                     )
                                 }),
                         )
+                        .when(block.flags.output_truncated_before || block.flags.output_truncated_after, |this| {
+                            this.child(
+                                div()
+                                    .mt_2()
+                                    .text_size(px(10.5))
+                                    .text_color(Palette::warning())
+                                    .child("Output was truncated by the configured retention limit"),
+                            )
+                        })
                         .when(block.flags.used_alternate_screen, |this| {
                             this.child(
                                 div()
@@ -411,7 +1670,7 @@ impl PaneView {
                                     .py_1()
                                     .rounded_md()
                                     .bg(Palette::surface_muted())
-                                    .text_size(px(11.0))
+                                    .text_size(px(10.5))
                                     .text_color(Palette::muted())
                                     .child("Interactive alternate-screen session completed"),
                             )
@@ -427,7 +1686,32 @@ impl PaneView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let force_classic = self.force_classic;
+        let git = &self.controller.git_context;
+        let branch = git.display_branch().unwrap_or("no repository").to_owned();
+        let dirty = if git.is_repository() {
+            format!("+{} ~{} ?{}", git.staged, git.modified, git.untracked)
+        } else {
+            "—".to_owned()
+        };
+        let ghost = self
+            .config
+            .ergonomics
+            .autosuggestions
+            .enabled
+            .then_some(())
+            .and_then(|()| self.controller.suggestion.as_ref())
+            .as_ref()
+            .filter(|suggestion| suggestion.generation == self.controller.editor_generation)
+            .map(|suggestion| suggestion.suffix.to_string());
+        let path_summary = path_decoration_summary(&self.path_decorations);
         div()
+            .key_context("NexusPrompt")
+            .on_action(cx.listener(Self::open_history))
+            .on_action(cx.listener(Self::open_files))
+            .on_action(cx.listener(Self::open_completion))
+            .on_action(cx.listener(Self::accept_suggestion))
+            .on_action(cx.listener(Self::accept_suggestion_word))
+            .on_action(cx.listener(Self::cancel_overlay))
             .flex()
             .flex_col()
             .border_t_1()
@@ -448,19 +1732,44 @@ impl PaneView {
                             .items_center()
                             .gap_2()
                             .child(chip("▣", cwd))
-                            .child(chip("⑂", "main"))
-                            .child(chip("±", "0")),
+                            .child(chip("⑂", branch))
+                            .child(chip("±", dirty))
+                            .when(!path_summary.is_empty(), |this| {
+                                this.child(chip("↗", path_summary))
+                            }),
                     )
                     .child(
-                        action_button(
-                            "classic-mode",
-                            if force_classic { "Return to blocks" } else { "Classic mode" },
-                            cx.listener(|this, _, window, cx| {
-                                this.force_classic = !this.force_classic;
-                                this.route_focus(this.effective_mode(), window, cx);
-                                cx.notify();
-                            }),
-                        ),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(action_button(
+                                "history-incognito",
+                                if self.history_incognito {
+                                    "Incognito on"
+                                } else {
+                                    "Incognito"
+                                },
+                                cx.listener(|this, _, _, cx| {
+                                    this.history_incognito = !this.history_incognito;
+                                    this.status_message = Some(if this.history_incognito {
+                                        "Incognito history enabled for this tab; submitted commands will not be persisted.".to_owned()
+                                    } else {
+                                        "Incognito history disabled for this tab.".to_owned()
+                                    });
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(action_button(
+                                "classic-mode",
+                                if force_classic { "Return to blocks" } else { "Classic mode" },
+                                cx.listener(|this, _, window, cx| {
+                                    this.force_classic = !this.force_classic;
+                                    this.close_overlay(false, window, cx);
+                                    this.route_focus(this.effective_mode(), window, cx);
+                                    cx.notify();
+                                }),
+                            )),
                     ),
             )
             .child(
@@ -481,20 +1790,224 @@ impl PaneView {
                             .font_family("SF Mono")
                             .child("❯"),
                     )
-                    .child(Input::new(&self.composer).appearance(false)),
+                    .child(
+                        Input::new(&self.composer)
+                            .appearance(false)
+                            .when_some(ghost, |input, ghost| {
+                                input.suffix(
+                                    div()
+                                        .absolute()
+                                        .max_w(px(360.0))
+                                        .overflow_hidden()
+                                        .font_family("SF Mono")
+                                        .text_size(px(11.5))
+                                        .text_color(Palette::faint())
+                                        .child(ghost),
+                                )
+                            }),
+                    ),
             )
+            .when(!self.path_decorations.is_empty(), |this| {
+                let buffer = self.composer.read(cx).value().to_string();
+                this.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .children(self.path_decorations.iter().filter_map(|decoration| {
+                            let token = buffer.get(decoration.range.start..decoration.range.end)?.to_owned();
+                            let (label, color) = path_state_visual(decoration.state);
+                            Some(
+                                div()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(color)
+                                    .px_2()
+                                    .py_1()
+                                    .font_family("SF Mono")
+                                    .text_size(px(9.5))
+                                    .text_color(color)
+                                    .child(format!("{token} · {label}")),
+                            )
+                        })),
+                )
+            })
             .child(
                 div()
                     .flex()
                     .justify_between()
-                    .text_size(px(10.5))
+                    .text_size(px(10.0))
                     .text_color(Palette::faint())
-                    .child("⌘↵ new agent conversation")
+                    .child("Ctrl+R history · Ctrl+T files · Ctrl+Space completion · Tab accept")
                     .child(
                         self.status_message
                             .clone()
                             .unwrap_or_else(|| mode_label(self.effective_mode()).to_owned()),
                     ),
+            )
+    }
+
+    fn render_overlay(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(overlay) = self.overlay.as_ref() else {
+            return div();
+        };
+        let rows = overlay
+            .picker
+            .visible_rows(self.config.ergonomics.completion.max_visible_rows)
+            .to_vec();
+        let selected = overlay.picker.selected_id.clone();
+        let title = match overlay.picker.kind {
+            OverlayKind::History => "Command history",
+            OverlayKind::Completion => "Completion",
+            OverlayKind::Files => "Files and directories",
+        };
+        let delete_confirmation_active = self
+            .pending_history_delete
+            .is_some_and(|(_, deadline)| Instant::now() <= deadline);
+        let footer = if delete_confirmation_active && overlay.picker.kind == OverlayKind::History {
+            "Press Shift+Delete again to confirm deletion".to_owned()
+        } else if overlay.picker.loading {
+            "Loading…".to_owned()
+        } else if overlay.picker.truncated {
+            "Results truncated · refine the query".to_owned()
+        } else {
+            format!(
+                "{} results · Enter inserts without executing",
+                overlay.picker.ranked.len()
+            )
+        };
+        div()
+            .id("native-picker-overlay")
+            .role(Role::ListBox)
+            .absolute()
+            .left(px(80.0))
+            .right(px(80.0))
+            .bottom(px(116.0))
+            .max_h(px(440.0))
+            .key_context("NexusOverlay")
+            .on_action(cx.listener(Self::open_history))
+            .on_action(cx.listener(Self::picker_next))
+            .on_action(cx.listener(Self::picker_previous))
+            .on_action(cx.listener(Self::picker_previous_page))
+            .on_action(cx.listener(Self::accept_picker))
+            .on_action(cx.listener(Self::cancel_overlay))
+            .on_action(cx.listener(Self::delete_history_entry))
+            .on_action(cx.listener(Self::toggle_cwd_filter))
+            .on_action(cx.listener(Self::toggle_repository_filter))
+            .rounded_lg()
+            .border_1()
+            .border_color(Palette::border())
+            .bg(Palette::surface_raised())
+            .shadow_lg()
+            .p_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_2()
+                    .py_1()
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(Palette::foreground())
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(Palette::faint())
+                            .child(match overlay.picker.kind {
+                                OverlayKind::History => format!(
+                                    "CWD {} · Repo {}",
+                                    on_off(overlay.cwd_filter),
+                                    on_off(overlay.repository_filter)
+                                ),
+                                _ => "↑↓ navigate · Esc restore draft".to_owned(),
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(Palette::border())
+                    .bg(Palette::background())
+                    .px_2()
+                    .py_1()
+                    .child(Input::new(&self.overlay_query).appearance(false)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .mt_2()
+                    .max_h(px(330.0))
+                    .overflow_y_scroll()
+                    .children(rows.into_iter().enumerate().map(|(index, row)| {
+                        let id = row.item.id.clone();
+                        let is_selected = selected.as_ref() == Some(&id);
+                        div()
+                            .id(("overlay-row", index))
+                            .role(Role::ListBoxOption)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .rounded_md()
+                            .px_3()
+                            .py_2()
+                            .bg(if is_selected {
+                                Palette::accent_soft()
+                            } else {
+                                Palette::surface_raised()
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .font_family("SF Mono")
+                                            .text_size(px(11.5))
+                                            .text_color(Palette::foreground())
+                                            .child(row.item.primary.clone()),
+                                    )
+                                    .when(!row.item.secondary.is_empty(), |this| {
+                                        this.child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .text_color(Palette::muted())
+                                                .child(row.item.secondary.clone()),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .ml_3()
+                                    .rounded_md()
+                                    .bg(Palette::surface_muted())
+                                    .px_2()
+                                    .py_1()
+                                    .text_size(px(9.5))
+                                    .text_color(Palette::faint())
+                                    .child(row.item.badge.clone()),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if let Some(overlay) = this.overlay.as_mut() {
+                                    overlay.picker.selected_id = Some(id.clone());
+                                }
+                                this.accept_picker(&PickerAccept, window, cx);
+                            }))
+                    })),
+            )
+            .child(
+                div()
+                    .px_2()
+                    .pt_2()
+                    .text_size(px(9.5))
+                    .text_color(Palette::faint())
+                    .child(footer),
             )
     }
 }
@@ -503,6 +2016,7 @@ impl Render for PaneView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mode = self.effective_mode();
         div()
+            .relative()
             .size_full()
             .bg(Palette::background())
             .text_color(Palette::foreground())
@@ -510,15 +2024,196 @@ impl Render for PaneView {
                 matches!(
                     mode,
                     InteractionMode::ClassicTerminalFallback
-                        | InteractionMode::InlinePassthrough
                         | InteractionMode::AlternateScreenCapture
                 ),
                 |this| this.child(self.render_capture()),
             )
+            .when(matches!(mode, InteractionMode::InlinePassthrough), |this| {
+                this.child(self.render_inline_capture(cx))
+            })
             .when(matches!(mode, InteractionMode::NativePrompt), |this| {
                 this.child(self.render_timeline(window, cx))
             })
     }
+}
+
+fn history_item(entry: HistoryEntry) -> OverlayItem {
+    let secondary = format!(
+        "{} · {} · {} ms · {}×",
+        entry
+            .cwd
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "unknown CWD".to_owned()),
+        entry
+            .git_branch
+            .clone()
+            .unwrap_or_else(|| "no branch".to_owned()),
+        entry.duration_ms.unwrap_or_default(),
+        entry.repeated_count,
+    );
+    OverlayItem {
+        id: entry.id.to_string(),
+        primary: entry.command.clone(),
+        secondary,
+        badge: entry
+            .exit_code
+            .map_or_else(|| "history".to_owned(), |code| format!("exit {code}")),
+        payload: OverlayPayload::History(entry),
+    }
+}
+
+fn completion_item(candidate: CompletionCandidate) -> OverlayItem {
+    let badge = format!("{:?}", candidate.source);
+    OverlayItem {
+        id: candidate.candidate_id.to_string(),
+        primary: candidate.display_text.to_string(),
+        secondary: candidate
+            .description
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default(),
+        badge,
+        payload: OverlayPayload::Completion(candidate),
+    }
+}
+
+fn file_item(candidate: FileCandidate, replacement: ByteRange, token_raw: &str) -> OverlayItem {
+    let badge = if candidate.is_directory {
+        "directory"
+    } else {
+        "file"
+    };
+    OverlayItem {
+        id: candidate.absolute_path.display().to_string(),
+        primary: candidate.display_text.clone(),
+        secondary: candidate.absolute_path.display().to_string(),
+        badge: badge.to_owned(),
+        payload: OverlayPayload::File {
+            candidate,
+            replacement,
+            token_raw: token_raw.to_owned(),
+        },
+    }
+}
+
+fn utf16_range_to_byte_range(value: &str, start: usize, end: usize) -> Option<ByteRange> {
+    fn offset(value: &str, target: usize) -> Option<usize> {
+        if target == 0 {
+            return Some(0);
+        }
+        let mut units = 0usize;
+        for (byte, character) in value.char_indices() {
+            if units == target {
+                return Some(byte);
+            }
+            units = units.saturating_add(character.len_utf16());
+            if units > target {
+                return None;
+            }
+        }
+        (units == target).then_some(value.len())
+    }
+    let start = offset(value, start)?;
+    let end = offset(value, end)?;
+    Some(ByteRange::new(start.min(end), start.max(end)))
+}
+
+fn likely_sensitive_draft(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    [
+        "--password",
+        "--passwd",
+        "--token",
+        "--api-key",
+        "--api_key",
+        "authorization:",
+        "bearer ",
+        "private key",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn strip_matching_quotes(value: &str) -> &str {
+    if value.len() >= 2 {
+        let bytes = value.as_bytes();
+        if matches!(
+            (bytes[0], bytes[value.len() - 1]),
+            (b'\'', b'\'') | (b'"', b'"')
+        ) {
+            return &value[1..value.len() - 1];
+        }
+    }
+    value
+}
+
+fn typed_directory_prefix(value: &str) -> &str {
+    value
+        .rfind(std::path::MAIN_SEPARATOR)
+        .map_or("", |index| &value[..=index])
+}
+
+fn file_name_query(value: &str) -> String {
+    Path::new(strip_matching_quotes(value))
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+fn input_cursor_byte(input: &InputState) -> usize {
+    let value = input.value();
+    let position = input.cursor_position();
+    position_to_byte(&value, position.line as usize, position.character as usize)
+}
+
+fn position_to_byte(value: &str, line: usize, character: usize) -> usize {
+    let mut line_start = 0usize;
+    for (current_line, segment) in value.split_inclusive('\n').enumerate() {
+        if current_line == line {
+            let content = segment.strip_suffix('\n').unwrap_or(segment);
+            return line_start
+                + content
+                    .char_indices()
+                    .map(|(offset, _)| offset)
+                    .nth(character)
+                    .unwrap_or(content.len());
+        }
+        line_start += segment.len();
+    }
+    value.len()
+}
+
+fn set_input_value(
+    input: &mut InputState,
+    value: &str,
+    window: &mut Window,
+    cx: &mut Context<InputState>,
+) {
+    input.set_value(value.to_owned(), window, cx);
+    let line = value.matches('\n').count();
+    let character = value
+        .rsplit('\n')
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .count();
+    input.set_cursor_position(Position { line, character }, window, cx);
+}
+
+fn apply_range(buffer: &str, range: ByteRange, replacement: &str) -> Option<String> {
+    if range.start > range.end
+        || range.end > buffer.len()
+        || !buffer.is_char_boundary(range.start)
+        || !buffer.is_char_boundary(range.end)
+    {
+        return None;
+    }
+    let mut value = String::with_capacity(buffer.len() + replacement.len());
+    value.push_str(&buffer[..range.start]);
+    value.push_str(replacement);
+    value.push_str(&buffer[range.end..]);
+    Some(value)
 }
 
 fn action_button(
@@ -528,13 +2223,17 @@ fn action_button(
 ) -> impl IntoElement {
     div()
         .id(id)
+        .role(Role::Button)
         .cursor_pointer()
         .rounded_md()
         .px_2()
         .py_1()
-        .text_size(px(10.5))
+        .text_size(px(10.0))
         .text_color(Palette::muted())
-        .hover(|this| this.bg(Palette::surface_raised()).text_color(Palette::foreground()))
+        .hover(|this| {
+            this.bg(Palette::surface_raised())
+                .text_color(Palette::foreground())
+        })
         .child(label.into())
         .on_click(listener)
 }
@@ -550,7 +2249,7 @@ fn chip(icon: &'static str, value: impl Into<String>) -> impl IntoElement {
         .bg(Palette::surface_muted())
         .px_2()
         .py_1()
-        .text_size(px(10.5))
+        .text_size(px(10.0))
         .text_color(Palette::muted())
         .child(icon)
         .child(value.into())
@@ -560,17 +2259,61 @@ fn render_output_line(
     id: impl Into<gpui::ElementId>,
     line: &StyledLine,
     fallback: gpui::Rgba,
+    search: Option<&str>,
 ) -> impl IntoElement {
+    let plain = line.plain_text();
+    let matched = search.is_some_and(|query| {
+        !query.is_empty() && plain.to_lowercase().contains(&query.to_lowercase())
+    });
     div()
         .id(id)
         .flex()
         .min_h(px(19.0))
         .font_family("SF Mono")
-        .text_size(px(12.5))
+        .text_size(px(12.0))
+        .when(matched, |this| this.bg(Palette::accent_soft()))
         .children(line.runs.iter().map(|run| {
             let color = run.style.foreground.map(domain_color).unwrap_or(fallback);
             div().text_color(color).child(run.text.clone())
         }))
+}
+
+fn path_decoration_summary(decorations: &[PathDecoration]) -> String {
+    let mut existing = 0usize;
+    let mut denied = 0usize;
+    let mut broken = 0usize;
+    for decoration in decorations {
+        match decoration.state {
+            PathValidationState::ExistingFile
+            | PathValidationState::ExistingDirectory
+            | PathValidationState::ExistingExecutable
+            | PathValidationState::ExistingSymlink => existing += 1,
+            PathValidationState::PermissionDenied => denied += 1,
+            PathValidationState::BrokenSymlink => broken += 1,
+            PathValidationState::NotFound
+            | PathValidationState::TimedOut
+            | PathValidationState::Unknown => {}
+        }
+    }
+    if existing + denied + broken == 0 {
+        String::new()
+    } else {
+        format!("{existing} path · {denied} denied · {broken} broken")
+    }
+}
+
+fn path_state_visual(state: PathValidationState) -> (&'static str, gpui::Rgba) {
+    match state {
+        PathValidationState::ExistingFile => ("file", Palette::accent()),
+        PathValidationState::ExistingDirectory => ("directory", Palette::accent()),
+        PathValidationState::ExistingExecutable => ("executable", Palette::success()),
+        PathValidationState::ExistingSymlink => ("symlink", Palette::accent()),
+        PathValidationState::BrokenSymlink => ("broken", Palette::danger()),
+        PathValidationState::PermissionDenied => ("permission denied", Palette::warning()),
+        PathValidationState::TimedOut => ("timed out", Palette::faint()),
+        PathValidationState::NotFound => ("new or missing", Palette::faint()),
+        PathValidationState::Unknown => ("unknown", Palette::faint()),
+    }
 }
 
 fn format_duration(milliseconds: u64) -> String {
@@ -586,8 +2329,12 @@ fn format_duration(milliseconds: u64) -> String {
 fn mode_label(mode: InteractionMode) -> &'static str {
     match mode {
         InteractionMode::NativePrompt => "native prompt",
-        InteractionMode::InlinePassthrough => "interactive capture",
-        InteractionMode::AlternateScreenCapture => "alternate screen",
+        InteractionMode::InlinePassthrough => "interactive capture · keys go to foreground process",
+        InteractionMode::AlternateScreenCapture => "alternate screen · enhanced shortcuts disabled",
         InteractionMode::ClassicTerminalFallback => "classic terminal fallback",
     }
+}
+
+fn on_off(value: bool) -> &'static str {
+    if value { "on" } else { "off" }
 }

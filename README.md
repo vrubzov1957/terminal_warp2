@@ -1,30 +1,40 @@
 # Nexus Terminal
 
-Nexus Terminal is a macOS-first terminal emulator written in Rust. It combines a real UNIX PTY and a production terminal core with a semantic block timeline and a native command composer.
+Nexus Terminal is a macOS-first terminal emulator written in Rust. It combines a persistent UNIX PTY, an authoritative terminal surface, semantic command blocks, and a native command editor with local-first ergonomics.
 
-The repository implements the architecture from `docs/TZ_ADR_Nexus_Terminal_Block_Architecture_v2.md`:
 
-- GPUI-based native desktop UI;
-- `portable-pty` session lifecycle;
-- `gpui-terminal`/`alacritty_terminal` for the authoritative terminal surface;
-- a separate semantic projection parser for OSC 133, OSC 7 and block metadata;
-- native multiline command input;
-- automatic alternate-screen capture for `vim`, `htop`, `less`, `tmux` and similar applications;
-- classic terminal fallback when shell integration is unavailable;
-- explicit and reversible zsh/bash shell-integration installation;
-- bounded channels and dedicated PTY reader/writer paths;
-- local TOML configuration and optional command-history persistence.
 
-## Status
+## Implemented scope
 
-This archive is an implementation-grade alpha, not a claim of complete terminal conformance. The core architecture, PTY lifecycle, semantic protocol, block model, settings, shell integration, tests and application UI are present. The remaining release-hardening work is tracked in `docs/IMPLEMENTATION_STATUS.md`.
+The workspace contains:
 
-## Requirements
+- a GPUI desktop application and Warp-inspired dark UI;
+- independent tabs and PTY-backed shell sessions;
+- bounded PTY read/write/resize/control paths;
+- a continuous terminal surface backed by `gpui-terminal`/`alacritty_terminal`;
+- OSC 7, OSC 133 and versioned OSC 633 semantic projection;
+- native multiline input, command submission through the real shell line editor, CR enter encoding and bracketed paste;
+- semantic command blocks with CWD before/after, source, status, duration, exit code, truncation and interaction metadata;
+- automatic `NativePrompt`, `InlinePassthrough`, `AlternateScreenCapture` and classic fallback routing;
+- reversible, preview-before-write zsh and Bash shell integration;
+- SQLite/WAL/FTS5 command history with privacy redaction, incognito mode, scoped clearing and corruption recovery;
+- native `Ctrl+R` history, `Ctrl+T` filesystem navigation and `Ctrl+Space` completion overlays;
+- typed completion providers, replacement ranges, deterministic merge/dedup/ranking, generation checks and cancellation;
+- ghost suggestions, conservative syntax decoration, safe path validation and Git context;
+- tab draft/overlay isolation, pin/reorder/duplicate/reopen metadata and running/failure/unread indicators;
+- configuration, theme tokens, accessibility roles, CI, packaging, fuzz targets and stress fixtures.
 
-- macOS 15 or later for the primary target;
+The optional shell-completion sidecar is deliberately disabled and not required for the enhanced release. Deep remote-shell semantics, output persistence, AI, split panes, image protocols and plugin runtimes remain outside the approved scope.
+
+## Platform and toolchain
+
+Primary target:
+
+- macOS 14 or later;
+- Apple Silicon required for the blocking release target; Intel macOS is best effort;
+- Rust 1.90.0;
 - Xcode command-line tools;
-- Rust 1.90 or later;
-- CMake and pkg-config as required by GPUI dependencies.
+- Python 3 with Pillow only when regenerating icons.
 
 ## Run
 
@@ -33,26 +43,48 @@ This archive is an implementation-grade alpha, not a claim of complete terminal 
 cargo run -p nexus-app
 ```
 
-For the block experience, open **Settings → Shell Integration**, review the planned `.zshrc` or `.bashrc` change and install it. Existing shell configuration is not changed silently.
-
-## Useful commands
+Or with `just`:
 
 ```bash
-cargo fmt --all -- --check
-cargo check --workspace --all-targets
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
+just bootstrap
+just run
 ```
 
-## Architecture
+## Validation
 
-The code is split into six crates:
+```bash
+./scripts/check.sh
+python3 scripts/static-validate.py
+```
 
-- `nexus-domain`: stable domain records, IDs, configuration and events;
-- `nexus-terminal`: VT semantic projection and OSC protocol parser;
-- `nexus-session`: PTY process lifecycle, bounded I/O and shell integration installer;
-- `nexus-ui`: GPUI workspace, block timeline, terminal capture and settings;
-- `nexus-app`: composition root;
-- `nexus-testkit`: deterministic fixtures and stress generators.
+The full release gate additionally requires the manual macOS compatibility matrix and performance measurements described in `docs/VALIDATION_REPORT.md` and `docs/COMPATIBILITY.md`.
 
-See `docs/ARCHITECTURE.md`, `docs/IMPLEMENTATION_STATUS.md`, `docs/VALIDATION_REPORT.md` and the ADR files for details.
+## Packaging
+
+```bash
+./scripts/package-macos.sh
+```
+
+This creates an ad-hoc signed, unsigned-distribution ZIP under `dist/`. Production notarization and signing credentials are intentionally not embedded in the repository.
+
+## Project structure
+
+```text
+crates/
+  nexus-app/            composition root
+  nexus-domain/         framework-independent domain/config types
+  nexus-session/        PTY and shell lifecycle
+  nexus-terminal/       semantic projection and transcript
+  nexus-ui/             GPUI presentation and input routing
+  nexus-ergonomics/     per-pane controller and completion broker
+  nexus-history/        SQLite/FTS5 history and privacy
+  nexus-intelligence/   filesystem, path, syntax, Git and shell catalog
+  nexus-picker/         generic virtualized picker state
+  nexus-testkit/        deterministic protocol fixtures
+```
+
+See `docs/ARCHITECTURE.md`, `docs/REQUIREMENTS_TRACEABILITY.md` and `docs/DEVELOPMENT.md` before changing cross-crate boundaries.
+
+## License
+
+Apache-2.0. See `LICENSE`.

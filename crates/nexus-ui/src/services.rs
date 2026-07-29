@@ -1,0 +1,31 @@
+use nexus_domain::AppConfig;
+use nexus_ergonomics::CompletionBroker;
+use nexus_history::HistoryService;
+use nexus_intelligence::{FileScanner, GitContextService, PathIntelligenceService};
+
+#[derive(Clone, Debug)]
+pub struct AppServices {
+    pub history: HistoryService,
+    pub filesystem: FileScanner,
+    pub git: GitContextService,
+    pub paths: PathIntelligenceService,
+    pub completion: CompletionBroker,
+}
+
+impl AppServices {
+    #[must_use]
+    pub fn new(config: &AppConfig) -> Self {
+        let history = HistoryService::open(config.ergonomics.history.clone());
+        let filesystem = FileScanner::default();
+        let git = GitContextService::default();
+        let paths = PathIntelligenceService::default();
+        let completion = CompletionBroker::new(history.clone(), filesystem.clone(), git.clone());
+        Self {
+            history,
+            filesystem,
+            git,
+            paths,
+            completion,
+        }
+    }
+}

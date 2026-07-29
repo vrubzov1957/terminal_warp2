@@ -1,17 +1,15 @@
 use crate::{ChannelReader, ChannelWriter, ShellProfile};
 use nexus_domain::{
-    AppConfig, BlockId, PaneId, ProjectionSnapshot, SessionId, TerminalDimensions,
+    AppConfig, BlockId, CommandSource, PaneId, ProjectionSnapshot, SessionId, TerminalDimensions,
 };
 use nexus_terminal::ProjectionEngine;
 use parking_lot::Mutex;
-use portable_pty::{
-    ChildKiller, MasterPty, PtySize, PtySystem, native_pty_system,
-};
+use portable_pty::{ChildKiller, MasterPty, PtySize, PtySystem, native_pty_system};
 use std::{
     io::{self, Read, Write},
     sync::Arc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use thiserror::Error;
 
@@ -20,6 +18,9 @@ const BYTE_QUEUE_CAPACITY: usize = 128;
 const WRITE_QUEUE_CAPACITY: usize = 256;
 const CORE_QUEUE_CAPACITY: usize = 64;
 const EVENT_QUEUE_CAPACITY: usize = 32;
+const MAX_COMMAND_BYTES: usize = 1024 * 1024;
+const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(8);
+const SUBMIT_CONFIRMATION_TIMEOUT: Duration = Duration::from_millis(350);
 
 #[derive(Clone, Debug)]
 pub enum SessionEvent {
@@ -90,11 +91,13 @@ impl Drop for SessionControl {
 
 impl SessionHandle {
     pub fn submit(&self, command: String) -> io::Result<BlockId> {
+        validate_command(&command)?;
         let (ack_tx, ack_rx) = flume::bounded(1);
         self.inner
             .core_tx
             .send(CoreCommand::Submit {
                 command: command.clone(),
+                source: CommandSource::Typed,
                 ack: ack_tx,
             })
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "projection worker closed"))?;
@@ -112,26 +115,41 @@ impl SessionHandle {
     /// Queues a command without blocking the UI thread. The projection worker
     /// creates the semantic block and serializes the matching PTY write.
     pub fn queue_submit(&self, command: String) -> io::Result<()> {
+        self.queue_submit_with_source(command, CommandSource::Typed)
+    }
+
+    pub fn queue_submit_with_source(
+        &self,
+        command: String,
+        source: CommandSource,
+    ) -> io::Result<()> {
+        validate_command(&command)?;
         self.inner
             .core_tx
-            .try_send(CoreCommand::QueueSubmit(command))
+            .try_send(CoreCommand::QueueSubmit { command, source })
             .map_err(|error| match error {
                 flume::TrySendError::Full(_) => io::Error::new(
                     io::ErrorKind::WouldBlock,
                     "command queue is busy; retry after pending terminal work is processed",
                 ),
-                flume::TrySendError::Disconnected(_) => io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "projection worker closed",
-                ),
+                flume::TrySendError::Disconnected(_) => {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "projection worker closed")
+                }
             })
     }
 
     pub fn write_raw(&self, bytes: Vec<u8>) -> io::Result<()> {
         self.inner
             .writer_tx
-            .send(bytes)
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "PTY writer closed"))
+            .try_send(bytes)
+            .map_err(|error| match error {
+                flume::TrySendError::Full(_) => {
+                    io::Error::new(io::ErrorKind::WouldBlock, "PTY writer queue is full")
+                }
+                flume::TrySendError::Disconnected(_) => {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "PTY writer closed")
+                }
+            })
     }
 
     pub fn request_snapshot(&self) {
@@ -139,7 +157,36 @@ impl SessionHandle {
     }
 
     pub fn interrupt(&self) -> io::Result<()> {
+        let _ = self.inner.core_tx.try_send(CoreCommand::InterruptActive);
         self.write_raw(vec![0x03])
+    }
+
+    pub fn clear_visual_history(&self) -> io::Result<()> {
+        self.inner
+            .core_tx
+            .try_send(CoreCommand::ClearVisualHistory)
+            .map_err(|error| match error {
+                flume::TrySendError::Full(_) => {
+                    io::Error::new(io::ErrorKind::WouldBlock, "projection queue is full")
+                }
+                flume::TrySendError::Disconnected(_) => {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "projection worker closed")
+                }
+            })
+    }
+
+    pub fn remove_block(&self, block_id: BlockId) -> io::Result<()> {
+        self.inner
+            .core_tx
+            .try_send(CoreCommand::RemoveBlock(block_id))
+            .map_err(|error| match error {
+                flume::TrySendError::Full(_) => {
+                    io::Error::new(io::ErrorKind::WouldBlock, "projection queue is full")
+                }
+                flume::TrySendError::Disconnected(_) => {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "projection worker closed")
+                }
+            })
     }
 
     pub fn terminate(&self) -> io::Result<()> {
@@ -150,6 +197,7 @@ impl SessionHandle {
 #[derive(Clone)]
 pub struct ResizeHandle {
     sender: flume::Sender<PtySize>,
+    drain: flume::Receiver<PtySize>,
 }
 
 impl std::fmt::Debug for ResizeHandle {
@@ -169,8 +217,9 @@ impl ResizeHandle {
         match self.sender.try_send(size) {
             Ok(()) | Err(flume::TrySendError::Disconnected(_)) => {}
             Err(flume::TrySendError::Full(latest)) => {
-                // Coalesce resize storms without blocking the UI event loop.
-                let _ = self.sender.send_timeout(latest, Duration::from_millis(4));
+                // Latest-wins coalescing without blocking the GPUI event loop.
+                let _ = self.drain.try_recv();
+                let _ = self.sender.try_send(latest);
             }
         }
     }
@@ -221,6 +270,7 @@ impl SessionManager {
         let snapshot_drain = snapshot_rx.clone();
         let (event_tx, event_rx) = flume::bounded(EVENT_QUEUE_CAPACITY);
         let (resize_tx, resize_rx) = flume::bounded::<PtySize>(2);
+        let resize_drain = resize_rx.clone();
 
         spawn_reader_worker(
             &session_id,
@@ -231,8 +281,10 @@ impl SessionManager {
         );
         spawn_writer_worker(&session_id, &mut pty_writer, writer_rx, event_tx.clone());
         spawn_projection_worker(
+            session_id,
             pane_id,
             config.blocks.max_live_lines,
+            config.security.max_osc_payload_bytes,
             projection_rx,
             core_rx,
             snapshot_tx,
@@ -257,7 +309,10 @@ impl SessionManager {
             snapshots: snapshot_rx,
             events: event_rx,
             handle: SessionHandle { inner: control },
-            resize: ResizeHandle { sender: resize_tx },
+            resize: ResizeHandle {
+                sender: resize_tx,
+                drain: resize_drain,
+            },
         })
     }
 }
@@ -270,11 +325,18 @@ struct SubmitAcknowledgement {
 
 #[derive(Debug)]
 enum CoreCommand {
-    QueueSubmit(String),
+    QueueSubmit {
+        command: String,
+        source: CommandSource,
+    },
     Submit {
         command: String,
+        source: CommandSource,
         ack: flume::Sender<SubmitAcknowledgement>,
     },
+    InterruptActive,
+    ClearVisualHistory,
+    RemoveBlock(BlockId),
     ChildExited(Option<i32>),
     PublishSnapshot,
     Shutdown,
@@ -283,6 +345,7 @@ enum CoreCommand {
 enum WorkerMessage {
     Bytes(Result<Vec<u8>, flume::RecvError>),
     Command(Result<CoreCommand, flume::RecvError>),
+    SnapshotTick(Result<(), flume::RecvError>),
 }
 
 fn spawn_reader_worker(
@@ -314,9 +377,8 @@ fn spawn_reader_worker(
                     }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     Err(error) => {
-                        let _ = event_tx.try_send(SessionEvent::Fatal(format!(
-                            "PTY read failed: {error}"
-                        )));
+                        let _ = event_tx
+                            .try_send(SessionEvent::Fatal(format!("PTY read failed: {error}")));
                         break;
                     }
                 }
@@ -338,9 +400,8 @@ fn spawn_writer_worker(
         .spawn(move || {
             while let Ok(bytes) = writer_rx.recv() {
                 if let Err(error) = writer.write_all(&bytes).and_then(|_| writer.flush()) {
-                    let _ = event_tx.try_send(SessionEvent::Fatal(format!(
-                        "PTY write failed: {error}"
-                    )));
+                    let _ = event_tx
+                        .try_send(SessionEvent::Fatal(format!("PTY write failed: {error}")));
                     break;
                 }
             }
@@ -348,10 +409,29 @@ fn spawn_writer_worker(
         .expect("spawn PTY writer thread");
 }
 
+fn spawn_snapshot_tick() -> flume::Receiver<()> {
+    let (sender, receiver) = flume::bounded(1);
+    thread::Builder::new()
+        .name("nexus-snapshot-tick".to_owned())
+        .spawn(move || {
+            loop {
+                thread::sleep(SNAPSHOT_INTERVAL);
+                match sender.try_send(()) {
+                    Ok(()) | Err(flume::TrySendError::Full(())) => {}
+                    Err(flume::TrySendError::Disconnected(())) => break,
+                }
+            }
+        })
+        .expect("spawn snapshot cadence thread");
+    receiver
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_projection_worker(
+    session_id: SessionId,
     pane_id: PaneId,
     max_live_lines: usize,
+    max_osc_payload_bytes: usize,
     bytes_rx: flume::Receiver<Vec<u8>>,
     core_rx: flume::Receiver<CoreCommand>,
     snapshot_tx: flume::Sender<ProjectionSnapshot>,
@@ -362,12 +442,21 @@ fn spawn_projection_worker(
     thread::Builder::new()
         .name(format!("nexus-projection-{pane_id}"))
         .spawn(move || {
-            let mut engine = ProjectionEngine::new(pane_id, max_live_lines);
+            let mut engine = ProjectionEngine::new(
+                session_id,
+                pane_id,
+                max_live_lines,
+                max_osc_payload_bytes,
+            );
+            let tick_rx = spawn_snapshot_tick();
+            let mut snapshot_dirty = false;
+            let mut pending_unconfirmed: Option<(BlockId, Instant)> = None;
             publish_latest(&snapshot_tx, &snapshot_drain, engine.snapshot());
             loop {
                 let message = flume::Selector::new()
                     .recv(&bytes_rx, WorkerMessage::Bytes)
                     .recv(&core_rx, WorkerMessage::Command)
+                    .recv(&tick_rx, WorkerMessage::SnapshotTick)
                     .wait();
                 match message {
                     WorkerMessage::Bytes(Ok(bytes)) => {
@@ -375,23 +464,50 @@ fn spawn_projection_worker(
                         for reply in engine.take_replies() {
                             let _ = writer_tx.try_send(reply);
                         }
-                        publish_latest(&snapshot_tx, &snapshot_drain, engine.snapshot());
+                        snapshot_dirty = true;
+                        if engine.take_critical_dirty() {
+                            publish_latest(&snapshot_tx, &snapshot_drain, engine.snapshot());
+                            snapshot_dirty = false;
+                        }
                     }
                     WorkerMessage::Bytes(Err(_)) => break,
-                    WorkerMessage::Command(Ok(CoreCommand::QueueSubmit(command))) => {
-                        let block_id = engine.submit_command(command.clone());
+                    WorkerMessage::SnapshotTick(Ok(())) => {
+                        if let Some((block_id, submitted_at)) = pending_unconfirmed
+                            && submitted_at.elapsed() >= SUBMIT_CONFIRMATION_TIMEOUT
+                        {
+                            let changed = engine.mark_running_unconfirmed(block_id);
+                            pending_unconfirmed = None;
+                            snapshot_dirty |= changed;
+                        }
+                        if snapshot_dirty {
+                            publish_latest(&snapshot_tx, &snapshot_drain, engine.snapshot());
+                            snapshot_dirty = false;
+                        }
+                    }
+                    WorkerMessage::SnapshotTick(Err(_)) => break,
+                    WorkerMessage::Command(Ok(CoreCommand::QueueSubmit { command, source })) => {
+                        let block_id = engine.submit_command(command.clone(), source);
+                        pending_unconfirmed = Some((block_id, Instant::now()));
                         let bracketed_paste = engine.snapshot().modes.bracketed_paste;
                         match writer_tx.try_send(encode_command(&command, bracketed_paste)) {
                             Ok(()) => {}
                             Err(flume::TrySendError::Full(bytes)) => {
                                 // The worker is not the UI thread, so bounded waiting is acceptable.
                                 if writer_tx.send_timeout(bytes, Duration::from_millis(250)).is_err() {
-                                    let _ = event_tx.try_send(SessionEvent::Fatal(
-                                        "PTY write queue remained full while submitting command".to_owned(),
+                                    engine.fail_submission(
+                                        block_id,
+                                        "PTY write queue remained full while submitting command",
+                                    );
+                                    let _ = event_tx.try_send(SessionEvent::Warning(
+                                        "Command was not submitted because the PTY write queue remained full".to_owned(),
                                     ));
                                 }
                             }
                             Err(flume::TrySendError::Disconnected(_)) => {
+                                engine.fail_submission(
+                                    block_id,
+                                    "PTY writer closed while submitting command",
+                                );
                                 let _ = event_tx.try_send(SessionEvent::Fatal(
                                     "PTY writer closed while submitting command".to_owned(),
                                 ));
@@ -399,22 +515,44 @@ fn spawn_projection_worker(
                         }
                         tracing::debug!(%block_id, "queued command for PTY");
                         publish_latest(&snapshot_tx, &snapshot_drain, engine.snapshot());
+                        snapshot_dirty = false;
                     }
-                    WorkerMessage::Command(Ok(CoreCommand::Submit { command, ack })) => {
-                        let block_id = engine.submit_command(command);
+                    WorkerMessage::Command(Ok(CoreCommand::Submit { command, source, ack })) => {
+                        let block_id = engine.submit_command(command, source);
+                        pending_unconfirmed = Some((block_id, Instant::now()));
                         let bracketed_paste = engine.snapshot().modes.bracketed_paste;
                         let _ = ack.send(SubmitAcknowledgement {
                             block_id,
                             bracketed_paste,
                         });
                         publish_latest(&snapshot_tx, &snapshot_drain, engine.snapshot());
+                        snapshot_dirty = false;
+                    }
+                    WorkerMessage::Command(Ok(CoreCommand::InterruptActive)) => {
+                        pending_unconfirmed = None;
+                        engine.interrupt_active();
+                        publish_latest(&snapshot_tx, &snapshot_drain, engine.snapshot());
+                        snapshot_dirty = false;
+                    }
+                    WorkerMessage::Command(Ok(CoreCommand::ClearVisualHistory)) => {
+                        engine.clear_visual_history();
+                        publish_latest(&snapshot_tx, &snapshot_drain, engine.snapshot());
+                        snapshot_dirty = false;
+                    }
+                    WorkerMessage::Command(Ok(CoreCommand::RemoveBlock(block_id))) => {
+                        engine.remove_block(block_id);
+                        publish_latest(&snapshot_tx, &snapshot_drain, engine.snapshot());
+                        snapshot_dirty = false;
                     }
                     WorkerMessage::Command(Ok(CoreCommand::ChildExited(code))) => {
+                        pending_unconfirmed = None;
                         engine.child_exited(code);
                         publish_latest(&snapshot_tx, &snapshot_drain, engine.snapshot());
+                        snapshot_dirty = false;
                     }
                     WorkerMessage::Command(Ok(CoreCommand::PublishSnapshot)) => {
                         publish_latest(&snapshot_tx, &snapshot_drain, engine.snapshot());
+                        snapshot_dirty = false;
                     }
                     WorkerMessage::Command(Ok(CoreCommand::Shutdown) | Err(_)) => break,
                 }
@@ -441,9 +579,8 @@ fn spawn_resize_worker(
                     size = newer;
                 }
                 if let Err(error) = master.lock().resize(size) {
-                    let _ = event_tx.try_send(SessionEvent::Warning(format!(
-                        "PTY resize failed: {error}"
-                    )));
+                    let _ = event_tx
+                        .try_send(SessionEvent::Warning(format!("PTY resize failed: {error}")));
                 }
             }
         })
@@ -484,6 +621,22 @@ fn publish_latest(
             let _ = sender.try_send(snapshot);
         }
     }
+}
+
+fn validate_command(command: &str) -> io::Result<()> {
+    if command.as_bytes().contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "commands containing NUL cannot be submitted",
+        ));
+    }
+    if command.len() > MAX_COMMAND_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("command exceeds the {MAX_COMMAND_BYTES} byte limit"),
+        ));
+    }
+    Ok(())
 }
 
 fn encode_command(command: &str, bracketed_paste: bool) -> Vec<u8> {

@@ -46,6 +46,11 @@ impl ShellProfile {
                 OsString::from("NEXUS_SESSION_ID"),
                 OsString::from(session_id.to_string()),
             ),
+            (OsString::from("NEXUS_TERMINAL"), OsString::from("1")),
+            (
+                OsString::from("NEXUS_SHELL_INTEGRATION_VERSION"),
+                OsString::from("2"),
+            ),
         ];
         if config.integration_enabled {
             environment.push((

@@ -1,17 +1,18 @@
 # Security policy
 
-Nexus Terminal executes commands with the privileges of the current user. Treat terminal output, OSC payloads, file paths, hyperlinks and copied text as untrusted data.
+Report security issues privately to the repository maintainers. Do not include raw commands, history databases, environment values, remote URLs or terminal output in public issues.
 
-## Reporting
+Security invariants:
 
-Do not open a public issue for a vulnerability. Send a minimal reproduction and impact statement to the project security contact configured by the repository owner.
+- terminal output is untrusted;
+- OSC payloads are capped;
+- OSC 52 is policy-gated;
+- semantic private markers require the current Nexus session identifier;
+- completion candidates are plain text and are never executed by selection;
+- filesystem intelligence never evaluates shell expansion or substitutions;
+- Git commands use argv without a shell, sanitized environment, disabled credential prompts and timeouts;
+- history redaction runs before persistence;
+- SQLite files are created in the per-user application data directory;
+- shell integration is local, versioned, previewed and only installed after explicit confirmation.
 
-## Design controls
-
-- No telemetry or network account is required.
-- Shell integration is opt-in, delimited and reversible.
-- RC files are backed up before first modification.
-- PTY and UI queues are bounded.
-- OSC 52 clipboard writes are policy-gated.
-- Commands and output are not persisted unless the corresponding setting is enabled.
-- Environment values and terminal output should not be emitted to logs.
+See `docs/SECURITY_PRIVACY.md` for threat boundaries and operational controls.

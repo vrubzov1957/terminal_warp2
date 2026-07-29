@@ -12,6 +12,7 @@ unicode-width.workspace = true
 smallvec.workspace = true
 tracing.workspace = true
 time.workspace = true
+url.workspace = true
 
 [dev-dependencies]
 pretty_assertions.workspace = true

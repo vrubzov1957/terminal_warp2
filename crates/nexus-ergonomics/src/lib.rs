@@ -1,0 +1,1406 @@
+//! Native prompt ergonomics coordinated independently for every pane.
+//!
+//! The native editor remains the only owner of the draft. Providers only
+//! return immutable, generation-bound suggestions and replacement ranges.
+
+use flume::{Receiver, Sender};
+use nexus_domain::{
+    ByteRange, CandidateId, CompletionConfig, InteractionMode, RequestId, SessionId, ShellFamily,
+};
+use nexus_history::{HistoryEntry, HistoryService};
+use nexus_intelligence::{
+    CancellationToken, FileCandidate, FileScanOptions, FileScanRequest, FileScanner, GitContext,
+    GitContextService, GitRefRequest, QuoteContext, ShellCatalog, ShellSymbolKind, SyntaxAnalysis,
+    analyze_shell, extract_path_tokens, quoter_for,
+};
+use parking_lot::RwLock;
+use smallvec::SmallVec;
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    env,
+    path::{Path, PathBuf},
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
+use thiserror::Error;
+use unicode_segmentation::UnicodeSegmentation;
+
+const COMPLETION_QUEUE_CAPACITY: usize = 64;
+const COMPLETION_RESULT_CAPACITY: usize = 8;
+const MAX_ACTIVE_COMPLETION_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ErgonomicsMode {
+    Disabled,
+    Disconnected,
+    TerminalFallback,
+    #[default]
+    PromptIdle,
+    Editing,
+    CompletionOpen,
+    HistoryOpen,
+    FilePickerOpen,
+    Submitting,
+    Running,
+    InlinePassthrough,
+    AlternateScreen,
+}
+
+impl ErgonomicsMode {
+    #[must_use]
+    pub fn from_interaction(mode: InteractionMode, prompt_has_text: bool) -> Self {
+        match mode {
+            InteractionMode::NativePrompt if prompt_has_text => Self::Editing,
+            InteractionMode::NativePrompt => Self::PromptIdle,
+            InteractionMode::InlinePassthrough => Self::InlinePassthrough,
+            InteractionMode::AlternateScreenCapture => Self::AlternateScreen,
+            InteractionMode::ClassicTerminalFallback => Self::TerminalFallback,
+        }
+    }
+
+    #[must_use]
+    pub const fn allows_prompt_features(self) -> bool {
+        matches!(
+            self,
+            Self::PromptIdle
+                | Self::Editing
+                | Self::CompletionOpen
+                | Self::HistoryOpen
+                | Self::FilePickerOpen
+        )
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct EditorSnapshot {
+    pub session_id: SessionId,
+    pub generation: u64,
+    pub text: Arc<str>,
+    pub cursor_byte: usize,
+    pub selection: Option<ByteRange>,
+    pub cwd: Option<Arc<PathBuf>>,
+    pub git_root: Option<Arc<PathBuf>>,
+    pub shell_family: ShellFamily,
+    pub prompt_confirmed: bool,
+    pub interaction_mode: InteractionMode,
+    pub ime_active: bool,
+    pub paste_active: bool,
+    pub password_like: bool,
+    pub remote_context: bool,
+}
+
+impl EditorSnapshot {
+    #[must_use]
+    pub fn empty(session_id: SessionId) -> Self {
+        Self {
+            session_id,
+            generation: 0,
+            text: Arc::from(""),
+            cursor_byte: 0,
+            selection: None,
+            cwd: None,
+            git_root: None,
+            shell_family: ShellFamily::Unknown,
+            prompt_confirmed: false,
+            interaction_mode: InteractionMode::ClassicTerminalFallback,
+            ime_active: false,
+            paste_active: false,
+            password_like: false,
+            remote_context: false,
+        }
+    }
+
+    #[must_use]
+    pub fn valid_cursor(&self) -> usize {
+        let mut cursor = self.cursor_byte.min(self.text.len());
+        while cursor > 0 && !self.text.is_char_boundary(cursor) {
+            cursor -= 1;
+        }
+        cursor
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Suggestion {
+    pub generation: u64,
+    pub replacement: ByteRange,
+    pub full_text: Arc<str>,
+    pub suffix: Arc<str>,
+    pub source: CompletionSource,
+}
+
+impl Suggestion {
+    #[must_use]
+    pub fn accept_all(&self, buffer: &str) -> Option<String> {
+        apply_replacement(buffer, self.replacement, &self.full_text)
+    }
+
+    #[must_use]
+    pub fn accept_next_word(&self, buffer: &str) -> Option<String> {
+        let accepted = self
+            .suffix
+            .split_word_bound_indices()
+            .find_map(|(index, segment)| {
+                if segment.trim().is_empty() {
+                    None
+                } else {
+                    Some(index + segment.len())
+                }
+            })
+            .unwrap_or(self.suffix.len());
+        let insertion = &self.suffix[..accepted];
+        let cursor = self.replacement.end;
+        apply_replacement(buffer, ByteRange::new(cursor, cursor), insertion)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum CompletionKind {
+    Command,
+    Alias,
+    Function,
+    Builtin,
+    Subcommand,
+    Option,
+    Argument,
+    File,
+    Directory,
+    GitRef,
+    History,
+    Environment,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum CompletionGroup {
+    Commands,
+    AliasesAndFunctions,
+    Subcommands,
+    Options,
+    Arguments,
+    Files,
+    Directories,
+    GitBranchesAndTags,
+    History,
+    Environment,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum CompletionSource {
+    ShellCatalog,
+    StaticSpec,
+    Executable,
+    Filesystem,
+    History,
+    Environment,
+    Git,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CompletionTrigger {
+    Explicit,
+    Tab,
+    PathContext,
+    Prefetch,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PathCandidateMetadata {
+    pub absolute_path: PathBuf,
+    pub directory: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct CompletionCandidate {
+    pub candidate_id: CandidateId,
+    pub replacement: ByteRange,
+    pub insert_text: Arc<str>,
+    pub display_text: Arc<str>,
+    pub description: Option<Arc<str>>,
+    pub kind: CompletionKind,
+    pub group: CompletionGroup,
+    pub source: CompletionSource,
+    pub match_positions: SmallVec<[u32; 16]>,
+    pub score: f32,
+    pub append_space: bool,
+    pub append_separator: bool,
+    pub path_metadata: Option<PathCandidateMetadata>,
+}
+
+impl CompletionCandidate {
+    #[must_use]
+    pub fn apply(&self, buffer: &str) -> Option<String> {
+        let mut value = self.insert_text.to_string();
+        if self.append_separator && !value.ends_with(std::path::MAIN_SEPARATOR) {
+            value.push(std::path::MAIN_SEPARATOR);
+        }
+        if self.append_space {
+            value.push(' ');
+        }
+        apply_replacement(buffer, self.replacement, &value)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CompletionRequest {
+    pub request_id: RequestId,
+    pub generation: u64,
+    pub session_id: SessionId,
+    pub shell_family: ShellFamily,
+    pub buffer: Arc<str>,
+    pub cursor_byte: usize,
+    pub cwd: Arc<PathBuf>,
+    pub git_root: Option<Arc<PathBuf>>,
+    pub trigger: CompletionTrigger,
+    pub deadline: Instant,
+    pub remote_context: bool,
+    pub cancellation: CancellationToken,
+}
+
+#[derive(Clone, Debug)]
+pub struct CompletionBatch {
+    pub request_id: RequestId,
+    pub generation: u64,
+    pub candidates: Vec<CompletionCandidate>,
+    pub complete: bool,
+    pub degraded_providers: Vec<CompletionSource>,
+}
+
+#[derive(Debug, Error)]
+pub enum CompletionError {
+    #[error("completion service is busy")]
+    Busy,
+    #[error("completion service is unavailable")]
+    Unavailable,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct StaticCommandSpec {
+    pub command: String,
+    pub options: Vec<(String, String)>,
+    pub subcommands: Vec<(String, String)>,
+}
+
+#[derive(Clone)]
+pub struct CompletionBroker {
+    sender: Sender<CompletionJob>,
+    catalog: Arc<RwLock<ShellCatalog>>,
+    path_cache: Arc<RwLock<Vec<String>>>,
+}
+
+impl std::fmt::Debug for CompletionBroker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompletionBroker").finish_non_exhaustive()
+    }
+}
+
+struct CompletionJob {
+    request: CompletionRequest,
+    result: Sender<CompletionBatch>,
+}
+
+struct ProviderContext {
+    history: HistoryService,
+    filesystem: FileScanner,
+    git: GitContextService,
+    catalog: Arc<RwLock<ShellCatalog>>,
+    path_cache: Arc<RwLock<Vec<String>>>,
+    specs: Arc<Vec<StaticCommandSpec>>,
+}
+
+impl CompletionBroker {
+    #[must_use]
+    pub fn new(history: HistoryService, filesystem: FileScanner, git: GitContextService) -> Self {
+        let (sender, receiver) = flume::bounded::<CompletionJob>(COMPLETION_QUEUE_CAPACITY);
+        let catalog = Arc::new(RwLock::new(ShellCatalog::default()));
+        let path_cache = Arc::new(RwLock::new(read_path_executables()));
+        let context = Arc::new(ProviderContext {
+            history,
+            filesystem,
+            git,
+            catalog: Arc::clone(&catalog),
+            path_cache: Arc::clone(&path_cache),
+            specs: Arc::new(default_specs()),
+        });
+        for index in 0..4 {
+            let receiver = receiver.clone();
+            let context = Arc::clone(&context);
+            thread::Builder::new()
+                .name(format!("nexus-completion-{index}"))
+                .spawn(move || completion_worker(&receiver, &context))
+                .expect("spawn completion worker");
+        }
+        Self {
+            sender,
+            catalog,
+            path_cache,
+        }
+    }
+
+    pub fn request(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<Receiver<CompletionBatch>, CompletionError> {
+        let (result, receiver) = flume::bounded(COMPLETION_RESULT_CAPACITY);
+        self.sender
+            .try_send(CompletionJob { request, result })
+            .map_err(|error| match error {
+                flume::TrySendError::Full(_) => CompletionError::Busy,
+                flume::TrySendError::Disconnected(_) => CompletionError::Unavailable,
+            })?;
+        Ok(receiver)
+    }
+
+    pub fn update_shell_catalog(&self, catalog: ShellCatalog) {
+        *self.catalog.write() = catalog;
+    }
+
+    pub fn refresh_path_cache(&self) {
+        *self.path_cache.write() = read_path_executables();
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ErgonomicsController {
+    pub session_id: SessionId,
+    pub mode: ErgonomicsMode,
+    pub editor_generation: u64,
+    pub editor_snapshot: EditorSnapshot,
+    pub suggestion: Option<Suggestion>,
+    pub syntax: SyntaxAnalysis,
+    pub git_context: GitContext,
+    pub overlay_generation: u64,
+    hidden_suggestion_generation: Option<u64>,
+    cancellation: HashMap<&'static str, CancellationToken>,
+}
+
+impl ErgonomicsController {
+    #[must_use]
+    pub fn new(session_id: SessionId) -> Self {
+        Self {
+            session_id,
+            mode: ErgonomicsMode::TerminalFallback,
+            editor_generation: 0,
+            editor_snapshot: EditorSnapshot::empty(session_id),
+            suggestion: None,
+            syntax: SyntaxAnalysis::default(),
+            git_context: GitContext::default(),
+            overlay_generation: 0,
+            hidden_suggestion_generation: None,
+            cancellation: HashMap::new(),
+        }
+    }
+
+    pub fn update_snapshot(
+        &mut self,
+        mut snapshot: EditorSnapshot,
+        history: &HistoryService,
+        max_buffer_bytes: usize,
+        max_suggestion_bytes: usize,
+    ) {
+        self.cancel_all();
+        self.editor_generation = self.editor_generation.saturating_add(1);
+        snapshot.generation = self.editor_generation;
+        snapshot.cursor_byte = snapshot.valid_cursor();
+        self.mode =
+            ErgonomicsMode::from_interaction(snapshot.interaction_mode, !snapshot.text.is_empty());
+        self.syntax = if snapshot.text.len() <= max_buffer_bytes {
+            analyze_shell(&snapshot.text)
+        } else {
+            SyntaxAnalysis::default()
+        };
+        self.editor_snapshot = snapshot;
+        self.suggestion =
+            self.compute_history_suggestion(history, max_buffer_bytes, max_suggestion_bytes);
+    }
+
+    pub fn transition(&mut self, mode: ErgonomicsMode) {
+        if !mode.allows_prompt_features() {
+            self.cancel_all();
+            self.suggestion = None;
+        }
+        self.mode = mode;
+        self.overlay_generation = self.overlay_generation.saturating_add(1);
+    }
+
+    pub fn hide_suggestion(&mut self) {
+        self.hidden_suggestion_generation = Some(self.editor_generation);
+        self.suggestion = None;
+    }
+
+    #[must_use]
+    pub fn suggestion_is_current(&self) -> bool {
+        self.suggestion
+            .as_ref()
+            .is_some_and(|value| value.generation == self.editor_generation)
+    }
+
+    pub fn register_cancellation(&mut self, key: &'static str, token: CancellationToken) {
+        if let Some(previous) = self.cancellation.insert(key, token) {
+            previous.cancel();
+        }
+    }
+
+    pub fn cancel_all(&mut self) {
+        for (_, token) in self.cancellation.drain() {
+            token.cancel();
+        }
+    }
+
+    fn compute_history_suggestion(
+        &self,
+        history: &HistoryService,
+        max_buffer_bytes: usize,
+        max_suggestion_bytes: usize,
+    ) -> Option<Suggestion> {
+        let snapshot = &self.editor_snapshot;
+        if !self.mode.allows_prompt_features()
+            || !snapshot.prompt_confirmed
+            || snapshot.text.is_empty()
+            || snapshot.text.len() > max_buffer_bytes
+            || snapshot.selection.is_some()
+            || snapshot.ime_active
+            || snapshot.paste_active
+            || snapshot.password_like
+            || snapshot.remote_context
+            || self.hidden_suggestion_generation == Some(snapshot.generation)
+        {
+            return None;
+        }
+        let cursor = snapshot.valid_cursor();
+        if cursor != snapshot.text.len() {
+            return None;
+        }
+        let entry = history.hot_suggestion(
+            &snapshot.text,
+            Some(snapshot.session_id),
+            snapshot.cwd.as_deref().map(PathBuf::as_path),
+            snapshot.git_root.as_deref().map(PathBuf::as_path),
+        )?;
+        if !entry.command.starts_with(snapshot.text.as_ref())
+            || entry.command == snapshot.text.as_ref()
+        {
+            return None;
+        }
+        let suffix = &entry.command[snapshot.text.len()..];
+        if suffix.len() > max_suggestion_bytes || suffix.chars().any(char::is_control) {
+            return None;
+        }
+        Some(Suggestion {
+            generation: snapshot.generation,
+            replacement: ByteRange::new(0, snapshot.text.len()),
+            full_text: Arc::from(entry.command),
+            suffix: Arc::from(suffix),
+            source: CompletionSource::History,
+        })
+    }
+}
+
+fn completion_worker(receiver: &Receiver<CompletionJob>, context: &Arc<ProviderContext>) {
+    while let Ok(job) = receiver.recv() {
+        if job.request.cancellation.is_cancelled() {
+            continue;
+        }
+        let token = token_context(&job.request.buffer, job.request.cursor_byte);
+        let mut candidates = Vec::new();
+        let mut degraded = Vec::new();
+
+        candidates.extend(history_candidates(context, &job.request, &token));
+        candidates.extend(executable_candidates(context, &job.request, &token));
+        candidates.extend(catalog_candidates(context, &job.request, &token));
+        candidates.extend(environment_candidates(&job.request, &token));
+        candidates.extend(static_candidates(context, &job.request, &token));
+        candidates = rank_and_dedupe(candidates, &token.query);
+        cap_completion_memory(&mut candidates);
+        if !send_completion_batch(&job, candidates.clone(), false, degraded.clone()) {
+            continue;
+        }
+
+        if Instant::now() < job.request.deadline && !job.request.remote_context {
+            match filesystem_candidates(context, &job.request, &token) {
+                Ok(mut values) => candidates.append(&mut values),
+                Err(()) => degraded.push(CompletionSource::Filesystem),
+            }
+        }
+        if Instant::now() < job.request.deadline && token.command_position == false {
+            match git_candidates(context, &job.request, &token) {
+                Ok(mut values) => candidates.append(&mut values),
+                Err(()) => degraded.push(CompletionSource::Git),
+            }
+        }
+        candidates = rank_and_dedupe(candidates, &token.query);
+        cap_completion_memory(&mut candidates);
+        let _ = send_completion_batch(&job, candidates, true, degraded);
+    }
+}
+
+fn send_completion_batch(
+    job: &CompletionJob,
+    candidates: Vec<CompletionCandidate>,
+    complete: bool,
+    degraded: Vec<CompletionSource>,
+) -> bool {
+    if job.request.cancellation.is_cancelled() {
+        return false;
+    }
+    job.result
+        .send(CompletionBatch {
+            request_id: job.request.request_id,
+            generation: job.request.generation,
+            candidates,
+            complete,
+            degraded_providers: degraded,
+        })
+        .is_ok()
+}
+
+#[derive(Clone, Debug)]
+struct TokenContext {
+    replacement: ByteRange,
+    query: String,
+    command_position: bool,
+    path_context: bool,
+}
+
+fn token_context(buffer: &str, cursor_byte: usize) -> TokenContext {
+    let cursor = clamp_boundary(buffer, cursor_byte);
+    let prefix = &buffer[..cursor];
+    let start = prefix
+        .char_indices()
+        .rev()
+        .find_map(|(index, character)| {
+            character
+                .is_whitespace()
+                .then_some(index + character.len_utf8())
+        })
+        .unwrap_or(0);
+    let query = prefix[start..].to_owned();
+    let before = prefix[..start].trim();
+    TokenContext {
+        replacement: ByteRange::new(start, cursor),
+        path_context: query.contains('/') || query.starts_with('.') || query.starts_with('~'),
+        command_position: before.is_empty()
+            || before.ends_with('|')
+            || before.ends_with("&&")
+            || before.ends_with(';'),
+        query,
+    }
+}
+
+fn history_candidates(
+    context: &ProviderContext,
+    request: &CompletionRequest,
+    token: &TokenContext,
+) -> Vec<CompletionCandidate> {
+    context
+        .history
+        .hot_candidates(&token.query, 100)
+        .into_iter()
+        .filter_map(|entry| candidate_from_history(request, token, entry))
+        .collect()
+}
+
+fn candidate_from_history(
+    request: &CompletionRequest,
+    _token: &TokenContext,
+    entry: HistoryEntry,
+) -> Option<CompletionCandidate> {
+    if entry.command.chars().any(char::is_control) {
+        return None;
+    }
+    // History candidates represent complete command lines. Replacing only the
+    // current token would turn `git ch` into `git git checkout ...`.
+    let replacement = ByteRange::new(0, request.cursor_byte.min(request.buffer.len()));
+    let failure_penalty = entry
+        .exit_code
+        .filter(|code| *code != 0)
+        .map_or(0.0, |_| 15.0);
+    Some(make_candidate(
+        replacement,
+        &entry.command,
+        Some("command history"),
+        CompletionKind::History,
+        CompletionGroup::History,
+        CompletionSource::History,
+        45.0 + entry.repeated_count.min(20) as f32 - failure_penalty,
+        false,
+        false,
+        None,
+        request
+            .buffer
+            .get(..request.cursor_byte)
+            .unwrap_or_default(),
+    ))
+}
+
+fn executable_candidates(
+    context: &ProviderContext,
+    _request: &CompletionRequest,
+    token: &TokenContext,
+) -> Vec<CompletionCandidate> {
+    if !token.command_position {
+        return Vec::new();
+    }
+    context
+        .path_cache
+        .read()
+        .iter()
+        .filter(|value| fuzzy_positions(value, &token.query).is_some())
+        .take(500)
+        .map(|value| {
+            make_candidate(
+                token.replacement,
+                value,
+                Some("executable in PATH"),
+                CompletionKind::Command,
+                CompletionGroup::Commands,
+                CompletionSource::Executable,
+                80.0,
+                true,
+                false,
+                None,
+                &token.query,
+            )
+        })
+        .collect()
+}
+
+fn catalog_candidates(
+    context: &ProviderContext,
+    _request: &CompletionRequest,
+    token: &TokenContext,
+) -> Vec<CompletionCandidate> {
+    if !token.command_position {
+        return Vec::new();
+    }
+    context
+        .catalog
+        .read()
+        .symbols
+        .iter()
+        .filter(|symbol| fuzzy_positions(&symbol.name, &token.query).is_some())
+        .take(500)
+        .map(|symbol| {
+            let (kind, group) = match symbol.kind {
+                ShellSymbolKind::Alias => {
+                    (CompletionKind::Alias, CompletionGroup::AliasesAndFunctions)
+                }
+                ShellSymbolKind::Function => (
+                    CompletionKind::Function,
+                    CompletionGroup::AliasesAndFunctions,
+                ),
+                ShellSymbolKind::Builtin => (CompletionKind::Builtin, CompletionGroup::Commands),
+                ShellSymbolKind::Option => (CompletionKind::Option, CompletionGroup::Options),
+                ShellSymbolKind::Environment => {
+                    (CompletionKind::Environment, CompletionGroup::Environment)
+                }
+            };
+            make_candidate(
+                token.replacement,
+                &symbol.name,
+                Some("active shell catalog"),
+                kind,
+                group,
+                CompletionSource::ShellCatalog,
+                100.0,
+                true,
+                false,
+                None,
+                &token.query,
+            )
+        })
+        .collect()
+}
+
+fn environment_candidates(
+    request: &CompletionRequest,
+    token: &TokenContext,
+) -> Vec<CompletionCandidate> {
+    if !(token.query.starts_with('$') || token.query.starts_with("${")) {
+        return Vec::new();
+    }
+    let prefix = token.query.trim_start_matches("${").trim_start_matches('$');
+    env::vars_os()
+        .filter_map(|(key, _)| key.into_string().ok())
+        .filter(|key| fuzzy_positions(key, prefix).is_some())
+        .take(500)
+        .map(|key| {
+            let insert = if token.query.starts_with("${") {
+                format!("${{{key}}}")
+            } else {
+                format!("${key}")
+            };
+            make_candidate(
+                token.replacement,
+                &insert,
+                Some("environment variable name"),
+                CompletionKind::Environment,
+                CompletionGroup::Environment,
+                CompletionSource::Environment,
+                65.0,
+                false,
+                false,
+                None,
+                prefix,
+            )
+        })
+        .collect()
+}
+
+fn static_candidates(
+    context: &ProviderContext,
+    request: &CompletionRequest,
+    token: &TokenContext,
+) -> Vec<CompletionCandidate> {
+    let command = request
+        .buffer
+        .split_ascii_whitespace()
+        .next()
+        .unwrap_or_default();
+    let Some(spec) = context.specs.iter().find(|spec| spec.command == command) else {
+        return Vec::new();
+    };
+    let mut values = Vec::new();
+    for (value, description) in &spec.options {
+        if fuzzy_positions(value, &token.query).is_some() {
+            values.push(make_candidate(
+                token.replacement,
+                value,
+                Some(description),
+                CompletionKind::Option,
+                CompletionGroup::Options,
+                CompletionSource::StaticSpec,
+                95.0,
+                true,
+                false,
+                None,
+                &token.query,
+            ));
+        }
+    }
+    for (value, description) in &spec.subcommands {
+        if fuzzy_positions(value, &token.query).is_some() {
+            values.push(make_candidate(
+                token.replacement,
+                value,
+                Some(description),
+                CompletionKind::Subcommand,
+                CompletionGroup::Subcommands,
+                CompletionSource::StaticSpec,
+                95.0,
+                true,
+                false,
+                None,
+                &token.query,
+            ));
+        }
+    }
+    values
+}
+
+fn filesystem_candidates(
+    context: &ProviderContext,
+    request: &CompletionRequest,
+    token: &TokenContext,
+) -> Result<Vec<CompletionCandidate>, ()> {
+    if !(token.path_context
+        || matches!(
+            request.trigger,
+            CompletionTrigger::Explicit | CompletionTrigger::Tab | CompletionTrigger::PathContext
+        ))
+    {
+        return Ok(Vec::new());
+    }
+    let root = path_search_root(&request.cwd, &token.query);
+    let receiver = context
+        .filesystem
+        .request(FileScanRequest {
+            request_id: request.request_id,
+            session_id: request.session_id,
+            generation: request.generation,
+            root: root.clone(),
+            replacement: token.replacement,
+            typed_prefix: file_name_prefix(&token.query),
+            remote_context: request.remote_context,
+            options: FileScanOptions {
+                deadline: request.deadline.saturating_duration_since(Instant::now()),
+                max_candidates: 10_000,
+                max_depth: 25,
+                ..FileScanOptions::default()
+            },
+            cancellation: request.cancellation.clone(),
+        })
+        .map_err(|_| ())?;
+    let mut values = Vec::new();
+    while Instant::now() < request.deadline && !request.cancellation.is_cancelled() {
+        let remaining = request.deadline.saturating_duration_since(Instant::now());
+        let Ok(batch) = receiver.recv_timeout(remaining.min(Duration::from_millis(50))) else {
+            break;
+        };
+        values.extend(
+            batch.candidates.into_iter().map(|candidate| {
+                candidate_from_file(request.shell_family, token, candidate, &root)
+            }),
+        );
+        if batch.complete {
+            break;
+        }
+    }
+    Ok(values)
+}
+
+fn candidate_from_file(
+    shell_family: ShellFamily,
+    token: &TokenContext,
+    candidate: FileCandidate,
+    root: &Path,
+) -> CompletionCandidate {
+    let unquoted_query = strip_matching_quotes(&token.query);
+    let relative = candidate
+        .absolute_path
+        .strip_prefix(root)
+        .unwrap_or(&candidate.absolute_path);
+    let unquoted_insert = format!(
+        "{}{}",
+        typed_directory_prefix(unquoted_query),
+        relative.to_string_lossy()
+    );
+    let insert = quoter_for(shell_family)
+        .and_then(|quoter| {
+            quoter
+                .quote_path(
+                    std::ffi::OsStr::new(&unquoted_insert),
+                    QuoteContext {
+                        append_separator: candidate.is_directory,
+                        ..QuoteContext::default()
+                    },
+                )
+                .ok()
+        })
+        .unwrap_or_else(|| {
+            let mut value = unquoted_insert;
+            if candidate.is_directory && !value.ends_with(std::path::MAIN_SEPARATOR) {
+                value.push(std::path::MAIN_SEPARATOR);
+            }
+            value
+        });
+    let kind = if candidate.is_directory {
+        CompletionKind::Directory
+    } else {
+        CompletionKind::File
+    };
+    let group = if candidate.is_directory {
+        CompletionGroup::Directories
+    } else {
+        CompletionGroup::Files
+    };
+    make_candidate(
+        token.replacement,
+        &insert,
+        Some(if candidate.is_directory {
+            "directory"
+        } else {
+            "file"
+        }),
+        kind,
+        group,
+        CompletionSource::Filesystem,
+        if candidate.is_directory { 76.0 } else { 72.0 },
+        false,
+        false,
+        Some(PathCandidateMetadata {
+            absolute_path: candidate.absolute_path,
+            directory: candidate.is_directory,
+        }),
+        &token.query,
+    )
+}
+
+fn git_candidates(
+    context: &ProviderContext,
+    request: &CompletionRequest,
+    token: &TokenContext,
+) -> Result<Vec<CompletionCandidate>, ()> {
+    let refs = context
+        .git
+        .complete_refs(&GitRefRequest {
+            cwd: request.cwd.as_ref().clone(),
+            prefix: token.query.clone(),
+            timeout: request.deadline.saturating_duration_since(Instant::now()),
+        })
+        .map_err(|_| ())?;
+    Ok(refs
+        .into_iter()
+        .map(|value| {
+            make_candidate(
+                token.replacement,
+                &value,
+                Some("local Git branch or tag"),
+                CompletionKind::GitRef,
+                CompletionGroup::GitBranchesAndTags,
+                CompletionSource::Git,
+                70.0,
+                true,
+                false,
+                None,
+                &token.query,
+            )
+        })
+        .collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stable_candidate_id(
+    replacement: ByteRange,
+    insert_text: &str,
+    source: CompletionSource,
+) -> CandidateId {
+    let key = format!(
+        "{}:{}:{source:?}:{insert_text}",
+        replacement.start, replacement.end
+    );
+    CandidateId::from_stable_bytes(key.as_bytes())
+}
+
+fn make_candidate(
+    replacement: ByteRange,
+    value: &str,
+    description: Option<&str>,
+    kind: CompletionKind,
+    group: CompletionGroup,
+    source: CompletionSource,
+    base_score: f32,
+    append_space: bool,
+    append_separator: bool,
+    path_metadata: Option<PathCandidateMetadata>,
+    query: &str,
+) -> CompletionCandidate {
+    let positions = fuzzy_positions(value, query).unwrap_or_default();
+    let exact = if value == query {
+        30.0
+    } else if value.starts_with(query) {
+        20.0
+    } else {
+        0.0
+    };
+    CompletionCandidate {
+        candidate_id: stable_candidate_id(replacement, value, source),
+        replacement,
+        insert_text: Arc::from(value),
+        display_text: Arc::from(value),
+        description: description.map(Arc::from),
+        kind,
+        group,
+        source,
+        match_positions: positions
+            .iter()
+            .copied()
+            .map(|value| value as u32)
+            .collect(),
+        score: base_score + exact + fuzzy_score(&positions),
+        append_space,
+        append_separator,
+        path_metadata,
+    }
+}
+
+fn rank_and_dedupe(mut values: Vec<CompletionCandidate>, query: &str) -> Vec<CompletionCandidate> {
+    let mut best = BTreeMap::<(usize, usize, String), CompletionCandidate>::new();
+    for mut value in values.drain(..) {
+        if value
+            .insert_text
+            .chars()
+            .any(|ch| ch == '\0' || (ch.is_control() && ch != '\t'))
+        {
+            continue;
+        }
+        if value.match_positions.is_empty() && !query.is_empty() {
+            let Some(positions) = fuzzy_positions(&value.display_text, query) else {
+                continue;
+            };
+            value.match_positions = positions.into_iter().map(|index| index as u32).collect();
+        }
+        let key = (
+            value.replacement.start,
+            value.replacement.end,
+            value.insert_text.to_lowercase(),
+        );
+        match best.get(&key) {
+            Some(previous) if previous.score >= value.score => {}
+            _ => {
+                best.insert(key, value);
+            }
+        }
+    }
+    let mut values = best.into_values().collect::<Vec<_>>();
+    values.sort_by(|left, right| {
+        right
+            .score
+            .total_cmp(&left.score)
+            .then_with(|| left.group.cmp(&right.group))
+            .then_with(|| left.display_text.cmp(&right.display_text))
+    });
+    values.truncate(10_000);
+    values
+}
+
+fn cap_completion_memory(values: &mut Vec<CompletionCandidate>) {
+    let mut bytes = 0usize;
+    let keep = values
+        .iter()
+        .position(|value| {
+            bytes = bytes
+                .saturating_add(value.insert_text.len())
+                .saturating_add(value.display_text.len())
+                .saturating_add(value.description.as_ref().map_or(0, |text| text.len()));
+            bytes > MAX_ACTIVE_COMPLETION_BYTES
+        })
+        .unwrap_or(values.len());
+    values.truncate(keep);
+}
+
+fn fuzzy_positions(value: &str, query: &str) -> Option<Vec<usize>> {
+    if query.is_empty() {
+        return Some(Vec::new());
+    }
+    let lower = value.to_lowercase();
+    let mut search_from = 0usize;
+    let mut positions = Vec::new();
+    for character in query.to_lowercase().chars() {
+        let remainder = &lower[search_from..];
+        let offset = remainder.find(character)?;
+        let index = search_from + offset;
+        positions.push(index);
+        search_from = index + character.len_utf8();
+    }
+    Some(positions)
+}
+
+fn fuzzy_score(positions: &[usize]) -> f32 {
+    if positions.is_empty() {
+        return 0.0;
+    }
+    let gaps = positions
+        .windows(2)
+        .map(|pair| pair[1].saturating_sub(pair[0] + 1))
+        .sum::<usize>();
+    12.0 - gaps.min(12) as f32
+}
+
+fn path_search_root(cwd: &Path, query: &str) -> PathBuf {
+    let expanded = if query == "~" || query.starts_with("~/") {
+        env::var_os("HOME")
+            .map(PathBuf::from)
+            .map(|home| home.join(query.trim_start_matches("~/")))
+            .unwrap_or_else(|| cwd.join(query))
+    } else {
+        let path = PathBuf::from(query);
+        if path.is_absolute() {
+            path
+        } else {
+            cwd.join(path)
+        }
+    };
+    if expanded.is_dir() {
+        expanded
+    } else {
+        expanded.parent().unwrap_or(cwd).to_path_buf()
+    }
+}
+
+fn file_name_prefix(query: &str) -> String {
+    Path::new(query)
+        .file_name()
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+fn strip_matching_quotes(value: &str) -> &str {
+    if value.len() >= 2 {
+        let bytes = value.as_bytes();
+        if matches!(
+            (bytes[0], bytes[value.len() - 1]),
+            (b'\'', b'\'') | (b'"', b'"')
+        ) {
+            return &value[1..value.len() - 1];
+        }
+    }
+    value
+}
+
+fn typed_directory_prefix(query: &str) -> &str {
+    query
+        .rfind(std::path::MAIN_SEPARATOR)
+        .map_or("", |index| &query[..=index])
+}
+
+fn read_path_executables() -> Vec<String> {
+    let mut values = HashSet::new();
+    let Some(path) = env::var_os("PATH") else {
+        return Vec::new();
+    };
+    for directory in env::split_paths(&path) {
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            continue;
+        };
+        for entry in entries.filter_map(Result::ok).take(100_000) {
+            let path = entry.path();
+            let Ok(metadata) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if metadata.is_file() && metadata_is_executable(&metadata) {
+                if let Some(name) = path.file_name().and_then(|value| value.to_str()) {
+                    values.insert(name.to_owned());
+                }
+            }
+        }
+    }
+    let mut values = values.into_iter().collect::<Vec<_>>();
+    values.sort();
+    values
+}
+
+#[cfg(unix)]
+fn metadata_is_executable(metadata: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    metadata.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn metadata_is_executable(_metadata: &std::fs::Metadata) -> bool {
+    true
+}
+
+fn default_specs() -> Vec<StaticCommandSpec> {
+    vec![
+        StaticCommandSpec {
+            command: "git".to_owned(),
+            options: vec![
+                ("--help".to_owned(), "show Git help".to_owned()),
+                ("--version".to_owned(), "show Git version".to_owned()),
+                (
+                    "-C".to_owned(),
+                    "run as if Git was started in a path".to_owned(),
+                ),
+            ],
+            subcommands: [
+                "add", "branch", "checkout", "clone", "commit", "diff", "fetch", "log", "merge",
+                "pull", "push", "rebase", "restore", "status", "switch",
+            ]
+            .into_iter()
+            .map(|value| (value.to_owned(), format!("git {value}")))
+            .collect(),
+        },
+        StaticCommandSpec {
+            command: "cargo".to_owned(),
+            options: vec![(
+                "--locked".to_owned(),
+                "require Cargo.lock to remain unchanged".to_owned(),
+            )],
+            subcommands: ["build", "check", "clippy", "fmt", "run", "test", "update"]
+                .into_iter()
+                .map(|value| (value.to_owned(), format!("cargo {value}")))
+                .collect(),
+        },
+    ]
+}
+
+fn apply_replacement(buffer: &str, range: ByteRange, insertion: &str) -> Option<String> {
+    if range.start > range.end
+        || range.end > buffer.len()
+        || !buffer.is_char_boundary(range.start)
+        || !buffer.is_char_boundary(range.end)
+    {
+        return None;
+    }
+    let mut value = String::with_capacity(buffer.len() - range.len() + insertion.len());
+    value.push_str(&buffer[..range.start]);
+    value.push_str(insertion);
+    value.push_str(&buffer[range.end..]);
+    Some(value)
+}
+
+fn clamp_boundary(value: &str, cursor: usize) -> usize {
+    let mut cursor = cursor.min(value.len());
+    while cursor > 0 && !value.is_char_boundary(cursor) {
+        cursor -= 1;
+    }
+    cursor
+}
+
+#[must_use]
+pub fn likely_path_decorations(snapshot: &EditorSnapshot) -> Vec<nexus_intelligence::PathToken> {
+    if snapshot.remote_context
+        || !matches!(snapshot.interaction_mode, InteractionMode::NativePrompt)
+    {
+        return Vec::new();
+    }
+    extract_path_tokens(
+        &snapshot.text,
+        snapshot.valid_cursor(),
+        snapshot.cwd.as_deref().map(PathBuf::as_path),
+        true,
+    )
+}
+
+#[must_use]
+pub fn completion_config_enabled(config: &CompletionConfig, mode: ErgonomicsMode) -> bool {
+    config.enabled && mode.allows_prompt_features()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nexus_domain::HistoryConfig;
+
+    #[test]
+    fn replacement_range_replaces_token_instead_of_appending() {
+        assert_eq!(
+            apply_replacement("git che foo", ByteRange::new(4, 7), "checkout"),
+            Some("git checkout foo".to_owned())
+        );
+    }
+
+    #[test]
+    fn stale_generation_is_not_current() {
+        let session = SessionId::new();
+        let mut controller = ErgonomicsController::new(session);
+        controller.editor_generation = 2;
+        controller.suggestion = Some(Suggestion {
+            generation: 1,
+            replacement: ByteRange::new(0, 1),
+            full_text: Arc::from("git"),
+            suffix: Arc::from("it"),
+            source: CompletionSource::History,
+        });
+        assert!(!controller.suggestion_is_current());
+    }
+
+    #[test]
+    fn deterministic_dedupe_keeps_highest_score() {
+        let low = make_candidate(
+            ByteRange::new(0, 1),
+            "git",
+            None,
+            CompletionKind::Command,
+            CompletionGroup::Commands,
+            CompletionSource::History,
+            1.0,
+            true,
+            false,
+            None,
+            "g",
+        );
+        let high = make_candidate(
+            ByteRange::new(0, 1),
+            "git",
+            None,
+            CompletionKind::Command,
+            CompletionGroup::Commands,
+            CompletionSource::ShellCatalog,
+            100.0,
+            true,
+            false,
+            None,
+            "g",
+        );
+        let result = rank_and_dedupe(vec![low, high], "g");
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].source, CompletionSource::ShellCatalog);
+    }
+
+    #[test]
+    fn controller_suppresses_suggestion_for_ime() {
+        let history = HistoryService::open(HistoryConfig::default());
+        let session = SessionId::new();
+        let mut controller = ErgonomicsController::new(session);
+        controller.update_snapshot(
+            EditorSnapshot {
+                session_id: session,
+                generation: 0,
+                text: Arc::from("git"),
+                cursor_byte: 3,
+                selection: None,
+                cwd: None,
+                git_root: None,
+                shell_family: ShellFamily::Zsh,
+                prompt_confirmed: true,
+                interaction_mode: InteractionMode::NativePrompt,
+                ime_active: true,
+                paste_active: false,
+                password_like: false,
+                remote_context: false,
+            },
+            &history,
+            8192,
+            32768,
+        );
+        assert!(controller.suggestion.is_none());
+    }
+    #[test]
+    fn history_completion_replaces_the_command_prefix() {
+        let request = CompletionRequest {
+            request_id: RequestId::new(),
+            generation: 1,
+            session_id: SessionId::new(),
+            shell_family: ShellFamily::Zsh,
+            buffer: Arc::from("git ch"),
+            cursor_byte: 6,
+            cwd: Arc::new(PathBuf::from("/tmp")),
+            git_root: None,
+            trigger: CompletionTrigger::Explicit,
+            deadline: Instant::now() + Duration::from_secs(1),
+            remote_context: false,
+            cancellation: CancellationToken::new(),
+        };
+        let token = token_context(&request.buffer, request.cursor_byte);
+        let now = time::OffsetDateTime::now_utc();
+        let entry = HistoryEntry {
+            id: nexus_domain::HistoryEntryId::new(),
+            command: "git checkout feature".to_owned(),
+            normalized_command: "git checkout feature".to_owned(),
+            shell_family: "zsh".to_owned(),
+            profile_id: None,
+            session_id: Some(request.session_id),
+            block_id: None,
+            source: nexus_domain::CommandSource::History,
+            cwd: Some(PathBuf::from("/tmp")),
+            git_root: None,
+            git_branch: None,
+            started_at: now,
+            duration_ms: Some(10),
+            exit_code: Some(0),
+            signal: None,
+            repeated_count: 1,
+            first_seen_at: now,
+            last_seen_at: now,
+            privacy_class: nexus_history::HistoryPrivacyClass::Normal,
+        };
+        let candidate = candidate_from_history(&request, &token, entry).expect("candidate");
+        assert_eq!(candidate.replacement, ByteRange::new(0, 6));
+        assert_eq!(
+            candidate.apply("git ch"),
+            Some("git checkout feature".to_owned())
+        );
+    }
+
+    #[test]
+    fn filesystem_candidate_preserves_typed_directory_prefix() {
+        let token = TokenContext {
+            replacement: ByteRange::new(4, 12),
+            query: "./src/ut".to_owned(),
+            command_position: false,
+            path_context: true,
+        };
+        let candidate = FileCandidate {
+            absolute_path: PathBuf::from("/repo/src/utils.rs"),
+            relative_path: PathBuf::from("utils.rs"),
+            display_text: "utils.rs".to_owned(),
+            is_directory: false,
+            depth: 1,
+        };
+        let value =
+            candidate_from_file(ShellFamily::Zsh, &token, candidate, Path::new("/repo/src"));
+        assert_eq!(value.insert_text.as_ref(), "./src/utils.rs");
+    }
+}

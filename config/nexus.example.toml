@@ -21,19 +21,83 @@ window_opacity = 1.0
 window_blur_radius = 1.0
 show_in_dock = true
 zoom = 1.0
-
-[history]
-persist_commands = true
-persist_output = false
-max_commands = 50000
-
-[security]
-osc52 = "ask"
-allow_file_links = true
-redact_environment_in_logs = true
+reduced_motion = false
 
 [blocks]
 compact = true
 show_cwd = true
 show_duration = true
 max_live_lines = 20000
+max_materialized_blocks = 50
+max_materialized_lines_per_block = 500
+
+[security]
+osc52 = "ask"
+allow_file_links = true
+redact_environment_in_logs = true
+max_osc_payload_bytes = 32768
+
+[ergonomics]
+enabled = true
+mode = "native"
+prompt_context = true
+
+[ergonomics.autosuggestions]
+enabled = true
+accept_key = "Tab"
+partial_accept_key = "Alt+Right"
+sources = ["session_history", "cwd_history", "repo_history", "global_history", "completion"]
+max_buffer_bytes = 8192
+max_suggestion_bytes = 32768
+opacity = 0.45
+ignore_patterns = []
+
+[ergonomics.completion]
+enabled = true
+explicit_key = "Ctrl+Space"
+show_descriptions = true
+group_results = true
+late_batches = true
+max_visible_rows = 14
+ranking = "balanced"
+shell_sidecar = false
+
+[ergonomics.history]
+enabled = true
+key = "Ctrl+R"
+record = true
+ignore_space = true
+deduplicate = true
+max_entries = 1000000
+max_database_mib = 256
+redact_secrets = true
+store_cwd = true
+store_git_context = true
+hot_cache_entries = 30000
+hot_cache_mib = 32
+# Exact command lines which are allowed even when a generic secret pattern matches.
+redaction_allowlist = []
+# Additional regular expressions applied before persistence. Invalid patterns are ignored safely.
+additional_secret_patterns = []
+
+[ergonomics.file_picker]
+enabled = true
+key = "Ctrl+T"
+respect_gitignore = true
+show_hidden = false
+follow_symlinks = false
+max_candidates = 100000
+max_depth = 25
+
+[ergonomics.path_highlighting]
+enabled = true
+safe_env_expansion = true
+network_mount_timeout_ms = 250
+missing_path_style = "neutral"
+
+[ergonomics.git]
+enabled = true
+show_context_chip = true
+show_dirty_counts = true
+show_ahead_behind = false
+timeout_ms = 300

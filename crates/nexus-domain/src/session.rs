@@ -1,6 +1,6 @@
 use crate::{BlockId, PaneId, StyledLine};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::{collections::BTreeSet, path::PathBuf};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -20,6 +20,41 @@ pub enum SessionStatus {
     Exited,
     Disconnected,
     Failed,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntegrationTrust {
+    None,
+    ThirdPartyOsc133,
+    NexusUnverified,
+    NexusVerified,
+    Desynchronized,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ShellIntegrationInfo {
+    pub detected: bool,
+    pub trust: IntegrationTrust,
+    pub version: Option<String>,
+    pub shell: Option<String>,
+    pub session_matches: bool,
+    pub capabilities: BTreeSet<String>,
+    pub catalog_generation: u64,
+}
+
+impl Default for ShellIntegrationInfo {
+    fn default() -> Self {
+        Self {
+            detected: false,
+            trust: IntegrationTrust::None,
+            version: None,
+            shell: None,
+            session_matches: false,
+            capabilities: BTreeSet::new(),
+            catalog_generation: 0,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -48,6 +83,7 @@ pub struct TerminalModes {
     pub application_cursor: bool,
     pub application_keypad: bool,
     pub mouse_reporting: bool,
+    pub focus_reporting: bool,
     pub synchronized_output: bool,
 }
 
@@ -58,13 +94,16 @@ pub struct ProjectionSnapshot {
     pub status: SessionStatus,
     pub interaction_mode: InteractionMode,
     pub cwd: Option<PathBuf>,
+    pub cwd_is_remote: bool,
     pub title: Option<String>,
     pub active_block: Option<BlockId>,
     pub blocks: Vec<crate::BlockRecord>,
     pub startup_lines: Vec<StyledLine>,
     pub modes: TerminalModes,
-    pub shell_integration_detected: bool,
+    pub shell_integration: ShellIntegrationInfo,
+    pub shell_catalog: crate::ShellCatalog,
     pub diagnostics: Vec<String>,
+    pub visual_epoch: u64,
 }
 
 impl ProjectionSnapshot {
@@ -76,13 +115,29 @@ impl ProjectionSnapshot {
             status: SessionStatus::Starting,
             interaction_mode: InteractionMode::ClassicTerminalFallback,
             cwd: None,
+            cwd_is_remote: false,
             title: None,
             active_block: None,
             blocks: Vec::new(),
             startup_lines: Vec::new(),
             modes: TerminalModes::default(),
-            shell_integration_detected: false,
+            shell_integration: ShellIntegrationInfo::default(),
+            shell_catalog: crate::ShellCatalog::default(),
             diagnostics: Vec::new(),
+            visual_epoch: 0,
         }
     }
+
+    #[must_use]
+    pub fn shell_integration_detected(&self) -> bool {
+        self.shell_integration.detected
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ShellCatalog {
+    pub aliases: Vec<String>,
+    pub functions: Vec<String>,
+    pub builtins: Vec<String>,
+    pub environment_names: Vec<String>,
 }

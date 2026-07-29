@@ -1,7 +1,14 @@
-/target
+/target/
+/dist/
+/.idea/
+/.vscode/
 .DS_Store
 *.log
 *.profraw
+*.dSYM/
+*.patch.rej
+.env
+
 *.trace
 .idea/
 .vscode/
@@ -9,4 +16,5 @@ result/
 dist/
 *.app
 *.dmg
-.env
+
+/dev-docs/

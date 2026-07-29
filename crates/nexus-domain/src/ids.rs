@@ -34,3 +34,14 @@ id_type!(TabId);
 id_type!(PaneId);
 id_type!(BlockId);
 id_type!(SessionId);
+id_type!(ProfileId);
+id_type!(RequestId);
+id_type!(CandidateId);
+id_type!(HistoryEntryId);
+
+impl CandidateId {
+    #[must_use]
+    pub fn from_stable_bytes(value: &[u8]) -> Self {
+        Self(Uuid::new_v5(&Uuid::NAMESPACE_OID, value))
+    }
+}

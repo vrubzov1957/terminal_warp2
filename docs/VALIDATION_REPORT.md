@@ -1,40 +1,43 @@
 # Validation report
 
-**Date:** 2026-07-29  
-**Artifact:** Nexus Terminal source alpha 0.1.0  
-**Primary target:** macOS / Apple Silicon
+## Environment limitation
 
-## Checks completed in the artifact-generation environment
+The source package was prepared in a Linux container that did not contain `cargo`, `rustc`, `rustup`, zsh or a macOS graphics/runtime environment. It is not technically possible in that environment to claim a successful Rust build, GPUI launch, macOS PTY integration, IME verification or performance measurement.
 
-The following repository-level checks completed successfully:
+## Completed static checks
 
-- every TOML file parses successfully, including the workspace manifests, toolchain file, example configuration and theme;
-- `packaging/macos/Info.plist` parses successfully;
-- every Python helper compiles successfully;
-- every Bash-compatible shell script passes `bash -n`;
-- icon generation completes and produces the SVG, PNG icon set and `.icns` artifact;
-- all three supplied visual references are present under `docs/reference-design/`;
-- the source tree contains no generated `target/` directory, credentials, private keys or local runtime state.
+The packaging procedure performs and records:
 
-## Checks that require a macOS development host
+- source-tree and local path-dependency checks;
+- TOML parsing for workspace, crates, config and themes;
+- XML/plist parsing;
+- Bash syntax checks for Bash-compatible scripts;
+- Python byte-compilation;
+- shell integration marker and asset presence checks;
+- Rust lexical delimiter/string/comment scan;
+- checks for unfinished implementation macros;
+- generated-file SHA-256 manifest;
+- `git diff --check` on the baseline-to-current patch;
+- ZIP integrity test.
 
-A Rust toolchain and macOS GUI runtime were not available in the artifact-generation environment. Therefore the following gates are intentionally not represented as completed:
+## Mandatory macOS release gate
+
+Run on Apple Silicon macOS 14+:
 
 ```bash
-cargo fmt --all -- --check
-cargo check --workspace --all-targets
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
+./scripts/bootstrap-macos.sh
+./scripts/check.sh
+python3 scripts/static-validate.py
 cargo run -p nexus-app
 ```
 
-The first macOS validation run must also exercise:
+Then execute `docs/COMPATIBILITY.md`, including:
 
-- PTY spawning, resize and process-group shutdown;
-- native composer submission and bracketed-paste behavior;
-- OSC 7 and OSC 133 integration for zsh and Bash;
-- `vim`, `nvim`, `htop`, `less`, `tmux`, `ssh`, `sudo`, REPLs and interactive installers;
-- rapid output, resize storms and window/tab lifecycle;
-- `.app` packaging, code signing and notarization.
+- zsh, Bash, Oh My Zsh, Starship and Powerlevel10k prompt lifecycle;
+- Vim/Neovim, tmux, less, fzf, htop/btop, lazygit, SSH, Python/Node REPL and sudo;
+- UTF-8, emoji, combining marks, multiline, heredoc, undo/redo and macOS IME;
+- large output, progress rewrite, resize storms, shell kill, disk-full/read-only history and slow filesystem;
+- 10,000 prompt cycles, 10,000 overlay cycles and 24-hour soak;
+- Instruments input, frame, startup, CPU and memory budgets.
 
-The GitHub Actions workflows and local `Justfile`, `Makefile` and scripts encode these gates. Until those macOS checks pass, this repository must be treated as an implementation-grade alpha rather than a production release.
+A production release must not be tagged until these gates pass without P0/P1 terminal defects.

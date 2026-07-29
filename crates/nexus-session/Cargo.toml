@@ -17,6 +17,7 @@ directories.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 tempfile.workspace = true
+time.workspace = true
 
 [dev-dependencies]
 pretty_assertions.workspace = true
