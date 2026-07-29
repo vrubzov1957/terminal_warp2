@@ -181,14 +181,16 @@ impl ProjectionEngine {
         true
     }
 
-    pub fn interrupt_active(&mut self) {
-        self.performer.flush_active_output();
+    /// Record that Ctrl+C was delivered to the foreground process, but keep
+    /// the block and input-capture state alive until the shell reports the real
+    /// lifecycle transition. This is essential for nested programs such as
+    /// SSH, where Ctrl+C normally interrupts the remote foreground job without
+    /// terminating the SSH client itself.
+    pub fn note_interrupt_requested(&mut self) {
         if let Some(block) = self.performer.current_block_mut() {
-            block.interrupt();
+            block.mark_interrupt_requested();
+            self.performer.bump_generation(true);
         }
-        self.performer.snapshot.active_block = None;
-        self.performer.protocol_state = ProtocolState::AwaitingPrompt;
-        self.performer.bump_generation(true);
     }
 
     pub fn child_exited(&mut self, code: Option<i32>) {
@@ -940,6 +942,25 @@ mod tests {
         assert!(engine.mark_running_unconfirmed(block_id));
         let snapshot = engine.snapshot();
         assert_eq!(snapshot.blocks[0].status, BlockStatus::RunningUnconfirmed);
+        assert_eq!(
+            snapshot.interaction_mode,
+            InteractionMode::InlinePassthrough
+        );
+    }
+
+    #[test]
+    fn interrupt_request_keeps_nested_interactive_block_active() {
+        let mut engine = engine();
+        advance_trusted_marker(&mut engine, "A");
+        advance_trusted_marker(&mut engine, "B");
+        engine.submit_command(&command("ssh example"));
+        advance_trusted_marker(&mut engine, "C");
+
+        engine.note_interrupt_requested();
+        let snapshot = engine.snapshot();
+        assert!(snapshot.blocks[0].flags.interrupted);
+        assert_eq!(snapshot.blocks[0].status, BlockStatus::Running);
+        assert!(snapshot.active_block.is_some());
         assert_eq!(
             snapshot.interaction_mode,
             InteractionMode::InlinePassthrough

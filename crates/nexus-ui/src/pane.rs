@@ -156,7 +156,7 @@ impl PaneView {
             InputState::new(window, cx)
                 .code_editor("bash")
                 .line_number(false)
-                .rows(4)
+                .rows(2)
                 .soft_wrap(true)
                 .placeholder("Type a command…  Shift+Enter for a new line")
         });
@@ -218,15 +218,21 @@ impl PaneView {
                 view.session = Some(io.handle.clone());
                 let resize = io.resize.clone();
                 let terminal_config = GpuiTerminalConfig {
-                    font_family: config.terminal.font_family.clone().into(),
+                    font_family: config.terminal.resolved_font_family().to_owned().into(),
                     font_size: px(config.terminal.font_size),
                     cols: 120,
                     rows: 36,
                     scrollback: config.terminal.scrollback_lines,
                     line_height_multiplier: config.terminal.line_height,
-                    padding: Edges::all(px(0.0)),
+                    padding: Edges {
+                        top: px(8.0),
+                        right: px(12.0),
+                        bottom: px(8.0),
+                        left: px(12.0),
+                    },
                     colors: terminal_palette(),
                 };
+                let interrupt_session = io.handle.clone();
                 let terminal = cx.new(|cx| {
                     TerminalView::new(io.writer, io.reader, terminal_config, cx)
                         .with_resize_callback(move |cols, rows| {
@@ -236,6 +242,15 @@ impl PaneView {
                                 pixel_width: 0,
                                 pixel_height: 0,
                             });
+                        })
+                        .with_key_handler(move |event| {
+                            if event.keystroke.modifiers.control
+                                && (event.keystroke.key == "c" || event.keystroke.key == "C")
+                            {
+                                let _ = interrupt_session.interrupt();
+                                return true;
+                            }
+                            false
                         })
                         .with_exit_callback(|_, _| {})
                 });
@@ -327,12 +342,22 @@ impl PaneView {
         )
         .detach();
 
-        cx.subscribe_in(&overlay_query, window, |this, state, event, window, cx| {
-            if matches!(event, InputEvent::Change) {
-                let query = state.read(cx).value().to_string();
-                this.overlay_query_changed(query, window, cx);
-            }
-        })
+        cx.subscribe_in(
+            &overlay_query,
+            window,
+            |this, state, event, window, cx| match event {
+                InputEvent::Change => {
+                    let query = state.read(cx).value().to_string();
+                    this.overlay_query_changed(query, window, cx);
+                }
+                InputEvent::PressEnter { secondary: false } => {
+                    this.accept_picker(&PickerAccept, window, cx);
+                }
+                InputEvent::Blur
+                | InputEvent::Focus
+                | InputEvent::PressEnter { secondary: true } => {}
+            },
+        )
         .detach();
 
         cx.subscribe_in(&block_search, window, |this, state, event, _window, cx| {
@@ -850,7 +875,7 @@ impl PaneView {
                             .rounded_md()
                             .bg(Palette::background())
                             .p_3()
-                            .font_family(self.config.terminal.font_family.clone())
+                            .font_family(self.config.terminal.resolved_font_family().to_owned())
                             .text_size(px(10.5))
                             .text_color(Palette::muted())
                             .child(preview),
@@ -1484,12 +1509,52 @@ impl PaneView {
         cx.notify();
     }
 
+    fn disconnect_managed_ssh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let PaneKind::Ssh { host_id, .. } = &self.snapshot.pane_kind else {
+            return;
+        };
+        let Ok(host_uuid) = uuid::Uuid::parse_str(host_id) else {
+            self.status_message = Some("The managed SSH host identifier is invalid.".to_owned());
+            cx.notify();
+            return;
+        };
+        let receiver = match self
+            .services
+            .ssh
+            .disconnect(nexus_ssh::SshHostId(host_uuid))
+        {
+            Ok(receiver) => receiver,
+            Err(error) => {
+                self.status_message = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        self.status_message = Some("Disconnecting SSH connection…".to_owned());
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let result = receiver.recv_async().await;
+            let _ = this.update_in(cx, |this, _window, cx| {
+                this.status_message = Some(match result {
+                    Ok(Ok(true)) => "SSH connection disconnected.".to_owned(),
+                    Ok(Ok(false)) => "SSH connection was already offline.".to_owned(),
+                    Ok(Err(error)) => error.to_string(),
+                    Err(_) => "SSH service stopped before disconnect completed.".to_owned(),
+                });
+                cx.notify();
+            });
+        });
+        self._tasks.push(task);
+        cx.notify();
+    }
+
     fn render_capture(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .id("terminal-capture-surface")
             .key_context("NexusTerminalCapture")
+            .w_full()
             .flex_1()
             .min_h_0()
+            .overflow_hidden()
             .bg(Palette::background())
             .on_click(cx.listener(|this, _, window, cx| {
                 this.unread_output = false;
@@ -1498,7 +1563,11 @@ impl PaneView {
             .when_some(self.terminal.clone(), |this, terminal| this.child(terminal))
     }
 
-    fn render_inline_capture(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_inline_capture(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let block = self
             .snapshot
             .active_block
@@ -1511,7 +1580,12 @@ impl PaneView {
             .or(self.snapshot.cwd.as_ref())
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "~".to_owned());
-        let font_family: SharedString = self.config.terminal.font_family.clone().into();
+        let font_family: SharedString = self
+            .config
+            .terminal
+            .resolved_font_family()
+            .to_owned()
+            .into();
         let capture_label = if matches!(&self.snapshot.pane_kind, PaneKind::Ssh { .. }) {
             "SSH classic session"
         } else {
@@ -1520,8 +1594,9 @@ impl PaneView {
         div()
             .flex()
             .flex_col()
-            .flex_1()
+            .size_full()
             .min_h_0()
+            .overflow_hidden()
             .bg(Palette::background())
             .child(
                 div()
@@ -1552,18 +1627,36 @@ impl PaneView {
                                     .child(command),
                             ),
                     )
-                    .child(action_button(
-                        "interrupt-inline-capture",
-                        "Interrupt",
-                        cx.listener(|this, _, _, cx| {
-                            if let Some(session) = &this.session
-                                && let Err(error) = session.interrupt()
-                            {
-                                this.status_message = Some(error.to_string());
-                            }
-                            cx.notify();
-                        }),
-                    )),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(action_button(
+                                "interrupt-inline-capture",
+                                "Interrupt",
+                                cx.listener(|this, _, _, cx| {
+                                    if let Some(session) = &this.session
+                                        && let Err(error) = session.interrupt()
+                                    {
+                                        this.status_message = Some(error.to_string());
+                                    }
+                                    cx.notify();
+                                }),
+                            ))
+                            .when(
+                                matches!(&self.snapshot.pane_kind, PaneKind::Ssh { .. }),
+                                |this| {
+                                    this.child(action_button(
+                                        "disconnect-inline-ssh",
+                                        "Disconnect",
+                                        cx.listener(|this, _, window, cx| {
+                                            this.disconnect_managed_ssh(window, cx);
+                                        }),
+                                    ))
+                                },
+                            ),
+                    ),
             )
             .child(self.render_capture(cx))
     }
@@ -1585,7 +1678,12 @@ impl PaneView {
             blocks.drain(..omitted_blocks);
         }
         let startup_lines = self.snapshot.startup_lines.clone();
-        let font_family: SharedString = self.config.terminal.font_family.clone().into();
+        let font_family: SharedString = self
+            .config
+            .terminal
+            .resolved_font_family()
+            .to_owned()
+            .into();
         let cwd = self
             .snapshot
             .cwd
@@ -1603,8 +1701,9 @@ impl PaneView {
         div()
             .flex()
             .flex_col()
-            .flex_1()
+            .size_full()
             .min_h_0()
+            .overflow_hidden()
             .bg(Palette::background())
             .child(
                 div()
@@ -1725,7 +1824,12 @@ impl PaneView {
             .unwrap_or_default();
         let search_open = self.active_search_block == Some(id);
         let focused = self.focused_block == Some(id);
-        let font_family: SharedString = self.config.terminal.font_family.clone().into();
+        let font_family: SharedString = self
+            .config
+            .terminal
+            .resolved_font_family()
+            .to_owned()
+            .into();
 
         div()
             .id(("block", index))
@@ -2035,7 +2139,12 @@ impl PaneView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let force_classic = self.force_classic;
-        let font_family: SharedString = self.config.terminal.font_family.clone().into();
+        let font_family: SharedString = self
+            .config
+            .terminal
+            .resolved_font_family()
+            .to_owned()
+            .into();
         let git = &self.controller.git_context;
         let branch = git.display_branch().unwrap_or("no repository").to_owned();
         let dirty = if git.is_repository() {
@@ -2067,10 +2176,10 @@ impl PaneView {
             .border_t_1()
             .border_color(Palette::border())
             .bg(Palette::background())
-            .px_4()
-            .pt_2()
-            .pb_3()
-            .gap_2()
+            .px_3()
+            .pt_1()
+            .pb_2()
+            .gap_1()
             .child(
                 div()
                     .flex()
@@ -2096,9 +2205,9 @@ impl PaneView {
                             .child(action_button(
                                 "history-incognito",
                                 if self.history_incognito {
-                                    "Incognito on"
+                                    "Private on"
                                 } else {
-                                    "Incognito"
+                                    "Private"
                                 },
                                 cx.listener(|this, _, _, cx| {
                                     this.history_incognito = !this.history_incognito;
@@ -2112,7 +2221,7 @@ impl PaneView {
                             ))
                             .child(action_button(
                                 "classic-mode",
-                                if force_classic { "Return to blocks" } else { "Classic mode" },
+                                if force_classic { "Blocks" } else { "Terminal" },
                                 cx.listener(|this, _, window, cx| {
                                     this.force_classic = !this.force_classic;
                                     this.close_overlay(false, window, cx);
@@ -2131,7 +2240,7 @@ impl PaneView {
                     .border_1()
                     .border_color(Palette::border())
                     .px_3()
-                    .py_2()
+                    .py_1()
                     .child(
                         div()
                             .pt_1()
@@ -2157,38 +2266,13 @@ impl PaneView {
                             }),
                     ),
             )
-            .when(!self.path_decorations.is_empty(), |this| {
-                let buffer = self.composer.read(cx).value().to_string();
-                this.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_1()
-                        .children(self.path_decorations.iter().filter_map(|decoration| {
-                            let token = buffer.get(decoration.range.start..decoration.range.end)?.to_owned();
-                            let (label, color) = path_state_visual(decoration.state);
-                            Some(
-                                div()
-                                    .rounded_md()
-                                    .border_1()
-                                    .border_color(color)
-                                    .px_2()
-                                    .py_1()
-                                    .font_family(font_family.clone())
-                                    .text_size(px(9.5))
-                                    .text_color(color)
-                                    .child(format!("{token} · {label}")),
-                            )
-                        })),
-                )
-            })
             .child(
                 div()
                     .flex()
                     .justify_between()
-                    .text_size(px(10.0))
+                    .text_size(px(9.5))
                     .text_color(Palette::faint())
-                    .child("Ctrl+R history · Ctrl+T files · Ctrl+Space completion · Tab accept")
+                    .child("⌃R history · ⌃T files · ⌃Space complete")
                     .child(
                         self.status_message
                             .clone()
@@ -2201,7 +2285,12 @@ impl PaneView {
         let Some(overlay) = self.overlay.as_ref() else {
             return div().id("empty-overlay");
         };
-        let font_family: SharedString = self.config.terminal.font_family.clone().into();
+        let font_family: SharedString = self
+            .config
+            .terminal
+            .resolved_font_family()
+            .to_owned()
+            .into();
         let rows = overlay
             .picker
             .visible_rows(self.config.ergonomics.completion.max_visible_rows)
@@ -2367,9 +2456,13 @@ impl Render for PaneView {
         let mode = self.effective_mode();
         div()
             .relative()
+            .flex()
+            .flex_col()
             .size_full()
+            .min_h_0()
+            .overflow_hidden()
             .bg(Palette::background())
-            .font_family(self.config.terminal.font_family.clone())
+            .font_family(self.config.terminal.resolved_font_family().to_owned())
             .text_color(Palette::foreground())
             .when(
                 matches!(
@@ -2380,7 +2473,7 @@ impl Render for PaneView {
                 |this| this.child(self.render_capture(cx)),
             )
             .when(matches!(mode, InteractionMode::InlinePassthrough), |this| {
-                this.child(self.render_inline_capture(cx))
+                this.child(self.render_inline_capture(window, cx))
             })
             .when(matches!(mode, InteractionMode::NativePrompt), |this| {
                 this.child(self.render_timeline(window, cx))

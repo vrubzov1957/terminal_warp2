@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.1 — current-3/current-4 runtime correction (2026-07-29)
+
+- Fixed full-height pane ownership so the native composer is pinned to the bottom of the window.
+- Compacted the composer and reduced its editor height while retaining multiline input.
+- Replaced the unreliable `SF Mono` default with validated `Menlo` and added terminal padding.
+- Fixed Enter acceptance in history/completion/file overlays.
+- Moved OpenSSH control and askpass sockets to short private `/tmp` paths with explicit length validation.
+- Reduced OpenSSH master readiness process churn and added visible Disconnect actions in both the SSH Manager and active managed-SSH capture header.
+- Made Ctrl+C delivery explicit in terminal capture without prematurely completing nested SSH blocks.
+- Set `EscapeChar=none` for Nexus-managed SSH channels so disconnect is an explicit application action.
+
 ## 0.3.0 — corrective UI/SSH reliability pass (2026-07-29)
 
 - Moved the SSH Manager to the right and converted the timeline to Warp-like block cards.

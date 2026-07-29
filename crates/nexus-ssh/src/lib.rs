@@ -2,6 +2,7 @@ mod askpass;
 mod config_import;
 mod model;
 mod openssh;
+mod runtime;
 mod service;
 mod sftp;
 mod store;

@@ -309,6 +309,51 @@ impl WorkspaceView {
         self._tasks.push(task);
     }
 
+    fn disconnect_ssh_host(
+        &mut self,
+        host_id: SshHostId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ssh_status.insert(host_id, ConnectionStatus::Closing);
+        self.ssh_status_detail.remove(&host_id);
+        let receiver = match self.services.ssh.disconnect(host_id) {
+            Ok(receiver) => receiver,
+            Err(error) => {
+                self.ssh_status.insert(host_id, ConnectionStatus::Failed);
+                self.ssh_status_detail.insert(host_id, error.to_string());
+                self.settings_notice = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let result = receiver.recv_async().await;
+            let _ = this.update_in(cx, |this, _window, cx| {
+                match result {
+                    Ok(Ok(_)) => {
+                        this.ssh_status.insert(host_id, ConnectionStatus::Offline);
+                        this.ssh_status_detail.remove(&host_id);
+                    }
+                    Ok(Err(error)) => {
+                        let detail = error.to_string();
+                        this.ssh_status.insert(host_id, ConnectionStatus::Failed);
+                        this.ssh_status_detail.insert(host_id, detail.clone());
+                        this.settings_notice = Some(detail);
+                    }
+                    Err(_) => {
+                        let detail = "SSH service stopped before disconnect completed".to_owned();
+                        this.ssh_status.insert(host_id, ConnectionStatus::Failed);
+                        this.ssh_status_detail.insert(host_id, detail.clone());
+                        this.settings_notice = Some(detail);
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self._tasks.push(task);
+    }
+
     fn save_ssh_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let label = self.ssh_label.read(cx).value().trim().to_owned();
         let hostname = self.ssh_hostname.read(cx).value().trim().to_owned();
@@ -1244,6 +1289,13 @@ impl WorkspaceView {
                                                     this.browse_remote_home(host_id, window, cx);
                                                 }),
                                             ))
+                                            .child(sidebar_button(
+                                                ("disconnect-ssh-host", index),
+                                                "Disconnect",
+                                                cx.listener(move |this, _, window, cx| {
+                                                    this.disconnect_ssh_host(host_id, window, cx);
+                                                }),
+                                            ))
                                         }),
                                 )
                         }))
@@ -2078,7 +2130,17 @@ impl Render for WorkspaceView {
                         .flex_1()
                         .min_h_0()
                         .when_some(active_pane, |this, pane| {
-                            this.child(div().flex_1().min_w_0().min_h_0().child(pane))
+                            this.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .h_full()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .overflow_hidden()
+                                    .child(pane),
+                            )
                         })
                         .when(self.ssh_panel_open, |this| {
                             this.child(self.render_ssh_panel(cx))
@@ -2165,7 +2227,7 @@ fn theme_preview() -> impl IntoElement {
                 .absolute()
                 .left(px(12.0))
                 .top(px(13.0))
-                .font_family("SF Mono")
+                .font_family("Menlo")
                 .text_size(px(8.5))
                 .text_color(Palette::success())
                 .child("❯ cargo run"),

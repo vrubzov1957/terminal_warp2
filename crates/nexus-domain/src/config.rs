@@ -99,13 +99,28 @@ pub struct TerminalConfig {
 impl Default for TerminalConfig {
     fn default() -> Self {
         Self {
-            font_family: "SF Mono".to_owned(),
+            font_family: "Menlo".to_owned(),
             font_size: 14.0,
             line_height: 1.22,
             scrollback_lines: 100_000,
             cursor_blink: true,
             cursor_style: CursorStyle::Beam,
             term: "xterm-256color".to_owned(),
+        }
+    }
+}
+
+impl TerminalConfig {
+    /// Resolve a stable macOS monospace default. `SF Mono` is not guaranteed
+    /// to be available to third-party applications and can silently fall back
+    /// to a proportional face in the renderer.
+    #[must_use]
+    pub fn resolved_font_family(&self) -> &str {
+        let configured = self.font_family.trim();
+        if configured.is_empty() || configured.eq_ignore_ascii_case("SF Mono") {
+            "Menlo"
+        } else {
+            configured
         }
     }
 }
@@ -470,6 +485,15 @@ impl AppConfig {
             return Err(ConfigError::Validation(
                 "terminal.font_size must be a positive finite number".to_owned(),
             ));
+        }
+        if self.terminal.font_family.trim().is_empty()
+            || self
+                .terminal
+                .font_family
+                .trim()
+                .eq_ignore_ascii_case("SF Mono")
+        {
+            self.terminal.font_family = "Menlo".to_owned();
         }
         self.terminal.font_size = self.terminal.font_size.clamp(8.0, 72.0);
         self.terminal.line_height = self.terminal.line_height.clamp(0.9, 2.5);

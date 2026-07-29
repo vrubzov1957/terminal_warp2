@@ -1,4 +1,7 @@
-use crate::model::{AuthPrompt, AuthPromptKind, PasswordReference, PromptId, SshEvent, SshHostId};
+use crate::{
+    model::{AuthPrompt, AuthPromptKind, PasswordReference, PromptId, SshEvent, SshHostId},
+    runtime::{private_tempdir, validate_unix_socket_path},
+};
 use flume::Sender;
 use keyring::Entry;
 use parking_lot::Mutex;
@@ -60,12 +63,9 @@ impl AskpassBroker {
         {
             use std::os::unix::net::UnixListener;
 
-            let directory = Arc::new(
-                tempfile::Builder::new()
-                    .prefix("nexus-askpass-")
-                    .tempdir()?,
-            );
-            let socket_path = directory.path().join("askpass.sock");
+            let directory = Arc::new(private_tempdir("nxa-")?);
+            let socket_path = directory.path().join("a.sock");
+            validate_unix_socket_path(&socket_path)?;
             let listener = UnixListener::bind(&socket_path)?;
             listener.set_nonblocking(false)?;
             let pending_for_thread = Arc::clone(&prompt_router);

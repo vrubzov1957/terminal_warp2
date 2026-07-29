@@ -324,7 +324,7 @@ fn run_worker(
                 let _ = reply.send(result);
             }
             ServiceCommand::OpenTerminal(id, reply) => {
-                let result: anyhow::Result<SshTerminalSpec> = (|| {
+                let result = (|| {
                     let host = store
                         .as_ref()
                         .ok_or_else(|| anyhow::anyhow!("SSH host database is unavailable"))?

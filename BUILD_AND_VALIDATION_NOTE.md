@@ -30,3 +30,8 @@ On macOS, then run the manual SSH/PTY compatibility checks documented in `docs/P
 ## Corrective pass from `archive_v1.zip`
 
 The 2026-07-29 corrective pass additionally applied the UI, submit-pipeline, worker-isolation and SSH reliability changes documented in `docs/IMPLEMENTATION_AUDIT_2026-07-29.md`. Dependency-free static validation passed after the changes. The environment still does not provide Rust/Cargo or a macOS runtime, so the build/runtime statements above remain release gates rather than completed claims.
+
+
+## current-3/current-4 correction
+
+The follow-up pass is documented in `docs/FIX_CURRENT_3_4_2026-07-29.md`. Static source/TOML/shell/archive checks were executed in the packaging environment. Rust compilation and macOS GPUI/OpenSSH execution still require the release-gate commands above because the packaging environment has no Rust toolchain or macOS runtime.

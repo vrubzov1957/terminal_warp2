@@ -113,7 +113,11 @@ impl BlockRecord {
 
     pub fn complete(&mut self, exit_code: Option<i32>, cwd_after: Option<PathBuf>) {
         let completed = OffsetDateTime::now_utc();
-        self.status = BlockStatus::Completed;
+        self.status = if self.flags.interrupted && exit_code.is_some_and(|code| code != 0) {
+            BlockStatus::Interrupted
+        } else {
+            BlockStatus::Completed
+        };
         self.exit_code = exit_code;
         self.signal = exit_code.and_then(|code| (code > 128).then_some(code - 128));
         self.cwd_after = cwd_after;
@@ -129,14 +133,8 @@ impl BlockRecord {
         self.flags.metadata_unreliable = true;
     }
 
-    pub fn interrupt(&mut self) {
-        self.status = BlockStatus::Interrupted;
+    pub fn mark_interrupt_requested(&mut self) {
         self.flags.interrupted = true;
-        self.completed_at = Some(OffsetDateTime::now_utc());
-        let started = self.started_at.unwrap_or(self.created_at);
-        self.duration_ms = self
-            .completed_at
-            .and_then(|completed| (completed - started).whole_milliseconds().try_into().ok());
     }
 
     #[must_use]

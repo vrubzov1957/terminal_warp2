@@ -160,7 +160,7 @@ impl SessionHandle {
     }
 
     pub fn interrupt(&self) -> io::Result<()> {
-        let _ = self.inner.core_tx.try_send(CoreCommand::InterruptActive);
+        let _ = self.inner.core_tx.try_send(CoreCommand::InterruptRequested);
         self.write_raw(vec![0x03])
     }
 
@@ -366,7 +366,7 @@ enum CoreCommand {
         command: PreparedCommand,
         ack: flume::Sender<SubmitAcknowledgement>,
     },
-    InterruptActive,
+    InterruptRequested,
     ClearVisualHistory,
     RemoveBlock(BlockId),
     AcknowledgeClipboard(u64),
@@ -586,9 +586,9 @@ fn spawn_projection_worker(
                             publish_latest(&snapshot_tx, &snapshot_drain, engine.snapshot());
                             snapshot_dirty = false;
                         }
-                        WorkerMessage::Command(Ok(CoreCommand::InterruptActive)) => {
+                        WorkerMessage::Command(Ok(CoreCommand::InterruptRequested)) => {
                             pending_unconfirmed = None;
-                            engine.interrupt_active();
+                            engine.note_interrupt_requested();
                             publish_latest(&snapshot_tx, &snapshot_drain, engine.snapshot());
                             snapshot_dirty = false;
                         }

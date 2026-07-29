@@ -4,6 +4,7 @@ use crate::{
         ConnectionId, ConnectionKey, ConnectionStatus, ForwardKind, ForwardSpec, HostKeyPolicy,
         OpenSshCapabilities, PasswordReference, RemoteMode, SshEvent, SshHost, SshTerminalSpec,
     },
+    runtime::{private_tempdir, validate_unix_socket_path},
 };
 use nexus_domain::{PaneKind, RemoteInteractionMode, SshConfig};
 use parking_lot::Mutex;
@@ -46,6 +47,8 @@ impl MasterConnection {
             OsString::from("BatchMode=yes"),
             OsString::from("-o"),
             OsString::from("RequestTTY=force"),
+            OsString::from("-o"),
+            OsString::from("EscapeChar=none"),
         ];
         args.extend(control_client_args(&self.socket_path, &self.host));
         args.push(OsString::from(self.host.target()));
@@ -124,14 +127,7 @@ impl ConnectionBroker {
         if !capabilities.control_master {
             anyhow::bail!("the installed OpenSSH client does not support ControlMaster")
         }
-        let socket_directory = tempfile::Builder::new()
-            .prefix("nexus-ssh-control-")
-            .tempdir()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(socket_directory.path(), fs::Permissions::from_mode(0o700))?;
-        }
+        let socket_directory = private_tempdir("nxs-")?;
         Ok(Self {
             config,
             capabilities,
@@ -162,6 +158,7 @@ impl ConnectionBroker {
 
         let connection_id = ConnectionId::new();
         let socket_path = self.socket_directory.path().join(control_socket_name(&key));
+        validate_unix_socket_path(&socket_path)?;
         let _ = fs::remove_file(&socket_path);
         let askpass = AskpassBroker::start(
             host.id,
@@ -195,7 +192,10 @@ impl ConnectionBroker {
         }
         let deadline = Instant::now() + Duration::from_millis(self.config.connect_timeout_ms);
         loop {
-            if self.check_socket(&socket_path, &host) {
+            // Avoid spawning `ssh -O check` repeatedly before OpenSSH has even
+            // created the control socket. This also makes connection startup
+            // noticeably less process-heavy on macOS.
+            if socket_path.exists() && self.check_socket(&socket_path, &host) {
                 break;
             }
             if let Some(status) = child.try_wait()? {
@@ -222,7 +222,7 @@ impl ConnectionBroker {
                     }
                 )
             }
-            thread::sleep(Duration::from_millis(80));
+            thread::sleep(Duration::from_millis(25));
         }
         let connection = Arc::new(MasterConnection {
             id: connection_id,

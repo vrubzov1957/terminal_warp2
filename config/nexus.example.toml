@@ -8,7 +8,7 @@ integration_mode = "session_wrapper"
 integration_timeout_ms = 1500
 
 [terminal]
-font_family = "SF Mono"
+font_family = "Menlo"
 font_size = 14.0
 line_height = 1.22
 scrollback_lines = 100000
