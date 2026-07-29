@@ -104,16 +104,25 @@ impl SshService {
         let cancellations = Arc::new(Mutex::new(HashMap::new()));
         let worker_router = Arc::clone(&prompt_router);
         let worker_cancellations = Arc::clone(&cancellations);
+        let panic_event_tx = event_tx.clone();
         thread::Builder::new()
             .name("nexus-ssh-service".to_owned())
             .spawn(move || {
-                run_worker(
-                    config,
-                    command_rx,
-                    event_tx,
-                    worker_router,
-                    worker_cancellations,
-                );
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_worker(
+                        config,
+                        command_rx,
+                        event_tx,
+                        worker_router,
+                        worker_cancellations,
+                    );
+                }));
+                if result.is_err() {
+                    let _ = panic_event_tx.try_send(SshEvent::Warning(
+                        "SSH service worker panicked; active SSH operations were isolated"
+                            .to_owned(),
+                    ));
+                }
             })
             .expect("spawn SSH service worker");
         Self {
@@ -315,7 +324,7 @@ fn run_worker(
                 let _ = reply.send(result);
             }
             ServiceCommand::OpenTerminal(id, reply) => {
-                let result = (|| {
+                let result: anyhow::Result<SshTerminalSpec> = (|| {
                     let host = store
                         .as_ref()
                         .ok_or_else(|| anyhow::anyhow!("SSH host database is unavailable"))?
@@ -330,6 +339,14 @@ fn run_worker(
                     }
                     Ok(connection.terminal_spec())
                 })();
+                if let Err(error) = &result {
+                    let _ = event_tx.try_send(SshEvent::ConnectionStatus {
+                        host_id: id,
+                        connection_id: None,
+                        status: crate::model::ConnectionStatus::Failed,
+                        detail: Some(error.to_string()),
+                    });
+                }
                 let _ = reply.send(result);
             }
             ServiceCommand::Disconnect(id, reply) => {

@@ -64,7 +64,10 @@ impl SftpClient {
     pub fn connect(connection: &MasterConnection) -> anyhow::Result<Self> {
         let mut command = Command::new(&connection.terminal_spec().executable);
         command
-            .args(control_client_args(&connection.socket_path))
+            .args(control_client_args(
+                &connection.socket_path,
+                &connection.host,
+            ))
             .args(["-o", "BatchMode=yes", "-o", "NumberOfPasswordPrompts=0"])
             .arg("-s")
             .arg(connection.host.target())

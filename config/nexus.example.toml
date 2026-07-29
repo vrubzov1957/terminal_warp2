@@ -32,6 +32,7 @@ show_duration = true
 max_live_lines = 20000
 max_materialized_blocks = 50
 max_materialized_lines_per_block = 500
+submit_confirmation_timeout_ms = 2000
 
 [security]
 osc52 = "ask"

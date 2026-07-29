@@ -1,6 +1,6 @@
 //! Deterministic PTY/VT fixtures shared by unit tests, benchmarks and manual QA.
 
-use nexus_domain::{CommandSource, PaneId, ProjectionSnapshot, SessionId};
+use nexus_domain::{PaneId, ProjectionSnapshot, SessionId};
 use nexus_terminal::ProjectionEngine;
 
 pub const OSC_ST: &str = "\x1b\\";
@@ -39,13 +39,14 @@ pub fn project(bytes: &[u8]) -> ProjectionSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nexus_domain::{BlockStatus, InteractionMode};
+    use nexus_domain::{BlockStatus, CommandSource, InteractionMode, PreparedCommand};
 
     #[test]
     fn semantic_fixture_closes_block() {
         let mut engine = ProjectionEngine::with_defaults(SessionId::new(), PaneId::new(), 20_000);
         engine.advance(format!("\x1b]133;A{OSC_ST}\x1b]133;B{OSC_ST}").as_bytes());
-        engine.submit_command("printf ok".to_owned(), CommandSource::Typed);
+        engine
+            .submit_command(&PreparedCommand::prepare("printf ok", CommandSource::Typed).unwrap());
         engine.advance(format!("\x1b]133;C{OSC_ST}ok\r\n\x1b]133;D;0{OSC_ST}").as_bytes());
         let snapshot = engine.snapshot();
         assert_eq!(snapshot.blocks.len(), 1);
@@ -56,7 +57,7 @@ mod tests {
     #[test]
     fn alternate_screen_returns_to_prompt_projection() {
         let mut engine = ProjectionEngine::with_defaults(SessionId::new(), PaneId::new(), 20_000);
-        engine.submit_command("htop".to_owned(), CommandSource::Typed);
+        engine.submit_command(&PreparedCommand::prepare("htop", CommandSource::Typed).unwrap());
         engine.advance(&alternate_screen_fixture());
         let snapshot = engine.snapshot();
         assert_ne!(

@@ -181,6 +181,7 @@ pub struct BlockUiConfig {
     pub max_live_lines: usize,
     pub max_materialized_blocks: usize,
     pub max_materialized_lines_per_block: usize,
+    pub submit_confirmation_timeout_ms: u64,
 }
 
 impl Default for BlockUiConfig {
@@ -192,6 +193,7 @@ impl Default for BlockUiConfig {
             max_live_lines: 20_000,
             max_materialized_blocks: 50,
             max_materialized_lines_per_block: 500,
+            submit_confirmation_timeout_ms: 2_000,
         }
     }
 }
@@ -482,6 +484,10 @@ impl AppConfig {
             .blocks
             .max_materialized_lines_per_block
             .clamp(100, 5_000);
+        self.blocks.submit_confirmation_timeout_ms = self
+            .blocks
+            .submit_confirmation_timeout_ms
+            .clamp(100, 30_000);
         self.ergonomics.autosuggestions.max_buffer_bytes = self
             .ergonomics
             .autosuggestions

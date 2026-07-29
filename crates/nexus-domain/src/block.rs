@@ -30,6 +30,7 @@ pub enum BlockStatus {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BlockFlags {
     pub metadata_unreliable: bool,
     pub output_truncated_before: bool,
@@ -39,6 +40,7 @@ pub struct BlockFlags {
     pub interrupted: bool,
     pub remote_context: bool,
     pub removed_from_timeline: bool,
+    pub desynchronized: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -62,6 +64,8 @@ pub struct BlockRecord {
     pub flags: BlockFlags,
     pub collapsed: bool,
     pub visual_epoch: u64,
+    #[serde(default)]
+    pub diagnostics: Vec<String>,
 }
 
 impl BlockRecord {
@@ -94,6 +98,7 @@ impl BlockRecord {
             flags: BlockFlags::default(),
             collapsed: false,
             visual_epoch,
+            diagnostics: Vec::new(),
         }
     }
 
@@ -110,6 +115,7 @@ impl BlockRecord {
         let completed = OffsetDateTime::now_utc();
         self.status = BlockStatus::Completed;
         self.exit_code = exit_code;
+        self.signal = exit_code.and_then(|code| (code > 128).then_some(code - 128));
         self.cwd_after = cwd_after;
         self.completed_at = Some(completed);
         let started = self.started_at.unwrap_or(self.created_at);

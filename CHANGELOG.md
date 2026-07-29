@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.0 — corrective UI/SSH reliability pass (2026-07-29)
+
+- Moved the SSH Manager to the right and converted the timeline to Warp-like block cards.
+- Structured startup output and applied the configured monospace font across terminal content.
+- Added click-to-refocus for interactive/SSH capture while preserving bounded PTY queues.
+- Added typed `PreparedCommand` validation, warnings, block diagnostics, signal/desync metadata, and a configurable submit watchdog.
+- Enabled unwind-based release panic isolation and added pane-local projection/SSH worker crash events.
+- Hardened the OpenSSH master/client path, immediate bounded stderr draining, executable discovery, non-default port propagation, and per-host failure diagnostics.
+
 ## 0.3.0 — source implementation
 
 - Completed the bounded PTY/session control architecture and command-submit watchdog.

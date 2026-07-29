@@ -5,7 +5,7 @@ use crate::{
 };
 use gpui::{
     AnyElement, ClipboardItem, Context, Edges, Entity, EntityInputHandler, IntoElement, Render,
-    Task, Window, div, prelude::*, px,
+    SharedString, Task, Window, div, prelude::*, px,
 };
 use gpui_component::input::{Input, InputEvent, InputState, Position};
 use gpui_component::scroll::ScrollableElement;
@@ -515,7 +515,13 @@ impl PaneView {
         if matches!(mode, InteractionMode::NativePrompt) {
             self.composer
                 .update(cx, |input, cx| input.focus(window, cx));
-        } else if let Some(terminal) = &self.terminal {
+        } else {
+            self.focus_terminal(window, cx);
+        }
+    }
+
+    fn focus_terminal(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(terminal) = &self.terminal {
             terminal.read(cx).focus_handle().focus(window);
         }
     }
@@ -844,7 +850,7 @@ impl PaneView {
                             .rounded_md()
                             .bg(Palette::background())
                             .p_3()
-                            .font_family("SF Mono")
+                            .font_family(self.config.terminal.font_family.clone())
                             .text_size(px(10.5))
                             .text_color(Palette::muted())
                             .child(preview),
@@ -885,6 +891,11 @@ impl PaneView {
                 self.status_message = Some("PTY output stream closed".to_owned());
             }
             SessionEvent::Warning(message) | SessionEvent::Fatal(message) => {
+                self.status_message = Some(message);
+            }
+            SessionEvent::PaneCrashed(message) => {
+                self.snapshot.status = SessionStatus::Failed;
+                self.force_classic = true;
                 self.status_message = Some(message);
             }
         }
@@ -1473,11 +1484,17 @@ impl PaneView {
         cx.notify();
     }
 
-    fn render_capture(&self) -> impl IntoElement {
+    fn render_capture(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .id("terminal-capture-surface")
+            .key_context("NexusTerminalCapture")
             .flex_1()
             .min_h_0()
             .bg(Palette::background())
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.unread_output = false;
+                this.focus_terminal(window, cx);
+            }))
             .when_some(self.terminal.clone(), |this, terminal| this.child(terminal))
     }
 
@@ -1494,6 +1511,12 @@ impl PaneView {
             .or(self.snapshot.cwd.as_ref())
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "~".to_owned());
+        let font_family: SharedString = self.config.terminal.font_family.clone().into();
+        let capture_label = if matches!(&self.snapshot.pane_kind, PaneKind::Ssh { .. }) {
+            "SSH classic session"
+        } else {
+            "interactive capture"
+        };
         div()
             .flex()
             .flex_col()
@@ -1519,11 +1542,11 @@ impl PaneView {
                                 div()
                                     .text_size(px(10.0))
                                     .text_color(Palette::muted())
-                                    .child(format!("{cwd} · interactive capture")),
+                                    .child(format!("{cwd} · {capture_label}")),
                             )
                             .child(
                                 div()
-                                    .font_family("SF Mono")
+                                    .font_family(font_family)
                                     .text_size(px(12.5))
                                     .text_color(Palette::success())
                                     .child(command),
@@ -1542,7 +1565,7 @@ impl PaneView {
                         }),
                     )),
             )
-            .child(self.render_capture())
+            .child(self.render_capture(cx))
     }
 
     fn render_timeline(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1562,6 +1585,7 @@ impl PaneView {
             blocks.drain(..omitted_blocks);
         }
         let startup_lines = self.snapshot.startup_lines.clone();
+        let font_family: SharedString = self.config.terminal.font_family.clone().into();
         let cwd = self
             .snapshot
             .cwd
@@ -1600,9 +1624,36 @@ impl PaneView {
                                 )),
                         )
                     })
-                    .children(startup_lines.iter().enumerate().map(|(index, line)| {
-                        render_output_line(("startup-line", index), line, Palette::muted(), None)
-                    }))
+                    .when(!startup_lines.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .mx_3()
+                                .mt_3()
+                                .rounded_lg()
+                                .border_1()
+                                .border_color(Palette::border())
+                                .bg(Palette::surface_muted())
+                                .px_3()
+                                .pt_2()
+                                .pb_3()
+                                .child(
+                                    div()
+                                        .mb_2()
+                                        .text_size(px(9.5))
+                                        .text_color(Palette::faint())
+                                        .child("Shell startup"),
+                                )
+                                .children(startup_lines.iter().enumerate().map(|(index, line)| {
+                                    render_output_line(
+                                        ("startup-line", index),
+                                        line,
+                                        Palette::muted(),
+                                        None,
+                                        font_family.clone(),
+                                    )
+                                })),
+                        )
+                    })
                     .children(rendered_blocks),
             )
             .child(self.render_composer(cwd, window, cx))
@@ -1650,6 +1701,11 @@ impl PaneView {
             BlockStatus::Interrupted => "interrupted".to_owned(),
             BlockStatus::FailedToSubmit => "submit failed".to_owned(),
         };
+        let status_text = if block.flags.desynchronized {
+            format!("{status_text} · integration desynchronized")
+        } else {
+            status_text
+        };
         let duration = block
             .duration_ms
             .map(format_duration)
@@ -1669,22 +1725,26 @@ impl PaneView {
             .unwrap_or_default();
         let search_open = self.active_search_block == Some(id);
         let focused = self.focused_block == Some(id);
+        let font_family: SharedString = self.config.terminal.font_family.clone().into();
 
         div()
             .id(("block", index))
             .relative()
             .flex()
             .flex_col()
-            .border_b_1()
+            .mx_3()
+            .mt_3()
+            .rounded_lg()
+            .border_1()
             .border_color(if focused {
-                Palette::accent_soft()
+                Palette::accent()
             } else {
                 Palette::border()
             })
             .bg(if focused {
                 Palette::block_tint()
             } else {
-                Palette::background()
+                Palette::surface_muted()
             })
             .when(block.flags.used_alternate_screen && !focused, |this| {
                 this.bg(Palette::surface_muted())
@@ -1722,7 +1782,7 @@ impl PaneView {
                                     .items_center()
                                     .gap_2()
                                     .text_size(px(13.5))
-                                    .font_family("SF Mono")
+                                    .font_family(font_family.clone())
                                     .text_color(Palette::foreground())
                                     .child(div().text_color(Palette::success()).child(command))
                                     .child(div().size(px(6.0)).rounded_full().bg(status_color)),
@@ -1876,6 +1936,20 @@ impl PaneView {
                             }),
                     ),
             )
+            .when(!block.diagnostics.is_empty(), |this| {
+                this.child(
+                    div()
+                        .mx_4()
+                        .mb_2()
+                        .rounded_md()
+                        .bg(Palette::surface())
+                        .px_2()
+                        .py_1()
+                        .text_size(px(9.5))
+                        .text_color(Palette::warning())
+                        .child(block.diagnostics.join(" · ")),
+                )
+            })
             .when(search_open, |this| {
                 this.child(
                     div()
@@ -1918,6 +1992,7 @@ impl PaneView {
                                         line,
                                         Palette::muted(),
                                         (!search_query.is_empty()).then_some(search_query.as_str()),
+                                        font_family.clone(),
                                     )
                                 }),
                         )
@@ -1960,6 +2035,7 @@ impl PaneView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let force_classic = self.force_classic;
+        let font_family: SharedString = self.config.terminal.font_family.clone().into();
         let git = &self.controller.git_context;
         let branch = git.display_branch().unwrap_or("no repository").to_owned();
         let dirty = if git.is_repository() {
@@ -2061,7 +2137,7 @@ impl PaneView {
                             .pt_1()
                             .pr_2()
                             .text_color(Palette::accent())
-                            .font_family("SF Mono")
+                            .font_family(font_family.clone())
                             .child("❯"),
                     )
                     .child(
@@ -2073,7 +2149,7 @@ impl PaneView {
                                         .absolute()
                                         .max_w(px(360.0))
                                         .overflow_hidden()
-                                        .font_family("SF Mono")
+                                        .font_family(font_family.clone())
                                         .text_size(px(11.5))
                                         .text_color(Palette::faint())
                                         .child(ghost),
@@ -2098,7 +2174,7 @@ impl PaneView {
                                     .border_color(color)
                                     .px_2()
                                     .py_1()
-                                    .font_family("SF Mono")
+                                    .font_family(font_family.clone())
                                     .text_size(px(9.5))
                                     .text_color(color)
                                     .child(format!("{token} · {label}")),
@@ -2125,6 +2201,7 @@ impl PaneView {
         let Some(overlay) = self.overlay.as_ref() else {
             return div().id("empty-overlay");
         };
+        let font_family: SharedString = self.config.terminal.font_family.clone().into();
         let rows = overlay
             .picker
             .visible_rows(self.config.ergonomics.completion.max_visible_rows)
@@ -2241,7 +2318,7 @@ impl PaneView {
                                     .min_w_0()
                                     .child(
                                         div()
-                                            .font_family("SF Mono")
+                                            .font_family(font_family.clone())
                                             .text_size(px(11.5))
                                             .text_color(Palette::foreground())
                                             .child(row.item.primary.clone()),
@@ -2292,6 +2369,7 @@ impl Render for PaneView {
             .relative()
             .size_full()
             .bg(Palette::background())
+            .font_family(self.config.terminal.font_family.clone())
             .text_color(Palette::foreground())
             .when(
                 matches!(
@@ -2299,7 +2377,7 @@ impl Render for PaneView {
                     InteractionMode::ClassicTerminalFallback
                         | InteractionMode::AlternateScreenCapture
                 ),
-                |this| this.child(self.render_capture()),
+                |this| this.child(self.render_capture(cx)),
             )
             .when(matches!(mode, InteractionMode::InlinePassthrough), |this| {
                 this.child(self.render_inline_capture(cx))
@@ -2561,6 +2639,7 @@ fn render_output_line(
     line: &StyledLine,
     fallback: gpui::Rgba,
     search: Option<&str>,
+    font_family: SharedString,
 ) -> impl IntoElement {
     let plain = line.plain_text();
     let matched = search.is_some_and(|query| {
@@ -2570,7 +2649,7 @@ fn render_output_line(
         .id(id)
         .flex()
         .min_h(px(19.0))
-        .font_family("SF Mono")
+        .font_family(font_family)
         .text_size(px(12.0))
         .when(matched, |this| this.bg(Palette::accent_soft()))
         .children(line.runs.iter().map(|run| {

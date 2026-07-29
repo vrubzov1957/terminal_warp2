@@ -53,10 +53,12 @@ pub struct WorkspaceView {
     ssh_panel_open: bool,
     ssh_hosts: Vec<SshHost>,
     ssh_status: HashMap<SshHostId, ConnectionStatus>,
+    ssh_status_detail: HashMap<SshHostId, String>,
     ssh_filter: Entity<InputState>,
     ssh_form_open: bool,
     ssh_label: Entity<InputState>,
     ssh_hostname: Entity<InputState>,
+    ssh_port: Entity<InputState>,
     ssh_username: Entity<InputState>,
     ssh_auth_prompt: Option<AuthPrompt>,
     ssh_auth_response: Entity<InputState>,
@@ -108,6 +110,7 @@ impl WorkspaceView {
         let ssh_label = cx.new(|cx| InputState::new(window, cx).placeholder("Production API"));
         let ssh_hostname =
             cx.new(|cx| InputState::new(window, cx).placeholder("server.example.com"));
+        let ssh_port = cx.new(|cx| InputState::new(window, cx).placeholder("22"));
         let ssh_username = cx.new(|cx| InputState::new(window, cx).placeholder("deploy"));
         let ssh_auth_response = cx.new(|cx| {
             InputState::new(window, cx)
@@ -136,10 +139,12 @@ impl WorkspaceView {
             ssh_panel_open: false,
             ssh_hosts: Vec::new(),
             ssh_status: HashMap::new(),
+            ssh_status_detail: HashMap::new(),
             ssh_filter,
             ssh_form_open: false,
             ssh_label,
             ssh_hostname,
+            ssh_port,
             ssh_username,
             ssh_auth_prompt: None,
             ssh_auth_response,
@@ -237,6 +242,8 @@ impl WorkspaceView {
         self.active_tab = self.tabs.len().saturating_sub(1);
         self.screen = WorkspaceScreen::Terminal;
         self.ssh_connecting = None;
+        self.ssh_status.insert(host_id, ConnectionStatus::Connected);
+        self.ssh_status_detail.remove(&host_id);
         self.focus_active(window, cx);
         cx.notify();
     }
@@ -265,27 +272,39 @@ impl WorkspaceView {
         self.ssh_connecting = Some(host_id);
         self.ssh_status
             .insert(host_id, ConnectionStatus::Authenticating);
+        self.ssh_status_detail.remove(&host_id);
         let receiver = match self.services.ssh.open_terminal(host_id) {
             Ok(receiver) => receiver,
             Err(error) => {
                 self.ssh_connecting = None;
+                self.ssh_status.insert(host_id, ConnectionStatus::Failed);
+                self.ssh_status_detail.insert(host_id, error.to_string());
                 self.settings_notice = Some(error.to_string());
                 cx.notify();
                 return;
             }
         };
         let task = cx.spawn_in(window, async move |this, cx| {
-            if let Ok(result) = receiver.recv_async().await {
-                let _ = this.update_in(cx, |this, window, cx| match result {
-                    Ok(spec) => this.create_ssh_tab(host_id, spec, window, cx),
-                    Err(error) => {
-                        this.ssh_connecting = None;
-                        this.ssh_status.insert(host_id, ConnectionStatus::Failed);
-                        this.settings_notice = Some(error.to_string());
-                        cx.notify();
-                    }
-                });
-            }
+            let result = receiver.recv_async().await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(Ok(spec)) => this.create_ssh_tab(host_id, spec, window, cx),
+                Ok(Err(error)) => {
+                    let detail = error.to_string();
+                    this.ssh_connecting = None;
+                    this.ssh_status.insert(host_id, ConnectionStatus::Failed);
+                    this.ssh_status_detail.insert(host_id, detail.clone());
+                    this.settings_notice = Some(detail);
+                    cx.notify();
+                }
+                Err(_) => {
+                    let detail = "SSH service stopped before returning a connection".to_owned();
+                    this.ssh_connecting = None;
+                    this.ssh_status.insert(host_id, ConnectionStatus::Failed);
+                    this.ssh_status_detail.insert(host_id, detail.clone());
+                    this.settings_notice = Some(detail);
+                    cx.notify();
+                }
+            });
         });
         self._tasks.push(task);
     }
@@ -294,11 +313,25 @@ impl WorkspaceView {
         let label = self.ssh_label.read(cx).value().trim().to_owned();
         let hostname = self.ssh_hostname.read(cx).value().trim().to_owned();
         let username = self.ssh_username.read(cx).value().trim().to_owned();
+        let port_text = self.ssh_port.read(cx).value().trim().to_owned();
+        let port = if port_text.is_empty() {
+            22
+        } else {
+            match port_text.parse::<u16>() {
+                Ok(port) if port != 0 => port,
+                _ => {
+                    self.settings_notice =
+                        Some("SSH port must be an integer from 1 to 65535.".to_owned());
+                    cx.notify();
+                    return;
+                }
+            }
+        };
         let draft = SshHostDraft {
             label,
             hostname,
             username,
-            port: 22,
+            port,
             ..SshHostDraft::default()
         };
         let receiver = match self.services.ssh.save_host(draft) {
@@ -320,6 +353,7 @@ impl WorkspaceView {
                             .sort_by(|left, right| left.label.cmp(&right.label));
                         clear_input(&this.ssh_label, window, cx);
                         clear_input(&this.ssh_hostname, window, cx);
+                        clear_input(&this.ssh_port, window, cx);
                         clear_input(&this.ssh_username, window, cx);
                         this.settings_notice = Some("SSH host saved locally.".to_owned());
                         cx.notify();
@@ -515,7 +549,13 @@ impl WorkspaceView {
             } => {
                 self.ssh_status.insert(host_id, status);
                 if let Some(detail) = detail {
+                    self.ssh_status_detail.insert(host_id, detail.clone());
                     self.settings_notice = Some(detail);
+                } else if matches!(
+                    status,
+                    ConnectionStatus::Connected | ConnectionStatus::Offline
+                ) {
+                    self.ssh_status_detail.remove(&host_id);
                 }
             }
             SshEvent::AuthenticationPrompt(prompt) => {
@@ -525,6 +565,8 @@ impl WorkspaceView {
             }
             SshEvent::AuthenticationCancelled { host_id } => {
                 self.ssh_status.insert(host_id, ConnectionStatus::Failed);
+                self.ssh_status_detail
+                    .insert(host_id, "Authentication was cancelled".to_owned());
             }
             SshEvent::RemoteDirectory {
                 host_id,
@@ -888,9 +930,9 @@ impl WorkspaceView {
         div()
             .flex()
             .flex_col()
-            .w(px(310.0))
+            .w(px(320.0))
             .min_h_0()
-            .border_r_1()
+            .border_l_1()
             .border_color(Palette::border())
             .bg(Palette::surface_muted())
             .child(
@@ -980,6 +1022,7 @@ impl WorkspaceView {
                         .gap_2()
                         .child(form_input("Label", &self.ssh_label))
                         .child(form_input("Hostname", &self.ssh_hostname))
+                        .child(form_input("Port", &self.ssh_port))
                         .child(form_input("Username", &self.ssh_username))
                         .child(
                             div()
@@ -1127,6 +1170,7 @@ impl WorkspaceView {
                                 .copied()
                                 .unwrap_or(ConnectionStatus::Offline);
                             let connecting = self.ssh_connecting == Some(host_id);
+                            let detail = self.ssh_status_detail.get(&host_id).cloned();
                             div()
                                 .id(("ssh-host", index))
                                 .mx_2()
@@ -1156,7 +1200,18 @@ impl WorkspaceView {
                                                         .text_size(px(9.5))
                                                         .text_color(Palette::faint())
                                                         .child(host.display_address()),
-                                                ),
+                                                )
+                                                .when_some(detail, |this, detail| {
+                                                    this.child(
+                                                        div()
+                                                            .mt_1()
+                                                            .max_w(px(220.0))
+                                                            .overflow_hidden()
+                                                            .text_size(px(9.0))
+                                                            .text_color(Palette::warning())
+                                                            .child(brief_ssh_detail(&detail)),
+                                                    )
+                                                }),
                                         )
                                         .child(
                                             div()
@@ -2022,11 +2077,11 @@ impl Render for WorkspaceView {
                         .flex()
                         .flex_1()
                         .min_h_0()
-                        .when(self.ssh_panel_open, |this| {
-                            this.child(self.render_ssh_panel(cx))
-                        })
                         .when_some(active_pane, |this, pane| {
                             this.child(div().flex_1().min_w_0().min_h_0().child(pane))
+                        })
+                        .when(self.ssh_panel_open, |this| {
+                            this.child(self.render_ssh_panel(cx))
                         }),
                 )
             })
@@ -2041,6 +2096,17 @@ impl Render for WorkspaceView {
                 this.child(self.render_ssh_auth_prompt(cx))
             })
     }
+}
+
+fn brief_ssh_detail(detail: &str) -> String {
+    const MAX_CHARS: usize = 96;
+    let normalized = detail.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.chars().count() <= MAX_CHARS {
+        return normalized;
+    }
+    let mut value = normalized.chars().take(MAX_CHARS).collect::<String>();
+    value.push('…');
+    value
 }
 
 fn window_control(

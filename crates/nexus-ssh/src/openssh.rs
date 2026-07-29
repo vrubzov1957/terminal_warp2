@@ -15,7 +15,10 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -30,12 +33,21 @@ pub(crate) struct MasterConnection {
     child: Mutex<Child>,
     _askpass: AskpassBroker,
     ssh: PathBuf,
+    stopped: AtomicBool,
 }
 
 impl MasterConnection {
     pub fn terminal_spec(&self) -> SshTerminalSpec {
-        let mut args = vec![OsString::from("-tt")];
-        args.extend(control_client_args(&self.socket_path));
+        let mut args = vec![
+            OsString::from("-tt"),
+            OsString::from("-o"),
+            OsString::from("ControlMaster=no"),
+            OsString::from("-o"),
+            OsString::from("BatchMode=yes"),
+            OsString::from("-o"),
+            OsString::from("RequestTTY=force"),
+        ];
+        args.extend(control_client_args(&self.socket_path, &self.host));
         args.push(OsString::from(self.host.target()));
         if self.host.remote_mode == RemoteMode::Enhanced {
             let bootstrap = self.host.remote_shell.as_deref().unwrap_or("$SHELL -l");
@@ -56,15 +68,20 @@ impl MasterConnection {
     }
 
     pub fn stop(&self) {
+        if self.stopped.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let _ = Command::new(&self.ssh)
-            .args(control_client_args(&self.socket_path))
+            .args(control_client_args(&self.socket_path, &self.host))
             .args([OsString::from("-O"), OsString::from("exit")])
             .arg(self.host.target())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
-        let _ = self.child.lock().kill();
+        let mut child = self.child.lock();
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
@@ -172,59 +189,40 @@ impl ConnectionBroker {
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         let mut child = command.spawn()?;
+        let stderr_capture = Arc::new(Mutex::new(Vec::new()));
+        if let Some(stderr) = child.stderr.take() {
+            spawn_stderr_drain(host.id, stderr, Arc::clone(&stderr_capture));
+        }
         let deadline = Instant::now() + Duration::from_millis(self.config.connect_timeout_ms);
-        let mut last_error = String::new();
         loop {
             if self.check_socket(&socket_path, &host) {
                 break;
             }
             if let Some(status) = child.try_wait()? {
-                if let Some(stderr) = child.stderr.take() {
-                    let mut bytes = Vec::new();
-                    let _ = stderr
-                        .take(ERROR_CAPTURE_LIMIT as u64)
-                        .read_to_end(&mut bytes);
-                    last_error = String::from_utf8_lossy(&bytes).trim().to_owned();
-                }
+                let diagnostic = captured_stderr(&stderr_capture);
                 anyhow::bail!(
                     "OpenSSH master exited with {status}: {}",
-                    if last_error.is_empty() {
+                    if diagnostic.is_empty() {
                         "no diagnostic output"
                     } else {
-                        &last_error
+                        diagnostic.as_str()
                     }
                 );
             }
             if Instant::now() >= deadline {
                 let _ = child.kill();
-                anyhow::bail!("timed out waiting for OpenSSH master connection")
+                let _ = child.wait();
+                let diagnostic = captured_stderr(&stderr_capture);
+                anyhow::bail!(
+                    "timed out waiting for OpenSSH master connection{}",
+                    if diagnostic.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {diagnostic}")
+                    }
+                )
             }
             thread::sleep(Duration::from_millis(80));
-        }
-        if let Some(mut stderr) = child.stderr.take() {
-            let host_id = host.id;
-            let event_tx = self.event_tx.clone();
-            let _ = thread::Builder::new()
-                .name(format!("nexus-ssh-master-stderr-{host_id}"))
-                .spawn(move || {
-                    let mut buffer = [0_u8; 4 * 1024];
-                    loop {
-                        match stderr.read(&mut buffer) {
-                            Ok(0) => break,
-                            Ok(amount) => {
-                                let message =
-                                    String::from_utf8_lossy(&buffer[..amount]).trim().to_owned();
-                                if !message.is_empty() {
-                                    let _ = event_tx.try_send(SshEvent::Warning(format!(
-                                        "SSH master {host_id}: {message}"
-                                    )));
-                                }
-                            }
-                            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                            Err(_) => break,
-                        }
-                    }
-                });
         }
         let connection = Arc::new(MasterConnection {
             id: connection_id,
@@ -233,6 +231,7 @@ impl ConnectionBroker {
             child: Mutex::new(child),
             _askpass: askpass,
             ssh: self.capabilities.executable.clone(),
+            stopped: AtomicBool::new(false),
         });
         self.connections.insert(key, Arc::clone(&connection));
         let _ = self.event_tx.try_send(SshEvent::ConnectionStatus {
@@ -288,7 +287,10 @@ impl ConnectionBroker {
         let mut command = Command::new(&self.capabilities.executable);
         command
             .arg("-N")
-            .args(control_client_args(&connection.socket_path))
+            .args(control_client_args(
+                &connection.socket_path,
+                &connection.host,
+            ))
             .arg(forwarding.0)
             .arg(forwarding.1)
             .arg(connection.host.target())
@@ -344,7 +346,7 @@ impl ConnectionBroker {
 
     fn check_socket(&self, socket_path: &Path, host: &SshHost) -> bool {
         Command::new(&self.capabilities.executable)
-            .args(control_client_args(socket_path))
+            .args(control_client_args(socket_path, host))
             .args([OsString::from("-O"), OsString::from("check")])
             .arg(host.target())
             .env("LC_ALL", "C")
@@ -387,46 +389,87 @@ pub(crate) fn terminal_command(spec: &SshTerminalSpec) -> nexus_session::Session
 }
 
 fn discover_openssh(configured: Option<&Path>) -> anyhow::Result<OpenSshCapabilities> {
-    let executable = configured
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("/usr/bin/ssh"));
-    let output = Command::new(&executable)
-        .arg("-V")
-        .output()
-        .map_err(|error| anyhow::anyhow!("unable to execute {}: {error}", executable.display()))?;
-    let version = String::from_utf8_lossy(if output.stderr.is_empty() {
-        &output.stdout
-    } else {
-        &output.stderr
-    })
-    .trim()
-    .to_owned();
-    if !output.status.success() && version.is_empty() {
-        anyhow::bail!("{} is not a working OpenSSH client", executable.display())
+    let candidates = configured.map_or_else(
+        || vec![PathBuf::from("/usr/bin/ssh"), PathBuf::from("ssh")],
+        |path| vec![path.to_path_buf()],
+    );
+    let mut failures = Vec::new();
+    for executable in candidates {
+        let output = match Command::new(&executable).arg("-V").output() {
+            Ok(output) => output,
+            Err(error) => {
+                failures.push(format!("{}: {error}", executable.display()));
+                continue;
+            }
+        };
+        let version = String::from_utf8_lossy(if output.stderr.is_empty() {
+            &output.stdout
+        } else {
+            &output.stderr
+        })
+        .trim()
+        .to_owned();
+        if !output.status.success() && version.is_empty() {
+            failures.push(format!("{}: version probe failed", executable.display()));
+            continue;
+        }
+        let multiplex_probe = Command::new(&executable)
+            .args([
+                "-G",
+                "-F",
+                "/dev/null",
+                "-o",
+                "ControlMaster=yes",
+                "-o",
+                "ControlPersist=1s",
+                "localhost",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        return Ok(OpenSshCapabilities {
+            executable,
+            version,
+            control_master: cfg!(unix) && multiplex_probe,
+            control_persist: cfg!(unix) && multiplex_probe,
+            sftp_subsystem: true,
+        });
     }
-    let multiplex_probe = Command::new(&executable)
-        .args([
-            "-G",
-            "-F",
-            "/dev/null",
-            "-o",
-            "ControlMaster=yes",
-            "-o",
-            "ControlPersist=1s",
-            "localhost",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success());
-    Ok(OpenSshCapabilities {
-        executable,
-        version,
-        control_master: cfg!(unix) && multiplex_probe,
-        control_persist: cfg!(unix) && multiplex_probe,
-        sftp_subsystem: true,
-    })
+    anyhow::bail!(
+        "unable to locate a working OpenSSH client: {}",
+        failures.join("; ")
+    )
+}
+
+fn spawn_stderr_drain(
+    host_id: crate::model::SshHostId,
+    mut stderr: impl Read + Send + 'static,
+    capture: Arc<Mutex<Vec<u8>>>,
+) {
+    let _ = thread::Builder::new()
+        .name(format!("nexus-ssh-master-stderr-{host_id}"))
+        .spawn(move || {
+            let mut buffer = [0_u8; 4 * 1024];
+            loop {
+                match stderr.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(amount) => {
+                        let mut stored = capture.lock();
+                        let remaining = ERROR_CAPTURE_LIMIT.saturating_sub(stored.len());
+                        stored.extend_from_slice(&buffer[..amount.min(remaining)]);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        });
+}
+
+fn captured_stderr(capture: &Mutex<Vec<u8>>) -> String {
+    let bytes = capture.lock();
+    String::from_utf8_lossy(bytes.as_slice()).trim().to_owned()
 }
 
 fn connection_key(host: &SshHost) -> ConnectionKey {
@@ -514,8 +557,12 @@ fn master_args(host: &SshHost, socket: &Path, config: &SshConfig) -> Vec<OsStrin
     args
 }
 
-pub(crate) fn control_client_args(socket: &Path) -> Vec<OsString> {
-    vec![OsString::from("-S"), socket.as_os_str().to_owned()]
+pub(crate) fn control_client_args(socket: &Path, host: &SshHost) -> Vec<OsString> {
+    let mut args = vec![OsString::from("-S"), socket.as_os_str().to_owned()];
+    if host.ssh_config_alias.is_none() {
+        args.extend([OsString::from("-p"), OsString::from(host.port.to_string())]);
+    }
+    args
 }
 
 fn forwarding_argument(spec: &ForwardSpec) -> anyhow::Result<(OsString, OsString)> {
@@ -590,6 +637,26 @@ mod tests {
         let name = control_socket_name(&key);
         assert!(name.len() < 40);
         assert_eq!(name, control_socket_name(&key));
+    }
+
+    #[test]
+    fn control_client_preserves_manual_non_default_port() {
+        use std::ffi::OsStr;
+
+        let mut host = host();
+        host.port = 2_222;
+        let args = control_client_args(Path::new("/tmp/nexus.sock"), &host);
+        assert!(args.windows(2).any(|pair| {
+            pair[0].as_os_str() == OsStr::new("-p") && pair[1].as_os_str() == OsStr::new("2222")
+        }));
+
+        host.ssh_config_alias = Some("configured-host".to_owned());
+        let args = control_client_args(Path::new("/tmp/nexus.sock"), &host);
+        assert!(
+            !args
+                .iter()
+                .any(|value| value.as_os_str() == OsStr::new("-p"))
+        );
     }
 
     #[test]

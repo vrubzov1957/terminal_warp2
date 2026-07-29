@@ -1,8 +1,8 @@
 use crate::{TranscriptBuffer, TranscriptLimits};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use nexus_domain::{
-    BlockId, BlockRecord, BlockStatus, CommandSource, IntegrationTrust, InteractionMode, PaneId,
-    PaneKind, ProjectionSnapshot, RemoteCwdConfidence, SessionId, SessionStatus,
+    BlockId, BlockRecord, BlockStatus, IntegrationTrust, InteractionMode, PaneId, PaneKind,
+    PreparedCommand, ProjectionSnapshot, RemoteCwdConfidence, SessionId, SessionStatus,
 };
 use std::{collections::BTreeSet, path::PathBuf};
 use url::Url;
@@ -108,15 +108,21 @@ impl ProjectionEngine {
         true
     }
 
-    pub fn submit_command(&mut self, command: String, source: CommandSource) -> BlockId {
+    pub fn submit_command(&mut self, command: &PreparedCommand) -> BlockId {
         self.performer.flush_active_output();
-        let block = BlockRecord::submitted(
+        let mut block = BlockRecord::submitted(
             self.performer.session_id,
             self.performer.snapshot.pane_id,
-            command,
-            source,
+            command.text().to_owned(),
+            command.source(),
             self.performer.snapshot.cwd.clone(),
             self.performer.snapshot.visual_epoch,
+        );
+        block.diagnostics.extend(
+            command
+                .warnings()
+                .iter()
+                .map(|warning| warning.message().to_owned()),
         );
         let id = block.id;
         self.performer.snapshot.blocks.push(block);
@@ -588,6 +594,7 @@ impl SemanticPerformer {
         self.snapshot.shell_integration.trust = IntegrationTrust::Desynchronized;
         if let Some(block) = self.current_block_mut() {
             block.flags.metadata_unreliable = true;
+            block.flags.desynchronized = true;
         }
         self.push_diagnostic(message.to_owned());
     }
@@ -872,6 +879,11 @@ fn sanitize_catalog_value(value: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nexus_domain::CommandSource;
+
+    fn command(value: &str) -> PreparedCommand {
+        PreparedCommand::prepare(value, CommandSource::Typed).expect("valid command")
+    }
 
     fn osc(value: &str) -> Vec<u8> {
         format!("\x1b]{value}\x1b\\").into_bytes()
@@ -899,7 +911,7 @@ mod tests {
         let mut engine = engine();
         advance_trusted_marker(&mut engine, "A");
         advance_trusted_marker(&mut engine, "B");
-        engine.submit_command("printf hello".to_owned(), CommandSource::Typed);
+        engine.submit_command(&command("printf hello"));
         advance_trusted_marker(&mut engine, "C");
         engine.advance(b"hello\r\n");
         let private_done = trusted_marker(&engine, "D");
@@ -915,7 +927,7 @@ mod tests {
     #[test]
     fn output_before_c_marks_running_unconfirmed() {
         let mut engine = engine();
-        engine.submit_command("echo hello".to_owned(), CommandSource::Typed);
+        engine.submit_command(&command("echo hello"));
         engine.advance(b"hello\r\n");
         let snapshot = engine.snapshot();
         assert_eq!(snapshot.blocks[0].status, BlockStatus::RunningUnconfirmed);
@@ -924,7 +936,7 @@ mod tests {
     #[test]
     fn submit_watchdog_marks_silent_command_unconfirmed() {
         let mut engine = engine();
-        let block_id = engine.submit_command("sleep 1".to_owned(), CommandSource::Typed);
+        let block_id = engine.submit_command(&command("sleep 1"));
         assert!(engine.mark_running_unconfirmed(block_id));
         let snapshot = engine.snapshot();
         assert_eq!(snapshot.blocks[0].status, BlockStatus::RunningUnconfirmed);
@@ -938,7 +950,7 @@ mod tests {
     fn alternate_screen_variants_switch_capture_mode() {
         for mode in [47, 1047, 1049] {
             let mut engine = engine();
-            engine.submit_command("htop".to_owned(), CommandSource::Typed);
+            engine.submit_command(&command("htop"));
             engine.advance(format!("\x1b[?{mode}h").as_bytes());
             let snapshot = engine.snapshot();
             assert_eq!(
