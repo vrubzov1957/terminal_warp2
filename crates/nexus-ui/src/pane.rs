@@ -9,6 +9,7 @@ use gpui::{
     SharedString, Task, TextRun, Window, div, font, prelude::*, px,
 };
 use gpui_component::scroll::ScrollableElement;
+use gpui_component::spinner::Spinner;
 use gpui_component::text::TextView;
 use gpui_component::{
     highlighter::{Diagnostic, DiagnosticSeverity},
@@ -108,6 +109,34 @@ struct TimelineSelection {
     select_all: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SessionBootstrapPhase {
+    Spawning,
+    Attaching,
+    WaitingForPrompt,
+    Ready,
+    Failed,
+}
+
+impl SessionBootstrapPhase {
+    const fn is_pending(self) -> bool {
+        matches!(
+            self,
+            Self::Spawning | Self::Attaching | Self::WaitingForPrompt
+        )
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Spawning => "Starting shell",
+            Self::Attaching => "Attaching terminal",
+            Self::WaitingForPrompt => "Waiting for prompt",
+            Self::Ready => "Ready",
+            Self::Failed => "Session failed",
+        }
+    }
+}
+
 pub struct PaneView {
     config: AppConfig,
     services: Arc<AppServices>,
@@ -117,6 +146,7 @@ pub struct PaneView {
     session: Option<SessionHandle>,
     terminal: Option<Entity<TerminalView>>,
     composer: Entity<InputState>,
+    composer_enhanced: bool,
     overlay_query: Entity<InputState>,
     block_search: Entity<InputState>,
     controller: ErgonomicsController,
@@ -157,6 +187,10 @@ pub struct PaneView {
     prompt_history_draft: String,
     programmatic_history_change: bool,
     fallback_suggestion_hidden_generation: Option<u64>,
+    session_bootstrap_phase: SessionBootstrapPhase,
+    session_bootstrap_started_at: Instant,
+    session_runtime_attached_at: Option<Instant>,
+    first_snapshot_received_at: Option<Instant>,
     _tasks: Vec<Task<()>>,
 }
 
@@ -169,6 +203,7 @@ impl std::fmt::Debug for PaneView {
             .field("block_count", &self.snapshot.blocks.len())
             .field("has_session", &self.session.is_some())
             .field("has_terminal", &self.terminal.is_some())
+            .field("bootstrap_phase", &self.session_bootstrap_phase)
             .field("overlay_open", &self.overlay.is_some())
             .field("force_classic", &self.force_classic)
             .field("inline_capture_expanded", &self.inline_capture_expanded)
@@ -204,6 +239,7 @@ impl PaneView {
         services: Arc<AppServices>,
         session_command: Option<SessionCommand>,
     ) -> Self {
+        let session_bootstrap_started_at = Instant::now();
         let session_start_cwd = session_command
             .as_ref()
             .map(|command| command.cwd.clone())
@@ -212,13 +248,11 @@ impl PaneView {
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("/"));
         let composer = cx.new(|cx| {
-            // Bash's Tree-sitter grammar covers the conservative shell syntax shared
-            // by Bash and Zsh. Highlighting is display-only: the command remains owned
-            // by InputState and is still executed by the configured interactive shell.
+            // The first frame uses the lightweight textarea mode. Tree-sitter editor
+            // initialization is deferred until the PTY runtime is attached, so opening
+            // a tab never waits for syntax-highlighter setup before showing a prompt.
             InputState::new(window, cx)
-                .code_editor("bash")
-                .line_number(false)
-                .searchable(false)
+                .multi_line(true)
                 .rows(1)
                 .soft_wrap(true)
                 .placeholder("Type a command…")
@@ -239,6 +273,7 @@ impl PaneView {
             session: None,
             terminal: None,
             composer: composer.clone(),
+            composer_enhanced: false,
             overlay_query: overlay_query.clone(),
             block_search: block_search.clone(),
             controller: ErgonomicsController::new(initial_session),
@@ -277,6 +312,10 @@ impl PaneView {
             prompt_history_draft: String::new(),
             programmatic_history_change: false,
             fallback_suggestion_hidden_generation: None,
+            session_bootstrap_phase: SessionBootstrapPhase::Spawning,
+            session_bootstrap_started_at,
+            session_runtime_attached_at: None,
+            first_snapshot_received_at: None,
             _tasks: Vec::new(),
         };
 
@@ -307,12 +346,14 @@ impl PaneView {
                             Ok(Err(error)) => {
                                 this.status_message = Some(error);
                                 this.snapshot.status = SessionStatus::Failed;
+                                this.session_bootstrap_phase = SessionBootstrapPhase::Failed;
                             }
                             Err(_) => {
                                 this.status_message = Some(
                                     "Session bootstrap channel closed unexpectedly".to_owned(),
                                 );
                                 this.snapshot.status = SessionStatus::Failed;
+                                this.session_bootstrap_phase = SessionBootstrapPhase::Failed;
                             }
                         }
                         cx.notify();
@@ -323,11 +364,52 @@ impl PaneView {
             Err(error) => {
                 view.status_message = Some(format!("failed to start session bootstrap: {error}"));
                 view.snapshot.status = SessionStatus::Failed;
+                view.session_bootstrap_phase = SessionBootstrapPhase::Failed;
             }
         }
 
+        Self::subscribe_composer(&composer, window, cx);
+
         cx.subscribe_in(
-            &composer,
+            &overlay_query,
+            window,
+            |this, state, event, window, cx| match event {
+                InputEvent::Change => {
+                    let query = state.read(cx).value().to_string();
+                    this.overlay_query_changed(query, window, cx);
+                }
+                InputEvent::PressEnter { secondary: false } => {
+                    this.accept_picker(&PickerAccept, window, cx);
+                }
+                InputEvent::Blur
+                | InputEvent::Focus
+                | InputEvent::PressEnter { secondary: true } => {}
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(&block_search, window, |this, state, event, _window, cx| {
+            if matches!(event, InputEvent::Change) {
+                if let Some(block_id) = this.active_search_block {
+                    this.block_search_queries
+                        .insert(block_id, state.read(cx).value().to_string());
+                    cx.notify();
+                }
+            }
+        })
+        .detach();
+
+        view.prefetch_shell_history(window, cx);
+        view
+    }
+
+    fn subscribe_composer(
+        composer: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.subscribe_in(
+            composer,
             window,
             |this, state, event, window, cx| match event {
                 InputEvent::Change => {
@@ -388,44 +470,50 @@ impl PaneView {
             },
         )
         .detach();
+    }
 
-        cx.subscribe_in(
-            &overlay_query,
-            window,
-            |this, state, event, window, cx| match event {
-                InputEvent::Change => {
-                    let query = state.read(cx).value().to_string();
-                    this.overlay_query_changed(query, window, cx);
-                }
-                InputEvent::PressEnter { secondary: false } => {
-                    this.accept_picker(&PickerAccept, window, cx);
-                }
-                InputEvent::Blur
-                | InputEvent::Focus
-                | InputEvent::PressEnter { secondary: true } => {}
-            },
-        )
-        .detach();
+    fn enhance_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composer_enhanced {
+            return;
+        }
 
-        cx.subscribe_in(&block_search, window, |this, state, event, _window, cx| {
-            if matches!(event, InputEvent::Change) {
-                if let Some(block_id) = this.active_search_block {
-                    this.block_search_queries
-                        .insert(block_id, state.read(cx).value().to_string());
-                    cx.notify();
-                }
-            }
-        })
-        .detach();
-
-        view.prefetch_shell_history(window, cx);
-        view
+        let (value, cursor) = {
+            let input = self.composer.read(cx);
+            (input.value().to_string(), input.cursor_position())
+        };
+        let enhanced = cx.new(|cx| {
+            // Bash's Tree-sitter grammar covers the conservative shell syntax shared
+            // by Bash and Zsh. Highlighting is display-only: InputState remains the
+            // sole draft owner and execution still goes through the configured shell.
+            InputState::new(window, cx)
+                .code_editor("bash")
+                .line_number(false)
+                .searchable(false)
+                .rows(1)
+                .soft_wrap(true)
+                .placeholder("Type a command…")
+        });
+        Self::subscribe_composer(&enhanced, window, cx);
+        self.composer = enhanced.clone();
+        self.composer_enhanced = true;
+        enhanced.update(cx, |input, cx| {
+            input.set_value(value.clone(), window, cx);
+            input.set_cursor_position(cursor, window, cx);
+        });
+        self.last_editor_text = value;
+        self.update_editor_snapshot(window, cx);
+        self.route_focus(self.effective_mode(), window, cx);
+        tracing::debug!(
+            elapsed_ms = self.session_bootstrap_started_at.elapsed().as_millis(),
+            "enhanced terminal composer after first paint"
+        );
     }
 
     fn attach_session_io(&mut self, io: SessionIo, window: &mut Window, cx: &mut Context<Self>) {
         let SessionIo {
             session_id,
             pane_id,
+            bootstrap_elapsed,
             reader,
             writer,
             snapshots,
@@ -438,6 +526,18 @@ impl PaneView {
         self.snapshot = ProjectionSnapshot::empty(pane_id);
         self.snapshot.interaction_mode = InteractionMode::NativePrompt;
         self.session = Some(handle.clone());
+        self.session_bootstrap_phase = SessionBootstrapPhase::Attaching;
+        self.session_runtime_attached_at = Some(Instant::now());
+        tracing::info!(
+            %session_id,
+            backend_ms = bootstrap_elapsed.as_millis(),
+            ui_elapsed_ms = self.session_bootstrap_started_at.elapsed().as_millis(),
+            "attached terminal runtime to pane"
+        );
+
+        // Keep the first-paint textarea active while the terminal widget attaches.
+        // Tree-sitter enhancement is deferred until a verified native prompt arrives,
+        // so neither PTY attachment nor the initial shell handshake can stall tab UX.
 
         let terminal_config = GpuiTerminalConfig {
             font_family: self
@@ -497,6 +597,33 @@ impl PaneView {
                             .last()
                             .map(|block| (block.id, block.output.len()));
                         this.snapshot = snapshot;
+                        if this.first_snapshot_received_at.is_none() {
+                            this.first_snapshot_received_at = Some(Instant::now());
+                            tracing::info!(
+                                %this.session_id,
+                                elapsed_ms = this.session_bootstrap_started_at.elapsed().as_millis(),
+                                attached_ms = this
+                                    .session_runtime_attached_at
+                                    .map_or(0, |attached| attached.elapsed().as_millis()),
+                                "received first terminal snapshot"
+                            );
+                        }
+                        this.session_bootstrap_phase = match this.snapshot.status {
+                            SessionStatus::Ready => SessionBootstrapPhase::Ready,
+                            SessionStatus::Failed
+                            | SessionStatus::Exited
+                            | SessionStatus::Disconnected => SessionBootstrapPhase::Failed,
+                            SessionStatus::Starting => SessionBootstrapPhase::WaitingForPrompt,
+                        };
+                        if matches!(
+                            this.snapshot.interaction_mode,
+                            InteractionMode::NativePrompt
+                        ) && matches!(this.session_bootstrap_phase, SessionBootstrapPhase::Ready)
+                        {
+                            // The lightweight editor has already been visible throughout startup.
+                            // Add syntax highlighting only after the trusted prompt is ready.
+                            this.enhance_composer(window, cx);
+                        }
                         let new_tail = this
                             .snapshot
                             .blocks
@@ -561,6 +688,7 @@ impl PaneView {
             }
         });
         self._tasks.push(event_task);
+        self.session_bootstrap_phase = SessionBootstrapPhase::WaitingForPrompt;
         self.status_message = Some("Waiting for shell prompt…".to_owned());
         self.update_editor_snapshot(window, cx);
         self.route_focus(self.effective_mode(), window, cx);
@@ -729,6 +857,18 @@ impl PaneView {
     fn effective_mode(&self) -> InteractionMode {
         if self.force_classic {
             InteractionMode::ClassicTerminalFallback
+        } else if matches!(self.snapshot.pane_kind, PaneKind::LocalShell)
+            && self.session_bootstrap_phase.is_pending()
+            && !matches!(
+                self.snapshot.interaction_mode,
+                InteractionMode::AlternateScreenCapture
+            )
+        {
+            // Projection starts before the shell integration handshake has enough
+            // information to classify the session. Keep the native prompt visible
+            // during that bounded startup window. A confirmed alternate-screen TUI
+            // remains authoritative and may replace the provisional prompt.
+            InteractionMode::NativePrompt
         } else {
             self.snapshot.interaction_mode
         }
@@ -1243,19 +1383,26 @@ impl PaneView {
     fn handle_session_event(&mut self, event: SessionEvent) {
         match event {
             SessionEvent::ChildExited(code) => {
+                if self.session_bootstrap_phase.is_pending() {
+                    self.session_bootstrap_phase = SessionBootstrapPhase::Failed;
+                }
                 self.status_message = Some(match code {
                     Some(code) => format!("Shell exited with code {code}"),
                     None => "Shell exited".to_owned(),
                 });
             }
             SessionEvent::ReaderClosed => {
+                if self.session_bootstrap_phase.is_pending() {
+                    self.session_bootstrap_phase = SessionBootstrapPhase::Failed;
+                }
                 self.status_message = Some("PTY output stream closed".to_owned());
             }
-            SessionEvent::Warning(message) | SessionEvent::Fatal(message) => {
+            SessionEvent::Warning(message) => {
                 self.status_message = Some(message);
             }
-            SessionEvent::PaneCrashed(message) => {
+            SessionEvent::Fatal(message) | SessionEvent::PaneCrashed(message) => {
                 self.snapshot.status = SessionStatus::Failed;
+                self.session_bootstrap_phase = SessionBootstrapPhase::Failed;
                 self.force_classic = true;
                 self.status_message = Some(message);
             }
@@ -2623,6 +2770,9 @@ impl PaneView {
         let cwd = self.effective_cwd().display().to_string();
         let selected_block_ids = self.selected_timeline_block_ids();
         let pane_context = if self.timeline_selection_bounds().is_some() {
+            // GPUI contexts may contain multiple identifiers. Preserve the ordinary
+            // pane scope while adding a selection-specific identifier so both global
+            // pane actions and transcript copy bindings remain active.
             "NexusPane NexusTimelineSelection"
         } else {
             "NexusPane"
@@ -3552,8 +3702,7 @@ impl PaneView {
         }
         let copy_shortcut = is_c_key(key)
             && !modifiers.alt
-            && !modifiers.shift
-            && ((modifiers.platform && !modifiers.control)
+            && ((modifiers.platform && !modifiers.control && !modifiers.shift)
                 || (modifiers.control && !modifiers.platform));
         if copy_shortcut && self.timeline_selection.is_some() {
             cx.stop_propagation();
@@ -3734,6 +3883,8 @@ impl PaneView {
         } else {
             "⌃R history · ⌃T files · Tab/→ accept · Alt+→ word".to_owned()
         };
+        let session_starting = self.session_bootstrap_phase.is_pending();
+        let startup_label = self.session_bootstrap_phase.label();
         div()
             .key_context(prompt_context)
             .capture_action(cx.listener(Self::capture_input_indent_inline))
@@ -3801,6 +3952,19 @@ impl PaneView {
                             .flex()
                             .items_center()
                             .gap_1()
+                            .when(session_starting, |this| {
+                                this.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .mr_1()
+                                        .text_size(px(10.0))
+                                        .text_color(Palette::muted())
+                                        .child(Spinner::new())
+                                        .child(startup_label),
+                                )
+                            })
                             .child(action_button(
                                 "history-incognito",
                                 if self.history_incognito {
@@ -4978,10 +5142,10 @@ fn on_off(value: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        ComposerVerticalRoute, byte_range_to_input_positions, composer_metrics,
-        composer_vertical_route, explicit_editor_rows, git_context_summary, history_draft_command,
-        inline_suggestion_is_safe, ipv4_segments, is_down_key, is_enter_key, is_escape_key,
-        is_ipv4_address, is_right_key, is_tab_key, is_up_key,
+        ComposerVerticalRoute, SessionBootstrapPhase, byte_range_to_input_positions,
+        composer_metrics, composer_vertical_route, explicit_editor_rows, git_context_summary,
+        history_draft_command, inline_suggestion_is_safe, ipv4_segments, is_down_key, is_enter_key,
+        is_escape_key, is_ipv4_address, is_right_key, is_tab_key, is_up_key,
         remove_inserted_newline_before_cursor,
     };
     use gpui_component::input::Position;
@@ -4989,6 +5153,19 @@ mod tests {
     use nexus_ergonomics::{CompletionSource, Suggestion};
     use nexus_intelligence::{GitContext, GitOperation};
     use std::{path::PathBuf, sync::Arc};
+
+    #[test]
+    fn session_bootstrap_phase_exposes_only_real_pending_states() {
+        assert!(SessionBootstrapPhase::Spawning.is_pending());
+        assert!(SessionBootstrapPhase::Attaching.is_pending());
+        assert!(SessionBootstrapPhase::WaitingForPrompt.is_pending());
+        assert!(!SessionBootstrapPhase::Ready.is_pending());
+        assert!(!SessionBootstrapPhase::Failed.is_pending());
+        assert_eq!(
+            SessionBootstrapPhase::WaitingForPrompt.label(),
+            "Waiting for prompt"
+        );
+    }
 
     #[test]
     fn path_byte_ranges_map_to_unicode_positions() {

@@ -110,3 +110,22 @@ cargo test --workspace --all-features
 ```
 
 Live GPUI/AppKit behavior must be verified on macOS. The packaging environment has no Rust toolchain, zsh, macOS GUI runtime, AppKit or Metal. Exact per-character selection across independent block `TextView` instances remains an explicit limitation; the implemented cross-boundary fallback is a chronological whole-block transcript range with functional clipboard copy.
+
+## Iteration 13 instant session bootstrap and transcript clipboard routing
+
+The 2026-07-31 pass keeps tab insertion and first paint independent from PTY/shell readiness. A lightweight native composer appears immediately with a typed bootstrap phase and animated spinner; Tree-sitter enhancement occurs only after a verified native prompt. Immutable zsh/bash wrapper assets are prepared once per GUI process, and structured timing now separates profile resolution, PTY creation, child spawn, runtime attachment and first snapshot latency.
+
+Pane transcript selection retains both the ordinary pane and selection key contexts, with copy bindings for focused `Input` and `TextView` descendants. `Cmd/Ctrl+A` followed by `Cmd/Ctrl+C`, `Ctrl+Shift+C`, or the right-click action serializes chronological command/output blocks. Exact per-character endpoints across independent sibling `TextView` instances still require a unified selection surface or an upstream selection API.
+
+Details and target-Mac acceptance steps are in `docs/ITERATION_13_INSTANT_SESSION_BOOTSTRAP_SELECTION_2026-07-31.md`.
+
+Dependency-free checks are performed in the packaging environment. The mandatory native release gates remain:
+
+```bash
+cargo fmt --all -- --check
+cargo check --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --all-features
+```
+
+Live first-paint timing, GPUI focus transfer, clipboard integration and alternate-screen behavior must be verified on macOS. This environment has no Rust toolchain, zsh, AppKit or Metal runtime.

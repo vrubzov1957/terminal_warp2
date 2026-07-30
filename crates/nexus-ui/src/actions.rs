@@ -69,6 +69,16 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-a", SelectAllTerminalText, Some("NexusPane")),
         KeyBinding::new("cmd-a", SelectAllTerminalText, Some("NexusPane")),
         KeyBinding::new(
+            "ctrl-a",
+            SelectAllTerminalText,
+            Some("NexusTimelineSelection"),
+        ),
+        KeyBinding::new(
+            "cmd-a",
+            SelectAllTerminalText,
+            Some("NexusTimelineSelection"),
+        ),
+        KeyBinding::new(
             "cmd-c",
             CopyTerminalSelection,
             Some("NexusTimelineSelection"),
@@ -97,6 +107,21 @@ pub fn init(cx: &mut App) {
             "ctrl-c",
             CopyTerminalSelection,
             Some("NexusTimelineSelection && Input"),
+        ),
+        KeyBinding::new(
+            "cmd-c",
+            CopyTerminalSelection,
+            Some("NexusTimelineSelection && TextView"),
+        ),
+        KeyBinding::new(
+            "ctrl-shift-c",
+            CopyTerminalSelection,
+            Some("NexusTimelineSelection && TextView"),
+        ),
+        KeyBinding::new(
+            "ctrl-c",
+            CopyTerminalSelection,
+            Some("NexusTimelineSelection && TextView"),
         ),
         KeyBinding::new("up", PickerPrevious, Some("NexusOverlay")),
         KeyBinding::new("down", PickerNext, Some("NexusOverlay")),

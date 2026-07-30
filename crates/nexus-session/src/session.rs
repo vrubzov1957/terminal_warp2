@@ -48,6 +48,7 @@ pub enum SessionSpawnError {
 pub struct SessionIo {
     pub session_id: SessionId,
     pub pane_id: PaneId,
+    pub bootstrap_elapsed: Duration,
     pub reader: Box<dyn Read + Send>,
     pub writer: Box<dyn Write + Send>,
     pub snapshots: flume::Receiver<ProjectionSnapshot>,
@@ -61,6 +62,7 @@ impl std::fmt::Debug for SessionIo {
         f.debug_struct("SessionIo")
             .field("session_id", &self.session_id)
             .field("pane_id", &self.pane_id)
+            .field("bootstrap_elapsed", &self.bootstrap_elapsed)
             .finish_non_exhaustive()
     }
 }
@@ -240,30 +242,39 @@ pub struct SessionManager;
 
 impl SessionManager {
     pub fn spawn(config: &AppConfig) -> Result<SessionIo, SessionSpawnError> {
+        let started_at = Instant::now();
         let session_id = SessionId::new();
         let profile = ShellProfile::resolve(&config.shell, session_id, &config.terminal.term)
             .map_err(SessionSpawnError::ResolveProfile)?
             .into_command();
-        Self::spawn_resolved(config, session_id, profile)
+        tracing::debug!(
+            %session_id,
+            elapsed_ms = started_at.elapsed().as_millis(),
+            "resolved local shell profile"
+        );
+        Self::spawn_resolved(config, session_id, profile, started_at)
     }
 
     pub fn spawn_command(
         config: &AppConfig,
         mut command: SessionCommand,
     ) -> Result<SessionIo, SessionSpawnError> {
+        let started_at = Instant::now();
         let session_id = SessionId::new();
         command.bind_runtime(session_id, &config.terminal.term);
-        Self::spawn_resolved(config, session_id, command)
+        Self::spawn_resolved(config, session_id, command, started_at)
     }
 
     fn spawn_resolved(
         config: &AppConfig,
         session_id: SessionId,
         profile: SessionCommand,
+        started_at: Instant,
     ) -> Result<SessionIo, SessionSpawnError> {
         let pane_id = PaneId::new();
         let dimensions = TerminalDimensions::default();
         let system = native_pty_system();
+        let open_pty_started_at = Instant::now();
         let pair = system
             .openpty(PtySize {
                 rows: dimensions.rows,
@@ -272,6 +283,13 @@ impl SessionManager {
                 pixel_height: dimensions.pixel_height,
             })
             .map_err(SessionSpawnError::OpenPty)?;
+        tracing::debug!(
+            %session_id,
+            elapsed_ms = open_pty_started_at.elapsed().as_millis(),
+            total_ms = started_at.elapsed().as_millis(),
+            "opened PTY"
+        );
+        let spawn_started_at = Instant::now();
         let child = pair
             .slave
             .spawn_command(profile.command())
@@ -279,7 +297,14 @@ impl SessionManager {
         drop(pair.slave);
         let killer = child.clone_killer();
         let process_id = child.process_id();
-        tracing::info!(?process_id, %session_id, pane_kind = ?profile.pane_kind, "spawned terminal session");
+        tracing::info!(
+            ?process_id,
+            %session_id,
+            pane_kind = ?profile.pane_kind,
+            spawn_ms = spawn_started_at.elapsed().as_millis(),
+            total_ms = started_at.elapsed().as_millis(),
+            "spawned terminal session"
+        );
 
         let mut pty_reader = pair
             .master
@@ -335,9 +360,16 @@ impl SessionManager {
             killer: Mutex::new(killer),
             _bootstrap_guard: profile.bootstrap_guard(),
         });
+        let bootstrap_elapsed = started_at.elapsed();
+        tracing::debug!(
+            %session_id,
+            elapsed_ms = bootstrap_elapsed.as_millis(),
+            "session runtime workers ready"
+        );
         Ok(SessionIo {
             session_id,
             pane_id,
+            bootstrap_elapsed,
             reader: Box::new(ChannelReader::new(terminal_rx)),
             writer: Box::new(ChannelWriter::new(writer_tx)),
             snapshots: snapshot_rx,

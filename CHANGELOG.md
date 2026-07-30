@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.13 — instant session bootstrap and transcript clipboard routing (2026-07-31)
+
+- Rendered a lightweight native composer immediately for new local tabs while PTY and shell startup continue on the existing background bootstrap thread.
+- Added explicit spawning, attaching, waiting, ready, and failed phases with an animated startup indicator instead of a blank classic-terminal frame.
+- Deferred Tree-sitter composer enhancement until a verified native prompt, preserving draft text, cursor position, focus, and Bash/Zsh-common highlighting.
+- Reused immutable zsh/bash wrapper files across local sessions with race-safe `std::sync::OnceLock`, removing duplicate temporary-directory writes from repeated tab creation.
+- Added structured startup timing for profile resolution, PTY open, shell spawn, runtime attachment, and the first projection snapshot.
+- Strengthened pane-owned select-all/copy routing across focused `Input` and `TextView` descendants and retained the right-click transcript-copy path.
+- Re-audited the GPUI/terminal dependency family; no dependency was added or upgraded without native compatibility gates.
+
 ## 0.3.12 — GPUI action routing, composer baseline and transcript copy (2026-07-31)
 
 - Fixed the GPUI 0.2.2 compile failures reported for untyped mouse events and the unavailable `items_stretch()` helper.
