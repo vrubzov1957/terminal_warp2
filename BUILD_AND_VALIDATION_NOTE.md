@@ -58,3 +58,9 @@ A source ZIP does not include `.git`; branch and dirty counters therefore requir
 
 Rust compilation, rustfmt, Clippy, tests and live macOS fullscreen/selection verification remain mandatory release gates because the packaging environment has no Rust toolchain or macOS GUI runtime.
 
+## Iteration 6 input/history/mouse/Git hardening
+
+The 2026-07-30 pass compacts and bounds the multiline composer, explicitly routes Shift+Enter, restores Escape from the focused Ctrl+R query, fixes fixed-row picker visibility, extends Up/Down through the in-memory history cache, adds bounded inline ghost acceptance, prevents right-click selection and anchors the block menu beside the pointer. `just dev` now supplies the repository root as the initial local-shell CWD so Git detection is independent of `.app` launch context. Details are in `docs/ITERATION_6_INPUT_HISTORY_MOUSE_GIT_2026-07-30.md`.
+
+Dependency-free validation is performed in the packaging environment. The Rust toolchain is still unavailable; a bootstrap attempt failed on DNS resolution for `sh.rustup.rs`. Cargo compilation, rustfmt, Clippy, tests and live macOS GPUI behavior remain mandatory release gates.
+

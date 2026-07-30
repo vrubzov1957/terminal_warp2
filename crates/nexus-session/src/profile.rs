@@ -125,6 +125,7 @@ impl ShellProfile {
         let cwd = config
             .initial_cwd
             .clone()
+            .or_else(|| env::var_os("NEXUS_INITIAL_CWD").map(PathBuf::from))
             .or_else(|| env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("/"));
         let mut environment = vec![

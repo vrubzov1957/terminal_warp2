@@ -1,4 +1,5 @@
 use gpui::{App, KeyBinding, actions};
+use gpui_component::input::Enter;
 
 actions!(
     nexus_prompt,
@@ -7,6 +8,7 @@ actions!(
         OpenFiles,
         OpenCompletion,
         AcceptSuggestion,
+        AcceptSuggestionRight,
         AcceptSuggestionWord,
         CancelOverlay,
         ClearPromptInput,
@@ -50,8 +52,11 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-t", OpenFiles, Some("NexusPrompt")),
         KeyBinding::new("ctrl-space", OpenCompletion, Some("NexusPrompt")),
         KeyBinding::new("tab", AcceptSuggestion, Some("NexusPrompt")),
+        KeyBinding::new("right", AcceptSuggestionRight, Some("NexusPrompt")),
         KeyBinding::new("alt-right", AcceptSuggestionWord, Some("NexusPrompt")),
         KeyBinding::new("escape", CancelOverlay, Some("NexusPrompt")),
+        KeyBinding::new("escape", CancelOverlay, Some("NexusOverlay")),
+        KeyBinding::new("escape", CancelOverlay, Some("NexusOverlay && Input")),
         KeyBinding::new("ctrl-c", ClearPromptInput, Some("NexusPrompt")),
         KeyBinding::new("ctrl-z", ClearPromptInput, Some("NexusPrompt")),
         KeyBinding::new("ctrl-c", ClearPromptInput, Some("NexusOverlay")),
@@ -88,9 +93,15 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("up", PreviousCommand, Some("ComposerSingleLine && Input")),
         KeyBinding::new("down", NextCommand, Some("ComposerSingleLine && Input")),
         KeyBinding::new("tab", AcceptSuggestion, Some("NexusPrompt && Input")),
+        KeyBinding::new("right", AcceptSuggestionRight, Some("NexusPrompt && Input")),
         KeyBinding::new(
             "alt-right",
             AcceptSuggestionWord,
+            Some("NexusPrompt && Input"),
+        ),
+        KeyBinding::new(
+            "shift-enter",
+            Enter { secondary: true },
             Some("NexusPrompt && Input"),
         ),
         KeyBinding::new("ctrl-c", ClearPromptInput, Some("NexusPrompt && Input")),

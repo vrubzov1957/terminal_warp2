@@ -5,13 +5,13 @@ use crate::{
 };
 use gpui::{
     AnyElement, ClipboardItem, Context, Edges, Entity, EntityInputHandler, IntoElement,
-    MouseButton, Render, SharedString, Task, Window, div, prelude::*, px,
+    MouseButton, MouseDownEvent, Pixels, Point, Render, SharedString, Task, Window, div, prelude::*, px,
 };
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::text::TextView;
 use gpui_component::{
     highlighter::{Diagnostic, DiagnosticSeverity},
-    input::{Input, InputEvent, InputState, Position},
+    input::{Input, InputEvent, InputState, MoveRight, MoveToNextWord, Position},
 };
 use gpui_terminal::{TerminalConfig as GpuiTerminalConfig, TerminalView};
 use nexus_domain::{
@@ -95,10 +95,11 @@ enum BlockMenuOrigin {
     Context,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct BlockMenuState {
     block_id: BlockId,
     origin: BlockMenuOrigin,
+    anchor: Option<Point<Pixels>>,
 }
 
 pub struct PaneView {
@@ -194,15 +195,11 @@ impl PaneView {
             InputState::new(window, cx)
                 .code_editor("bash")
                 .line_number(false)
-                .rows(2)
+                .rows(1)
                 .soft_wrap(true)
-                .placeholder("Type a command…  Shift+Enter for a new line")
+                .placeholder("Type a command…")
         });
-        let overlay_query = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Filter results")
-                .clean_on_escape()
-        });
+        let overlay_query = cx.new(|cx| InputState::new(window, cx).placeholder("Filter results"));
         let block_search = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Search in block")
@@ -1465,6 +1462,36 @@ impl PaneView {
             self.composer
                 .update(cx, |input, cx| set_input_value(input, &value, window, cx));
             self.update_editor_snapshot(window, cx);
+        } else {
+            window.dispatch_action(Box::new(MoveToNextWord), cx);
+        }
+    }
+
+    fn accept_suggestion_right(
+        &mut self,
+        _: &AcceptSuggestionRight,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (buffer, cursor_at_end) = {
+            let composer = self.composer.read(cx);
+            let buffer = composer.value().to_string();
+            let cursor_at_end = input_cursor_byte(&composer) == buffer.len();
+            (buffer, cursor_at_end)
+        };
+        if cursor_at_end
+            && let Some(value) = self
+                .resolved_suggestion()
+                .and_then(|suggestion| suggestion.accept_all(&buffer))
+        {
+            self.composer
+                .update(cx, |input, cx| set_input_value(input, &value, window, cx));
+            self.update_editor_snapshot(window, cx);
+        } else {
+            // Dispatch the input action directly. Propagating this custom action
+            // would only search for another AcceptSuggestionRight handler and
+            // would swallow normal cursor navigation.
+            window.dispatch_action(Box::new(MoveRight), cx);
         }
     }
 
@@ -1525,16 +1552,30 @@ impl PaneView {
         }
         if self.prompt_history_values.is_empty() {
             let mut seen = HashSet::new();
-            self.prompt_history_values = self
+            let mut values = Vec::new();
+            for command in self
                 .snapshot
                 .blocks
                 .iter()
                 .rev()
                 .map(|block| block.command.trim())
-                .filter(|command| !command.is_empty())
-                .filter(|command| seen.insert((*command).to_owned()))
-                .map(ToOwned::to_owned)
-                .collect();
+            {
+                if !command.is_empty() && !command.contains('\n') && seen.insert(command.to_owned())
+                {
+                    values.push(command.to_owned());
+                }
+            }
+            // The hot cache is memory-only on this path. It extends ordinary
+            // Up/Down navigation beyond the current pane without adding SQLite
+            // or shell-process I/O to the input event.
+            for entry in self.services.history.hot_candidates("", 500) {
+                let command = entry.command.trim();
+                if !command.is_empty() && !command.contains('\n') && seen.insert(command.to_owned())
+                {
+                    values.push(command.to_owned());
+                }
+            }
+            self.prompt_history_values = values;
             self.prompt_history_draft = self.composer.read(cx).value().to_string();
         }
         if self.prompt_history_values.is_empty() {
@@ -2133,17 +2174,22 @@ impl PaneView {
             .when(block.flags.used_alternate_screen && !focused, |this| {
                 this.bg(Palette::surface_muted())
             })
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, _, _, cx| {
-                    this.focused_block = Some(id);
-                    this.open_block_menu = Some(BlockMenuState {
-                        block_id: id,
-                        origin: BlockMenuOrigin::Context,
-                    });
-                    cx.notify();
-                }),
-            )
+            .capture_any_mouse_down(cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                if event.button != MouseButton::Right {
+                    return;
+                }
+                // TextView starts a selection for any mouse button. Intercept the
+                // secondary click before it reaches the selectable child so a
+                // context-menu click cannot create or extend a text selection.
+                cx.stop_propagation();
+                this.focused_block = Some(id);
+                this.open_block_menu = Some(BlockMenuState {
+                    block_id: id,
+                    origin: BlockMenuOrigin::Context,
+                    anchor: Some(event.position),
+                });
+                cx.notify();
+            }))
             .child(
                 div()
                     .flex()
@@ -2208,9 +2254,11 @@ impl PaneView {
                                     })
                                     .child("⋮")
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.focused_block = Some(id);
                                         let menu = BlockMenuState {
                                             block_id: id,
                                             origin: BlockMenuOrigin::Button,
+                                            anchor: None,
                                         };
                                         this.open_block_menu =
                                             (this.open_block_menu != Some(menu)).then_some(menu);
@@ -2377,12 +2425,12 @@ impl PaneView {
         div()
             .id("block-context-menu")
             .absolute()
-            .bottom(px(self.composer_overlay_bottom()))
+            .when_some(menu.anchor, |this, anchor| {
+                this.left(anchor.x + px(8.0)).top(anchor.y + px(8.0))
+            })
             .when(menu.origin == BlockMenuOrigin::Button, |this| {
                 this.right(px(18.0))
-            })
-            .when(menu.origin == BlockMenuOrigin::Context, |this| {
-                this.left(px(18.0))
+                    .bottom(px(self.composer_overlay_bottom()))
             })
             .w(px(220.0))
             .max_h(px(360.0))
@@ -2574,12 +2622,20 @@ impl PaneView {
     }
 
     fn composer_visual_rows(&self) -> usize {
-        estimated_editor_rows(self.controller.editor_snapshot.text.as_ref(), 96, 6)
+        estimated_editor_rows(
+            self.controller.editor_snapshot.text.as_ref(),
+            COMPOSER_APPROXIMATE_COLUMNS,
+            COMPOSER_MAX_ROWS,
+        )
     }
 
     fn composer_overlay_bottom(&self) -> f32 {
-        let row_height = self.config.terminal.font_size * self.config.terminal.line_height;
-        82.0 + row_height * self.composer_visual_rows() as f32
+        composer_metrics(
+            self.config.terminal.font_size,
+            self.config.terminal.line_height,
+            self.composer_visual_rows(),
+        )
+        .total_height
     }
 
     fn render_composer(
@@ -2616,33 +2672,40 @@ impl PaneView {
         let path_summary = path_decoration_summary(&self.path_decorations);
         let editor_text = self.composer.read(cx).value().to_string();
         let editor_line_count = editor_text.bytes().filter(|byte| *byte == b'\n').count() + 1;
-        let visual_rows = estimated_editor_rows(&editor_text, 96, 6);
-        let row_height = self.config.terminal.font_size * self.config.terminal.line_height;
-        let editor_height = row_height * visual_rows as f32 + 8.0;
-        let composer_height = 80.0 + editor_height;
+        let visual_rows = estimated_editor_rows(
+            &editor_text,
+            COMPOSER_APPROXIMATE_COLUMNS,
+            COMPOSER_MAX_ROWS,
+        );
+        let metrics = composer_metrics(
+            self.config.terminal.font_size,
+            self.config.terminal.line_height,
+            visual_rows,
+        );
+        let ghost_left =
+            42.0 + editor_text.chars().count() as f32 * self.config.terminal.font_size * 0.61;
+        let inline_ghost = ghost.filter(|_| {
+            self.overlay.is_none()
+                && editor_line_count == 1
+                && editor_text.chars().count() <= COMPOSER_APPROXIMATE_COLUMNS
+        });
         let prompt_context = if editor_line_count > 1 {
             "NexusPrompt ComposerMultiLine"
         } else {
             "NexusPrompt ComposerSingleLine"
         };
-        let footer_hint = ghost.map_or_else(
-            || {
-                if editor_line_count > 1 {
-                    format!(
-                        "{editor_line_count} lines · Enter runs all lines · Shift+Enter adds a line"
-                    )
-                } else {
-                    "⌃R history · ⌃T files · Tab complete · Alt+→ word".to_owned()
-                }
-            },
-            |suffix| format!("↳ {suffix}   ·   Tab accepts   ·   Alt+→ accepts a word"),
-        );
+        let footer_hint = if editor_line_count > 1 {
+            format!("{editor_line_count} lines · Enter runs · Shift+Enter newline")
+        } else {
+            "⌃R history · ⌃T files · Tab/→ accept · Alt+→ word".to_owned()
+        };
         div()
             .key_context(prompt_context)
             .on_action(cx.listener(Self::open_history))
             .on_action(cx.listener(Self::open_files))
             .on_action(cx.listener(Self::open_completion))
             .on_action(cx.listener(Self::accept_suggestion))
+            .on_action(cx.listener(Self::accept_suggestion_right))
             .on_action(cx.listener(Self::accept_suggestion_word))
             .on_action(cx.listener(Self::cancel_overlay))
             .on_action(cx.listener(Self::clear_prompt_input))
@@ -2652,13 +2715,13 @@ impl PaneView {
             .flex_col()
             .flex_shrink_0()
             .w_full()
-            .min_h(px(composer_height))
+            .h(px(metrics.total_height))
             .border_t_1()
             .border_color(Palette::border())
             .bg(Palette::background())
-            .px_3()
+            .px_2()
             .pt_1()
-            .pb_2()
+            .pb_1()
             .gap_1()
             .child(
                 div()
@@ -2718,7 +2781,8 @@ impl PaneView {
                 div()
                     .flex()
                     .items_start()
-                    .h(px(editor_height))
+                    .relative()
+                    .h(px(metrics.editor_height))
                     .rounded_lg()
                     .bg(Palette::surface_muted())
                     .border_1()
@@ -2741,7 +2805,21 @@ impl PaneView {
                             .font_family(font_family.clone())
                             .text_size(px(self.config.terminal.font_size))
                             .child(Input::new(&self.composer).appearance(false).h_full()),
-                    ),
+                    )
+                    .when_some(inline_ghost, |this, suffix| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .left(px(ghost_left))
+                                .top(px(5.0))
+                                .max_w(px(520.0))
+                                .overflow_hidden()
+                                .font_family(font_family.clone())
+                                .text_size(px(self.config.terminal.font_size))
+                                .text_color(Palette::faint())
+                                .child(suffix),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -2772,14 +2850,16 @@ impl PaneView {
         // History rows contain two text lines and are taller than a completion row.
         // Keep the materialized window inside the fixed 220 px viewport so the
         // selected item can never be clipped outside the visible overlay.
-        let visible_row_limit = self
-            .config
-            .ergonomics
-            .completion
-            .max_visible_rows
-            .clamp(1, 5);
+        let configured_row_limit = self.config.ergonomics.completion.max_visible_rows;
+        let (visible_row_limit, row_height) = match overlay.picker.kind {
+            OverlayKind::History => (configured_row_limit.clamp(1, 4), 52.0),
+            OverlayKind::Completion | OverlayKind::Files => {
+                (configured_row_limit.clamp(1, 5), 42.0)
+            }
+        };
         let (visible_start, visible_rows) = overlay.picker.visible_window(visible_row_limit);
         let rows = visible_rows.to_vec();
+        let viewport_height = row_height * rows.len().max(1) as f32;
         let selected = overlay.picker.selected_id.clone();
         let selected_position = overlay.picker.selected_index().map(|index| index + 1);
         let title = match overlay.picker.kind {
@@ -2870,6 +2950,7 @@ impl PaneView {
                     .flex()
                     .flex_col()
                     .mt_2()
+                    .h(px(viewport_height))
                     .max_h(px(220.0))
                     .id("overlay-scroll")
                     .overflow_hidden()
@@ -2889,9 +2970,12 @@ impl PaneView {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .h(px(row_height))
+                            .flex_shrink_0()
+                            .overflow_hidden()
                             .rounded_md()
                             .px_3()
-                            .py_2()
+                            .py_1()
                             .bg(if is_selected {
                                 Palette::accent_soft()
                             } else {
@@ -3361,6 +3445,26 @@ fn selectable_block_html(block: &BlockRecord, visible_start: usize) -> String {
     format!("<pre>{}</pre>", escape_html(text.trim_end_matches('\n')))
 }
 
+const COMPOSER_APPROXIMATE_COLUMNS: usize = 96;
+const COMPOSER_MAX_ROWS: usize = 6;
+const COMPOSER_CHROME_HEIGHT: f32 = 58.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ComposerMetrics {
+    editor_height: f32,
+    total_height: f32,
+}
+
+fn composer_metrics(font_size: f32, line_height: f32, rows: usize) -> ComposerMetrics {
+    let rows = rows.clamp(1, COMPOSER_MAX_ROWS);
+    let row_height = font_size * line_height;
+    let editor_height = row_height * rows as f32 + 8.0;
+    ComposerMetrics {
+        editor_height,
+        total_height: COMPOSER_CHROME_HEIGHT + editor_height,
+    }
+}
+
 fn estimated_editor_rows(text: &str, approximate_columns: usize, max_rows: usize) -> usize {
     let approximate_columns = approximate_columns.max(1);
     let max_rows = max_rows.max(1);
@@ -3601,8 +3705,8 @@ fn on_off(value: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        byte_range_to_input_positions, estimated_editor_rows, git_context_summary, ipv4_segments,
-        is_ipv4_address,
+        byte_range_to_input_positions, composer_metrics, estimated_editor_rows,
+        git_context_summary, ipv4_segments, is_ipv4_address,
     };
     use gpui_component::input::Position;
     use nexus_domain::ByteRange;
@@ -3645,6 +3749,7 @@ mod tests {
             "+2 ~3 ?1 !1 ↑4 ↓2 rebase"
         );
     }
+
     #[test]
     fn ipv4_highlighting_accepts_only_valid_octets() {
         assert!(is_ipv4_address("95.182.114.99"));
@@ -3660,11 +3765,22 @@ mod tests {
             vec!["95.182.114.99", "10.0.0.1"]
         );
     }
+
     #[test]
     fn composer_height_tracks_lines_and_wraps_with_a_cap() {
         assert_eq!(estimated_editor_rows("echo ok", 10, 6), 1);
         assert_eq!(estimated_editor_rows("one\ntwo\nthree", 10, 6), 3);
         assert_eq!(estimated_editor_rows(&"x".repeat(31), 10, 6), 4);
         assert_eq!(estimated_editor_rows(&"x".repeat(100), 10, 6), 6);
+    }
+
+    #[test]
+    fn composer_metrics_grow_and_stop_at_the_row_cap() {
+        let single = composer_metrics(14.0, 1.2, 1);
+        let six = composer_metrics(14.0, 1.2, 6);
+        let overflow = composer_metrics(14.0, 1.2, 100);
+        assert!(six.editor_height > single.editor_height);
+        assert_eq!(overflow, six);
+        assert!(single.total_height > single.editor_height);
     }
 }

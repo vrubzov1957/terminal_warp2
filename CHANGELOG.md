@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.6 — input, picker, pointer menu and launch-context corrections (2026-07-30)
+
+- Reduced the idle composer to one row and unified its one-to-six-row height with overlay positioning.
+- Added an explicit Shift+Enter secondary-enter binding for multiline drafts.
+- Bound Escape inside the focused native overlay query and preserved original-draft restoration.
+- Kept the selected Ctrl+R row visible with fixed row geometry and added a final-row regression test.
+- Extended Up/Down prompt history from current blocks into the bounded in-memory history cache while preserving multiline cursor ownership.
+- Rendered bounded inline ghost text and made Right/Alt+Right fall back to native cursor/word movement when no suggestion is accepted.
+- Prevented right-click from starting text selection, focused the target block and anchored its context menu beside the pointer.
+- Anchored `just dev` shell startup to the repository through `NEXUS_INITIAL_CWD`, while retaining explicit configuration precedence.
+
 ## 0.3.5 — fullscreen recovery, stable pickers and multiline composer (2026-07-30)
 
 - Returned macOS traffic-light placement entirely to the native titlebar and added `Ctrl+Cmd+F` as an explicit fullscreen exit path.

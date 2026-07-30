@@ -41,3 +41,25 @@ Then execute `docs/COMPATIBILITY.md`, including:
 - Instruments input, frame, startup, CPU and memory budgets.
 
 A production release must not be tagged until these gates pass without P0/P1 terminal defects.
+
+## Iteration 6 validation (2026-07-30)
+
+The following checks were executed against the iteration 6 source candidate in the available Linux container:
+
+| Check | Result | Notes |
+|---|---|---|
+| `TERM=xterm python3 scripts/static-validate.py` | passed | Source tree, TOML/plist, local dependencies, generated assets, Rust lexical structure and unfinished-macro scan passed. |
+| Bash syntax for `scripts/*.sh` | passed | `bash -n` reported no errors. |
+| Bash integration syntax | passed | `bash -n assets/shell-integration/nexus-bash-integration.bash` reported no errors. |
+| Python source compilation | passed | All repository Python sources compiled from source text without writing cache files. |
+| TOML and plist parsing | passed | Workspace/config/theme TOML and macOS plist parsed successfully. |
+| Baseline-to-candidate whitespace scan | passed | No trailing whitespace, space-before-tab or malformed EOF additions remain. |
+| `cargo fmt --all -- --check` | not run | `cargo` is not installed in the validation container. |
+| `cargo check --workspace --all-features` | not run | `cargo` is not installed in the validation container. |
+| `cargo clippy --workspace --all-targets --all-features -- -D warnings` | not run | `cargo` is not installed in the validation container. |
+| `cargo test --workspace --all-features` | not run | `cargo` is not installed in the validation container. |
+| `just qa` | not run | `just` is not installed in the validation container. |
+| zsh integration syntax/runtime | not run | `zsh` is not installed in the validation container. |
+| GPUI/macOS runtime verification | not run | The container is Linux and has no macOS windowing, PTY or IME runtime. |
+
+An attempt to bootstrap Rust with rustup failed before download because DNS resolution for `sh.rustup.rs` was unavailable. Therefore the candidate must still pass the mandatory macOS gate before promotion to a release branch or to the persistent `current` tree.

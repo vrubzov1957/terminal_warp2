@@ -20,6 +20,8 @@ The current source also uses the native transparent macOS titlebar with OS-owned
 
 The current source additionally anchors short block timelines at the bottom, provides browser-style SFTP navigation with stale-response protection, retries Git context safely across transient failures/CWD changes, and marks validated existing paths directly in the native editor. The authoritative terminal screen remains `gpui-terminal` backed by `alacritty_terminal`; the local `vte` parser is only a semantic metadata projection.
 
+The latest input hardening starts the composer at one row, grows it to a six-row cap, restores Shift+Enter multiline insertion, keeps Ctrl+R selection inside fixed visible rows and closes the focused query with Escape. Up/Down history combines current-pane commands with the bounded in-memory history cache, while multiline drafts retain editor-owned cursor navigation. Right-click no longer starts text selection, focuses the target block and opens a pointer-anchored action menu. Development launches also pass the repository root explicitly into new local shell sessions so Git context is not lost when the macOS bundle inherits an unrelated process CWD.
+
 ## Approved optional or excluded scope
 
 The following are not blockers because the source specifications classify them as Should/Post-MVP or explicitly exclude them:

@@ -317,6 +317,7 @@ mod tests {
         picker.append_items([Item("aardvark")]);
         assert_eq!(picker.selected_id, selected);
     }
+
     #[test]
     fn visible_window_tracks_cyclic_selection() {
         let mut picker = PickerState::new(OverlayKind::History, String::new(), 0);
@@ -332,5 +333,29 @@ mod tests {
         picker.select_next();
         assert_eq!(picker.selected().map(|item| item.0), Some("a"));
         assert_eq!(picker.visible_window(3).0, 0);
+    }
+
+    #[test]
+    fn visible_window_keeps_the_last_row_visible_for_short_overlays() {
+        let mut picker = PickerState::new(OverlayKind::History, String::new(), 0);
+        picker.replace_items(vec![
+            Item("a"),
+            Item("b"),
+            Item("c"),
+            Item("d"),
+            Item("e"),
+            Item("f"),
+            Item("g"),
+        ]);
+        for _ in 0..6 {
+            picker.select_next();
+        }
+        let (start, rows) = picker.visible_window(4);
+        assert_eq!(picker.selected().map(|item| item.0), Some("g"));
+        assert_eq!(start, 3);
+        assert_eq!(
+            rows.iter().map(|row| row.item.0).collect::<Vec<_>>(),
+            vec!["d", "e", "f", "g"]
+        );
     }
 }

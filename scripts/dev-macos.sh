@@ -4,6 +4,10 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
+# Anchor new shells to the repository even when the .app binary is launched
+# from Finder or another process with an unrelated working directory.
+export NEXUS_INITIAL_CWD="${NEXUS_INITIAL_CWD:-$ROOT}"
+
 if [[ "$(uname -s)" != "Darwin" ]]; then
   exec cargo run -p nexus-app
 fi
