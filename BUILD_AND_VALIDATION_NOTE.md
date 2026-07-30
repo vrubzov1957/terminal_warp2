@@ -79,8 +79,17 @@ The 2026-07-30 pass is based on the `current-14.png` runtime review. It captures
 
 Details and target-Mac acceptance steps are in `docs/ITERATION_8_COMPOSER_HISTORY_MENU_FULLSCREEN_2026-07-30.md`. Dependency-free checks are performed in the packaging environment. Cargo/rustfmt/Clippy/tests, zsh and live GPUI/AppKit behavior remain mandatory native release gates.
 
-## Iteration 10 ghost/history/timeline hardening
+## Iteration 11 shell-aware composer and stable execution
 
-The 2026-07-30 pass is based on the `current-16.png` runtime review. It moves autosuggestion rendering out of the input accessory layout and into a clipped single-line ghost layer, validates that accepted suggestions are exact one-line continuations, accepts them with Tab or Right Arrow at the draft end, and routes prompt/overlay arrows ahead of generic input movement. The block timeline now uses a tracked GPUI `ScrollHandle` so submit and live tail growth remain attached to the newest block without forcing users back down after deliberate upward scrolling. A pane-owned semantic selection model extends a mouse drag across block boundaries and provides select-all/copy/context-menu behavior for the selected transcript.
+The 2026-07-30 pass uses `archive_v10.zip` as its source of truth. It enables the bundled Bash Tree-sitter highlighter in the native composer, aligns ghost text by shaping the real draft in the configured terminal font, removes transient key-context dependencies, keeps ordinary local command execution in the block timeline, replaces inferred tail indexes with the tracked scroll bottom, restores Ctrl/Cmd+C transcript copying and adds persistent nonzero-exit card tinting. Details and target-Mac acceptance steps are in `docs/ITERATION_11_COMPOSER_NAVIGATION_TAIL_SELECTION_2026-07-30.md`.
 
-Dependency-free validation is performed in the packaging environment. Cargo/rustfmt/Clippy/tests and live macOS GPUI behavior remain mandatory release gates because the environment has no Rust toolchain or AppKit runtime. See `docs/ITERATION_10_GHOST_HISTORY_TAIL_SELECTION_2026-07-30.md`.
+Dependency-free validation is executed in the packaging environment. The mandatory native release gates are:
+
+```bash
+cargo fmt --all -- --check
+cargo check --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --all-features
+```
+
+Live GPUI/AppKit behavior must also be verified on macOS. The packaging environment has no Rust toolchain or macOS GUI runtime.

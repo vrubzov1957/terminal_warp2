@@ -1,13 +1,14 @@
 # Changelog
 
-## 0.3.9 — inline ghost, reliable history, tail-follow and timeline selection (2026-07-30)
+## 0.3.11 — shell-aware composer and stable block execution (2026-07-30)
 
-- Replaced the flex suffix accessory with a paint-only, single-line inline ghost continuation that cannot resize the composer or inject display truncation into the accepted command.
-- Rejected multiline/control-character autosuggestions and added Right Arrow acceptance at the physical end of the draft while retaining normal cursor movement elsewhere.
-- Broadened prompt Up/Down ownership and kept explicit pre-input routing so empty-prompt history and Ctrl+R picker navigation are resolved before the generic AutoGrow editor actions.
-- Added a tracked timeline scroll handle with prepaint tail requests; submit and new tail growth stay attached to the newest block while deliberate upward scrolling remains respected.
-- Added cross-block timeline selection with drag extension, `Ctrl+A`/`Cmd+A`, `Cmd+C`/`Ctrl+Shift+C`, Escape cancellation and a context-menu copy action across all selected terminal blocks.
-- Added regression tests for key aliases, strict single-line suggestion state and display-only ghost truncation.
+- Enabled the bundled Bash Tree-sitter CodeEditor mode for conservative Bash/Zsh syntax highlighting without changing command ownership or execution.
+- Aligned inline ghost text by shaping the actual draft with the configured terminal font and gave the native editor the complete available width.
+- Stabilized prompt Up/Down and end-of-line Right Arrow routing across GPUI key spellings.
+- Kept ordinary local commands in the block timeline while they run; direct PTY capture is now an explicit action, while SSH and alternate-screen applications retain full capture.
+- Anchored follow-tail behavior to the tracked scroll surface's actual bottom.
+- Added transcript select-all/copy routing, stronger selected-range feedback and persistent soft red tinting for completed nonzero exits.
+- Added regression tests for key aliases and failed-exit classification.
 
 ## 0.3.8 — composer routing, inverted history and anchored menus (2026-07-30)
 

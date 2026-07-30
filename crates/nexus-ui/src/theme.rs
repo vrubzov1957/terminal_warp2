@@ -16,6 +16,7 @@ impl Palette {
     pub const SUCCESS_HEX: u32 = 0x83e178;
     pub const WARNING_HEX: u32 = 0xf0c46c;
     pub const DANGER_HEX: u32 = 0xff6d7a;
+    pub const DANGER_SOFT_HEX: u32 = 0x4b3545;
     pub const BORDER_HEX: u32 = 0x42586b;
     pub const BLOCK_TINT_HEX: u32 = 0x33757c;
 
@@ -77,6 +78,11 @@ impl Palette {
     #[must_use]
     pub fn danger() -> Rgba {
         rgb(Self::DANGER_HEX)
+    }
+
+    #[must_use]
+    pub fn danger_soft() -> Rgba {
+        rgb(Self::DANGER_SOFT_HEX)
     }
 
     #[must_use]

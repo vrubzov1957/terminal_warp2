@@ -21,6 +21,8 @@ actions!(
         DeleteHistoryEntry,
         ToggleCwdFilter,
         ToggleRepositoryFilter,
+        SelectAllTerminalText,
+        CopyTerminalSelection,
         SubmitPrompt,
     ]
 );
@@ -52,6 +54,8 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-r", OpenHistory, Some("NexusOverlay")),
         KeyBinding::new("ctrl-t", OpenFiles, Some("NexusPrompt")),
         KeyBinding::new("ctrl-space", OpenCompletion, Some("NexusPrompt")),
+        KeyBinding::new("up", PreviousCommand, Some("NexusPrompt")),
+        KeyBinding::new("down", NextCommand, Some("NexusPrompt")),
         KeyBinding::new("tab", AcceptSuggestion, Some("NexusPrompt")),
         KeyBinding::new("right", AcceptSuggestionRight, Some("NexusPrompt")),
         KeyBinding::new("alt-right", AcceptSuggestionWord, Some("NexusPrompt")),
@@ -62,6 +66,38 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-z", ClearPromptInput, Some("NexusPrompt")),
         KeyBinding::new("ctrl-c", ClearPromptInput, Some("NexusOverlay")),
         KeyBinding::new("ctrl-z", ClearPromptInput, Some("NexusOverlay")),
+        KeyBinding::new("ctrl-a", SelectAllTerminalText, Some("NexusPane")),
+        KeyBinding::new("cmd-a", SelectAllTerminalText, Some("NexusPane")),
+        KeyBinding::new(
+            "cmd-c",
+            CopyTerminalSelection,
+            Some("NexusTimelineSelection"),
+        ),
+        KeyBinding::new(
+            "ctrl-shift-c",
+            CopyTerminalSelection,
+            Some("NexusTimelineSelection"),
+        ),
+        KeyBinding::new(
+            "ctrl-c",
+            CopyTerminalSelection,
+            Some("NexusTimelineSelection"),
+        ),
+        KeyBinding::new(
+            "cmd-c",
+            CopyTerminalSelection,
+            Some("NexusTimelineSelection && Input"),
+        ),
+        KeyBinding::new(
+            "ctrl-shift-c",
+            CopyTerminalSelection,
+            Some("NexusTimelineSelection && Input"),
+        ),
+        KeyBinding::new(
+            "ctrl-c",
+            CopyTerminalSelection,
+            Some("NexusTimelineSelection && Input"),
+        ),
         KeyBinding::new("up", PickerPrevious, Some("NexusOverlay")),
         KeyBinding::new("down", PickerNext, Some("NexusOverlay")),
         KeyBinding::new("enter", PickerAccept, Some("NexusOverlay")),
@@ -110,6 +146,12 @@ pub fn init(cx: &mut App) {
         ),
         KeyBinding::new("ctrl-c", ClearPromptInput, Some("NexusPrompt && Input")),
         KeyBinding::new("ctrl-z", ClearPromptInput, Some("NexusPrompt && Input")),
+        KeyBinding::new(
+            "ctrl-a",
+            SelectAllTerminalText,
+            Some("NexusPrompt && Input"),
+        ),
+        KeyBinding::new("cmd-a", SelectAllTerminalText, Some("NexusPrompt && Input")),
         // History search deliberately keeps focus in the main composer. These are
         // therefore more specific than the normal prompt bindings and route list
         // navigation/acceptance to the open picker without a second text field.
