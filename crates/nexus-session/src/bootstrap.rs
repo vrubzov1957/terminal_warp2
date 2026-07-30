@@ -69,14 +69,19 @@ fn prepare_zsh(config: &ShellConfig, mut args: Vec<OsString>) -> io::Result<Boot
     let original_env = original_zdotdir.join(".zshenv");
     let wrapper = format!(
         r#"# Generated per-session by Nexus Terminal. The user's files are not modified.
-typeset -g __NEXUS_ORIGINAL_ZDOTDIR={original}
-if [[ -r "$__NEXUS_ORIGINAL_ZDOTDIR/.zshenv" ]]; then
-  source "$__NEXUS_ORIGINAL_ZDOTDIR/.zshenv"
+# The process starts with ZDOTDIR pointing at this temporary bootstrap directory.
+# Restore the user's real directory before sourcing their .zshenv; otherwise zsh
+# would continue looking for .zprofile/.zshrc in the temporary directory and the
+# user's aliases, plugins, HISTFILE and prompt setup would silently disappear.
+typeset -g __NEXUS_BOOTSTRAP_ZDOTDIR={original}
+export ZDOTDIR="$__NEXUS_BOOTSTRAP_ZDOTDIR"
+if [[ -r "$ZDOTDIR/.zshenv" ]]; then
+  source "$ZDOTDIR/.zshenv"
 fi
-typeset -g __NEXUS_USER_ZDOTDIR="${{ZDOTDIR:-$__NEXUS_ORIGINAL_ZDOTDIR}}"
+typeset -g __NEXUS_USER_ZDOTDIR="${{ZDOTDIR:-$__NEXUS_BOOTSTRAP_ZDOTDIR}}"
 source {integration}
 export ZDOTDIR="$__NEXUS_USER_ZDOTDIR"
-unset __NEXUS_ORIGINAL_ZDOTDIR __NEXUS_USER_ZDOTDIR
+unset __NEXUS_BOOTSTRAP_ZDOTDIR __NEXUS_USER_ZDOTDIR
 "#,
         original = zsh_quote(&original_zdotdir),
         integration = zsh_quote(&integration_path),
@@ -172,5 +177,22 @@ mod tests {
     #[test]
     fn shell_quote_preserves_single_quotes() {
         assert_eq!(shell_single_quote("a'b"), "'a'\\''b'");
+    }
+
+    #[test]
+    fn zsh_wrapper_restores_the_user_zdotdir() {
+        let bootstrap = prepare_zsh(&ShellConfig::default(), Vec::new()).expect("zsh bootstrap");
+        let guard = bootstrap.guard.expect("temporary bootstrap directory");
+        let wrapper = fs::read_to_string(guard.path().join(".zshenv")).expect("wrapper source");
+        let restore = wrapper
+            .find(r#"export ZDOTDIR="$__NEXUS_BOOTSTRAP_ZDOTDIR""#)
+            .expect("restore user ZDOTDIR");
+        let source = wrapper
+            .find(r#"source "$ZDOTDIR/.zshenv""#)
+            .expect("source user .zshenv");
+        let integration = wrapper.find("source '").expect("source Nexus integration");
+        assert!(restore < source);
+        assert!(source < integration);
+        assert!(!wrapper.contains("ZDOTDIR:-$__NEXUS_ORIGINAL_ZDOTDIR"));
     }
 }

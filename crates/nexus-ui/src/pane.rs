@@ -89,17 +89,10 @@ struct OverlayModel {
     repository_filter: bool,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum BlockMenuOrigin {
-    Button,
-    Context,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct BlockMenuState {
     block_id: BlockId,
-    origin: BlockMenuOrigin,
-    anchor: Option<Point<Pixels>>,
+    anchor: Point<Pixels>,
 }
 
 pub struct PaneView {
@@ -107,6 +100,7 @@ pub struct PaneView {
     services: Arc<AppServices>,
     snapshot: ProjectionSnapshot,
     session_id: SessionId,
+    session_start_cwd: PathBuf,
     session: Option<SessionHandle>,
     terminal: Option<Entity<TerminalView>>,
     composer: Entity<InputState>,
@@ -141,6 +135,7 @@ pub struct PaneView {
     paste_suppressed_until: Option<Instant>,
     history_incognito: bool,
     prompt_history_values: Vec<String>,
+    external_prompt_history: Vec<String>,
     prompt_history_index: Option<usize>,
     prompt_history_draft: String,
     programmatic_history_change: bool,
@@ -191,11 +186,21 @@ impl PaneView {
         services: Arc<AppServices>,
         session_command: Option<SessionCommand>,
     ) -> Self {
+        let session_start_cwd = session_command
+            .as_ref()
+            .map(|command| command.cwd.clone())
+            .or_else(|| config.shell.initial_cwd.clone())
+            .or_else(|| std::env::var_os("NEXUS_INITIAL_CWD").map(PathBuf::from))
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("/"));
         let composer = cx.new(|cx| {
+            // AutoGrow is the only gpui-component 0.5.x input mode whose internal
+            // viewport follows the draft height without the code editor's extra
+            // scroll padding. Path validation remains asynchronous and is surfaced
+            // by the composer context chips; diagnostic underlines are enabled again
+            // when upstream supports highlighting in AutoGrow mode.
             InputState::new(window, cx)
-                .code_editor("bash")
-                .line_number(false)
-                .rows(1)
+                .auto_grow(1, COMPOSER_MAX_ROWS)
                 .soft_wrap(true)
                 .placeholder("Type a command…")
         });
@@ -209,6 +214,7 @@ impl PaneView {
         let mut view = Self {
             snapshot: ProjectionSnapshot::empty(nexus_domain::PaneId::new()),
             session_id: initial_session,
+            session_start_cwd,
             config: config.clone(),
             services,
             session: None,
@@ -243,6 +249,7 @@ impl PaneView {
             paste_suppressed_until: None,
             history_incognito: false,
             prompt_history_values: Vec::new(),
+            external_prompt_history: Vec::new(),
             prompt_history_index: None,
             prompt_history_draft: String::new(),
             programmatic_history_change: false,
@@ -362,12 +369,12 @@ impl PaneView {
             &composer,
             window,
             |this, state, event, window, cx| match event {
-                InputEvent::PressEnter { secondary: false } => {
-                    let command = state.read(cx).value().to_string();
-                    this.submit(command, CommandSource::Typed, state, window, cx);
-                }
                 InputEvent::Change => {
                     let new_text = state.read(cx).value().to_string();
+                    let history_overlay_open = this
+                        .overlay
+                        .as_ref()
+                        .is_some_and(|overlay| overlay.picker.kind == OverlayKind::History);
                     if this.programmatic_history_change {
                         this.programmatic_history_change = false;
                     } else {
@@ -378,8 +385,11 @@ impl PaneView {
                         this.paste_suppressed_until =
                             Some(Instant::now() + Duration::from_millis(180));
                     }
-                    this.last_editor_text = new_text;
+                    this.last_editor_text = new_text.clone();
                     this.update_editor_snapshot(window, cx);
+                    if history_overlay_open {
+                        this.refresh_history(new_text, window, cx);
+                    }
                     cx.notify();
                 }
                 InputEvent::Focus => {
@@ -387,7 +397,9 @@ impl PaneView {
                     this.request_git_refresh(window, cx);
                     cx.notify();
                 }
-                InputEvent::Blur | InputEvent::PressEnter { secondary: true } => {}
+                InputEvent::Blur
+                | InputEvent::PressEnter { secondary: false }
+                | InputEvent::PressEnter { secondary: true } => {}
             },
         )
         .detach();
@@ -421,6 +433,7 @@ impl PaneView {
         })
         .detach();
 
+        view.prefetch_shell_history(window, cx);
         view
     }
 
@@ -431,10 +444,8 @@ impl PaneView {
             .clone()
             .filter(|value| !value.trim().is_empty())
             .or_else(|| {
-                self.snapshot
-                    .cwd
-                    .as_ref()
-                    .and_then(|path| path.file_name())
+                self.effective_cwd()
+                    .file_name()
                     .and_then(|name| name.to_str())
                     .map(ToOwned::to_owned)
             })
@@ -499,7 +510,14 @@ impl PaneView {
 
     #[must_use]
     pub fn current_cwd(&self) -> Option<PathBuf> {
-        self.snapshot.cwd.clone()
+        Some(self.effective_cwd().to_path_buf())
+    }
+
+    fn effective_cwd(&self) -> &Path {
+        self.snapshot
+            .cwd
+            .as_deref()
+            .unwrap_or(self.session_start_cwd.as_path())
     }
 
     #[must_use]
@@ -655,7 +673,7 @@ impl PaneView {
             text: Arc::from(text),
             cursor_byte: cursor,
             selection,
-            cwd: self.snapshot.cwd.clone().map(Arc::new),
+            cwd: Some(Arc::new(self.effective_cwd().to_path_buf())),
             git_root: self
                 .controller
                 .git_context
@@ -724,6 +742,32 @@ impl PaneView {
         self._tasks.push(task);
     }
 
+    fn prefetch_shell_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Ok(receiver) = self.services.shell_history.search(ShellHistoryRequest {
+            generation: 0,
+            query: String::new(),
+            limit: 500,
+        }) else {
+            return;
+        };
+        let task = cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(result)) = receiver.recv_async().await {
+                let _ = this.update_in(cx, |this, _, cx| {
+                    let mut seen = HashSet::new();
+                    this.external_prompt_history = result
+                        .entries
+                        .into_iter()
+                        .map(|entry| history_draft_command(&entry.command))
+                        .filter(|command| !command.is_empty())
+                        .filter(|command| seen.insert(command.clone()))
+                        .collect();
+                    cx.notify();
+                });
+            }
+        });
+        self._tasks.push(task);
+    }
+
     fn refresh_shell_catalog(&mut self) {
         if self.snapshot.shell_integration.catalog_generation == self.last_catalog_generation {
             return;
@@ -751,15 +795,7 @@ impl PaneView {
             self.git_refresh_failed = false;
             return;
         }
-        let Some(cwd) = self.snapshot.cwd.clone() else {
-            self.controller.git_context = GitContext::default();
-            self.last_git_cwd = None;
-            self.last_git_completed_block = None;
-            self.last_git_refresh_at = None;
-            self.git_request_pending = false;
-            self.git_refresh_failed = false;
-            return;
-        };
+        let cwd = self.effective_cwd().to_path_buf();
         let completed_block = self
             .snapshot
             .blocks
@@ -801,7 +837,7 @@ impl PaneView {
                         Ok(response)
                             if response.session_id == this.session_id
                                 && response.generation <= this.snapshot.generation
-                                && this.snapshot.cwd.as_ref() == Some(&cwd) =>
+                                && this.effective_cwd() == cwd.as_path() =>
                         {
                             this.controller.git_context = response.context;
                             this.last_git_cwd = Some(cwd.clone());
@@ -1057,21 +1093,23 @@ impl PaneView {
     }
 
     fn open_history(&mut self, _: &OpenHistory, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(overlay) = self.overlay.as_mut()
-            && overlay.picker.kind == OverlayKind::History
+        if self
+            .overlay
+            .as_ref()
+            .is_some_and(|overlay| overlay.picker.kind == OverlayKind::History)
         {
-            overlay.picker.select_next();
-            cx.notify();
+            self.close_overlay(true, window, cx);
             return;
         }
         if !self.can_open_prompt_overlay() || !self.config.ergonomics.history.enabled {
             return;
         }
+        self.open_block_menu = None;
         let draft = self.composer.read(cx).value().to_string();
         self.overlay = Some(OverlayModel {
             picker: PickerState::new(
                 OverlayKind::History,
-                draft,
+                draft.clone(),
                 input_cursor_byte(&self.composer.read(cx)),
             ),
             request_generation: self.controller.overlay_generation.saturating_add(1),
@@ -1079,25 +1117,20 @@ impl PaneView {
             repository_filter: false,
         });
         self.controller.transition(ErgonomicsMode::HistoryOpen);
-        self.overlay_query.update(cx, |input, cx| {
-            set_input_value(input, "", window, cx);
-            input.focus(window, cx);
-        });
-        self.refresh_history(String::new(), window, cx);
+        self.composer
+            .update(cx, |input, cx| input.focus(window, cx));
+        self.refresh_history(draft, window, cx);
     }
 
     fn open_files(&mut self, _: &OpenFiles, window: &mut Window, cx: &mut Context<Self>) {
         if !self.can_open_prompt_overlay() || !self.config.ergonomics.file_picker.enabled {
             return;
         }
+        self.open_block_menu = None;
         let input = self.composer.read(cx);
         let draft = input.value().to_string();
         let cursor = input_cursor_byte(&input);
-        let cwd = self
-            .snapshot
-            .cwd
-            .as_deref()
-            .unwrap_or_else(|| Path::new("."));
+        let cwd = self.effective_cwd();
         let token = token_at_cursor(
             &draft,
             cursor,
@@ -1114,7 +1147,7 @@ impl PaneView {
         let root = token
             .explicit_directory
             .clone()
-            .or_else(|| self.snapshot.cwd.clone())
+            .or_else(|| Some(self.effective_cwd().to_path_buf()))
             .unwrap_or_else(|| PathBuf::from("."));
         let request_generation = self.controller.overlay_generation.saturating_add(1);
         self.overlay = Some(OverlayModel {
@@ -1193,14 +1226,11 @@ impl PaneView {
         if !self.can_open_prompt_overlay() || !self.config.ergonomics.completion.enabled {
             return;
         }
+        self.open_block_menu = None;
         let input = self.composer.read(cx);
         let draft = input.value().to_string();
         let cursor = input_cursor_byte(&input);
-        let Some(cwd) = self.snapshot.cwd.clone() else {
-            self.status_message =
-                Some("Completion requires a current working directory".to_owned());
-            return;
-        };
+        let cwd = self.effective_cwd().to_path_buf();
         let request_generation = self.controller.overlay_generation.saturating_add(1);
         self.overlay = Some(OverlayModel {
             picker: PickerState::new(OverlayKind::Completion, draft.clone(), cursor),
@@ -1271,6 +1301,7 @@ impl PaneView {
     }
 
     fn refresh_history(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
+        let effective_cwd = self.effective_cwd().to_path_buf();
         let Some(overlay) = self.overlay.as_mut() else {
             return;
         };
@@ -1281,10 +1312,7 @@ impl PaneView {
         let request = HistorySearchRequest {
             request_generation: generation,
             query: query.clone(),
-            cwd: overlay
-                .cwd_filter
-                .then(|| self.snapshot.cwd.clone())
-                .flatten(),
+            cwd: overlay.cwd_filter.then(|| effective_cwd.clone()),
             git_root: overlay
                 .repository_filter
                 .then(|| self.controller.git_context.repository_root.clone())
@@ -1496,6 +1524,10 @@ impl PaneView {
     }
 
     fn cancel_overlay(&mut self, _: &CancelOverlay, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open_block_menu.take().is_some() {
+            cx.notify();
+            return;
+        }
         if self.overlay.is_some() {
             self.close_overlay(true, window, cx);
         } else {
@@ -1503,6 +1535,16 @@ impl PaneView {
             self.controller.hide_suggestion();
             cx.notify();
         }
+    }
+
+    fn submit_prompt(&mut self, _: &SubmitPrompt, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay.is_some() {
+            self.accept_picker(&PickerAccept, window, cx);
+            return;
+        }
+        let command = self.composer.read(cx).value().to_string();
+        let composer = self.composer.clone();
+        self.submit(command, CommandSource::Typed, &composer, window, cx);
     }
 
     fn clear_prompt_input(
@@ -1533,11 +1575,19 @@ impl PaneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.navigate_prompt_history(true, window, cx);
+        if self.overlay.is_some() {
+            self.picker_previous(&PickerPrevious, window, cx);
+        } else {
+            self.navigate_prompt_history(true, window, cx);
+        }
     }
 
     fn next_command(&mut self, _: &NextCommand, window: &mut Window, cx: &mut Context<Self>) {
-        self.navigate_prompt_history(false, window, cx);
+        if self.overlay.is_some() {
+            self.picker_next(&PickerNext, window, cx);
+        } else {
+            self.navigate_prompt_history(false, window, cx);
+        }
     }
 
     fn navigate_prompt_history(
@@ -1558,21 +1608,24 @@ impl PaneView {
                 .blocks
                 .iter()
                 .rev()
-                .map(|block| block.command.trim())
+                .map(|block| history_draft_command(&block.command))
             {
-                if !command.is_empty() && !command.contains('\n') && seen.insert(command.to_owned())
-                {
-                    values.push(command.to_owned());
+                if !command.is_empty() && seen.insert(command.clone()) {
+                    values.push(command);
+                }
+            }
+            for command in &self.external_prompt_history {
+                if seen.insert(command.clone()) {
+                    values.push(command.clone());
                 }
             }
             // The hot cache is memory-only on this path. It extends ordinary
             // Up/Down navigation beyond the current pane without adding SQLite
             // or shell-process I/O to the input event.
             for entry in self.services.history.hot_candidates("", 500) {
-                let command = entry.command.trim();
-                if !command.is_empty() && !command.contains('\n') && seen.insert(command.to_owned())
-                {
-                    values.push(command.to_owned());
+                let command = history_draft_command(&entry.command);
+                if !command.is_empty() && seen.insert(command.clone()) {
+                    values.push(command);
                 }
             }
             self.prompt_history_values = values;
@@ -1668,8 +1721,8 @@ impl PaneView {
         };
         let original = overlay.picker.original_draft.clone();
         let replacement = match item.payload {
-            OverlayPayload::History(entry) => Some(entry.command),
-            OverlayPayload::ShellHistory(entry) => Some(entry.command),
+            OverlayPayload::History(entry) => Some(history_draft_command(&entry.command)),
+            OverlayPayload::ShellHistory(entry) => Some(history_draft_command(&entry.command)),
             OverlayPayload::Completion(candidate) => candidate.apply(&original),
             OverlayPayload::File {
                 candidate,
@@ -1716,6 +1769,15 @@ impl PaneView {
         cx.notify();
     }
 
+    fn active_overlay_query(&self, cx: &Context<Self>) -> String {
+        match self.overlay.as_ref().map(|overlay| overlay.picker.kind) {
+            Some(OverlayKind::History) => self.composer.read(cx).value().to_string(),
+            Some(OverlayKind::Completion | OverlayKind::Files) | None => {
+                self.overlay_query.read(cx).value().to_string()
+            }
+        }
+    }
+
     fn delete_history_entry(
         &mut self,
         _: &DeleteHistoryEntry,
@@ -1749,7 +1811,7 @@ impl PaneView {
         if let Err(error) = self.services.history.delete(id) {
             self.status_message = Some(error.to_string());
         }
-        let query = self.overlay_query.read(cx).value().to_string();
+        let query = self.active_overlay_query(cx);
         self.refresh_history(query, window, cx);
     }
 
@@ -1759,11 +1821,16 @@ impl PaneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(overlay) = self.overlay.as_mut()
+        let changed = if let Some(overlay) = self.overlay.as_mut()
             && overlay.picker.kind == OverlayKind::History
         {
             overlay.cwd_filter = !overlay.cwd_filter;
-            let query = self.overlay_query.read(cx).value().to_string();
+            true
+        } else {
+            false
+        };
+        if changed {
+            let query = self.active_overlay_query(cx);
             self.refresh_history(query, window, cx);
         }
     }
@@ -1774,11 +1841,16 @@ impl PaneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(overlay) = self.overlay.as_mut()
+        let changed = if let Some(overlay) = self.overlay.as_mut()
             && overlay.picker.kind == OverlayKind::History
         {
             overlay.repository_filter = !overlay.repository_filter;
-            let query = self.overlay_query.read(cx).value().to_string();
+            true
+        } else {
+            false
+        };
+        if changed {
+            let query = self.active_overlay_query(cx);
             self.refresh_history(query, window, cx);
         }
     }
@@ -1999,12 +2071,7 @@ impl PaneView {
             .resolved_font_family()
             .to_owned()
             .into();
-        let cwd = self
-            .snapshot
-            .cwd
-            .as_ref()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|| "~".to_owned());
+        let cwd = self.effective_cwd().display().to_string();
         let rendered_blocks: Vec<AnyElement> = blocks
             .iter()
             .enumerate()
@@ -2015,6 +2082,8 @@ impl PaneView {
             .collect();
 
         div()
+            .key_context("NexusPrompt")
+            .on_action(cx.listener(Self::cancel_overlay))
             .flex()
             .flex_col()
             .size_full()
@@ -2078,8 +2147,21 @@ impl PaneView {
                     .children(rendered_blocks),
             )
             .child(self.render_composer(cwd, window, cx))
+            .when(self.open_block_menu.is_some(), |this| {
+                this.child(
+                    div()
+                        .id("block-menu-dismiss-layer")
+                        .absolute()
+                        .inset_0()
+                        .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open_block_menu = None;
+                            cx.notify();
+                        })),
+                )
+            })
             .when_some(self.open_block_menu, |this, menu| {
-                this.child(self.render_block_menu_overlay(menu, cx))
+                this.child(self.render_block_menu_overlay(menu, window, cx))
             })
             .when_some(self.overlay.as_ref(), |this, _| {
                 this.child(self.render_overlay(window, cx))
@@ -2178,15 +2260,11 @@ impl PaneView {
                 if event.button != MouseButton::Right {
                     return;
                 }
-                // TextView starts a selection for any mouse button. Intercept the
-                // secondary click before it reaches the selectable child so a
-                // context-menu click cannot create or extend a text selection.
                 cx.stop_propagation();
                 this.focused_block = Some(id);
                 this.open_block_menu = Some(BlockMenuState {
                     block_id: id,
-                    origin: BlockMenuOrigin::Context,
-                    anchor: Some(event.position),
+                    anchor: event.position,
                 });
                 cx.notify();
             }))
@@ -2195,6 +2273,8 @@ impl PaneView {
                     .flex()
                     .items_start()
                     .justify_between()
+                    .w_full()
+                    .min_w_0()
                     .px_4()
                     .pt_3()
                     .pb_2()
@@ -2253,15 +2333,20 @@ impl PaneView {
                                             .text_color(Palette::foreground())
                                     })
                                     .child("⋮")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                    .on_click(cx.listener(move |this, _, window, cx| {
                                         this.focused_block = Some(id);
                                         let menu = BlockMenuState {
                                             block_id: id,
-                                            origin: BlockMenuOrigin::Button,
-                                            anchor: None,
+                                            anchor: window.mouse_position(),
                                         };
-                                        this.open_block_menu =
-                                            (this.open_block_menu != Some(menu)).then_some(menu);
+                                        this.open_block_menu = if this
+                                            .open_block_menu
+                                            .is_some_and(|open| open.block_id == id)
+                                        {
+                                            None
+                                        } else {
+                                            Some(menu)
+                                        };
                                         cx.notify();
                                     })),
                             ),
@@ -2392,6 +2477,7 @@ impl PaneView {
     fn render_block_menu_overlay(
         &self,
         menu: BlockMenuState,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let block = self
@@ -2421,19 +2507,34 @@ impl PaneView {
         let block_for_output_copy = block.clone();
         let block_for_visible_copy = block.clone();
         let command_for_rerun = block.command.clone();
+        let viewport = window.viewport_size();
+        let menu_width = px(220.0);
+        let menu_height = px(336.0);
+        let margin = px(8.0);
+        let top_bar_height = px(42.0);
+        let anchor_y = menu.anchor.y - top_bar_height;
+        let right_x = menu.anchor.x + margin;
+        let left_x = menu.anchor.x - menu_width - margin;
+        let requested_x = if right_x + menu_width <= viewport.width - margin {
+            right_x
+        } else {
+            left_x
+        };
+        let max_x = pixels_max(margin, viewport.width - menu_width - margin);
+        let max_y = pixels_max(
+            margin,
+            viewport.height - top_bar_height - menu_height - margin,
+        );
+        let menu_x = clamp_pixels(requested_x, margin, max_x);
+        let menu_y = clamp_pixels(anchor_y - px(12.0), margin, max_y);
 
         div()
             .id("block-context-menu")
             .absolute()
-            .when_some(menu.anchor, |this, anchor| {
-                this.left(anchor.x + px(8.0)).top(anchor.y + px(8.0))
-            })
-            .when(menu.origin == BlockMenuOrigin::Button, |this| {
-                this.right(px(18.0))
-                    .bottom(px(self.composer_overlay_bottom()))
-            })
-            .w(px(220.0))
-            .max_h(px(360.0))
+            .left(menu_x)
+            .top(menu_y)
+            .w(menu_width)
+            .max_h(menu_height)
             .overflow_y_scroll()
             .rounded_lg()
             .border_1()
@@ -2585,7 +2686,6 @@ impl PaneView {
         if snapshot.generation != self.controller.editor_generation
             || self.fallback_suggestion_hidden_generation == Some(snapshot.generation)
             || !matches!(snapshot.interaction_mode, InteractionMode::NativePrompt)
-            || !snapshot.prompt_confirmed
             || snapshot.text.is_empty()
             || snapshot.valid_cursor() != snapshot.text.len()
             || snapshot.selection.is_some()
@@ -2602,7 +2702,8 @@ impl PaneView {
             .blocks
             .iter()
             .rev()
-            .map(|block| block.command.trim())
+            .map(|block| history_draft_command(&block.command))
+            .chain(self.external_prompt_history.iter().cloned())
             .find(|command| {
                 command.len() > prefix.len()
                     && command.starts_with(prefix)
@@ -2615,7 +2716,7 @@ impl PaneView {
         Some(Suggestion {
             generation: snapshot.generation,
             replacement: ByteRange::new(0, prefix.len()),
-            full_text: Arc::from(command),
+            full_text: Arc::from(command.as_str()),
             suffix: Arc::from(suffix),
             source: CompletionSource::History,
         })
@@ -2682,17 +2783,16 @@ impl PaneView {
             self.config.terminal.line_height,
             visual_rows,
         );
-        let ghost_left =
-            42.0 + editor_text.chars().count() as f32 * self.config.terminal.font_size * 0.61;
         let inline_ghost = ghost.filter(|_| {
             self.overlay.is_none()
                 && editor_line_count == 1
                 && editor_text.chars().count() <= COMPOSER_APPROXIMATE_COLUMNS
         });
-        let prompt_context = if editor_line_count > 1 {
-            "NexusPrompt ComposerMultiLine"
-        } else {
-            "NexusPrompt ComposerSingleLine"
+        let prompt_context = match (self.overlay.is_some(), editor_line_count > 1) {
+            (true, true) => "NexusPrompt NexusOverlay ComposerMultiLine",
+            (true, false) => "NexusPrompt NexusOverlay ComposerSingleLine",
+            (false, true) => "NexusPrompt ComposerMultiLine",
+            (false, false) => "NexusPrompt ComposerSingleLine",
         };
         let footer_hint = if editor_line_count > 1 {
             format!("{editor_line_count} lines · Enter runs · Shift+Enter newline")
@@ -2709,6 +2809,14 @@ impl PaneView {
             .on_action(cx.listener(Self::accept_suggestion_word))
             .on_action(cx.listener(Self::cancel_overlay))
             .on_action(cx.listener(Self::clear_prompt_input))
+            .on_action(cx.listener(Self::submit_prompt))
+            .on_action(cx.listener(Self::picker_next))
+            .on_action(cx.listener(Self::picker_previous))
+            .on_action(cx.listener(Self::picker_previous_page))
+            .on_action(cx.listener(Self::accept_picker))
+            .on_action(cx.listener(Self::delete_history_entry))
+            .on_action(cx.listener(Self::toggle_cwd_filter))
+            .on_action(cx.listener(Self::toggle_repository_filter))
             .on_action(cx.listener(Self::previous_command))
             .on_action(cx.listener(Self::next_command))
             .flex()
@@ -2780,19 +2888,22 @@ impl PaneView {
             .child(
                 div()
                     .flex()
-                    .items_start()
+                    .items_center()
                     .relative()
                     .h(px(metrics.editor_height))
                     .rounded_lg()
                     .bg(Palette::surface_muted())
                     .border_1()
                     .border_color(Palette::border())
-                    .px_3()
-                    .py_1()
+                    .px_2()
                     .child(
                         div()
-                            .pt_1()
-                            .pr_2()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .h_full()
+                            .w(px(28.0))
+                            .flex_shrink_0()
                             .text_color(Palette::accent())
                             .font_family(font_family.clone())
                             .child("❯"),
@@ -2804,26 +2915,31 @@ impl PaneView {
                             .min_w_0()
                             .font_family(font_family.clone())
                             .text_size(px(self.config.terminal.font_size))
-                            .child(Input::new(&self.composer).appearance(false).h_full()),
-                    )
-                    .when_some(inline_ghost, |this, suffix| {
-                        this.child(
-                            div()
-                                .absolute()
-                                .left(px(ghost_left))
-                                .top(px(5.0))
-                                .max_w(px(520.0))
-                                .overflow_hidden()
-                                .font_family(font_family.clone())
-                                .text_size(px(self.config.terminal.font_size))
-                                .text_color(Palette::faint())
-                                .child(suffix),
-                        )
-                    }),
+                            .when_some(inline_ghost.clone(), |this, suffix| {
+                                this.child(
+                                    Input::new(&self.composer)
+                                        .appearance(false)
+                                        .h_full()
+                                        .suffix(
+                                            div()
+                                                .max_w(px(520.0))
+                                                .overflow_hidden()
+                                                .font_family(font_family.clone())
+                                                .text_size(px(self.config.terminal.font_size))
+                                                .text_color(Palette::faint())
+                                                .child(suffix),
+                                        ),
+                                )
+                            })
+                            .when(inline_ghost.is_none(), |this| {
+                                this.child(Input::new(&self.composer).appearance(false).h_full())
+                            }),
+                    ),
             )
             .child(
                 div()
                     .flex()
+                    .items_center()
                     .min_h(px(16.0))
                     .justify_between()
                     .text_size(px(9.5))
@@ -2927,7 +3043,7 @@ impl PaneView {
                             .text_color(Palette::faint())
                             .child(match overlay.picker.kind {
                                 OverlayKind::History => format!(
-                                    "CWD {} · Repo {}",
+                                    "Composer filters · CWD {} · Repo {}",
                                     on_off(overlay.cwd_filter),
                                     on_off(overlay.repository_filter)
                                 ),
@@ -2935,16 +3051,18 @@ impl PaneView {
                             }),
                     ),
             )
-            .child(
-                div()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(Palette::border())
-                    .bg(Palette::background())
-                    .px_2()
-                    .py_1()
-                    .child(Input::new(&self.overlay_query).appearance(false)),
-            )
+            .when(overlay.picker.kind != OverlayKind::History, |this| {
+                this.child(
+                    div()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(Palette::border())
+                        .bg(Palette::background())
+                        .px_2()
+                        .py_1()
+                        .child(Input::new(&self.overlay_query).appearance(false)),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -3076,6 +3194,37 @@ impl Render for PaneView {
     }
 }
 
+fn clamp_pixels(value: Pixels, minimum: Pixels, maximum: Pixels) -> Pixels {
+    if value < minimum {
+        minimum
+    } else if value > maximum {
+        maximum
+    } else {
+        value
+    }
+}
+
+fn pixels_max(left: Pixels, right: Pixels) -> Pixels {
+    if left > right { left } else { right }
+}
+
+fn history_draft_command(command: &str) -> String {
+    let normalized = command.replace("\r\n", "\n").replace('\r', "\n");
+    let mut result = String::new();
+    for raw_line in normalized.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let line = line.strip_suffix('\\').unwrap_or(line).trim_end();
+        if !result.is_empty() {
+            result.push(' ');
+        }
+        result.push_str(line);
+    }
+    result
+}
+
 fn overlay_badge_colors(tone: OverlayBadgeTone) -> (gpui::Rgba, gpui::Rgba) {
     match tone {
         OverlayBadgeTone::Neutral => (Palette::surface_muted(), Palette::faint()),
@@ -3154,7 +3303,7 @@ fn history_item(entry: HistoryEntry) -> OverlayItem {
     );
     OverlayItem {
         id: entry.id.to_string(),
-        primary: entry.command.clone(),
+        primary: history_draft_command(&entry.command),
         secondary,
         badge: entry
             .exit_code
@@ -3182,7 +3331,7 @@ fn shell_history_item(entry: ShellHistoryEntry) -> OverlayItem {
             entry.path.display(),
             entry.line_number
         ),
-        primary: entry.command.clone(),
+        primary: history_draft_command(&entry.command),
         secondary: format!("{} · line {}", file_name, entry.line_number),
         badge: format!("{} · L{}", source.label(), entry.line_number),
         badge_tone,
@@ -3447,7 +3596,7 @@ fn selectable_block_html(block: &BlockRecord, visible_start: usize) -> String {
 
 const COMPOSER_APPROXIMATE_COLUMNS: usize = 96;
 const COMPOSER_MAX_ROWS: usize = 6;
-const COMPOSER_CHROME_HEIGHT: f32 = 58.0;
+const COMPOSER_CHROME_HEIGHT: f32 = 52.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct ComposerMetrics {
@@ -3706,7 +3855,7 @@ fn on_off(value: bool) -> &'static str {
 mod tests {
     use super::{
         byte_range_to_input_positions, composer_metrics, estimated_editor_rows,
-        git_context_summary, ipv4_segments, is_ipv4_address,
+        git_context_summary, history_draft_command, ipv4_segments, is_ipv4_address,
     };
     use gpui_component::input::Position;
     use nexus_domain::ByteRange;
@@ -3763,6 +3912,14 @@ mod tests {
                 .map(|(text, _)| text.as_str())
                 .collect::<Vec<_>>(),
             vec!["95.182.114.99", "10.0.0.1"]
+        );
+    }
+
+    #[test]
+    fn shell_history_multiline_command_becomes_a_safe_single_line_draft() {
+        assert_eq!(
+            history_draft_command(concat!("echo alpha \\", "\n", "  beta\n  gamma")),
+            "echo alpha beta gamma"
         );
     }
 

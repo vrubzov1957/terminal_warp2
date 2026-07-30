@@ -2329,8 +2329,9 @@ impl WorkspaceView {
             )
     }
 
-    fn render_top_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_top_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active_tab = self.active_tab;
+        let fullscreen = window.is_fullscreen();
         div()
             .id("workspace-tab-list")
             .relative()
@@ -2520,6 +2521,27 @@ impl WorkspaceView {
                     })),
             )
             .child(div().flex_1().window_control_area(WindowControlArea::Drag))
+            .when(fullscreen, |this| {
+                this.child(
+                    div()
+                        .id("exit-fullscreen")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(42.0))
+                        .h_full()
+                        .cursor_pointer()
+                        .text_size(px(15.0))
+                        .text_color(Palette::muted())
+                        .hover(|this| this.bg(Palette::surface_raised()))
+                        .child("↙")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            window.toggle_fullscreen();
+                            this.menu_open = false;
+                            cx.notify();
+                        })),
+                )
+            })
             .child(
                 div()
                     .id("ssh-manager-toggle")
@@ -3005,7 +3027,7 @@ impl WorkspaceView {
 }
 
 impl Render for WorkspaceView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active_pane = self.tabs.get(self.active_tab).map(|tab| tab.pane.clone());
         let ssh_connection_overlay = self.render_ssh_connection_overlay(cx).into_any_element();
         div()
@@ -3034,7 +3056,7 @@ impl Render for WorkspaceView {
             .size_full()
             .bg(Palette::background())
             .text_color(Palette::foreground())
-            .child(self.render_top_bar(cx))
+            .child(self.render_top_bar(window, cx))
             .when(self.screen == WorkspaceScreen::Terminal, |this| {
                 this.child(
                     div()

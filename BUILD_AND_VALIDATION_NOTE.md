@@ -64,3 +64,11 @@ The 2026-07-30 pass compacts and bounds the multiline composer, explicitly route
 
 Dependency-free validation is performed in the packaging environment. The Rust toolchain is still unavailable; a bootstrap attempt failed on DNS resolution for `sh.rustup.rs`. Cargo compilation, rustfmt, Clippy, tests and live macOS GPUI behavior remain mandatory release gates.
 
+
+## Iteration 7 prompt/window/zsh hardening
+
+The 2026-07-30 pass reduces the default small-screen window, adds a visible fullscreen escape action without replacing native AppKit traffic lights, consolidates the composer into a bounded AutoGrow input, and formalizes Enter/Shift+Enter/Tab/Right/Up/Down routing. Ctrl+R now uses the main composer and restores its original draft on cancellation; ordinary history navigation includes prefetched zsh/Bash history without keypress-time I/O. Block menus are pointer-anchored and viewport-clamped, and Git uses the session launch CWD before OSC 7.
+
+The pass also fixes a zsh bootstrap defect in which the temporary bootstrap `ZDOTDIR` could remain authoritative and prevent the user's `.zprofile`/`.zshrc`, plugins and history configuration from loading. Details are in `docs/ITERATION_7_WINDOW_COMPOSER_HISTORY_MENU_GIT_2026-07-30.md`.
+
+Dependency-free validation is performed in the packaging environment. Cargo/rustfmt/Clippy/tests and live macOS GPUI/AppKit behavior remain mandatory release gates because the environment has no Rust toolchain, zsh or macOS GUI runtime.

@@ -21,6 +21,7 @@ actions!(
         DeleteHistoryEntry,
         ToggleCwdFilter,
         ToggleRepositoryFilter,
+        SubmitPrompt,
     ]
 );
 
@@ -88,10 +89,21 @@ pub fn init(cx: &mut App) {
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("f11", ToggleFullScreen, Some("NexusWorkspace")),
         // InputState owns a more specific `Input` key context. These combined
-        // bindings intentionally override its cursor/indent actions only in the
-        // single-line command composer, not in settings fields or multi-line drafts.
-        KeyBinding::new("up", PreviousCommand, Some("ComposerSingleLine && Input")),
-        KeyBinding::new("down", NextCommand, Some("ComposerSingleLine && Input")),
+        // bindings override its cursor/indent actions only inside the Nexus composer.
+        // Plain Enter is a Nexus action so the code-editor widget cannot insert a
+        // newline before the command is submitted. Shift+Enter remains the explicit
+        // multiline-editing action.
+        KeyBinding::new(
+            "up",
+            PreviousCommand,
+            Some("NexusPrompt && ComposerSingleLine && Input"),
+        ),
+        KeyBinding::new(
+            "down",
+            NextCommand,
+            Some("NexusPrompt && ComposerSingleLine && Input"),
+        ),
+        KeyBinding::new("enter", SubmitPrompt, Some("NexusPrompt && Input")),
         KeyBinding::new("tab", AcceptSuggestion, Some("NexusPrompt && Input")),
         KeyBinding::new("right", AcceptSuggestionRight, Some("NexusPrompt && Input")),
         KeyBinding::new(
@@ -106,5 +118,32 @@ pub fn init(cx: &mut App) {
         ),
         KeyBinding::new("ctrl-c", ClearPromptInput, Some("NexusPrompt && Input")),
         KeyBinding::new("ctrl-z", ClearPromptInput, Some("NexusPrompt && Input")),
+        // History search deliberately keeps focus in the main composer. These are
+        // therefore more specific than the normal prompt bindings and route list
+        // navigation/acceptance to the open picker without a second text field.
+        KeyBinding::new("ctrl-r", OpenHistory, Some("NexusOverlay && Input")),
+        KeyBinding::new("up", PickerPrevious, Some("NexusOverlay && Input")),
+        KeyBinding::new("down", PickerNext, Some("NexusOverlay && Input")),
+        KeyBinding::new("enter", PickerAccept, Some("NexusOverlay && Input")),
+        KeyBinding::new("tab", PickerAccept, Some("NexusOverlay && Input")),
+        KeyBinding::new(
+            "shift-tab",
+            PickerPreviousPage,
+            Some("NexusOverlay && Input"),
+        ),
+        KeyBinding::new(
+            "shift-delete",
+            DeleteHistoryEntry,
+            Some("NexusOverlay && Input"),
+        ),
+        KeyBinding::new("ctrl-f", ToggleCwdFilter, Some("NexusOverlay && Input")),
+        KeyBinding::new(
+            "ctrl-g",
+            ToggleRepositoryFilter,
+            Some("NexusOverlay && Input"),
+        ),
+        KeyBinding::new("escape", CancelOverlay, Some("NexusOverlay && Input")),
+        KeyBinding::new("ctrl-c", ClearPromptInput, Some("NexusOverlay && Input")),
+        KeyBinding::new("ctrl-z", ClearPromptInput, Some("NexusOverlay && Input")),
     ]);
 }

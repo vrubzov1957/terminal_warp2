@@ -63,3 +63,26 @@ The following checks were executed against the iteration 6 source candidate in t
 | GPUI/macOS runtime verification | not run | The container is Linux and has no macOS windowing, PTY or IME runtime. |
 
 An attempt to bootstrap Rust with rustup failed before download because DNS resolution for `sh.rustup.rs` was unavailable. Therefore the candidate must still pass the mandatory macOS gate before promotion to a release branch or to the persistent `current` tree.
+
+## Iteration 7 validation (2026-07-30)
+
+The iteration 7 candidate is validated in the same Linux packaging environment. Static checks can validate source/package consistency but cannot prove Rust type correctness or macOS window/input behavior.
+
+| Check | Result | Notes |
+|---|---|---|
+| `python3 scripts/static-validate.py` | passed | Repository structure, local path dependencies, TOML/plist data, required assets, Rust lexical structure and unfinished-macro scan passed. |
+| Bash syntax for `scripts/*.sh` | passed | `bash -n` reported no errors. |
+| Bash integration syntax | passed | `bash -n assets/shell-integration/nexus-bash-integration.bash` reported no errors. |
+| Python source compilation | passed | Repository Python sources compiled from source text without cache output. |
+| TOML and plist parsing | passed | All repository TOML files and macOS plist files parsed successfully. |
+| Source whitespace/EOF scan | passed | No trailing whitespace, space-before-tab or missing final newline was detected in text sources. |
+| Iteration-specific source assertions | passed | Window bounds, AutoGrow composer, Ctrl+R main-input routing, effective-CWD fallback, viewport menu clamp and zsh `ZDOTDIR` restoration are present. |
+| `cargo fmt --all -- --check` | not run | `cargo`/`rustfmt` are unavailable. |
+| `cargo check --workspace --all-features` | not run | `cargo`/`rustc` are unavailable. |
+| `cargo clippy --workspace --all-targets --all-features -- -D warnings` | not run | Rust toolchain is unavailable. |
+| `cargo test --workspace --all-features` | not run | Rust toolchain is unavailable. |
+| `just qa` | not run | `just` is unavailable. |
+| zsh wrapper syntax/runtime | not run | `zsh` is unavailable. The generated source ordering is covered by a Rust unit test that must run on the target toolchain. |
+| GPUI/AppKit runtime | not run | Linux cannot validate macOS native traffic lights, resize hit-testing, fullscreen titlebar, IME or pointer coordinates. |
+
+The candidate must not replace the persistent `current` tree until the native macOS gate succeeds.

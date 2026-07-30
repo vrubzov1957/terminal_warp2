@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.7 — prompt state machine, zsh bootstrap and small-screen geometry (2026-07-30)
+
+- Reduced the default macOS window to 960×600 with a 640×420 minimum and added an in-app fullscreen exit control while retaining OS-owned traffic lights and edge resize.
+- Replaced the padded code-editor composer with a one-to-six-row AutoGrow input so draft text, border, scrolling and muted suggestion share one surface.
+- Routed plain Enter through `SubmitPrompt`, retained Shift+Enter for a newline, and made Tab/Right/Alt+Right resolve suggestion/completion before native fallback movement.
+- Reworked Ctrl+R to filter through the main composer, restore the original draft on second Ctrl+R/Escape/Ctrl+C/Ctrl+Z, and retain cyclic visible picker navigation.
+- Added bounded `.zsh_history`/Bash history prefetch for ordinary Up/Down navigation and normalized recalled multiline events to a single-line draft.
+- Made Git refresh use the session launch CWD before OSC 7, and fixed the zsh bootstrap so the temporary `ZDOTDIR` cannot suppress user `.zprofile`/`.zshrc`, plugins or HISTFILE.
+- Clamped a shared right-click/three-dot block menu to the live viewport and closed it on Escape, action or outside click; completed block text remains natively selectable.
+- Kept executable discovery asynchronous/cache-based and documented the pinned input component's AutoGrow diagnostic-underline limitation.
+
 ## 0.3.6 — input, picker, pointer menu and launch-context corrections (2026-07-30)
 
 - Reduced the idle composer to one row and unified its one-to-six-row height with overlay positioning.

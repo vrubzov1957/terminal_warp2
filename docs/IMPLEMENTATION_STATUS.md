@@ -53,3 +53,13 @@ The remaining Stage 3 product gaps include Quick Connect, full folders/tags/favo
 ## Release validation still required
 
 This repository was assembled in an environment without Rust or a macOS runtime. Therefore cargo compilation, GPUI execution, PTY/TUI conformance, IME, Instruments budgets and the 24-hour soak are release gates rather than completed claims. See `VALIDATION_REPORT.md`.
+
+## Iteration 7 prompt/window correction
+
+The current candidate additionally uses a 960×600 default native macOS window with a 640×420 minimum, exposes a fullscreen-only exit action, and keeps AppKit responsible for traffic lights and edge resize. The native prompt is one AutoGrow surface capped at six rows; Enter submits, Shift+Enter inserts a newline, and Tab/Right/Alt+Right resolve suggestion state before completion or cursor fallback.
+
+Ctrl+R now uses the main composer as its live query, restores the original draft on cancellation/toggle, and retains cyclic visible picker selection. Ordinary single-line Up/Down navigation combines current blocks, prefetched zsh/Bash history and the bounded Nexus hot cache without performing I/O in the key event. Recalled multiline history is normalized only for insertion, not rewritten in persistence.
+
+Git context falls back to the session launch directory until OSC 7 is available. The zsh bootstrap restores the user's real `ZDOTDIR` before loading startup files, preventing Nexus's temporary bootstrap directory from suppressing `.zprofile`, `.zshrc`, plugins, aliases or `HISTFILE` configuration.
+
+Exact path diagnostic underlines are not claimed in AutoGrow mode with the pinned `gpui-component 0.5.1`; safe path validation and context chips remain active. Full SSH Manager 1.0, complete transfer/forwarding/reconnect flows and Enhanced Remote remain outside the completed claim.
