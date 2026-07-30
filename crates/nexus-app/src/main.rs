@@ -1,5 +1,5 @@
 use gpui::{App, AppContext, Application, TitlebarOptions, WindowBounds, WindowOptions, px, size};
-use gpui_component::{Root, Theme};
+use gpui_component::{Root, Theme, highlighter::HighlightTheme};
 use nexus_domain::AppConfig;
 use nexus_ui::WorkspaceView;
 use tracing_subscriber::EnvFilter;
@@ -21,6 +21,11 @@ fn main() -> anyhow::Result<()> {
         let theme = Theme::global_mut(cx);
         theme.mono_font_family = config.terminal.resolved_font_family().to_owned().into();
         theme.mono_font_size = px(config.terminal.font_size);
+        // Nexus always renders a dark terminal surface, independently of the macOS
+        // appearance setting. Pin the editor syntax palette to the matching built-in
+        // dark theme so Bash/Zsh Tree-sitter spans do not inherit low-contrast light
+        // editor colors. This does not change command parsing or execution semantics.
+        theme.highlight_theme = HighlightTheme::default_dark();
 
         let bounds = WindowBounds::centered(size(px(960.0), px(600.0)), cx);
         cx.open_window(

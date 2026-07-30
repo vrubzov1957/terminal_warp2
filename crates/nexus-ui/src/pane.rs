@@ -5,14 +5,17 @@ use crate::{
 };
 use gpui::{
     AnyElement, ClipboardItem, Context, Edges, Entity, EntityInputHandler, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle, SharedString, Task, TextRun,
-    Window, div, font, prelude::*, px,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle,
+    SharedString, Task, TextRun, Window, div, font, prelude::*, px,
 };
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::text::TextView;
 use gpui_component::{
     highlighter::{Diagnostic, DiagnosticSeverity},
-    input::{Input, InputEvent, InputState, MoveDown, MoveRight, MoveToNextWord, MoveUp, Position},
+    input::{
+        Copy as InputCopy, IndentInline, Input, InputEvent, InputState, MoveDown, MoveRight,
+        MoveToNextWord, MoveUp, Position, SelectAll as InputSelectAll,
+    },
 };
 use gpui_terminal::{TerminalConfig as GpuiTerminalConfig, TerminalView};
 use nexus_domain::{
@@ -1740,6 +1743,9 @@ impl PaneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.timeline_selection.is_some() && self.copy_timeline_selection(cx) {
+            return;
+        }
         if self.overlay.is_some() {
             self.close_overlay(true, window, cx);
             return;
@@ -2649,6 +2655,8 @@ impl PaneView {
 
         div()
             .key_context(pane_context)
+            .capture_action(cx.listener(Self::capture_input_select_all))
+            .capture_action(cx.listener(Self::capture_input_copy))
             .capture_key_down(cx.listener(Self::handle_timeline_key_down))
             .on_action(cx.listener(Self::cancel_overlay))
             .on_action(cx.listener(Self::select_all_terminal_text))
@@ -2870,10 +2878,16 @@ impl PaneView {
             .capture_any_mouse_down(cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                 match event.button {
                     MouseButton::Left => {
+                        // Keep TextView's character selection intact. The pane only records a
+                        // semantic anchor so dragging into a sibling block can continue as a
+                        // block-range selection without stealing the original mouse event.
                         this.begin_timeline_selection(id);
                         this.open_block_menu = None;
                     }
                     MouseButton::Right => {
+                        // TextView starts a selection for any mouse button. Intercept the
+                        // secondary click before it reaches the selectable child so a
+                        // context-menu click cannot create or extend a text selection.
                         cx.stop_propagation();
                         this.focused_block = Some(id);
                         this.open_block_menu = Some(BlockMenuState {
@@ -3401,18 +3415,128 @@ impl PaneView {
         .total_height
     }
 
+    fn timeline_is_visible(&self) -> bool {
+        let mode = self.effective_mode();
+        matches!(mode, InteractionMode::NativePrompt)
+            || (matches!(mode, InteractionMode::InlinePassthrough)
+                && !self.inline_capture_expanded
+                && !matches!(&self.snapshot.pane_kind, PaneKind::Ssh { .. }))
+    }
+
+    fn capture_input_indent_inline(
+        &mut self,
+        _: &IndentInline,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.effective_mode(), InteractionMode::NativePrompt) {
+            return;
+        }
+        cx.stop_propagation();
+        self.accept_suggestion(&AcceptSuggestion, window, cx);
+    }
+
+    fn capture_input_move_up(&mut self, _: &MoveUp, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.effective_mode(), InteractionMode::NativePrompt) {
+            return;
+        }
+        if self.overlay.is_some() {
+            cx.stop_propagation();
+            self.picker_previous(&PickerPrevious, window, cx);
+            return;
+        }
+        let (line, may_browse_history) = {
+            let input = self.composer.read(cx);
+            (
+                input.cursor_position().line as usize,
+                self.prompt_history_index.is_some() || input.value().is_empty(),
+            )
+        };
+        if may_browse_history && line == 0 {
+            cx.stop_propagation();
+            self.navigate_prompt_history(true, window, cx);
+        }
+    }
+
+    fn capture_input_move_down(
+        &mut self,
+        _: &MoveDown,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.effective_mode(), InteractionMode::NativePrompt) {
+            return;
+        }
+        if self.overlay.is_some() {
+            cx.stop_propagation();
+            self.picker_next(&PickerNext, window, cx);
+            return;
+        }
+        let (line, last_line, may_browse_history) = {
+            let input = self.composer.read(cx);
+            (
+                input.cursor_position().line as usize,
+                input.value().bytes().filter(|byte| *byte == b'\n').count(),
+                self.prompt_history_index.is_some() || input.value().is_empty(),
+            )
+        };
+        if may_browse_history && line >= last_line {
+            cx.stop_propagation();
+            self.navigate_prompt_history(false, window, cx);
+        }
+    }
+
+    fn capture_input_move_right(
+        &mut self,
+        _: &MoveRight,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.effective_mode(), InteractionMode::NativePrompt) || self.overlay.is_some()
+        {
+            return;
+        }
+        let has_terminal_suggestion = {
+            let input = self.composer.read(cx);
+            input_cursor_byte(&input) == input.value().len() && self.resolved_suggestion().is_some()
+        };
+        if has_terminal_suggestion {
+            cx.stop_propagation();
+            self.accept_suggestion_right(&AcceptSuggestionRight, window, cx);
+        }
+    }
+
+    fn capture_input_select_all(
+        &mut self,
+        _: &InputSelectAll,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.overlay.is_none()
+            && self.active_search_block.is_none()
+            && self.timeline_is_visible()
+            && self.select_all_timeline_blocks(cx)
+        {
+            cx.stop_propagation();
+        }
+    }
+
+    fn capture_input_copy(&mut self, _: &InputCopy, _: &mut Window, cx: &mut Context<Self>) {
+        if self.timeline_selection.is_some() && self.copy_timeline_selection(cx) {
+            cx.stop_propagation();
+        }
+    }
+
     fn handle_timeline_key_down(
         &mut self,
         event: &KeyDownEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mode = self.effective_mode();
-        let timeline_visible = matches!(mode, InteractionMode::NativePrompt)
-            || (matches!(mode, InteractionMode::InlinePassthrough)
-                && !self.inline_capture_expanded
-                && !matches!(&self.snapshot.pane_kind, PaneKind::Ssh { .. }));
-        if self.overlay.is_some() || self.active_search_block.is_some() || !timeline_visible {
+        if self.overlay.is_some()
+            || self.active_search_block.is_some()
+            || !self.timeline_is_visible()
+        {
             return;
         }
         let key = event.keystroke.key.as_str();
@@ -3586,6 +3710,8 @@ impl PaneView {
         let input_color = composer_input_color(&editor_text);
         let input_line_height =
             px(self.config.terminal.font_size * self.config.terminal.line_height);
+        let editor_content_height =
+            self.config.terminal.font_size * self.config.terminal.line_height * visual_rows as f32;
         let inline_ghost = ghost.filter(|_| self.overlay.is_none() && editor_line_count == 1);
         let ghost_prefix_width = inline_ghost.as_ref().map_or(px(0.0), |_| {
             single_line_text_width(
@@ -3610,6 +3736,12 @@ impl PaneView {
         };
         div()
             .key_context(prompt_context)
+            .capture_action(cx.listener(Self::capture_input_indent_inline))
+            .capture_action(cx.listener(Self::capture_input_move_up))
+            .capture_action(cx.listener(Self::capture_input_move_down))
+            .capture_action(cx.listener(Self::capture_input_move_right))
+            .capture_action(cx.listener(Self::capture_input_select_all))
+            .capture_action(cx.listener(Self::capture_input_copy))
             .capture_key_down(cx.listener(Self::handle_composer_key_down))
             .on_action(cx.listener(Self::open_history))
             .on_action(cx.listener(Self::open_files))
@@ -3722,6 +3854,8 @@ impl PaneView {
                     .child(
                         div()
                             .relative()
+                            .flex()
+                            .items_center()
                             .flex_1()
                             .w_full()
                             .h(px(metrics.editor_height - 2.0))
@@ -3768,7 +3902,7 @@ impl PaneView {
                                     .appearance(false)
                                     .px_0()
                                     .py_0()
-                                    .h(px(metrics.editor_height - 2.0))
+                                    .h(px(editor_content_height))
                                     .flex_1()
                                     .w_full()
                                     .min_w_0()

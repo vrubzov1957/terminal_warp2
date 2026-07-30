@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.12 — GPUI action routing, composer baseline and transcript copy (2026-07-31)
+
+- Fixed the GPUI 0.2.2 compile failures reported for untyped mouse events and the unavailable `items_stretch()` helper.
+- Captured `gpui-component` input actions so Tab/Right suggestions, prompt history and Ctrl+R navigation are not swallowed by the focused CodeEditor.
+- Centered the intrinsic editor line box inside the composer field so typed text, placeholder, caret and paint-only ghost share one vertical contract.
+- Pinned shell syntax highlighting to the built-in dark Bash Tree-sitter palette without adding a parser or executing shell code.
+- Routed Select All and Copy through the pane transcript while preserving exact native selection inside an individual completed block.
+- Audited the stable GPUI/terminal dependency family and retained the compatible pinned versions rather than mixing `alacritty_terminal` core revisions.
+
 ## 0.3.11 — shell-aware composer and stable block execution (2026-07-30)
 
 - Enabled the bundled Bash Tree-sitter CodeEditor mode for conservative Bash/Zsh syntax highlighting without changing command ownership or execution.

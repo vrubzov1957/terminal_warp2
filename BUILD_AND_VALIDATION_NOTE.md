@@ -93,3 +93,20 @@ cargo test --workspace --all-features
 ```
 
 Live GPUI/AppKit behavior must also be verified on macOS. The packaging environment has no Rust toolchain or macOS GUI runtime.
+
+## Iteration 12 GPUI action routing, composer baseline and transcript copy
+
+The 2026-07-31 pass continues from the formatted `archive_v10.zip` candidate matching `current-19.png`. It fixes the supplied GPUI 0.2.2 compile diagnostics by typing both mouse capture events and removing the unavailable `items_stretch()` helper. It then moves Tab/Right/Up/Down/SelectAll/Copy ownership to capture-phase `gpui-component` actions, centers the intrinsic editor line box beside the paint-only ghost, and pins the Bash/Zsh-common Tree-sitter syntax palette to the built-in dark theme. Pane-owned transcript selection now has keyboard and context-menu clipboard paths.
+
+Details and target-Mac acceptance steps are in `docs/ITERATION_12_GPUI_ACTION_ROUTING_COMPOSER_COPY_2026-07-31.md`.
+
+Dependency-free validation is executed in the packaging environment. The mandatory native release gates remain:
+
+```bash
+cargo fmt --all -- --check
+cargo check --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --all-features
+```
+
+Live GPUI/AppKit behavior must be verified on macOS. The packaging environment has no Rust toolchain, zsh, macOS GUI runtime, AppKit or Metal. Exact per-character selection across independent block `TextView` instances remains an explicit limitation; the implemented cross-boundary fallback is a chronological whole-block transcript range with functional clipboard copy.
