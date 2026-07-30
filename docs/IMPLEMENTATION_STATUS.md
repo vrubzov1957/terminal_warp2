@@ -63,3 +63,13 @@ Ctrl+R now uses the main composer as its live query, restores the original draft
 Git context falls back to the session launch directory until OSC 7 is available. The zsh bootstrap restores the user's real `ZDOTDIR` before loading startup files, preventing Nexus's temporary bootstrap directory from suppressing `.zprofile`, `.zshrc`, plugins, aliases or `HISTFILE` configuration.
 
 Exact path diagnostic underlines are not claimed in AutoGrow mode with the pinned `gpui-component 0.5.1`; safe path validation and context chips remain active. Full SSH Manager 1.0, complete transfer/forwarding/reconnect flows and Enhanced Remote remain outside the completed claim.
+
+## Iteration 8 composer and history correction
+
+The current candidate captures plain Enter and Tab before the generic AutoGrow editor, retaining Shift+Enter as the only newline gesture. Vertical arrows are state-routed: a multi-line draft keeps native caret movement until the first/last logical line, then ordinary history or the active Ctrl+R picker takes ownership. A precise PressEnter recovery path exists for platform/IME dispatches that bypass capture.
+
+Composer chrome, editor surface, prompt marker, input and overlay offset now share a single bounded height calculation. Conservative input coloring is restored, and ghost lookup includes current blocks, prefetched zsh/Bash history and the bounded in-memory Nexus cache without keypress-time I/O.
+
+Ctrl+R keeps the main composer as its query and now presents its best/newest result at the bottom directly above the composer, with older results above and cyclic Up/Down semantics adjusted accordingly. Git chips retain their last successful values while a refresh is pending. Block-menu placement selects the usable horizontal and vertical side of the pointer and caps itself to the live viewport.
+
+These changes remain source candidates until Cargo and the native macOS GPUI/AppKit acceptance matrix pass. Exact per-token coloring and path underlines are still constrained by AutoGrow support in the pinned input component.

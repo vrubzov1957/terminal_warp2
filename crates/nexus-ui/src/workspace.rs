@@ -2528,13 +2528,16 @@ impl WorkspaceView {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .w(px(42.0))
+                        .gap_1()
+                        .w(px(118.0))
                         .h_full()
                         .cursor_pointer()
-                        .text_size(px(15.0))
-                        .text_color(Palette::muted())
+                        .text_size(px(10.5))
+                        .text_color(Palette::foreground())
+                        .bg(Palette::surface())
                         .hover(|this| this.bg(Palette::surface_raised()))
                         .child("↙")
+                        .child("Exit fullscreen")
                         .on_click(cx.listener(|this, _, window, cx| {
                             window.toggle_fullscreen();
                             this.menu_open = false;

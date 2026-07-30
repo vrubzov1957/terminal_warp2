@@ -86,3 +86,24 @@ The iteration 7 candidate is validated in the same Linux packaging environment. 
 | GPUI/AppKit runtime | not run | Linux cannot validate macOS native traffic lights, resize hit-testing, fullscreen titlebar, IME or pointer coordinates. |
 
 The candidate must not replace the persistent `current` tree until the native macOS gate succeeds.
+
+## Iteration 8 validation (2026-07-30)
+
+The iteration 8 candidate was prepared in the same Linux packaging environment. Source-level checks can establish package consistency but cannot prove Rust API compatibility or macOS input/window behavior.
+
+| Check | Result | Notes |
+|---|---|---|
+| `python3 scripts/static-validate.py` | passed | Repository structure, path dependencies, TOML/plist data, required assets, Rust lexical structure and unfinished-macro scan passed. |
+| `bash -n scripts/*.sh` | passed | Bash-compatible scripts reported no syntax errors. |
+| `bash -n assets/shell-integration/nexus-bash-integration.bash` | passed | Bash integration reported no syntax errors. |
+| Iteration-specific source assertions | passed | Capture routing, precise Enter recovery, one composer metric, inverted history rows, cached Git labels, memory-backed ghost fallback, pointer-side menu placement and fullscreen recovery are present. |
+| Rust unit tests added | not run | Boundary-routing and Enter-recovery tests are in source, but `cargo`/`rustc` are unavailable. |
+| `cargo fmt --all -- --check` | not run | `cargo`/`rustfmt` are unavailable. |
+| `cargo check --workspace --all-features` | not run | Rust toolchain is unavailable. |
+| `cargo clippy --workspace --all-targets --all-features -- -D warnings` | not run | Rust toolchain is unavailable. |
+| `cargo test --workspace --all-features` | not run | Rust toolchain is unavailable. |
+| `just qa` | not run | `just` is unavailable. |
+| zsh syntax/runtime | not run | `zsh` is unavailable. |
+| GPUI/AppKit runtime | not run | Linux cannot validate macOS traffic lights, fullscreen reveal, IME, pointer coordinates or actual text layout. |
+
+The candidate must not replace the persistent `current` tree until native checks pass.

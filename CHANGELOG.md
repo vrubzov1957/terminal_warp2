@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.8 — composer routing, inverted history and anchored menus (2026-07-30)
+
+- Captured plain Enter before the AutoGrow input so Enter submits while Shift+Enter remains the explicit newline action; retained a precise IME/platform recovery path.
+- Unified outer composer, editor surface, prompt marker, native input and overlay offsets under one bounded one-to-six-row height calculation.
+- Routed Up/Down between multiline caret movement, ordinary history and Ctrl+R only at logical-line boundaries.
+- Rendered Ctrl+R history newest-at-bottom directly above the composer while preserving cyclic selection, stable rank semantics and selected-row visibility.
+- Restored conservative command-state coloring and expanded ghost fallback to the bounded in-memory Nexus history cache; Tab resolves picker/ghost/completion before native indentation.
+- Kept the last successful Git branch/dirty chips visible during refresh to remove focus-triggered width pulses.
+- Recomputed block-menu side, height and viewport clamping from the pointer and actual action count.
+- Expanded the fullscreen recovery control and retained Escape/standard macOS fullscreen exit paths without drawing fake traffic lights.
+
 ## 0.3.7 — prompt state machine, zsh bootstrap and small-screen geometry (2026-07-30)
 
 - Reduced the default macOS window to 960×600 with a 640×420 minimum and added an in-app fullscreen exit control while retaining OS-owned traffic lights and edge resize.

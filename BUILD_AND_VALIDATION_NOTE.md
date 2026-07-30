@@ -72,3 +72,9 @@ The 2026-07-30 pass reduces the default small-screen window, adds a visible full
 The pass also fixes a zsh bootstrap defect in which the temporary bootstrap `ZDOTDIR` could remain authoritative and prevent the user's `.zprofile`/`.zshrc`, plugins and history configuration from loading. Details are in `docs/ITERATION_7_WINDOW_COMPOSER_HISTORY_MENU_GIT_2026-07-30.md`.
 
 Dependency-free validation is performed in the packaging environment. Cargo/rustfmt/Clippy/tests and live macOS GPUI/AppKit behavior remain mandatory release gates because the environment has no Rust toolchain, zsh or macOS GUI runtime.
+
+## Iteration 8 composer/history/menu hardening
+
+The 2026-07-30 pass is based on the `current-14.png` runtime review. It captures Enter/Tab/vertical arrows before AutoGrow's generic editor actions, makes composer and overlay geometry use one bounded height model, renders Ctrl+R history newest-at-bottom, restores conservative command color and memory-backed ghost fallback, preserves stable Git chips during refresh, and places block menus on the nearest usable side of the pointer. A visible fullscreen recovery action remains in the application top bar while native traffic lights stay AppKit-owned.
+
+Details and target-Mac acceptance steps are in `docs/ITERATION_8_COMPOSER_HISTORY_MENU_FULLSCREEN_2026-07-30.md`. Dependency-free checks are performed in the packaging environment. Cargo/rustfmt/Clippy/tests, zsh and live GPUI/AppKit behavior remain mandatory native release gates.
