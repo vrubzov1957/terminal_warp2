@@ -93,16 +93,8 @@ pub fn init(cx: &mut App) {
         // Plain Enter is a Nexus action so the code-editor widget cannot insert a
         // newline before the command is submitted. Shift+Enter remains the explicit
         // multiline-editing action.
-        KeyBinding::new(
-            "up",
-            PreviousCommand,
-            Some("NexusPrompt && ComposerSingleLine && Input"),
-        ),
-        KeyBinding::new(
-            "down",
-            NextCommand,
-            Some("NexusPrompt && ComposerSingleLine && Input"),
-        ),
+        KeyBinding::new("up", PreviousCommand, Some("NexusPrompt && Input")),
+        KeyBinding::new("down", NextCommand, Some("NexusPrompt && Input")),
         KeyBinding::new("enter", SubmitPrompt, Some("NexusPrompt && Input")),
         KeyBinding::new("tab", AcceptSuggestion, Some("NexusPrompt && Input")),
         KeyBinding::new("right", AcceptSuggestionRight, Some("NexusPrompt && Input")),

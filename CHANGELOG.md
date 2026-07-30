@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.9 — inline ghost, reliable history, tail-follow and timeline selection (2026-07-30)
+
+- Replaced the flex suffix accessory with a paint-only, single-line inline ghost continuation that cannot resize the composer or inject display truncation into the accepted command.
+- Rejected multiline/control-character autosuggestions and added Right Arrow acceptance at the physical end of the draft while retaining normal cursor movement elsewhere.
+- Broadened prompt Up/Down ownership and kept explicit pre-input routing so empty-prompt history and Ctrl+R picker navigation are resolved before the generic AutoGrow editor actions.
+- Added a tracked timeline scroll handle with prepaint tail requests; submit and new tail growth stay attached to the newest block while deliberate upward scrolling remains respected.
+- Added cross-block timeline selection with drag extension, `Ctrl+A`/`Cmd+A`, `Cmd+C`/`Ctrl+Shift+C`, Escape cancellation and a context-menu copy action across all selected terminal blocks.
+- Added regression tests for key aliases, strict single-line suggestion state and display-only ghost truncation.
+
 ## 0.3.8 — composer routing, inverted history and anchored menus (2026-07-30)
 
 - Captured plain Enter before the AutoGrow input so Enter submits while Shift+Enter remains the explicit newline action; retained a precise IME/platform recovery path.

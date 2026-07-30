@@ -5,14 +5,14 @@ use crate::{
 };
 use gpui::{
     AnyElement, ClipboardItem, Context, Edges, Entity, EntityInputHandler, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point, Render, SharedString, Task, Window, div, prelude::*,
-    px,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle,
+    SharedString, Task, Window, div, prelude::*, px,
 };
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::text::TextView;
 use gpui_component::{
     highlighter::{Diagnostic, DiagnosticSeverity},
-    input::{Input, InputEvent, InputState, MoveRight, MoveToNextWord, Position},
+    input::{Input, InputEvent, InputState, MoveDown, MoveRight, MoveToNextWord, MoveUp, Position},
 };
 use gpui_terminal::{TerminalConfig as GpuiTerminalConfig, TerminalView};
 use nexus_domain::{
@@ -96,6 +96,15 @@ struct BlockMenuState {
     anchor: Point<Pixels>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct TimelineSelection {
+    anchor: BlockId,
+    focus: BlockId,
+    dragging: bool,
+    crossed_blocks: bool,
+    select_all: bool,
+}
+
 pub struct PaneView {
     config: AppConfig,
     services: Arc<AppServices>,
@@ -129,6 +138,9 @@ pub struct PaneView {
     last_git_completed_block: Option<BlockId>,
     unread_output: bool,
     focused_block: Option<BlockId>,
+    timeline_scroll: ScrollHandle,
+    pending_scroll_to_tail: bool,
+    timeline_selection: Option<TimelineSelection>,
     open_block_menu: Option<BlockMenuState>,
     clipboard_confirmation: Option<ClipboardRequest>,
     pending_history_delete: Option<(HistoryEntryId, Instant)>,
@@ -243,6 +255,9 @@ impl PaneView {
             last_git_completed_block: None,
             unread_output: false,
             focused_block: None,
+            timeline_scroll: ScrollHandle::new(),
+            pending_scroll_to_tail: true,
+            timeline_selection: None,
             open_block_menu: None,
             clipboard_confirmation: None,
             pending_history_delete: None,
@@ -310,6 +325,8 @@ impl PaneView {
             |this, state, event, window, cx| match event {
                 InputEvent::Change => {
                     let new_text = state.read(cx).value().to_string();
+                    this.timeline_selection = None;
+                    this.open_block_menu = None;
                     let history_overlay_open = this
                         .overlay
                         .as_ref()
@@ -465,7 +482,27 @@ impl PaneView {
                     .update_in(cx, |this, window, cx| {
                         let old_generation = this.snapshot.generation;
                         let old_mode = this.effective_mode();
+                        let was_near_tail = this.pending_scroll_to_tail
+                            || timeline_scroll_is_near_bottom(&this.timeline_scroll);
+                        let old_tail = this
+                            .snapshot
+                            .blocks
+                            .last()
+                            .map(|block| (block.id, block.output.len()));
                         this.snapshot = snapshot;
+                        let new_tail = this
+                            .snapshot
+                            .blocks
+                            .last()
+                            .map(|block| (block.id, block.output.len()));
+                        if this.pending_scroll_to_tail || (was_near_tail && old_tail != new_tail) {
+                            // ScrollHandle consumes this request during prepaint, after the new
+                            // child layout is known. This avoids calculating an offset from the
+                            // previous frame and keeps a live tail attached without trapping a
+                            // user who deliberately scrolled up to inspect older output.
+                            this.timeline_scroll.scroll_to_bottom();
+                            this.pending_scroll_to_tail = false;
+                        }
                         if matches!(this.snapshot.status, SessionStatus::Ready)
                             && this.status_message.as_deref().is_some_and(|message| {
                                 message == "Starting shell…"
@@ -739,6 +776,9 @@ impl PaneView {
                     self.controller.transition(ErgonomicsMode::Submitting);
                     self.reset_prompt_history_navigation();
                     self.close_overlay(false, window, cx);
+                    self.timeline_selection = None;
+                    self.pending_scroll_to_tail = true;
+                    self.timeline_scroll.scroll_to_bottom();
                     self.status_message = None;
                 }
                 Err(error) => self.status_message = Some(error.to_string()),
@@ -1633,6 +1673,10 @@ impl PaneView {
             cx.notify();
             return;
         }
+        if self.timeline_selection.take().is_some() {
+            cx.notify();
+            return;
+        }
         if self.overlay.is_some() {
             self.close_overlay(true, window, cx);
         } else if window.is_fullscreen() {
@@ -1698,16 +1742,39 @@ impl PaneView {
     ) {
         if self.overlay.is_some() {
             self.picker_previous(&PickerPrevious, window, cx);
-        } else {
+            return;
+        }
+        let (line, may_browse_history) = {
+            let input = self.composer.read(cx);
+            (
+                input.cursor_position().line as usize,
+                self.prompt_history_index.is_some() || input.value().is_empty(),
+            )
+        };
+        if may_browse_history && line == 0 {
             self.navigate_prompt_history(true, window, cx);
+        } else {
+            window.dispatch_action(Box::new(MoveUp), cx);
         }
     }
 
     fn next_command(&mut self, _: &NextCommand, window: &mut Window, cx: &mut Context<Self>) {
         if self.overlay.is_some() {
             self.picker_next(&PickerNext, window, cx);
-        } else {
+            return;
+        }
+        let (line, last_line, may_browse_history) = {
+            let input = self.composer.read(cx);
+            (
+                input.cursor_position().line as usize,
+                input.value().bytes().filter(|byte| *byte == b'\n').count(),
+                self.prompt_history_index.is_some() || input.value().is_empty(),
+            )
+        };
+        if may_browse_history && line >= last_line {
             self.navigate_prompt_history(false, window, cx);
+        } else {
+            window.dispatch_action(Box::new(MoveDown), cx);
         }
     }
 
@@ -1997,6 +2064,128 @@ impl PaneView {
         }
     }
 
+    fn selectable_timeline_blocks(&self) -> Vec<&BlockRecord> {
+        self.snapshot
+            .blocks
+            .iter()
+            .filter(|block| {
+                !self.hidden_blocks.contains(&block.id) && !block.flags.removed_from_timeline
+            })
+            .collect()
+    }
+
+    fn begin_timeline_selection(&mut self, block_id: BlockId) {
+        self.timeline_selection = Some(TimelineSelection {
+            anchor: block_id,
+            focus: block_id,
+            dragging: true,
+            crossed_blocks: false,
+            select_all: false,
+        });
+    }
+
+    fn extend_timeline_selection(&mut self, block_id: BlockId) -> bool {
+        let Some(selection) = self.timeline_selection.as_mut() else {
+            return false;
+        };
+        if !selection.dragging || selection.focus == block_id {
+            return false;
+        }
+        selection.focus = block_id;
+        selection.crossed_blocks = selection.crossed_blocks || selection.anchor != block_id;
+        true
+    }
+
+    fn finish_timeline_selection(&mut self) -> bool {
+        let clear_selection = {
+            let Some(selection) = self.timeline_selection.as_mut() else {
+                return false;
+            };
+            selection.dragging = false;
+            !selection.crossed_blocks && !selection.select_all
+        };
+        if clear_selection {
+            self.timeline_selection = None;
+        }
+        true
+    }
+
+    fn select_all_timeline_blocks(&mut self, cx: &mut Context<Self>) -> bool {
+        let (first, last, count) = {
+            let blocks = self.selectable_timeline_blocks();
+            let (Some(first), Some(last)) = (blocks.first(), blocks.last()) else {
+                return false;
+            };
+            (first.id, last.id, blocks.len())
+        };
+        self.timeline_selection = Some(TimelineSelection {
+            anchor: first,
+            focus: last,
+            dragging: false,
+            crossed_blocks: first != last,
+            select_all: true,
+        });
+        self.open_block_menu = None;
+        self.status_message = Some(format!("Selected {count} terminal blocks"));
+        cx.notify();
+        true
+    }
+
+    fn timeline_selection_bounds(&self) -> Option<(usize, usize)> {
+        let selection = self.timeline_selection?;
+        let blocks = self.selectable_timeline_blocks();
+        let anchor = blocks
+            .iter()
+            .position(|block| block.id == selection.anchor)?;
+        let focus = blocks
+            .iter()
+            .position(|block| block.id == selection.focus)?;
+        Some((anchor.min(focus), anchor.max(focus)))
+    }
+
+    fn selected_timeline_block_ids(&self) -> HashSet<BlockId> {
+        let Some((start, end)) = self.timeline_selection_bounds() else {
+            return HashSet::new();
+        };
+        self.selectable_timeline_blocks()
+            .get(start..=end)
+            .into_iter()
+            .flatten()
+            .map(|block| block.id)
+            .collect()
+    }
+
+    fn selected_timeline_text(&self) -> Option<String> {
+        let (start, end) = self.timeline_selection_bounds()?;
+        let blocks = self.selectable_timeline_blocks();
+        let mut transcripts = Vec::with_capacity(end.saturating_sub(start) + 1);
+        for block in blocks.get(start..=end)? {
+            let mut transcript = String::new();
+            transcript.push_str("$ ");
+            transcript.push_str(&block.command);
+            let output = block.plain_output();
+            if !output.is_empty() {
+                transcript.push('\n');
+                transcript.push_str(&output);
+            }
+            transcripts.push(transcript);
+        }
+        (!transcripts.is_empty()).then(|| transcripts.join("\n\n"))
+    }
+
+    fn copy_timeline_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(text) = self.selected_timeline_text() else {
+            return false;
+        };
+        let selected_count = self
+            .timeline_selection_bounds()
+            .map_or(0, |(start, end)| end.saturating_sub(start) + 1);
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.status_message = Some(format!("Copied {selected_count} terminal blocks"));
+        cx.notify();
+        true
+    }
+
     fn copy_block(&self, block: &BlockRecord, include_command: bool, cx: &mut Context<Self>) {
         let mut text = String::new();
         if include_command {
@@ -2252,18 +2441,39 @@ impl PaneView {
             .to_owned()
             .into();
         let cwd = self.effective_cwd().display().to_string();
+        let selected_block_ids = self.selected_timeline_block_ids();
         let rendered_blocks: Vec<AnyElement> = blocks
             .iter()
             .enumerate()
             .map(|(index, block)| {
-                self.render_block(index, block, window, cx)
-                    .into_any_element()
+                self.render_block(
+                    index,
+                    block,
+                    selected_block_ids.contains(&block.id),
+                    window,
+                    cx,
+                )
+                .into_any_element()
             })
             .collect();
 
         div()
             .key_context("NexusPrompt")
+            .capture_key_down(cx.listener(Self::handle_timeline_key_down))
             .on_action(cx.listener(Self::cancel_overlay))
+            .capture_any_mouse_up(cx.listener(|this, event: &MouseUpEvent, _, cx| {
+                if event.button == MouseButton::Left && this.finish_timeline_selection() {
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.finish_timeline_selection() {
+                        cx.notify();
+                    }
+                }),
+            )
             .flex()
             .flex_col()
             .size_full()
@@ -2279,6 +2489,7 @@ impl PaneView {
                     .w_full()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&self.timeline_scroll)
                     // A shrinking flex spacer anchors short timelines to the composer while
                     // collapsing to zero when blocks need the full scrollable viewport.
                     .child(div().flex_1().min_h(px(0.0)))
@@ -2352,6 +2563,7 @@ impl PaneView {
         &mut self,
         index: usize,
         block: &BlockRecord,
+        range_selected: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -2423,30 +2635,49 @@ impl PaneView {
             .mt_3()
             .rounded_lg()
             .border_1()
-            .border_color(if focused {
+            .border_color(if focused || range_selected {
                 Palette::accent()
             } else {
                 Palette::border()
             })
-            .bg(if focused {
+            .bg(if range_selected {
+                Palette::accent_soft()
+            } else if focused {
                 Palette::block_tint()
             } else {
                 Palette::surface_muted()
             })
-            .when(block.flags.used_alternate_screen && !focused, |this| {
+            .when(block.flags.used_alternate_screen && !focused && !range_selected, |this| {
                 this.bg(Palette::surface_muted())
             })
             .capture_any_mouse_down(cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                if event.button != MouseButton::Right {
-                    return;
+                match event.button {
+                    MouseButton::Left => {
+                        // Keep TextView's character selection intact. The pane only records a
+                        // semantic anchor so dragging into a sibling block can continue as a
+                        // block-range selection without stealing the original mouse event.
+                        this.begin_timeline_selection(id);
+                        this.open_block_menu = None;
+                    }
+                    MouseButton::Right => {
+                        // TextView starts a selection for any mouse button. Intercept the
+                        // secondary click before it reaches the selectable child so a
+                        // context-menu click cannot create or extend a text selection.
+                        cx.stop_propagation();
+                        this.focused_block = Some(id);
+                        this.open_block_menu = Some(BlockMenuState {
+                            block_id: id,
+                            anchor: event.position,
+                        });
+                        cx.notify();
+                    }
+                    _ => {}
                 }
-                cx.stop_propagation();
-                this.focused_block = Some(id);
-                this.open_block_menu = Some(BlockMenuState {
-                    block_id: id,
-                    anchor: event.position,
-                });
-                cx.notify();
+            }))
+            .on_hover(cx.listener(move |this, hovered, _, cx| {
+                if *hovered && this.extend_timeline_selection(id) {
+                    cx.notify();
+                }
             }))
             .child(
                 div()
@@ -2697,7 +2928,9 @@ impl PaneView {
         // long menu from extending below a small display.
         let pane_width = viewport.width;
         let pane_height = pixels_max(margin, viewport.height - top_bar_height);
-        let item_count = 8usize + if visible_start > 0 { 1 } else { 0 };
+        let has_timeline_selection = self.timeline_selection_bounds().is_some();
+        let item_count =
+            8usize + if visible_start > 0 { 1 } else { 0 } + usize::from(has_timeline_selection);
         let estimated_menu_height = px(item_count as f32 * 34.0 + 8.0);
         let available_menu_height = pixels_max(px(120.0), pane_height - px(16.0));
         let menu_height = pixels_min(estimated_menu_height, available_menu_height);
@@ -2737,6 +2970,17 @@ impl PaneView {
             .shadow_lg()
             .p_1()
             .occlude()
+            .when(has_timeline_selection, |this| {
+                this.child(block_menu_action(
+                    ("copy-selected-blocks", index),
+                    "Copy selected blocks",
+                    cx.listener(|this, _, _, cx| {
+                        this.copy_timeline_selection(cx);
+                        this.open_block_menu = None;
+                        cx.notify();
+                    }),
+                ))
+            })
             .child(block_menu_action(
                 ("collapse", index),
                 if collapsed {
@@ -2873,6 +3117,9 @@ impl PaneView {
             .suggestion
             .as_ref()
             .filter(|suggestion| suggestion.generation == self.controller.editor_generation)
+            .filter(|suggestion| {
+                inline_suggestion_is_safe(suggestion, self.controller.editor_snapshot.text.as_ref())
+            })
         {
             return Some(suggestion.clone());
         }
@@ -2942,6 +3189,39 @@ impl PaneView {
         .total_height
     }
 
+    fn handle_timeline_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.overlay.is_some()
+            || self.active_search_block.is_some()
+            || !matches!(self.effective_mode(), InteractionMode::NativePrompt)
+        {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        let modifiers = event.keystroke.modifiers;
+        let select_all_shortcut = is_a_key(key)
+            && !modifiers.alt
+            && !modifiers.shift
+            && ((modifiers.control && !modifiers.platform)
+                || (modifiers.platform && !modifiers.control));
+        if select_all_shortcut && self.select_all_timeline_blocks(cx) {
+            cx.stop_propagation();
+            return;
+        }
+        let copy_shortcut = is_c_key(key)
+            && !modifiers.alt
+            && ((modifiers.platform && !modifiers.control && !modifiers.shift)
+                || (modifiers.control && modifiers.shift && !modifiers.platform));
+        if copy_shortcut && self.timeline_selection.is_some() {
+            cx.stop_propagation();
+            self.copy_timeline_selection(cx);
+        }
+    }
+
     fn handle_composer_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -3003,6 +3283,18 @@ impl PaneView {
             self.accept_suggestion(&AcceptSuggestion, window, cx);
             return;
         }
+        if is_right_key(key) && plain {
+            let has_terminal_suggestion = {
+                let input = self.composer.read(cx);
+                input_cursor_byte(&input) == input.value().len()
+                    && self.resolved_suggestion().is_some()
+            };
+            if has_terminal_suggestion {
+                cx.stop_propagation();
+                self.accept_suggestion_right(&AcceptSuggestionRight, window, cx);
+                return;
+            }
+        }
         if plain && (is_up_key(key) || is_down_key(key)) {
             let (line, last_line, may_browse_history) = {
                 let input = self.composer.read(cx);
@@ -3062,9 +3354,9 @@ impl PaneView {
         } else {
             git_context_summary(git, self.config.ergonomics.git.show_ahead_behind)
         };
-        let ghost = self
-            .resolved_suggestion()
-            .map(|suggestion| suggestion.suffix.to_string());
+        let ghost = self.resolved_suggestion().map(|suggestion| {
+            truncate_ghost_suffix(suggestion.suffix.as_ref(), COMPOSER_GHOST_MAX_CHARS)
+        });
         let path_summary = path_decoration_summary(&self.path_decorations);
         let editor_text = self.composer.read(cx).value().to_string();
         let editor_line_count = editor_text.bytes().filter(|byte| *byte == b'\n').count() + 1;
@@ -3217,37 +3509,47 @@ impl PaneView {
                             .text_color(input_color)
                             .py(px(1.0))
                             .when_some(inline_ghost.clone(), |this, suffix| {
+                                // Ghost text is paint-only and absolutely positioned behind the
+                                // editor. It therefore cannot participate in flex sizing, wrap the
+                                // composer, or mutate the accepted command with a display ellipsis.
                                 this.child(
-                                    Input::new(&self.composer)
-                                        .appearance(false)
-                                        .min_h(px(metrics.editor_height - 4.0))
-                                        .h_auto()
-                                        .flex_1()
-                                        .w_full()
-                                        .text_color(input_color)
-                                        .suffix(
+                                    div()
+                                        .absolute()
+                                        .inset_0()
+                                        .flex()
+                                        .items_center()
+                                        .h(px(metrics.editor_height - 4.0))
+                                        .overflow_hidden()
+                                        .font_family(font_family.clone())
+                                        .text_size(px(self.config.terminal.font_size))
+                                        .whitespace_nowrap()
+                                        .child(
                                             div()
-                                                .max_w(px(520.0))
                                                 .flex_shrink_0()
+                                                .text_color(Palette::surface_muted())
+                                                .child(editor_text.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w_0()
                                                 .overflow_hidden()
-                                                .font_family(font_family.clone())
-                                                .text_size(px(self.config.terminal.font_size))
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .line_clamp(1)
                                                 .text_color(Palette::faint())
                                                 .child(suffix),
                                         ),
                                 )
                             })
-                            .when(inline_ghost.is_none(), |this| {
-                                this.child(
-                                    Input::new(&self.composer)
-                                        .appearance(false)
-                                        .min_h(px(metrics.editor_height - 4.0))
-                                        .h_auto()
-                                        .flex_1()
-                                        .w_full()
-                                        .text_color(input_color),
-                                )
-                            }),
+                            .child(
+                                Input::new(&self.composer)
+                                    .appearance(false)
+                                    .min_h(px(metrics.editor_height - 4.0))
+                                    .h_auto()
+                                    .flex_1()
+                                    .w_full()
+                                    .text_color(input_color),
+                            ),
                     ),
             )
             .child(
@@ -3954,7 +4256,14 @@ fn selectable_block_html(block: &BlockRecord, visible_start: usize) -> String {
     format!("<pre>{}</pre>", escape_html(text.trim_end_matches('\n')))
 }
 
+fn timeline_scroll_is_near_bottom(handle: &ScrollHandle) -> bool {
+    let offset = handle.offset();
+    let maximum = handle.max_offset();
+    maximum.height + offset.y <= px(24.0)
+}
+
 const COMPOSER_APPROXIMATE_COLUMNS: usize = 96;
+const COMPOSER_GHOST_MAX_CHARS: usize = 84;
 const COMPOSER_MAX_ROWS: usize = 6;
 const COMPOSER_CHROME_HEIGHT: f32 = 56.0;
 const COMPOSER_MIN_EDITOR_HEIGHT: f32 = 36.0;
@@ -3983,6 +4292,18 @@ fn is_down_key(key: &str) -> bool {
     key.eq_ignore_ascii_case("down") || key.eq_ignore_ascii_case("arrowdown")
 }
 
+fn is_right_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("right") || key.eq_ignore_ascii_case("arrowright")
+}
+
+fn is_a_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("a")
+}
+
+fn is_c_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("c")
+}
+
 fn is_escape_key(key: &str) -> bool {
     key.eq_ignore_ascii_case("escape") || key.eq_ignore_ascii_case("esc")
 }
@@ -3992,6 +4313,26 @@ fn composer_vertical_route(key: &str, line: usize, last_line: usize) -> Composer
         "up" if line == 0 => ComposerVerticalRoute::OlderHistory,
         "down" if line >= last_line => ComposerVerticalRoute::NewerHistory,
         _ => ComposerVerticalRoute::Editor,
+    }
+}
+
+fn inline_suggestion_is_safe(suggestion: &Suggestion, buffer: &str) -> bool {
+    suggestion.replacement == ByteRange::new(0, buffer.len())
+        && suggestion.full_text.starts_with(buffer)
+        && suggestion.suffix.as_ref() == &suggestion.full_text[buffer.len()..]
+        && !suggestion.suffix.is_empty()
+        && !suggestion.full_text.chars().any(char::is_control)
+        && !suggestion.suffix.chars().any(char::is_control)
+}
+
+fn truncate_ghost_suffix(suffix: &str, max_chars: usize) -> String {
+    let max_chars = max_chars.max(1);
+    let mut chars = suffix.chars();
+    let head = chars.by_ref().take(max_chars).collect::<String>();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
     }
 }
 
@@ -4212,20 +4553,6 @@ fn path_decoration_summary(decorations: &[PathDecoration]) -> String {
     }
 }
 
-fn path_state_visual(state: PathValidationState) -> (&'static str, gpui::Rgba) {
-    match state {
-        PathValidationState::ExistingFile => ("file", Palette::success()),
-        PathValidationState::ExistingDirectory => ("directory", Palette::success()),
-        PathValidationState::ExistingExecutable => ("executable", Palette::success()),
-        PathValidationState::ExistingSymlink => ("symlink", Palette::success()),
-        PathValidationState::BrokenSymlink => ("broken", Palette::danger()),
-        PathValidationState::PermissionDenied => ("permission denied", Palette::warning()),
-        PathValidationState::TimedOut => ("timed out", Palette::faint()),
-        PathValidationState::NotFound => ("new or missing", Palette::faint()),
-        PathValidationState::Unknown => ("unknown", Palette::faint()),
-    }
-}
-
 fn format_duration(milliseconds: u64) -> String {
     if milliseconds < 1_000 {
         format!("{milliseconds} ms")
@@ -4254,13 +4581,15 @@ mod tests {
     use super::{
         ComposerVerticalRoute, byte_range_to_input_positions, composer_metrics,
         composer_vertical_route, estimated_editor_rows, git_context_summary, history_draft_command,
-        ipv4_segments, is_down_key, is_enter_key, is_escape_key, is_ipv4_address, is_tab_key,
-        is_up_key, remove_inserted_newline_before_cursor,
+        inline_suggestion_is_safe, ipv4_segments, is_down_key, is_enter_key, is_escape_key,
+        is_ipv4_address, is_right_key, is_tab_key, is_up_key,
+        remove_inserted_newline_before_cursor, truncate_ghost_suffix,
     };
     use gpui_component::input::Position;
     use nexus_domain::ByteRange;
+    use nexus_ergonomics::{CompletionSource, Suggestion};
     use nexus_intelligence::{GitContext, GitOperation};
-    use std::path::PathBuf;
+    use std::{path::PathBuf, sync::Arc};
 
     #[test]
     fn path_byte_ranges_map_to_unicode_positions() {
@@ -4370,8 +4699,42 @@ mod tests {
         assert!(is_up_key("ArrowUp"));
         assert!(is_down_key("down"));
         assert!(is_down_key("ArrowDown"));
+        assert!(is_right_key("right"));
+        assert!(is_right_key("ArrowRight"));
         assert!(is_escape_key("escape"));
         assert!(is_escape_key("Esc"));
+    }
+
+    #[test]
+    fn inline_suggestion_accepts_only_a_single_line_exact_continuation() {
+        let valid = Suggestion {
+            generation: 1,
+            replacement: ByteRange::new(0, 6),
+            full_text: Arc::from("uv run main.py"),
+            suffix: Arc::from(" main.py"),
+            source: CompletionSource::History,
+        };
+        assert!(inline_suggestion_is_safe(&valid, "uv run"));
+
+        let multiline = Suggestion {
+            full_text: Arc::from("uv run\nmain.py"),
+            suffix: Arc::from("\nmain.py"),
+            ..valid.clone()
+        };
+        assert!(!inline_suggestion_is_safe(&multiline, "uv run"));
+
+        let token_replacement = Suggestion {
+            replacement: ByteRange::new(3, 6),
+            ..valid
+        };
+        assert!(!inline_suggestion_is_safe(&token_replacement, "uv run"));
+    }
+
+    #[test]
+    fn ghost_display_truncation_never_changes_the_accepted_value() {
+        assert_eq!(truncate_ghost_suffix(" --help", 84), " --help");
+        assert_eq!(truncate_ghost_suffix(" abcdef", 4), " abc…");
+        assert_eq!(truncate_ghost_suffix(" λambda", 3), " λa…");
     }
 
     #[test]
