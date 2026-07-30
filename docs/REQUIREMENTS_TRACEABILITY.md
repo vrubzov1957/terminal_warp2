@@ -6,7 +6,7 @@ Legend: **Implemented** means the source path exists; **Core delegated** means b
 
 | Requirement group | Status | Primary implementation |
 |---|---|---|
-| FR-WIN-001..005 | Implemented | `nexus-ui/workspace.rs`, independent `PaneView` sessions, close confirmation, tab title/CWD |
+| FR-WIN-001..005 | Implemented; runtime acceptance pending | Native transparent GPUI titlebar, OS-owned macOS controls/resizing, `nexus-ui/workspace.rs`, independent `PaneView` sessions, close confirmation, tab title/CWD |
 | FR-IN-001..004,009,010 | Implemented | GPUI input state, multiline editor, per-pane draft, history actions, IME-aware suppression |
 | FR-TERM-001..011 | Core delegated + adapters | pinned `gpui-terminal`/`alacritty_terminal`, session input/resize, projection mode tracking |
 | FR-TERM-012..014 | Partial/Core delegated | OSC title/hyperlink core capability; OSC 52 policy and synchronized-output state/caps |
@@ -23,8 +23,8 @@ Legend: **Implemented** means the source path exists; **Core delegated** means b
 | IDs | Status | Primary implementation |
 |---|---|---|
 | FR-ERG-001..010 | Implemented | immutable `EditorSnapshot`, generation, suppression, ghost acceptance, per-pane controller |
-| FR-HIST-001..011 | Implemented | `nexus-history`: SQLite/FTS5/WAL, cache, fuzzy search, dedup, redaction, pause/incognito/clear, quarantine recovery |
-| FR-COMP-001..009 | Implemented | typed candidates, replacement ranges, multiple providers, merge/dedup/rank, streaming picker |
+| FR-HIST-001..011 | Implemented | `nexus-history`: SQLite/FTS5/WAL plus read-only bash/zsh file providers, cache, cyclic visible picker navigation, fuzzy search, dedup, redaction, pause/incognito/clear, quarantine recovery |
+| FR-COMP-001..009 | Implemented | typed candidates, replacement ranges, multiple providers, merge/dedup/rank, streaming picker, asynchronously refreshed PATH executable cache |
 | FR-COMP-010 | Optional gate | sidecar disabled; first release is useful without it |
 | FR-PATH-001..005,007..010 | Implemented | progressive `ignore::WalkBuilder`, token roots, POSIX quoting, safe validation, timeouts, remote guard |
 | FR-PATH-006 | Implemented as bounded single/multiple insertion model; default UI single-select | picker model and shell quoter support multiple values; multi-select UX remains non-blocking Should refinement |

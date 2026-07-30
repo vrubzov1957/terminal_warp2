@@ -130,9 +130,12 @@ fn search_files(request: &ShellHistoryRequest) -> ShellHistoryResult {
             truncated = true;
             continue;
         }
-        let Ok(contents) = fs::read_to_string(&path) else {
+        let Ok(contents) = fs::read(&path) else {
             continue;
         };
+        // zsh may store metafied or otherwise non-UTF-8 bytes. Lossy decoding keeps the
+        // readable command corpus available without making history a prompt blocker.
+        let contents = String::from_utf8_lossy(&contents);
         let parsed = parse_history(source, &path, &contents);
         for entry in parsed.into_iter().rev() {
             if likely_sensitive(&entry.command) {
@@ -168,25 +171,19 @@ fn candidate_files() -> Vec<(ShellHistorySource, PathBuf)> {
     let home = env::var_os("HOME").map(PathBuf::from);
 
     if let Some(path) = env::var_os("HISTFILE").map(PathBuf::from) {
-        let source = if path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.contains("zsh"))
-        {
-            ShellHistorySource::Zsh
-        } else {
-            ShellHistorySource::Bash
-        };
-        result.push((source, path));
+        let path = resolve_history_path(path, home.as_deref());
+        result.push((history_source_for_path(&path), path));
     }
 
     if let Some(home) = home {
         let zdotdir = env::var_os("ZDOTDIR")
             .map(PathBuf::from)
+            .map(|path| resolve_history_path(path, Some(&home)))
             .unwrap_or_else(|| home.clone());
         result.extend([
             (ShellHistorySource::Zsh, zdotdir.join(".zsh_history")),
             (ShellHistorySource::Zsh, zdotdir.join(".zshhistory")),
+            (ShellHistorySource::Zsh, zdotdir.join(".zhistory")),
             (ShellHistorySource::Bash, home.join(".bash_history")),
         ]);
     }
@@ -196,41 +193,125 @@ fn candidate_files() -> Vec<(ShellHistorySource, PathBuf)> {
     result
 }
 
+fn history_source_for_path(path: &Path) -> ShellHistorySource {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if name.contains("zsh") || name == ".zhistory" {
+        ShellHistorySource::Zsh
+    } else {
+        ShellHistorySource::Bash
+    }
+}
+
+fn resolve_history_path(path: PathBuf, home: Option<&Path>) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if raw == "~" {
+        return home.map_or(path, Path::to_path_buf);
+    }
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Some(home) = home
+    {
+        return home.join(rest);
+    }
+    if path.is_relative()
+        && let Some(home) = home
+    {
+        return home.join(path);
+    }
+    path
+}
+
 fn parse_history(
     source: ShellHistorySource,
     path: &Path,
     contents: &str,
 ) -> Vec<ShellHistoryEntry> {
+    match source {
+        ShellHistorySource::Bash => parse_bash_history(path, contents),
+        ShellHistorySource::Zsh => parse_zsh_history(path, contents),
+    }
+}
+
+fn parse_bash_history(path: &Path, contents: &str) -> Vec<ShellHistoryEntry> {
     contents
         .lines()
         .enumerate()
         .filter_map(|(index, raw)| {
-            let command = match source {
-                ShellHistorySource::Bash => {
-                    if raw.starts_with('#')
-                        && raw[1..].chars().all(|character| character.is_ascii_digit())
-                    {
-                        return None;
-                    }
-                    raw
-                }
-                ShellHistorySource::Zsh => raw
-                    .strip_prefix(": ")
-                    .and_then(|value| value.split_once(';').map(|(_, command)| command))
-                    .unwrap_or(raw),
-            }
-            .trim();
-            if command.is_empty() || command.contains('\0') {
+            if raw.starts_with('#') && raw[1..].chars().all(|character| character.is_ascii_digit())
+            {
                 return None;
             }
-            Some(ShellHistoryEntry {
-                command: command.to_owned(),
-                source,
-                line_number: index + 1,
-                path: path.to_path_buf(),
-            })
+            history_entry(raw, ShellHistorySource::Bash, index + 1, path)
         })
         .collect()
+}
+
+fn parse_zsh_history(path: &Path, contents: &str) -> Vec<ShellHistoryEntry> {
+    let mut entries = Vec::new();
+    let mut command = String::new();
+    let mut command_line = 0usize;
+    let mut continuation = false;
+
+    for (index, raw) in contents.lines().enumerate() {
+        let line_number = index + 1;
+        let raw = raw.trim_matches('\0');
+        let value = if continuation {
+            raw
+        } else {
+            raw.strip_prefix(": ")
+                .and_then(|value| value.split_once(';').map(|(_, command)| command))
+                .unwrap_or(raw)
+        };
+
+        if command.is_empty() {
+            command_line = line_number;
+        } else {
+            command.push('\n');
+        }
+        // With `EXTENDED_HISTORY`, zsh stores a logical newline as a trailing
+        // backslash plus a physical newline. Restore that newline in the draft
+        // instead of flattening it, because flattening can change shell semantics.
+        let has_continuation = value.ends_with('\\') && !value.ends_with("\\\\");
+        if has_continuation {
+            command.push_str(value.strip_suffix('\\').unwrap_or(value));
+            continuation = true;
+            continue;
+        }
+        command.push_str(value);
+        continuation = false;
+        if let Some(entry) = history_entry(&command, ShellHistorySource::Zsh, command_line, path) {
+            entries.push(entry);
+        }
+        command.clear();
+    }
+
+    if !command.is_empty()
+        && let Some(entry) = history_entry(&command, ShellHistorySource::Zsh, command_line, path)
+    {
+        entries.push(entry);
+    }
+    entries
+}
+
+fn history_entry(
+    raw: &str,
+    source: ShellHistorySource,
+    line_number: usize,
+    path: &Path,
+) -> Option<ShellHistoryEntry> {
+    let command = raw.trim();
+    if command.is_empty() || command.contains('\0') {
+        return None;
+    }
+    Some(ShellHistoryEntry {
+        command: command.to_owned(),
+        source,
+        line_number,
+        path: path.to_path_buf(),
+    })
 }
 
 fn history_score(command: &str, query: &str) -> i64 {
@@ -291,5 +372,39 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].command, "cargo test");
         assert_eq!(entries[0].line_number, 2);
+    }
+    #[test]
+    fn restores_multiline_extended_zsh_history() {
+        let entries = parse_history(
+            ShellHistorySource::Zsh,
+            Path::new(".zsh_history"),
+            ": 1720000000:0;printf '%s\\n' \\\nvalue\n",
+        );
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].command, "printf '%s\\n' \nvalue");
+        assert_eq!(entries[0].line_number, 1);
+    }
+
+    #[test]
+    fn recognizes_common_zsh_history_names() {
+        assert_eq!(
+            history_source_for_path(Path::new("/Users/test/.zhistory")),
+            ShellHistorySource::Zsh
+        );
+        assert_eq!(
+            history_source_for_path(Path::new("/Users/test/.zsh_history")),
+            ShellHistorySource::Zsh
+        );
+    }
+
+    #[test]
+    fn resolves_tilde_histfile_against_home() {
+        assert_eq!(
+            resolve_history_path(
+                PathBuf::from("~/.hist/custom"),
+                Some(Path::new("/Users/test"))
+            ),
+            PathBuf::from("/Users/test/.hist/custom")
+        );
     }
 }

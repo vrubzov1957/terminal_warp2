@@ -313,7 +313,8 @@ impl CompletionBroker {
     pub fn new(history: HistoryService, filesystem: FileScanner, git: GitContextService) -> Self {
         let (sender, receiver) = flume::bounded::<CompletionJob>(COMPLETION_QUEUE_CAPACITY);
         let catalog = Arc::new(RwLock::new(ShellCatalog::default()));
-        let path_cache = Arc::new(RwLock::new(read_path_executables()));
+        let path_cache = Arc::new(RwLock::new(Vec::new()));
+        spawn_path_cache_refresh(&path_cache);
         let context = Arc::new(ProviderContext {
             history,
             filesystem,
@@ -356,7 +357,19 @@ impl CompletionBroker {
     }
 
     pub fn refresh_path_cache(&self) {
-        *self.path_cache.write() = read_path_executables();
+        spawn_path_cache_refresh(&self.path_cache);
+    }
+}
+
+fn spawn_path_cache_refresh(path_cache: &Arc<RwLock<Vec<String>>>) {
+    let path_cache = Arc::clone(path_cache);
+    if let Err(error) = thread::Builder::new()
+        .name("nexus-path-catalog".to_owned())
+        .spawn(move || {
+            *path_cache.write() = read_path_executables();
+        })
+    {
+        tracing::warn!(%error, "failed to spawn PATH catalog refresh");
     }
 }
 

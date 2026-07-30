@@ -4,10 +4,11 @@ use crate::{
     theme::{Palette, domain_color, terminal_palette},
 };
 use gpui::{
-    AnyElement, ClipboardItem, Context, Edges, Entity, EntityInputHandler, IntoElement, Render,
-    SharedString, Task, Window, div, prelude::*, px,
+    AnyElement, ClipboardItem, Context, Edges, Entity, EntityInputHandler, IntoElement,
+    MouseButton, Render, SharedString, Task, Window, div, prelude::*, px,
 };
 use gpui_component::scroll::ScrollableElement;
+use gpui_component::text::TextView;
 use gpui_component::{
     highlighter::{Diagnostic, DiagnosticSeverity},
     input::{Input, InputEvent, InputState, Position},
@@ -102,6 +103,7 @@ pub struct PaneView {
     overlay: Option<OverlayModel>,
     collapsed: HashSet<BlockId>,
     hidden_blocks: HashSet<BlockId>,
+    selectable_blocks: HashSet<BlockId>,
     history_recorded: HashSet<BlockId>,
     history_completed: HashSet<BlockId>,
     block_search_queries: HashMap<BlockId, String>,
@@ -121,6 +123,10 @@ pub struct PaneView {
     last_editor_text: String,
     paste_suppressed_until: Option<Instant>,
     history_incognito: bool,
+    prompt_history_values: Vec<String>,
+    prompt_history_index: Option<usize>,
+    prompt_history_draft: String,
+    programmatic_history_change: bool,
     _tasks: Vec<Task<()>>,
 }
 
@@ -200,6 +206,7 @@ impl PaneView {
             overlay: None,
             collapsed: HashSet::new(),
             hidden_blocks: HashSet::new(),
+            selectable_blocks: HashSet::new(),
             history_recorded: HashSet::new(),
             history_completed: HashSet::new(),
             block_search_queries: HashMap::new(),
@@ -219,6 +226,10 @@ impl PaneView {
             last_editor_text: String::new(),
             paste_suppressed_until: None,
             history_incognito: false,
+            prompt_history_values: Vec::new(),
+            prompt_history_index: None,
+            prompt_history_draft: String::new(),
+            programmatic_history_change: false,
             _tasks: Vec::new(),
         };
 
@@ -340,6 +351,11 @@ impl PaneView {
                 }
                 InputEvent::Change => {
                     let new_text = state.read(cx).value().to_string();
+                    if this.programmatic_history_change {
+                        this.programmatic_history_change = false;
+                    } else {
+                        this.reset_prompt_history_navigation();
+                    }
                     let delta = new_text.len().abs_diff(this.last_editor_text.len());
                     if delta >= 32 || (delta > 1 && new_text.contains('\n')) {
                         this.paste_suppressed_until =
@@ -584,6 +600,7 @@ impl PaneView {
                 Ok(()) => {
                     state.update(cx, |input, cx| set_input_value(input, "", window, cx));
                     self.controller.transition(ErgonomicsMode::Submitting);
+                    self.reset_prompt_history_navigation();
                     self.close_overlay(false, window, cx);
                     self.status_message = None;
                 }
@@ -1445,12 +1462,82 @@ impl PaneView {
         self.composer
             .update(cx, |input, cx| set_input_value(input, "", window, cx));
         self.last_editor_text.clear();
+        self.reset_prompt_history_navigation();
         self.path_decorations.clear();
         self.apply_path_diagnostics(cx);
         self.controller.hide_suggestion();
         self.update_editor_snapshot(window, cx);
         self.status_message = Some("Draft cleared".to_owned());
         cx.notify();
+    }
+
+    fn previous_command(
+        &mut self,
+        _: &PreviousCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.navigate_prompt_history(true, window, cx);
+    }
+
+    fn next_command(&mut self, _: &NextCommand, window: &mut Window, cx: &mut Context<Self>) {
+        self.navigate_prompt_history(false, window, cx);
+    }
+
+    fn navigate_prompt_history(
+        &mut self,
+        older: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.overlay.is_some() || !matches!(self.effective_mode(), InteractionMode::NativePrompt)
+        {
+            return;
+        }
+        if self.prompt_history_values.is_empty() {
+            let mut seen = HashSet::new();
+            self.prompt_history_values = self
+                .snapshot
+                .blocks
+                .iter()
+                .rev()
+                .map(|block| block.command.trim())
+                .filter(|command| !command.is_empty())
+                .filter(|command| seen.insert((*command).to_owned()))
+                .map(ToOwned::to_owned)
+                .collect();
+            self.prompt_history_draft = self.composer.read(cx).value().to_string();
+        }
+        if self.prompt_history_values.is_empty() {
+            return;
+        }
+
+        let next = if older {
+            Some(self.prompt_history_index.map_or(0, |index| {
+                (index + 1).min(self.prompt_history_values.len() - 1)
+            }))
+        } else {
+            match self.prompt_history_index {
+                Some(0) | None => None,
+                Some(index) => Some(index - 1),
+            }
+        };
+        self.prompt_history_index = next;
+        let value = next
+            .and_then(|index| self.prompt_history_values.get(index).cloned())
+            .unwrap_or_else(|| self.prompt_history_draft.clone());
+        self.programmatic_history_change = true;
+        self.composer
+            .update(cx, |input, cx| set_input_value(input, &value, window, cx));
+        self.last_editor_text = value;
+        self.update_editor_snapshot(window, cx);
+        cx.notify();
+    }
+
+    fn reset_prompt_history_navigation(&mut self) {
+        self.prompt_history_values.clear();
+        self.prompt_history_index = None;
+        self.prompt_history_draft.clear();
     }
 
     fn close_overlay(&mut self, restore: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -1545,6 +1632,7 @@ impl PaneView {
         self.overlay_query.update(cx, |input, cx| {
             set_input_value(input, "", window, cx);
         });
+        self.reset_prompt_history_navigation();
         self.composer
             .update(cx, |input, cx| set_input_value(input, &value, window, cx));
         self.last_editor_text = value;
@@ -1872,6 +1960,7 @@ impl PaneView {
                     .w_full()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .when(self.open_block_menu.is_some(), |this| this.pb(px(210.0)))
                     // A shrinking flex spacer anchors short timelines to the composer while
                     // collapsing to zero when blocks need the full scrollable viewport.
                     .child(div().flex_1().min_h(px(0.0)))
@@ -1929,12 +2018,13 @@ impl PaneView {
         &mut self,
         index: usize,
         block: &BlockRecord,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let id = block.id;
         let collapsed = self.collapsed.contains(&id);
         let menu_open = self.open_block_menu == Some(id);
+        let select_mode = self.selectable_blocks.contains(&id);
         let command = block.command.clone();
         let command_for_rerun = command.clone();
         let block_for_copy = block.clone();
@@ -1994,6 +2084,16 @@ impl PaneView {
             .resolved_font_family()
             .to_owned()
             .into();
+        let selectable_text = if select_mode {
+            let mut text = String::new();
+            text.push_str("$ ");
+            text.push_str(&block.command);
+            text.push('\n');
+            text.push_str(&block.plain_output());
+            Some(format!("<pre>{}</pre>", escape_html(&text)))
+        } else {
+            None
+        };
 
         div()
             .id(("block", index))
@@ -2017,6 +2117,14 @@ impl PaneView {
             .when(block.flags.used_alternate_screen && !focused, |this| {
                 this.bg(Palette::surface_muted())
             })
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, _, _, cx| {
+                    this.focused_block = Some(id);
+                    this.open_block_menu = Some(id);
+                    cx.notify();
+                }),
+            )
             .child(
                 div()
                     .flex()
@@ -2030,6 +2138,7 @@ impl PaneView {
                             .id(("focus-block", index))
                             .flex()
                             .flex_col()
+                            .flex_1()
                             .min_w_0()
                             .gap_1()
                             .cursor_pointer()
@@ -2046,162 +2155,188 @@ impl PaneView {
                             )
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
+                                    .w_full()
+                                    .min_w_0()
                                     .text_size(px(13.5))
                                     .font_family(font_family.clone())
-                                    .text_color(Palette::foreground())
-                                    .child(div().text_color(Palette::success()).child(command))
-                                    .child(div().size(px(6.0)).rounded_full().bg(status_color)),
+                                    .text_color(Palette::success())
+                                    .child(command),
                             ),
                     )
                     .child(
                         div()
-                            .relative()
+                            .flex()
+                            .items_center()
+                            .flex_shrink_0()
+                            .gap_2()
+                            .child(div().size(px(6.0)).rounded_full().bg(status_color))
                             .child(
                                 div()
-                                    .id(("block-menu-toggle", index))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .size(px(28.0))
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .text_size(px(17.0))
-                                    .text_color(Palette::muted())
-                                    .hover(|this| {
-                                        this.bg(Palette::surface_raised())
-                                            .text_color(Palette::foreground())
-                                    })
-                                    .child("⋮")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.open_block_menu =
-                                            (this.open_block_menu != Some(id)).then_some(id);
-                                        cx.notify();
-                                    })),
-                            )
-                            .when(menu_open, |this| {
-                                this.child(
-                                    div()
-                                        .absolute()
-                                        .bottom(px(31.0))
-                                        .right_0()
-                                        .w(px(188.0))
-                                        .rounded_lg()
-                                        .border_1()
-                                        .border_color(Palette::border())
-                                        .bg(Palette::surface_raised())
-                                        .shadow_lg()
-                                        .p_1()
-                                        .child(block_menu_action(
-                                            ("collapse", index),
-                                            if collapsed { "Expand output" } else { "Collapse output" },
-                                            cx.listener(move |this, _, _, cx| {
-                                                if !this.collapsed.insert(id) {
-                                                    this.collapsed.remove(&id);
-                                                }
-                                                this.open_block_menu = None;
+                                    .relative()
+                                    .child(
+                                        div()
+                                            .id(("block-menu-toggle", index))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .size(px(28.0))
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .text_size(px(17.0))
+                                            .text_color(Palette::muted())
+                                            .hover(|this| {
+                                                this.bg(Palette::surface_raised())
+                                                    .text_color(Palette::foreground())
+                                            })
+                                            .child("⋮")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.open_block_menu =
+                                                    (this.open_block_menu != Some(id)).then_some(id);
                                                 cx.notify();
-                                            }),
-                                        ))
-                                        .child(block_menu_action(
-                                            ("copy-command-output", index),
-                                            "Copy command and output",
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.copy_block(&block_for_copy, true, cx);
-                                                this.open_block_menu = None;
-                                                cx.notify();
-                                            }),
-                                        ))
-                                        .child(block_menu_action(
-                                            ("copy-command", index),
-                                            "Copy command",
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.copy_command(&block_for_command_copy, cx);
-                                                this.open_block_menu = None;
-                                                cx.notify();
-                                            }),
-                                        ))
-                                        .child(block_menu_action(
-                                            ("copy-output", index),
-                                            "Copy full output",
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.copy_block(&block_for_output_copy, false, cx);
-                                                this.open_block_menu = None;
-                                                cx.notify();
-                                            }),
-                                        ))
-                                        .when(visible_start > 0, |this| {
-                                            this.child(block_menu_action(
-                                                ("copy-visible-output", index),
-                                                "Copy visible output",
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.copy_visible_output(
-                                                        &block_for_visible_copy,
-                                                        visible_start,
-                                                        cx,
-                                                    );
-                                                    this.open_block_menu = None;
-                                                    cx.notify();
-                                                }),
-                                            ))
-                                        })
-                                        .child(block_menu_action(
-                                            ("search", index),
-                                            "Search in block",
-                                            cx.listener(move |this, _, window, cx| {
-                                                this.active_search_block = Some(id);
-                                                let query = this
-                                                    .block_search_queries
-                                                    .get(&id)
-                                                    .cloned()
-                                                    .unwrap_or_default();
-                                                this.block_search.update(cx, |input, cx| {
-                                                    set_input_value(input, &query, window, cx);
-                                                    input.focus(window, cx);
-                                                });
-                                                this.open_block_menu = None;
-                                                cx.notify();
-                                            }),
-                                        ))
-                                        .child(block_menu_action(
-                                            ("rerun", index),
-                                            "Run again",
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.rerun(command_for_rerun.clone(), cx);
-                                                this.open_block_menu = None;
-                                            }),
-                                        ))
-                                        .when(block.is_running(), |this| {
-                                            this.child(block_menu_action(
-                                                ("interrupt", index),
-                                                "Interrupt",
-                                                cx.listener(|this, _, _, cx| {
-                                                    if let Some(session) = &this.session
-                                                        && let Err(error) = session.interrupt()
-                                                    {
-                                                        this.status_message = Some(error.to_string());
-                                                    }
-                                                    this.open_block_menu = None;
-                                                    cx.notify();
-                                                }),
-                                            ))
-                                        })
-                                        .child(block_menu_action(
-                                            ("hide", index),
-                                            "Remove from timeline",
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.hidden_blocks.insert(id);
-                                                if let Some(session) = &this.session {
-                                                    let _ = session.remove_block(id);
-                                                }
-                                                this.open_block_menu = None;
-                                                cx.notify();
-                                            }),
-                                        )),
-                                )
-                            }),
+                                            })),
+                                    )
+                                    .when(menu_open, |this| {
+                                        this.child(
+                                            div()
+                                                .absolute()
+                                                .bottom(px(31.0))
+                                                .right_0()
+                                                .w(px(188.0))
+                                                .rounded_lg()
+                                                .border_1()
+                                                .border_color(Palette::border())
+                                                .bg(Palette::surface_raised())
+                                                .shadow_lg()
+                                                .p_1()
+                                                .child(block_menu_action(
+                                                    ("collapse", index),
+                                                    if collapsed {
+                                                        "Expand output"
+                                                    } else {
+                                                        "Collapse output"
+                                                    },
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        if !this.collapsed.insert(id) {
+                                                            this.collapsed.remove(&id);
+                                                        }
+                                                        this.open_block_menu = None;
+                                                        cx.notify();
+                                                    }),
+                                                ))
+                                                .child(block_menu_action(
+                                                    ("copy-command-output", index),
+                                                    "Copy command and output",
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.copy_block(&block_for_copy, true, cx);
+                                                        this.open_block_menu = None;
+                                                        cx.notify();
+                                                    }),
+                                                ))
+                                                .child(block_menu_action(
+                                                    ("copy-command", index),
+                                                    "Copy command",
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.copy_command(&block_for_command_copy, cx);
+                                                        this.open_block_menu = None;
+                                                        cx.notify();
+                                                    }),
+                                                ))
+                                                .child(block_menu_action(
+                                                    ("copy-output", index),
+                                                    "Copy full output",
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.copy_block(&block_for_output_copy, false, cx);
+                                                        this.open_block_menu = None;
+                                                        cx.notify();
+                                                    }),
+                                                ))
+                                                .when(visible_start > 0, |this| {
+                                                    this.child(block_menu_action(
+                                                        ("copy-visible-output", index),
+                                                        "Copy visible output",
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.copy_visible_output(
+                                                                &block_for_visible_copy,
+                                                                visible_start,
+                                                                cx,
+                                                            );
+                                                            this.open_block_menu = None;
+                                                            cx.notify();
+                                                        }),
+                                                    ))
+                                                })
+                                                .child(block_menu_action(
+                                                    ("select-text", index),
+                                                    if select_mode {
+                                                        "Exit text selection"
+                                                    } else {
+                                                        "Select text"
+                                                    },
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        if !this.selectable_blocks.insert(id) {
+                                                            this.selectable_blocks.remove(&id);
+                                                        }
+                                                        this.open_block_menu = None;
+                                                        cx.notify();
+                                                    }),
+                                                ))
+                                                .child(block_menu_action(
+                                                    ("search", index),
+                                                    "Search in block",
+                                                    cx.listener(move |this, _, window, cx| {
+                                                        this.active_search_block = Some(id);
+                                                        let query = this
+                                                            .block_search_queries
+                                                            .get(&id)
+                                                            .cloned()
+                                                            .unwrap_or_default();
+                                                        this.block_search.update(cx, |input, cx| {
+                                                            set_input_value(input, &query, window, cx);
+                                                            input.focus(window, cx);
+                                                        });
+                                                        this.open_block_menu = None;
+                                                        cx.notify();
+                                                    }),
+                                                ))
+                                                .child(block_menu_action(
+                                                    ("rerun", index),
+                                                    "Run again",
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.rerun(command_for_rerun.clone(), cx);
+                                                        this.open_block_menu = None;
+                                                    }),
+                                                ))
+                                                .when(block.is_running(), |this| {
+                                                    this.child(block_menu_action(
+                                                        ("interrupt", index),
+                                                        "Interrupt",
+                                                        cx.listener(|this, _, _, cx| {
+                                                            if let Some(session) = &this.session
+                                                                && let Err(error) = session.interrupt()
+                                                            {
+                                                                this.status_message =
+                                                                    Some(error.to_string());
+                                                            }
+                                                            this.open_block_menu = None;
+                                                            cx.notify();
+                                                        }),
+                                                    ))
+                                                })
+                                                .child(block_menu_action(
+                                                    ("hide", index),
+                                                    "Remove from timeline",
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.hidden_blocks.insert(id);
+                                                        if let Some(session) = &this.session {
+                                                            let _ = session.remove_block(id);
+                                                        }
+                                                        this.open_block_menu = None;
+                                                        cx.notify();
+                                                    }),
+                                                )),
+                                        )
+                                    }),
+                            ),
                     ),
             )
             .when(!block.diagnostics.is_empty(), |this| {
@@ -2232,7 +2367,26 @@ impl PaneView {
                         .child(Input::new(&self.block_search).appearance(false)),
                 )
             })
-            .when(!collapsed, |this| {
+            .when(!collapsed && select_mode, |this| {
+                this.child(
+                    div()
+                        .px_4()
+                        .pb_4()
+                        .child(
+                            TextView::html(
+                                ("selectable-block", index),
+                                selectable_text.clone().unwrap_or_default(),
+                                window,
+                                cx,
+                            )
+                            .selectable(true)
+                            .w_full()
+                            .font_family(font_family.clone())
+                            .text_size(px(12.0)),
+                        ),
+                )
+            })
+            .when(!collapsed && !select_mode, |this| {
                 this.child(
                     div()
                         .flex()
@@ -2333,6 +2487,13 @@ impl PaneView {
             .filter(|suggestion| suggestion.generation == self.controller.editor_generation)
             .map(|suggestion| suggestion.suffix.to_string());
         let path_summary = path_decoration_summary(&self.path_decorations);
+        let editor_text = self.composer.read(cx).value().to_string();
+        let editor_line_count = editor_text.bytes().filter(|byte| *byte == b'\n').count() + 1;
+        let footer_hint = if editor_line_count > 1 {
+            format!("{editor_line_count} lines · Enter runs all lines · Shift+Enter adds a line")
+        } else {
+            "⌃R history · ⌃T files · Tab accept/complete · Alt+→ word".to_owned()
+        };
         div()
             .key_context("NexusPrompt")
             .on_action(cx.listener(Self::open_history))
@@ -2342,6 +2503,8 @@ impl PaneView {
             .on_action(cx.listener(Self::accept_suggestion_word))
             .on_action(cx.listener(Self::cancel_overlay))
             .on_action(cx.listener(Self::clear_prompt_input))
+            .on_action(cx.listener(Self::previous_command))
+            .on_action(cx.listener(Self::next_command))
             .flex()
             .flex_col()
             .flex_shrink_0()
@@ -2367,6 +2530,9 @@ impl PaneView {
                             .child(chip("▣", cwd))
                             .child(chip("⑂", branch))
                             .child(chip("±", dirty))
+                            .when(editor_line_count > 1, |this| {
+                                this.child(chip("↵", format!("{editor_line_count} lines")))
+                            })
                             .when(!path_summary.is_empty(), |this| {
                                 this.child(path_chip(path_summary))
                             }),
@@ -2435,13 +2601,13 @@ impl PaneView {
                                     .when_some(ghost, |input, ghost| {
                                         input.suffix(
                                             div()
-                                                .absolute()
+                                                .flex_shrink_0()
                                                 .max_w(px(360.0))
                                                 .overflow_hidden()
                                                 .font_family(font_family.clone())
                                                 .text_size(px(11.5))
                                                 .text_color(Palette::faint())
-                                                .child(ghost),
+                                                .child(format!("Tab → {ghost}")),
                                         )
                                     }),
                             ),
@@ -2453,7 +2619,7 @@ impl PaneView {
                     .justify_between()
                     .text_size(px(9.5))
                     .text_color(Palette::faint())
-                    .child("⌃R history · ⌃T files · ⌃Space complete")
+                    .child(footer_hint)
                     .child(
                         self.status_message
                             .clone()
@@ -2472,11 +2638,12 @@ impl PaneView {
             .resolved_font_family()
             .to_owned()
             .into();
-        let rows = overlay
+        let (visible_start, visible_rows) = overlay
             .picker
-            .visible_rows(self.config.ergonomics.completion.max_visible_rows)
-            .to_vec();
+            .visible_window(self.config.ergonomics.completion.max_visible_rows);
+        let rows = visible_rows.to_vec();
         let selected = overlay.picker.selected_id.clone();
+        let selected_position = overlay.picker.selected_index().map(|index| index + 1);
         let title = match overlay.picker.kind {
             OverlayKind::History => "Command history",
             OverlayKind::Completion => "Completion",
@@ -2492,10 +2659,13 @@ impl PaneView {
         } else if overlay.picker.truncated {
             "Results truncated · refine the query".to_owned()
         } else {
-            format!(
-                "{} results · Enter inserts without executing",
-                overlay.picker.ranked.len()
-            )
+            match selected_position {
+                Some(position) => format!(
+                    "{position}/{} · Enter inserts without executing · navigation wraps",
+                    overlay.picker.ranked.len()
+                ),
+                None => "No matching results".to_owned(),
+            }
         };
         div()
             .id("native-picker-overlay")
@@ -2565,7 +2735,8 @@ impl PaneView {
                     .max_h(px(220.0))
                     .id("overlay-scroll")
                     .overflow_y_scroll()
-                    .children(rows.into_iter().enumerate().map(|(index, row)| {
+                    .children(rows.into_iter().enumerate().map(|(visible_index, row)| {
+                        let index = visible_start + visible_index;
                         let id = row.item.id.clone();
                         let is_selected = selected.as_ref() == Some(&id);
                         let is_history_command = matches!(
@@ -3033,6 +3204,13 @@ fn path_chip(value: impl Into<String>) -> impl IntoElement {
         .child(value.into())
 }
 
+fn escape_html(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 fn render_output_line(
     id: impl Into<gpui::ElementId>,
     line: &StyledLine,
@@ -3221,6 +3399,19 @@ fn path_decoration_summary(decorations: &[PathDecoration]) -> String {
     }
 }
 
+fn path_state_visual(state: PathValidationState) -> (&'static str, gpui::Rgba) {
+    match state {
+        PathValidationState::ExistingFile => ("file", Palette::success()),
+        PathValidationState::ExistingDirectory => ("directory", Palette::success()),
+        PathValidationState::ExistingExecutable => ("executable", Palette::success()),
+        PathValidationState::ExistingSymlink => ("symlink", Palette::success()),
+        PathValidationState::BrokenSymlink => ("broken", Palette::danger()),
+        PathValidationState::PermissionDenied => ("permission denied", Palette::warning()),
+        PathValidationState::TimedOut => ("timed out", Palette::faint()),
+        PathValidationState::NotFound => ("new or missing", Palette::faint()),
+        PathValidationState::Unknown => ("unknown", Palette::faint()),
+    }
+}
 
 fn format_duration(milliseconds: u64) -> String {
     if milliseconds < 1_000 {

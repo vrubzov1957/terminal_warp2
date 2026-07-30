@@ -44,3 +44,9 @@ The 2026-07-29 iteration adds the full-height bottom-composer layout, global mon
 
 The 2026-07-29 follow-up adds bottom-aligned short timelines, a nested browser-style SFTP panel, generation-safe Git refresh, exact-range existing-path diagnostics and corrected tab hover targets. It also records that the authoritative terminal surface already uses `gpui-terminal`/`alacritty_terminal`; the `vte` dependency is a semantic projection parser only. Details are in `docs/ITERATION_2_TIMELINE_SFTP_GIT_TABS_2026-07-29.md`. Rust/macOS release gates remain required in the target environment.
 
+## Iteration 4 window/input/history hardening
+
+The 2026-07-30 pass restores the native transparent macOS titlebar and OS-owned window controls, reduces the default window size, makes Ctrl+R selection cyclic and visible, improves zsh history parsing, fixes the local OSC 7/Git-context classification, adds shell-style prompt history navigation, right-click block actions and an explicit selectable block surface. The PATH command catalog now refreshes asynchronously and no per-keystroke `man` or shell process is introduced.
+
+Dependency-free validation was executed in the packaging environment. Rust compilation, rustfmt, Clippy, tests and live macOS window/PTY verification remain mandatory on the target Mac because this environment has neither a Rust toolchain nor a macOS GUI runtime. See `docs/ITERATION_4_WINDOW_HISTORY_GIT_SELECTION_2026-07-30.md`.
+

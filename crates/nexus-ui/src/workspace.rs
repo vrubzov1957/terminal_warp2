@@ -2330,29 +2330,13 @@ impl WorkspaceView {
             .border_b_1()
             .border_color(Palette::border())
             .child(
+                // macOS owns the traffic-light buttons. The transparent native titlebar keeps
+                // the Warp-like visual treatment while preserving resize/minimize/zoom/close.
                 div()
                     .id("window-drag-area")
-                    .flex()
-                    .items_center()
-                    .w(px(168.0))
-                    .pl_4()
-                    .gap_2()
-                    .window_control_area(WindowControlArea::Drag)
-                    .child(window_control(
-                        "window-close",
-                        Palette::danger(),
-                        WindowControlArea::Close,
-                    ))
-                    .child(window_control(
-                        "window-min",
-                        Palette::warning(),
-                        WindowControlArea::Min,
-                    ))
-                    .child(window_control(
-                        "window-max",
-                        Palette::success(),
-                        WindowControlArea::Max,
-                    )),
+                    .w(px(92.0))
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
             )
             .children(self.tabs.iter().enumerate().map(|(index, tab)| {
                 let selected = self.screen == WorkspaceScreen::Terminal && index == active_tab;
@@ -3090,19 +3074,6 @@ fn brief_ssh_detail(detail: &str) -> String {
     let mut value = normalized.chars().take(MAX_CHARS).collect::<String>();
     value.push('…');
     value
-}
-
-fn window_control(
-    id: &'static str,
-    color: gpui::Rgba,
-    area: WindowControlArea,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .size(px(12.0))
-        .rounded_full()
-        .bg(color)
-        .window_control_area(area)
 }
 
 fn menu_item(

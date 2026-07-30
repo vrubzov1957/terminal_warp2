@@ -472,7 +472,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let mut command = Command::new("git");
+    let mut command = Command::new(git_executable());
     command.env_clear();
     for (key, value) in sanitized_git_environment() {
         command.env(key, value);
@@ -523,6 +523,22 @@ where
         return Err(GitError::CommandFailed(message));
     }
     String::from_utf8(stdout).map_err(|_| GitError::InvalidUtf8)
+}
+
+fn git_executable() -> OsString {
+    if let Some(configured) = env::var_os("NEXUS_GIT") {
+        return configured;
+    }
+    for candidate in [
+        "/usr/bin/git",
+        "/opt/homebrew/bin/git",
+        "/usr/local/bin/git",
+    ] {
+        if Path::new(candidate).is_file() {
+            return OsString::from(candidate);
+        }
+    }
+    OsString::from("git")
 }
 
 fn sanitized_git_environment() -> Vec<(&'static str, OsString)> {
@@ -622,6 +638,7 @@ mod tests {
         assert_eq!(context.repository_root.as_deref(), Some(temp.path()));
         assert!(context.stale);
     }
+
     #[test]
     fn sanitized_environment_has_an_explicit_allowlist() {
         let keys = sanitized_git_environment()
@@ -632,5 +649,10 @@ mod tests {
         assert!(!keys.contains(&"GITHUB_TOKEN"));
         assert!(!keys.contains(&"SSH_AUTH_SOCK"));
         assert_eq!(keys.iter().filter(|key| **key == "PATH").count(), 1);
+    }
+
+    #[test]
+    fn git_executable_is_never_empty() {
+        assert!(!git_executable().is_empty());
     }
 }

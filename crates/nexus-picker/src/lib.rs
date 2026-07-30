@@ -129,15 +129,31 @@ impl<T: PickerItem> PickerState<T> {
     }
 
     #[must_use]
-    pub fn visible_rows(&self, max_rows: usize) -> &[RankedItem<T>] {
-        &self.ranked[..self.ranked.len().min(max_rows)]
-    }
-
-    fn selected_index(&self) -> Option<usize> {
+    pub fn selected_index(&self) -> Option<usize> {
         let selected = self.selected_id.as_ref()?;
         self.ranked
             .iter()
             .position(|row| row.item.stable_id() == *selected)
+    }
+
+    /// Returns a stable visible window that always includes the selected row.
+    /// The start index is useful for row IDs and the `n / total` indicator.
+    #[must_use]
+    pub fn visible_window(&self, max_rows: usize) -> (usize, &[RankedItem<T>]) {
+        let row_count = max_rows.max(1).min(self.ranked.len());
+        if row_count == 0 {
+            return (0, &[]);
+        }
+        let selected = self.selected_index().unwrap_or(0);
+        let half = row_count / 2;
+        let max_start = self.ranked.len().saturating_sub(row_count);
+        let start = selected.saturating_sub(half).min(max_start);
+        (start, &self.ranked[start..start + row_count])
+    }
+
+    #[must_use]
+    pub fn visible_rows(&self, max_rows: usize) -> &[RankedItem<T>] {
+        self.visible_window(max_rows).1
     }
 
     fn refilter(&mut self) {
@@ -300,5 +316,21 @@ mod tests {
         let selected = picker.selected_id;
         picker.append_items([Item("aardvark")]);
         assert_eq!(picker.selected_id, selected);
+    }
+    #[test]
+    fn visible_window_tracks_cyclic_selection() {
+        let mut picker = PickerState::new(OverlayKind::History, String::new(), 0);
+        picker.replace_items(vec![Item("a"), Item("b"), Item("c"), Item("d"), Item("e")]);
+        picker.select_previous();
+        assert_eq!(picker.selected().map(|item| item.0), Some("e"));
+        let (start, rows) = picker.visible_window(3);
+        assert_eq!(start, 2);
+        assert_eq!(
+            rows.iter().map(|row| row.item.0).collect::<Vec<_>>(),
+            vec!["c", "d", "e"]
+        );
+        picker.select_next();
+        assert_eq!(picker.selected().map(|item| item.0), Some("a"));
+        assert_eq!(picker.visible_window(3).0, 0);
     }
 }

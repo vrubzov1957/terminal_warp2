@@ -1,4 +1,6 @@
-use gpui::{App, AppContext, Application, Bounds, WindowBounds, WindowOptions, px, size};
+use gpui::{
+    App, AppContext, Application, TitlebarOptions, WindowBounds, WindowOptions, point, px, size,
+};
 use gpui_component::{Root, Theme};
 use nexus_domain::AppConfig;
 use nexus_ui::WorkspaceView;
@@ -22,12 +24,19 @@ fn main() -> anyhow::Result<()> {
         theme.mono_font_family = config.terminal.resolved_font_family().to_owned().into();
         theme.mono_font_size = px(config.terminal.font_size);
 
-        let bounds = Bounds::centered(None, size(px(1500.0), px(860.0)), cx);
+        let bounds = WindowBounds::centered(size(px(1180.0), px(720.0)), cx);
         cx.open_window(
             WindowOptions {
-                titlebar: None,
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(920.0), px(560.0))),
+                titlebar: Some(TitlebarOptions {
+                    title: None,
+                    appears_transparent: true,
+                    traffic_light_position: Some(point(px(14.0), px(14.0))),
+                }),
+                window_bounds: Some(bounds),
+                window_min_size: Some(size(px(760.0), px(480.0))),
+                is_movable: true,
+                is_resizable: true,
+                is_minimizable: true,
                 app_id: Some("dev.nexus.NexusTerminal".to_owned()),
                 ..Default::default()
             },

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.4 — native macOS window, history navigation, Git correction and selectable blocks (2026-07-30)
+
+- Restored the native transparent macOS titlebar so the real traffic-light controls, edge resize, minimize and zoom remain OS-owned while the custom tab strip stays visually integrated.
+- Reduced the centered default window to 1180×720 and the minimum to 760×480 for smaller displays.
+- Made Ctrl+R selection visible, scroll-aware and cyclic; expanded read-only bash/zsh history discovery and preserved intentional multiline zsh events.
+- Added shell-style Up/Down navigation over current-session commands with draft restoration.
+- Fixed local OSC 7 hostnames being misclassified as remote, which had disabled local Git context; added stable Git executable discovery.
+- Moved block actions above the composer, corrected command/status width allocation and added right-click access to the same menu.
+- Added an explicit selectable plain-text block mode for mouse selection and Cmd+C without replacing the styled high-performance renderer.
+- Made ghost suggestions visible as a muted inline Tab hint and retained typed Tab completion when no current ghost exists.
+- Added a visible multiline-command badge and warning so an embedded newline cannot masquerade as visual wrapping.
+- Moved PATH executable catalog construction off the startup path and kept completion providers cache-based rather than invoking `man` or the shell per keystroke.
+
 ## 0.3.3 — bottom-anchored blocks, SFTP navigation and Git/path feedback (2026-07-29)
 
 - Anchored short block histories above the bottom composer while preserving normal scrolling for long timelines.

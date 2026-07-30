@@ -16,6 +16,8 @@ The `0.3.0` source tree contains the required implementation paths for the base 
 
 ## Current UI and intelligence hardening
 
+The current source also uses the native transparent macOS titlebar with OS-owned traffic lights and resizable window bounds, provides visible cyclic Ctrl+R navigation plus read-only bash/zsh history sources, supports Up/Down prompt history with draft restoration, fixes local OSC 7 classification for Git context, and exposes right-click block actions plus an explicit selectable text mode. PATH executable completion is populated asynchronously from a bounded cache rather than through per-keystroke process execution.
+
 The current source additionally anchors short block timelines at the bottom, provides browser-style SFTP navigation with stale-response protection, retries Git context safely across transient failures/CWD changes, and marks validated existing paths directly in the native editor. The authoritative terminal screen remains `gpui-terminal` backed by `alacritty_terminal`; the local `vte` parser is only a semantic metadata projection.
 
 ## Approved optional or excluded scope

@@ -687,13 +687,17 @@ impl SemanticPerformer {
         else {
             return;
         };
-        let Some((path, remote)) = decode_file_uri(raw) else {
+        let Some((path, _uri_looks_remote)) = decode_file_uri(raw) else {
             self.push_diagnostic("Rejected malformed OSC 7 working directory".to_owned());
             self.bump_generation(false);
             return;
         };
-        self.snapshot.cwd = Some(path.clone());
+        // A local zsh commonly emits `$HOST`, while the GUI process may not have a
+        // matching HOSTNAME environment variable. Pane identity is authoritative here:
+        // local panes must not be misclassified as remote merely because hostnames differ.
+        let remote = matches!(self.snapshot.pane_kind, PaneKind::Ssh { .. });
         self.snapshot.cwd_is_remote = remote;
+        self.snapshot.cwd = Some(path.clone());
         self.snapshot.remote_cwd_confidence = if remote {
             if matches!(
                 self.snapshot.shell_integration.trust,
@@ -1030,6 +1034,18 @@ mod tests {
         let (path, remote) = decode_file_uri("file://localhost/Users/dev/My%20Project").unwrap();
         assert_eq!(path, PathBuf::from("/Users/dev/My Project"));
         assert!(!remote);
+    }
+
+    #[test]
+    fn local_pane_does_not_treat_shell_hostname_as_remote() {
+        let mut engine = engine();
+        engine.advance(&osc("7;file://developer-mac/Users/dev/project"));
+        let snapshot = engine.snapshot();
+        assert_eq!(
+            snapshot.cwd.as_deref(),
+            Some(Path::new("/Users/dev/project"))
+        );
+        assert!(!snapshot.cwd_is_remote);
     }
 
     #[test]
