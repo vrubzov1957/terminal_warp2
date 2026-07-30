@@ -39,6 +39,7 @@ actions!(
         PreviousBlock,
         NextBlock,
         ToggleSshManager,
+        ToggleFullScreen,
     ]
 );
 
@@ -53,8 +54,6 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("escape", CancelOverlay, Some("NexusPrompt")),
         KeyBinding::new("ctrl-c", ClearPromptInput, Some("NexusPrompt")),
         KeyBinding::new("ctrl-z", ClearPromptInput, Some("NexusPrompt")),
-        KeyBinding::new("up", PreviousCommand, Some("NexusPrompt")),
-        KeyBinding::new("down", NextCommand, Some("NexusPrompt")),
         KeyBinding::new("ctrl-c", ClearPromptInput, Some("NexusOverlay")),
         KeyBinding::new("ctrl-z", ClearPromptInput, Some("NexusOverlay")),
         KeyBinding::new("up", PickerPrevious, Some("NexusOverlay")),
@@ -79,5 +78,22 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-up", PreviousBlock, Some("NexusWorkspace")),
         KeyBinding::new("cmd-down", NextBlock, Some("NexusWorkspace")),
         KeyBinding::new("cmd-shift-s", ToggleSshManager, Some("NexusWorkspace")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, Some("NexusWorkspace")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("f11", ToggleFullScreen, Some("NexusWorkspace")),
+        // InputState owns a more specific `Input` key context. These combined
+        // bindings intentionally override its cursor/indent actions only in the
+        // single-line command composer, not in settings fields or multi-line drafts.
+        KeyBinding::new("up", PreviousCommand, Some("ComposerSingleLine && Input")),
+        KeyBinding::new("down", NextCommand, Some("ComposerSingleLine && Input")),
+        KeyBinding::new("tab", AcceptSuggestion, Some("NexusPrompt && Input")),
+        KeyBinding::new(
+            "alt-right",
+            AcceptSuggestionWord,
+            Some("NexusPrompt && Input"),
+        ),
+        KeyBinding::new("ctrl-c", ClearPromptInput, Some("NexusPrompt && Input")),
+        KeyBinding::new("ctrl-z", ClearPromptInput, Some("NexusPrompt && Input")),
     ]);
 }

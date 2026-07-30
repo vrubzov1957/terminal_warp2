@@ -20,8 +20,8 @@ use nexus_domain::{
     SessionId, SessionStatus, ShellFamily, StyledLine, TerminalDimensions,
 };
 use nexus_ergonomics::{
-    CompletionBatch, CompletionCandidate, CompletionRequest, CompletionTrigger, EditorSnapshot,
-    ErgonomicsController, ErgonomicsMode,
+    CompletionBatch, CompletionCandidate, CompletionRequest, CompletionSource, CompletionTrigger,
+    EditorSnapshot, ErgonomicsController, ErgonomicsMode, Suggestion,
 };
 use nexus_history::{HistoryCompletion, HistoryEntry, HistoryRecordDraft, HistorySearchRequest};
 use nexus_intelligence::{
@@ -89,6 +89,18 @@ struct OverlayModel {
     repository_filter: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BlockMenuOrigin {
+    Button,
+    Context,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct BlockMenuState {
+    block_id: BlockId,
+    origin: BlockMenuOrigin,
+}
+
 pub struct PaneView {
     config: AppConfig,
     services: Arc<AppServices>,
@@ -103,7 +115,9 @@ pub struct PaneView {
     overlay: Option<OverlayModel>,
     collapsed: HashSet<BlockId>,
     hidden_blocks: HashSet<BlockId>,
-    selectable_blocks: HashSet<BlockId>,
+    /// Completed blocks are selectable by default. IDs in this set opt back into
+    /// the richer styled renderer when exact ANSI colors are preferred.
+    styled_blocks: HashSet<BlockId>,
     history_recorded: HashSet<BlockId>,
     history_completed: HashSet<BlockId>,
     block_search_queries: HashMap<BlockId, String>,
@@ -112,12 +126,14 @@ pub struct PaneView {
     force_classic: bool,
     status_message: Option<String>,
     last_git_cwd: Option<PathBuf>,
+    last_git_refresh_at: Option<Instant>,
     git_request_pending: bool,
+    git_refresh_failed: bool,
     last_catalog_generation: u64,
     last_git_completed_block: Option<BlockId>,
     unread_output: bool,
     focused_block: Option<BlockId>,
-    open_block_menu: Option<BlockId>,
+    open_block_menu: Option<BlockMenuState>,
     clipboard_confirmation: Option<ClipboardRequest>,
     pending_history_delete: Option<(HistoryEntryId, Instant)>,
     last_editor_text: String,
@@ -127,6 +143,7 @@ pub struct PaneView {
     prompt_history_index: Option<usize>,
     prompt_history_draft: String,
     programmatic_history_change: bool,
+    fallback_suggestion_hidden_generation: Option<u64>,
     _tasks: Vec<Task<()>>,
 }
 
@@ -206,7 +223,7 @@ impl PaneView {
             overlay: None,
             collapsed: HashSet::new(),
             hidden_blocks: HashSet::new(),
-            selectable_blocks: HashSet::new(),
+            styled_blocks: HashSet::new(),
             history_recorded: HashSet::new(),
             history_completed: HashSet::new(),
             block_search_queries: HashMap::new(),
@@ -215,7 +232,9 @@ impl PaneView {
             force_classic: false,
             status_message: None,
             last_git_cwd: None,
+            last_git_refresh_at: None,
             git_request_pending: false,
+            git_refresh_failed: false,
             last_catalog_generation: 0,
             last_git_completed_block: None,
             unread_output: false,
@@ -230,6 +249,7 @@ impl PaneView {
             prompt_history_index: None,
             prompt_history_draft: String::new(),
             programmatic_history_change: false,
+            fallback_suggestion_hidden_generation: None,
             _tasks: Vec::new(),
         };
 
@@ -729,14 +749,18 @@ impl PaneView {
             self.controller.git_context = GitContext::default();
             self.last_git_cwd = None;
             self.last_git_completed_block = None;
+            self.last_git_refresh_at = None;
             self.git_request_pending = false;
+            self.git_refresh_failed = false;
             return;
         }
         let Some(cwd) = self.snapshot.cwd.clone() else {
             self.controller.git_context = GitContext::default();
             self.last_git_cwd = None;
             self.last_git_completed_block = None;
+            self.last_git_refresh_at = None;
             self.git_request_pending = false;
+            self.git_refresh_failed = false;
             return;
         };
         let completed_block = self
@@ -748,7 +772,12 @@ impl PaneView {
             .map(|block| block.id);
         let cwd_unchanged = self.last_git_cwd.as_ref() == Some(&cwd);
         let completion_unchanged = self.last_git_completed_block == completed_block;
-        if self.git_request_pending || (cwd_unchanged && completion_unchanged) {
+        let cached_context_fresh = self
+            .last_git_refresh_at
+            .is_some_and(|refreshed| refreshed.elapsed() < Duration::from_millis(1_500));
+        if self.git_request_pending
+            || (cwd_unchanged && completion_unchanged && cached_context_fresh)
+        {
             return;
         }
         if !cwd_unchanged {
@@ -780,6 +809,8 @@ impl PaneView {
                             this.controller.git_context = response.context;
                             this.last_git_cwd = Some(cwd.clone());
                             this.last_git_completed_block = completed_block;
+                            this.last_git_refresh_at = Some(Instant::now());
+                            this.git_refresh_failed = false;
                         }
                         Ok(_) => {
                             this.request_git_refresh(window, cx);
@@ -787,6 +818,8 @@ impl PaneView {
                         Err(error) => {
                             // Keep the successful refresh key unchanged so focus or the next
                             // session snapshot can retry a transient timeout/busy failure.
+                            this.last_git_refresh_at = None;
+                            this.git_refresh_failed = true;
                             tracing::debug!(%error, "Git context unavailable");
                         }
                     }
@@ -795,6 +828,8 @@ impl PaneView {
             } else {
                 let _ = this.update_in(cx, |this, _, cx| {
                     this.git_request_pending = false;
+                    this.last_git_refresh_at = None;
+                    this.git_refresh_failed = true;
                     cx.notify();
                 });
             }
@@ -1403,18 +1438,14 @@ impl PaneView {
             self.accept_picker(&PickerAccept, window, cx);
             return;
         }
-        if self.controller.suggestion_is_current() {
-            let buffer = self.composer.read(cx).value().to_string();
-            if let Some(value) = self
-                .controller
-                .suggestion
-                .as_ref()
-                .and_then(|suggestion| suggestion.accept_all(&buffer))
-            {
-                self.composer
-                    .update(cx, |input, cx| set_input_value(input, &value, window, cx));
-                self.update_editor_snapshot(window, cx);
-            }
+        let buffer = self.composer.read(cx).value().to_string();
+        if let Some(value) = self
+            .resolved_suggestion()
+            .and_then(|suggestion| suggestion.accept_all(&buffer))
+        {
+            self.composer
+                .update(cx, |input, cx| set_input_value(input, &value, window, cx));
+            self.update_editor_snapshot(window, cx);
         } else {
             self.open_completion_with_trigger(CompletionTrigger::Tab, window, cx);
         }
@@ -1428,10 +1459,7 @@ impl PaneView {
     ) {
         let buffer = self.composer.read(cx).value().to_string();
         if let Some(value) = self
-            .controller
-            .suggestion
-            .as_ref()
-            .filter(|suggestion| suggestion.generation == self.controller.editor_generation)
+            .resolved_suggestion()
             .and_then(|suggestion| suggestion.accept_next_word(&buffer))
         {
             self.composer
@@ -1444,6 +1472,7 @@ impl PaneView {
         if self.overlay.is_some() {
             self.close_overlay(true, window, cx);
         } else {
+            self.fallback_suggestion_hidden_generation = Some(self.controller.editor_generation);
             self.controller.hide_suggestion();
             cx.notify();
         }
@@ -1960,7 +1989,6 @@ impl PaneView {
                     .w_full()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .when(self.open_block_menu.is_some(), |this| this.pb(px(210.0)))
                     // A shrinking flex spacer anchors short timelines to the composer while
                     // collapsing to zero when blocks need the full scrollable viewport.
                     .child(div().flex_1().min_h(px(0.0)))
@@ -2009,6 +2037,9 @@ impl PaneView {
                     .children(rendered_blocks),
             )
             .child(self.render_composer(cwd, window, cx))
+            .when_some(self.open_block_menu, |this, menu| {
+                this.child(self.render_block_menu_overlay(menu, cx))
+            })
             .when_some(self.overlay.as_ref(), |this, _| {
                 this.child(self.render_overlay(window, cx))
             })
@@ -2023,14 +2054,8 @@ impl PaneView {
     ) -> impl IntoElement {
         let id = block.id;
         let collapsed = self.collapsed.contains(&id);
-        let menu_open = self.open_block_menu == Some(id);
-        let select_mode = self.selectable_blocks.contains(&id);
+        let selectable = !block.is_running() && !self.styled_blocks.contains(&id);
         let command = block.command.clone();
-        let command_for_rerun = command.clone();
-        let block_for_copy = block.clone();
-        let block_for_command_copy = block.clone();
-        let block_for_output_copy = block.clone();
-        let block_for_visible_copy = block.clone();
         let status_color = match block.status {
             BlockStatus::Completed if block.exit_code.unwrap_or_default() == 0 => {
                 Palette::success()
@@ -2084,16 +2109,7 @@ impl PaneView {
             .resolved_font_family()
             .to_owned()
             .into();
-        let selectable_text = if select_mode {
-            let mut text = String::new();
-            text.push_str("$ ");
-            text.push_str(&block.command);
-            text.push('\n');
-            text.push_str(&block.plain_output());
-            Some(format!("<pre>{}</pre>", escape_html(&text)))
-        } else {
-            None
-        };
+        let selectable_text = selectable_block_html(block, visible_start);
 
         div()
             .id(("block", index))
@@ -2121,14 +2137,17 @@ impl PaneView {
                 MouseButton::Right,
                 cx.listener(move |this, _, _, cx| {
                     this.focused_block = Some(id);
-                    this.open_block_menu = Some(id);
+                    this.open_block_menu = Some(BlockMenuState {
+                        block_id: id,
+                        origin: BlockMenuOrigin::Context,
+                    });
                     cx.notify();
                 }),
             )
             .child(
                 div()
                     .flex()
-                    .items_center()
+                    .items_start()
                     .justify_between()
                     .px_4()
                     .pt_3()
@@ -2153,15 +2172,17 @@ impl PaneView {
                                     .text_color(Palette::muted())
                                     .child(format!("{cwd}  ·  {duration}  ·  {status_text}")),
                             )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .text_size(px(13.5))
-                                    .font_family(font_family.clone())
-                                    .text_color(Palette::success())
-                                    .child(command),
-                            ),
+                            .when(!selectable, |this| {
+                                this.child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .text_size(px(13.5))
+                                        .font_family(font_family.clone())
+                                        .text_color(Palette::success())
+                                        .child(command.clone()),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -2172,170 +2193,29 @@ impl PaneView {
                             .child(div().size(px(6.0)).rounded_full().bg(status_color))
                             .child(
                                 div()
-                                    .relative()
-                                    .child(
-                                        div()
-                                            .id(("block-menu-toggle", index))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .size(px(28.0))
-                                            .rounded_md()
-                                            .cursor_pointer()
-                                            .text_size(px(17.0))
-                                            .text_color(Palette::muted())
-                                            .hover(|this| {
-                                                this.bg(Palette::surface_raised())
-                                                    .text_color(Palette::foreground())
-                                            })
-                                            .child("⋮")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.open_block_menu =
-                                                    (this.open_block_menu != Some(id)).then_some(id);
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .when(menu_open, |this| {
-                                        this.child(
-                                            div()
-                                                .absolute()
-                                                .bottom(px(31.0))
-                                                .right_0()
-                                                .w(px(188.0))
-                                                .rounded_lg()
-                                                .border_1()
-                                                .border_color(Palette::border())
-                                                .bg(Palette::surface_raised())
-                                                .shadow_lg()
-                                                .p_1()
-                                                .child(block_menu_action(
-                                                    ("collapse", index),
-                                                    if collapsed {
-                                                        "Expand output"
-                                                    } else {
-                                                        "Collapse output"
-                                                    },
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        if !this.collapsed.insert(id) {
-                                                            this.collapsed.remove(&id);
-                                                        }
-                                                        this.open_block_menu = None;
-                                                        cx.notify();
-                                                    }),
-                                                ))
-                                                .child(block_menu_action(
-                                                    ("copy-command-output", index),
-                                                    "Copy command and output",
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        this.copy_block(&block_for_copy, true, cx);
-                                                        this.open_block_menu = None;
-                                                        cx.notify();
-                                                    }),
-                                                ))
-                                                .child(block_menu_action(
-                                                    ("copy-command", index),
-                                                    "Copy command",
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        this.copy_command(&block_for_command_copy, cx);
-                                                        this.open_block_menu = None;
-                                                        cx.notify();
-                                                    }),
-                                                ))
-                                                .child(block_menu_action(
-                                                    ("copy-output", index),
-                                                    "Copy full output",
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        this.copy_block(&block_for_output_copy, false, cx);
-                                                        this.open_block_menu = None;
-                                                        cx.notify();
-                                                    }),
-                                                ))
-                                                .when(visible_start > 0, |this| {
-                                                    this.child(block_menu_action(
-                                                        ("copy-visible-output", index),
-                                                        "Copy visible output",
-                                                        cx.listener(move |this, _, _, cx| {
-                                                            this.copy_visible_output(
-                                                                &block_for_visible_copy,
-                                                                visible_start,
-                                                                cx,
-                                                            );
-                                                            this.open_block_menu = None;
-                                                            cx.notify();
-                                                        }),
-                                                    ))
-                                                })
-                                                .child(block_menu_action(
-                                                    ("select-text", index),
-                                                    if select_mode {
-                                                        "Exit text selection"
-                                                    } else {
-                                                        "Select text"
-                                                    },
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        if !this.selectable_blocks.insert(id) {
-                                                            this.selectable_blocks.remove(&id);
-                                                        }
-                                                        this.open_block_menu = None;
-                                                        cx.notify();
-                                                    }),
-                                                ))
-                                                .child(block_menu_action(
-                                                    ("search", index),
-                                                    "Search in block",
-                                                    cx.listener(move |this, _, window, cx| {
-                                                        this.active_search_block = Some(id);
-                                                        let query = this
-                                                            .block_search_queries
-                                                            .get(&id)
-                                                            .cloned()
-                                                            .unwrap_or_default();
-                                                        this.block_search.update(cx, |input, cx| {
-                                                            set_input_value(input, &query, window, cx);
-                                                            input.focus(window, cx);
-                                                        });
-                                                        this.open_block_menu = None;
-                                                        cx.notify();
-                                                    }),
-                                                ))
-                                                .child(block_menu_action(
-                                                    ("rerun", index),
-                                                    "Run again",
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        this.rerun(command_for_rerun.clone(), cx);
-                                                        this.open_block_menu = None;
-                                                    }),
-                                                ))
-                                                .when(block.is_running(), |this| {
-                                                    this.child(block_menu_action(
-                                                        ("interrupt", index),
-                                                        "Interrupt",
-                                                        cx.listener(|this, _, _, cx| {
-                                                            if let Some(session) = &this.session
-                                                                && let Err(error) = session.interrupt()
-                                                            {
-                                                                this.status_message =
-                                                                    Some(error.to_string());
-                                                            }
-                                                            this.open_block_menu = None;
-                                                            cx.notify();
-                                                        }),
-                                                    ))
-                                                })
-                                                .child(block_menu_action(
-                                                    ("hide", index),
-                                                    "Remove from timeline",
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        this.hidden_blocks.insert(id);
-                                                        if let Some(session) = &this.session {
-                                                            let _ = session.remove_block(id);
-                                                        }
-                                                        this.open_block_menu = None;
-                                                        cx.notify();
-                                                    }),
-                                                )),
-                                        )
-                                    }),
+                                    .id(("block-menu-toggle", index))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(28.0))
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .text_size(px(17.0))
+                                    .text_color(Palette::muted())
+                                    .hover(|this| {
+                                        this.bg(Palette::surface_raised())
+                                            .text_color(Palette::foreground())
+                                    })
+                                    .child("⋮")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let menu = BlockMenuState {
+                                            block_id: id,
+                                            origin: BlockMenuOrigin::Button,
+                                        };
+                                        this.open_block_menu =
+                                            (this.open_block_menu != Some(menu)).then_some(menu);
+                                        cx.notify();
+                                    })),
                             ),
                     ),
             )
@@ -2367,15 +2247,26 @@ impl PaneView {
                         .child(Input::new(&self.block_search).appearance(false)),
                 )
             })
-            .when(!collapsed && select_mode, |this| {
+            .when(!collapsed && selectable, |this| {
                 this.child(
                     div()
                         .px_4()
                         .pb_4()
+                        .when(visible_start > 0, |this| {
+                            this.child(
+                                div()
+                                    .pb_1()
+                                    .text_size(px(10.5))
+                                    .text_color(Palette::faint())
+                                    .child(format!(
+                                        "{visible_start} older lines virtualized in this block"
+                                    )),
+                            )
+                        })
                         .child(
                             TextView::html(
                                 ("selectable-block", index),
-                                selectable_text.clone().unwrap_or_default(),
+                                selectable_text.clone(),
                                 window,
                                 cx,
                             )
@@ -2386,7 +2277,7 @@ impl PaneView {
                         ),
                 )
             })
-            .when(!collapsed && !select_mode, |this| {
+            .when(!collapsed && !selectable, |this| {
                 this.child(
                     div()
                         .flex()
@@ -2450,6 +2341,247 @@ impl PaneView {
             })
     }
 
+    fn render_block_menu_overlay(
+        &self,
+        menu: BlockMenuState,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let block = self
+            .snapshot
+            .blocks
+            .iter()
+            .find(|block| block.id == menu.block_id)
+            .cloned();
+        let Some(block) = block else {
+            return div().id("missing-block-menu");
+        };
+        let id = block.id;
+        let index = self
+            .snapshot
+            .blocks
+            .iter()
+            .position(|candidate| candidate.id == id)
+            .unwrap_or_default();
+        let collapsed = self.collapsed.contains(&id);
+        let selectable = !block.is_running() && !self.styled_blocks.contains(&id);
+        let visible_start = block
+            .output
+            .len()
+            .saturating_sub(self.config.blocks.max_materialized_lines_per_block);
+        let block_for_copy = block.clone();
+        let block_for_command_copy = block.clone();
+        let block_for_output_copy = block.clone();
+        let block_for_visible_copy = block.clone();
+        let command_for_rerun = block.command.clone();
+
+        div()
+            .id("block-context-menu")
+            .absolute()
+            .bottom(px(self.composer_overlay_bottom()))
+            .when(menu.origin == BlockMenuOrigin::Button, |this| {
+                this.right(px(18.0))
+            })
+            .when(menu.origin == BlockMenuOrigin::Context, |this| {
+                this.left(px(18.0))
+            })
+            .w(px(220.0))
+            .max_h(px(360.0))
+            .overflow_y_scroll()
+            .rounded_lg()
+            .border_1()
+            .border_color(Palette::border())
+            .bg(Palette::surface_raised())
+            .shadow_lg()
+            .p_1()
+            .occlude()
+            .child(block_menu_action(
+                ("collapse", index),
+                if collapsed {
+                    "Expand output"
+                } else {
+                    "Collapse output"
+                },
+                cx.listener(move |this, _, _, cx| {
+                    if !this.collapsed.insert(id) {
+                        this.collapsed.remove(&id);
+                    }
+                    this.open_block_menu = None;
+                    cx.notify();
+                }),
+            ))
+            .child(block_menu_action(
+                ("copy-command-output", index),
+                "Copy command and output",
+                cx.listener(move |this, _, _, cx| {
+                    this.copy_block(&block_for_copy, true, cx);
+                    this.open_block_menu = None;
+                    cx.notify();
+                }),
+            ))
+            .child(block_menu_action(
+                ("copy-command", index),
+                "Copy command",
+                cx.listener(move |this, _, _, cx| {
+                    this.copy_command(&block_for_command_copy, cx);
+                    this.open_block_menu = None;
+                    cx.notify();
+                }),
+            ))
+            .child(block_menu_action(
+                ("copy-output", index),
+                "Copy full output",
+                cx.listener(move |this, _, _, cx| {
+                    this.copy_block(&block_for_output_copy, false, cx);
+                    this.open_block_menu = None;
+                    cx.notify();
+                }),
+            ))
+            .when(visible_start > 0, |this| {
+                this.child(block_menu_action(
+                    ("copy-visible-output", index),
+                    "Copy visible output",
+                    cx.listener(move |this, _, _, cx| {
+                        this.copy_visible_output(&block_for_visible_copy, visible_start, cx);
+                        this.open_block_menu = None;
+                        cx.notify();
+                    }),
+                ))
+            })
+            .when(!block.is_running(), |this| {
+                this.child(block_menu_action(
+                    ("select-text", index),
+                    if selectable {
+                        "Use styled output"
+                    } else {
+                        "Select terminal text"
+                    },
+                    cx.listener(move |this, _, _, cx| {
+                        if selectable {
+                            this.styled_blocks.insert(id);
+                        } else {
+                            this.styled_blocks.remove(&id);
+                        }
+                        this.open_block_menu = None;
+                        cx.notify();
+                    }),
+                ))
+            })
+            .child(block_menu_action(
+                ("search", index),
+                "Search in block",
+                cx.listener(move |this, _, window, cx| {
+                    this.active_search_block = Some(id);
+                    let query = this
+                        .block_search_queries
+                        .get(&id)
+                        .cloned()
+                        .unwrap_or_default();
+                    this.block_search.update(cx, |input, cx| {
+                        set_input_value(input, &query, window, cx);
+                        input.focus(window, cx);
+                    });
+                    this.open_block_menu = None;
+                    cx.notify();
+                }),
+            ))
+            .child(block_menu_action(
+                ("rerun", index),
+                "Run again",
+                cx.listener(move |this, _, _, cx| {
+                    this.rerun(command_for_rerun.clone(), cx);
+                    this.open_block_menu = None;
+                }),
+            ))
+            .when(block.is_running(), |this| {
+                this.child(block_menu_action(
+                    ("interrupt", index),
+                    "Interrupt",
+                    cx.listener(|this, _, _, cx| {
+                        if let Some(session) = &this.session
+                            && let Err(error) = session.interrupt()
+                        {
+                            this.status_message = Some(error.to_string());
+                        }
+                        this.open_block_menu = None;
+                        cx.notify();
+                    }),
+                ))
+            })
+            .child(block_menu_action(
+                ("hide", index),
+                "Remove from timeline",
+                cx.listener(move |this, _, _, cx| {
+                    this.hidden_blocks.insert(id);
+                    if let Some(session) = &this.session {
+                        let _ = session.remove_block(id);
+                    }
+                    this.open_block_menu = None;
+                    cx.notify();
+                }),
+            ))
+    }
+
+    fn resolved_suggestion(&self) -> Option<Suggestion> {
+        if !self.config.ergonomics.autosuggestions.enabled {
+            return None;
+        }
+        if let Some(suggestion) = self
+            .controller
+            .suggestion
+            .as_ref()
+            .filter(|suggestion| suggestion.generation == self.controller.editor_generation)
+        {
+            return Some(suggestion.clone());
+        }
+        let snapshot = &self.controller.editor_snapshot;
+        if snapshot.generation != self.controller.editor_generation
+            || self.fallback_suggestion_hidden_generation == Some(snapshot.generation)
+            || !matches!(snapshot.interaction_mode, InteractionMode::NativePrompt)
+            || !snapshot.prompt_confirmed
+            || snapshot.text.is_empty()
+            || snapshot.valid_cursor() != snapshot.text.len()
+            || snapshot.selection.is_some()
+            || snapshot.ime_active
+            || snapshot.paste_active
+            || snapshot.password_like
+            || snapshot.remote_context
+        {
+            return None;
+        }
+        let prefix = snapshot.text.as_ref();
+        let command = self
+            .snapshot
+            .blocks
+            .iter()
+            .rev()
+            .map(|block| block.command.trim())
+            .find(|command| {
+                command.len() > prefix.len()
+                    && command.starts_with(prefix)
+                    && !command.chars().any(char::is_control)
+            })?;
+        let suffix = &command[prefix.len()..];
+        if suffix.len() > self.config.ergonomics.autosuggestions.max_suggestion_bytes {
+            return None;
+        }
+        Some(Suggestion {
+            generation: snapshot.generation,
+            replacement: ByteRange::new(0, prefix.len()),
+            full_text: Arc::from(command),
+            suffix: Arc::from(suffix),
+            source: CompletionSource::History,
+        })
+    }
+
+    fn composer_visual_rows(&self) -> usize {
+        estimated_editor_rows(self.controller.editor_snapshot.text.as_ref(), 96, 6)
+    }
+
+    fn composer_overlay_bottom(&self) -> f32 {
+        let row_height = self.config.terminal.font_size * self.config.terminal.line_height;
+        82.0 + row_height * self.composer_visual_rows() as f32
+    }
+
     fn render_composer(
         &self,
         cwd: String,
@@ -2466,10 +2598,12 @@ impl PaneView {
         let git = &self.controller.git_context;
         let branch = if self.git_request_pending {
             "detecting…".to_owned()
+        } else if let Some(branch) = git.display_branch() {
+            branch.to_owned()
+        } else if self.git_refresh_failed {
+            "git unavailable".to_owned()
         } else {
-            git.display_branch()
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| "not a repository".to_owned())
+            "no .git".to_owned()
         };
         let dirty = if self.git_request_pending {
             "detecting…".to_owned()
@@ -2477,25 +2611,34 @@ impl PaneView {
             git_context_summary(git, self.config.ergonomics.git.show_ahead_behind)
         };
         let ghost = self
-            .config
-            .ergonomics
-            .autosuggestions
-            .enabled
-            .then_some(())
-            .and_then(|()| self.controller.suggestion.as_ref())
-            .as_ref()
-            .filter(|suggestion| suggestion.generation == self.controller.editor_generation)
+            .resolved_suggestion()
             .map(|suggestion| suggestion.suffix.to_string());
         let path_summary = path_decoration_summary(&self.path_decorations);
         let editor_text = self.composer.read(cx).value().to_string();
         let editor_line_count = editor_text.bytes().filter(|byte| *byte == b'\n').count() + 1;
-        let footer_hint = if editor_line_count > 1 {
-            format!("{editor_line_count} lines · Enter runs all lines · Shift+Enter adds a line")
+        let visual_rows = estimated_editor_rows(&editor_text, 96, 6);
+        let row_height = self.config.terminal.font_size * self.config.terminal.line_height;
+        let editor_height = row_height * visual_rows as f32 + 8.0;
+        let composer_height = 80.0 + editor_height;
+        let prompt_context = if editor_line_count > 1 {
+            "NexusPrompt ComposerMultiLine"
         } else {
-            "⌃R history · ⌃T files · Tab accept/complete · Alt+→ word".to_owned()
+            "NexusPrompt ComposerSingleLine"
         };
+        let footer_hint = ghost.map_or_else(
+            || {
+                if editor_line_count > 1 {
+                    format!(
+                        "{editor_line_count} lines · Enter runs all lines · Shift+Enter adds a line"
+                    )
+                } else {
+                    "⌃R history · ⌃T files · Tab complete · Alt+→ word".to_owned()
+                }
+            },
+            |suffix| format!("↳ {suffix}   ·   Tab accepts   ·   Alt+→ accepts a word"),
+        );
         div()
-            .key_context("NexusPrompt")
+            .key_context(prompt_context)
             .on_action(cx.listener(Self::open_history))
             .on_action(cx.listener(Self::open_files))
             .on_action(cx.listener(Self::open_completion))
@@ -2509,7 +2652,7 @@ impl PaneView {
             .flex_col()
             .flex_shrink_0()
             .w_full()
-            .min_h(px(96.0))
+            .min_h(px(composer_height))
             .border_t_1()
             .border_color(Palette::border())
             .bg(Palette::background())
@@ -2575,6 +2718,7 @@ impl PaneView {
                 div()
                     .flex()
                     .items_start()
+                    .h(px(editor_height))
                     .rounded_lg()
                     .bg(Palette::surface_muted())
                     .border_1()
@@ -2592,30 +2736,17 @@ impl PaneView {
                     .child(
                         div()
                             .flex_1()
+                            .h_full()
                             .min_w_0()
                             .font_family(font_family.clone())
                             .text_size(px(self.config.terminal.font_size))
-                            .child(
-                                Input::new(&self.composer)
-                                    .appearance(false)
-                                    .when_some(ghost, |input, ghost| {
-                                        input.suffix(
-                                            div()
-                                                .flex_shrink_0()
-                                                .max_w(px(360.0))
-                                                .overflow_hidden()
-                                                .font_family(font_family.clone())
-                                                .text_size(px(11.5))
-                                                .text_color(Palette::faint())
-                                                .child(format!("Tab → {ghost}")),
-                                        )
-                                    }),
-                            ),
+                            .child(Input::new(&self.composer).appearance(false).h_full()),
                     ),
             )
             .child(
                 div()
                     .flex()
+                    .min_h(px(16.0))
                     .justify_between()
                     .text_size(px(9.5))
                     .text_color(Palette::faint())
@@ -2638,9 +2769,16 @@ impl PaneView {
             .resolved_font_family()
             .to_owned()
             .into();
-        let (visible_start, visible_rows) = overlay
-            .picker
-            .visible_window(self.config.ergonomics.completion.max_visible_rows);
+        // History rows contain two text lines and are taller than a completion row.
+        // Keep the materialized window inside the fixed 220 px viewport so the
+        // selected item can never be clipped outside the visible overlay.
+        let visible_row_limit = self
+            .config
+            .ergonomics
+            .completion
+            .max_visible_rows
+            .clamp(1, 5);
+        let (visible_start, visible_rows) = overlay.picker.visible_window(visible_row_limit);
         let rows = visible_rows.to_vec();
         let selected = overlay.picker.selected_id.clone();
         let selected_position = overlay.picker.selected_index().map(|index| index + 1);
@@ -2672,7 +2810,7 @@ impl PaneView {
             .absolute()
             .left(px(12.0))
             .right(px(12.0))
-            .bottom(px(112.0))
+            .bottom(px(self.composer_overlay_bottom()))
             .max_h(px(360.0))
             .key_context("NexusOverlay")
             .on_action(cx.listener(Self::open_history))
@@ -2734,7 +2872,7 @@ impl PaneView {
                     .mt_2()
                     .max_h(px(220.0))
                     .id("overlay-scroll")
-                    .overflow_y_scroll()
+                    .overflow_hidden()
                     .children(rows.into_iter().enumerate().map(|(visible_index, row)| {
                         let index = visible_start + visible_index;
                         let id = row.item.id.clone();
@@ -3211,6 +3349,30 @@ fn escape_html(value: &str) -> String {
         .replace('>', "&gt;")
 }
 
+fn selectable_block_html(block: &BlockRecord, visible_start: usize) -> String {
+    let mut text = String::new();
+    text.push_str("$ ");
+    text.push_str(&block.command);
+    text.push('\n');
+    for line in &block.output[visible_start.min(block.output.len())..] {
+        text.push_str(&line.plain_text());
+        text.push('\n');
+    }
+    format!("<pre>{}</pre>", escape_html(text.trim_end_matches('\n')))
+}
+
+fn estimated_editor_rows(text: &str, approximate_columns: usize, max_rows: usize) -> usize {
+    let approximate_columns = approximate_columns.max(1);
+    let max_rows = max_rows.max(1);
+    text.split('\n')
+        .map(|line| {
+            let columns = line.chars().count();
+            columns.max(1).div_ceil(approximate_columns)
+        })
+        .sum::<usize>()
+        .clamp(1, max_rows)
+}
+
 fn render_output_line(
     id: impl Into<gpui::ElementId>,
     line: &StyledLine,
@@ -3439,7 +3601,8 @@ fn on_off(value: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        byte_range_to_input_positions, git_context_summary, ipv4_segments, is_ipv4_address,
+        byte_range_to_input_positions, estimated_editor_rows, git_context_summary, ipv4_segments,
+        is_ipv4_address,
     };
     use gpui_component::input::Position;
     use nexus_domain::ByteRange;
@@ -3496,5 +3659,12 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["95.182.114.99", "10.0.0.1"]
         );
+    }
+    #[test]
+    fn composer_height_tracks_lines_and_wraps_with_a_cap() {
+        assert_eq!(estimated_editor_rows("echo ok", 10, 6), 1);
+        assert_eq!(estimated_editor_rows("one\ntwo\nthree", 10, 6), 3);
+        assert_eq!(estimated_editor_rows(&"x".repeat(31), 10, 6), 4);
+        assert_eq!(estimated_editor_rows(&"x".repeat(100), 10, 6), 6);
     }
 }

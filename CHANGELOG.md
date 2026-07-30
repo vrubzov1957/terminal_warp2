@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.5 — fullscreen recovery, stable pickers and multiline composer (2026-07-30)
+
+- Returned macOS traffic-light placement entirely to the native titlebar and added `Ctrl+Cmd+F` as an explicit fullscreen exit path.
+- Kept Ctrl+R selection inside a bounded visible window while preserving cyclic Up/Down navigation.
+- Made Git context retry transient failures and distinguish an actual missing `.git` directory from Git-service failure.
+- Moved block menus to a pane-level overlay so opening the three-dot menu no longer shifts blocks or lets block borders paint over the menu; right-click now has an independent origin.
+- Made completed command/output text natively selectable by mouse and `Cmd+C`, with an explicit opt-in styled renderer for ANSI/IP colors.
+- Added a one-to-six-row growing composer with bounded internal scrolling and dynamic overlay positioning.
+- Restricted Up/Down command history to single-line drafts so multiline cursor movement remains editor-owned.
+- Added a current-pane fallback ghost suggestion and retained typed Tab completion when no suggestion can be accepted.
+- Audited the command dictionary path: executable discovery remains asynchronous and cached, with no per-keystroke `man` or shell process.
+
 ## 0.3.4 — native macOS window, history navigation, Git correction and selectable blocks (2026-07-30)
 
 - Restored the native transparent macOS titlebar so the real traffic-light controls, edge resize, minimize and zoom remain OS-owned while the custom tab strip stays visually integrated.

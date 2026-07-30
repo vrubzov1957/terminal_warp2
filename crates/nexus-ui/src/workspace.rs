@@ -399,6 +399,17 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    fn toggle_full_screen(
+        &mut self,
+        _: &ToggleFullScreen,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.toggle_fullscreen();
+        self.menu_open = false;
+        cx.notify();
+    }
+
     fn connect_ssh_host(
         &mut self,
         host_id: SshHostId,
@@ -3014,6 +3025,7 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::previous_block))
             .on_action(cx.listener(Self::next_block))
             .on_action(cx.listener(Self::toggle_ssh_manager_action))
+            .on_action(cx.listener(Self::toggle_full_screen))
             .on_key_down(cx.listener(|this, _, window, cx| {
                 this.reconnect_active_ssh_if_needed(window, cx);
             }))

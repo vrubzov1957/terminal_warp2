@@ -1,6 +1,4 @@
-use gpui::{
-    App, AppContext, Application, TitlebarOptions, WindowBounds, WindowOptions, point, px, size,
-};
+use gpui::{App, AppContext, Application, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 use gpui_component::{Root, Theme};
 use nexus_domain::AppConfig;
 use nexus_ui::WorkspaceView;
@@ -30,7 +28,10 @@ fn main() -> anyhow::Result<()> {
                 titlebar: Some(TitlebarOptions {
                     title: None,
                     appears_transparent: true,
-                    traffic_light_position: Some(point(px(14.0), px(14.0))),
+                    // Let AppKit own traffic-light placement. A custom frame works in a normal
+                    // borderless-looking window, but GPUI 0.2.x does not reliably restore it
+                    // during the native fullscreen titlebar reveal transition.
+                    traffic_light_position: None,
                 }),
                 window_bounds: Some(bounds),
                 window_min_size: Some(size(px(760.0), px(480.0))),

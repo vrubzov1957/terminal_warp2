@@ -50,3 +50,11 @@ The 2026-07-30 pass restores the native transparent macOS titlebar and OS-owned 
 
 Dependency-free validation was executed in the packaging environment. Rust compilation, rustfmt, Clippy, tests and live macOS window/PTY verification remain mandatory on the target Mac because this environment has neither a Rust toolchain nor a macOS GUI runtime. See `docs/ITERATION_4_WINDOW_HISTORY_GIT_SELECTION_2026-07-30.md`.
 
+## Iteration 5 fullscreen/picker/composer hardening
+
+The 2026-07-30 pass removes manual macOS traffic-light positioning, adds an explicit native fullscreen action, keeps Ctrl+R selection inside its visible materialized window, makes block menus layout-independent, enables native selection for completed command/output text, and grows the command composer through six visual rows before internal scrolling. It also tightens single-line prompt history routing, adds a local fallback ghost suggestion and confirms that the executable completion catalog remains asynchronous and cache-based.
+
+A source ZIP does not include `.git`; branch and dirty counters therefore require a real clone or another directory with valid Git metadata. Details and manual acceptance steps are in `docs/ITERATION_5_FULLSCREEN_PICKER_COMPOSER_SELECTION_2026-07-30.md`.
+
+Rust compilation, rustfmt, Clippy, tests and live macOS fullscreen/selection verification remain mandatory release gates because the packaging environment has no Rust toolchain or macOS GUI runtime.
+
