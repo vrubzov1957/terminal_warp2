@@ -2521,30 +2521,41 @@ impl WorkspaceView {
                     })),
             )
             .child(div().flex_1().window_control_area(WindowControlArea::Drag))
-            .when(fullscreen, |this| {
-                this.child(
-                    div()
-                        .id("exit-fullscreen")
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .gap_1()
-                        .w(px(118.0))
-                        .h_full()
-                        .cursor_pointer()
-                        .text_size(px(10.5))
-                        .text_color(Palette::foreground())
-                        .bg(Palette::surface())
-                        .hover(|this| this.bg(Palette::surface_raised()))
-                        .child("↙")
-                        .child("Exit fullscreen")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            window.toggle_fullscreen();
-                            this.menu_open = false;
-                            cx.notify();
-                        })),
-                )
-            })
+            // GPUI 0.2.x does not expose Zed's dynamic macOS titlebar-opacity
+            // adapter. Keep an application-owned fullscreen control visible in both
+            // states, so entering fullscreen through the traffic light can never
+            // strand the user behind an unrevealed native titlebar.
+            .child(
+                div()
+                    .id("toggle-fullscreen-button")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap_1()
+                    .w(px(if fullscreen { 118.0 } else { 42.0 }))
+                    .h_full()
+                    .cursor_pointer()
+                    .text_size(px(10.5))
+                    .text_color(if fullscreen {
+                        Palette::foreground()
+                    } else {
+                        Palette::muted()
+                    })
+                    .bg(if fullscreen {
+                        Palette::surface()
+                    } else {
+                        Palette::background()
+                    })
+                    .hover(|this| {
+                        this.bg(Palette::surface_raised())
+                            .text_color(Palette::foreground())
+                    })
+                    .child(if fullscreen { "↙" } else { "↗" })
+                    .when(fullscreen, |this| this.child("Exit fullscreen"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_full_screen(&ToggleFullScreen, window, cx);
+                    })),
+            )
             .child(
                 div()
                     .id("ssh-manager-toggle")

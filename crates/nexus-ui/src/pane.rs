@@ -32,7 +32,7 @@ use nexus_intelligence::{
     ShellHistorySource, SyntaxKind, analyze_shell, quoter_for, token_at_cursor,
 };
 use nexus_picker::{OverlayKind, PickerItem, PickerState};
-use nexus_session::{SessionCommand, SessionEvent, SessionHandle, SessionManager};
+use nexus_session::{SessionCommand, SessionEvent, SessionHandle, SessionIo, SessionManager};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -258,110 +258,48 @@ impl PaneView {
             _tasks: Vec::new(),
         };
 
-        let spawned = match session_command {
-            Some(command) => SessionManager::spawn_command(&config, command),
-            None => SessionManager::spawn(&config),
-        };
-        match spawned {
-            Ok(io) => {
-                view.session_id = io.session_id;
-                view.controller = ErgonomicsController::new(io.session_id);
-                view.snapshot = ProjectionSnapshot::empty(io.pane_id);
-                view.session = Some(io.handle.clone());
-                let resize = io.resize.clone();
-                let terminal_config = GpuiTerminalConfig {
-                    font_family: config.terminal.resolved_font_family().to_owned().into(),
-                    font_size: px(config.terminal.font_size),
-                    cols: 120,
-                    rows: 36,
-                    scrollback: config.terminal.scrollback_lines,
-                    line_height_multiplier: config.terminal.line_height,
-                    padding: Edges {
-                        top: px(8.0),
-                        right: px(12.0),
-                        bottom: px(8.0),
-                        left: px(12.0),
-                    },
-                    colors: terminal_palette(),
-                };
-                let interrupt_session = io.handle.clone();
-                let terminal = cx.new(|cx| {
-                    TerminalView::new(io.writer, io.reader, terminal_config, cx)
-                        .with_resize_callback(move |cols, rows| {
-                            resize.resize(TerminalDimensions {
-                                cols: cols.min(u16::MAX as usize) as u16,
-                                rows: rows.min(u16::MAX as usize) as u16,
-                                pixel_width: 0,
-                                pixel_height: 0,
-                            });
-                        })
-                        .with_key_handler(move |event| {
-                            if event.keystroke.modifiers.control
-                                && (event.keystroke.key == "c" || event.keystroke.key == "C")
-                            {
-                                let _ = interrupt_session.interrupt();
-                                return true;
+        // PTY creation and shell startup may take seconds (slow rc files, SSH setup,
+        // security prompts). Keep all of that work off the GPUI constructor path so a
+        // newly opened tab paints its native composer immediately.
+        view.snapshot.interaction_mode = InteractionMode::NativePrompt;
+        view.status_message = Some("Starting shell…".to_owned());
+        let (spawn_tx, spawn_rx) = flume::bounded(1);
+        let spawn_config = config.clone();
+        let spawn_thread = std::thread::Builder::new()
+            .name("nexus-session-bootstrap".to_owned())
+            .spawn(move || {
+                let result = match session_command {
+                    Some(command) => SessionManager::spawn_command(&spawn_config, command),
+                    None => SessionManager::spawn(&spawn_config),
+                }
+                .map_err(|error| error.to_string());
+                let _ = spawn_tx.send(result);
+            });
+        match spawn_thread {
+            Ok(_) => {
+                let bootstrap_task = cx.spawn_in(window, async move |this, cx| {
+                    let result = spawn_rx.recv_async().await;
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        match result {
+                            Ok(Ok(io)) => this.attach_session_io(io, window, cx),
+                            Ok(Err(error)) => {
+                                this.status_message = Some(error);
+                                this.snapshot.status = SessionStatus::Failed;
                             }
-                            false
-                        })
-                        .with_exit_callback(|_, _| {})
-                });
-                view.terminal = Some(terminal);
-
-                let snapshots = io.snapshots;
-                let snapshot_task = cx.spawn_in(window, async move |this, cx| {
-                    while let Ok(snapshot) = snapshots.recv_async().await {
-                        if this
-                            .update_in(cx, |this, window, cx| {
-                                let old_generation = this.snapshot.generation;
-                                let old_mode = this.effective_mode();
-                                this.snapshot = snapshot;
-                                this.handle_clipboard_request(cx);
-                                this.reconcile_history();
-                                this.refresh_shell_catalog();
-                                this.request_git_refresh(window, cx);
-                                let new_mode = this.effective_mode();
-                                if old_mode != new_mode {
-                                    this.close_overlay(false, window, cx);
-                                    this.controller.transition(ErgonomicsMode::from_interaction(
-                                        new_mode,
-                                        !this.composer.read(cx).value().is_empty(),
-                                    ));
-                                    this.route_focus(new_mode, window, cx);
-                                }
-                                if this.snapshot.generation > old_generation
-                                    && !matches!(new_mode, InteractionMode::NativePrompt)
-                                {
-                                    this.unread_output = true;
-                                }
-                                cx.notify();
-                            })
-                            .is_err()
-                        {
-                            break;
+                            Err(_) => {
+                                this.status_message = Some(
+                                    "Session bootstrap channel closed unexpectedly".to_owned(),
+                                );
+                                this.snapshot.status = SessionStatus::Failed;
+                            }
                         }
-                    }
+                        cx.notify();
+                    });
                 });
-                view._tasks.push(snapshot_task);
-
-                let events = io.events;
-                let event_task = cx.spawn_in(window, async move |this, cx| {
-                    while let Ok(event) = events.recv_async().await {
-                        if this
-                            .update_in(cx, |this, _window, cx| {
-                                this.handle_session_event(event);
-                                cx.notify();
-                            })
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                });
-                view._tasks.push(event_task);
+                view._tasks.push(bootstrap_task);
             }
             Err(error) => {
-                view.status_message = Some(error.to_string());
+                view.status_message = Some(format!("failed to start session bootstrap: {error}"));
                 view.snapshot.status = SessionStatus::Failed;
             }
         }
@@ -416,7 +354,13 @@ impl PaneView {
                     this.update_editor_snapshot(window, cx);
                     this.submit_prompt(&SubmitPrompt, window, cx);
                 }
-                InputEvent::Blur | InputEvent::PressEnter { secondary: true } => {}
+                InputEvent::PressEnter { secondary: true } => {
+                    // Secondary Enter is the framework fallback for Shift+Enter. The
+                    // capture handler normally consumes the physical key event first;
+                    // this path covers IME and platform dispatches that bypass it.
+                    this.insert_composer_newline(window, cx);
+                }
+                InputEvent::Blur => {}
             },
         )
         .detach();
@@ -452,6 +396,130 @@ impl PaneView {
 
         view.prefetch_shell_history(window, cx);
         view
+    }
+
+    fn attach_session_io(&mut self, io: SessionIo, window: &mut Window, cx: &mut Context<Self>) {
+        let SessionIo {
+            session_id,
+            pane_id,
+            reader,
+            writer,
+            snapshots,
+            events,
+            handle,
+            resize,
+        } = io;
+        self.session_id = session_id;
+        self.controller = ErgonomicsController::new(session_id);
+        self.snapshot = ProjectionSnapshot::empty(pane_id);
+        self.snapshot.interaction_mode = InteractionMode::NativePrompt;
+        self.session = Some(handle.clone());
+
+        let terminal_config = GpuiTerminalConfig {
+            font_family: self
+                .config
+                .terminal
+                .resolved_font_family()
+                .to_owned()
+                .into(),
+            font_size: px(self.config.terminal.font_size),
+            cols: 120,
+            rows: 36,
+            scrollback: self.config.terminal.scrollback_lines,
+            line_height_multiplier: self.config.terminal.line_height,
+            padding: Edges {
+                top: px(8.0),
+                right: px(12.0),
+                bottom: px(8.0),
+                left: px(12.0),
+            },
+            colors: terminal_palette(),
+        };
+        let interrupt_session = handle.clone();
+        let terminal = cx.new(|cx| {
+            TerminalView::new(writer, reader, terminal_config, cx)
+                .with_resize_callback(move |cols, rows| {
+                    resize.resize(TerminalDimensions {
+                        cols: cols.min(u16::MAX as usize) as u16,
+                        rows: rows.min(u16::MAX as usize) as u16,
+                        pixel_width: 0,
+                        pixel_height: 0,
+                    });
+                })
+                .with_key_handler(move |event| {
+                    if event.keystroke.modifiers.control
+                        && (event.keystroke.key == "c" || event.keystroke.key == "C")
+                    {
+                        let _ = interrupt_session.interrupt();
+                        return true;
+                    }
+                    false
+                })
+                .with_exit_callback(|_, _| {})
+        });
+        self.terminal = Some(terminal);
+
+        let snapshot_task = cx.spawn_in(window, async move |this, cx| {
+            while let Ok(snapshot) = snapshots.recv_async().await {
+                if this
+                    .update_in(cx, |this, window, cx| {
+                        let old_generation = this.snapshot.generation;
+                        let old_mode = this.effective_mode();
+                        this.snapshot = snapshot;
+                        if matches!(this.snapshot.status, SessionStatus::Ready)
+                            && this.status_message.as_deref().is_some_and(|message| {
+                                message == "Starting shell…"
+                                    || message == "Waiting for shell prompt…"
+                            })
+                        {
+                            this.status_message = None;
+                        }
+                        this.handle_clipboard_request(cx);
+                        this.reconcile_history();
+                        this.refresh_shell_catalog();
+                        this.request_git_refresh(window, cx);
+                        let new_mode = this.effective_mode();
+                        if old_mode != new_mode {
+                            this.close_overlay(false, window, cx);
+                            this.controller.transition(ErgonomicsMode::from_interaction(
+                                new_mode,
+                                !this.composer.read(cx).value().is_empty(),
+                            ));
+                            this.route_focus(new_mode, window, cx);
+                        }
+                        if this.snapshot.generation > old_generation
+                            && !matches!(new_mode, InteractionMode::NativePrompt)
+                        {
+                            this.unread_output = true;
+                        }
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        self._tasks.push(snapshot_task);
+
+        let event_task = cx.spawn_in(window, async move |this, cx| {
+            while let Ok(event) = events.recv_async().await {
+                if this
+                    .update_in(cx, |this, _window, cx| {
+                        this.handle_session_event(event);
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        self._tasks.push(event_task);
+        self.status_message = Some("Waiting for shell prompt…".to_owned());
+        self.update_editor_snapshot(window, cx);
+        self.route_focus(self.effective_mode(), window, cx);
+        handle.request_snapshot();
     }
 
     #[must_use]
@@ -621,6 +689,23 @@ impl PaneView {
         }
     }
 
+    fn set_force_classic(
+        &mut self,
+        force_classic: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.force_classic = force_classic;
+        self.close_overlay(false, window, cx);
+        let mode = self.effective_mode();
+        self.controller.transition(ErgonomicsMode::from_interaction(
+            mode,
+            !self.composer.read(cx).value().is_empty(),
+        ));
+        self.route_focus(mode, window, cx);
+        cx.notify();
+    }
+
     fn route_focus(&self, mode: InteractionMode, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(mode, InteractionMode::NativePrompt) {
             self.composer
@@ -658,6 +743,9 @@ impl PaneView {
                 }
                 Err(error) => self.status_message = Some(error.to_string()),
             }
+        } else {
+            self.status_message =
+                Some("Shell is still starting; the draft was preserved".to_owned());
         }
         cx.notify();
     }
@@ -1570,6 +1658,16 @@ impl PaneView {
         self.submit(command, CommandSource::Typed, &composer, window, cx);
     }
 
+    fn insert_composer_newline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer
+            .update(cx, |input, cx| input.insert("\n", window, cx));
+        self.reset_prompt_history_navigation();
+        self.last_editor_text = self.composer.read(cx).value().to_string();
+        self.update_editor_snapshot(window, cx);
+        self.status_message = None;
+        cx.notify();
+    }
+
     fn clear_prompt_input(
         &mut self,
         _: &ClearPromptInput,
@@ -1623,6 +1721,12 @@ impl PaneView {
         {
             return;
         }
+        let current = self.composer.read(cx).value().to_string();
+        if self.prompt_history_index.is_none() && !current.is_empty() {
+            // Ordinary Up/Down history starts only from an empty native prompt. Once
+            // browsing has started, the inserted history value remains navigable.
+            return;
+        }
         if self.prompt_history_values.is_empty() {
             let mut seen = HashSet::new();
             let mut values = Vec::new();
@@ -1652,7 +1756,7 @@ impl PaneView {
                 }
             }
             self.prompt_history_values = values;
-            self.prompt_history_draft = self.composer.read(cx).value().to_string();
+            self.prompt_history_draft = current;
         }
         if self.prompt_history_values.is_empty() {
             return;
@@ -1983,6 +2087,44 @@ impl PaneView {
                 this.focus_terminal(window, cx);
             }))
             .when_some(self.terminal.clone(), |this, terminal| this.child(terminal))
+    }
+
+    fn render_forced_classic_capture(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .w_full()
+            .h_full()
+            .min_h_0()
+            .overflow_hidden()
+            .bg(Palette::background())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .flex_shrink_0()
+                    .border_b_1()
+                    .border_color(Palette::border())
+                    .bg(Palette::surface_muted())
+                    .px_3()
+                    .py_2()
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(Palette::muted())
+                            .child("Classic terminal · keyboard input is sent directly to the PTY"),
+                    )
+                    .child(action_button(
+                        "return-to-block-mode",
+                        "Blocks",
+                        cx.listener(|this, _, window, cx| {
+                            this.set_force_classic(false, window, cx);
+                        }),
+                    )),
+            )
+            .child(self.render_capture(cx))
     }
 
     fn render_inline_capture(
@@ -2809,49 +2951,82 @@ impl PaneView {
         if !matches!(self.effective_mode(), InteractionMode::NativePrompt) {
             return;
         }
+        let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
         let plain = !modifiers.modified();
-        match event.keystroke.key.as_str() {
-            "enter" if plain => {
-                // InputState::AutoGrow is intentionally multi-line, so its native Enter action
-                // inserts a newline. The terminal composer owns a different contract: Enter
-                // submits; Shift+Enter is the sole explicit newline gesture.
+
+        // The history/completion overlay intentionally keeps focus in the composer.
+        // Route its navigation explicitly before InputState can consume the arrows.
+        if self.overlay.is_some() && plain {
+            if is_up_key(key) {
                 cx.stop_propagation();
-                self.submit_prompt(&SubmitPrompt, window, cx);
+                self.picker_previous(&PickerPrevious, window, cx);
+                return;
             }
-            "tab" if plain => {
-                // Capture before InputState's IndentInline action so a current history ghost or
-                // completion is accepted rather than inserting a literal tab character.
+            if is_down_key(key) {
                 cx.stop_propagation();
-                if self.overlay.is_some() {
-                    self.accept_picker(&PickerAccept, window, cx);
-                } else {
-                    self.accept_suggestion(&AcceptSuggestion, window, cx);
-                }
+                self.picker_next(&PickerNext, window, cx);
+                return;
             }
-            "up" | "down" if plain => {
-                let (line, last_line) = {
-                    let input = self.composer.read(cx);
-                    let line = input.cursor_position().line as usize;
-                    let last_line = input.value().bytes().filter(|byte| *byte == b'\n').count();
-                    (line, last_line)
-                };
-                match composer_vertical_route(event.keystroke.key.as_str(), line, last_line) {
-                    ComposerVerticalRoute::OlderHistory => {
-                        cx.stop_propagation();
-                        self.previous_command(&PreviousCommand, window, cx);
-                    }
-                    ComposerVerticalRoute::NewerHistory => {
-                        cx.stop_propagation();
-                        self.next_command(&NextCommand, window, cx);
-                    }
-                    ComposerVerticalRoute::Editor => {}
-                }
-                // Inside a multi-line draft the event is intentionally left to InputState so
-                // the caret moves between editor rows. Picker/history navigation starts only at
-                // the first/last logical line, matching modern shell editor behaviour.
+            if is_enter_key(key) || is_tab_key(key) {
+                cx.stop_propagation();
+                self.accept_picker(&PickerAccept, window, cx);
+                return;
             }
-            _ => {}
+            if is_escape_key(key) {
+                cx.stop_propagation();
+                self.close_overlay(true, window, cx);
+                return;
+            }
+        }
+
+        if is_enter_key(key) && modifiers.shift {
+            // AutoGrow's secondary-enter dispatch is not consistent across all macOS
+            // keyboard paths. Capture the physical gesture and insert exactly one LF;
+            // ordinary Enter remains the only submit gesture.
+            cx.stop_propagation();
+            self.insert_composer_newline(window, cx);
+            return;
+        }
+        if is_enter_key(key) && plain {
+            // InputState::AutoGrow is intentionally multi-line, so its native Enter action
+            // inserts a newline. The terminal composer owns a different contract: Enter
+            // submits; Shift+Enter is the sole explicit newline gesture.
+            cx.stop_propagation();
+            self.submit_prompt(&SubmitPrompt, window, cx);
+            return;
+        }
+        if is_tab_key(key) && plain {
+            // Capture before InputState's IndentInline action so a current history ghost or
+            // completion is accepted rather than inserting a literal tab character.
+            cx.stop_propagation();
+            self.accept_suggestion(&AcceptSuggestion, window, cx);
+            return;
+        }
+        if plain && (is_up_key(key) || is_down_key(key)) {
+            let (line, last_line, may_browse_history) = {
+                let input = self.composer.read(cx);
+                let line = input.cursor_position().line as usize;
+                let last_line = input.value().bytes().filter(|byte| *byte == b'\n').count();
+                let may_browse_history =
+                    self.prompt_history_index.is_some() || input.value().is_empty();
+                (line, last_line, may_browse_history)
+            };
+            if !may_browse_history {
+                return;
+            }
+            let direction = if is_up_key(key) { "up" } else { "down" };
+            match composer_vertical_route(direction, line, last_line) {
+                ComposerVerticalRoute::OlderHistory => {
+                    cx.stop_propagation();
+                    self.previous_command(&PreviousCommand, window, cx);
+                }
+                ComposerVerticalRoute::NewerHistory => {
+                    cx.stop_propagation();
+                    self.next_command(&NextCommand, window, cx);
+                }
+                ComposerVerticalRoute::Editor => {}
+            }
         }
     }
 
@@ -2945,7 +3120,8 @@ impl PaneView {
             .flex_col()
             .flex_shrink_0()
             .w_full()
-            .h(px(metrics.total_height))
+            .min_h(px(metrics.total_height))
+            .h_auto()
             .border_t_1()
             .border_color(Palette::border())
             .bg(Palette::background())
@@ -2999,10 +3175,7 @@ impl PaneView {
                                 "classic-mode",
                                 if force_classic { "Blocks" } else { "Terminal" },
                                 cx.listener(|this, _, window, cx| {
-                                    this.force_classic = !this.force_classic;
-                                    this.close_overlay(false, window, cx);
-                                    this.route_focus(this.effective_mode(), window, cx);
-                                    cx.notify();
+                                    this.set_force_classic(!this.force_classic, window, cx);
                                 }),
                             )),
                     ),
@@ -3010,9 +3183,9 @@ impl PaneView {
             .child(
                 div()
                     .flex()
-                    .items_start()
                     .relative()
-                    .h(px(metrics.editor_height))
+                    .min_h(px(metrics.editor_height))
+                    .h_auto()
                     .overflow_hidden()
                     .rounded_lg()
                     .bg(Palette::surface_muted())
@@ -3024,7 +3197,8 @@ impl PaneView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .h(px(metrics.editor_height - 2.0))
+                            .min_h(px(metrics.editor_height - 2.0))
+                            .h_auto()
                             .w(px(28.0))
                             .flex_shrink_0()
                             .text_color(Palette::accent())
@@ -3034,16 +3208,20 @@ impl PaneView {
                     .child(
                         div()
                             .flex_1()
-                            .h(px(metrics.editor_height - 2.0))
+                            .min_h(px(metrics.editor_height - 2.0))
+                            .h_auto()
                             .min_w_0()
                             .overflow_hidden()
                             .font_family(font_family.clone())
                             .text_size(px(self.config.terminal.font_size))
+                            .text_color(input_color)
+                            .py(px(1.0))
                             .when_some(inline_ghost.clone(), |this, suffix| {
                                 this.child(
                                     Input::new(&self.composer)
                                         .appearance(false)
-                                        .h(px(metrics.editor_height - 2.0))
+                                        .min_h(px(metrics.editor_height - 4.0))
+                                        .h_auto()
                                         .flex_1()
                                         .w_full()
                                         .text_color(input_color)
@@ -3063,7 +3241,8 @@ impl PaneView {
                                 this.child(
                                     Input::new(&self.composer)
                                         .appearance(false)
-                                        .h(px(metrics.editor_height - 2.0))
+                                        .min_h(px(metrics.editor_height - 4.0))
+                                        .h_auto()
                                         .flex_1()
                                         .w_full()
                                         .text_color(input_color),
@@ -3321,11 +3500,12 @@ impl Render for PaneView {
             .font_family(self.config.terminal.resolved_font_family().to_owned())
             .text_color(Palette::foreground())
             .when(
-                matches!(
-                    mode,
-                    InteractionMode::ClassicTerminalFallback
-                        | InteractionMode::AlternateScreenCapture
-                ),
+                matches!(mode, InteractionMode::ClassicTerminalFallback) && self.force_classic,
+                |this| this.child(self.render_forced_classic_capture(cx)),
+            )
+            .when(
+                (matches!(mode, InteractionMode::ClassicTerminalFallback) && !self.force_classic)
+                    || matches!(mode, InteractionMode::AlternateScreenCapture),
                 |this| this.child(self.render_capture(cx)),
             )
             .when(matches!(mode, InteractionMode::InlinePassthrough), |this| {
@@ -3787,6 +3967,26 @@ enum ComposerVerticalRoute {
     NewerHistory,
 }
 
+fn is_enter_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("enter") || key.eq_ignore_ascii_case("return")
+}
+
+fn is_tab_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("tab")
+}
+
+fn is_up_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("up") || key.eq_ignore_ascii_case("arrowup")
+}
+
+fn is_down_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("down") || key.eq_ignore_ascii_case("arrowdown")
+}
+
+fn is_escape_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("escape") || key.eq_ignore_ascii_case("esc")
+}
+
 fn composer_vertical_route(key: &str, line: usize, last_line: usize) -> ComposerVerticalRoute {
     match key {
         "up" if line == 0 => ComposerVerticalRoute::OlderHistory,
@@ -4054,7 +4254,8 @@ mod tests {
     use super::{
         ComposerVerticalRoute, byte_range_to_input_positions, composer_metrics,
         composer_vertical_route, estimated_editor_rows, git_context_summary, history_draft_command,
-        ipv4_segments, is_ipv4_address, remove_inserted_newline_before_cursor,
+        ipv4_segments, is_down_key, is_enter_key, is_escape_key, is_ipv4_address, is_tab_key,
+        is_up_key, remove_inserted_newline_before_cursor,
     };
     use gpui_component::input::Position;
     use nexus_domain::ByteRange;
@@ -4158,6 +4359,19 @@ mod tests {
             composer_vertical_route("down", 1, 2),
             ComposerVerticalRoute::Editor
         );
+    }
+
+    #[test]
+    fn composer_key_aliases_cover_gpui_and_platform_spellings() {
+        assert!(is_enter_key("enter"));
+        assert!(is_enter_key("Return"));
+        assert!(is_tab_key("tab"));
+        assert!(is_up_key("up"));
+        assert!(is_up_key("ArrowUp"));
+        assert!(is_down_key("down"));
+        assert!(is_down_key("ArrowDown"));
+        assert!(is_escape_key("escape"));
+        assert!(is_escape_key("Esc"));
     }
 
     #[test]
