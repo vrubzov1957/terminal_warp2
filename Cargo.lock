@@ -3933,6 +3933,7 @@ dependencies = [
  "parking_lot",
  "time",
  "tracing",
+ "unicode-width",
  "uuid",
 ]
 

@@ -1,6 +1,7 @@
 use crate::{PaneView, actions::*, services::AppServices, theme::Palette};
 use gpui::{
-    Context, Entity, IntoElement, Render, SharedString, Task, Window, WindowControlArea, div,
+    Context, Entity, IntoElement, MouseButton, MouseDownEvent, Pixels, Point, Render, ScrollHandle,
+    ScrollWheelEvent, SharedString, Task, Window, WindowControlArea, div, linear_color_stop, linear_gradient, point,
     prelude::*, px,
 };
 use gpui_component::input::{Input, InputState};
@@ -26,17 +27,83 @@ enum WorkspaceScreen {
     Settings,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum TabColor {
+    #[default]
+    Standard,
+    Ocean,
+    Teal,
+    Violet,
+    Rose,
+    Amber,
+    Moss,
+}
+
+impl TabColor {
+    const ALL: [Self; 7] = [
+        Self::Standard,
+        Self::Ocean,
+        Self::Teal,
+        Self::Violet,
+        Self::Rose,
+        Self::Amber,
+        Self::Moss,
+    ];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "Standard",
+            Self::Ocean => "Ocean",
+            Self::Teal => "Teal",
+            Self::Violet => "Violet",
+            Self::Rose => "Rose",
+            Self::Amber => "Amber",
+            Self::Moss => "Moss",
+        }
+    }
+
+    fn swatch(self) -> gpui::Rgba {
+        match self {
+            Self::Standard => Palette::surface(),
+            Self::Ocean => gpui::rgb(0x365b7d),
+            Self::Teal => gpui::rgb(0x356c6a),
+            Self::Violet => gpui::rgb(0x5b537d),
+            Self::Rose => gpui::rgb(0x744f65),
+            Self::Amber => gpui::rgb(0x715d3e),
+            Self::Moss => gpui::rgb(0x4f684c),
+        }
+    }
+
+    fn background(self, selected: bool) -> gpui::Rgba {
+        match (self, selected) {
+            (Self::Standard, true) => Palette::background(),
+            (Self::Standard, false) => Palette::surface(),
+            (custom, true) => custom.swatch(),
+            (custom, false) => rgba_opacity(custom.swatch(), 0.78),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TabMenuState {
+    tab_index: usize,
+    anchor: Point<Pixels>,
+    color_submenu_open: bool,
+}
+
 struct Tab {
     id: TabId,
     pane: Entity<PaneView>,
     pinned: bool,
     ssh_host_id: Option<SshHostId>,
+    color: TabColor,
 }
 
 #[derive(Clone, Debug)]
 struct ClosedTab {
     title: String,
     pinned: bool,
+    color: TabColor,
 }
 
 pub struct WorkspaceView {
@@ -45,6 +112,8 @@ pub struct WorkspaceView {
     tabs: Vec<Tab>,
     active_tab: usize,
     recently_closed: VecDeque<ClosedTab>,
+    tab_scroll: ScrollHandle,
+    tab_menu: Option<TabMenuState>,
     screen: WorkspaceScreen,
     menu_open: bool,
     settings_search: Entity<InputState>,
@@ -138,9 +207,12 @@ impl WorkspaceView {
                 pane,
                 pinned: false,
                 ssh_host_id: None,
+                color: TabColor::Standard,
             }],
             active_tab: 0,
             recently_closed: VecDeque::with_capacity(20),
+            tab_scroll: ScrollHandle::new(),
+            tab_menu: None,
             screen: WorkspaceScreen::Terminal,
             menu_open: false,
             settings_search,
@@ -225,9 +297,11 @@ impl WorkspaceView {
                 pane,
                 pinned,
                 ssh_host_id: None,
+                color: TabColor::Standard,
             },
         );
         self.active_tab = index;
+        self.tab_scroll.scroll_to_item(index);
         self.screen = WorkspaceScreen::Terminal;
         self.menu_open = false;
         self.focus_active(window, cx);
@@ -256,8 +330,10 @@ impl WorkspaceView {
             pane,
             pinned: false,
             ssh_host_id: Some(host_id),
+            color: TabColor::Standard,
         });
         self.active_tab = self.tabs.len().saturating_sub(1);
+        self.tab_scroll.scroll_to_item(self.active_tab);
         self.screen = WorkspaceScreen::Terminal;
         self.ssh_connecting = None;
         self.ssh_status.insert(host_id, ConnectionStatus::Connected);
@@ -978,6 +1054,7 @@ impl WorkspaceView {
         self.recently_closed.push_front(ClosedTab {
             title,
             pinned: tab.pinned,
+            color: tab.color,
         });
         self.recently_closed.truncate(20);
         self.active_tab = self.active_tab.min(self.tabs.len().saturating_sub(1));
@@ -997,6 +1074,9 @@ impl WorkspaceView {
             return;
         };
         self.create_tab(self.tabs.len(), closed.pinned, window, cx);
+        if let Some(tab) = self.tabs.last_mut() {
+            tab.color = closed.color;
+        }
         self.settings_notice = Some(format!(
             "Reopened “{}” as a new shell session; the previous process was not restored.",
             closed.title
@@ -1006,6 +1086,7 @@ impl WorkspaceView {
     fn next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
         if !self.tabs.is_empty() {
             self.active_tab = (self.active_tab + 1) % self.tabs.len();
+            self.tab_scroll.scroll_to_item(self.active_tab);
             self.screen = WorkspaceScreen::Terminal;
             self.focus_active(window, cx);
             cx.notify();
@@ -1018,6 +1099,7 @@ impl WorkspaceView {
                 .active_tab
                 .checked_sub(1)
                 .unwrap_or(self.tabs.len() - 1);
+            self.tab_scroll.scroll_to_item(self.active_tab);
             self.screen = WorkspaceScreen::Terminal;
             self.focus_active(window, cx);
             cx.notify();
@@ -1025,8 +1107,14 @@ impl WorkspaceView {
     }
 
     fn duplicate_tab(&mut self, _: &DuplicateTab, window: &mut Window, cx: &mut Context<Self>) {
-        let pinned = self.tabs.get(self.active_tab).is_some_and(|tab| tab.pinned);
+        let (pinned, color) = self
+            .tabs
+            .get(self.active_tab)
+            .map_or((false, TabColor::Standard), |tab| (tab.pinned, tab.color));
         self.create_tab(self.active_tab.saturating_add(1), pinned, window, cx);
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.color = color;
+        }
     }
 
     fn toggle_pin_tab(&mut self, _: &TogglePinTab, _: &mut Window, cx: &mut Context<Self>) {
@@ -1040,6 +1128,7 @@ impl WorkspaceView {
         if self.active_tab > 0 {
             self.tabs.swap(self.active_tab, self.active_tab - 1);
             self.active_tab -= 1;
+            self.tab_scroll.scroll_to_item(self.active_tab);
             cx.notify();
         }
     }
@@ -1048,6 +1137,7 @@ impl WorkspaceView {
         if self.active_tab + 1 < self.tabs.len() {
             self.tabs.swap(self.active_tab, self.active_tab + 1);
             self.active_tab += 1;
+            self.tab_scroll.scroll_to_item(self.active_tab);
             cx.notify();
         }
     }
@@ -2332,6 +2422,19 @@ impl WorkspaceView {
     fn render_top_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active_tab = self.active_tab;
         let fullscreen = window.is_fullscreen();
+        let fixed_width = if fullscreen { 348.0 } else { 272.0 };
+        let available_width = pixels_max(window.viewport_size().width - px(fixed_width), px(96.0));
+        let tab_width = if self.tabs.is_empty() {
+            px(0.0)
+        } else {
+            clamp_pixels(
+                available_width / self.tabs.len() as f32,
+                px(104.0),
+                px(244.0),
+            )
+        };
+        let tab_strip_width = pixels_min(available_width, tab_width * self.tabs.len() as f32);
+
         div()
             .id("workspace-tab-list")
             .relative()
@@ -2342,158 +2445,234 @@ impl WorkspaceView {
             .border_b_1()
             .border_color(Palette::border())
             .child(
-                // macOS owns the traffic-light buttons. The transparent native titlebar keeps
-                // the Warp-like visual treatment while preserving resize/minimize/zoom/close.
                 div()
                     .id("window-drag-area")
                     .w(px(92.0))
                     .h_full()
+                    .flex_shrink_0()
                     .window_control_area(WindowControlArea::Drag),
             )
-            .children(self.tabs.iter().enumerate().map(|(index, tab)| {
-                let selected = self.screen == WorkspaceScreen::Terminal && index == active_tab;
-                let pane = tab.pane.read(cx);
-                let title = pane.title();
-                let status = pane.status();
-                let branch = pane.git_branch().map(ToOwned::to_owned);
-                let draft = pane.has_draft(cx);
-                let running = pane.has_running_job();
-                let failed = pane.last_exit_failed();
-                let unread = pane.unread_output();
-                let remote = tab.ssh_host_id.is_some();
-                let connection_status = tab
-                    .ssh_host_id
-                    .and_then(|host_id| self.ssh_status.get(&host_id).copied())
-                    .unwrap_or(ConnectionStatus::Offline);
-                let connection_busy = status == SessionStatus::Starting
-                    || tab.ssh_host_id.is_some_and(|host_id| {
-                        self.ssh_connecting == Some(host_id)
-                            || matches!(
-                                connection_status,
-                                ConnectionStatus::Resolving
-                                    | ConnectionStatus::TrustRequired
-                                    | ConnectionStatus::Authenticating
-                                    | ConnectionStatus::Reconnecting
-                            )
-                    });
-                let status_color = match status {
-                    SessionStatus::Ready if failed => Palette::danger(),
-                    SessionStatus::Ready => Palette::success(),
-                    SessionStatus::Starting => Palette::warning(),
-                    SessionStatus::Exited | SessionStatus::Disconnected | SessionStatus::Failed => {
-                        Palette::danger()
-                    }
-                };
-                let tab_group: SharedString = format!("tab-hover-{index}").into();
+            .child(
                 div()
-                    .id(SharedString::from(tab.id.to_string()))
-                    .group(tab_group.clone())
+                    .id("workspace-tab-scroll")
                     .flex()
-                    .items_center()
-                    .min_w(px(176.0))
-                    .max_w(px(280.0))
+                    .w(tab_strip_width)
+                    .min_w(tab_strip_width)
+                    .max_w(tab_strip_width)
                     .h_full()
-                    .text_size(px(11.0))
-                    .text_color(if selected {
-                        Palette::foreground()
-                    } else {
-                        Palette::muted()
-                    })
-                    .bg(if selected {
-                        Palette::background()
-                    } else {
-                        Palette::surface()
-                    })
-                    .border_r_1()
-                    .border_color(Palette::border())
-                    .hover(|this| this.bg(Palette::surface_raised()))
-                    .child(
-                        div()
-                            .id(("select-tab", index))
-                            .flex()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .items_center()
-                            .justify_start()
-                            .gap_2()
-                            .px_3()
-                            .cursor_pointer()
-                            .when(tab.pinned, |this| this.child("⌖"))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .w(px(18.0))
-                                    .flex_shrink_0()
-                                    .when(connection_busy, |this| this.child(Spinner::new()))
-                                    .when(!connection_busy, |this| {
-                                        this.text_size(px(10.0))
-                                            .text_color(if remote {
-                                                Palette::accent()
-                                            } else {
-                                                Palette::muted()
-                                            })
-                                            .child(if remote { "↗" } else { ">_" })
-                                    }),
-                            )
-                            .child(div().size(px(6.0)).rounded_full().bg(status_color))
-                            .child(div().flex().flex_col().min_w_0().child(title).when_some(
-                                branch,
-                                |this, branch| {
-                                    this.child(
-                                        div()
-                                            .text_size(px(8.5))
-                                            .text_color(Palette::faint())
-                                            .child(branch),
+                    .flex_shrink_0()
+                    .overflow_x_scroll()
+                    .track_scroll(&self.tab_scroll)
+                    .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
+                        let delta = event.delta.pixel_delta(px(24.0));
+                        let movement = if delta.x != px(0.0) { delta.x } else { delta.y };
+                        if movement == px(0.0) {
+                            return;
+                        }
+                        let offset = this.tab_scroll.offset();
+                        let maximum = this.tab_scroll.max_offset();
+                        let next_x = clamp_pixels(offset.x + movement, -maximum.width, px(0.0));
+                        this.tab_scroll.set_offset(point(next_x, px(0.0)));
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+                    .children(self.tabs.iter().enumerate().map(|(index, tab)| {
+                        let selected =
+                            self.screen == WorkspaceScreen::Terminal && index == active_tab;
+                        let pane = tab.pane.read(cx);
+                        let (title, title_trimmed) = tail_tab_title(&pane.title(), 32);
+                        let status = pane.status();
+                        let draft = pane.has_draft(cx);
+                        let running = pane.has_running_job();
+                        let failed = pane.last_exit_failed();
+                        let unread = pane.unread_output();
+                        let remote = tab.ssh_host_id.is_some();
+                        let connection_status = tab
+                            .ssh_host_id
+                            .and_then(|host_id| self.ssh_status.get(&host_id).copied())
+                            .unwrap_or(ConnectionStatus::Offline);
+                        let connection_busy = status == SessionStatus::Starting
+                            || tab.ssh_host_id.is_some_and(|host_id| {
+                                self.ssh_connecting == Some(host_id)
+                                    || matches!(
+                                        connection_status,
+                                        ConnectionStatus::Resolving
+                                            | ConnectionStatus::TrustRequired
+                                            | ConnectionStatus::Authenticating
+                                            | ConnectionStatus::Reconnecting
                                     )
+                            });
+                        let status_color = match status {
+                            SessionStatus::Ready if failed => Palette::danger(),
+                            SessionStatus::Ready => Palette::success(),
+                            SessionStatus::Starting => Palette::warning(),
+                            SessionStatus::Exited
+                            | SessionStatus::Disconnected
+                            | SessionStatus::Failed => Palette::danger(),
+                        };
+                        let tab_group: SharedString = format!("tab-hover-{index}").into();
+                        let tab_color = tab.color;
+
+                        div()
+                            .id(SharedString::from(tab.id.to_string()))
+                            .group(tab_group.clone())
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .w(tab_width)
+                            .min_w(tab_width)
+                            .max_w(tab_width)
+                            .h_full()
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .cursor_pointer()
+                            .text_size(px(11.0))
+                            .text_color(if selected {
+                                Palette::foreground()
+                            } else {
+                                Palette::muted()
+                            })
+                            .bg(tab_color.background(selected))
+                            .border_r_1()
+                            .border_color(Palette::border())
+                            .hover(|this| this.bg(tab_color.background(true)))
+                            .capture_any_mouse_down(cx.listener(
+                                move |this, event: &MouseDownEvent, _, cx| {
+                                    if event.button == MouseButton::Right {
+                                        cx.stop_propagation();
+                                        this.tab_menu = Some(TabMenuState {
+                                            tab_index: index,
+                                            anchor: event.position,
+                                            color_submenu_open: false,
+                                        });
+                                        cx.notify();
+                                    }
                                 },
                             ))
-                            .when(running, |this| this.child("◌"))
-                            .when(draft, |this| this.child("✎"))
-                            .when(unread, |this| {
-                                this.child(div().size(px(5.0)).rounded_full().bg(Palette::accent()))
-                            })
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.active_tab = index;
                                 this.screen = WorkspaceScreen::Terminal;
                                 this.menu_open = false;
+                                this.tab_menu = None;
+                                this.tab_scroll.scroll_to_item(index);
                                 this.focus_active(window, cx);
                                 cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id(("close-tab-button", index))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(22.0))
-                            .mr_1()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .text_size(px(15.0))
-                            .text_color(Palette::faint())
-                            .opacity(0.0)
-                            .group_hover(tab_group, |this| {
-                                this.opacity(1.0).text_color(Palette::foreground())
-                            })
-                            .hover(|this| this.bg(Palette::background()))
-                            .child("×")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.request_close_at(index, cx);
-                            })),
-                    )
-            }))
+                            }))
+                            .child(
+                                div()
+                                    .id(("select-tab", index))
+                                    .absolute()
+                                    .inset_0()
+                                    .flex()
+                                    .items_center()
+                                    .when(title_trimmed, |this| this.justify_end())
+                                    .when(!title_trimmed, |this| this.justify_center())
+                                    .px_2()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(8.0))
+                                    .top_0()
+                                    .bottom_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .w(px(44.0))
+                                    .px_1()
+                                    .bg(linear_gradient(
+                                        90.0,
+                                        linear_color_stop(tab_color.background(selected), 0.0),
+                                        linear_color_stop(rgba_opacity(tab_color.background(selected), 0.0), 1.0),
+                                    ))
+                                    .when(tab.pinned, |this| this.child("⌖"))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .w(px(16.0))
+                                            .when(connection_busy, |this| {
+                                                this.child(Spinner::new())
+                                            })
+                                            .when(!connection_busy, |this| {
+                                                this.text_size(px(9.5))
+                                                    .text_color(if remote {
+                                                        Palette::accent()
+                                                    } else {
+                                                        Palette::muted()
+                                                    })
+                                                    .child(if remote { "↗" } else { ">_" })
+                                            }),
+                                    )
+                                    .child(div().size(px(5.0)).rounded_full().bg(status_color)),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .right_0()
+                                    .top_0()
+                                    .bottom_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap_1()
+                                    .min_w(px(48.0))
+                                    .pl_2()
+                                    .pr_1()
+                                    .bg(linear_gradient(
+                                        90.0,
+                                        linear_color_stop(rgba_opacity(tab_color.background(selected), 0.0), 0.0),
+                                        linear_color_stop(tab_color.background(selected), 1.0),
+                                    ))
+                                    .when(running, |this| this.child("◌"))
+                                    .when(draft, |this| this.child("✎"))
+                                    .when(unread, |this| {
+                                        this.child(
+                                            div()
+                                                .size(px(5.0))
+                                                .rounded_full()
+                                                .bg(Palette::accent()),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .id(("close-tab-button", index))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .size(px(22.0))
+                                            .rounded_md()
+                                            .text_size(px(15.0))
+                                            .text_color(Palette::faint())
+                                            .opacity(if selected { 0.72 } else { 0.0 })
+                                            .group_hover(tab_group, |this| {
+                                                this.opacity(1.0).text_color(Palette::foreground())
+                                            })
+                                            .hover(|this| {
+                                                this.bg(rgba_opacity(Palette::background(), 0.65))
+                                            })
+                                            .child("×")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.request_close_at(index, cx);
+                                            })),
+                                    ),
+                            )
+                    })),
+            )
             .when(self.screen == WorkspaceScreen::Settings, |this| {
                 this.child(
                     div()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .min_w(px(180.0))
-                        .px_4()
+                        .min_w(px(130.0))
+                        .h_full()
+                        .px_3()
                         .bg(Palette::surface_raised())
                         .text_size(px(11.5))
                         .text_color(Palette::foreground())
@@ -2502,14 +2681,15 @@ impl WorkspaceView {
             })
             .child(
                 div()
-                    .id("new-tab")
+                    .id("new-tab-button")
                     .flex()
                     .items_center()
                     .justify_center()
                     .w(px(42.0))
                     .h_full()
+                    .flex_shrink_0()
                     .cursor_pointer()
-                    .text_size(px(20.0))
+                    .text_size(px(19.0))
                     .text_color(Palette::muted())
                     .hover(|this| {
                         this.bg(Palette::surface_raised())
@@ -2518,13 +2698,10 @@ impl WorkspaceView {
                     .child("+")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.create_tab(this.tabs.len(), false, window, cx);
+                        this.tab_scroll.scroll_to_item(this.active_tab);
                     })),
             )
             .child(div().flex_1().window_control_area(WindowControlArea::Drag))
-            // GPUI 0.2.x does not expose Zed's dynamic macOS titlebar-opacity
-            // adapter. Keep an application-owned fullscreen control visible in both
-            // states, so entering fullscreen through the traffic light can never
-            // strand the user behind an unrevealed native titlebar.
             .child(
                 div()
                     .id("toggle-fullscreen-button")
@@ -2534,6 +2711,7 @@ impl WorkspaceView {
                     .gap_1()
                     .w(px(if fullscreen { 118.0 } else { 42.0 }))
                     .h_full()
+                    .flex_shrink_0()
                     .cursor_pointer()
                     .text_size(px(10.5))
                     .text_color(if fullscreen {
@@ -2564,6 +2742,7 @@ impl WorkspaceView {
                     .justify_center()
                     .w(px(42.0))
                     .h_full()
+                    .flex_shrink_0()
                     .cursor_pointer()
                     .text_size(px(15.0))
                     .text_color(if self.ssh_panel_open {
@@ -2577,6 +2756,7 @@ impl WorkspaceView {
                         this.ssh_panel_open = !this.ssh_panel_open;
                         this.screen = WorkspaceScreen::Terminal;
                         this.menu_open = false;
+                        this.tab_menu = None;
                         cx.notify();
                     })),
             )
@@ -2587,6 +2767,8 @@ impl WorkspaceView {
                     .items_center()
                     .justify_center()
                     .w(px(54.0))
+                    .h_full()
+                    .flex_shrink_0()
                     .cursor_pointer()
                     .text_size(px(12.0))
                     .text_color(Palette::background())
@@ -2602,9 +2784,172 @@ impl WorkspaceView {
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.menu_open = !this.menu_open;
+                        this.tab_menu = None;
                         cx.notify();
                     })),
             )
+    }
+
+    fn render_tab_menu_overlay(
+        &mut self,
+        menu: TabMenuState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let viewport = window.viewport_size();
+        let menu_width = px(184.0);
+        let menu_height = px(78.0);
+        let submenu_width = px(180.0);
+        let submenu_height = px(250.0);
+        let left = clamp_pixels(
+            menu.anchor.x,
+            px(8.0),
+            pixels_max(px(8.0), viewport.width - menu_width - px(8.0)),
+        );
+        let top = clamp_pixels(
+            menu.anchor.y,
+            px(42.0),
+            pixels_max(px(42.0), viewport.height - menu_height - px(8.0)),
+        );
+        let submenu_left = if left + menu_width + submenu_width + px(12.0) <= viewport.width {
+            left + menu_width - px(4.0)
+        } else {
+            pixels_max(px(8.0), left - submenu_width + px(4.0))
+        };
+        let submenu_top = clamp_pixels(
+            top + px(32.0),
+            px(42.0),
+            pixels_max(px(42.0), viewport.height - submenu_height - px(8.0)),
+        );
+        let tab_index = menu.tab_index;
+        let current_color = self
+            .tabs
+            .get(tab_index)
+            .map_or(TabColor::Standard, |tab| tab.color);
+
+        div()
+            .absolute()
+            .left(left)
+            .top(top)
+            .w(menu_width)
+            .rounded_lg()
+            .border_1()
+            .border_color(Palette::border())
+            .bg(Palette::surface_raised())
+            .shadow_lg()
+            .p_1()
+            .occlude()
+            .text_size(px(11.5))
+            .text_color(Palette::foreground())
+            .child(
+                div()
+                    .id("tab-context-close")
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .h(px(32.0))
+                    .px_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|this| this.bg(Palette::surface()))
+                    .child("Close")
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(Palette::faint())
+                            .child("⌘W"),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.tab_menu = None;
+                        this.request_close_at(tab_index, cx);
+                    })),
+            )
+            .child(
+                div()
+                    .id("tab-context-color")
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .h(px(32.0))
+                    .px_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|this| this.bg(Palette::surface()))
+                    .child("Color")
+                    .child(
+                        div()
+                            .text_size(px(14.0))
+                            .text_color(Palette::muted())
+                            .child("›"),
+                    )
+                    .on_mouse_move(cx.listener(|this, _, _, cx| {
+                        if let Some(menu) = this.tab_menu.as_mut()
+                            && !menu.color_submenu_open
+                        {
+                            menu.color_submenu_open = true;
+                            cx.notify();
+                        }
+                    })),
+            )
+            .when(menu.color_submenu_open, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .left(submenu_left - left)
+                        .top(submenu_top - top)
+                        .w(submenu_width)
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(Palette::border())
+                        .bg(Palette::surface_raised())
+                        .shadow_lg()
+                        .p_1()
+                        .children(TabColor::ALL.into_iter().enumerate().map(
+                            move |(index, color)| {
+                                let selected = current_color == color;
+                                div()
+                                    .id(("tab-color-option", index))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .h(px(32.0))
+                                    .px_2()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .hover(|this| this.bg(Palette::surface()))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .size(px(10.0))
+                                                    .rounded_full()
+                                                    .border_1()
+                                                    .border_color(rgba_opacity(
+                                                        Palette::foreground(),
+                                                        0.28,
+                                                    ))
+                                                    .bg(color.swatch()),
+                                            )
+                                            .child(color.label()),
+                                    )
+                                    .when(selected, |this| {
+                                        this.child(div().text_color(Palette::accent()).child("✓"))
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(tab) = this.tabs.get_mut(tab_index) {
+                                            tab.color = color;
+                                        }
+                                        this.tab_menu = None;
+                                        cx.notify();
+                                    }))
+                            },
+                        )),
+                )
+            })
     }
 
     fn render_menu(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3103,6 +3448,22 @@ impl Render for WorkspaceView {
             .when(self.screen == WorkspaceScreen::Settings, |this| {
                 this.child(self.render_settings(cx))
             })
+            .when(self.tab_menu.is_some(), |this| {
+                this.child(
+                    div()
+                        .id("tab-menu-dismiss-layer")
+                        .absolute()
+                        .inset_0()
+                        .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.tab_menu = None;
+                            cx.notify();
+                        })),
+                )
+            })
+            .when_some(self.tab_menu, |this, menu| {
+                this.child(self.render_tab_menu_overlay(menu, window, cx))
+            })
             .when(self.menu_open, |this| this.child(self.render_menu(cx)))
             .when(self.close_confirmation.is_some(), |this| {
                 this.child(self.render_close_confirmation(cx))
@@ -3111,6 +3472,42 @@ impl Render for WorkspaceView {
                 this.child(self.render_ssh_auth_prompt(cx))
             })
     }
+}
+
+fn clamp_pixels(value: Pixels, minimum: Pixels, maximum: Pixels) -> Pixels {
+    if value < minimum {
+        minimum
+    } else if value > maximum {
+        maximum
+    } else {
+        value
+    }
+}
+
+fn pixels_max(left: Pixels, right: Pixels) -> Pixels {
+    if left > right { left } else { right }
+}
+
+fn pixels_min(left: Pixels, right: Pixels) -> Pixels {
+    if left < right { left } else { right }
+}
+
+fn rgba_opacity(mut color: gpui::Rgba, factor: f32) -> gpui::Rgba {
+    color.a *= factor.clamp(0.0, 1.0);
+    color
+}
+
+fn tail_tab_title(value: &str, max_chars: usize) -> (String, bool) {
+    let normalized = value.trim();
+    let count = normalized.chars().count();
+    if count <= max_chars {
+        return (normalized.to_owned(), false);
+    }
+    let tail = normalized
+        .chars()
+        .skip(count.saturating_sub(max_chars.saturating_sub(1)))
+        .collect::<String>();
+    (format!("…{tail}"), true)
 }
 
 fn brief_ssh_detail(detail: &str) -> String {
@@ -3653,7 +4050,7 @@ fn format_bytes(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ellipsize_middle, format_bytes, remote_path_display};
+    use super::{ellipsize_middle, format_bytes, remote_path_display, tail_tab_title};
     use nexus_ssh::RemotePath;
 
     #[test]
@@ -3668,6 +4065,22 @@ mod tests {
     #[test]
     fn middle_ellipsis_keeps_short_values() {
         assert_eq!(ellipsize_middle("/var/log", 20), "/var/log");
+    }
+
+    #[test]
+    fn tab_title_keeps_the_directory_tail_with_a_hard_safety_limit() {
+        assert_eq!(
+            tail_tab_title("terminal_warp2", 32),
+            ("terminal_warp2".to_owned(), false)
+        );
+        let (title, trimmed) = tail_tab_title(
+            "a-very-long-project-directory-name-that-must-fit-in-a-tab",
+            32,
+        );
+        assert!(trimmed);
+        assert_eq!(title.chars().count(), 32);
+        assert!(title.starts_with('…'));
+        assert!(title.ends_with("that-must-fit-in-a-tab"));
     }
 
     #[test]

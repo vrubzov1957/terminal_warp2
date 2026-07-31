@@ -73,3 +73,13 @@ Composer chrome, editor surface, prompt marker, input and overlay offset now sha
 Ctrl+R keeps the main composer as its query and now presents its best/newest result at the bottom directly above the composer, with older results above and cyclic Up/Down semantics adjusted accordingly. Git chips retain their last successful values while a refresh is pending. Block-menu placement selects the usable horizontal and vertical side of the pointer and caps itself to the live viewport.
 
 These changes remain source candidates until Cargo and the native macOS GPUI/AppKit acceptance matrix pass. Exact per-token coloring and path underlines are still constrained by AutoGrow support in the pinned input component.
+
+## Iteration 14 continuous selection, bootstrap and tab strip
+
+The current candidate replaces block-only range selection with one UTF-8-safe logical transcript range. Ordinary completed command/output blocks can be selected continuously with one mouse drag across block boundaries, and pane-owned Ctrl/Cmd+A plus Ctrl/Cmd+C copies the exact timeline text, including older virtualized blocks. The right-click block menu exposes the same exact selected-text copy operation. Running, styled and alternate-screen terminal surfaces retain terminal-core selection behavior.
+
+Local tab bootstrap now keeps the lightweight composer visible while the PTY attaches and prompt classification is pending. Transient startup fallback/capture snapshots are suppressed for a bounded grace period, startup text is not rendered until the state is stable, and Enter during the pending phase preserves the draft rather than writing before prompt readiness. A delayed snapshot request releases a genuinely non-integrated shell into classic fallback.
+
+The top strip now shows directory-only tab titles with equal adaptive widths, a bounded minimum and horizontal wheel/trackpad scrolling on overflow. Long titles retain their rightmost tail under edge fades while status and close controls overlay the text. Secondary-click provides Close and a hover-opened Color submenu with Standard plus six theme-compatible colors. Colors remain runtime metadata and are not persisted across application restart.
+
+This iteration is still a source candidate. Cargo formatting/check/Clippy/tests and live macOS GPUI validation are not claimed in the assembly environment. Exact pointer-to-glyph alignment, drag-edge autoscroll and runtime tab-color persistence remain follow-up items.

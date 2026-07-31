@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.14 — continuous transcript selection, stable bootstrap and compact tabs (2026-07-31)
+
+- Replaced block-ID range selection with one UTF-8-safe logical transcript range, enabling exact mouse drag selection across completed blocks and exact clipboard extraction.
+- Routed Ctrl/Cmd+A and Ctrl/Cmd+C through the pane transcript, including virtualized blocks, and added the same exact-copy operation to the block context menu.
+- Kept the lightweight native composer visible through the bounded local shell handshake, deferred startup output until a stable state and preserved drafts submitted before prompt readiness.
+- Rebuilt the tab strip around equal adaptive widths, minimum-width horizontal scrolling, directory-only titles, right-tail truncation and edge fades beneath overlaid status controls.
+- Added a secondary-click tab menu with Close plus a hover Color submenu, seven theme-compatible swatches and in-process color preservation for duplicate/reopened tabs.
+- Reused the workspace-pinned `unicode-width` crate and added regression tests for UTF-8/wide-cell mapping, cross-block selection membership and local bootstrap state transitions.
+
 ## 0.3.13 — instant session bootstrap and transcript clipboard routing (2026-07-31)
 
 - Rendered a lightweight native composer immediately for new local tabs while PTY and shell startup continue on the existing background bootstrap thread.
