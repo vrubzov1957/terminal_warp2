@@ -14,9 +14,9 @@ use nexus_project_workspace::{
 };
 use nexus_session::{IntegrationInstaller, IntegrationPlan};
 use nexus_ssh::{
-    AuthPrompt, AuthPromptKind, ConnectionStatus, RemotePath, SshEvent, SshHost, SshHostDraft,
-    SshHostId, TransferDirection, TransferId, TransferRequest, TransferSnapshot, TransferState,
-    session_command,
+    AuthPrompt, AuthPromptKind, ConnectionStatus, RemoteEditState, RemotePath, SshEvent, SshHost,
+    SshHostDraft, SshHostId, TransferDirection, TransferId, TransferRequest, TransferSnapshot,
+    TransferState, session_command,
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -33,8 +33,8 @@ enum WorkspaceScreen {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum SidePanelSection {
     #[default]
-    Workspaces,
     Ssh,
+    Workspaces,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -278,7 +278,7 @@ impl WorkspaceView {
             history_clear_pending: false,
             close_confirmation: None,
             side_panel_open: false,
-            side_panel_section: SidePanelSection::Workspaces,
+            side_panel_section: SidePanelSection::Ssh,
             project_workspace_filter,
             project_workspace_path,
             project_workspace_name,
@@ -405,6 +405,25 @@ impl WorkspaceView {
                 }
                 cx.notify();
             });
+        });
+        self._tasks.push(task);
+    }
+
+    fn refresh_ssh_hosts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Ok(hosts) = self.services.ssh.list_hosts() else {
+            self.settings_notice = Some("Could not reload SSH hosts.".to_owned());
+            return;
+        };
+        let task = cx.spawn_in(window, async move |this, cx| {
+            if let Ok(result) = hosts.recv_async().await {
+                let _ = this.update_in(cx, |this, _, cx| {
+                    match result {
+                        Ok(hosts) => this.ssh_hosts = hosts,
+                        Err(error) => this.settings_notice = Some(error.to_string()),
+                    }
+                    cx.notify();
+                });
+            }
         });
         self._tasks.push(task);
     }
@@ -1332,6 +1351,28 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    fn edit_remote_file(
+        &mut self,
+        host_id: SshHostId,
+        remote_path: RemotePath,
+        cx: &mut Context<Self>,
+    ) {
+        match self
+            .services
+            .ssh
+            .start_remote_edit(host_id, remote_path.clone())
+        {
+            Ok(_) => {
+                self.settings_notice = Some(format!(
+                    "Preparing remote edit for {}.",
+                    remote_path.as_str()
+                ));
+            }
+            Err(error) => self.settings_notice = Some(error.to_string()),
+        }
+        cx.notify();
+    }
+
     fn cancel_transfer(&mut self, id: TransferId, cx: &mut Context<Self>) {
         if self.services.ssh.cancel_transfer(id) {
             self.settings_notice = Some("Transfer cancellation requested".to_owned());
@@ -1551,6 +1592,39 @@ impl WorkspaceView {
                 }
                 self.transfers.insert(snapshot.id, snapshot);
             }
+            SshEvent::RemoteEditUpdated(snapshot) => match snapshot.state {
+                RemoteEditState::Ready => {
+                    if let Some(local_path) = snapshot.local_path.as_deref() {
+                        self.settings_notice = match open_path_with_system(local_path) {
+                            Ok(()) => Some(format!(
+                                "Editing {}. Saves are synchronized through SFTP after a remote conflict check.",
+                                snapshot.remote_path.as_str()
+                            )),
+                            Err(error) => Some(error),
+                        };
+                    }
+                }
+                RemoteEditState::Saved => {
+                    self.settings_notice = Some(format!(
+                        "Remote edit saved: {}",
+                        snapshot.remote_path.as_str()
+                    ));
+                }
+                RemoteEditState::Conflict | RemoteEditState::Failed => {
+                    self.settings_notice = snapshot.error.or_else(|| {
+                        Some(format!(
+                            "Remote edit could not continue: {}",
+                            snapshot.remote_path.as_str()
+                        ))
+                    });
+                }
+                RemoteEditState::Closed => {
+                    if let Some(error) = snapshot.error {
+                        self.settings_notice = Some(error);
+                    }
+                }
+                _ => {}
+            },
             SshEvent::ForwardStatus { detail, .. } => {
                 if let Some(detail) = detail {
                     self.settings_notice = Some(detail);
@@ -1917,7 +1991,10 @@ impl WorkspaceView {
             .w(px(320.0))
             .min_w(px(320.0))
             .max_w(px(320.0))
+            .h_full()
+            .flex_1()
             .min_h_0()
+            .overflow_hidden()
             .border_l_1()
             .border_color(Palette::border())
             .bg(Palette::surface_muted())
@@ -1936,8 +2013,22 @@ impl WorkspaceView {
                             .items_center()
                             .gap_1()
                             .child(side_panel_tab(
+                                "side-panel-ssh",
+                                side_panel_ssh_icon(section == SidePanelSection::Ssh),
+                                "SSH",
+                                host_count,
+                                section == SidePanelSection::Ssh,
+                                cx.listener(|this, _, window, cx| {
+                                    this.side_panel_section = SidePanelSection::Ssh;
+                                    this.refresh_ssh_hosts(window, cx);
+                                    this.ssh_filter
+                                        .update(cx, |input, cx| input.focus(window, cx));
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(side_panel_tab(
                                 "side-panel-workspaces",
-                                "▦",
+                                side_panel_workspace_icon(section == SidePanelSection::Workspaces),
                                 "Workspaces",
                                 workspace_count,
                                 section == SidePanelSection::Workspaces,
@@ -1946,17 +2037,6 @@ impl WorkspaceView {
                                     this.refresh_project_workspaces(window, cx);
                                     this.project_workspace_filter
                                         .update(cx, |input, cx| input.focus(window, cx));
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(side_panel_tab(
-                                "side-panel-ssh",
-                                "⚡",
-                                "SSH",
-                                host_count,
-                                section == SidePanelSection::Ssh,
-                                cx.listener(|this, _, _, cx| {
-                                    this.side_panel_section = SidePanelSection::Ssh;
                                     cx.notify();
                                 }),
                             ))
@@ -1990,7 +2070,15 @@ impl WorkspaceView {
                             })),
                     ),
             )
-            .child(content)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(content),
+            )
     }
 
     fn render_ssh_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2358,6 +2446,7 @@ impl WorkspaceView {
                                             let operable = entry.operable;
                                             let browse_path = entry.path.clone();
                                             let download_path = entry.path.clone();
+                                            let edit_path = entry.path.clone();
                                             let download_name = entry.name.clone();
                                             let display_name = entry.name.clone();
                                             let size = entry.metadata.size.map(format_bytes);
@@ -2474,6 +2563,35 @@ impl WorkspaceView {
                                                                     == nexus_ssh::RemoteFileKind::File,
                                                             |this| {
                                                                 this.child(
+                                                                    div()
+                                                                        .id(("edit-remote-entry", index))
+                                                                        .cursor_pointer()
+                                                                        .rounded_md()
+                                                                        .px_2()
+                                                                        .py_1()
+                                                                        .text_size(px(10.0))
+                                                                        .text_color(Palette::accent())
+                                                                        .hover(|this| {
+                                                                            this.bg(
+                                                                                Palette::surface_raised(),
+                                                                            )
+                                                                        })
+                                                                        .child("Edit")
+                                                                        .on_click(cx.listener(
+                                                                            move |this, _, _, cx| {
+                                                                                if let Some(host_id) =
+                                                                                    remote_browser_host
+                                                                                {
+                                                                                    this.edit_remote_file(
+                                                                                        host_id,
+                                                                                        edit_path.clone(),
+                                                                                        cx,
+                                                                                    );
+                                                                                }
+                                                                            },
+                                                                        )),
+                                                                )
+                                                                .child(
                                                                     div()
                                                                         .id((
                                                                             "download-remote-entry",
@@ -5022,9 +5140,90 @@ fn side_panel_toggle_icon(active: bool) -> impl IntoElement {
         )
 }
 
+fn side_panel_workspace_icon(active: bool) -> impl IntoElement {
+    let color = if active {
+        Palette::foreground()
+    } else {
+        Palette::muted()
+    };
+    div()
+        .flex()
+        .flex_col()
+        .justify_between()
+        .w(px(11.0))
+        .h(px(11.0))
+        .child(
+            div()
+                .flex()
+                .justify_between()
+                .child(
+                    div()
+                        .w(px(4.0))
+                        .h(px(4.0))
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(color),
+                )
+                .child(
+                    div()
+                        .w(px(4.0))
+                        .h(px(4.0))
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(color),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .justify_between()
+                .child(
+                    div()
+                        .w(px(4.0))
+                        .h(px(4.0))
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(color),
+                )
+                .child(
+                    div()
+                        .w(px(4.0))
+                        .h(px(4.0))
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(color),
+                ),
+        )
+}
+
+fn side_panel_ssh_icon(active: bool) -> impl IntoElement {
+    let color = if active {
+        Palette::foreground()
+    } else {
+        Palette::muted()
+    };
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .w(px(11.0))
+        .h(px(12.0))
+        .child(
+            div()
+                .flex()
+                .justify_between()
+                .w(px(8.0))
+                .h(px(4.0))
+                .child(div().w(px(2.0)).h_full().rounded_sm().bg(color))
+                .child(div().w(px(2.0)).h_full().rounded_sm().bg(color)),
+        )
+        .child(div().w(px(8.0)).h(px(2.0)).rounded_sm().bg(color))
+        .child(div().w(px(2.0)).h(px(4.0)).rounded_sm().bg(color))
+}
+
 fn side_panel_tab(
     id: &'static str,
-    icon: &'static str,
+    icon: impl IntoElement,
     label: &'static str,
     count: usize,
     active: bool,

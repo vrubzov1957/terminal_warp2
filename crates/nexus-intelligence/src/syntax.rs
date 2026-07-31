@@ -359,4 +359,249 @@ mod tests {
         assert!(analysis.incomplete);
         assert!(analysis.diagnostics.is_empty());
     }
+
+    #[test]
+    fn resolves_nested_commands_after_wrappers_and_pipes() {
+        let buffer = "sudo -u root git status | env DEBUG=1 cargo test";
+        let values = command_tokens(buffer)
+            .into_iter()
+            .map(|token| &buffer[token.range.start..token.range.end])
+            .collect::<Vec<_>>();
+        assert_eq!(values, vec!["sudo", "git", "env", "cargo"]);
+    }
+
+    #[test]
+    fn dynamic_command_is_neutral_candidate() {
+        let tokens = command_tokens("$TOOL --version");
+        assert_eq!(tokens[0].state, CommandTokenState::Dynamic);
+    }
+
+    #[test]
+    fn newline_starts_a_new_command_and_comments_stop_analysis() {
+        let buffer = "echo ok\ngti status # ignored; missing";
+        let values = command_tokens(buffer)
+            .into_iter()
+            .map(|token| &buffer[token.range.start..token.range.end])
+            .collect::<Vec<_>>();
+        assert_eq!(values, vec!["echo", "gti"]);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CommandTokenState {
+    Static,
+    Dynamic,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CommandToken {
+    pub range: ByteRange,
+    pub state: CommandTokenState,
+}
+
+#[must_use]
+pub fn command_tokens(buffer: &str) -> Vec<CommandToken> {
+    let lexical = command_lexemes(buffer);
+    let mut result = Vec::new();
+    let mut command_position = true;
+    let mut wrapper = None::<&str>;
+    let mut skip_wrapper_value = false;
+
+    for lexeme in lexical {
+        match lexeme.kind {
+            CommandLexemeKind::Control => {
+                command_position = true;
+                wrapper = None;
+                skip_wrapper_value = false;
+            }
+            CommandLexemeKind::Word if command_position => {
+                let text = &buffer[lexeme.range.start..lexeme.range.end];
+                if skip_wrapper_value {
+                    skip_wrapper_value = false;
+                    continue;
+                }
+                if wrapper.is_some() && text.starts_with('-') && text != "-" {
+                    skip_wrapper_value =
+                        wrapper.is_some_and(|wrapper| wrapper_option_takes_value(wrapper, text));
+                    continue;
+                }
+                if is_assignment(text) {
+                    continue;
+                }
+                let dynamic = text.starts_with('$')
+                    || text.contains("$(")
+                    || text.contains('`')
+                    || text.starts_with('"') && text.contains('$');
+                result.push(CommandToken {
+                    range: lexeme.range,
+                    state: if dynamic {
+                        CommandTokenState::Dynamic
+                    } else {
+                        CommandTokenState::Static
+                    },
+                });
+                let normalized = trim_shell_quotes(text);
+                if is_command_wrapper(normalized) {
+                    wrapper = Some(normalized);
+                    command_position = true;
+                } else {
+                    wrapper = None;
+                    command_position = false;
+                }
+            }
+            CommandLexemeKind::Word => {}
+        }
+    }
+    result
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CommandLexemeKind {
+    Word,
+    Control,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CommandLexeme {
+    range: ByteRange,
+    kind: CommandLexemeKind,
+}
+
+fn command_lexemes(buffer: &str) -> Vec<CommandLexeme> {
+    let mut result = Vec::new();
+    let mut start = None;
+    let mut quote = None;
+    let mut escaped = false;
+    let mut index = 0;
+    while index < buffer.len() {
+        let ch = buffer[index..].chars().next().unwrap_or_default();
+        let width = ch.len_utf8();
+        if escaped {
+            escaped = false;
+            start.get_or_insert(index.saturating_sub(1));
+            index += width;
+            continue;
+        }
+        if ch == '\\' && quote != Some('\'') {
+            escaped = true;
+            start.get_or_insert(index);
+            index += width;
+            continue;
+        }
+        if let Some(active) = quote {
+            if ch == active {
+                quote = None;
+            }
+            start.get_or_insert(index);
+            index += width;
+            continue;
+        }
+        if matches!(ch, '\'' | '"') {
+            quote = Some(ch);
+            start.get_or_insert(index);
+            index += width;
+            continue;
+        }
+        if ch == '#' && start.is_none() {
+            break;
+        }
+        if ch == '\n' {
+            push_command_word(&mut result, start.take(), index);
+            result.push(CommandLexeme {
+                range: ByteRange::new(index, index + width),
+                kind: CommandLexemeKind::Control,
+            });
+            index += width;
+            continue;
+        }
+        if ch.is_whitespace() {
+            push_command_word(&mut result, start.take(), index);
+            index += width;
+            continue;
+        }
+        if let Some(consumed) = command_control_at(&buffer[index..]) {
+            push_command_word(&mut result, start.take(), index);
+            result.push(CommandLexeme {
+                range: ByteRange::new(index, index + consumed),
+                kind: CommandLexemeKind::Control,
+            });
+            index += consumed;
+            continue;
+        }
+        start.get_or_insert(index);
+        index += width;
+    }
+    push_command_word(&mut result, start, buffer.len());
+    result
+}
+
+fn push_command_word(result: &mut Vec<CommandLexeme>, start: Option<usize>, end: usize) {
+    if let Some(start) = start.filter(|start| *start < end) {
+        result.push(CommandLexeme {
+            range: ByteRange::new(start, end),
+            kind: CommandLexemeKind::Word,
+        });
+    }
+}
+
+fn command_control_at(value: &str) -> Option<usize> {
+    ["&&", "||", "|", "&", ";", "(", ")", "{", "}"]
+        .into_iter()
+        .find(|operator| value.starts_with(operator))
+        .map(str::len)
+}
+
+fn is_assignment(token: &str) -> bool {
+    let token = trim_shell_quotes(token);
+    let Some((name, _)) = token.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && name.bytes().enumerate().all(|(index, byte)| {
+            byte == b'_' || byte.is_ascii_alphabetic() || index > 0 && byte.is_ascii_digit()
+        })
+}
+
+fn trim_shell_quotes(value: &str) -> &str {
+    value
+        .strip_prefix('\'')
+        .and_then(|value| value.strip_suffix('\''))
+        .or_else(|| {
+            value
+                .strip_prefix('"')
+                .and_then(|value| value.strip_suffix('"'))
+        })
+        .unwrap_or(value)
+}
+
+fn is_command_wrapper(command: &str) -> bool {
+    matches!(
+        command,
+        "sudo"
+            | "doas"
+            | "env"
+            | "command"
+            | "builtin"
+            | "exec"
+            | "time"
+            | "nohup"
+            | "nice"
+            | "ionice"
+    )
+}
+
+fn wrapper_option_takes_value(wrapper: &str, option: &str) -> bool {
+    match wrapper {
+        "sudo" => matches!(
+            option,
+            "-u" | "-g" | "-h" | "-p" | "-C" | "-T" | "-R" | "-D"
+        ),
+        "env" => matches!(option, "-u" | "--unset" | "-C" | "--chdir"),
+        "nice" => matches!(option, "-n" | "--adjustment"),
+        "ionice" => matches!(
+            option,
+            "-c" | "--class" | "-n" | "--classdata" | "-p" | "--pid"
+        ),
+        _ => false,
+    }
 }

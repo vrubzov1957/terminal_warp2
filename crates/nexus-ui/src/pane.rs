@@ -24,15 +24,17 @@ use nexus_domain::{
     SessionId, SessionStatus, ShellFamily, StyledLine, TerminalDimensions,
 };
 use nexus_ergonomics::{
-    CompletionBatch, CompletionCandidate, CompletionRequest, CompletionSource, CompletionTrigger,
-    EditorSnapshot, ErgonomicsController, ErgonomicsMode, Suggestion,
+    CommandDecoration, CommandValidityState, CompletionBatch, CompletionCandidate,
+    CompletionRequest, CompletionSource, CompletionTrigger, EditorSnapshot, ErgonomicsController,
+    ErgonomicsMode, Suggestion,
 };
 use nexus_history::{HistoryCompletion, HistoryEntry, HistoryRecordDraft, HistorySearchRequest};
 use nexus_intelligence::{
     CancellationToken, FileCandidate, FileScanBatch, FileScanOptions, FileScanRequest, GitContext,
-    GitRequest, PathDecoration, PathValidationRequest, PathValidationState, QuoteContext,
-    ShellCatalog as IntelligenceShellCatalog, ShellHistoryEntry, ShellHistoryRequest,
-    ShellHistorySource, SyntaxKind, analyze_shell, quoter_for, token_at_cursor,
+    GitRequest, OutputTargetCandidate, OutputTargetKind, PathDecoration, PathValidationRequest,
+    PathValidationState, QuoteContext, ShellCatalog as IntelligenceShellCatalog, ShellHistoryEntry,
+    ShellHistoryRequest, ShellHistorySource, SyntaxKind, analyze_shell, exact_uri_target,
+    extract_output_targets, quoter_for, token_at_cursor,
 };
 use nexus_picker::{OverlayKind, PickerItem, PickerState};
 use nexus_project_workspace::{
@@ -97,10 +99,17 @@ struct OverlayModel {
     repository_filter: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct BlockMenuState {
     block_id: BlockId,
     anchor: Point<Pixels>,
+    output_target: Option<OutputTargetMenu>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct OutputTargetMenu {
+    candidate: OutputTargetCandidate,
+    context: OutputActivationContext,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -123,6 +132,21 @@ struct TranscriptLine {
     start: usize,
     end: usize,
     kind: TranscriptLineKind,
+    styled: Option<StyledLine>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct OutputTargetKey {
+    block_id: BlockId,
+    line_start: usize,
+    target_start: usize,
+    target_end: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct OutputActivationContext {
+    cwd: Option<PathBuf>,
+    remote_host: Option<nexus_ssh::SshHostId>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -232,6 +256,7 @@ pub struct PaneView {
     block_search_queries: HashMap<BlockId, String>,
     active_search_block: Option<BlockId>,
     path_decorations: Vec<PathDecoration>,
+    command_decorations: Vec<CommandDecoration>,
     force_classic: bool,
     inline_capture_expanded: bool,
     status_message: Option<String>,
@@ -247,6 +272,7 @@ pub struct PaneView {
     pending_scroll_to_tail: bool,
     timeline_selection: Option<TimelineSelection>,
     open_block_menu: Option<BlockMenuState>,
+    hovered_output_target: Option<OutputTargetKey>,
     clipboard_confirmation: Option<ClipboardRequest>,
     pending_history_delete: Option<(HistoryEntryId, Instant)>,
     last_editor_text: String,
@@ -331,6 +357,13 @@ impl PaneView {
         session_command: Option<SessionCommand>,
         workspace_context: Option<WorkspacePaneContext>,
     ) -> Self {
+        if let Some(context) = workspace_context.as_ref()
+            && let Some(path) = context.path_environment.clone()
+        {
+            services
+                .completion
+                .refresh_environment_path_cache(context.environment_digest.clone(), path);
+        }
         let session_bootstrap_started_at = Instant::now();
         let session_start_cwd = session_command
             .as_ref()
@@ -381,6 +414,7 @@ impl PaneView {
             block_search_queries: HashMap::new(),
             active_search_block: None,
             path_decorations: Vec::new(),
+            command_decorations: Vec::new(),
             force_classic: false,
             inline_capture_expanded: false,
             status_message: None,
@@ -396,6 +430,7 @@ impl PaneView {
             pending_scroll_to_tail: true,
             timeline_selection: None,
             open_block_menu: None,
+            hovered_output_target: None,
             clipboard_confirmation: None,
             pending_history_delete: None,
             last_editor_text: String::new(),
@@ -1331,18 +1366,27 @@ impl PaneView {
             self.config.ergonomics.autosuggestions.max_buffer_bytes,
             self.config.ergonomics.autosuggestions.max_suggestion_bytes,
         );
+        self.command_decorations = self
+            .services
+            .completion
+            .command_decorations_for_environment(
+                &self.controller.editor_snapshot,
+                self.workspace_context
+                    .as_ref()
+                    .map(|context| context.environment_digest.as_str()),
+            );
         self.request_path_validation(window, cx);
     }
 
     fn request_path_validation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.config.ergonomics.path_highlighting.enabled {
             self.path_decorations.clear();
-            self.apply_path_diagnostics(cx);
+            self.apply_editor_diagnostics(cx);
             return;
         }
         let tokens = nexus_ergonomics::likely_path_decorations(&self.controller.editor_snapshot);
         self.path_decorations.clear();
-        self.apply_path_diagnostics(cx);
+        self.apply_editor_diagnostics(cx);
         let cancellation = CancellationToken::new();
         self.controller
             .register_cancellation("path", cancellation.clone());
@@ -1370,7 +1414,7 @@ impl PaneView {
                         && generation == this.controller.editor_generation
                     {
                         this.path_decorations = batch.decorations;
-                        this.apply_path_diagnostics(cx);
+                        this.apply_editor_diagnostics(cx);
                         cx.notify();
                     }
                 });
@@ -1507,11 +1551,19 @@ impl PaneView {
         self._tasks.push(task);
     }
 
-    fn apply_path_diagnostics(&mut self, cx: &mut Context<Self>) {
+    fn apply_editor_diagnostics(&mut self, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).value().to_string();
-        let diagnostics = self
+        let direct_command_ranges = self
+            .command_decorations
+            .iter()
+            .filter(|decoration| command_decoration_is_direct(&text, decoration))
+            .map(|decoration| decoration.range)
+            .collect::<HashSet<_>>();
+
+        let mut diagnostics = self
             .path_decorations
             .iter()
+            .filter(|decoration| !direct_command_ranges.contains(&decoration.range))
             .filter(|decoration| {
                 matches!(
                     decoration.state,
@@ -1536,6 +1588,70 @@ impl PaneView {
                 )
             })
             .collect::<Vec<_>>();
+
+        diagnostics.extend(self.command_decorations.iter().filter_map(|decoration| {
+            if direct_command_ranges.contains(&decoration.range) {
+                return None;
+            }
+            let (severity, fallback) = match decoration.state {
+                CommandValidityState::Missing => (
+                    DiagnosticSeverity::Error,
+                    "Command not found in the current environment",
+                ),
+                CommandValidityState::NotExecutablePath => (
+                    DiagnosticSeverity::Warning,
+                    "Command path is not executable",
+                ),
+                CommandValidityState::PermissionDenied => (
+                    DiagnosticSeverity::Warning,
+                    "Permission denied while validating command",
+                ),
+                _ => return None,
+            };
+            let range = byte_range_to_input_positions(&text, decoration.range)?;
+            Some(
+                Diagnostic::new(
+                    range,
+                    decoration.detail.as_deref().unwrap_or(fallback).to_owned(),
+                )
+                .with_severity(severity)
+                .with_source("Nexus command validation"),
+            )
+        }));
+
+        diagnostics.extend(self.path_decorations.iter().filter_map(|decoration| {
+            if !direct_command_ranges.contains(&decoration.range) {
+                return None;
+            }
+            let (severity, message) = match decoration.state {
+                PathValidationState::ExistingExecutable => return None,
+                PathValidationState::ExistingFile => (
+                    DiagnosticSeverity::Warning,
+                    "Command path exists but is not executable",
+                ),
+                PathValidationState::ExistingDirectory => (
+                    DiagnosticSeverity::Error,
+                    "Command path resolves to a directory",
+                ),
+                PathValidationState::NotFound | PathValidationState::BrokenSymlink => {
+                    (DiagnosticSeverity::Error, "Command path does not exist")
+                }
+                PathValidationState::PermissionDenied => (
+                    DiagnosticSeverity::Warning,
+                    "Permission denied while validating command path",
+                ),
+                PathValidationState::ExistingSymlink
+                | PathValidationState::TimedOut
+                | PathValidationState::Unknown => return None,
+            };
+            let range = byte_range_to_input_positions(&text, decoration.range)?;
+            Some(
+                Diagnostic::new(range, message)
+                    .with_severity(severity)
+                    .with_source("Nexus command validation"),
+            )
+        }));
+
         self.composer.update(cx, |input, cx| {
             if let Some(set) = input.diagnostics_mut() {
                 set.clear();
@@ -2261,7 +2377,7 @@ impl PaneView {
         self.last_editor_text.clear();
         self.reset_prompt_history_navigation();
         self.path_decorations.clear();
-        self.apply_path_diagnostics(cx);
+        self.apply_editor_diagnostics(cx);
         self.controller.hide_suggestion();
         self.update_editor_snapshot(window, cx);
         self.status_message = Some("Draft cleared".to_owned());
@@ -3349,7 +3465,7 @@ impl PaneView {
                         })),
                 )
             })
-            .when_some(self.open_block_menu, |this, menu| {
+            .when_some(self.open_block_menu.clone(), |this, menu| {
                 this.child(self.render_block_menu_overlay(menu, window, cx))
             })
             .when_some(self.overlay.as_ref(), |this, _| {
@@ -3459,6 +3575,9 @@ impl PaneView {
             .capture_any_mouse_down(cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                 match event.button {
                     MouseButton::Left => {
+                        if event.modifiers.platform {
+                            return;
+                        }
                         if let Some(offset) = this.timeline_text_offset_at_position(event.position) {
                             this.begin_timeline_selection(offset);
                             this.open_block_menu = None;
@@ -3473,6 +3592,7 @@ impl PaneView {
                         this.open_block_menu = Some(BlockMenuState {
                             block_id: id,
                             anchor: event.position,
+                            output_target: None,
                         });
                         cx.notify();
                     }
@@ -3549,9 +3669,11 @@ impl PaneView {
                                         let menu = BlockMenuState {
                                             block_id: id,
                                             anchor: window.mouse_position(),
+                                            output_target: None,
                                         };
                                         this.open_block_menu = if this
                                             .open_block_menu
+                                            .as_ref()
                                             .is_some_and(|open| open.block_id == id)
                                         {
                                             None
@@ -3626,11 +3748,14 @@ impl PaneView {
                         })
                         .children(visible_lines.into_iter().enumerate().map(
                             |(line_index, line)| {
-                                render_transcript_line(
+                                self.render_interactive_transcript_line(
                                     ("transcript-line", index * 100_000 + line_index),
+                                    block,
                                     line,
                                     selection_range,
                                     font_family.clone(),
+                                    false,
+                                    cx,
                                 )
                             },
                         )),
@@ -3659,12 +3784,14 @@ impl PaneView {
                                 .iter()
                                 .enumerate()
                                 .map(|(line_index, line)| {
-                                    render_output_line(
+                                    self.render_interactive_output_line(
                                         ("output-line", index * 100_000 + line_index),
+                                        block,
+                                        visible_start + line_index,
                                         line,
-                                        Palette::muted(),
                                         (!search_query.is_empty()).then_some(search_query.as_str()),
                                         font_family.clone(),
+                                        cx,
                                     )
                                 }),
                         )
@@ -3744,8 +3871,12 @@ impl PaneView {
         let pane_width = viewport.width;
         let pane_height = pixels_max(margin, viewport.height - top_bar_height);
         let has_timeline_selection = self.timeline_selection_range().is_some();
-        let item_count =
-            8usize + if visible_start > 0 { 1 } else { 0 } + usize::from(has_timeline_selection);
+        let output_target = menu.output_target.clone();
+        let target_item_count = if output_target.is_some() { 2 } else { 0 };
+        let item_count = 8usize
+            + if visible_start > 0 { 1 } else { 0 }
+            + usize::from(has_timeline_selection)
+            + target_item_count;
         let estimated_menu_height = px(item_count as f32 * 34.0 + 8.0);
         let available_menu_height = pixels_max(px(120.0), pane_height - px(16.0));
         let menu_height = pixels_min(estimated_menu_height, available_menu_height);
@@ -3785,6 +3916,32 @@ impl PaneView {
             .shadow_lg()
             .p_1()
             .occlude()
+            .when_some(output_target, |this, target_menu| {
+                let open_target = target_menu.clone();
+                let copy_text = target_menu.candidate.raw.clone();
+                this.child(block_menu_action(
+                    ("open-output-target", index),
+                    output_target_open_label(&target_menu.candidate),
+                    cx.listener(move |this, _, _, cx| {
+                        this.activate_output_target(
+                            open_target.candidate.clone(),
+                            open_target.context.clone(),
+                            cx,
+                        );
+                        this.open_block_menu = None;
+                    }),
+                ))
+                .child(block_menu_action(
+                    ("copy-output-target", index),
+                    output_target_copy_label(&target_menu.candidate),
+                    cx.listener(move |this, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                        this.status_message = Some("Output target copied".to_owned());
+                        this.open_block_menu = None;
+                        cx.notify();
+                    }),
+                ))
+            })
             .when(has_timeline_selection, |this| {
                 this.child(block_menu_action(
                     ("copy-selected-blocks", index),
@@ -5065,6 +5222,451 @@ fn single_line_text_width(
         .width
 }
 
+impl PaneView {
+    fn render_interactive_output_line(
+        &self,
+        id: impl Into<gpui::ElementId>,
+        block: &BlockRecord,
+        line_key: usize,
+        line: &StyledLine,
+        search: Option<&str>,
+        font_family: SharedString,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let text = line.plain_text();
+        let line_start = line_key.saturating_mul(1_000_000);
+        let transcript_line = TranscriptLine {
+            end: line_start.saturating_add(text.len()),
+            text,
+            start: line_start,
+            kind: TranscriptLineKind::Output,
+            styled: Some(line.clone()),
+        };
+        let matched = search.is_some_and(|query| {
+            !query.is_empty()
+                && transcript_line
+                    .text
+                    .to_lowercase()
+                    .contains(&query.to_lowercase())
+        });
+        self.render_interactive_transcript_line(
+            id,
+            block,
+            &transcript_line,
+            None,
+            font_family,
+            matched,
+            cx,
+        )
+    }
+
+    fn render_interactive_transcript_line(
+        &self,
+        id: impl Into<gpui::ElementId>,
+        block: &BlockRecord,
+        line: &TranscriptLine,
+        selection: Option<&std::ops::Range<usize>>,
+        font_family: SharedString,
+        matched: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let selected = selection.and_then(|range| transcript_line_selection_range(line, range));
+        let targets = if line.kind == TranscriptLineKind::Output {
+            output_targets_for_line(line)
+        } else {
+            Vec::new()
+        };
+        let mut breaks = vec![0, line.text.len()];
+        if let Some(selected) = &selected {
+            breaks.extend([selected.start, selected.end]);
+        }
+        for target in &targets {
+            breaks.extend([target.range.start, target.range.end]);
+        }
+        if let Some(styled) = &line.styled {
+            let mut offset = 0usize;
+            for run in &styled.runs {
+                offset = offset.saturating_add(run.text.len());
+                breaks.push(offset.min(line.text.len()));
+            }
+        }
+        breaks.sort_unstable();
+        breaks.dedup();
+
+        let activation_context = self.output_activation_context(block);
+        let children = breaks
+            .windows(2)
+            .filter_map(|pair| {
+                let start = pair[0];
+                let end = pair[1];
+                if start >= end {
+                    return None;
+                }
+                let text = line.text.get(start..end)?.to_owned();
+                let is_selected = selected
+                    .as_ref()
+                    .is_some_and(|range| start < range.end && end > range.start);
+                let target = (!is_selected)
+                    .then(|| {
+                        targets
+                            .iter()
+                            .find(|target| start >= target.range.start && end <= target.range.end)
+                    })
+                    .flatten()
+                    .cloned();
+                let color = transcript_segment_color(line, start);
+                if let Some(target) = target {
+                    let key = OutputTargetKey {
+                        block_id: block.id,
+                        line_start: line.start,
+                        target_start: target.range.start,
+                        target_end: target.range.end,
+                    };
+                    let hovered = self.hovered_output_target.as_ref() == Some(&key);
+                    let hover_key = key.clone();
+                    let hover_target = target.clone();
+                    let click_target = target.clone();
+                    let click_context = activation_context.clone();
+                    let menu_target = target.clone();
+                    let menu_context = activation_context.clone();
+                    let target_block_id = block.id;
+                    Some(
+                        div()
+                            .id(SharedString::from(format!(
+                                "output-target-{}-{}-{}-{}",
+                                block.id, line.start, target.range.start, target.range.end
+                            )))
+                            .text_color(if hovered { Palette::accent() } else { color })
+                            .when(hovered, |this| {
+                                this.cursor_pointer()
+                                    .border_b_1()
+                                    .border_color(Palette::accent())
+                            })
+                            .child(text)
+                            .on_mouse_move(cx.listener(
+                                move |this, event: &MouseMoveEvent, _, cx| {
+                                    if event.modifiers.platform && !event.dragging() {
+                                        if this.hovered_output_target.as_ref() != Some(&hover_key) {
+                                            this.hovered_output_target = Some(hover_key.clone());
+                                            this.status_message =
+                                                Some(output_target_hint(&hover_target));
+                                            cx.notify();
+                                        }
+                                    } else if this.hovered_output_target.as_ref()
+                                        == Some(&hover_key)
+                                    {
+                                        this.hovered_output_target = None;
+                                        cx.notify();
+                                    }
+                                },
+                            ))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                    if event.modifiers.platform && this.timeline_selection.is_none()
+                                    {
+                                        cx.stop_propagation();
+                                        this.activate_output_target(
+                                            click_target.clone(),
+                                            click_context.clone(),
+                                            cx,
+                                        );
+                                    }
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.focused_block = Some(target_block_id);
+                                    this.open_block_menu = Some(BlockMenuState {
+                                        block_id: target_block_id,
+                                        anchor: event.position,
+                                        output_target: Some(OutputTargetMenu {
+                                            candidate: menu_target.clone(),
+                                            context: menu_context.clone(),
+                                        }),
+                                    });
+                                    cx.notify();
+                                }),
+                            )
+                            .into_any_element(),
+                    )
+                } else if is_selected {
+                    Some(
+                        div()
+                            .bg(Palette::accent())
+                            .text_color(Palette::background())
+                            .child(text)
+                            .into_any_element(),
+                    )
+                } else {
+                    Some(
+                        div()
+                            .text_color(color)
+                            .child(text)
+                            .on_mouse_move(cx.listener(|this, _, _, cx| {
+                                if this.hovered_output_target.take().is_some() {
+                                    cx.notify();
+                                }
+                            }))
+                            .into_any_element(),
+                    )
+                }
+            })
+            .collect::<Vec<_>>();
+
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .w_full()
+            .min_h(px(TIMELINE_TRANSCRIPT_LINE_HEIGHT))
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .font_family(font_family)
+            .text_size(px(12.0))
+            .when(matched, |this| this.bg(Palette::accent_soft()))
+            .children(children)
+            .into_any_element()
+    }
+
+    fn output_activation_context(&self, block: &BlockRecord) -> OutputActivationContext {
+        let remote_host = match &self.snapshot.pane_kind {
+            PaneKind::Ssh { host_id, .. } => uuid::Uuid::parse_str(host_id)
+                .ok()
+                .map(nexus_ssh::SshHostId),
+            PaneKind::LocalShell => None,
+        };
+        OutputActivationContext {
+            cwd: block.cwd_before.clone(),
+            remote_host,
+        }
+    }
+
+    fn activate_output_target(
+        &mut self,
+        target: OutputTargetCandidate,
+        context: OutputActivationContext,
+        cx: &mut Context<Self>,
+    ) {
+        let result = match target.kind {
+            OutputTargetKind::Uri(uri) => open_uri_with_system(&uri),
+            OutputTargetKind::Path { path, line, column } => {
+                if let Some(host_id) = context.remote_host {
+                    resolve_remote_output_path(&path, context.cwd.as_deref())
+                        .and_then(|path| {
+                            nexus_ssh::RemotePath::new(path).map_err(|error| error.to_string())
+                        })
+                        .and_then(|path| {
+                            self.services
+                                .ssh
+                                .start_remote_edit(host_id, path)
+                                .map(|_| ())
+                                .map_err(|error| error.to_string())
+                        })
+                } else {
+                    resolve_local_output_path(&path, context.cwd.as_deref())
+                        .ok_or_else(|| "The output path could not be resolved".to_owned())
+                        .and_then(|path| open_local_target(&path, line, column))
+                }
+            }
+        };
+        self.status_message = Some(match result {
+            Ok(()) => "Opening output target".to_owned(),
+            Err(error) => error,
+        });
+        self.hovered_output_target = None;
+        cx.notify();
+    }
+}
+
+fn output_targets_for_line(line: &TranscriptLine) -> Vec<OutputTargetCandidate> {
+    let mut targets = Vec::new();
+    if let Some(styled) = &line.styled {
+        let mut offset = 0usize;
+        for run in &styled.runs {
+            if let Some(uri) = run.hyperlink.as_deref()
+                && let Some(target) = exact_uri_target(&run.text, uri, offset)
+            {
+                targets.push(target);
+            }
+            offset = offset.saturating_add(run.text.len());
+        }
+    }
+    for candidate in extract_output_targets(&line.text) {
+        if targets.iter().all(|target| {
+            target.range.end <= candidate.range.start || candidate.range.end <= target.range.start
+        }) {
+            targets.push(candidate);
+        }
+    }
+    targets.sort_by_key(|target| (target.range.start, target.range.end));
+    targets
+}
+
+fn transcript_segment_color(line: &TranscriptLine, offset: usize) -> gpui::Rgba {
+    if line.kind == TranscriptLineKind::Command {
+        return Palette::success();
+    }
+    if let Some(styled) = &line.styled {
+        let mut cursor = 0usize;
+        for run in &styled.runs {
+            let end = cursor.saturating_add(run.text.len());
+            if cursor <= offset && offset < end {
+                return run
+                    .style
+                    .foreground
+                    .map(domain_color)
+                    .unwrap_or(Palette::muted());
+            }
+            cursor = end;
+        }
+    }
+    Palette::muted()
+}
+
+fn output_target_open_label(target: &OutputTargetCandidate) -> &'static str {
+    match &target.kind {
+        OutputTargetKind::Uri(_) => "Open link",
+        OutputTargetKind::Path { .. } => "Open file",
+    }
+}
+
+fn output_target_copy_label(target: &OutputTargetCandidate) -> &'static str {
+    match &target.kind {
+        OutputTargetKind::Uri(_) => "Copy link",
+        OutputTargetKind::Path { .. } => "Copy path",
+    }
+}
+
+fn output_target_hint(target: &OutputTargetCandidate) -> String {
+    match &target.kind {
+        OutputTargetKind::Uri(_) => "⌘ Click to open link".to_owned(),
+        OutputTargetKind::Path { line, column, .. } => match (line, column) {
+            (Some(line), Some(column)) => {
+                format!("⌘ Click to open file at {line}:{column}")
+            }
+            (Some(line), None) => format!("⌘ Click to open file at line {line}"),
+            _ => "⌘ Click to open file".to_owned(),
+        },
+    }
+}
+
+fn resolve_local_output_path(raw: &str, cwd: Option<&Path>) -> Option<PathBuf> {
+    let path = if let Some(rest) = raw.strip_prefix("~/") {
+        std::env::var_os("HOME").map(PathBuf::from)?.join(rest)
+    } else {
+        PathBuf::from(raw)
+    };
+    Some(if path.is_absolute() {
+        path
+    } else {
+        cwd?.join(path)
+    })
+}
+
+fn resolve_remote_output_path(raw: &str, cwd: Option<&Path>) -> Result<String, String> {
+    if raw.starts_with("~/") {
+        return Err(
+            "Remote home-relative paths need a verified absolute remote directory".to_owned(),
+        );
+    }
+    let path = PathBuf::from(raw);
+    let resolved = if path.is_absolute() {
+        path
+    } else {
+        let cwd = cwd.ok_or_else(|| {
+            "Cannot resolve remote relative path because the block CWD is unknown".to_owned()
+        })?;
+        cwd.join(path)
+    };
+    Ok(resolved.to_string_lossy().into_owned())
+}
+
+fn open_uri_with_system(uri: &str) -> Result<(), String> {
+    if !nexus_intelligence::uri_scheme_allowed(uri) {
+        return Err("The output link uses a blocked URI scheme".to_owned());
+    }
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut command = std::process::Command::new("/usr/bin/open");
+        command.arg(uri);
+        command
+    };
+    #[cfg(target_os = "linux")]
+    let mut command = {
+        let mut command = std::process::Command::new("xdg-open");
+        command.arg(uri);
+        command
+    };
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut command = std::process::Command::new("cmd");
+        command.args(["/C", "start", "", uri]);
+        command
+    };
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("Could not open output link: {error}"))
+}
+
+fn open_local_target(path: &Path, line: Option<u32>, column: Option<u32>) -> Result<(), String> {
+    if !path.exists() {
+        return Err(format!("Output path does not exist: {}", path.display()));
+    }
+    if path.is_dir() || line.is_none() {
+        return open_local_path_with_system(path);
+    }
+
+    let line = line.unwrap_or(1);
+    let column = column.unwrap_or(1);
+    let zed_target = format!("{}:{line}:{column}", path.display());
+    if std::process::Command::new("zed")
+        .arg(&zed_target)
+        .spawn()
+        .is_ok()
+    {
+        return Ok(());
+    }
+    if std::process::Command::new("code")
+        .arg("--goto")
+        .arg(&zed_target)
+        .spawn()
+        .is_ok()
+    {
+        return Ok(());
+    }
+    open_local_path_with_system(path)
+}
+
+fn open_local_path_with_system(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut command = std::process::Command::new("/usr/bin/open");
+        command.arg(path);
+        command
+    };
+    #[cfg(target_os = "linux")]
+    let mut command = {
+        let mut command = std::process::Command::new("xdg-open");
+        command.arg(path);
+        command
+    };
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut command = std::process::Command::new("cmd");
+        command.args(["/C", "start", ""]);
+        command.arg(path);
+        command
+    };
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("Could not open {}: {error}", path.display()))
+}
+
 fn block_exit_failed(status: BlockStatus, exit_code: Option<i32>) -> bool {
     matches!(status, BlockStatus::Completed) && exit_code.is_some_and(|code| code != 0)
 }
@@ -5081,7 +5683,7 @@ fn composer_input_color(text: &str) -> gpui::Rgba {
     match analysis.spans.first().map(|span| span.kind) {
         Some(SyntaxKind::Comment) => Palette::faint(),
         Some(SyntaxKind::ParseError) => Palette::danger(),
-        Some(SyntaxKind::Command) | Some(SyntaxKind::AliasOrFunction) => Palette::warning(),
+        Some(SyntaxKind::Command) | Some(SyntaxKind::AliasOrFunction) => Palette::foreground(),
         _ => Palette::foreground(),
     }
 }
@@ -5262,6 +5864,7 @@ fn build_timeline_transcript<'a>(
                 &mut lines,
                 text,
                 TranscriptLineKind::Command,
+                None,
             );
         }
         let command_line_count = lines.len();
@@ -5271,6 +5874,7 @@ fn build_timeline_transcript<'a>(
                 &mut lines,
                 output_line.plain_text(),
                 TranscriptLineKind::Output,
+                Some(output_line.clone()),
             );
         }
         let block_end = transcript.text.len();
@@ -5290,6 +5894,7 @@ fn append_transcript_line(
     lines: &mut Vec<TranscriptLine>,
     text: String,
     kind: TranscriptLineKind,
+    styled: Option<StyledLine>,
 ) {
     if !lines.is_empty() {
         transcript.push('\n');
@@ -5302,6 +5907,7 @@ fn append_transcript_line(
         start,
         end,
         kind,
+        styled,
     });
 }
 
@@ -5349,50 +5955,6 @@ fn selected_timeline_block_ids_for(
         .filter(|block| selection.start < block.end && selection.end > block.start)
         .map(|block| block.block_id)
         .collect()
-}
-
-fn render_transcript_line(
-    id: impl Into<gpui::ElementId>,
-    line: &TranscriptLine,
-    selection: Option<&std::ops::Range<usize>>,
-    font_family: SharedString,
-) -> impl IntoElement {
-    let color = match line.kind {
-        TranscriptLineKind::Command => Palette::success(),
-        TranscriptLineKind::Output => Palette::muted(),
-    };
-    let selected = selection.and_then(|range| transcript_line_selection_range(line, range));
-    let split = selected.and_then(|range| {
-        Some((
-            line.text.get(..range.start)?.to_owned(),
-            Some(line.text.get(range.clone())?.to_owned()),
-            line.text.get(range.end..)?.to_owned(),
-        ))
-    });
-    let (before, selected_text, after) =
-        split.unwrap_or_else(|| (line.text.clone(), None, String::new()));
-
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .w_full()
-        .min_h(px(TIMELINE_TRANSCRIPT_LINE_HEIGHT))
-        .overflow_hidden()
-        .whitespace_nowrap()
-        .font_family(font_family)
-        .text_size(px(12.0))
-        .text_color(color)
-        .child(before)
-        .when_some(selected_text, |this, selected_text| {
-            this.child(
-                div()
-                    .bg(Palette::accent())
-                    .text_color(Palette::background())
-                    .child(selected_text),
-            )
-        })
-        .child(after)
 }
 
 fn transcript_line_selection_range(
@@ -5546,11 +6108,6 @@ fn render_output_line(
             let highlight_ipv4 = !linked && run.style.foreground.is_none();
             div()
                 .text_color(color)
-                .when(linked, |this| {
-                    this.cursor_pointer()
-                        .border_b_1()
-                        .border_color(Palette::accent_soft())
-                })
                 .when(highlight_ipv4, |this| {
                     this.children(
                         ipv4_segments(&run.text)
@@ -5615,6 +6172,14 @@ fn is_ipv4_address(candidate: &str) -> bool {
         count += 1;
     }
     count == 4
+}
+
+fn command_decoration_is_direct(text: &str, decoration: &CommandDecoration) -> bool {
+    let Some(raw) = text.get(decoration.range.start..decoration.range.end) else {
+        return false;
+    };
+    let command = strip_matching_quotes(raw);
+    command.starts_with('~') || command.contains('/')
 }
 
 fn byte_range_to_input_positions(
@@ -5955,6 +6520,7 @@ mod tests {
             start: 10,
             end: 15,
             kind: TranscriptLineKind::Output,
+            styled: None,
         };
         assert_eq!(transcript_line_selection_range(&line, &(0..5)), None);
         assert_eq!(transcript_line_selection_range(&line, &(20..25)), None);

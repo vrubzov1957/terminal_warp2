@@ -433,6 +433,8 @@ pub struct WorkspacePaneContext {
     pub workspace_name: String,
     pub workspace_root: PathBuf,
     pub workspace_generation: u64,
+    pub environment_digest: String,
+    pub path_environment: Option<OsString>,
     pub session_template_id: String,
     pub startup: Vec<WorkspaceStartupStep>,
     pub startup_visibility: StartupVisibility,

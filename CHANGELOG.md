@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.19 — output targets, command validity and Remote Edit Phase A (2026-07-31)
+
+- Reordered the unified side panel so SSH is the default first section, replaced emoji tab glyphs with GPUI-drawn plug/workspace icons and made both long inventories vertically scrollable.
+- Added conservative command-position analysis for pipelines, control operators, assignments and common wrappers while keeping dynamic or unsupported shell constructs neutral.
+- Added asynchronous, environment-digest-scoped PATH catalogs for Project Workspace command validity and retained the existing async path validator for direct executable paths.
+- Retained exact OSC 8 metadata and added bounded URL plus file/line/column recognition for completed and running block output.
+- Added selection-safe Cmd+Hover/Cmd+Click activation and target-specific Open/Copy actions in the existing block context menu; relative paths resolve from the command block's recorded CWD.
+- Added Remote Edit Phase A over the existing SFTP service: private temporary copies, binary/size policy, external-editor launch, stable-save watching, remote fingerprint conflict protection and duplicate-session focus.
+- Kept Workspaces free of file-drop handlers and retained SFTP drops only on the visible SSH remote-directory surface.
+- Explicitly deferred the native editor Phase B and Windows/PowerShell/WSL product track.
+
 ## 0.3.18 — unified Workspaces/SSH side panel and SFTP drop isolation (2026-07-31)
 
 - Replaced the separate Project Workspace modal and SSH-only drawer with one persistent side panel containing explicit Workspaces and SSH section tabs.

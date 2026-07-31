@@ -196,6 +196,8 @@ impl ProjectWorkspaceService {
                 workspace_name: definition.name.clone(),
                 workspace_root: definition.root.clone(),
                 workspace_generation: definition.generation,
+                environment_digest: "restricted".to_owned(),
+                path_environment: None,
                 session_template_id: session.id.clone(),
                 startup: Vec::new(),
                 startup_visibility: definition.startup.visibility,
@@ -272,6 +274,11 @@ impl ProjectWorkspaceService {
                 })
                 .collect()
         };
+        let path_environment = environment
+            .variables
+            .iter()
+            .find(|(name, _)| name.as_os_str() == std::ffi::OsStr::new("PATH"))
+            .map(|(_, value)| value.clone());
         Ok(WorkspaceSessionPlan {
             command,
             context: WorkspacePaneContext {
@@ -279,6 +286,8 @@ impl ProjectWorkspaceService {
                 workspace_name: definition.name.clone(),
                 workspace_root: definition.root.clone(),
                 workspace_generation: definition.generation,
+                environment_digest: environment.digest.clone(),
+                path_environment,
                 session_template_id: session.id.clone(),
                 startup,
                 startup_visibility: definition.startup.visibility,

@@ -39,6 +39,7 @@ id_type!(ConnectionId);
 id_type!(PromptId);
 id_type!(TransferId);
 id_type!(ForwardId);
+id_type!(RemoteEditId);
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -369,6 +370,30 @@ pub enum ConflictStrategy {
     Resume,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RemoteEditState {
+    #[default]
+    Preparing,
+    Downloading,
+    Ready,
+    Watching,
+    Uploading,
+    Saved,
+    Conflict,
+    Failed,
+    Closed,
+}
+
+#[derive(Clone, Debug)]
+pub struct RemoteEditSnapshot {
+    pub id: RemoteEditId,
+    pub host_id: SshHostId,
+    pub remote_path: RemotePath,
+    pub local_path: Option<PathBuf>,
+    pub state: RemoteEditState,
+    pub error: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct TransferSnapshot {
     pub id: TransferId,
@@ -432,6 +457,7 @@ pub enum SshEvent {
         entries: Vec<RemoteEntry>,
     },
     TransferUpdated(TransferSnapshot),
+    RemoteEditUpdated(RemoteEditSnapshot),
     ForwardStatus {
         id: ForwardId,
         running: bool,

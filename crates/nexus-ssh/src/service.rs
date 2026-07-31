@@ -1,11 +1,12 @@
 use crate::{
     askpass::PromptRouter,
     model::{
-        ConflictStrategy, ForwardId, ForwardSpec, OpenSshCapabilities, PromptId, RemoteEntry,
-        RemotePath, SshEvent, SshHost, SshHostDraft, SshHostId, SshTerminalSpec, TransferDirection,
-        TransferId, TransferSnapshot, TransferState,
+        ConflictStrategy, ForwardId, ForwardSpec, OpenSshCapabilities, PromptId, RemoteEditId,
+        RemoteEditSnapshot, RemoteEditState, RemoteEntry, RemoteMetadata, RemotePath, SshEvent,
+        SshHost, SshHostDraft, SshHostId, SshTerminalSpec, TransferDirection, TransferId,
+        TransferSnapshot, TransferState,
     },
-    openssh::{ConnectionBroker, terminal_command},
+    openssh::{ConnectionBroker, MasterConnection, terminal_command},
     sftp::SftpClient,
     store::HostStore,
 };
@@ -13,7 +14,9 @@ use nexus_domain::SshConfig;
 use parking_lot::Mutex;
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -26,6 +29,7 @@ const COMMAND_QUEUE_CAPACITY: usize = 64;
 const EVENT_QUEUE_CAPACITY: usize = 256;
 
 type TransferCancellationMap = HashMap<TransferId, (SshHostId, Arc<AtomicBool>)>;
+type RemoteEditMap = HashMap<(SshHostId, String), RemoteEditSnapshot>;
 
 #[derive(Debug)]
 enum ServiceCommand {
@@ -41,6 +45,11 @@ enum ServiceCommand {
         reply: flume::Sender<anyhow::Result<Vec<RemoteEntry>>>,
     },
     StartTransfer(TransferRequest),
+    StartRemoteEdit {
+        id: RemoteEditId,
+        host_id: SshHostId,
+        path: RemotePath,
+    },
     StartForward(ForwardSpec, flume::Sender<anyhow::Result<()>>),
     StopForward(ForwardId, flume::Sender<anyhow::Result<bool>>),
     Capabilities(flume::Sender<anyhow::Result<OpenSshCapabilities>>),
@@ -85,9 +94,11 @@ impl TransferRequest {
 #[derive(Clone)]
 pub struct SshService {
     command_tx: flume::Sender<ServiceCommand>,
+    event_tx: flume::Sender<SshEvent>,
     event_rx: flume::Receiver<SshEvent>,
     prompt_router: Arc<PromptRouter>,
     cancellations: Arc<Mutex<TransferCancellationMap>>,
+    remote_edits: Arc<Mutex<RemoteEditMap>>,
 }
 
 impl std::fmt::Debug for SshService {
@@ -103,9 +114,12 @@ impl SshService {
         let (event_tx, event_rx) = flume::bounded(EVENT_QUEUE_CAPACITY);
         let prompt_router = Arc::new(PromptRouter::default());
         let cancellations = Arc::new(Mutex::new(HashMap::new()));
+        let remote_edits = Arc::new(Mutex::new(HashMap::new()));
         let worker_router = Arc::clone(&prompt_router);
         let worker_cancellations = Arc::clone(&cancellations);
+        let worker_remote_edits = Arc::clone(&remote_edits);
         let panic_event_tx = event_tx.clone();
+        let worker_event_tx = event_tx.clone();
         thread::Builder::new()
             .name("nexus-ssh-service".to_owned())
             .spawn(move || {
@@ -113,9 +127,10 @@ impl SshService {
                     run_worker(
                         config,
                         command_rx,
-                        event_tx,
+                        worker_event_tx,
                         worker_router,
                         worker_cancellations,
+                        worker_remote_edits,
                     );
                 }));
                 if result.is_err() {
@@ -128,9 +143,11 @@ impl SshService {
             .expect("spawn SSH service worker");
         Self {
             command_tx,
+            event_tx,
             event_rx,
             prompt_router,
             cancellations,
+            remote_edits,
         }
     }
 
@@ -198,6 +215,54 @@ impl SshService {
         Ok(id)
     }
 
+    pub fn start_remote_edit(
+        &self,
+        host_id: SshHostId,
+        path: RemotePath,
+    ) -> anyhow::Result<RemoteEditId> {
+        let key = (host_id, path.as_str().to_owned());
+        if let Some(existing) = self.remote_edits.lock().get(&key).cloned() {
+            let mut focus = existing.clone();
+            if focus.local_path.is_some()
+                && matches!(
+                    focus.state,
+                    RemoteEditState::Ready
+                        | RemoteEditState::Watching
+                        | RemoteEditState::Saved
+                        | RemoteEditState::Conflict
+                )
+            {
+                focus.state = RemoteEditState::Ready;
+            }
+            let _ = self.event_tx.try_send(SshEvent::RemoteEditUpdated(focus));
+            return Ok(existing.id);
+        }
+        let id = RemoteEditId::new();
+        let snapshot = RemoteEditSnapshot {
+            id,
+            host_id,
+            remote_path: path.clone(),
+            local_path: None,
+            state: RemoteEditState::Preparing,
+            error: None,
+        };
+        self.remote_edits.lock().insert(key, snapshot.clone());
+        let _ = self
+            .event_tx
+            .try_send(SshEvent::RemoteEditUpdated(snapshot));
+        if let Err(error) = self.command_tx.try_send(ServiceCommand::StartRemoteEdit {
+            id,
+            host_id,
+            path: path.clone(),
+        }) {
+            self.remote_edits
+                .lock()
+                .remove(&(host_id, path.as_str().to_owned()));
+            return Err(map_try_send(error));
+        }
+        Ok(id)
+    }
+
     pub fn cancel_transfer(&self, id: TransferId) -> bool {
         self.cancellations
             .lock()
@@ -255,6 +320,7 @@ fn run_worker(
     event_tx: flume::Sender<SshEvent>,
     prompt_router: Arc<PromptRouter>,
     cancellations: Arc<Mutex<TransferCancellationMap>>,
+    remote_edits: Arc<Mutex<RemoteEditMap>>,
 ) {
     let mut store = match HostStore::open_default() {
         Ok(store) => Some(store),
@@ -530,6 +596,40 @@ fn run_worker(
                     )));
                 }
             }
+            ServiceCommand::StartRemoteEdit { id, host_id, path } => {
+                let connection = broker
+                    .as_ref()
+                    .and_then(|broker| broker.connection_for_host(host_id));
+                let event_for_edit = event_tx.clone();
+                let edits_for_worker = Arc::clone(&remote_edits);
+                let path_for_thread = path.clone();
+                let spawn_result = thread::Builder::new()
+                    .name(format!("nexus-remote-edit-{id}"))
+                    .spawn(move || {
+                        run_remote_edit(
+                            id,
+                            host_id,
+                            path_for_thread,
+                            connection,
+                            event_for_edit,
+                            edits_for_worker,
+                        );
+                    });
+                if let Err(error) = spawn_result {
+                    publish_remote_edit(
+                        &event_tx,
+                        &remote_edits,
+                        RemoteEditSnapshot {
+                            id,
+                            host_id,
+                            remote_path: path,
+                            local_path: None,
+                            state: RemoteEditState::Failed,
+                            error: Some(format!("failed to start remote edit worker: {error}")),
+                        },
+                    );
+                }
+            }
             ServiceCommand::StartForward(spec, reply) => {
                 let result = broker
                     .as_mut()
@@ -553,6 +653,301 @@ fn run_worker(
             }
         }
     }
+}
+
+fn run_remote_edit(
+    id: RemoteEditId,
+    host_id: SshHostId,
+    remote_path: RemotePath,
+    connection: Option<Arc<MasterConnection>>,
+    event_tx: flume::Sender<SshEvent>,
+    remote_edits: Arc<Mutex<RemoteEditMap>>,
+) {
+    let key = (host_id, remote_path.as_str().to_owned());
+    let result = (|| -> anyhow::Result<()> {
+        let connection = connection.ok_or_else(|| anyhow::anyhow!("host is not connected"))?;
+        let edit_root = remote_edit_root(id)?;
+        let local_path = edit_root.join(remote_edit_file_name(&remote_path));
+        let mut client = SftpClient::connect(&connection)?;
+        let baseline = client
+            .metadata(&remote_path)?
+            .ok_or_else(|| anyhow::anyhow!("remote file does not exist"))?;
+        validate_remote_edit_file_type(&baseline)?;
+        if baseline.size.is_some_and(|size| size > 20 * 1024 * 1024) {
+            anyhow::bail!("remote file exceeds the 20 MiB edit limit")
+        }
+        publish_remote_edit(
+            &event_tx,
+            &remote_edits,
+            RemoteEditSnapshot {
+                id,
+                host_id,
+                remote_path: remote_path.clone(),
+                local_path: Some(local_path.clone()),
+                state: RemoteEditState::Downloading,
+                error: None,
+            },
+        );
+        let cancelled = AtomicBool::new(false);
+        client.download(
+            TransferId::new(),
+            &connection.host,
+            &remote_path,
+            &local_path,
+            ConflictStrategy::Overwrite,
+            128 * 1024,
+            &cancelled,
+            |_| {},
+        )?;
+        secure_remote_edit_file(&local_path)?;
+        let mut probe = fs::File::open(&local_path)?;
+        let mut head = vec![0_u8; 8 * 1024];
+        let amount = probe.read(&mut head)?;
+        if head[..amount].contains(&0) {
+            anyhow::bail!("remote file appears to be binary and was not opened for text editing")
+        }
+        publish_remote_edit(
+            &event_tx,
+            &remote_edits,
+            RemoteEditSnapshot {
+                id,
+                host_id,
+                remote_path: remote_path.clone(),
+                local_path: Some(local_path.clone()),
+                state: RemoteEditState::Ready,
+                error: None,
+            },
+        );
+        publish_remote_edit(
+            &event_tx,
+            &remote_edits,
+            RemoteEditSnapshot {
+                id,
+                host_id,
+                remote_path: remote_path.clone(),
+                local_path: Some(local_path.clone()),
+                state: RemoteEditState::Watching,
+                error: None,
+            },
+        );
+
+        let mut baseline = remote_fingerprint(&baseline);
+        let mut local_modified = fs::metadata(&local_path)
+            .and_then(|value| value.modified())
+            .ok();
+        let expires_at = std::time::Instant::now() + Duration::from_secs(12 * 60 * 60);
+        let mut closed = false;
+        while std::time::Instant::now() < expires_at {
+            thread::sleep(Duration::from_millis(450));
+            if !local_path.exists() {
+                publish_remote_edit(
+                    &event_tx,
+                    &remote_edits,
+                    RemoteEditSnapshot {
+                        id,
+                        host_id,
+                        remote_path: remote_path.clone(),
+                        local_path: Some(local_path.clone()),
+                        state: RemoteEditState::Closed,
+                        error: None,
+                    },
+                );
+                closed = true;
+                break;
+            }
+            let modified = fs::metadata(&local_path)
+                .and_then(|value| value.modified())
+                .ok();
+            if modified.is_none() || modified == local_modified {
+                continue;
+            }
+            thread::sleep(Duration::from_millis(350));
+            let stable_modified = fs::metadata(&local_path)
+                .and_then(|value| value.modified())
+                .ok();
+            if stable_modified != modified {
+                continue;
+            }
+            let mut client = SftpClient::connect(&connection)?;
+            let current = client
+                .metadata(&remote_path)?
+                .ok_or_else(|| anyhow::anyhow!("remote file disappeared while being edited"))?;
+            if remote_fingerprint(&current) != baseline {
+                publish_remote_edit(
+                    &event_tx,
+                    &remote_edits,
+                    RemoteEditSnapshot {
+                        id,
+                        host_id,
+                        remote_path: remote_path.clone(),
+                        local_path: Some(local_path.clone()),
+                        state: RemoteEditState::Conflict,
+                        error: Some(
+                            "remote file changed since download; local copy was preserved and not uploaded"
+                                .to_owned(),
+                        ),
+                    },
+                );
+                return Ok(());
+            }
+            publish_remote_edit(
+                &event_tx,
+                &remote_edits,
+                RemoteEditSnapshot {
+                    id,
+                    host_id,
+                    remote_path: remote_path.clone(),
+                    local_path: Some(local_path.clone()),
+                    state: RemoteEditState::Uploading,
+                    error: None,
+                },
+            );
+            client.upload(
+                TransferId::new(),
+                &connection.host,
+                &local_path,
+                &remote_path,
+                ConflictStrategy::Overwrite,
+                128 * 1024,
+                &cancelled,
+                |_| {},
+            )?;
+            baseline = client
+                .metadata(&remote_path)?
+                .map_or(baseline, |metadata| remote_fingerprint(&metadata));
+            local_modified = stable_modified;
+            publish_remote_edit(
+                &event_tx,
+                &remote_edits,
+                RemoteEditSnapshot {
+                    id,
+                    host_id,
+                    remote_path: remote_path.clone(),
+                    local_path: Some(local_path.clone()),
+                    state: RemoteEditState::Saved,
+                    error: None,
+                },
+            );
+        }
+        if !closed {
+            publish_remote_edit(
+                &event_tx,
+                &remote_edits,
+                RemoteEditSnapshot {
+                    id,
+                    host_id,
+                    remote_path: remote_path.clone(),
+                    local_path: Some(local_path),
+                    state: RemoteEditState::Closed,
+                    error: Some(
+                        "remote edit watcher expired after 12 hours; reopen the file to continue syncing"
+                            .to_owned(),
+                    ),
+                },
+            );
+        }
+        Ok(())
+    })();
+
+    if let Err(error) = result {
+        let local_path = remote_edits
+            .lock()
+            .get(&key)
+            .and_then(|snapshot| snapshot.local_path.clone());
+        publish_remote_edit(
+            &event_tx,
+            &remote_edits,
+            RemoteEditSnapshot {
+                id,
+                host_id,
+                remote_path: remote_path.clone(),
+                local_path,
+                state: RemoteEditState::Failed,
+                error: Some(error.to_string()),
+            },
+        );
+    }
+    if remote_edits.lock().get(&key).is_some_and(|snapshot| {
+        matches!(
+            snapshot.state,
+            RemoteEditState::Closed | RemoteEditState::Failed
+        )
+    }) {
+        remote_edits.lock().remove(&key);
+    }
+}
+
+fn publish_remote_edit(
+    event_tx: &flume::Sender<SshEvent>,
+    remote_edits: &Arc<Mutex<RemoteEditMap>>,
+    snapshot: RemoteEditSnapshot,
+) {
+    remote_edits.lock().insert(
+        (snapshot.host_id, snapshot.remote_path.as_str().to_owned()),
+        snapshot.clone(),
+    );
+    let _ = event_tx.send(SshEvent::RemoteEditUpdated(snapshot));
+}
+
+fn remote_edit_root(id: RemoteEditId) -> anyhow::Result<PathBuf> {
+    let root = std::env::temp_dir()
+        .join("nexus-terminal-remote-edit")
+        .join(id.to_string());
+    fs::create_dir_all(&root)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(root)
+}
+
+fn secure_remote_edit_file(path: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+fn remote_edit_file_name(path: &RemotePath) -> String {
+    path.as_str()
+        .rsplit('/')
+        .find(|value| !value.is_empty())
+        .map(|value| {
+            value
+                .chars()
+                .map(|ch| {
+                    if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+                        ch
+                    } else {
+                        '_'
+                    }
+                })
+                .take(160)
+                .collect::<String>()
+        })
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "remote-file".to_owned())
+}
+
+fn validate_remote_edit_file_type(metadata: &RemoteMetadata) -> anyhow::Result<()> {
+    let Some(mode) = metadata.permissions.map(|value| value & 0o170_000) else {
+        return Ok(());
+    };
+    match mode {
+        0 | 0o100_000 => Ok(()),
+        0o040_000 => anyhow::bail!("remote path is a directory, not an editable file"),
+        0o120_000 => {
+            anyhow::bail!("remote path is a symbolic link; edit its resolved target explicitly")
+        }
+        _ => anyhow::bail!("remote path is not a regular file"),
+    }
+}
+
+fn remote_fingerprint(metadata: &RemoteMetadata) -> (Option<u64>, Option<u32>, Option<u32>) {
+    (metadata.size, metadata.modified_at, metadata.permissions)
 }
 
 fn transfer_snapshot(request: &TransferRequest, state: TransferState) -> TransferSnapshot {
@@ -596,4 +991,38 @@ fn map_try_send(error: flume::TrySendError<ServiceCommand>) -> anyhow::Error {
 #[must_use]
 pub fn session_command(spec: &SshTerminalSpec) -> nexus_session::SessionCommand {
     terminal_command(spec)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_edit_accepts_regular_files_and_rejects_directories() {
+        let regular = RemoteMetadata {
+            permissions: Some(0o100_644),
+            ..RemoteMetadata::default()
+        };
+        let directory = RemoteMetadata {
+            permissions: Some(0o040_755),
+            ..RemoteMetadata::default()
+        };
+        assert!(validate_remote_edit_file_type(&regular).is_ok());
+        assert!(validate_remote_edit_file_type(&directory).is_err());
+    }
+
+    #[test]
+    fn remote_edit_rejects_symbolic_links() {
+        let symlink = RemoteMetadata {
+            permissions: Some(0o120_777),
+            ..RemoteMetadata::default()
+        };
+        assert!(validate_remote_edit_file_type(&symlink).is_err());
+    }
+
+    #[test]
+    fn remote_edit_temp_name_is_sanitized() {
+        let path = RemotePath::new("/etc/my config?.toml").expect("valid remote path");
+        assert_eq!(remote_edit_file_name(&path), "my_config_.toml");
+    }
 }

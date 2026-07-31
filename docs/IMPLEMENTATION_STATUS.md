@@ -123,3 +123,13 @@ Project Workspace search, explicit minimal creation, existing-config open, exist
 External operating-system file drops are accepted only on the visible SFTP directory target inside the SSH section. Workspace navigation has no drop handler, section changes preserve browser/transfer state, and a late drop is revalidated against the active SSH section. Folder upload and recursive transfer remain outside the MVP.
 
 Cargo formatting/check/Clippy/tests and live GPUI/AppKit/SFTP drag-and-drop validation remain mandatory on the target Mac because the assembly environment has no Rust toolchain or macOS runtime.
+
+## Iteration 19 editor/output ergonomics candidate
+
+The current candidate makes SSH the first/default side-panel section, replaces the previous emoji-style tab symbols with GPUI-drawn icons and constrains the resource panel to a scrollable full-height layout. SFTP operating-system drops remain accepted only by the visible SSH remote-directory target.
+
+Command validity now uses a conservative command-position resolver plus cached executable/builtin/alias/function catalogs. Project Workspace sessions build a separate PATH catalog from their immutable environment snapshot and digest; no external process is launched per input change. Missing commands and invalid direct paths use diagnostics, while loading, dynamic and Classic Remote states remain neutral.
+
+Terminal output retains exact OSC 8 targets and adds bounded URL and source-location recognition. Cmd+Hover/Cmd+Click and target-specific block-menu actions respect existing transcript selection and resolve relative paths from the originating block's CWD. Remote targets enter the existing SFTP-based Remote Edit Phase A workflow with private temporary storage, external-editor launch, save watching and remote-change conflict protection.
+
+This is not the complete sixth specification. A native embedded editor, complete remote diff/recovery UI, persistent full-scrollback logical target indexing and Windows/PowerShell/WSL remain deferred. Cargo formatting/check/Clippy/tests and live macOS GPUI/SFTP interaction tests are still release gates.

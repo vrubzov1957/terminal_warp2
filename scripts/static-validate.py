@@ -307,6 +307,93 @@ def iteration_18_contracts() -> None:
         fail("iteration-18 contract: project workspace forget must delete only the registry row")
 
 
+
+def iteration_19_contracts() -> None:
+    """Guard the editor/output ergonomics and Remote Edit Phase A MVP."""
+    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(errors="replace")
+    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(errors="replace")
+    syntax = (ROOT / "crates/nexus-intelligence/src/syntax.rs").read_text(errors="replace")
+    targets = (ROOT / "crates/nexus-intelligence/src/output_target.rs").read_text(errors="replace")
+    ergonomics = (ROOT / "crates/nexus-ergonomics/src/lib.rs").read_text(errors="replace")
+    ssh_service = (ROOT / "crates/nexus-ssh/src/service.rs").read_text(errors="replace")
+    ssh_model = (ROOT / "crates/nexus-ssh/src/model.rs").read_text(errors="replace")
+    project_model = (
+        ROOT / "crates/nexus-project-workspace/src/model.rs"
+    ).read_text(errors="replace")
+
+    ssh_tab = workspace.find('"side-panel-ssh"')
+    workspace_tab = workspace.find('"side-panel-workspaces"')
+    if ssh_tab < 0 or workspace_tab < 0 or ssh_tab > workspace_tab:
+        fail("iteration-19 contract: SSH must be the first side-panel section")
+    for marker in (
+        "side_panel_ssh_icon",
+        "side_panel_workspace_icon",
+        ".overflow_y_scrollbar()",
+        "SidePanelSection::Ssh",
+    ):
+        if marker not in workspace:
+            fail(f"iteration-19 contract: side panel lost marker {marker!r}")
+    if '"⚡"' in workspace or '"▦"' in workspace:
+        fail("iteration-19 contract: side-panel tabs must use native icons, not emoji glyphs")
+
+    for marker in (
+        "exact_uri_target",
+        "extract_output_targets",
+        "uri_scheme_allowed",
+        "OutputTargetKind::Path",
+    ):
+        if marker not in targets:
+            fail(f"iteration-19 contract: output target foundation lost marker {marker!r}")
+    for marker in (
+        "event.modifiers.platform",
+        "activate_output_target",
+        "block.cwd_before",
+        "start_remote_edit",
+        "timeline_selection.is_none()",
+        "open-output-target",
+        "copy-output-target",
+    ):
+        if marker not in pane:
+            fail(f"iteration-19 contract: Cmd+Hover/OpenTarget flow lost marker {marker!r}")
+
+    for marker in (
+        "pub fn command_tokens",
+        '"sudo"',
+        '"env"',
+        '"nohup"',
+        "CommandTokenState::Dynamic",
+    ):
+        if marker not in syntax:
+            fail(f"iteration-19 contract: conservative command resolver lost marker {marker!r}")
+    for marker in (
+        "command_decorations_for_environment",
+        "environment_path_caches",
+        "refresh_environment_path_cache",
+        "CommandValidityState::Missing",
+    ):
+        if marker not in ergonomics:
+            fail(f"iteration-19 contract: command catalog lost marker {marker!r}")
+    for marker in ("environment_digest", "path_environment"):
+        if marker not in project_model:
+            fail(f"iteration-19 contract: workspace PATH isolation lost marker {marker!r}")
+
+    for marker in (
+        "RemoteEditSnapshot",
+        "RemoteEditState",
+        "StartRemoteEdit",
+        "SftpClient::connect",
+        "remote file changed since download",
+        "secure_remote_edit_file",
+        "validate_remote_edit_file_type",
+    ):
+        source = ssh_model if marker in ("RemoteEditSnapshot", "RemoteEditState") else ssh_service
+        if marker not in source:
+            fail(f"iteration-19 contract: Remote Edit Phase A lost marker {marker!r}")
+    remote_edit_section = ssh_service.split("fn run_remote_edit", 1)[-1]
+    if "scp" in remote_edit_section.lower():
+        fail("iteration-19 contract: Remote Edit must reuse SFTP and must not add an SCP path")
+
+
 def required_assets() -> None:
     required = [
         "assets/icons/NexusTerminal.icns",
@@ -345,6 +432,7 @@ def main() -> int:
     terminal_core_contract()
     iteration_17_contracts()
     iteration_18_contracts()
+    iteration_19_contracts()
     rust_source_sanity()
     required_assets()
     shell_syntax()

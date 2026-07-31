@@ -9,15 +9,17 @@ use nexus_domain::{
 };
 use nexus_history::{HistoryEntry, HistoryService};
 use nexus_intelligence::{
-    CancellationToken, FileCandidate, FileScanOptions, FileScanRequest, FileScanner, GitContext,
-    GitContextService, GitRefRequest, QuoteContext, ShellCatalog, ShellSymbolKind, SyntaxAnalysis,
-    analyze_shell, extract_path_tokens, quoter_for,
+    CancellationToken, CommandTokenState, FileCandidate, FileScanOptions, FileScanRequest,
+    FileScanner, GitContext, GitContextService, GitRefRequest, QuoteContext, ShellCatalog,
+    ShellSymbolKind, SyntaxAnalysis, analyze_shell, command_tokens, extract_path_tokens,
+    quoter_for,
 };
 use parking_lot::RwLock;
 use smallvec::SmallVec;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     env,
+    ffi::OsString,
     path::{Path, PathBuf},
     sync::Arc,
     thread,
@@ -29,6 +31,7 @@ use unicode_segmentation::UnicodeSegmentation;
 const COMPLETION_QUEUE_CAPACITY: usize = 64;
 const COMPLETION_RESULT_CAPACITY: usize = 8;
 const MAX_ACTIVE_COMPLETION_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ENVIRONMENT_PATH_CACHES: usize = 64;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ErgonomicsMode {
@@ -185,6 +188,27 @@ pub enum CompletionGroup {
     Environment,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CommandValidityState {
+    KnownExecutable,
+    KnownBuiltin,
+    KnownAlias,
+    KnownFunction,
+    ExistingExecutablePath,
+    Missing,
+    NotExecutablePath,
+    PermissionDenied,
+    Dynamic,
+    Unknown,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CommandDecoration {
+    pub range: ByteRange,
+    pub state: CommandValidityState,
+    pub detail: Option<Arc<str>>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum CompletionSource {
     ShellCatalog,
@@ -286,6 +310,7 @@ pub struct CompletionBroker {
     sender: Sender<CompletionJob>,
     catalog: Arc<RwLock<ShellCatalog>>,
     path_cache: Arc<RwLock<Vec<String>>>,
+    environment_path_caches: Arc<RwLock<HashMap<String, Option<Vec<String>>>>>,
 }
 
 impl std::fmt::Debug for CompletionBroker {
@@ -335,6 +360,7 @@ impl CompletionBroker {
             sender,
             catalog,
             path_cache,
+            environment_path_caches: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -359,8 +385,191 @@ impl CompletionBroker {
     pub fn refresh_path_cache(&self) {
         spawn_path_cache_refresh(&self.path_cache);
     }
+
+    pub fn refresh_environment_path_cache(&self, digest: String, path: OsString) {
+        {
+            let mut caches = self.environment_path_caches.write();
+            if caches.contains_key(&digest) {
+                return;
+            }
+            if caches.len() >= MAX_ENVIRONMENT_PATH_CACHES {
+                tracing::warn!(
+                    digest,
+                    "workspace PATH catalog cache limit reached; command validity remains neutral"
+                );
+                return;
+            }
+            caches.insert(digest.clone(), None);
+        }
+        spawn_environment_path_cache_refresh(
+            Arc::clone(&self.environment_path_caches),
+            digest,
+            path,
+        );
+    }
+
+    #[must_use]
+    pub fn command_decorations(&self, snapshot: &EditorSnapshot) -> Vec<CommandDecoration> {
+        self.command_decorations_for_environment(snapshot, None)
+    }
+
+    #[must_use]
+    pub fn command_decorations_for_environment(
+        &self,
+        snapshot: &EditorSnapshot,
+        environment_digest: Option<&str>,
+    ) -> Vec<CommandDecoration> {
+        if snapshot.text.is_empty() || !snapshot.prompt_confirmed {
+            return Vec::new();
+        }
+        let catalog = self.catalog.read();
+        let aliases = catalog
+            .names_by_kind(ShellSymbolKind::Alias)
+            .collect::<HashSet<_>>();
+        let functions = catalog
+            .names_by_kind(ShellSymbolKind::Function)
+            .collect::<HashSet<_>>();
+        let builtins = catalog
+            .names_by_kind(ShellSymbolKind::Builtin)
+            .chain(static_builtins(snapshot.shell_family).iter().copied())
+            .collect::<HashSet<_>>();
+
+        let process_executables = self.path_cache.read();
+        let environment_caches = self.environment_path_caches.read();
+        let environment_catalog =
+            environment_digest.and_then(|digest| environment_caches.get(digest));
+        let (executables, catalog_loading): (&[String], bool) =
+            match (environment_digest, environment_catalog) {
+                (Some(_), Some(Some(values))) => (values.as_slice(), false),
+                (Some(_), Some(None) | None) => (&[], true),
+                (None, _) => (
+                    process_executables.as_slice(),
+                    process_executables.is_empty(),
+                ),
+            };
+
+        command_tokens(&snapshot.text)
+            .into_iter()
+            .filter_map(|token| {
+                let raw = snapshot.text.get(token.range.start..token.range.end)?;
+                if token.state == CommandTokenState::Dynamic {
+                    return Some(CommandDecoration {
+                        range: token.range,
+                        state: CommandValidityState::Dynamic,
+                        detail: Some(Arc::from(
+                            "Dynamic command; validity is resolved by the shell",
+                        )),
+                    });
+                }
+                let command = strip_command_quotes(raw);
+                if command.is_empty() {
+                    return None;
+                }
+                let executable_known = executables
+                    .binary_search_by(|candidate| candidate.as_str().cmp(command))
+                    .is_ok();
+                let (state, detail) = if command.contains('/') || command.starts_with('~') {
+                    (
+                        CommandValidityState::Unknown,
+                        Some(Arc::from(
+                            "Direct command path validation is pending filesystem validation",
+                        )),
+                    )
+                } else if aliases.contains(command) {
+                    (
+                        CommandValidityState::KnownAlias,
+                        Some(Arc::from("Shell alias")),
+                    )
+                } else if functions.contains(command) {
+                    (
+                        CommandValidityState::KnownFunction,
+                        Some(Arc::from("Shell function")),
+                    )
+                } else if builtins.contains(command) {
+                    (
+                        CommandValidityState::KnownBuiltin,
+                        Some(Arc::from("Shell builtin")),
+                    )
+                } else if executable_known {
+                    (
+                        CommandValidityState::KnownExecutable,
+                        Some(Arc::from("Executable from current PATH")),
+                    )
+                } else if snapshot.remote_context || catalog_loading {
+                    (
+                        CommandValidityState::Unknown,
+                        Some(Arc::from(if snapshot.remote_context {
+                            "Remote command catalog unavailable"
+                        } else {
+                            "Command catalog is still loading"
+                        })),
+                    )
+                } else {
+                    (
+                        CommandValidityState::Missing,
+                        Some(Arc::from("Command not found in the current environment")),
+                    )
+                };
+                Some(CommandDecoration {
+                    range: token.range,
+                    state,
+                    detail,
+                })
+            })
+            .collect()
+    }
 }
 
+fn strip_command_quotes(value: &str) -> &str {
+    value
+        .strip_prefix('\'')
+        .and_then(|value| value.strip_suffix('\''))
+        .or_else(|| {
+            value
+                .strip_prefix('"')
+                .and_then(|value| value.strip_suffix('"'))
+        })
+        .unwrap_or(value)
+}
+
+fn static_builtins(shell: ShellFamily) -> &'static [&'static str] {
+    match shell {
+        ShellFamily::Zsh => &[
+            "alias", "bg", "builtin", "cd", "command", "echo", "eval", "exec", "exit", "export",
+            "false", "fg", "jobs", "printf", "pwd", "read", "set", "source", "test", "true",
+            "typeset", "unalias", "unset", "wait", "whence",
+        ],
+        ShellFamily::Bash | ShellFamily::Unknown => &[
+            "alias", "bg", "bind", "builtin", "cd", "command", "declare", "echo", "eval", "exec",
+            "exit", "export", "false", "fg", "jobs", "printf", "pwd", "read", "set", "source",
+            "test", "true", "type", "unalias", "unset", "wait",
+        ],
+        ShellFamily::Fish => &[
+            "alias",
+            "bg",
+            "builtin",
+            "cd",
+            "command",
+            "echo",
+            "eval",
+            "exec",
+            "exit",
+            "fg",
+            "functions",
+            "jobs",
+            "printf",
+            "pwd",
+            "read",
+            "set",
+            "source",
+            "test",
+            "true",
+            "type",
+            "wait",
+        ],
+        ShellFamily::PowerShell => &[],
+    }
+}
 fn spawn_path_cache_refresh(path_cache: &Arc<RwLock<Vec<String>>>) {
     let path_cache = Arc::clone(path_cache);
     if let Err(error) = thread::Builder::new()
@@ -370,6 +579,25 @@ fn spawn_path_cache_refresh(path_cache: &Arc<RwLock<Vec<String>>>) {
         })
     {
         tracing::warn!(%error, "failed to spawn PATH catalog refresh");
+    }
+}
+
+fn spawn_environment_path_cache_refresh(
+    caches: Arc<RwLock<HashMap<String, Option<Vec<String>>>>>,
+    digest: String,
+    path: OsString,
+) {
+    let worker_caches = Arc::clone(&caches);
+    let worker_digest = digest.clone();
+    if let Err(error) = thread::Builder::new()
+        .name("nexus-workspace-path-catalog".to_owned())
+        .spawn(move || {
+            let values = read_path_executables_from(&path);
+            worker_caches.write().insert(worker_digest, Some(values));
+        })
+    {
+        caches.write().remove(&digest);
+        tracing::warn!(%error, "failed to spawn workspace PATH catalog refresh");
     }
 }
 
@@ -1148,11 +1376,15 @@ fn typed_directory_prefix(query: &str) -> &str {
 }
 
 fn read_path_executables() -> Vec<String> {
-    let mut values = HashSet::new();
     let Some(path) = env::var_os("PATH") else {
         return Vec::new();
     };
-    for directory in env::split_paths(&path) {
+    read_path_executables_from(&path)
+}
+
+fn read_path_executables_from(path: &OsString) -> Vec<String> {
+    let mut values = HashSet::new();
+    for directory in env::split_paths(path) {
         let Ok(entries) = std::fs::read_dir(directory) else {
             continue;
         };

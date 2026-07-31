@@ -348,6 +348,10 @@ impl SftpClient {
         Ok(())
     }
 
+    pub fn metadata(&mut self, path: &RemotePath) -> anyhow::Result<Option<RemoteMetadata>> {
+        self.lstat(path)
+    }
+
     fn lstat(&mut self, path: &RemotePath) -> anyhow::Result<Option<RemoteMetadata>> {
         let request_id = self.request_id();
         let mut payload = vec![SSH_FXP_LSTAT];
