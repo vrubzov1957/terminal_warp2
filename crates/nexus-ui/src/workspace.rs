@@ -9,6 +9,9 @@ use gpui_component::scroll::ScrollableElement;
 use gpui_component::spinner::Spinner;
 use nexus_domain::{AppConfig, SessionStatus, TabId};
 use nexus_history::HistoryClearScope;
+use nexus_project_workspace::{
+    ProjectWorkspaceDefinition, ProjectWorkspaceId, ProjectWorkspaceSummary,
+};
 use nexus_session::{IntegrationInstaller, IntegrationPlan};
 use nexus_ssh::{
     AuthPrompt, AuthPromptKind, ConnectionStatus, RemotePath, SshEvent, SshHost, SshHostDraft,
@@ -96,6 +99,7 @@ struct Tab {
     pane: Entity<PaneView>,
     pinned: bool,
     ssh_host_id: Option<SshHostId>,
+    project_workspace_id: Option<ProjectWorkspaceId>,
     color: TabColor,
 }
 
@@ -104,6 +108,15 @@ struct ClosedTab {
     title: String,
     pinned: bool,
     color: TabColor,
+}
+
+#[derive(Clone, Debug)]
+enum ProjectWorkspaceOpenOutcome {
+    Review(ProjectWorkspaceDefinition),
+    Ready {
+        definition: ProjectWorkspaceDefinition,
+        plan: nexus_project_workspace::WorkspaceSessionPlan,
+    },
 }
 
 pub struct WorkspaceView {
@@ -121,6 +134,12 @@ pub struct WorkspaceView {
     pending_integration_plan: Option<IntegrationPlan>,
     history_clear_pending: bool,
     close_confirmation: Option<usize>,
+    session_launcher_open: bool,
+    project_workspace_path: Entity<InputState>,
+    project_workspaces: Vec<ProjectWorkspaceSummary>,
+    pending_project_workspace: Option<ProjectWorkspaceDefinition>,
+    project_workspace_loading: bool,
+    project_workspace_notice: Option<String>,
     ssh_panel_open: bool,
     ssh_hosts: Vec<SshHost>,
     ssh_status: HashMap<SshHostId, ConnectionStatus>,
@@ -194,6 +213,11 @@ impl WorkspaceView {
                 .placeholder("Search settings")
                 .clean_on_escape()
         });
+        let project_workspace_path = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("/path/to/project")
+                .clean_on_escape()
+        });
         let ssh_filter = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Search hosts")
@@ -218,6 +242,7 @@ impl WorkspaceView {
                 pane,
                 pinned: false,
                 ssh_host_id: None,
+                project_workspace_id: None,
                 color: TabColor::Standard,
             }],
             active_tab: 0,
@@ -231,6 +256,12 @@ impl WorkspaceView {
             pending_integration_plan: None,
             history_clear_pending: false,
             close_confirmation: None,
+            session_launcher_open: false,
+            project_workspace_path,
+            project_workspaces: Vec::new(),
+            pending_project_workspace: None,
+            project_workspace_loading: false,
+            project_workspace_notice: None,
             ssh_panel_open: false,
             ssh_hosts: Vec::new(),
             ssh_status: HashMap::new(),
@@ -273,6 +304,7 @@ impl WorkspaceView {
             }
         });
         view._tasks.push(event_task);
+        view.refresh_project_workspaces(window, cx);
 
         if let Ok(hosts) = services.ssh.list_hosts() {
             let host_task = cx.spawn_in(window, async move |this, cx| {
@@ -308,6 +340,7 @@ impl WorkspaceView {
                 pane,
                 pinned,
                 ssh_host_id: None,
+                project_workspace_id: None,
                 color: TabColor::Standard,
             },
         );
@@ -315,6 +348,276 @@ impl WorkspaceView {
         self.tab_scroll.scroll_to_item(index);
         self.screen = WorkspaceScreen::Terminal;
         self.menu_open = false;
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    fn refresh_project_workspaces(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let service = self.services.project_workspaces.clone();
+        let (sender, receiver) = flume::bounded(1);
+        let spawn = std::thread::Builder::new()
+            .name("nexus-project-workspace-list".to_owned())
+            .spawn(move || {
+                let _ = sender.send(service.list_known().map_err(|error| error.to_string()));
+            });
+        if let Err(error) = spawn {
+            self.project_workspace_notice = Some(format!(
+                "Could not start project workspace registry reader: {error}"
+            ));
+            return;
+        }
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let result = receiver.recv_async().await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                match result {
+                    Ok(Ok(workspaces)) => this.project_workspaces = workspaces,
+                    Ok(Err(error)) => this.project_workspace_notice = Some(error),
+                    Err(_) => {
+                        this.project_workspace_notice = Some(
+                            "Project workspace registry reader stopped unexpectedly".to_owned(),
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self._tasks.push(task);
+    }
+
+    fn open_session_launcher_action(
+        &mut self,
+        _: &OpenSessionLauncher,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_launcher_open = true;
+        self.menu_open = false;
+        self.project_workspace_notice = None;
+        self.refresh_project_workspaces(window, cx);
+        self.project_workspace_path
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    fn close_session_launcher(&mut self, cx: &mut Context<Self>) {
+        self.session_launcher_open = false;
+        self.pending_project_workspace = None;
+        self.project_workspace_loading = false;
+        cx.notify();
+    }
+
+    fn request_project_workspace(
+        &mut self,
+        path: PathBuf,
+        create_if_missing: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.project_workspace_loading {
+            return;
+        }
+        self.project_workspace_loading = true;
+        self.project_workspace_notice = Some("Loading project workspace…".to_owned());
+        let service = self.services.project_workspaces.clone();
+        let app_config = self.config.clone();
+        let (sender, receiver) = flume::bounded(1);
+        let spawn = std::thread::Builder::new()
+            .name("nexus-project-workspace-open".to_owned())
+            .spawn(move || {
+                let result = (|| {
+                    let definition = match service.open_folder(&path) {
+                        Ok(definition) => definition,
+                        Err(error) if create_if_missing => service
+                            .create_minimal(&path, None)
+                            .map_err(|create_error| {
+                                anyhow::anyhow!(
+                                    "open failed ({error}); create failed ({create_error})"
+                                )
+                            })?,
+                        Err(error) => return Err(error),
+                    };
+                    if definition.requires_execution_trust() && !definition.trust.allows_execution()
+                    {
+                        Ok(ProjectWorkspaceOpenOutcome::Review(definition))
+                    } else {
+                        let plan = service.build_entry_session(&app_config, &definition)?;
+                        Ok(ProjectWorkspaceOpenOutcome::Ready { definition, plan })
+                    }
+                })()
+                .map_err(|error: anyhow::Error| error.to_string());
+                let _ = sender.send(result);
+            });
+        if let Err(error) = spawn {
+            self.project_workspace_loading = false;
+            self.project_workspace_notice =
+                Some(format!("Could not start project workspace loader: {error}"));
+            cx.notify();
+            return;
+        }
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let result = receiver.recv_async().await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.project_workspace_loading = false;
+                match result {
+                    Ok(Ok(ProjectWorkspaceOpenOutcome::Review(definition))) => {
+                        this.project_workspace_notice = Some(
+                            "Review executable workspace configuration before opening".to_owned(),
+                        );
+                        this.pending_project_workspace = Some(definition);
+                    }
+                    Ok(Ok(ProjectWorkspaceOpenOutcome::Ready { definition, plan })) => {
+                        this.create_project_workspace_tab(definition, plan, window, cx);
+                    }
+                    Ok(Err(error)) => this.project_workspace_notice = Some(error),
+                    Err(_) => {
+                        this.project_workspace_notice =
+                            Some("Project workspace loader stopped unexpectedly".to_owned());
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self._tasks.push(task);
+        cx.notify();
+    }
+
+    fn request_workspace_path(
+        &mut self,
+        create_if_missing: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let value = self
+            .project_workspace_path
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        if value.is_empty() {
+            self.project_workspace_notice = Some("Enter a project folder path".to_owned());
+            cx.notify();
+            return;
+        }
+        let expanded = if let Some(rest) = value.strip_prefix("~/") {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/"))
+                .join(rest)
+        } else {
+            PathBuf::from(value)
+        };
+        self.request_project_workspace(expanded, create_if_missing, window, cx);
+    }
+
+    fn resolve_pending_project_workspace(
+        &mut self,
+        trusted: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut definition) = self.pending_project_workspace.take() else {
+            return;
+        };
+        if self.project_workspace_loading {
+            self.pending_project_workspace = Some(definition);
+            return;
+        }
+        self.project_workspace_loading = true;
+        let service = self.services.project_workspaces.clone();
+        let app_config = self.config.clone();
+        let (sender, receiver) = flume::bounded(1);
+        let spawn = std::thread::Builder::new()
+            .name("nexus-project-workspace-trust".to_owned())
+            .spawn(move || {
+                let result = (|| {
+                    let plan = if trusted {
+                        service.trust(&mut definition)?;
+                        service.build_entry_session(&app_config, &definition)?
+                    } else {
+                        service.restrict(&mut definition)?;
+                        service.build_restricted_entry_session(&app_config, &definition)?
+                    };
+                    Ok(ProjectWorkspaceOpenOutcome::Ready { definition, plan })
+                })()
+                .map_err(|error: anyhow::Error| error.to_string());
+                let _ = sender.send(result);
+            });
+        if let Err(error) = spawn {
+            self.project_workspace_loading = false;
+            self.project_workspace_notice = Some(format!(
+                "Could not start workspace trust operation: {error}"
+            ));
+            cx.notify();
+            return;
+        }
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let result = receiver.recv_async().await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.project_workspace_loading = false;
+                match result {
+                    Ok(Ok(ProjectWorkspaceOpenOutcome::Ready { definition, plan })) => {
+                        this.create_project_workspace_tab(definition, plan, window, cx);
+                    }
+                    Ok(Ok(ProjectWorkspaceOpenOutcome::Review(definition))) => {
+                        this.pending_project_workspace = Some(definition);
+                    }
+                    Ok(Err(error)) => this.project_workspace_notice = Some(error),
+                    Err(_) => {
+                        this.project_workspace_notice =
+                            Some("Workspace trust operation stopped unexpectedly".to_owned());
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self._tasks.push(task);
+        cx.notify();
+    }
+
+    fn create_project_workspace_tab(
+        &mut self,
+        definition: ProjectWorkspaceDefinition,
+        plan: nexus_project_workspace::WorkspaceSessionPlan,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.project_workspace_id == Some(definition.id))
+        {
+            self.active_tab = index;
+            self.tab_scroll.scroll_to_item(index);
+            self.session_launcher_open = false;
+            self.pending_project_workspace = None;
+            self.focus_active(window, cx);
+            return;
+        }
+        let pane = cx.new(|cx| {
+            PaneView::new_workspace(
+                window,
+                cx,
+                self.config.clone(),
+                Arc::clone(&self.services),
+                plan,
+            )
+        });
+        self.tabs.push(Tab {
+            id: TabId::new(),
+            pane,
+            pinned: false,
+            ssh_host_id: None,
+            project_workspace_id: Some(definition.id),
+            color: TabColor::Standard,
+        });
+        self.active_tab = self.tabs.len().saturating_sub(1);
+        self.tab_scroll.scroll_to_item(self.active_tab);
+        self.screen = WorkspaceScreen::Terminal;
+        self.session_launcher_open = false;
+        self.pending_project_workspace = None;
+        self.project_workspace_notice =
+            Some(format!("Opened project workspace {}", definition.name));
+        self.refresh_project_workspaces(window, cx);
         self.focus_active(window, cx);
         cx.notify();
     }
@@ -341,6 +644,7 @@ impl WorkspaceView {
             pane,
             pinned: false,
             ssh_host_id: Some(host_id),
+            project_workspace_id: None,
             color: TabColor::Standard,
         });
         self.active_tab = self.tabs.len().saturating_sub(1);
@@ -395,6 +699,7 @@ impl WorkspaceView {
         };
         tab.pane = pane;
         tab.ssh_host_id = Some(host_id);
+        tab.project_workspace_id = None;
         self.active_tab = index;
         self.screen = WorkspaceScreen::Terminal;
         self.ssh_connecting = None;
@@ -2700,6 +3005,27 @@ impl WorkspaceView {
             })
             .child(
                 div()
+                    .id("session-launcher-button")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(48.0))
+                    .h_full()
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .text_size(px(10.0))
+                    .text_color(Palette::muted())
+                    .hover(|this| {
+                        this.bg(Palette::surface_raised())
+                            .text_color(Palette::foreground())
+                    })
+                    .child("⌘⇧N")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_session_launcher_action(&OpenSessionLauncher, window, cx);
+                    })),
+            )
+            .child(
+                div()
                     .id("new-tab-button")
                     .flex()
                     .items_center()
@@ -3391,6 +3717,328 @@ impl WorkspaceView {
             )
     }
 
+    fn render_session_launcher(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let workspaces = self.project_workspaces.clone();
+        let ssh_hosts = self.ssh_hosts.clone();
+        let loading = self.project_workspace_loading;
+        let notice = self.project_workspace_notice.clone();
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_start()
+            .justify_center()
+            .pt(px(76.0))
+            .bg(gpui::rgba(0x00000099))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.close_session_launcher(cx);
+                }),
+            )
+            .child(
+                div()
+                    .id("session-launcher-card")
+                    .w(px(620.0))
+                    .max_h(px(650.0))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(Palette::border())
+                    .bg(Palette::surface_raised())
+                    .p_4()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(16.0))
+                                    .text_color(Palette::foreground())
+                                    .child("Open session"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(Palette::muted())
+                                    .child("Projects and SSH hosts"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .mt_3()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(Palette::border())
+                            .bg(Palette::background())
+                            .px_2()
+                            .child(Input::new(&self.project_workspace_path).appearance(false)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .mt_2()
+                            .child(dialog_button(
+                                "open-project-workspace",
+                                "Open workspace",
+                                true,
+                                cx.listener(|this, _, window, cx| {
+                                    this.request_workspace_path(false, window, cx);
+                                }),
+                            ))
+                            .child(dialog_button(
+                                "create-project-workspace",
+                                "Create config and open",
+                                false,
+                                cx.listener(|this, _, window, cx| {
+                                    this.request_workspace_path(true, window, cx);
+                                }),
+                            ))
+                            .child(dialog_button(
+                                "cancel-session-launcher",
+                                "Cancel",
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.close_session_launcher(cx);
+                                }),
+                            )),
+                    )
+                    .when_some(notice, |this, notice| {
+                        this.child(
+                            div()
+                                .mt_2()
+                                .text_size(px(10.0))
+                                .text_color(if loading {
+                                    Palette::accent()
+                                } else {
+                                    Palette::muted()
+                                })
+                                .child(notice),
+                        )
+                    })
+                    .child(
+                        div()
+                            .mt_4()
+                            .text_size(px(10.0))
+                            .text_color(Palette::muted())
+                            .child("PROJECT WORKSPACES"),
+                    )
+                    .child(
+                        div()
+                            .id("known-project-workspaces-scroll")
+                            .mt_1()
+                            .max_h(px(220.0))
+                            .overflow_y_scroll()
+                            .children(workspaces.into_iter().enumerate().map(
+                                |(index, workspace)| {
+                                    let path = workspace.root.clone();
+                                    let trust = format!("{:?}", workspace.trust);
+                                    div()
+                                        .id(("known-project-workspace", index))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .px_2()
+                                        .py_2()
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .hover(|this| this.bg(Palette::surface()))
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.0))
+                                                        .text_color(Palette::foreground())
+                                                        .child(workspace.name),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(9.0))
+                                                        .text_color(Palette::muted())
+                                                        .child(
+                                                            workspace.root.display().to_string(),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(9.0))
+                                                .text_color(Palette::muted())
+                                                .child(trust),
+                                        )
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.request_project_workspace(
+                                                path.clone(),
+                                                false,
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .mt_3()
+                            .text_size(px(10.0))
+                            .text_color(Palette::muted())
+                            .child("SSH HOSTS"),
+                    )
+                    .child(
+                        div()
+                            .id("launcher-ssh-hosts-scroll")
+                            .mt_1()
+                            .max_h(px(160.0))
+                            .overflow_y_scroll()
+                            .children(ssh_hosts.into_iter().enumerate().map(|(index, host)| {
+                                let host_id = host.id;
+                                div()
+                                    .id(("launcher-ssh-host", index))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .px_2()
+                                    .py_2()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .hover(|this| this.bg(Palette::surface()))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(Palette::foreground())
+                                            .child(host.label.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(9.0))
+                                            .text_color(Palette::muted())
+                                            .child(host.display_address()),
+                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.session_launcher_open = false;
+                                        this.connect_ssh_host(host_id, window, cx);
+                                    }))
+                            })),
+                    ),
+            )
+    }
+
+    fn render_project_workspace_review(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let definition = self.pending_project_workspace.clone();
+        let loading = self.project_workspace_loading;
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::rgba(0x000000aa))
+            .when_some(definition, |this, definition| {
+                let startup = definition
+                    .startup
+                    .steps
+                    .iter()
+                    .map(|step| format!("• {}", step.command))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let environment_count = definition.environment.variables.len();
+                let session_count = definition.sessions.len();
+                this.child(
+                    div()
+                        .w(px(560.0))
+                        .max_h(px(660.0))
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(Palette::border())
+                        .bg(Palette::surface_raised())
+                        .p_5()
+                        .child(
+                            div()
+                                .text_size(px(16.0))
+                                .text_color(Palette::foreground())
+                                .child(format!("Trust project workspace ‘{}’?", definition.name)),
+                        )
+                        .child(
+                            div()
+                                .mt_2()
+                                .text_size(px(10.0))
+                                .text_color(Palette::muted())
+                                .child(definition.root.display().to_string()),
+                        )
+                        .child(
+                            div()
+                                .mt_3()
+                                .text_size(px(11.0))
+                                .text_color(Palette::foreground())
+                                .child(format!(
+                                    "Executable configuration: {environment_count} environment variables, {} startup steps, {session_count} session templates.",
+                                    definition.startup.steps.len()
+                                )),
+                        )
+                        .when(!startup.is_empty(), |this| {
+                            this.child(
+                                div()
+                                    .id("workspace-startup-steps-scroll")
+                                    .mt_2()
+                                    .max_h(px(220.0))
+                                    .overflow_y_scroll()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(Palette::border())
+                                    .bg(Palette::background())
+                                    .p_3()
+                                    .font_family("monospace")
+                                    .text_size(px(10.0))
+                                    .text_color(Palette::muted())
+                                    .child(startup),
+                            )
+                        })
+                        .child(
+                            div()
+                                .mt_3()
+                                .text_size(px(10.0))
+                                .text_color(Palette::muted())
+                                .child("Restricted mode opens a plain shell in the project root without workspace environment, secrets, startup commands, tasks, or SSH auto-connect."),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap_2()
+                                .mt_5()
+                                .child(dialog_button(
+                                    "cancel-workspace-review",
+                                    "Cancel",
+                                    false,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.pending_project_workspace = None;
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(dialog_button(
+                                    "open-workspace-restricted",
+                                    "Open restricted",
+                                    false,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.resolve_pending_project_workspace(false, window, cx);
+                                    }),
+                                ))
+                                .child(dialog_button(
+                                    "trust-open-workspace",
+                                    if loading { "Opening…" } else { "Trust and open" },
+                                    true,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.resolve_pending_project_workspace(true, window, cx);
+                                    }),
+                                )),
+                        ),
+                )
+            })
+    }
+
     fn render_close_confirmation(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let index = self.close_confirmation.unwrap_or(self.active_tab);
         div()
@@ -3470,6 +4118,7 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::previous_block))
             .on_action(cx.listener(Self::next_block))
             .on_action(cx.listener(Self::toggle_ssh_manager_action))
+            .on_action(cx.listener(Self::open_session_launcher_action))
             .on_action(cx.listener(Self::toggle_full_screen))
             .on_key_down(cx.listener(|this, _, window, cx| {
                 this.reconnect_active_ssh_if_needed(window, cx);
@@ -3543,6 +4192,13 @@ impl Render for WorkspaceView {
                 |this, menu| this.child(self.render_tab_color_submenu_overlay(menu, window, cx)),
             )
             .when(self.menu_open, |this| this.child(self.render_menu(cx)))
+            .when(
+                self.session_launcher_open && self.pending_project_workspace.is_none(),
+                |this| this.child(self.render_session_launcher(cx)),
+            )
+            .when(self.pending_project_workspace.is_some(), |this| {
+                this.child(self.render_project_workspace_review(cx))
+            })
             .when(self.close_confirmation.is_some(), |this| {
                 this.child(self.render_close_confirmation(cx))
             })

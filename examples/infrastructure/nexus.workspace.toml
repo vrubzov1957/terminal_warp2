@@ -1,0 +1,6 @@
+schema_version = 1
+workspace_id = "5c0d8f56-62b8-4e7c-9ec7-9af00eb52325"
+name = "Example Infrastructure"
+
+[paths]
+hosts = "hosts"

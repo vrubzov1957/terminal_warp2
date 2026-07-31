@@ -23,7 +23,7 @@ use uuid::Uuid;
 const WRITER_QUEUE_CAPACITY: usize = 1_024;
 const READ_QUEUE_CAPACITY: usize = 256;
 const DEFAULT_RESULT_LIMIT: usize = 100;
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -46,6 +46,9 @@ pub struct HistoryEntry {
     pub cwd: Option<PathBuf>,
     pub git_root: Option<PathBuf>,
     pub git_branch: Option<String>,
+    pub project_workspace_id: Option<String>,
+    pub session_template_id: Option<String>,
+    pub workspace_generation: Option<u64>,
     pub started_at: OffsetDateTime,
     pub duration_ms: Option<u64>,
     pub exit_code: Option<i32>,
@@ -67,6 +70,9 @@ pub struct HistoryRecordDraft {
     pub cwd: Option<PathBuf>,
     pub git_root: Option<PathBuf>,
     pub git_branch: Option<String>,
+    pub project_workspace_id: Option<String>,
+    pub session_template_id: Option<String>,
+    pub workspace_generation: Option<u64>,
     pub started_at: OffsetDateTime,
     pub incognito: bool,
 }
@@ -85,6 +91,7 @@ pub struct HistorySearchRequest {
     pub query: String,
     pub cwd: Option<PathBuf>,
     pub git_root: Option<PathBuf>,
+    pub project_workspace_id: Option<String>,
     pub limit: usize,
 }
 
@@ -95,6 +102,7 @@ impl Default for HistorySearchRequest {
             query: String::new(),
             cwd: None,
             git_root: None,
+            project_workspace_id: None,
             limit: DEFAULT_RESULT_LIMIT,
         }
     }
@@ -631,6 +639,9 @@ fn migrate(connection: &Connection) -> Result<(), HistoryError> {
              cwd TEXT,
              git_root TEXT,
              git_branch TEXT,
+             project_workspace_id TEXT,
+             session_template_id TEXT,
+             workspace_generation INTEGER,
              started_at_ms INTEGER NOT NULL,
              duration_ms INTEGER,
              exit_code INTEGER,
@@ -666,10 +677,44 @@ fn migrate(connection: &Connection) -> Result<(), HistoryError> {
              VALUES (new.id, new.command, new.normalized);
          END;",
     )?;
+    ensure_column(connection, "history_entry", "project_workspace_id", "TEXT")?;
+    ensure_column(connection, "history_entry", "session_template_id", "TEXT")?;
+    ensure_column(
+        connection,
+        "history_entry",
+        "workspace_generation",
+        "INTEGER",
+    )?;
+    connection.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_history_workspace_time
+             ON history_entry(project_workspace_id, last_seen_at_ms DESC);
+         CREATE INDEX IF NOT EXISTS idx_history_workspace_session
+             ON history_entry(project_workspace_id, session_template_id, last_seen_at_ms DESC);",
+    )?;
     connection.execute(
         "INSERT INTO schema_meta(key, value) VALUES('schema_version', ?1)
          ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         [SCHEMA_VERSION.to_string()],
+    )?;
+    Ok(())
+}
+
+fn ensure_column(
+    connection: &Connection,
+    table: &str,
+    column: &str,
+    declaration: &str,
+) -> Result<(), HistoryError> {
+    let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+    let columns = statement.query_map([], |row| row.get::<_, String>(1))?;
+    for existing in columns {
+        if existing? == column {
+            return Ok(());
+        }
+    }
+    connection.execute(
+        &format!("ALTER TABLE {table} ADD COLUMN {column} {declaration}"),
+        [],
     )?;
     Ok(())
 }
@@ -691,8 +736,10 @@ fn record_entry(
                      SET repeated_count = repeated_count + 1, last_seen_at_ms = ?1,
                          session_id = ?2, block_id = ?3, started_at_ms = ?4,
                          source = ?5, git_root = ?6, git_branch = ?7,
+                         project_workspace_id = ?8, session_template_id = ?9,
+                         workspace_generation = ?10,
                          duration_ms = NULL, exit_code = NULL, signal = NULL
-                     WHERE entry_uuid = ?8",
+                     WHERE entry_uuid = ?11",
                     params![
                         to_millis(now),
                         draft.session_id.to_string(),
@@ -704,6 +751,11 @@ fn record_entry(
                             .as_ref()
                             .map(|value| value.to_string_lossy().into_owned()),
                         draft.git_branch,
+                        draft.project_workspace_id,
+                        draft.session_template_id,
+                        draft
+                            .workspace_generation
+                            .and_then(|value| i64::try_from(value).ok()),
                         existing.to_string(),
                     ],
                 )?;
@@ -725,6 +777,9 @@ fn record_entry(
         cwd: draft.cwd.clone(),
         git_root: draft.git_root.clone(),
         git_branch: draft.git_branch.clone(),
+        project_workspace_id: draft.project_workspace_id.clone(),
+        session_template_id: draft.session_template_id.clone(),
+        workspace_generation: draft.workspace_generation,
         started_at: draft.started_at,
         duration_ms: None,
         exit_code: None,
@@ -748,10 +803,11 @@ fn insert_sqlite(connection: &Connection, entry: &HistoryEntry) -> Result<(), Hi
     connection.execute(
         "INSERT INTO history_entry(
              entry_uuid, command, normalized, shell_family, profile_id, session_id, block_id,
-             source, cwd, git_root, git_branch, started_at_ms, duration_ms, exit_code, signal,
+             source, cwd, git_root, git_branch, project_workspace_id, session_template_id,
+             workspace_generation, started_at_ms, duration_ms, exit_code, signal,
              repeated_count, first_seen_at_ms, last_seen_at_ms, privacy_class
          ) VALUES(
-             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19
+             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22
          )",
         params![
             entry.id.to_string(),
@@ -771,6 +827,9 @@ fn insert_sqlite(connection: &Connection, entry: &HistoryEntry) -> Result<(), Hi
                 .as_ref()
                 .map(|value| value.to_string_lossy().into_owned()),
             entry.git_branch,
+            entry.project_workspace_id,
+            entry.session_template_id,
+            entry.workspace_generation.and_then(|value| i64::try_from(value).ok()),
             to_millis(entry.started_at),
             entry
                 .duration_ms
@@ -887,19 +946,25 @@ fn search_sqlite(
         .git_root
         .as_ref()
         .map(|value| value.to_string_lossy().into_owned());
+    let project_workspace_id = request.project_workspace_id.clone();
     let limit = i64::try_from(request.limit).unwrap_or(500);
     let mut entries = Vec::new();
     if query.is_empty() {
         let mut statement = connection.prepare(
             "SELECT entry_uuid, command, normalized, shell_family, profile_id, session_id,
-                    block_id, source, cwd, git_root, git_branch, started_at_ms, duration_ms,
+                    block_id, source, cwd, git_root, git_branch, project_workspace_id,
+                    session_template_id, workspace_generation, started_at_ms, duration_ms,
                     exit_code, signal, repeated_count, first_seen_at_ms, last_seen_at_ms,
                     privacy_class
              FROM history_entry
              WHERE (?1 IS NULL OR cwd = ?1) AND (?2 IS NULL OR git_root = ?2)
-             ORDER BY last_seen_at_ms DESC LIMIT ?3",
+               AND (?3 IS NULL OR project_workspace_id = ?3)
+             ORDER BY last_seen_at_ms DESC LIMIT ?4",
         )?;
-        let rows = statement.query_map(params![cwd, git_root, limit], row_to_entry)?;
+        let rows = statement.query_map(
+            params![cwd, git_root, project_workspace_id, limit],
+            row_to_entry,
+        )?;
         for row in rows {
             entries.push(row?);
         }
@@ -908,15 +973,20 @@ fn search_sqlite(
         let mut statement = connection.prepare(
             "SELECT h.entry_uuid, h.command, h.normalized, h.shell_family, h.profile_id,
                     h.session_id, h.block_id, h.source, h.cwd, h.git_root, h.git_branch,
+                    h.project_workspace_id, h.session_template_id, h.workspace_generation,
                     h.started_at_ms, h.duration_ms, h.exit_code, h.signal, h.repeated_count,
                     h.first_seen_at_ms, h.last_seen_at_ms, h.privacy_class
              FROM history_fts f JOIN history_entry h ON h.id = f.rowid
              WHERE history_fts MATCH ?1
                AND (?2 IS NULL OR h.cwd = ?2)
                AND (?3 IS NULL OR h.git_root = ?3)
-             ORDER BY bm25(history_fts), h.last_seen_at_ms DESC LIMIT ?4",
+               AND (?4 IS NULL OR h.project_workspace_id = ?4)
+             ORDER BY bm25(history_fts), h.last_seen_at_ms DESC LIMIT ?5",
         )?;
-        let rows = statement.query_map(params![fts_query, cwd, git_root, limit], row_to_entry)?;
+        let rows = statement.query_map(
+            params![fts_query, cwd, git_root, project_workspace_id, limit],
+            row_to_entry,
+        )?;
         for row in rows {
             entries.push(row?);
         }
@@ -947,16 +1017,21 @@ fn row_to_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryEntry> {
         cwd: row.get::<_, Option<String>>(8)?.map(PathBuf::from),
         git_root: row.get::<_, Option<String>>(9)?.map(PathBuf::from),
         git_branch: row.get(10)?,
-        started_at: from_millis(row.get(11)?),
-        duration_ms: row
-            .get::<_, Option<i64>>(12)?
+        project_workspace_id: row.get(11)?,
+        session_template_id: row.get(12)?,
+        workspace_generation: row
+            .get::<_, Option<i64>>(13)?
             .and_then(|value| u64::try_from(value).ok()),
-        exit_code: row.get(13)?,
-        signal: row.get(14)?,
-        repeated_count: row.get::<_, i64>(15)?.try_into().unwrap_or(u32::MAX),
-        first_seen_at: from_millis(row.get(16)?),
-        last_seen_at: from_millis(row.get(17)?),
-        privacy_class: parse_privacy(row.get(18)?),
+        started_at: from_millis(row.get(14)?),
+        duration_ms: row
+            .get::<_, Option<i64>>(15)?
+            .and_then(|value| u64::try_from(value).ok()),
+        exit_code: row.get(16)?,
+        signal: row.get(17)?,
+        repeated_count: row.get::<_, i64>(18)?.try_into().unwrap_or(u32::MAX),
+        first_seen_at: from_millis(row.get(19)?),
+        last_seen_at: from_millis(row.get(20)?),
+        privacy_class: parse_privacy(row.get(21)?),
     })
 }
 
@@ -1027,6 +1102,8 @@ impl HotCache {
             entry.normalized_command == normalized
                 && entry.cwd.as_deref() == draft.cwd.as_deref()
                 && entry.profile_id == draft.profile_id
+                && entry.project_workspace_id == draft.project_workspace_id
+                && entry.session_template_id == draft.session_template_id
         })?;
         entry.repeated_count = entry.repeated_count.saturating_add(1);
         entry.last_seen_at = now;
@@ -1036,6 +1113,13 @@ impl HotCache {
         entry.source = draft.source;
         entry.git_root.clone_from(&draft.git_root);
         entry.git_branch.clone_from(&draft.git_branch);
+        entry
+            .project_workspace_id
+            .clone_from(&draft.project_workspace_id);
+        entry
+            .session_template_id
+            .clone_from(&draft.session_template_id);
+        entry.workspace_generation = draft.workspace_generation;
         entry.duration_ms = None;
         entry.exit_code = None;
         entry.signal = None;
@@ -1116,6 +1200,12 @@ impl HotCache {
                         .git_root
                         .as_ref()
                         .is_none_or(|root| entry.git_root.as_ref() == Some(root))
+                    && request
+                        .project_workspace_id
+                        .as_ref()
+                        .is_none_or(|workspace_id| {
+                            entry.project_workspace_id.as_ref() == Some(workspace_id)
+                        })
             })
             .take(request.limit)
             .collect()
@@ -1235,6 +1325,8 @@ fn estimate_entry_bytes(entry: &HistoryEntry) -> usize {
         + entry.normalized_command.len()
         + entry.shell_family.len()
         + entry.git_branch.as_ref().map_or(0, String::len)
+        + entry.project_workspace_id.as_ref().map_or(0, String::len)
+        + entry.session_template_id.as_ref().map_or(0, String::len)
         + entry.cwd.as_ref().map_or(0, |path| path.as_os_str().len())
         + entry
             .git_root
@@ -1261,6 +1353,7 @@ fn source_name(source: CommandSource) -> &'static str {
         CommandSource::Suggestion => "suggestion",
         CommandSource::Rerun => "rerun",
         CommandSource::Paste => "paste",
+        CommandSource::WorkspaceBootstrap => "workspace_bootstrap",
         CommandSource::Api => "api",
     }
 }
@@ -1273,6 +1366,7 @@ fn parse_source(value: &str) -> CommandSource {
         "suggestion" => CommandSource::Suggestion,
         "rerun" => CommandSource::Rerun,
         "paste" => CommandSource::Paste,
+        "workspace_bootstrap" => CommandSource::WorkspaceBootstrap,
         "api" => CommandSource::Api,
         _ => CommandSource::Typed,
     }
@@ -1321,6 +1415,9 @@ mod tests {
             cwd: Some(PathBuf::from("/tmp")),
             git_root: None,
             git_branch: None,
+            project_workspace_id: None,
+            session_template_id: None,
+            workspace_generation: None,
             started_at: OffsetDateTime::now_utc(),
             incognito: false,
         }
@@ -1359,6 +1456,49 @@ mod tests {
     }
 
     #[test]
+    fn workspace_scope_filters_and_prevents_cross_workspace_deduplication() {
+        let directory = tempdir().expect("tempdir");
+        let path = directory.path().join("history.sqlite3");
+        prepare_database(&path).expect("prepare");
+        let mut connection = open_writer(&path).expect("writer");
+        let cache = Arc::new(RwLock::new(HotCache::new(1_000, 1_000_000)));
+        let mut first = draft("cargo test");
+        first.project_workspace_id = Some("workspace-a".to_owned());
+        first.session_template_id = Some("shell".to_owned());
+        let mut second = draft("cargo test");
+        second.project_workspace_id = Some("workspace-b".to_owned());
+        second.session_template_id = Some("shell".to_owned());
+        record_entry(
+            Some(&mut connection),
+            &HistoryConfig::default(),
+            &first,
+            &cache,
+        )
+        .expect("first record");
+        record_entry(
+            Some(&mut connection),
+            &HistoryConfig::default(),
+            &second,
+            &cache,
+        )
+        .expect("second record");
+        assert_eq!(cache.read().entries.len(), 2);
+        let entries = search_sqlite(
+            &connection,
+            &HistorySearchRequest {
+                project_workspace_id: Some("workspace-a".to_owned()),
+                ..HistorySearchRequest::default()
+            },
+        )
+        .expect("workspace search");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].project_workspace_id.as_deref(),
+            Some("workspace-a")
+        );
+    }
+
+    #[test]
     fn cache_prefers_current_session() {
         let mut cache = HotCache::new(100, 1_000_000);
         let current = SessionId::new();
@@ -1379,6 +1519,9 @@ mod tests {
                 cwd: value.cwd,
                 git_root: None,
                 git_branch: None,
+                project_workspace_id: None,
+                session_template_id: None,
+                workspace_generation: None,
                 started_at: value.started_at,
                 duration_ms: None,
                 exit_code: Some(0),
@@ -1416,6 +1559,9 @@ mod tests {
             cwd: Some(PathBuf::from("/repo")),
             git_root: Some(PathBuf::from("/repo")),
             git_branch: Some("main".to_owned()),
+            project_workspace_id: None,
+            session_template_id: None,
+            workspace_generation: None,
             started_at: now,
             duration_ms: Some(1),
             exit_code: Some(0),
@@ -1436,6 +1582,9 @@ mod tests {
             cwd: Some(PathBuf::from("/repo")),
             git_root: Some(PathBuf::from("/repo")),
             git_branch: Some("feature".to_owned()),
+            project_workspace_id: None,
+            session_template_id: None,
+            workspace_generation: None,
             started_at: now,
             incognito: false,
         };

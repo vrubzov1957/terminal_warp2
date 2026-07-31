@@ -1,0 +1,63 @@
+schema_version = 1
+workspace_id = "4c78d2c8-083a-47e1-bf68-494aaad40923"
+name = "Example Backend"
+description = "Example file-backed Project Workspace"
+icon = "rust"
+
+[project]
+root = "."
+git_context = true
+
+[shell]
+profile = "default"
+integration_required_for_startup = true
+
+[history]
+default_scope = "workspace"
+record = true
+include_startup = false
+
+[restore]
+layout = "last"
+startup_after_clean_exit = "ask"
+startup_after_crash = "never"
+
+[environment]
+inherit = true
+missing_variable = "error"
+unset = ["AWS_SECRET_ACCESS_KEY"]
+
+[environment.variables]
+RUST_LOG = "debug"
+PATH = "${workspaceRoot}/.local/bin:${env:PATH}"
+
+[activation]
+direnv = "auto"
+mise = "auto"
+asdf = "auto"
+order = ["direnv", "mise", "asdf"]
+missing_tool = "warn"
+
+[startup]
+run = "on_new_context"
+failure_policy = "stop"
+visibility = "collapsed"
+step_timeout_seconds = 30
+
+[[startup.steps]]
+id = "check-toolchain"
+label = "Check Rust toolchain"
+kind = "shell"
+command = "rustc --version"
+timeout_seconds = 15
+failure = "continue"
+history = false
+
+[[sessions]]
+id = "shell"
+label = "Shell"
+kind = "local_shell"
+auto_open = true
+entry = true
+cwd = "."
+shell_profile = "default"

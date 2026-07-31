@@ -10,6 +10,7 @@ members = [
   "crates/nexus-history",
   "crates/nexus-intelligence",
   "crates/nexus-picker",
+  "crates/nexus-project-workspace",
   "crates/nexus-testkit",
 ]
 resolver = "2"

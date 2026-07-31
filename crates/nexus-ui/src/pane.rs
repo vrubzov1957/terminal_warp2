@@ -35,6 +35,9 @@ use nexus_intelligence::{
     ShellHistorySource, SyntaxKind, analyze_shell, quoter_for, token_at_cursor,
 };
 use nexus_picker::{OverlayKind, PickerItem, PickerState};
+use nexus_project_workspace::{
+    StartupFailurePolicy, WorkspacePaneContext, WorkspaceSessionPlan, WorkspaceStartupStep,
+};
 use nexus_session::{SessionCommand, SessionEvent, SessionHandle, SessionIo, SessionManager};
 use std::{
     collections::{HashMap, HashSet},
@@ -171,6 +174,40 @@ impl SessionBootstrapPhase {
     }
 }
 
+#[derive(Clone, Debug)]
+struct WorkspaceBootstrapRuntime {
+    steps: Vec<WorkspaceStartupStep>,
+    next_step: usize,
+    active_step: Option<usize>,
+    active_block: Option<BlockId>,
+    submitted_at: Option<Instant>,
+    completed_blocks: HashSet<BlockId>,
+    completed: bool,
+    failed: Option<String>,
+}
+
+impl WorkspaceBootstrapRuntime {
+    fn new(steps: Vec<WorkspaceStartupStep>) -> Option<Self> {
+        if steps.is_empty() {
+            return None;
+        }
+        Some(Self {
+            steps,
+            next_step: 0,
+            active_step: None,
+            active_block: None,
+            submitted_at: None,
+            completed_blocks: HashSet::new(),
+            completed: false,
+            failed: None,
+        })
+    }
+
+    fn is_running(&self) -> bool {
+        !self.completed && self.failed.is_none()
+    }
+}
+
 pub struct PaneView {
     config: AppConfig,
     services: Arc<AppServices>,
@@ -226,6 +263,8 @@ pub struct PaneView {
     session_runtime_attached_at: Option<Instant>,
     first_snapshot_received_at: Option<Instant>,
     user_command_submitted: bool,
+    workspace_context: Option<WorkspacePaneContext>,
+    workspace_bootstrap: Option<WorkspaceBootstrapRuntime>,
     _tasks: Vec<Task<()>>,
 }
 
@@ -254,7 +293,7 @@ impl PaneView {
         config: AppConfig,
         services: Arc<AppServices>,
     ) -> Self {
-        Self::new_with_command(window, cx, config, services, None)
+        Self::new_with_command(window, cx, config, services, None, None)
     }
 
     pub fn new_ssh(
@@ -264,7 +303,24 @@ impl PaneView {
         services: Arc<AppServices>,
         command: SessionCommand,
     ) -> Self {
-        Self::new_with_command(window, cx, config, services, Some(command))
+        Self::new_with_command(window, cx, config, services, Some(command), None)
+    }
+
+    pub fn new_workspace(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        config: AppConfig,
+        services: Arc<AppServices>,
+        plan: WorkspaceSessionPlan,
+    ) -> Self {
+        Self::new_with_command(
+            window,
+            cx,
+            config,
+            services,
+            Some(plan.command),
+            Some(plan.context),
+        )
     }
 
     fn new_with_command(
@@ -273,6 +329,7 @@ impl PaneView {
         config: AppConfig,
         services: Arc<AppServices>,
         session_command: Option<SessionCommand>,
+        workspace_context: Option<WorkspacePaneContext>,
     ) -> Self {
         let session_bootstrap_started_at = Instant::now();
         let session_start_cwd = session_command
@@ -299,6 +356,9 @@ impl PaneView {
                 .clean_on_escape()
         });
         let initial_session = SessionId::new();
+        let workspace_bootstrap = workspace_context
+            .as_ref()
+            .and_then(|context| WorkspaceBootstrapRuntime::new(context.startup.clone()));
         let mut view = Self {
             snapshot: ProjectionSnapshot::empty(nexus_domain::PaneId::new()),
             session_id: initial_session,
@@ -352,6 +412,8 @@ impl PaneView {
             session_runtime_attached_at: None,
             first_snapshot_received_at: None,
             user_command_submitted: false,
+            workspace_context,
+            workspace_bootstrap,
             _tasks: Vec::new(),
         };
 
@@ -435,6 +497,25 @@ impl PaneView {
         })
         .detach();
 
+        if view.workspace_bootstrap.is_some() {
+            let timeout_task = cx.spawn_in(window, async move |this, cx| {
+                loop {
+                    Timer::after(Duration::from_millis(250)).await;
+                    let keep_running = this
+                        .update_in(cx, |this, _, cx| {
+                            this.reconcile_workspace_bootstrap(cx);
+                            this.workspace_bootstrap
+                                .as_ref()
+                                .is_some_and(WorkspaceBootstrapRuntime::is_running)
+                        })
+                        .unwrap_or(false);
+                    if !keep_running {
+                        break;
+                    }
+                }
+            });
+            view._tasks.push(timeout_task);
+        }
         view.prefetch_shell_history(window, cx);
         view
     }
@@ -687,6 +768,7 @@ impl PaneView {
                         }
                         this.handle_clipboard_request(cx);
                         this.reconcile_history();
+                        this.reconcile_workspace_bootstrap(cx);
                         this.refresh_shell_catalog();
                         this.request_git_refresh(window, cx);
                         let new_mode = this.effective_mode();
@@ -752,8 +834,168 @@ impl PaneView {
         handle.request_snapshot();
     }
 
+    fn reconcile_workspace_bootstrap(&mut self, cx: &mut Context<Self>) {
+        let interaction_mode = self.effective_mode();
+        let can_submit = matches!(self.session_bootstrap_phase, SessionBootstrapPhase::Ready)
+            && matches!(interaction_mode, InteractionMode::NativePrompt);
+        let Some(runtime) = self.workspace_bootstrap.as_mut() else {
+            return;
+        };
+        if !runtime.is_running() {
+            return;
+        }
+        if matches!(self.session_bootstrap_phase, SessionBootstrapPhase::Failed) {
+            runtime.failed =
+                Some("Workspace startup was not run because the shell session failed".to_owned());
+            self.status_message = runtime.failed.clone();
+            cx.notify();
+            return;
+        }
+        if matches!(self.session_bootstrap_phase, SessionBootstrapPhase::Ready)
+            && matches!(interaction_mode, InteractionMode::ClassicTerminalFallback)
+        {
+            runtime.failed = Some(
+                "Workspace startup is pending because verified shell integration is unavailable; run the steps manually or enable integration"
+                    .to_owned(),
+            );
+            self.status_message = runtime.failed.clone();
+            cx.notify();
+            return;
+        }
+
+        if let Some(active_index) = runtime.active_step {
+            if runtime.active_block.is_none() {
+                runtime.active_block = self
+                    .snapshot
+                    .blocks
+                    .iter()
+                    .rev()
+                    .find(|block| {
+                        block.source == CommandSource::WorkspaceBootstrap
+                            && !runtime.completed_blocks.contains(&block.id)
+                    })
+                    .map(|block| block.id);
+            }
+            if let Some(block_id) = runtime.active_block
+                && let Some(block) = self
+                    .snapshot
+                    .blocks
+                    .iter()
+                    .find(|block| block.id == block_id)
+            {
+                if block.is_running() {
+                    if let Some(submitted_at) = runtime.submitted_at
+                        && let Some(step) = runtime.steps.get(active_index)
+                        && submitted_at.elapsed() >= step.timeout
+                    {
+                        if let Some(session) = &self.session {
+                            let _ = session.interrupt();
+                        }
+                        runtime.failed = Some(format!(
+                            "Workspace startup step '{}' timed out after {} seconds",
+                            step.label,
+                            step.timeout.as_secs()
+                        ));
+                        self.status_message = runtime.failed.clone();
+                    }
+                    return;
+                }
+
+                runtime.completed_blocks.insert(block_id);
+                let step = runtime.steps.get(active_index).cloned();
+                runtime.active_step = None;
+                runtime.active_block = None;
+                runtime.submitted_at = None;
+                let succeeded = block.exit_code.unwrap_or(1) == 0;
+                if !succeeded {
+                    let Some(step) = step else {
+                        runtime.failed =
+                            Some("Workspace startup state became inconsistent".to_owned());
+                        self.status_message = runtime.failed.clone();
+                        return;
+                    };
+                    match step.failure {
+                        StartupFailurePolicy::Continue => {
+                            self.status_message = Some(format!(
+                                "Workspace startup step '{}' failed; continuing by policy",
+                                step.label
+                            ));
+                        }
+                        StartupFailurePolicy::Stop | StartupFailurePolicy::Ask => {
+                            runtime.failed = Some(format!(
+                                "Workspace startup stopped after '{}' (exit {})",
+                                step.label,
+                                block.exit_code.unwrap_or(-1)
+                            ));
+                            self.status_message = runtime.failed.clone();
+                            return;
+                        }
+                    }
+                }
+                runtime.next_step = active_index.saturating_add(1);
+            }
+        }
+
+        if runtime.active_step.is_some() {
+            return;
+        }
+        if runtime.next_step >= runtime.steps.len() {
+            runtime.completed = true;
+            self.status_message = Some("Workspace is ready".to_owned());
+            cx.notify();
+            return;
+        }
+        if !can_submit {
+            return;
+        }
+        let Some(session) = &self.session else {
+            return;
+        };
+        let index = runtime.next_step;
+        let Some(step) = runtime.steps.get(index) else {
+            runtime.failed = Some("Workspace startup plan is invalid".to_owned());
+            self.status_message = runtime.failed.clone();
+            return;
+        };
+        match session
+            .queue_submit_with_source(step.command.clone(), CommandSource::WorkspaceBootstrap)
+        {
+            Ok(()) => {
+                runtime.active_step = Some(index);
+                runtime.submitted_at = Some(Instant::now());
+                self.status_message = Some(format!("Workspace startup: {}", step.label));
+                self.pending_scroll_to_tail = true;
+            }
+            Err(error) => {
+                runtime.failed = Some(format!(
+                    "Could not submit workspace startup step '{}': {error}",
+                    step.label
+                ));
+                self.status_message = runtime.failed.clone();
+            }
+        }
+        cx.notify();
+    }
+
+    #[must_use]
+    pub fn project_workspace_id(&self) -> Option<nexus_project_workspace::ProjectWorkspaceId> {
+        self.workspace_context
+            .as_ref()
+            .map(|context| context.workspace_id)
+    }
+
+    #[must_use]
+    pub fn project_workspace_root(&self) -> Option<&Path> {
+        self.workspace_context
+            .as_ref()
+            .map(|context| context.workspace_root.as_path())
+    }
+
     #[must_use]
     pub fn title(&self) -> String {
+        if let Some(context) = &self.workspace_context {
+            return context.workspace_name.clone();
+        }
         self.snapshot
             .title
             .clone()
@@ -1002,6 +1244,18 @@ impl PaneView {
         if self.session_bootstrap_phase.is_pending() {
             self.status_message =
                 Some("Shell is still starting; the draft was preserved".to_owned());
+            cx.notify();
+            return;
+        }
+        if self
+            .workspace_bootstrap
+            .as_ref()
+            .is_some_and(WorkspaceBootstrapRuntime::is_running)
+        {
+            self.status_message = Some(
+                "Workspace bootstrap is running; cancel or wait before submitting commands"
+                    .to_owned(),
+            );
             cx.notify();
             return;
         }
@@ -1296,6 +1550,22 @@ impl PaneView {
             return;
         }
         for block in &self.snapshot.blocks {
+            let startup_history_allowed = self
+                .workspace_context
+                .as_ref()
+                .is_some_and(|context| context.include_startup_history);
+            if block.source == CommandSource::WorkspaceBootstrap && !startup_history_allowed {
+                self.history_recorded.insert(block.id);
+                self.history_completed.insert(block.id);
+                continue;
+            }
+            if self
+                .workspace_context
+                .as_ref()
+                .is_some_and(|context| !context.history_record)
+            {
+                continue;
+            }
             if self.history_recorded.insert(block.id) {
                 let draft = HistoryRecordDraft {
                     command: block.command.clone(),
@@ -1311,6 +1581,18 @@ impl PaneView {
                         .git_context
                         .display_branch()
                         .map(ToOwned::to_owned),
+                    project_workspace_id: self
+                        .workspace_context
+                        .as_ref()
+                        .map(|context| context.workspace_id.to_string()),
+                    session_template_id: self
+                        .workspace_context
+                        .as_ref()
+                        .map(|context| context.session_template_id.clone()),
+                    workspace_generation: self
+                        .workspace_context
+                        .as_ref()
+                        .map(|context| context.workspace_generation),
                     started_at: block.started_at.unwrap_or(block.created_at),
                     incognito: self.history_incognito,
                 };
@@ -1707,6 +1989,10 @@ impl PaneView {
                 .repository_filter
                 .then(|| self.controller.git_context.repository_root.clone())
                 .flatten(),
+            project_workspace_id: self
+                .workspace_context
+                .as_ref()
+                .map(|context| context.workspace_id.to_string()),
             limit: 420,
         };
         let native_receiver = self.services.history.search(request);

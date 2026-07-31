@@ -19,6 +19,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
+    time::Duration,
 };
 
 const COMMAND_QUEUE_CAPACITY: usize = 64;
@@ -259,7 +260,7 @@ fn run_worker(
         Ok(store) => Some(store),
         Err(error) => {
             let _ = event_tx.try_send(SshEvent::Warning(format!(
-                "SSH host database is unavailable: {error}"
+                "SSH host workspace is unavailable: {error}"
             )));
             None
         }
@@ -278,25 +279,50 @@ fn run_worker(
         None
     };
 
-    while let Ok(command) = command_rx.recv() {
+    loop {
+        let command = match command_rx.recv_timeout(Duration::from_millis(750)) {
+            Ok(command) => command,
+            Err(flume::RecvTimeoutError::Timeout) => {
+                if let Some(store) = store.as_mut() {
+                    match store.refresh_if_changed() {
+                        Ok(Some(hosts)) => {
+                            let _ = event_tx.try_send(SshEvent::HostsChanged(hosts));
+                            emit_store_diagnostics(store, &event_tx);
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            let _ = event_tx.try_send(SshEvent::Warning(format!(
+                                "SSH host workspace refresh failed: {error}"
+                            )));
+                        }
+                    }
+                }
+                continue;
+            }
+            Err(flume::RecvTimeoutError::Disconnected) => break,
+        };
         match command {
             ServiceCommand::ListHosts(reply) => {
                 let result = store
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("SSH host database is unavailable"))
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("SSH host workspace is unavailable"))
                     .and_then(HostStore::list_hosts);
+                if let Some(store) = store.as_mut() {
+                    emit_store_diagnostics(store, &event_tx);
+                }
                 let _ = reply.send(result);
             }
             ServiceCommand::SaveHost(draft, reply) => {
                 let result = store
                     .as_mut()
-                    .ok_or_else(|| anyhow::anyhow!("SSH host database is unavailable"))
+                    .ok_or_else(|| anyhow::anyhow!("SSH host workspace is unavailable"))
                     .and_then(|store| store.upsert(draft));
                 if result.is_ok()
-                    && let Some(store) = store.as_ref()
+                    && let Some(store) = store.as_mut()
                     && let Ok(hosts) = store.list_hosts()
                 {
                     let _ = event_tx.try_send(SshEvent::HostsChanged(hosts));
+                    emit_store_diagnostics(store, &event_tx);
                 }
                 let _ = reply.send(result);
             }
@@ -306,8 +332,15 @@ fn run_worker(
                 }
                 let result = store
                     .as_mut()
-                    .ok_or_else(|| anyhow::anyhow!("SSH host database is unavailable"))
+                    .ok_or_else(|| anyhow::anyhow!("SSH host workspace is unavailable"))
                     .and_then(|store| store.delete(id));
+                if result.as_ref().is_ok_and(|deleted| *deleted)
+                    && let Some(store) = store.as_mut()
+                    && let Ok(hosts) = store.list_hosts()
+                {
+                    let _ = event_tx.try_send(SshEvent::HostsChanged(hosts));
+                    emit_store_diagnostics(store, &event_tx);
+                }
                 let _ = reply.send(result);
             }
             ServiceCommand::ImportSshConfig(path, reply) => {
@@ -315,10 +348,11 @@ fn run_worker(
                     let aliases = crate::config_import::discover_aliases(&path)?;
                     let store = store
                         .as_mut()
-                        .ok_or_else(|| anyhow::anyhow!("SSH host database is unavailable"))?;
+                        .ok_or_else(|| anyhow::anyhow!("SSH host workspace is unavailable"))?;
                     let imported = store.import_aliases(&aliases)?;
                     let hosts = store.list_hosts()?;
                     let _ = event_tx.try_send(SshEvent::HostsChanged(hosts));
+                    emit_store_diagnostics(store, &event_tx);
                     Ok(imported)
                 })();
                 let _ = reply.send(result);
@@ -326,8 +360,8 @@ fn run_worker(
             ServiceCommand::OpenTerminal(id, reply) => {
                 let result: anyhow::Result<SshTerminalSpec> = (|| {
                     let host = store
-                        .as_ref()
-                        .ok_or_else(|| anyhow::anyhow!("SSH host database is unavailable"))?
+                        .as_mut()
+                        .ok_or_else(|| anyhow::anyhow!("SSH host workspace is unavailable"))?
                         .get_host(id)?
                         .ok_or_else(|| anyhow::anyhow!("SSH host was not found"))?;
                     let connection = broker
@@ -535,6 +569,14 @@ fn transfer_snapshot(request: &TransferRequest, state: TransferState) -> Transfe
         eta: None,
         attempts: 1,
         error: None,
+    }
+}
+
+fn emit_store_diagnostics(store: &mut HostStore, event_tx: &flume::Sender<SshEvent>) {
+    for diagnostic in store.take_diagnostics() {
+        let _ = event_tx.try_send(SshEvent::Warning(format!(
+            "Ignored invalid SSH host file: {diagnostic}"
+        )));
     }
 }
 

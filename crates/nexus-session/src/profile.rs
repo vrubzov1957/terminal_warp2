@@ -10,6 +10,7 @@ pub struct SessionCommand {
     pub args: Vec<OsString>,
     pub cwd: PathBuf,
     pub environment: Vec<(OsString, OsString)>,
+    pub environment_remove: Vec<OsString>,
     pub pane_kind: PaneKind,
     pub integration_timeout: Duration,
     bootstrap_guard: Option<Arc<TempDir>>,
@@ -30,6 +31,7 @@ impl SessionCommand {
             args: args.into_iter().collect(),
             cwd: cwd.into(),
             environment: Vec::new(),
+            environment_remove: Vec::new(),
             pane_kind,
             integration_timeout: Duration::from_millis(1_500),
             bootstrap_guard: None,
@@ -42,6 +44,12 @@ impl SessionCommand {
         environment: impl IntoIterator<Item = (OsString, OsString)>,
     ) -> Self {
         self.environment.extend(environment);
+        self
+    }
+
+    #[must_use]
+    pub fn with_environment_remove(mut self, names: impl IntoIterator<Item = OsString>) -> Self {
+        self.environment_remove.extend(names);
         self
     }
 
@@ -81,6 +89,9 @@ impl SessionCommand {
         let mut command = CommandBuilder::new(&self.executable);
         command.args(&self.args);
         command.cwd(&self.cwd);
+        for key in &self.environment_remove {
+            command.env_remove(key);
+        }
         for (key, value) in &self.environment {
             command.env(key, value);
         }
@@ -98,11 +109,7 @@ pub struct ShellProfile {
 }
 
 impl ShellProfile {
-    pub fn resolve(
-        config: &ShellConfig,
-        session_id: SessionId,
-        term: &str,
-    ) -> anyhow::Result<Self> {
+    pub fn resolve(config: &ShellConfig) -> anyhow::Result<Self> {
         let executable = config
             .executable
             .clone()
@@ -129,19 +136,9 @@ impl ShellProfile {
             .or_else(|| env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("/"));
         let mut environment = vec![
-            (OsString::from("TERM"), OsString::from(term)),
-            (OsString::from("COLORTERM"), OsString::from("truecolor")),
-            (
-                OsString::from("TERM_PROGRAM"),
-                OsString::from("NexusTerminal"),
-            ),
             (
                 OsString::from("TERM_PROGRAM_VERSION"),
                 OsString::from(env!("CARGO_PKG_VERSION")),
-            ),
-            (
-                OsString::from("NEXUS_SESSION_ID"),
-                OsString::from(session_id.to_string()),
             ),
             (OsString::from("NEXUS_TERMINAL"), OsString::from("1")),
             (
@@ -162,11 +159,26 @@ impl ShellProfile {
                 args,
                 cwd,
                 environment,
+                environment_remove: Vec::new(),
                 pane_kind: PaneKind::LocalShell,
                 integration_timeout: Duration::from_millis(config.integration_timeout_ms),
                 bootstrap_guard: bootstrap.guard,
             },
         })
+    }
+
+    pub fn local_workspace(
+        config: &ShellConfig,
+        cwd: PathBuf,
+        environment: impl IntoIterator<Item = (OsString, OsString)>,
+        environment_remove: impl IntoIterator<Item = OsString>,
+    ) -> anyhow::Result<SessionCommand> {
+        let mut command = Self::resolve(config)?.into_command();
+        command.cwd = cwd;
+        command.environment.extend(environment);
+        command.environment_remove.extend(environment_remove);
+        command.pane_kind = PaneKind::LocalShell;
+        Ok(command)
     }
 
     #[must_use]

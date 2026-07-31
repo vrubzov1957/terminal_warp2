@@ -4,6 +4,7 @@ use nexus_history::HistoryService;
 use nexus_intelligence::{
     FileScanner, GitContextService, PathIntelligenceService, ShellHistoryService,
 };
+use nexus_project_workspace::ProjectWorkspaceService;
 use nexus_ssh::SshService;
 
 #[derive(Clone, Debug)]
@@ -15,6 +16,7 @@ pub struct AppServices {
     pub shell_history: ShellHistoryService,
     pub completion: CompletionBroker,
     pub ssh: SshService,
+    pub project_workspaces: ProjectWorkspaceService,
 }
 
 impl AppServices {
@@ -27,6 +29,7 @@ impl AppServices {
         let shell_history = ShellHistoryService::default();
         let completion = CompletionBroker::new(history.clone(), filesystem.clone(), git.clone());
         let ssh = SshService::open(config.ssh.clone());
+        let project_workspaces = ProjectWorkspaceService::open_default();
         Self {
             history,
             filesystem,
@@ -35,6 +38,7 @@ impl AppServices {
             shell_history,
             completion,
             ssh,
+            project_workspaces,
         }
     }
 }

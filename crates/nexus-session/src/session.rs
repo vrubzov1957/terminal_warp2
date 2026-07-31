@@ -244,9 +244,10 @@ impl SessionManager {
     pub fn spawn(config: &AppConfig) -> Result<SessionIo, SessionSpawnError> {
         let started_at = Instant::now();
         let session_id = SessionId::new();
-        let profile = ShellProfile::resolve(&config.shell, session_id, &config.terminal.term)
+        let mut profile = ShellProfile::resolve(&config.shell)
             .map_err(SessionSpawnError::ResolveProfile)?
             .into_command();
+        profile.bind_runtime(session_id, &config.terminal.term);
         tracing::debug!(
             %session_id,
             elapsed_ms = started_at.elapsed().as_millis(),

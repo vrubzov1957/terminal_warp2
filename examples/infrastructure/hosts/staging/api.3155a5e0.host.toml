@@ -1,0 +1,17 @@
+schema_version = 1
+id = "3155a5e0-bf45-42a0-9847-6408d266f2ab"
+label = "Staging API"
+hostname = "staging-api.example.net"
+port = 22
+username = "deploy"
+tags = ["staging", "api"]
+favorite = true
+auth_mode = "agent"
+proxy_jump = "corp-bastion"
+initial_remote_path = "/srv/api"
+remote_shell = "bash"
+remote_mode = "classic"
+host_key_policy = "ask"
+color = "teal"
+created_at = "2026-07-31T00:00:00Z"
+updated_at = "2026-07-31T00:00:00Z"

@@ -103,3 +103,13 @@ Local-shell bootstrap no longer treats transient alternate-screen startup state 
 The tab color submenu is now a separate top-level overlay with its own pointer hitbox above the dismiss layer. Selection is committed on mouse-down to the stable `TabId` model, and reopening the menu reads that model for the current swatch, tint and checkmark. Tab color remains process-local and is not persisted across application restart.
 
 The candidate still requires Cargo formatting/check/Clippy/tests and live macOS GPUI/PTY validation before promotion to `current`.
+
+## Iteration 17 Infra-as-Files and Project Workspace foundation
+
+The current candidate introduces the first production-shaped slice of the fourth and fifth specification layers. SSH host definitions now live in a user-owned Infrastructure Workspace as individual TOML files. The legacy SQLite database is read only for one-time migration; usage timestamps and migration state remain runtime data. Credential references are stored in a device-local binding file outside the Infrastructure Workspace, so shared/synchronized host files contain no keychain reference. External host-file changes are detected by a bounded polling fingerprint and flow through the existing SSH event model.
+
+Project Workspaces now have a dedicated domain/service crate. `<project>/.nexus/workspace.toml` is the source of truth, carries a stable UUID and is indexed by a rebuildable local SQLite registry. New local sessions receive immutable resolved environment snapshots with bounded placeholder expansion and explicit unsets. Executable configuration is guarded by a local execution digest: trusted mode applies workspace environment/startup, while restricted mode opens a plain shell at the project root. Startup waits for a verified native prompt and enters the ordinary submitted-command/block lifecycle; hidden `eval` and synthetic character input are not used.
+
+History records and Ctrl+R requests carry the stable project workspace ID and session-template ID. Bootstrap commands are excluded unless the workspace explicitly opts in. `Cmd+Shift+N` opens a unified launcher containing known Project Workspaces and SSH hosts.
+
+This is not the complete scope of the fourth and fifth specifications. Fleet execution, snippets/runbooks, Remote Edit, full Infrastructure Workspace schemas/indexing/trust, device-local project secret resolution, event-driven Project Workspace reload, two-level Workspace Strip/session navigation, task/SSH template activation, complete restore and macOS runtime acceptance remain open. Cargo formatting/check/Clippy/tests and live GPUI/PTY validation could not be executed in the assembly environment because no Rust toolchain or AppKit runtime is installed.

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.17 — file-backed SSH inventory and Project Workspace foundation (2026-07-31)
+
+- Replaced SQLite-owned SSH host definitions with one `*.host.toml` file per host under a user-owned Infrastructure Workspace; runtime SQLite now retains usage/migration metadata only.
+- Added atomic file writes, recursive folder discovery, merge-conflict/path-traversal rejection, bounded external-edit refresh and one-time non-destructive migration from the legacy host database.
+- Moved SSH credential references into device-local workspace bindings so synchronized host files contain no credential or keychain reference.
+- Added the `nexus-project-workspace` crate with `.nexus/workspace.toml`, stable IDs, a rebuildable local registry, execution-digest trust, bounded environment expansion/unset semantics and passive direnv/mise/asdf detection.
+- Added trusted and restricted workspace session planning; executable startup waits for a verified prompt and uses the normal submitted-command/block lifecycle instead of hidden `eval` or synthetic key input.
+- Scoped history records and Ctrl+R searches by stable project workspace ID, excluding bootstrap commands by default.
+- Added a unified `Cmd+Shift+N` launcher for registered Project Workspaces and SSH hosts, plus source examples and regression tests for workspace trust, environment isolation, credential locality and history scoping.
+
 ## 0.3.16 — crash-safe transcript selection, stable local bootstrap and actionable tab colors (2026-07-31)
 
 - Reproduced the cross-block selection crash from `backtrace15.txt` and replaced the eager disjoint-range subtraction with an explicit checked intersection before converting global transcript offsets to line-local offsets.

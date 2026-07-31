@@ -14,6 +14,7 @@ pub enum CommandSource {
     Suggestion,
     Rerun,
     Paste,
+    WorkspaceBootstrap,
     Api,
 }
 

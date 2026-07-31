@@ -202,6 +202,60 @@ def terminal_core_contract() -> None:
     if "extracts only presentation-safe semantic metadata" not in projection_docs:
         fail("terminal-core contract: semantic projection boundary is no longer documented")
 
+
+def iteration_17_contracts() -> None:
+    """Guard the file-backed infrastructure and project-workspace boundaries."""
+    try:
+        root_manifest = tomllib.loads((ROOT / "Cargo.toml").read_text())
+        ssh_manifest = tomllib.loads((ROOT / "crates/nexus-ssh/Cargo.toml").read_text())
+        ui_manifest = tomllib.loads((ROOT / "crates/nexus-ui/Cargo.toml").read_text())
+    except Exception as error:  # noqa: BLE001
+        fail(f"iteration-17 contract could not parse manifests: {error}")
+        return
+
+    members = set(root_manifest.get("workspace", {}).get("members", []))
+    if "crates/nexus-project-workspace" not in members:
+        fail("iteration-17 contract: project workspace crate is missing from the Cargo workspace")
+
+    project_dependency = ui_manifest.get("dependencies", {}).get("nexus-project-workspace")
+    if not (isinstance(project_dependency, dict) and project_dependency.get("path") == "../nexus-project-workspace"):
+        fail("iteration-17 contract: nexus-ui must use the local project-workspace crate")
+
+    ssh_toml = ssh_manifest.get("dependencies", {}).get("toml")
+    if not (isinstance(ssh_toml, dict) and ssh_toml.get("workspace") is True):
+        fail("iteration-17 contract: file-backed SSH storage must depend on workspace TOML")
+
+    store = (ROOT / "crates/nexus-ssh/src/store.rs").read_text(errors="replace")
+    host_file = store.split("struct HostFile", 1)[-1].split("impl HostFile", 1)[0]
+    if "keychain_ref" in host_file:
+        fail("iteration-17 contract: HostFile must not serialize keychain references")
+    for marker in ("nexus.workspace.toml", ".host.toml", "atomic_write_toml", "workspace-bindings"):
+        if marker not in store:
+            fail(f"iteration-17 contract: SSH file store lost required marker {marker!r}")
+
+    workspace_service = (ROOT / "crates/nexus-project-workspace/src/service.rs").read_text(errors="replace")
+    workspace_env = (ROOT / "crates/nexus-project-workspace/src/environment.rs").read_text(errors="replace")
+    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(errors="replace")
+    history = (ROOT / "crates/nexus-history/src/lib.rs").read_text(errors="replace")
+    profile = (ROOT / "crates/nexus-session/src/profile.rs").read_text(errors="replace")
+
+    for marker in (".nexus/workspace.toml", "WorkspaceTrustState", "build_restricted_entry_session"):
+        if marker not in workspace_service:
+            fail(f"iteration-17 contract: project workspace service lost required marker {marker!r}")
+    if "NEXUS_WORKSPACE_INIT_CMD" in workspace_service or "Command::new(\"eval\")" in workspace_service:
+        fail("iteration-17 contract: project bootstrap must not use hidden environment eval")
+    for marker in ("${workspaceRoot}", "${env:", "cycle detected", "secret binding"):
+        if marker not in workspace_env:
+            fail(f"iteration-17 contract: safe environment resolver lost required marker {marker!r}")
+    for marker in ("CommandSource::WorkspaceBootstrap", "queue_submit_with_source"):
+        if marker not in pane:
+            fail(f"iteration-17 contract: workspace startup lost normal block submission marker {marker!r}")
+    for marker in ("project_workspace_id", "session_template_id", "workspace_generation"):
+        if marker not in history:
+            fail(f"iteration-17 contract: history schema lost workspace field {marker!r}")
+    if "environment_remove" not in profile or "env_remove" not in profile:
+        fail("iteration-17 contract: session environment unsets are not wired to the process builder")
+
 def required_assets() -> None:
     required = [
         "assets/icons/NexusTerminal.icns",
@@ -238,6 +292,7 @@ def main() -> int:
     parse_plists()
     local_dependencies()
     terminal_core_contract()
+    iteration_17_contracts()
     rust_source_sanity()
     required_assets()
     shell_syntax()

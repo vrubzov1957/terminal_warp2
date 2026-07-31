@@ -12,6 +12,7 @@ nexus-ergonomics = { path = "../nexus-ergonomics" }
 nexus-history = { path = "../nexus-history" }
 nexus-intelligence = { path = "../nexus-intelligence" }
 nexus-picker = { path = "../nexus-picker" }
+nexus-project-workspace = { path = "../nexus-project-workspace" }
 nexus-ssh = { path = "../nexus-ssh" }
 anyhow.workspace = true
 gpui.workspace = true

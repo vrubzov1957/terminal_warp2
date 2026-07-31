@@ -3849,6 +3849,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexus-project-workspace"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "directories",
+ "nexus-domain",
+ "nexus-session",
+ "pretty_assertions",
+ "rusqlite",
+ "serde",
+ "sha2 0.10.9",
+ "tempfile",
+ "time",
+ "toml 0.9.12+spec-1.1.0",
+ "uuid",
+]
+
+[[package]]
 name = "nexus-session"
 version = "0.3.0"
 dependencies = [
@@ -3886,6 +3904,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.19",
  "time",
+ "toml 0.9.12+spec-1.1.0",
  "tracing",
  "uuid",
  "zeroize",
@@ -3928,6 +3947,7 @@ dependencies = [
  "nexus-history",
  "nexus-intelligence",
  "nexus-picker",
+ "nexus-project-workspace",
  "nexus-session",
  "nexus-ssh",
  "parking_lot",
