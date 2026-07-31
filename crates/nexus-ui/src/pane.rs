@@ -6,11 +6,10 @@ use crate::{
 use gpui::{
     AnyElement, ClipboardItem, Context, Edges, Entity, EntityInputHandler, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render,
-    ScrollHandle, SharedString, Task, TextRun, Window, div, font, prelude::*, px,
+    ScrollHandle, SharedString, Task, TextRun, Timer, Window, div, font, prelude::*, px,
 };
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::spinner::Spinner;
-use gpui_component::text::TextView;
 use gpui_component::{
     highlighter::{Diagnostic, DiagnosticSeverity},
     input::{
@@ -43,6 +42,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use unicode_width::UnicodeWidthChar;
 
 #[derive(Clone, Debug)]
 enum OverlayPayload {
@@ -102,11 +102,45 @@ struct BlockMenuState {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct TimelineSelection {
-    anchor: BlockId,
-    focus: BlockId,
+    anchor: usize,
+    focus: usize,
     dragging: bool,
-    crossed_blocks: bool,
     select_all: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TranscriptLineKind {
+    Command,
+    Output,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct TranscriptLine {
+    text: String,
+    start: usize,
+    end: usize,
+    kind: TranscriptLineKind,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct TranscriptBlock {
+    block_id: BlockId,
+    start: usize,
+    end: usize,
+    command_line_count: usize,
+    lines: Vec<TranscriptLine>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct TimelineTranscript {
+    text: String,
+    blocks: Vec<TranscriptBlock>,
+}
+
+impl TimelineTranscript {
+    fn block(&self, block_id: BlockId) -> Option<&TranscriptBlock> {
+        self.blocks.iter().find(|block| block.block_id == block_id)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -526,6 +560,8 @@ impl PaneView {
         self.snapshot = ProjectionSnapshot::empty(pane_id);
         self.snapshot.interaction_mode = InteractionMode::NativePrompt;
         self.session = Some(handle.clone());
+        self.session_bootstrap_started_at = Instant::now();
+        let bootstrap_started_at = self.session_bootstrap_started_at;
         self.session_bootstrap_phase = SessionBootstrapPhase::Attaching;
         self.session_runtime_attached_at = Some(Instant::now());
         tracing::info!(
@@ -608,13 +644,12 @@ impl PaneView {
                                 "received first terminal snapshot"
                             );
                         }
-                        this.session_bootstrap_phase = match this.snapshot.status {
-                            SessionStatus::Ready => SessionBootstrapPhase::Ready,
-                            SessionStatus::Failed
-                            | SessionStatus::Exited
-                            | SessionStatus::Disconnected => SessionBootstrapPhase::Failed,
-                            SessionStatus::Starting => SessionBootstrapPhase::WaitingForPrompt,
-                        };
+                        this.session_bootstrap_phase = bootstrap_phase_for_snapshot(
+                            &this.snapshot.pane_kind,
+                            this.snapshot.status,
+                            this.snapshot.interaction_mode,
+                            this.session_bootstrap_started_at.elapsed(),
+                        );
                         if matches!(
                             this.snapshot.interaction_mode,
                             InteractionMode::NativePrompt
@@ -674,6 +709,21 @@ impl PaneView {
         });
         self._tasks.push(snapshot_task);
 
+        let fallback_snapshot_task = cx.spawn_in(window, async move |this, cx| {
+            Timer::after(LOCAL_BOOTSTRAP_FALLBACK_GRACE).await;
+            let _ = this.update_in(cx, |this, _, _| {
+                if this.session_bootstrap_started_at == bootstrap_started_at
+                    && this.session_bootstrap_phase.is_pending()
+                    && matches!(&this.snapshot.pane_kind, PaneKind::LocalShell)
+                    && matches!(this.snapshot.status, SessionStatus::Ready)
+                    && let Some(session) = this.session.as_ref()
+                {
+                    session.request_snapshot();
+                }
+            });
+        });
+        self._tasks.push(fallback_snapshot_task);
+
         let event_task = cx.spawn_in(window, async move |this, cx| {
             while let Ok(event) = events.recv_async().await {
                 if this
@@ -708,6 +758,16 @@ impl PaneView {
                     .map(ToOwned::to_owned)
             })
             .unwrap_or_else(|| "shell".to_owned())
+    }
+
+    #[must_use]
+    pub fn tab_directory_name(&self) -> String {
+        self.effective_cwd()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|value| !value.trim().is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| self.title())
     }
 
     #[must_use]
@@ -931,6 +991,12 @@ impl PaneView {
         cx: &mut Context<Self>,
     ) {
         if command.trim().is_empty() {
+            return;
+        }
+        if self.session_bootstrap_phase.is_pending() {
+            self.status_message =
+                Some("Shell is still starting; the draft was preserved".to_owned());
+            cx.notify();
             return;
         }
         if let Some(session) = &self.session {
@@ -2249,25 +2315,28 @@ impl PaneView {
             .collect()
     }
 
-    fn begin_timeline_selection(&mut self, block_id: BlockId) {
+    fn timeline_transcript(&self) -> TimelineTranscript {
+        build_timeline_transcript(self.selectable_timeline_blocks().into_iter())
+    }
+
+    fn begin_timeline_selection(&mut self, offset: usize) {
         self.timeline_selection = Some(TimelineSelection {
-            anchor: block_id,
-            focus: block_id,
+            anchor: offset,
+            focus: offset,
             dragging: true,
-            crossed_blocks: false,
             select_all: false,
         });
     }
 
-    fn extend_timeline_selection(&mut self, block_id: BlockId) -> bool {
+    fn extend_timeline_selection(&mut self, offset: usize) -> bool {
         let Some(selection) = self.timeline_selection.as_mut() else {
             return false;
         };
-        if !selection.dragging || selection.focus == block_id {
+        if !selection.dragging || selection.focus == offset {
             return false;
         }
-        selection.focus = block_id;
-        selection.crossed_blocks = selection.crossed_blocks || selection.anchor != block_id;
+        selection.focus = offset;
+        selection.select_all = false;
         true
     }
 
@@ -2277,7 +2346,7 @@ impl PaneView {
                 return false;
             };
             selection.dragging = false;
-            !selection.crossed_blocks && !selection.select_all
+            selection.anchor == selection.focus && !selection.select_all
         };
         if clear_selection {
             self.timeline_selection = None;
@@ -2285,78 +2354,48 @@ impl PaneView {
         true
     }
 
-    fn select_all_timeline_blocks(&mut self, cx: &mut Context<Self>) -> bool {
-        let (first, last, count) = {
-            let blocks = self.selectable_timeline_blocks();
-            let (Some(first), Some(last)) = (blocks.first(), blocks.last()) else {
-                return false;
-            };
-            (first.id, last.id, blocks.len())
-        };
+    fn timeline_selection_range(&self) -> Option<std::ops::Range<usize>> {
+        let transcript = self.timeline_transcript();
+        timeline_selection_range_for(&transcript.text, self.timeline_selection)
+    }
+
+    fn select_all_timeline_text(&mut self, cx: &mut Context<Self>) -> bool {
+        let transcript = self.timeline_transcript();
+        if transcript.text.is_empty() {
+            return false;
+        }
         self.timeline_selection = Some(TimelineSelection {
-            anchor: first,
-            focus: last,
+            anchor: 0,
+            focus: transcript.text.len(),
             dragging: false,
-            crossed_blocks: first != last,
             select_all: true,
         });
         self.open_block_menu = None;
-        self.status_message = Some(format!("Selected {count} terminal blocks"));
+        self.status_message = Some(format!(
+            "Selected terminal text from {} blocks",
+            transcript.blocks.len()
+        ));
         cx.notify();
         true
     }
 
-    fn timeline_selection_bounds(&self) -> Option<(usize, usize)> {
-        let selection = self.timeline_selection?;
-        let blocks = self.selectable_timeline_blocks();
-        let anchor = blocks
-            .iter()
-            .position(|block| block.id == selection.anchor)?;
-        let focus = blocks
-            .iter()
-            .position(|block| block.id == selection.focus)?;
-        Some((anchor.min(focus), anchor.max(focus)))
-    }
-
-    fn selected_timeline_block_ids(&self) -> HashSet<BlockId> {
-        let Some((start, end)) = self.timeline_selection_bounds() else {
-            return HashSet::new();
-        };
-        self.selectable_timeline_blocks()
-            .get(start..=end)
-            .into_iter()
-            .flatten()
-            .map(|block| block.id)
-            .collect()
-    }
-
-    fn selected_timeline_text(&self) -> Option<String> {
-        let (start, end) = self.timeline_selection_bounds()?;
-        let blocks = self.selectable_timeline_blocks();
-        let mut transcripts = Vec::with_capacity(end.saturating_sub(start) + 1);
-        for block in blocks.get(start..=end)? {
-            let mut transcript = String::new();
-            transcript.push_str("$ ");
-            transcript.push_str(&block.command);
-            let output = block.plain_output();
-            if !output.is_empty() {
-                transcript.push('\n');
-                transcript.push_str(&output);
-            }
-            transcripts.push(transcript);
-        }
-        (!transcripts.is_empty()).then(|| transcripts.join("\n\n"))
-    }
-
     fn copy_timeline_selection(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(text) = self.selected_timeline_text() else {
+        let transcript = self.timeline_transcript();
+        let Some(selection) =
+            timeline_selection_range_for(&transcript.text, self.timeline_selection)
+        else {
             return false;
         };
-        let selected_count = self
-            .timeline_selection_bounds()
-            .map_or(0, |(start, end)| end.saturating_sub(start) + 1);
+        let Some(text) = transcript
+            .text
+            .get(selection.clone())
+            .map(ToOwned::to_owned)
+        else {
+            return false;
+        };
+        let selected_count = selected_timeline_block_ids_for(&transcript, &selection).len();
         cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.status_message = Some(format!("Copied {selected_count} terminal blocks"));
+        self.status_message = Some(format!("Copied terminal text from {selected_count} blocks"));
         cx.notify();
         true
     }
@@ -2367,7 +2406,7 @@ impl PaneView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.select_all_timeline_blocks(cx);
+        self.select_all_timeline_text(cx);
     }
 
     fn copy_terminal_selection(
@@ -2379,23 +2418,39 @@ impl PaneView {
         self.copy_timeline_selection(cx);
     }
 
-    fn materialized_timeline_block_ids(&self) -> Vec<BlockId> {
+    fn materialized_timeline_blocks(&self) -> Vec<&BlockRecord> {
         let blocks = self.selectable_timeline_blocks();
         let omitted = blocks
             .len()
             .saturating_sub(self.config.blocks.max_materialized_blocks);
-        blocks[omitted..].iter().map(|block| block.id).collect()
+        blocks[omitted..].to_vec()
+    }
+
+    fn materialized_timeline_block_ids(&self) -> Vec<BlockId> {
+        self.materialized_timeline_blocks()
+            .into_iter()
+            .map(|block| block.id)
+            .collect()
+    }
+
+    fn should_render_startup_lines(&self) -> bool {
+        matches!(self.session_bootstrap_phase, SessionBootstrapPhase::Ready)
+            && !matches!(&self.snapshot.pane_kind, PaneKind::LocalShell)
+            && !self.snapshot.startup_lines.is_empty()
     }
 
     fn timeline_block_child_start_index(&self) -> usize {
         let omitted_notice = usize::from(
             self.selectable_timeline_blocks().len() > self.config.blocks.max_materialized_blocks,
         );
-        let startup_card = usize::from(!self.snapshot.startup_lines.is_empty());
+        let startup_card = usize::from(self.should_render_startup_lines());
         1 + omitted_notice + startup_card
     }
 
-    fn timeline_block_at_position(&self, position: Point<Pixels>) -> Option<BlockId> {
+    fn timeline_block_at_position(
+        &self,
+        position: Point<Pixels>,
+    ) -> Option<(BlockId, gpui::Bounds<Pixels>)> {
         let first_child = self.timeline_block_child_start_index();
         self.materialized_timeline_block_ids()
             .into_iter()
@@ -2404,8 +2459,75 @@ impl PaneView {
                 self.timeline_scroll
                     .bounds_for_item(first_child + offset)
                     .filter(|bounds| bounds.contains(&position))
-                    .map(|_| block_id)
+                    .map(|bounds| (block_id, bounds))
             })
+    }
+
+    fn timeline_text_offset_at_position(&self, position: Point<Pixels>) -> Option<usize> {
+        let (block_id, bounds) = self.timeline_block_at_position(position)?;
+        let block = self
+            .materialized_timeline_blocks()
+            .into_iter()
+            .find(|block| block.id == block_id)?;
+        let transcript = self.timeline_transcript();
+        let transcript_block = transcript.block(block_id)?;
+        let dragging = self
+            .timeline_selection
+            .is_some_and(|selection| selection.dragging);
+        if self.collapsed.contains(&block_id) {
+            return dragging.then_some(transcript_block.start);
+        }
+        let visible_start = block
+            .output
+            .len()
+            .saturating_sub(self.config.blocks.max_materialized_lines_per_block);
+        let visible_lines = transcript_block
+            .lines
+            .iter()
+            .take(transcript_block.command_line_count)
+            .chain(
+                transcript_block
+                    .lines
+                    .iter()
+                    .skip(transcript_block.command_line_count + visible_start),
+            )
+            .collect::<Vec<_>>();
+        if visible_lines.is_empty() {
+            return Some(transcript_block.start);
+        }
+
+        let diagnostics_height = if block.diagnostics.is_empty() {
+            0.0
+        } else {
+            28.0
+        };
+        let search_height = if self.active_search_block == Some(block_id) {
+            42.0
+        } else {
+            0.0
+        };
+        let virtualized_notice_height = if visible_start > 0 { 22.0 } else { 0.0 };
+        let body_top = bounds.origin.y
+            + px(TIMELINE_BLOCK_HEADER_HEIGHT
+                + diagnostics_height
+                + search_height
+                + virtualized_notice_height);
+        if position.y < body_top {
+            return dragging.then_some(visible_lines[0].start);
+        }
+        let body_bottom =
+            body_top + px(TIMELINE_TRANSCRIPT_LINE_HEIGHT * visible_lines.len() as f32);
+        if position.y > body_bottom && !dragging {
+            return None;
+        }
+        let raw_line = ((position.y - body_top) / px(TIMELINE_TRANSCRIPT_LINE_HEIGHT)).floor();
+        let line_index = raw_line.max(0.0) as usize;
+        let line = visible_lines.get(line_index.min(visible_lines.len().saturating_sub(1)))?;
+        let body_left = bounds.origin.x + px(TIMELINE_BLOCK_TEXT_INSET);
+        let raw_column = ((position.x - body_left) / px(TIMELINE_TRANSCRIPT_CELL_WIDTH)).floor();
+        let column = raw_column.max(0.0) as usize;
+        let local = byte_offset_for_terminal_column(&line.text, column);
+        Some(line.start + local)
     }
 
     fn copy_block(&self, block: &BlockRecord, include_command: bool, cx: &mut Context<Self>) {
@@ -2760,7 +2882,11 @@ impl PaneView {
         if omitted_blocks > 0 {
             blocks.drain(..omitted_blocks);
         }
-        let startup_lines = self.snapshot.startup_lines.clone();
+        let startup_lines = if self.should_render_startup_lines() {
+            self.snapshot.startup_lines.clone()
+        } else {
+            Vec::new()
+        };
         let font_family: SharedString = self
             .config
             .terminal
@@ -2768,8 +2894,15 @@ impl PaneView {
             .to_owned()
             .into();
         let cwd = self.effective_cwd().display().to_string();
-        let selected_block_ids = self.selected_timeline_block_ids();
-        let pane_context = if self.timeline_selection_bounds().is_some() {
+        let transcript = self.timeline_transcript();
+        let selection_range =
+            timeline_selection_range_for(&transcript.text, self.timeline_selection);
+        let selected_block_ids = selection_range
+            .as_ref()
+            .map_or_else(HashSet::new, |selection| {
+                selected_timeline_block_ids_for(&transcript, selection)
+            });
+        let pane_context = if selection_range.is_some() {
             // GPUI contexts may contain multiple identifiers. Preserve the ordinary
             // pane scope while adding a selection-specific identifier so both global
             // pane actions and transcript copy bindings remain active.
@@ -2791,6 +2924,8 @@ impl PaneView {
                     index,
                     block,
                     selected_block_ids.contains(&block.id),
+                    &transcript,
+                    selection_range.as_ref(),
                     window,
                     cx,
                 )
@@ -2843,8 +2978,8 @@ impl PaneView {
                     .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
                         if event.dragging()
                             && event.pressed_button == Some(MouseButton::Left)
-                            && let Some(block_id) = this.timeline_block_at_position(event.position)
-                            && this.extend_timeline_selection(block_id)
+                            && let Some(offset) = this.timeline_text_offset_at_position(event.position)
+                            && this.extend_timeline_selection(offset)
                         {
                             cx.notify();
                         }
@@ -2910,7 +3045,11 @@ impl PaneView {
                         .id("block-menu-dismiss-layer")
                         .absolute()
                         .inset_0()
-                        .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                            this.open_block_menu = None;
+                            cx.notify();
+                        }))
+                        .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
                             this.open_block_menu = None;
                             cx.notify();
@@ -2930,6 +3069,8 @@ impl PaneView {
         index: usize,
         block: &BlockRecord,
         range_selected: bool,
+        transcript: &TimelineTranscript,
+        selection_range: Option<&std::ops::Range<usize>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -2991,7 +3132,7 @@ impl PaneView {
             .resolved_font_family()
             .to_owned()
             .into();
-        let selectable_text = selectable_block_html(block, visible_start);
+        let transcript_block = transcript.block(id);
 
         div()
             .id(("block", index))
@@ -3002,16 +3143,16 @@ impl PaneView {
             .mt_3()
             .rounded_lg()
             .border_1()
-            .border_color(if focused || range_selected {
+            .border_color(if focused {
                 Palette::accent()
+            } else if range_selected {
+                Palette::accent_soft()
             } else if exit_failed {
                 Palette::danger()
             } else {
                 Palette::border()
             })
-            .bg(if range_selected {
-                Palette::accent_soft()
-            } else if focused {
+            .bg(if focused {
                 Palette::block_tint()
             } else if exit_failed {
                 Palette::danger_soft()
@@ -3019,25 +3160,21 @@ impl PaneView {
                 Palette::surface_muted()
             })
             .when(
-                block.flags.used_alternate_screen
-                    && !focused
-                    && !range_selected
-                    && !exit_failed,
+                block.flags.used_alternate_screen && !focused && !exit_failed,
                 |this| this.bg(Palette::surface_muted()),
             )
             .capture_any_mouse_down(cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                 match event.button {
                     MouseButton::Left => {
-                        // Keep TextView's character selection intact. The pane only records a
-                        // semantic anchor so dragging into a sibling block can continue as a
-                        // block-range selection without stealing the original mouse event.
-                        this.begin_timeline_selection(id);
-                        this.open_block_menu = None;
+                        if let Some(offset) = this.timeline_text_offset_at_position(event.position) {
+                            this.begin_timeline_selection(offset);
+                            this.open_block_menu = None;
+                            cx.notify();
+                        }
                     }
                     MouseButton::Right => {
-                        // TextView starts a selection for any mouse button. Intercept the
-                        // secondary click before it reaches the selectable child so a
-                        // context-menu click cannot create or extend a text selection.
+                        // Secondary click opens block actions without changing the existing
+                        // transcript selection.
                         cx.stop_propagation();
                         this.focused_block = Some(id);
                         this.open_block_menu = Some(BlockMenuState {
@@ -3047,11 +3184,6 @@ impl PaneView {
                         cx.notify();
                     }
                     _ => {}
-                }
-            }))
-            .on_hover(cx.listener(move |this, hovered, _, cx| {
-                if *hovered && this.extend_timeline_selection(id) {
-                    cx.notify();
                 }
             }))
             .child(
@@ -3167,8 +3299,25 @@ impl PaneView {
                 )
             })
             .when(!collapsed && selectable, |this| {
+                let visible_lines = transcript_block
+                    .into_iter()
+                    .flat_map(|block| {
+                        block
+                            .lines
+                            .iter()
+                            .take(block.command_line_count)
+                            .chain(
+                                block
+                                    .lines
+                                    .iter()
+                                    .skip(block.command_line_count + visible_start),
+                            )
+                    })
+                    .collect::<Vec<_>>();
                 this.child(
                     div()
+                        .flex()
+                        .flex_col()
                         .px_4()
                         .pb_4()
                         .when(visible_start > 0, |this| {
@@ -3182,20 +3331,16 @@ impl PaneView {
                                     )),
                             )
                         })
-                        .child(
-                            TextView::html(
-                                ("selectable-block", index),
-                                selectable_text.clone(),
-                                window,
-                                cx,
-                            )
-                            .selectable(true)
-                            .w_full()
-                            .rounded_md()
-                            .when(range_selected, |this| this.bg(Palette::accent_soft()))
-                            .font_family(font_family.clone())
-                            .text_size(px(12.0)),
-                        ),
+                        .children(visible_lines.into_iter().enumerate().map(
+                            |(line_index, line)| {
+                                render_transcript_line(
+                                    ("transcript-line", index * 100_000 + line_index),
+                                    line,
+                                    selection_range,
+                                    font_family.clone(),
+                                )
+                            },
+                        )),
                 )
             })
             .when(!collapsed && !selectable, |this| {
@@ -3305,7 +3450,7 @@ impl PaneView {
         // long menu from extending below a small display.
         let pane_width = viewport.width;
         let pane_height = pixels_max(margin, viewport.height - top_bar_height);
-        let has_timeline_selection = self.timeline_selection_bounds().is_some();
+        let has_timeline_selection = self.timeline_selection_range().is_some();
         let item_count =
             8usize + if visible_start > 0 { 1 } else { 0 } + usize::from(has_timeline_selection);
         let estimated_menu_height = px(item_count as f32 * 34.0 + 8.0);
@@ -3350,7 +3495,7 @@ impl PaneView {
             .when(has_timeline_selection, |this| {
                 this.child(block_menu_action(
                     ("copy-selected-blocks", index),
-                    "Copy selected blocks",
+                    "Copy selected text",
                     cx.listener(|this, _, _, cx| {
                         this.copy_timeline_selection(cx);
                         this.open_block_menu = None;
@@ -3665,7 +3810,7 @@ impl PaneView {
         if self.overlay.is_none()
             && self.active_search_block.is_none()
             && self.timeline_is_visible()
-            && self.select_all_timeline_blocks(cx)
+            && self.select_all_timeline_text(cx)
         {
             cx.stop_propagation();
         }
@@ -3696,7 +3841,7 @@ impl PaneView {
             && !modifiers.shift
             && ((modifiers.control && !modifiers.platform)
                 || (modifiers.platform && !modifiers.control));
-        if select_all_shortcut && self.select_all_timeline_blocks(cx) {
+        if select_all_shortcut && self.select_all_timeline_text(cx) {
             cx.stop_propagation();
             return;
         }
@@ -4797,23 +4942,168 @@ fn path_chip(value: impl Into<String>) -> impl IntoElement {
         .child(value.into())
 }
 
-fn escape_html(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
+const TIMELINE_BLOCK_HEADER_HEIGHT: f32 = 38.0;
+const TIMELINE_BLOCK_TEXT_INSET: f32 = 16.0;
+const TIMELINE_TRANSCRIPT_LINE_HEIGHT: f32 = 19.0;
+const TIMELINE_TRANSCRIPT_CELL_WIDTH: f32 = 7.25;
+
+fn build_timeline_transcript<'a>(
+    blocks: impl IntoIterator<Item = &'a BlockRecord>,
+) -> TimelineTranscript {
+    let mut transcript = TimelineTranscript::default();
+    for (block_index, block) in blocks.into_iter().enumerate() {
+        if block_index > 0 {
+            transcript.text.push_str("\n\n");
+        }
+        let block_start = transcript.text.len();
+        let mut lines = Vec::new();
+        let command_lines = block.command.split('\n').collect::<Vec<_>>();
+        for (line_index, command_line) in command_lines.iter().enumerate() {
+            let text = if line_index == 0 {
+                format!("$ {command_line}")
+            } else {
+                format!("  {command_line}")
+            };
+            append_transcript_line(
+                &mut transcript.text,
+                &mut lines,
+                text,
+                TranscriptLineKind::Command,
+            );
+        }
+        let command_line_count = lines.len();
+        for output_line in &block.output {
+            append_transcript_line(
+                &mut transcript.text,
+                &mut lines,
+                output_line.plain_text(),
+                TranscriptLineKind::Output,
+            );
+        }
+        let block_end = transcript.text.len();
+        transcript.blocks.push(TranscriptBlock {
+            block_id: block.id,
+            start: block_start,
+            end: block_end,
+            command_line_count,
+            lines,
+        });
+    }
+    transcript
 }
 
-fn selectable_block_html(block: &BlockRecord, visible_start: usize) -> String {
-    let mut text = String::new();
-    text.push_str("$ ");
-    text.push_str(&block.command);
-    text.push('\n');
-    for line in &block.output[visible_start.min(block.output.len())..] {
-        text.push_str(&line.plain_text());
-        text.push('\n');
+fn append_transcript_line(
+    transcript: &mut String,
+    lines: &mut Vec<TranscriptLine>,
+    text: String,
+    kind: TranscriptLineKind,
+) {
+    if !lines.is_empty() {
+        transcript.push('\n');
     }
-    format!("<pre>{}</pre>", escape_html(text.trim_end_matches('\n')))
+    let start = transcript.len();
+    transcript.push_str(&text);
+    let end = transcript.len();
+    lines.push(TranscriptLine {
+        text,
+        start,
+        end,
+        kind,
+    });
+}
+
+fn byte_offset_for_terminal_column(text: &str, target_column: usize) -> usize {
+    let mut column = 0usize;
+    for (byte_offset, character) in text.char_indices() {
+        let width = if character == '\t' {
+            4 - (column % 4)
+        } else {
+            UnicodeWidthChar::width(character).unwrap_or(0)
+        };
+        if column + width > target_column {
+            return byte_offset;
+        }
+        column += width;
+    }
+    text.len()
+}
+
+fn floor_char_boundary(text: &str, offset: usize) -> usize {
+    let mut offset = offset.min(text.len());
+    while !text.is_char_boundary(offset) {
+        offset = offset.saturating_sub(1);
+    }
+    offset
+}
+
+fn timeline_selection_range_for(
+    transcript: &str,
+    selection: Option<TimelineSelection>,
+) -> Option<std::ops::Range<usize>> {
+    let selection = selection?;
+    let start = floor_char_boundary(transcript, selection.anchor.min(selection.focus));
+    let end = floor_char_boundary(transcript, selection.anchor.max(selection.focus));
+    (start < end || selection.select_all).then_some(start..end)
+}
+
+fn selected_timeline_block_ids_for(
+    transcript: &TimelineTranscript,
+    selection: &std::ops::Range<usize>,
+) -> HashSet<BlockId> {
+    transcript
+        .blocks
+        .iter()
+        .filter(|block| selection.start < block.end && selection.end > block.start)
+        .map(|block| block.block_id)
+        .collect()
+}
+
+fn render_transcript_line(
+    id: impl Into<gpui::ElementId>,
+    line: &TranscriptLine,
+    selection: Option<&std::ops::Range<usize>>,
+    font_family: SharedString,
+) -> impl IntoElement {
+    let color = match line.kind {
+        TranscriptLineKind::Command => Palette::success(),
+        TranscriptLineKind::Output => Palette::muted(),
+    };
+    let selected = selection.and_then(|range| {
+        let start = range.start.max(line.start);
+        let end = range.end.min(line.end);
+        (start < end).then_some((start - line.start)..(end - line.start))
+    });
+    let (before, selected_text, after) = if let Some(range) = selected {
+        (
+            line.text[..range.start].to_owned(),
+            Some(line.text[range.clone()].to_owned()),
+            line.text[range.end..].to_owned(),
+        )
+    } else {
+        (line.text.clone(), None, String::new())
+    };
+
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .w_full()
+        .min_h(px(TIMELINE_TRANSCRIPT_LINE_HEIGHT))
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .font_family(font_family)
+        .text_size(px(12.0))
+        .text_color(color)
+        .child(before)
+        .when_some(selected_text, |this, selected_text| {
+            this.child(
+                div()
+                    .bg(Palette::accent())
+                    .text_color(Palette::background())
+                    .child(selected_text),
+            )
+        })
+        .child(after)
 }
 
 fn timeline_scroll_is_near_bottom(handle: &ScrollHandle) -> bool {
@@ -5126,6 +5416,33 @@ fn format_duration(milliseconds: u64) -> String {
     }
 }
 
+const LOCAL_BOOTSTRAP_FALLBACK_GRACE: Duration = Duration::from_secs(6);
+
+fn bootstrap_phase_for_snapshot(
+    pane_kind: &PaneKind,
+    status: SessionStatus,
+    interaction_mode: InteractionMode,
+    elapsed: Duration,
+) -> SessionBootstrapPhase {
+    match status {
+        SessionStatus::Failed | SessionStatus::Exited | SessionStatus::Disconnected => {
+            SessionBootstrapPhase::Failed
+        }
+        SessionStatus::Starting => SessionBootstrapPhase::WaitingForPrompt,
+        SessionStatus::Ready
+            if !matches!(pane_kind, PaneKind::LocalShell)
+                || matches!(
+                    interaction_mode,
+                    InteractionMode::NativePrompt | InteractionMode::AlternateScreenCapture
+                )
+                || elapsed >= LOCAL_BOOTSTRAP_FALLBACK_GRACE =>
+        {
+            SessionBootstrapPhase::Ready
+        }
+        SessionStatus::Ready => SessionBootstrapPhase::WaitingForPrompt,
+    }
+}
+
 fn mode_label(mode: InteractionMode) -> &'static str {
     match mode {
         InteractionMode::NativePrompt => "native prompt",
@@ -5142,17 +5459,20 @@ fn on_off(value: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        ComposerVerticalRoute, SessionBootstrapPhase, byte_range_to_input_positions,
-        composer_metrics, composer_vertical_route, explicit_editor_rows, git_context_summary,
-        history_draft_command, inline_suggestion_is_safe, ipv4_segments, is_down_key, is_enter_key,
-        is_escape_key, is_ipv4_address, is_right_key, is_tab_key, is_up_key,
-        remove_inserted_newline_before_cursor,
+        ComposerVerticalRoute, SessionBootstrapPhase, TimelineSelection, TimelineTranscript,
+        TranscriptBlock, bootstrap_phase_for_snapshot, byte_offset_for_terminal_column,
+        byte_range_to_input_positions, composer_metrics, composer_vertical_route,
+        explicit_editor_rows, floor_char_boundary, git_context_summary, history_draft_command,
+        inline_suggestion_is_safe, ipv4_segments, is_down_key, is_enter_key, is_escape_key,
+        is_ipv4_address, is_right_key, is_tab_key, is_up_key,
+        remove_inserted_newline_before_cursor, selected_timeline_block_ids_for,
+        timeline_selection_range_for,
     };
     use gpui_component::input::Position;
-    use nexus_domain::{BlockStatus, ByteRange};
+    use nexus_domain::{BlockId, BlockStatus, ByteRange, InteractionMode, PaneKind, SessionStatus};
     use nexus_ergonomics::{CompletionSource, Suggestion};
     use nexus_intelligence::{GitContext, GitOperation};
-    use std::{path::PathBuf, sync::Arc};
+    use std::{path::PathBuf, sync::Arc, time::Duration};
 
     #[test]
     fn session_bootstrap_phase_exposes_only_real_pending_states() {
@@ -5165,6 +5485,112 @@ mod tests {
             SessionBootstrapPhase::WaitingForPrompt.label(),
             "Waiting for prompt"
         );
+    }
+
+    #[test]
+    fn local_bootstrap_waits_for_native_prompt_before_revealing_terminal_surface() {
+        assert_eq!(
+            bootstrap_phase_for_snapshot(
+                &PaneKind::LocalShell,
+                SessionStatus::Ready,
+                InteractionMode::ClassicTerminalFallback,
+                Duration::from_secs(1),
+            ),
+            SessionBootstrapPhase::WaitingForPrompt
+        );
+        assert_eq!(
+            bootstrap_phase_for_snapshot(
+                &PaneKind::LocalShell,
+                SessionStatus::Ready,
+                InteractionMode::NativePrompt,
+                Duration::from_secs(1),
+            ),
+            SessionBootstrapPhase::Ready
+        );
+        assert_eq!(
+            bootstrap_phase_for_snapshot(
+                &PaneKind::LocalShell,
+                SessionStatus::Ready,
+                InteractionMode::ClassicTerminalFallback,
+                Duration::from_secs(6),
+            ),
+            SessionBootstrapPhase::Ready
+        );
+    }
+
+    #[test]
+    fn remote_bootstrap_does_not_wait_for_a_local_native_prompt() {
+        let remote = PaneKind::Ssh {
+            host_id: "host".to_owned(),
+            connection_id: "connection".to_owned(),
+            remote_mode: nexus_domain::RemoteInteractionMode::Classic,
+        };
+        assert_eq!(
+            bootstrap_phase_for_snapshot(
+                &remote,
+                SessionStatus::Ready,
+                InteractionMode::InlinePassthrough,
+                Duration::ZERO,
+            ),
+            SessionBootstrapPhase::Ready
+        );
+    }
+
+    #[test]
+    fn terminal_column_mapping_respects_wide_characters_and_tabs() {
+        let text = "a界b";
+        assert_eq!(byte_offset_for_terminal_column(text, 0), 0);
+        assert_eq!(byte_offset_for_terminal_column(text, 1), 1);
+        assert_eq!(byte_offset_for_terminal_column(text, 2), 1);
+        assert_eq!(byte_offset_for_terminal_column(text, 3), "a界".len());
+        assert_eq!(byte_offset_for_terminal_column("a\tb", 4), 2);
+    }
+
+    #[test]
+    fn stale_selection_offsets_are_clamped_to_utf8_boundaries() {
+        let text = "a界b";
+        assert_eq!(floor_char_boundary(text, 2), 1);
+        assert_eq!(floor_char_boundary(text, usize::MAX), text.len());
+    }
+
+    #[test]
+    fn timeline_selection_keeps_exact_cross_block_text_and_block_membership() {
+        let first = BlockId::new();
+        let second = BlockId::new();
+        let transcript = TimelineTranscript {
+            text: "$ one\nout\n\n$ two\nerr".to_owned(),
+            blocks: vec![
+                TranscriptBlock {
+                    block_id: first,
+                    start: 0,
+                    end: 9,
+                    command_line_count: 1,
+                    lines: Vec::new(),
+                },
+                TranscriptBlock {
+                    block_id: second,
+                    start: 11,
+                    end: 20,
+                    command_line_count: 1,
+                    lines: Vec::new(),
+                },
+            ],
+        };
+        let range = timeline_selection_range_for(
+            &transcript.text,
+            Some(TimelineSelection {
+                anchor: 2,
+                focus: 16,
+                dragging: false,
+                select_all: false,
+            }),
+        )
+        .unwrap();
+        assert_eq!(&transcript.text[range.clone()], "one\nout\n\n$ two");
+        let selected = selected_timeline_block_ids_for(&transcript, &range);
+        assert_eq!(selected.len(), 2);
+        assert!(selected.contains(&first));
+        assert!(selected.contains(&second));
     }
 
     #[test]

@@ -83,3 +83,13 @@ Local tab bootstrap now keeps the lightweight composer visible while the PTY att
 The top strip now shows directory-only tab titles with equal adaptive widths, a bounded minimum and horizontal wheel/trackpad scrolling on overflow. Long titles retain their rightmost tail under edge fades while status and close controls overlay the text. Secondary-click provides Close and a hover-opened Color submenu with Standard plus six theme-compatible colors. Colors remain runtime metadata and are not persisted across application restart.
 
 This iteration is still a source candidate. Cargo formatting/check/Clippy/tests and live macOS GPUI validation are not claimed in the assembly environment. Exact pointer-to-glyph alignment, drag-edge autoscroll and runtime tab-color persistence remain follow-up items.
+
+## Iteration 15 archive-v14 rebase and interaction correction
+
+The current candidate is rebased on `archive_v14.zip`. It preserves the archive's dependency lock and GPUI gradient API corrections while restoring the exact transcript-selection implementation. Selection is represented by one pane-owned UTF-8 byte range over commands and output, so a single mouse drag can cross block boundaries and the same range is used by Ctrl/Cmd+A, Ctrl/Cmd+C and the context-menu copy action.
+
+Local-shell bootstrap retains the native composer while prompt classification is pending. Local startup lines are not materialized as a transient timeline card, and a generation-safe delayed snapshot releases genuinely non-integrated shells to classic fallback after the bounded grace period. Draft submission remains blocked only while bootstrap is pending.
+
+Tab titles use the current directory name, retain up to the final 32 characters, align long names to the right and fade their hidden leading edge. Tab color actions resolve the target by stable `TabId`; the menu-dismiss layer is now hit-tested underneath the occluding menu, allowing color clicks to mutate the runtime tab model. Reopening the menu derives its checkmark and tint from that model. Color persistence remains process-local and does not survive an application restart.
+
+This candidate still requires Rust formatting, compilation, Clippy, workspace tests and live macOS GPUI/PTY validation before promotion to the persistent `current` tree.

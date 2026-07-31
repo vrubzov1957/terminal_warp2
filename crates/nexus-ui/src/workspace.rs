@@ -1,8 +1,8 @@
 use crate::{PaneView, actions::*, services::AppServices, theme::Palette};
 use gpui::{
-    Context, Entity, IntoElement, MouseButton, MouseDownEvent, Pixels, Point, Render, ScrollHandle,
-    ScrollWheelEvent, SharedString, Task, Window, WindowControlArea, div, linear_color_stop, linear_gradient, point,
-    prelude::*, px,
+    AnyElement, Context, Entity, IntoElement, MouseButton, MouseDownEvent, Pixels, Point, Render,
+    ScrollHandle, ScrollWheelEvent, SharedString, Task, Window, WindowControlArea, div,
+    linear_color_stop, linear_gradient, point, prelude::*, px,
 };
 use gpui_component::input::{Input, InputState};
 use gpui_component::scroll::ScrollableElement;
@@ -86,7 +86,7 @@ impl TabColor {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct TabMenuState {
-    tab_index: usize,
+    tab_id: TabId,
     anchor: Point<Pixels>,
     color_submenu_open: bool,
 }
@@ -167,6 +167,17 @@ impl std::fmt::Debug for WorkspaceView {
 }
 
 impl WorkspaceView {
+    fn set_tab_color(&mut self, tab_id: TabId, color: TabColor) -> bool {
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) else {
+            return false;
+        };
+        if tab.color == color {
+            return false;
+        }
+        tab.color = color;
+        true
+    }
+
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let config = AppConfig::load_or_default().unwrap_or_else(|error| {
             tracing::warn!(%error, "using default configuration");
@@ -2480,7 +2491,7 @@ impl WorkspaceView {
                         let selected =
                             self.screen == WorkspaceScreen::Terminal && index == active_tab;
                         let pane = tab.pane.read(cx);
-                        let (title, title_trimmed) = tail_tab_title(&pane.title(), 32);
+                        let (title, title_trimmed) = tail_tab_title(&pane.tab_directory_name(), 32);
                         let status = pane.status();
                         let draft = pane.has_draft(cx);
                         let running = pane.has_running_job();
@@ -2512,6 +2523,7 @@ impl WorkspaceView {
                         };
                         let tab_group: SharedString = format!("tab-hover-{index}").into();
                         let tab_color = tab.color;
+                        let tab_id = tab.id;
 
                         div()
                             .id(SharedString::from(tab.id.to_string()))
@@ -2541,7 +2553,7 @@ impl WorkspaceView {
                                     if event.button == MouseButton::Right {
                                         cx.stop_propagation();
                                         this.tab_menu = Some(TabMenuState {
-                                            tab_index: index,
+                                            tab_id,
                                             anchor: event.position,
                                             color_submenu_open: false,
                                         });
@@ -2567,7 +2579,8 @@ impl WorkspaceView {
                                     .items_center()
                                     .when(title_trimmed, |this| this.justify_end())
                                     .when(!title_trimmed, |this| this.justify_center())
-                                    .px_2()
+                                    .px_1()
+                                    .when(title_trimmed, |this| this.pl(px(0.0)).pr(px(26.0)))
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .child(title),
@@ -2586,7 +2599,10 @@ impl WorkspaceView {
                                     .bg(linear_gradient(
                                         90.0,
                                         linear_color_stop(tab_color.background(selected), 0.0),
-                                        linear_color_stop(rgba_opacity(tab_color.background(selected), 0.0), 1.0),
+                                        linear_color_stop(
+                                            rgba_opacity(tab_color.background(selected), 0.0),
+                                            1.0,
+                                        ),
                                     ))
                                     .when(tab.pinned, |this| this.child("⌖"))
                                     .child(
@@ -2625,7 +2641,10 @@ impl WorkspaceView {
                                     .pr_1()
                                     .bg(linear_gradient(
                                         90.0,
-                                        linear_color_stop(rgba_opacity(tab_color.background(selected), 0.0), 0.0),
+                                        linear_color_stop(
+                                            rgba_opacity(tab_color.background(selected), 0.0),
+                                            0.0,
+                                        ),
                                         linear_color_stop(tab_color.background(selected), 1.0),
                                     ))
                                     .when(running, |this| this.child("◌"))
@@ -2795,7 +2814,7 @@ impl WorkspaceView {
         menu: TabMenuState,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> AnyElement {
         let viewport = window.viewport_size();
         let menu_width = px(184.0);
         let menu_height = px(78.0);
@@ -2821,13 +2840,18 @@ impl WorkspaceView {
             px(42.0),
             pixels_max(px(42.0), viewport.height - submenu_height - px(8.0)),
         );
-        let tab_index = menu.tab_index;
+        let Some(tab_index) = self.tabs.iter().position(|tab| tab.id == menu.tab_id) else {
+            self.tab_menu = None;
+            return div().into_any_element();
+        };
+        let tab_id = menu.tab_id;
         let current_color = self
             .tabs
             .get(tab_index)
             .map_or(TabColor::Standard, |tab| tab.color);
 
         div()
+            .id("tab-context-menu")
             .absolute()
             .left(left)
             .top(top)
@@ -2918,6 +2942,9 @@ impl WorkspaceView {
                                     .rounded_md()
                                     .cursor_pointer()
                                     .hover(|this| this.bg(Palette::surface()))
+                                    .when(selected, |this| {
+                                        this.bg(rgba_opacity(color.swatch(), 0.22))
+                                    })
                                     .child(
                                         div()
                                             .flex()
@@ -2940,9 +2967,7 @@ impl WorkspaceView {
                                         this.child(div().text_color(Palette::accent()).child("✓"))
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(tab) = this.tabs.get_mut(tab_index) {
-                                            tab.color = color;
-                                        }
+                                        this.set_tab_color(tab_id, color);
                                         this.tab_menu = None;
                                         cx.notify();
                                     }))
@@ -2950,6 +2975,7 @@ impl WorkspaceView {
                         )),
                 )
             })
+            .into_any_element()
     }
 
     fn render_menu(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3454,11 +3480,21 @@ impl Render for WorkspaceView {
                         .id("tab-menu-dismiss-layer")
                         .absolute()
                         .inset_0()
-                        .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.tab_menu = None;
-                            cx.notify();
-                        })),
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.tab_menu = None;
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.tab_menu = None;
+                                cx.notify();
+                            }),
+                        ),
                 )
             })
             .when_some(self.tab_menu, |this, menu| {
@@ -3505,9 +3541,9 @@ fn tail_tab_title(value: &str, max_chars: usize) -> (String, bool) {
     }
     let tail = normalized
         .chars()
-        .skip(count.saturating_sub(max_chars.saturating_sub(1)))
+        .skip(count.saturating_sub(max_chars))
         .collect::<String>();
-    (format!("…{tail}"), true)
+    (tail, true)
 }
 
 fn brief_ssh_detail(detail: &str) -> String {
@@ -4079,7 +4115,7 @@ mod tests {
         );
         assert!(trimmed);
         assert_eq!(title.chars().count(), 32);
-        assert!(title.starts_with('…'));
+        assert!(!title.starts_with('…'));
         assert!(title.ends_with("that-must-fit-in-a-tab"));
     }
 

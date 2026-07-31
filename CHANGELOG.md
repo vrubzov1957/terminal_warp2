@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.15 — exact transcript drag, non-blank local bootstrap and applied tab colors (2026-07-31)
+
+- Rebased the UI fixes on `archive_v14.zip`, retaining its GPUI gradient/import and lockfile corrections.
+- Replaced whole-block drag state with one UTF-8-safe transcript byte range so selection continues through command and output text across block boundaries.
+- Routed pane-level Ctrl/Cmd+A, Ctrl/Cmd+C and the block context action to the same exact transcript clipboard payload.
+- Kept the native composer authoritative during the bounded local-shell handshake, suppressed local startup cards and delayed classic fallback until a fresh post-grace snapshot.
+- Switched tab context-menu identity from a mutable index to stable `TabId`, fixed the outside-dismiss layer so submenu clicks reach color options, and retained the selected color marker when reopening the menu.
+- Extended long directory titles to a 32-character right tail, right-aligned them beneath the existing edge fade and kept tab controls overlaid.
+
 ## 0.3.14 — continuous transcript selection, stable bootstrap and compact tabs (2026-07-31)
 
 - Replaced block-ID range selection with one UTF-8-safe logical transcript range, enabling exact mouse drag selection across completed blocks and exact clipboard extraction.
