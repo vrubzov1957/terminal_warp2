@@ -6,7 +6,8 @@ use crate::{
 use gpui::{
     AnyElement, ClipboardItem, Context, Edges, Entity, EntityInputHandler, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render,
-    ScrollHandle, SharedString, Task, TextRun, Timer, Window, div, font, prelude::*, px,
+    ScrollHandle, SharedString, Task, TextRun, Timer, UniformListScrollHandle, Window, div, font,
+    prelude::*, px, uniform_list,
 };
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::spinner::Spinner;
@@ -102,6 +103,37 @@ struct OverlayModel {
     request_generation: u64,
     cwd_filter: bool,
     repository_filter: bool,
+}
+
+const MAX_VIRTUALIZED_GIT_DIFF_ROWS: usize = 100_000;
+const GIT_DIFF_ROW_HEIGHT: f32 = 22.0;
+
+#[derive(Clone, Debug)]
+enum GitReviewRenderRow {
+    HunkHeader(Arc<str>),
+    Line {
+        hunk_index: usize,
+        line_index: usize,
+    },
+    TruncationNotice {
+        shown: usize,
+        total: usize,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct GitReviewSelectedFile {
+    path: PathBuf,
+    status: GitFileStatus,
+    binary: bool,
+}
+
+#[derive(Clone, Debug)]
+struct GitReviewFileEntry {
+    path: String,
+    status: GitFileStatus,
+    additions: usize,
+    deletions: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -274,11 +306,12 @@ pub struct PaneView {
     git_review_loading: bool,
     git_review_generation: u64,
     git_review_mode: GitDiffMode,
-    git_review_snapshot: Option<GitReviewSnapshot>,
+    git_review_snapshot: Option<Arc<GitReviewSnapshot>>,
     git_review_error: Option<String>,
     git_review_selected_file: usize,
     git_review_file_scroll: ScrollHandle,
-    git_review_diff_scroll: ScrollHandle,
+    git_review_diff_scroll: UniformListScrollHandle,
+    git_review_render_rows: Arc<[GitReviewRenderRow]>,
     last_catalog_generation: u64,
     last_git_completed_block: Option<BlockId>,
     unread_output: bool,
@@ -446,7 +479,8 @@ impl PaneView {
             git_review_error: None,
             git_review_selected_file: 0,
             git_review_file_scroll: ScrollHandle::new(),
-            git_review_diff_scroll: ScrollHandle::new(),
+            git_review_diff_scroll: UniformListScrollHandle::new(),
+            git_review_render_rows: Arc::from(Vec::<GitReviewRenderRow>::new()),
             last_catalog_generation: 0,
             last_git_completed_block: None,
             unread_output: false,
@@ -1410,6 +1444,11 @@ impl PaneView {
                     self.user_command_submitted = true;
                     state.update(cx, |input, cx| set_input_value(input, "", window, cx));
                     self.controller.transition(ErgonomicsMode::Submitting);
+                    self.path_decorations.clear();
+                    self.command_decorations.clear();
+                    self.controller.hide_suggestion();
+                    self.update_editor_snapshot(window, cx);
+                    self.apply_editor_diagnostics(cx);
                     self.reset_prompt_history_navigation();
                     self.close_overlay(false, window, cx);
                     self.timeline_selection = None;
@@ -1441,6 +1480,7 @@ impl PaneView {
                 <InputState as EntityInputHandler>::marked_text_range(input, window, cx).is_some();
             (text, cursor, selection, ime_active)
         });
+        let editor_is_empty = text.trim().is_empty();
         let paste_active = self
             .paste_suppressed_until
             .is_some_and(|deadline| Instant::now() < deadline);
@@ -1476,6 +1516,13 @@ impl PaneView {
             self.config.ergonomics.autosuggestions.max_buffer_bytes,
             self.config.ergonomics.autosuggestions.max_suggestion_bytes,
         );
+        if editor_is_empty {
+            self.path_decorations.clear();
+            self.command_decorations.clear();
+            self.controller.hide_suggestion();
+            self.apply_editor_diagnostics(cx);
+            return;
+        }
         self.command_decorations = self
             .services
             .completion
@@ -1750,12 +1797,11 @@ impl PaneView {
                         this.git_review_selected_file = this
                             .git_review_selected_file
                             .min(response.snapshot.files.len().saturating_sub(1));
-                        this.git_review_snapshot = Some(response.snapshot);
+                        this.git_review_snapshot = Some(Arc::new(response.snapshot));
                         this.git_review_error = None;
                         this.git_review_file_scroll
                             .set_offset(gpui::point(px(0.0), px(0.0)));
-                        this.git_review_diff_scroll
-                            .set_offset(gpui::point(px(0.0), px(0.0)));
+                        this.rebuild_git_review_rows();
                     }
                     Ok(Ok(_)) => {}
                     Ok(Err(error)) => {
@@ -1788,6 +1834,16 @@ impl PaneView {
         }
     }
 
+    fn rebuild_git_review_rows(&mut self) {
+        self.git_review_render_rows = self
+            .git_review_snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.files.get(self.git_review_selected_file))
+            .map(git_review_render_rows)
+            .unwrap_or_else(|| Arc::from(Vec::<GitReviewRenderRow>::new()));
+        self.git_review_diff_scroll = UniformListScrollHandle::new();
+    }
+
     fn close_git_review(&mut self, cx: &mut Context<Self>) {
         self.git_review_open = false;
         self.git_review_error = None;
@@ -1796,6 +1852,17 @@ impl PaneView {
 
     fn apply_editor_diagnostics(&mut self, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).value().to_string();
+        if text.trim().is_empty() {
+            self.path_decorations.clear();
+            self.command_decorations.clear();
+            self.composer.update(cx, |input, cx| {
+                if let Some(set) = input.diagnostics_mut() {
+                    set.clear();
+                    cx.notify();
+                }
+            });
+            return;
+        }
         let direct_command_ranges = self
             .command_decorations
             .iter()
@@ -3426,104 +3493,6 @@ impl PaneView {
             .child(self.render_capture(cx))
     }
 
-    fn render_running_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let block = self
-            .snapshot
-            .active_block
-            .and_then(|id| self.snapshot.blocks.iter().find(|block| block.id == id));
-        let command = block
-            .map(|block| block.command.clone())
-            .unwrap_or_else(|| "command is running".to_owned());
-        let cwd = block
-            .and_then(|block| block.cwd_before.as_ref())
-            .or(self.snapshot.cwd.as_ref())
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|| "~".to_owned());
-        let font_family: SharedString = self
-            .config
-            .terminal
-            .resolved_font_family()
-            .to_owned()
-            .into();
-
-        div()
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .justify_between()
-            .w_full()
-            .min_h(px(52.0))
-            .border_t_1()
-            .border_color(Palette::border())
-            .bg(Palette::background())
-            .px_3()
-            .py_2()
-            .child(
-                div()
-                    .flex()
-                    .min_w_0()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        div()
-                            .font_family(font_family.clone())
-                            .text_size(px(13.0))
-                            .text_color(Palette::accent())
-                            .child("⠋"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .min_w_0()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_size(px(9.5))
-                                    .text_color(Palette::faint())
-                                    .child(cwd),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .font_family(font_family)
-                                    .text_size(px(12.0))
-                                    .text_color(Palette::foreground())
-                                    .child(command),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_shrink_0()
-                    .items_center()
-                    .gap_1()
-                    .child(action_button(
-                        "expand-inline-capture",
-                        "Terminal input",
-                        cx.listener(|this, _, window, cx| {
-                            this.expand_inline_capture(window, cx);
-                        }),
-                    ))
-                    .child(action_button(
-                        "interrupt-running-command",
-                        "Interrupt",
-                        cx.listener(|this, _, _, cx| {
-                            if let Some(session) = &this.session
-                                && let Err(error) = session.interrupt()
-                            {
-                                this.status_message = Some(error.to_string());
-                            }
-                            cx.notify();
-                        }),
-                    )),
-            )
-    }
-
     fn render_timeline(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut blocks = self
             .snapshot
@@ -3590,11 +3559,10 @@ impl PaneView {
                 .into_any_element()
             })
             .collect();
-        let footer: AnyElement = if matches!(self.effective_mode(), InteractionMode::NativePrompt) {
-            self.render_composer(cwd, window, cx).into_any_element()
-        } else {
-            self.render_running_footer(cx).into_any_element()
-        };
+        let composer_interactive = matches!(self.effective_mode(), InteractionMode::NativePrompt);
+        let footer: AnyElement = self
+            .render_composer(cwd, composer_interactive, window, cx)
+            .into_any_element();
 
         div()
             .key_context(pane_context)
@@ -4693,6 +4661,7 @@ impl PaneView {
     fn render_composer(
         &self,
         cwd: String,
+        interactive: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -4705,8 +4674,6 @@ impl PaneView {
             .into();
         let git = &self.controller.git_context;
         let branch = if let Some(branch) = git.display_branch() {
-            // Preserve the last successful value during a refresh. Replacing `main` with the
-            // wider `detecting…` label caused a visible chip-width pulse on every focus event.
             branch.to_owned()
         } else if self.git_request_pending {
             "detecting…".to_owned()
@@ -4723,11 +4690,11 @@ impl PaneView {
         } else {
             git_context_summary(git, self.config.ergonomics.git.show_ahead_behind)
         };
-        let ghost = self
-            .resolved_suggestion()
-            .map(|suggestion| suggestion.suffix.to_string());
-        let path_summary = path_decoration_summary(&self.path_decorations);
-        let editor_text = self.composer.read(cx).value().to_string();
+        let editor_text = if interactive {
+            self.composer.read(cx).value().to_string()
+        } else {
+            String::new()
+        };
         let editor_line_count = editor_text.bytes().filter(|byte| *byte == b'\n').count() + 1;
         let visual_rows = explicit_editor_rows(&editor_text, COMPOSER_MAX_ROWS);
         let metrics = composer_metrics(
@@ -4740,7 +4707,13 @@ impl PaneView {
             px(self.config.terminal.font_size * self.config.terminal.line_height);
         let editor_content_height =
             self.config.terminal.font_size * self.config.terminal.line_height * visual_rows as f32;
-        let inline_ghost = ghost.filter(|_| self.overlay.is_none() && editor_line_count == 1);
+        let inline_ghost = if interactive {
+            self.resolved_suggestion()
+                .map(|suggestion| suggestion.suffix.to_string())
+                .filter(|_| self.overlay.is_none() && editor_line_count == 1)
+        } else {
+            None
+        };
         let ghost_prefix_width = inline_ghost.as_ref().map_or(px(0.0), |_| {
             single_line_text_width(
                 &editor_text,
@@ -4749,15 +4722,21 @@ impl PaneView {
                 window,
             )
         });
-        // The Input entity contributes the more specific `Input` context itself.
-        // Keep the pane context stable so Up/Down and Right never depend on a
-        // transient single-line/multi-line class name.
-        let prompt_context = if self.overlay.is_some() {
+        let path_summary = if interactive {
+            path_decoration_summary(&self.path_decorations)
+        } else {
+            String::new()
+        };
+        let prompt_context = if !interactive {
+            "NexusBusyPrompt"
+        } else if self.overlay.is_some() {
             "NexusOverlay"
         } else {
             "NexusPrompt"
         };
-        let footer_hint = if editor_line_count > COMPOSER_MAX_ROWS {
+        let footer_hint = if !interactive {
+            "Input is locked until the shell returns to a verified prompt".to_owned()
+        } else if editor_line_count > COMPOSER_MAX_ROWS {
             format!(
                 "{editor_line_count} lines · showing {COMPOSER_MAX_ROWS} · scroll inside editor · Enter runs"
             )
@@ -4768,35 +4747,9 @@ impl PaneView {
         };
         let session_starting = self.session_bootstrap_phase.is_pending();
         let startup_label = self.session_bootstrap_phase.label();
-        div()
+
+        let root = div()
             .key_context(prompt_context)
-            .capture_action(cx.listener(Self::capture_input_indent_inline))
-            .capture_action(cx.listener(Self::capture_input_move_up))
-            .capture_action(cx.listener(Self::capture_input_move_down))
-            .capture_action(cx.listener(Self::capture_input_move_right))
-            .capture_action(cx.listener(Self::capture_input_select_all))
-            .capture_action(cx.listener(Self::capture_input_copy))
-            .capture_key_down(cx.listener(Self::handle_composer_key_down))
-            .on_action(cx.listener(Self::open_history))
-            .on_action(cx.listener(Self::open_files))
-            .on_action(cx.listener(Self::open_completion))
-            .on_action(cx.listener(Self::accept_suggestion))
-            .on_action(cx.listener(Self::accept_suggestion_right))
-            .on_action(cx.listener(Self::accept_suggestion_word))
-            .on_action(cx.listener(Self::cancel_overlay))
-            .on_action(cx.listener(Self::clear_prompt_input))
-            .on_action(cx.listener(Self::submit_prompt))
-            .on_action(cx.listener(Self::picker_next))
-            .on_action(cx.listener(Self::picker_previous))
-            .on_action(cx.listener(Self::picker_previous_page))
-            .on_action(cx.listener(Self::accept_picker))
-            .on_action(cx.listener(Self::delete_history_entry))
-            .on_action(cx.listener(Self::toggle_cwd_filter))
-            .on_action(cx.listener(Self::toggle_repository_filter))
-            .on_action(cx.listener(Self::previous_command))
-            .on_action(cx.listener(Self::next_command))
-            .on_action(cx.listener(Self::select_all_terminal_text))
-            .on_action(cx.listener(Self::copy_terminal_selection))
             .flex()
             .flex_col()
             .flex_shrink_0()
@@ -4809,202 +4762,310 @@ impl PaneView {
             .px_2()
             .pt_1()
             .pb_1()
-            .gap_1()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(tinted_chip("▣", cwd, Palette::pastel_teal()))
-                            .child(tinted_chip(
-                                "⑂",
-                                branch,
-                                if git.is_repository() {
-                                    Palette::success()
-                                } else {
-                                    Palette::muted()
-                                },
-                            ))
-                            .child(clickable_chip(
-                                "open-git-review",
-                                "+−",
-                                dirty,
-                                git_review_available,
-                                cx.listener(|this, _, window, cx| {
-                                    this.open_git_review(window, cx);
-                                }),
-                            ))
-                            .when(editor_line_count > 1, |this| {
-                                this.child(chip("↵", format!("{editor_line_count} lines")))
-                            })
-                            .when(!path_summary.is_empty(), |this| {
-                                this.child(path_chip(path_summary))
-                            }),
-                    )
-                    .child(
+            .gap_1();
+        let root = if interactive {
+            root.capture_action(cx.listener(Self::capture_input_indent_inline))
+                .capture_action(cx.listener(Self::capture_input_move_up))
+                .capture_action(cx.listener(Self::capture_input_move_down))
+                .capture_action(cx.listener(Self::capture_input_move_right))
+                .capture_action(cx.listener(Self::capture_input_select_all))
+                .capture_action(cx.listener(Self::capture_input_copy))
+                .capture_key_down(cx.listener(Self::handle_composer_key_down))
+                .on_action(cx.listener(Self::open_history))
+                .on_action(cx.listener(Self::open_files))
+                .on_action(cx.listener(Self::open_completion))
+                .on_action(cx.listener(Self::accept_suggestion))
+                .on_action(cx.listener(Self::accept_suggestion_right))
+                .on_action(cx.listener(Self::accept_suggestion_word))
+                .on_action(cx.listener(Self::cancel_overlay))
+                .on_action(cx.listener(Self::clear_prompt_input))
+                .on_action(cx.listener(Self::submit_prompt))
+                .on_action(cx.listener(Self::picker_next))
+                .on_action(cx.listener(Self::picker_previous))
+                .on_action(cx.listener(Self::picker_previous_page))
+                .on_action(cx.listener(Self::accept_picker))
+                .on_action(cx.listener(Self::delete_history_entry))
+                .on_action(cx.listener(Self::toggle_cwd_filter))
+                .on_action(cx.listener(Self::toggle_repository_filter))
+                .on_action(cx.listener(Self::previous_command))
+                .on_action(cx.listener(Self::next_command))
+                .on_action(cx.listener(Self::select_all_terminal_text))
+                .on_action(cx.listener(Self::copy_terminal_selection))
+        } else {
+            root
+        };
+
+        let right_controls: AnyElement = if interactive {
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .when(session_starting, |this| {
+                    this.child(
                         div()
                             .flex()
                             .items_center()
                             .gap_1()
-                            .when(session_starting, |this| {
-                                this.child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .mr_1()
-                                        .text_size(px(10.0))
-                                        .text_color(Palette::muted())
-                                        .child(Spinner::new())
-                                        .child(startup_label),
-                                )
-                            })
-                            .child(action_button(
-                                "history-incognito",
-                                if self.history_incognito {
-                                    "Private on"
-                                } else {
-                                    "Private"
-                                },
-                                cx.listener(|this, _, _, cx| {
-                                    this.history_incognito = !this.history_incognito;
-                                    this.status_message = Some(if this.history_incognito {
-                                        "Incognito history enabled for this tab; submitted commands will not be persisted.".to_owned()
-                                    } else {
-                                        "Incognito history disabled for this tab.".to_owned()
-                                    });
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(action_button(
-                                "classic-mode",
-                                if force_classic { "Blocks" } else { "Terminal" },
-                                cx.listener(|this, _, window, cx| {
-                                    this.set_force_classic(!this.force_classic, window, cx);
-                                }),
-                            )),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .relative()
-                    .h(px(metrics.editor_height))
-                    .capture_any_mouse_down(cx.listener(
-                        |this, event: &MouseDownEvent, _, cx| {
-                            if event.button == MouseButton::Left {
-                                let changed = !this.composer_focused
-                                    || this.timeline_selection.take().is_some()
-                                    || this.focused_block.take().is_some()
-                                    || this.open_block_menu.take().is_some();
-                                this.composer_focused = true;
-                                if changed {
-                                    cx.notify();
-                                }
-                            }
-                        },
-                    ))
-                    .overflow_hidden()
-                    .rounded_lg()
-                    .bg(Palette::surface_muted())
-                    .border_1()
-                    .border_color(Palette::border())
-                    .px_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .min_h(px(metrics.editor_height - 2.0))
-                            .h_auto()
-                            .w(px(28.0))
-                            .flex_shrink_0()
-                            .text_color(Palette::accent())
-                            .font_family(font_family.clone())
-                            .child("❯"),
+                            .mr_1()
+                            .text_size(px(10.0))
+                            .text_color(Palette::muted())
+                            .child(Spinner::new())
+                            .child(startup_label),
                     )
-                    .child(
-                        div()
-                            .relative()
-                            .flex()
-                            .items_center()
-                            .flex_1()
-                            .w_full()
-                            .h(px(metrics.editor_height - 2.0))
-                            .min_w_0()
-                            .overflow_hidden()
-                            .font_family(font_family.clone())
-                            .text_size(px(self.config.terminal.font_size))
-                            .line_height(input_line_height)
-                            .text_color(input_color)
-                            .when_some(inline_ghost.clone(), |this, suffix| {
-                                // Ghost text is paint-only and absolutely positioned behind the
-                                // editor. It therefore cannot participate in flex sizing, wrap the
-                                // composer, or mutate the accepted command with a display ellipsis.
-                                this.child(
-                                    div()
-                                        .absolute()
-                                        .top(px(0.0))
-                                        .bottom(px(0.0))
-                                        .left(ghost_prefix_width)
-                                        .right(px(0.0))
-                                        .flex()
-                                        .items_center()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .font_family(font_family.clone())
-                                        .text_size(px(self.config.terminal.font_size))
-                                        .line_height(input_line_height)
-                                        .text_color(Palette::faint())
-                                        .child(
-                                            div()
-                                                .w_full()
-                                                .min_w_0()
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .text_ellipsis()
-                                                .line_clamp(1)
-                                                .child(suffix),
-                                        ),
-                                )
-                            })
-                            .child(
-                                Input::new(&self.composer)
-                                    .appearance(false)
-                                    .px_0()
-                                    .py_0()
-                                    .h(px(editor_content_height))
-                                    .flex_1()
-                                    .w_full()
+                })
+                .child(action_button(
+                    "history-incognito",
+                    if self.history_incognito {
+                        "Private on"
+                    } else {
+                        "Private"
+                    },
+                    cx.listener(|this, _, _, cx| {
+                        this.history_incognito = !this.history_incognito;
+                        this.status_message = Some(if this.history_incognito {
+                            "Incognito history enabled for this tab; submitted commands will not be persisted.".to_owned()
+                        } else {
+                            "Incognito history disabled for this tab.".to_owned()
+                        });
+                        cx.notify();
+                    }),
+                ))
+                .child(action_button(
+                    "classic-mode",
+                    if force_classic { "Blocks" } else { "Terminal" },
+                    cx.listener(|this, _, window, cx| {
+                        this.set_force_classic(!this.force_classic, window, cx);
+                    }),
+                ))
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .mr_1()
+                        .text_size(px(10.0))
+                        .text_color(Palette::muted())
+                        .child(Spinner::new())
+                        .child("Running"),
+                )
+                .child(action_button(
+                    "expand-inline-capture",
+                    "Terminal input",
+                    cx.listener(|this, _, window, cx| {
+                        this.expand_inline_capture(window, cx);
+                    }),
+                ))
+                .child(action_button(
+                    "interrupt-running-command",
+                    "Interrupt",
+                    cx.listener(|this, _, _, cx| {
+                        if let Some(session) = &this.session
+                            && let Err(error) = session.interrupt()
+                        {
+                            this.status_message = Some(error.to_string());
+                        }
+                        cx.notify();
+                    }),
+                ))
+                .into_any_element()
+        };
+
+        let editor_surface: AnyElement = if interactive {
+            div()
+                .flex()
+                .relative()
+                .h(px(metrics.editor_height))
+                .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    if event.button == MouseButton::Left {
+                        let changed = !this.composer_focused
+                            || this.timeline_selection.take().is_some()
+                            || this.focused_block.take().is_some()
+                            || this.open_block_menu.take().is_some();
+                        this.composer_focused = true;
+                        if changed {
+                            cx.notify();
+                        }
+                    }
+                }))
+                .overflow_hidden()
+                .rounded_lg()
+                .bg(Palette::surface_muted())
+                .border_1()
+                .border_color(Palette::border())
+                .px_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .min_h(px(metrics.editor_height - 2.0))
+                        .h_auto()
+                        .w(px(28.0))
+                        .flex_shrink_0()
+                        .text_color(Palette::accent())
+                        .font_family(font_family.clone())
+                        .child("❯"),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .flex()
+                        .items_center()
+                        .flex_1()
+                        .w_full()
+                        .h(px(metrics.editor_height - 2.0))
+                        .min_w_0()
+                        .overflow_hidden()
+                        .font_family(font_family.clone())
+                        .text_size(px(self.config.terminal.font_size))
+                        .line_height(input_line_height)
+                        .text_color(input_color)
+                        .when_some(inline_ghost.clone(), |this, suffix| {
+                            this.child(
+                                div()
+                                    .absolute()
+                                    .top(px(0.0))
+                                    .bottom(px(0.0))
+                                    .left(ghost_prefix_width)
+                                    .right(px(0.0))
+                                    .flex()
+                                    .items_center()
                                     .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
                                     .font_family(font_family.clone())
                                     .text_size(px(self.config.terminal.font_size))
                                     .line_height(input_line_height)
-                                    .text_color(input_color),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .min_h(px(16.0))
-                    .justify_between()
-                    .text_size(px(9.5))
-                    .text_color(Palette::faint())
-                    .child(footer_hint)
-                    .child(
-                        self.status_message
-                            .clone()
-                            .unwrap_or_else(|| mode_label(self.effective_mode()).to_owned()),
-                    ),
-            )
+                                    .text_color(Palette::faint())
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .line_clamp(1)
+                                            .child(suffix),
+                                    ),
+                            )
+                        })
+                        .child(
+                            Input::new(&self.composer)
+                                .appearance(false)
+                                .px_0()
+                                .py_0()
+                                .h(px(editor_content_height))
+                                .flex_1()
+                                .w_full()
+                                .min_w_0()
+                                .font_family(font_family.clone())
+                                .text_size(px(self.config.terminal.font_size))
+                                .line_height(input_line_height)
+                                .text_color(input_color),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .relative()
+                .h(px(metrics.editor_height))
+                .overflow_hidden()
+                .rounded_lg()
+                .bg(Palette::surface_muted())
+                .border_1()
+                .border_color(Palette::border())
+                .px_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .min_h(px(metrics.editor_height - 2.0))
+                        .w(px(28.0))
+                        .flex_shrink_0()
+                        .font_family(font_family.clone())
+                        .text_color(Palette::faint())
+                        .child("❯"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .h(px(metrics.editor_height - 2.0))
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .font_family(font_family.clone())
+                        .text_size(px(self.config.terminal.font_size))
+                        .text_color(Palette::faint())
+                        .child("Command is running…"),
+                )
+                .into_any_element()
+        };
+
+        root.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(tinted_chip("▣", cwd, Palette::pastel_teal()))
+                        .child(tinted_chip(
+                            "⑂",
+                            branch,
+                            if git.is_repository() {
+                                Palette::success()
+                            } else {
+                                Palette::muted()
+                            },
+                        ))
+                        .child(clickable_chip(
+                            "open-git-review",
+                            "+−",
+                            dirty,
+                            git_review_available,
+                            cx.listener(|this, _, window, cx| {
+                                this.open_git_review(window, cx);
+                            }),
+                        ))
+                        .when(interactive && editor_line_count > 1, |this| {
+                            this.child(chip("↵", format!("{editor_line_count} lines")))
+                        })
+                        .when(interactive && !path_summary.is_empty(), |this| {
+                            this.child(path_chip(path_summary))
+                        }),
+                )
+                .child(right_controls),
+        )
+        .child(editor_surface)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .min_h(px(16.0))
+                .justify_between()
+                .text_size(px(9.5))
+                .text_color(Palette::faint())
+                .child(footer_hint)
+                .child(if interactive {
+                    self.status_message
+                        .clone()
+                        .unwrap_or_else(|| mode_label(self.effective_mode()).to_owned())
+                } else {
+                    "running".to_owned()
+                }),
+        )
     }
 
     fn render_overlay(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -5237,7 +5298,11 @@ impl PaneView {
         let selected_file = snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.files.get(selected_index))
-            .cloned();
+            .map(|file| GitReviewSelectedFile {
+                path: file.display_path().to_path_buf(),
+                status: file.status,
+                binary: file.binary,
+            });
         let repository_label = snapshot
             .as_ref()
             .map(|snapshot| snapshot.repository_root.display().to_string())
@@ -5255,8 +5320,166 @@ impl PaneView {
             .and_then(|snapshot| snapshot.warning.clone());
         let files = snapshot
             .as_ref()
-            .map(|snapshot| snapshot.files.clone())
+            .map(|snapshot| {
+                snapshot
+                    .files
+                    .iter()
+                    .map(|file| GitReviewFileEntry {
+                        path: file.display_path().display().to_string(),
+                        status: file.status,
+                        additions: file.additions,
+                        deletions: file.deletions,
+                    })
+                    .collect::<Vec<_>>()
+            })
             .unwrap_or_default();
+        let diff_rows = self.git_review_render_rows.clone();
+
+        let diff_view: AnyElement = match selected_file.as_ref() {
+            Some(file) if file.binary => div()
+                .flex()
+                .flex_1()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .min_h(px(220.0))
+                .gap_2()
+                .text_color(Palette::muted())
+                .child(
+                    div()
+                        .text_size(px(26.0))
+                        .text_color(Palette::faint())
+                        .child("◇"),
+                )
+                .child("Binary file changed")
+                .child(
+                    div()
+                        .text_size(px(9.5))
+                        .text_color(Palette::faint())
+                        .child("Text diff is intentionally not generated for binary content."),
+                )
+                .into_any_element(),
+            Some(_) if diff_rows.is_empty() => div()
+                .flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.0))
+                .text_color(Palette::muted())
+                .child("No textual hunks for this file")
+                .into_any_element(),
+            Some(_) => match snapshot.clone() {
+                Some(snapshot_for_rows) => {
+                    let rows = diff_rows.clone();
+                    let row_font = font_family.clone();
+                    uniform_list(
+                        "git-review-virtual-diff",
+                        rows.len(),
+                        move |visible_range, _, _| {
+                            let Some(file) = snapshot_for_rows.files.get(selected_index) else {
+                                return Vec::new();
+                            };
+                            visible_range
+                                .map(|index| {
+                                    render_git_review_row(
+                                        file,
+                                        rows[index].clone(),
+                                        index,
+                                        row_font.clone(),
+                                    )
+                                    .into_any_element()
+                                })
+                                .collect::<Vec<_>>()
+                        },
+                    )
+                    .track_scroll(self.git_review_diff_scroll.clone())
+                    .flex_1()
+                    .h_full()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .bg(Palette::background())
+                    .into_any_element()
+                }
+                None => div().into_any_element(),
+            },
+            None => div()
+                .flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.0))
+                .text_color(Palette::muted())
+                .child("Select a changed file")
+                .into_any_element(),
+        };
+
+        let file_detail: AnyElement = if let Some(file) = selected_file {
+            let open_path = file.path.clone();
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .h(px(42.0))
+                        .flex_shrink_0()
+                        .px_3()
+                        .border_b_1()
+                        .border_color(Palette::border())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(git_file_status_color(file.status))
+                                        .child(file.status.label()),
+                                )
+                                .child(
+                                    div()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_size(px(11.0))
+                                        .text_color(Palette::foreground())
+                                        .child(file.path.display().to_string()),
+                                ),
+                        )
+                        .child(action_button(
+                            "git-review-open-file",
+                            "Open file",
+                            cx.listener(move |this, _, _, cx| {
+                                let path = this
+                                    .controller
+                                    .git_context
+                                    .repository_root
+                                    .as_ref()
+                                    .map(|root| root.join(&open_path));
+                                this.status_message = Some(match path {
+                                    Some(path) => open_local_target(&path, None, None)
+                                        .map(|()| "Opening changed file".to_owned())
+                                        .unwrap_or_else(|error| error),
+                                    None => "Repository root is unavailable".to_owned(),
+                                });
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .child(diff_view)
+                .into_any_element()
+        } else {
+            diff_view
+        };
 
         div()
             .id("git-review-overlay")
@@ -5446,153 +5669,62 @@ impl PaneView {
                                 .bg(Palette::surface_muted())
                                 .p_2()
                                 .gap_1()
-                                .children(files.iter().enumerate().map(|(index, file)| {
-                                    let selected = index == selected_index;
-                                    let path = file.display_path().display().to_string();
-                                    let status = file.status;
-                                    div()
-                                        .id(("git-review-file", index))
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .rounded_md()
-                                        .px_2()
-                                        .py_2()
-                                        .cursor_pointer()
-                                        .border_1()
-                                        .border_color(if selected {
-                                            Palette::accent()
-                                        } else {
-                                            Palette::border()
-                                        })
-                                        .bg(if selected {
-                                            Palette::surface_raised()
-                                        } else {
-                                            Palette::surface_muted()
-                                        })
-                                        .hover(|this| this.bg(Palette::surface_raised()))
-                                        .child(
-                                            div()
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .text_ellipsis()
-                                                .text_size(px(10.5))
-                                                .text_color(Palette::foreground())
-                                                .child(path),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .text_size(px(9.0))
-                                                .text_color(git_file_status_color(status))
-                                                .child(status.label())
-                                                .child(format!(
-                                                    "+{}  -{}",
-                                                    file.additions, file.deletions
-                                                )),
-                                        )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.git_review_selected_file = index;
-                                            this.git_review_diff_scroll
-                                                .set_offset(gpui::point(px(0.0), px(0.0)));
-                                            cx.notify();
-                                        }))
-                                })),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .flex_1()
-                                .min_w_0()
-                                .min_h_0()
-                                .overflow_hidden()
-                                .when_some(selected_file.clone(), |this, file| {
-                                    let open_path = file.display_path().to_path_buf();
-                                    this.child(
+                                .children(files.iter().cloned().enumerate().map(
+                                    |(index, file)| {
+                                        let selected = index == selected_index;
+                                        let status = file.status;
                                         div()
+                                            .id(("git-review-file", index))
                                             .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .h(px(42.0))
-                                            .flex_shrink_0()
-                                            .px_3()
-                                            .border_b_1()
-                                            .border_color(Palette::border())
+                                            .flex_col()
+                                            .gap_1()
+                                            .rounded_md()
+                                            .px_2()
+                                            .py_2()
+                                            .cursor_pointer()
+                                            .border_1()
+                                            .border_color(if selected {
+                                                Palette::accent()
+                                            } else {
+                                                Palette::border()
+                                            })
+                                            .bg(if selected {
+                                                Palette::surface_raised()
+                                            } else {
+                                                Palette::surface_muted()
+                                            })
+                                            .hover(|this| this.bg(Palette::surface_raised()))
+                                            .child(
+                                                div()
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .text_ellipsis()
+                                                    .text_size(px(10.5))
+                                                    .text_color(Palette::foreground())
+                                                    .child(file.path),
+                                            )
                                             .child(
                                                 div()
                                                     .flex()
                                                     .items_center()
-                                                    .gap_2()
-                                                    .min_w_0()
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(10.5))
-                                                            .text_color(git_file_status_color(
-                                                                file.status,
-                                                            ))
-                                                            .child(file.status.label()),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .overflow_hidden()
-                                                            .whitespace_nowrap()
-                                                            .text_ellipsis()
-                                                            .text_size(px(11.0))
-                                                            .text_color(Palette::foreground())
-                                                            .child(
-                                                                file.display_path()
-                                                                    .display()
-                                                                    .to_string(),
-                                                            ),
-                                                    ),
+                                                    .justify_between()
+                                                    .text_size(px(9.0))
+                                                    .text_color(git_file_status_color(status))
+                                                    .child(status.label())
+                                                    .child(format!(
+                                                        "+{}  -{}",
+                                                        file.additions, file.deletions
+                                                    )),
                                             )
-                                            .child(action_button(
-                                                "git-review-open-file",
-                                                "Open file",
-                                                cx.listener(move |this, _, _, cx| {
-                                                    let path = this
-                                                        .controller
-                                                        .git_context
-                                                        .repository_root
-                                                        .as_ref()
-                                                        .map(|root| root.join(&open_path));
-                                                    this.status_message = Some(match path {
-                                                        Some(path) => {
-                                                            open_local_target(&path, None, None)
-                                                                .map(|()| {
-                                                                    "Opening changed file"
-                                                                        .to_owned()
-                                                                })
-                                                                .unwrap_or_else(|error| error)
-                                                        }
-                                                        None => "Repository root is unavailable"
-                                                            .to_owned(),
-                                                    });
-                                                    cx.notify();
-                                                }),
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("git-review-diff-scroll")
-                                            .flex()
-                                            .flex_col()
-                                            .flex_1()
-                                            .min_h_0()
-                                            .overflow_y_scroll()
-                                            .track_scroll(&self.git_review_diff_scroll)
-                                            .font_family(font_family.clone())
-                                            .bg(Palette::background())
-                                            .child(render_git_file_diff(
-                                                &file,
-                                                font_family.clone(),
-                                            )),
-                                    )
-                                }),
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.git_review_selected_file = index;
+                                                this.rebuild_git_review_rows();
+                                                cx.notify();
+                                            }))
+                                    },
+                                )),
                         )
+                        .child(file_detail)
                     }),
             )
     }
@@ -5604,6 +5736,8 @@ impl Render for PaneView {
         let inline_capture_visible = matches!(mode, InteractionMode::InlinePassthrough)
             && (self.inline_capture_expanded
                 || matches!(&self.snapshot.pane_kind, PaneKind::Ssh { .. }));
+        // Git Review is a full-pane surface. Do not build the occluded terminal/timeline tree
+        // while it is open; otherwise unrelated workspace repaints still pay for both views.
         div()
             .relative()
             .flex()
@@ -5618,26 +5752,32 @@ impl Render for PaneView {
             .font_family(self.config.terminal.resolved_font_family().to_owned())
             .text_color(Palette::foreground())
             .when(
-                matches!(mode, InteractionMode::ClassicTerminalFallback) && self.force_classic,
+                !self.git_review_open
+                    && matches!(mode, InteractionMode::ClassicTerminalFallback)
+                    && self.force_classic,
                 |this| this.child(self.render_forced_classic_capture(cx)),
             )
             .when(
-                (matches!(mode, InteractionMode::ClassicTerminalFallback) && !self.force_classic)
-                    || matches!(mode, InteractionMode::AlternateScreenCapture),
+                !self.git_review_open
+                    && ((matches!(mode, InteractionMode::ClassicTerminalFallback)
+                        && !self.force_classic)
+                        || matches!(mode, InteractionMode::AlternateScreenCapture)),
                 |this| this.child(self.render_capture(cx)),
             )
-            .when(inline_capture_visible, |this| {
+            .when(!self.git_review_open && inline_capture_visible, |this| {
                 this.child(self.render_inline_capture(window, cx))
             })
             .when(
-                matches!(mode, InteractionMode::NativePrompt)
-                    || (matches!(mode, InteractionMode::InlinePassthrough)
-                        && !inline_capture_visible),
+                !self.git_review_open
+                    && (matches!(mode, InteractionMode::NativePrompt)
+                        || (matches!(mode, InteractionMode::InlinePassthrough)
+                            && !inline_capture_visible)),
                 |this| this.child(self.render_timeline(window, cx)),
             )
-            .when(self.clipboard_confirmation.is_some(), |this| {
-                this.child(self.render_clipboard_confirmation(cx))
-            })
+            .when(
+                !self.git_review_open && self.clipboard_confirmation.is_some(),
+                |this| this.child(self.render_clipboard_confirmation(cx)),
+            )
             .when(self.git_review_open, |this| {
                 this.child(self.render_git_review(window, cx))
             })
@@ -5690,106 +5830,109 @@ fn git_file_status_color(status: GitFileStatus) -> gpui::Rgba {
     }
 }
 
-fn render_git_file_diff(file: &GitFileDiff, font_family: SharedString) -> impl IntoElement {
-    if file.binary {
-        return div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .min_h(px(220.0))
-            .gap_2()
-            .text_color(Palette::muted())
-            .child(
-                div()
-                    .text_size(px(26.0))
-                    .text_color(Palette::faint())
-                    .child("◇"),
-            )
-            .child("Binary file changed")
-            .child(
-                div()
-                    .text_size(px(9.5))
-                    .text_color(Palette::faint())
-                    .child("Text diff is intentionally not generated for binary content."),
-            )
-            .into_any_element();
-    }
-
-    const MAX_RENDERED_LINES: usize = 5_000;
+fn git_review_render_rows(file: &GitFileDiff) -> Arc<[GitReviewRenderRow]> {
     let total_lines = file
         .hunks
         .iter()
         .map(|hunk| hunk.lines.len())
         .sum::<usize>();
-    let mut rendered_lines = 0usize;
-    let mut sections = Vec::new();
+    let mut rows =
+        Vec::with_capacity(total_lines.min(MAX_VIRTUALIZED_GIT_DIFF_ROWS) + file.hunks.len());
+    let mut shown_lines = 0usize;
+
     for (hunk_index, hunk) in file.hunks.iter().enumerate() {
-        if rendered_lines >= MAX_RENDERED_LINES {
+        if shown_lines >= MAX_VIRTUALIZED_GIT_DIFF_ROWS {
             break;
         }
-        let remaining = MAX_RENDERED_LINES.saturating_sub(rendered_lines);
-        let visible = hunk
-            .lines
-            .iter()
-            .take(remaining)
-            .cloned()
-            .collect::<Vec<_>>();
-        rendered_lines = rendered_lines.saturating_add(visible.len());
-        sections.push(
-            div()
-                .id(("git-review-hunk", hunk_index))
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .px_3()
-                        .py_2()
-                        .border_y_1()
-                        .border_color(Palette::border())
-                        .bg(Palette::surface_muted())
-                        .font_family(font_family.clone())
-                        .text_size(px(10.0))
-                        .text_color(Palette::accent())
-                        .child(hunk.header.clone()),
-                )
-                .children(visible.into_iter().enumerate().map(|(line_index, line)| {
-                    render_git_diff_line(
-                        line,
-                        hunk_index.saturating_mul(MAX_RENDERED_LINES) + line_index,
-                        font_family.clone(),
-                    )
-                })),
-        );
+        rows.push(GitReviewRenderRow::HunkHeader(Arc::from(
+            hunk.header.as_str(),
+        )));
+        let remaining = MAX_VIRTUALIZED_GIT_DIFF_ROWS.saturating_sub(shown_lines);
+        for line_index in 0..hunk.lines.len().min(remaining) {
+            rows.push(GitReviewRenderRow::Line {
+                hunk_index,
+                line_index,
+            });
+            shown_lines = shown_lines.saturating_add(1);
+        }
     }
 
-    div()
-        .flex()
-        .flex_col()
-        .w_full()
-        .children(sections)
-        .when(total_lines > MAX_RENDERED_LINES, |this| {
-            this.child(
+    if total_lines > shown_lines {
+        rows.push(GitReviewRenderRow::TruncationNotice {
+            shown: shown_lines,
+            total: total_lines,
+        });
+    }
+
+    Arc::from(rows)
+}
+
+fn render_git_review_row(
+    file: &GitFileDiff,
+    row: GitReviewRenderRow,
+    index: usize,
+    font_family: SharedString,
+) -> AnyElement {
+    match row {
+        GitReviewRenderRow::HunkHeader(header) => div()
+            .id(("git-review-hunk-row", index))
+            .flex()
+            .items_center()
+            .w_full()
+            .h(px(GIT_DIFF_ROW_HEIGHT))
+            .min_h(px(GIT_DIFF_ROW_HEIGHT))
+            .max_h(px(GIT_DIFF_ROW_HEIGHT))
+            .px_3()
+            .border_y_1()
+            .border_color(Palette::border())
+            .bg(Palette::surface_muted())
+            .font_family(font_family)
+            .text_size(px(10.0))
+            .text_color(Palette::accent())
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .child(header.to_string())
+            .into_any_element(),
+        GitReviewRenderRow::Line {
+            hunk_index,
+            line_index,
+        } => file
+            .hunks
+            .get(hunk_index)
+            .and_then(|hunk| hunk.lines.get(line_index))
+            .map(|line| render_git_diff_line(line, index, font_family).into_any_element())
+            .unwrap_or_else(|| {
                 div()
-                    .m_3()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(Palette::warning())
+                    .id(("git-review-missing-row", index))
+                    .h(px(GIT_DIFF_ROW_HEIGHT))
+                    .min_h(px(GIT_DIFF_ROW_HEIGHT))
+                    .max_h(px(GIT_DIFF_ROW_HEIGHT))
                     .bg(Palette::surface_muted())
-                    .px_3()
-                    .py_2()
-                    .text_size(px(10.0))
-                    .text_color(Palette::warning())
-                    .child(format!(
-                        "Showing the first {MAX_RENDERED_LINES} of {total_lines} lines for this file. The service snapshot remains bounded."
-                    )),
-            )
-        })
-        .into_any_element()
+                    .into_any_element()
+            }),
+        GitReviewRenderRow::TruncationNotice { shown, total } => div()
+            .id(("git-review-truncation-row", index))
+            .flex()
+            .items_center()
+            .w_full()
+            .h(px(GIT_DIFF_ROW_HEIGHT))
+            .min_h(px(GIT_DIFF_ROW_HEIGHT))
+            .max_h(px(GIT_DIFF_ROW_HEIGHT))
+            .px_3()
+            .border_y_1()
+            .border_color(Palette::warning())
+            .bg(Palette::surface_muted())
+            .font_family(font_family)
+            .text_size(px(10.0))
+            .text_color(Palette::warning())
+            .child(format!("Showing {shown} of {total} diff lines"))
+            .into_any_element(),
+    }
 }
 
 fn render_git_diff_line(
-    line: DiffLine,
+    line: &DiffLine,
     index: usize,
     font_family: SharedString,
 ) -> impl IntoElement {
@@ -5809,9 +5952,7 @@ fn render_git_diff_line(
     };
     let mut cursor = 0usize;
     let mut text_segments = Vec::<AnyElement>::new();
-    let mut spans = line.changed_spans.clone();
-    spans.sort_by_key(|span| (span.start, span.end));
-    for span in spans {
+    for span in &line.changed_spans {
         if span.start < cursor
             || span.start > span.end
             || span.end > line.text.len()
@@ -5859,7 +6000,10 @@ fn render_git_diff_line(
         .id(("git-review-line", index))
         .flex()
         .w_full()
-        .min_h(px(20.0))
+        .h(px(GIT_DIFF_ROW_HEIGHT))
+        .min_h(px(GIT_DIFF_ROW_HEIGHT))
+        .max_h(px(GIT_DIFF_ROW_HEIGHT))
+        .overflow_hidden()
         .bg(background)
         .font_family(font_family)
         .text_size(px(10.5))
@@ -7406,14 +7550,16 @@ mod tests {
         TranscriptBlock, TranscriptLine, TranscriptLineKind, bootstrap_phase_for_snapshot,
         byte_offset_for_terminal_column, byte_range_to_input_positions, composer_metrics,
         composer_vertical_route, explicit_editor_rows, floor_char_boundary, git_context_summary,
-        history_display_command, history_draft_command, inline_suggestion_is_safe, ipv4_segments,
-        is_down_key, is_enter_key, is_escape_key, is_ipv4_address, is_right_key, is_tab_key,
-        is_up_key, remove_inserted_newline_before_cursor, selected_timeline_block_ids_for,
+        git_review_render_rows, history_display_command, history_draft_command,
+        inline_suggestion_is_safe, ipv4_segments, is_down_key, is_enter_key, is_escape_key,
+        is_ipv4_address, is_right_key, is_tab_key, is_up_key,
+        remove_inserted_newline_before_cursor, selected_timeline_block_ids_for,
         stabilized_bootstrap_phase, timeline_selection_range_for, transcript_line_selection_range,
     };
     use gpui_component::input::Position;
     use nexus_domain::{BlockId, BlockStatus, ByteRange, InteractionMode, PaneKind, SessionStatus};
     use nexus_ergonomics::{CompletionSource, Suggestion};
+    use nexus_git_review::{DiffHunk, DiffLine, DiffLineKind, GitFileDiff, GitFileStatus};
     use nexus_intelligence::{GitContext, GitOperation};
     use std::{path::PathBuf, sync::Arc, time::Duration};
 
@@ -7776,6 +7922,59 @@ mod tests {
             ..valid
         };
         assert!(!inline_suggestion_is_safe(&token_replacement, "uv run"));
+    }
+
+    #[test]
+    fn git_review_rows_are_flat_and_uniformly_addressable() {
+        let file = GitFileDiff {
+            old_path: Some(PathBuf::from("src/lib.rs")),
+            new_path: PathBuf::from("src/lib.rs"),
+            status: GitFileStatus::Modified,
+            additions: 1,
+            deletions: 1,
+            binary: false,
+            hunks: vec![DiffHunk {
+                header: "@@ -1 +1 @@".to_owned(),
+                old_start: 1,
+                old_count: 1,
+                new_start: 1,
+                new_count: 1,
+                lines: vec![
+                    DiffLine {
+                        kind: DiffLineKind::Removal,
+                        old_line: Some(1),
+                        new_line: None,
+                        text: "old".to_owned(),
+                        changed_spans: Vec::new(),
+                    },
+                    DiffLine {
+                        kind: DiffLineKind::Addition,
+                        old_line: None,
+                        new_line: Some(1),
+                        text: "new".to_owned(),
+                        changed_spans: Vec::new(),
+                    },
+                ],
+            }],
+        };
+
+        let rows = git_review_render_rows(&file);
+        assert_eq!(rows.len(), 3);
+        assert!(matches!(&rows[0], super::GitReviewRenderRow::HunkHeader(_)));
+        assert!(matches!(
+            &rows[1],
+            super::GitReviewRenderRow::Line {
+                hunk_index: 0,
+                line_index: 0
+            }
+        ));
+        assert!(matches!(
+            &rows[2],
+            super::GitReviewRenderRow::Line {
+                hunk_index: 0,
+                line_index: 1
+            }
+        ));
     }
 
     #[test]

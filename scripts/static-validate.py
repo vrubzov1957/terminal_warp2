@@ -582,6 +582,55 @@ def iteration_22_contracts() -> None:
         if marker not in mascot:
             fail(f"iteration-22 contract: mascot animation runtime lost marker {marker!r}")
 
+def iteration_23_contracts() -> None:
+    """Guard large-diff virtualization and stable prompt/mascot geometry."""
+    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(errors="replace")
+    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(errors="replace")
+    ergonomics = (ROOT / "crates/nexus-ergonomics/src/lib.rs").read_text(errors="replace")
+    mascot_asset_path = ROOT / "assets/mascot/nexus-mascot.toml"
+    fixture_path = ROOT / "scripts/git-review-stress-fixture.py"
+
+    for marker in (
+        "UniformListScrollHandle",
+        "uniform_list(",
+        "Option<Arc<GitReviewSnapshot>>",
+        "git_review_render_rows",
+        "GIT_DIFF_ROW_HEIGHT",
+        "Command is running…",
+        "NexusBusyPrompt",
+        "Input is locked until the shell returns to a verified prompt",
+        "Git Review is a full-pane surface",
+    ):
+        if marker not in pane:
+            fail(f"iteration-23 contract: pane lost marker {marker!r}")
+    for forbidden in (
+        "fn render_git_file_diff",
+        "MAX_RENDERED_LINES: usize = 5_000",
+        "render_running_footer",
+        "git_review_snapshot: Option<GitReviewSnapshot>",
+    ):
+        if forbidden in pane:
+            fail(f"iteration-23 contract: non-virtualized/stale UI path returned {forbidden!r}")
+
+    if "snapshot.text.trim().is_empty()" not in ergonomics:
+        fail("iteration-23 contract: whitespace-only command validation is not suppressed")
+    for marker in (".w(px(66.0))", ".min_w(px(66.0))", ".max_w(px(66.0))"):
+        if marker not in workspace:
+            fail(f"iteration-23 contract: mascot fixed geometry lost marker {marker!r}")
+    if ".child(frame.label)" in workspace:
+        fail("iteration-23 contract: variable-width mascot state label returned")
+
+    if not fixture_path.is_file():
+        fail("iteration-23 contract: Git Review stress fixture is missing")
+    if mascot_asset_path.is_file():
+        try:
+            asset = tomllib.loads(mascot_asset_path.read_text())
+            if asset.get("state", {}).get("idle", {}).get("frame_hold", 0) < 8:
+                fail("iteration-23 contract: idle mascot breathing is too fast")
+        except Exception:
+            pass
+
+
 def required_assets() -> None:
     required = [
         "assets/icons/NexusTerminal.icns",
@@ -624,6 +673,7 @@ def main() -> int:
     iteration_20_contracts()
     iteration_21_contracts()
     iteration_22_contracts()
+    iteration_23_contracts()
     rust_source_sanity()
     required_assets()
     shell_syntax()

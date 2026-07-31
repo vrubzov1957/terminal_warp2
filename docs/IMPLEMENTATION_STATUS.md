@@ -144,3 +144,20 @@ Select All is now routed by actual composer interaction state. The focused `Inpu
 History insertion and history display are now separate projections. Recalled commands retain normalized line endings, internal newlines, indentation and continuation characters. The Ctrl+R list remains compact by rendering a one-line `↵` preview. Composer geometry grows from one through three explicit lines and then remains fixed while the `InputState` scrolls internally to the caret.
 
 Cargo formatting/check/Clippy/tests and live GPUI validation on macOS remain release gates because the assembly environment has no Rust toolchain or AppKit runtime.
+
+## Iteration 23 large-diff and running-composer hardening
+
+The current candidate no longer builds a GPUI element tree for every line in a selected Git diff.
+Git snapshots are shared immutably through `Arc`, selected-file rendering uses compact hunk/line
+indices, and `gpui::uniform_list` materializes only fixed-height rows in the visible range. The
+2,000-addition/400-deletion fixture is included as a reproducible performance gate.
+
+The native composer now keeps the same CWD/Git/chrome geometry during local non-fullscreen command
+execution. Its editor surface becomes non-focusable and shows `Command is running…`; full terminal
+capture remains authoritative for alternate-screen or explicitly expanded interactive input. Blank
+and whitespace-only drafts clear stale command/path diagnostics. The mascot occupies a fixed title-
+bar slot without a variable-width label.
+
+These are source-complete changes. Release-build FPS, Instruments traces, GPUI type compatibility and
+macOS focus behavior remain mandatory runtime gates because the packaging environment has no Rust or
+macOS runtime.

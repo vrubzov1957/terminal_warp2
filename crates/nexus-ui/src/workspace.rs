@@ -4152,11 +4152,12 @@ impl WorkspaceView {
             .flex()
             .items_center()
             .justify_center()
-            .gap_2()
             .h(px(32.0))
-            .min_w(px(116.0))
+            .w(px(66.0))
+            .min_w(px(66.0))
+            .max_w(px(66.0))
             .mx_1()
-            .px_2()
+            .px_1()
             .flex_shrink_0()
             .cursor_pointer()
             .rounded_lg()
@@ -4170,24 +4171,18 @@ impl WorkspaceView {
             .hover(|this| this.bg(Palette::surface_raised()).border_color(state_color))
             .child(
                 div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(52.0))
+                    .min_w(px(52.0))
+                    .max_w(px(52.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
                     .font_family("Menlo")
                     .text_size(px(12.5))
                     .text_color(state_color)
                     .child(frame.face),
-            )
-            .child(
-                div()
-                    .max_w(px(68.0))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_size(px(8.5))
-                    .text_color(if active {
-                        Palette::foreground()
-                    } else {
-                        Palette::muted()
-                    })
-                    .child(frame.label),
             )
             .on_click(cx.listener(|this, _, window, cx| {
                 this.open_ai_panel_action(&OpenAiPanel, window, cx);
@@ -4198,7 +4193,7 @@ impl WorkspaceView {
         let active_tab = self.active_tab;
         let fullscreen = window.is_fullscreen();
         let mascot_width = if self.config.mascot.enabled {
-            124.0
+            74.0
         } else {
             0.0
         };

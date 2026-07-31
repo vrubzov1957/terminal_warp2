@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.23 — virtualized Git Review and stable running composer (2026-08-01)
+
+- Replaced full diff-tree materialization with GPUI `uniform_list`, a stable `UniformListScrollHandle`, immutable `Arc<GitReviewSnapshot>` sharing and compact hunk/line row indices; only visible fixed-height diff rows now allocate and shape text.
+- Removed the per-render deep clone of the complete Git snapshot, selected file and thousands of diff lines; word-level spans are expanded only for visible rows.
+- Added a deterministic system-Git stress fixture that produces exactly 2,000 additions and 400 deletions for release-build FPS and Instruments checks.
+- Cleared command/path decorations and Input diagnostics immediately for empty or whitespace-only drafts, including the post-submit transition.
+- Kept the normal CWD/Git/composer layout mounted during local non-fullscreen command execution, replacing only the editable Input with a disabled `Command is running…` surface and retaining Terminal input/Interrupt controls.
+- Removed the variable-width mascot status label, fixed both mascot control and face slots, and slowed idle breathing while preserving the shared state-projection clock.
+
 ## 0.3.22 — actionable Git Review, animated mascot and window/settings polish (2026-08-01)
 
 - Made the `+−` Git changes chip an explicit clickable entry point in every state: valid repositories open the bounded full-pane review, while disabled, remote and non-repository states now show an exact diagnostic instead of appearing inert.

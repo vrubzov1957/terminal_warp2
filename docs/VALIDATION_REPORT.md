@@ -107,3 +107,22 @@ The iteration 8 candidate was prepared in the same Linux packaging environment. 
 | GPUI/AppKit runtime | not run | Linux cannot validate macOS traffic lights, fullscreen reveal, IME, pointer coordinates or actual text layout. |
 
 The candidate must not replace the persistent `current` tree until native checks pass.
+
+## Iteration 23 validation (2026-08-01)
+
+| Check | Result | Notes |
+|---|---|---|
+| `python3 scripts/static-validate.py` | passed | TOML/plist/local dependencies, Rust lexical structure, iteration 17–23 contracts, required assets and shell syntax passed. |
+| `python3 scripts/git-review-stress-fixture.py /tmp/nexus-git-review-stress --force` | passed | Fixture produced exactly `2000 additions / 400 deletions` and a 2,408-line unified patch. |
+| Git Review source architecture audit | passed | Deep snapshot/file clones and 5,000-row retained rendering were removed; `Arc<GitReviewSnapshot>`, compact row indices and GPUI `uniform_list` are present. |
+| Empty-command diagnostic audit | passed | Submission and empty-editor paths clear decorations, ghost suggestions and Input diagnostics; whitespace-only validation returns no decorations. |
+| Mascot geometry audit | passed | Fixed 66 px control and 52 px face slots; variable state label is absent; idle frame hold is 8 ticks. |
+| Running-composer audit | passed | Local inline execution retains normal composer chrome and badges with a non-focusable running surface. |
+| `cargo fmt --all -- --check` | not run | `cargo`/`rustfmt` are unavailable in the container. |
+| `cargo check --workspace --all-targets --all-features` | not run | Rust toolchain is unavailable. |
+| `cargo clippy --workspace --all-targets --all-features -- -D warnings` | not run | Rust toolchain is unavailable. |
+| `cargo test --workspace --all-features` | not run | Rust toolchain is unavailable. |
+| Release-build Instruments/FPS | not run | Requires Apple Silicon macOS and the GPUI/AppKit runtime. |
+
+The candidate must not be promoted to the persistent `current` tree until the Cargo gates and the
+large-diff macOS manual/performance checklist pass.

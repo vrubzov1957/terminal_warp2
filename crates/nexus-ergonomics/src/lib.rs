@@ -419,7 +419,7 @@ impl CompletionBroker {
         snapshot: &EditorSnapshot,
         environment_digest: Option<&str>,
     ) -> Vec<CommandDecoration> {
-        if snapshot.text.is_empty() || !snapshot.prompt_confirmed {
+        if snapshot.text.trim().is_empty() || !snapshot.prompt_confirmed {
             return Vec::new();
         }
         let catalog = self.catalog.read();
