@@ -3747,6 +3747,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
+name = "nexus-ai"
+version = "0.3.0"
+dependencies = [
+ "bytes",
+ "flume 0.12.0",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "keyring",
+ "nexus-domain",
+ "parking_lot",
+ "pretty_assertions",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.19",
+ "tokio",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "nexus-app"
 version = "0.3.0"
 dependencies = [
@@ -3799,6 +3822,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexus-git-review"
+version = "0.3.0"
+dependencies = [
+ "flume 0.12.0",
+ "nexus-domain",
+ "parking_lot",
+ "pretty_assertions",
+ "tempfile",
+ "thiserror 2.0.19",
+ "wait-timeout",
+]
+
+[[package]]
 name = "nexus-history"
 version = "0.3.0"
 dependencies = [
@@ -3835,6 +3871,13 @@ dependencies = [
  "tracing",
  "uuid",
  "wait-timeout",
+]
+
+[[package]]
+name = "nexus-mascot"
+version = "0.3.0"
+dependencies = [
+ "serde",
 ]
 
 [[package]]
@@ -3942,10 +3985,13 @@ dependencies = [
  "gpui",
  "gpui-component",
  "gpui-terminal",
+ "nexus-ai",
  "nexus-domain",
  "nexus-ergonomics",
+ "nexus-git-review",
  "nexus-history",
  "nexus-intelligence",
+ "nexus-mascot",
  "nexus-picker",
  "nexus-project-workspace",
  "nexus-session",

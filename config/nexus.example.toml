@@ -105,6 +105,32 @@ show_dirty_counts = true
 show_ahead_behind = false
 timeout_ms = 1000
 
+[git_review]
+enabled = true
+soft_limit_lines = 20000
+hard_limit_lines = 100000
+soft_limit_mib = 5
+hard_limit_mib = 16
+max_untracked_file_kib = 512
+word_diff = true
+
+[mascot]
+enabled = true
+animation = true
+max_fps = 8
+
+[ai]
+# AI remains opt-in. The API key is stored in the OS Keychain, never in this file.
+enabled = false
+provider = "open_ai_responses"
+profile_id = "default"
+endpoint = "https://api.openai.com"
+model = ""
+require_api_key = true
+connect_timeout_ms = 10000
+request_timeout_ms = 120000
+max_context_bytes = 262144
+max_output_tokens = 4096
 
 [ssh]
 enabled = true

@@ -29,6 +29,9 @@ pub struct AppConfig {
     pub security: SecurityConfig,
     pub blocks: BlockUiConfig,
     pub ergonomics: ErgonomicsConfig,
+    pub git_review: GitReviewConfig,
+    pub mascot: MascotConfig,
+    pub ai: AiConfig,
     pub ssh: SshConfig,
 }
 
@@ -41,6 +44,9 @@ impl Default for AppConfig {
             security: SecurityConfig::default(),
             blocks: BlockUiConfig::default(),
             ergonomics: ErgonomicsConfig::default(),
+            git_review: GitReviewConfig::default(),
+            mascot: MascotConfig::default(),
+            ai: AiConfig::default(),
             ssh: SshConfig::default(),
         }
     }
@@ -417,6 +423,102 @@ impl Default for GitConfig {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
+pub struct GitReviewConfig {
+    pub enabled: bool,
+    pub soft_limit_lines: usize,
+    pub hard_limit_lines: usize,
+    pub soft_limit_mib: usize,
+    pub hard_limit_mib: usize,
+    pub max_untracked_file_kib: usize,
+    pub word_diff: bool,
+}
+
+impl Default for GitReviewConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            soft_limit_lines: 20_000,
+            hard_limit_lines: 100_000,
+            soft_limit_mib: 5,
+            hard_limit_mib: 16,
+            max_untracked_file_kib: 512,
+            word_diff: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MascotConfig {
+    pub enabled: bool,
+    pub animation: bool,
+    pub max_fps: u8,
+}
+
+impl Default for MascotConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            animation: true,
+            max_fps: 8,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiProviderKind {
+    #[default]
+    OpenAiResponses,
+    OpenAiCompatible,
+    AnthropicMessages,
+}
+
+impl AiProviderKind {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::OpenAiResponses => "OpenAI Responses",
+            Self::OpenAiCompatible => "OpenAI-compatible",
+            Self::AnthropicMessages => "Anthropic Messages",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiConfig {
+    pub enabled: bool,
+    pub provider: AiProviderKind,
+    pub profile_id: String,
+    pub endpoint: String,
+    pub model: String,
+    pub require_api_key: bool,
+    pub connect_timeout_ms: u64,
+    pub request_timeout_ms: u64,
+    pub max_context_bytes: usize,
+    pub max_output_tokens: u32,
+}
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: AiProviderKind::OpenAiResponses,
+            profile_id: "default".to_owned(),
+            endpoint: "https://api.openai.com".to_owned(),
+            model: String::new(),
+            require_api_key: true,
+            connect_timeout_ms: 10_000,
+            request_timeout_ms: 120_000,
+            max_context_bytes: 256 * 1024,
+            max_output_tokens: 4_096,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SshConfig {
     pub enabled: bool,
     pub openssh_path: Option<PathBuf>,
@@ -556,6 +658,29 @@ impl AppConfig {
             .clamp(1_000, 1_000_000);
         self.ergonomics.file_picker.max_depth = self.ergonomics.file_picker.max_depth.clamp(1, 100);
         self.ergonomics.git.timeout_ms = self.ergonomics.git.timeout_ms.clamp(50, 5_000);
+        self.git_review.soft_limit_lines = self.git_review.soft_limit_lines.clamp(1_000, 250_000);
+        self.git_review.hard_limit_lines = self
+            .git_review
+            .hard_limit_lines
+            .clamp(self.git_review.soft_limit_lines, 1_000_000);
+        self.git_review.soft_limit_mib = self.git_review.soft_limit_mib.clamp(1, 64);
+        self.git_review.hard_limit_mib = self
+            .git_review
+            .hard_limit_mib
+            .clamp(self.git_review.soft_limit_mib, 256);
+        self.git_review.max_untracked_file_kib =
+            self.git_review.max_untracked_file_kib.clamp(16, 8 * 1024);
+        self.mascot.max_fps = self.mascot.max_fps.clamp(1, 10);
+        self.ai.profile_id = self.ai.profile_id.trim().to_owned();
+        if self.ai.profile_id.is_empty() {
+            self.ai.profile_id = "default".to_owned();
+        }
+        self.ai.endpoint = self.ai.endpoint.trim().trim_end_matches('/').to_owned();
+        self.ai.model = self.ai.model.trim().to_owned();
+        self.ai.connect_timeout_ms = self.ai.connect_timeout_ms.clamp(1_000, 60_000);
+        self.ai.request_timeout_ms = self.ai.request_timeout_ms.clamp(5_000, 600_000);
+        self.ai.max_context_bytes = self.ai.max_context_bytes.clamp(4_096, 2 * 1024 * 1024);
+        self.ai.max_output_tokens = self.ai.max_output_tokens.clamp(256, 65_536);
         self.shell.integration_timeout_ms = self.shell.integration_timeout_ms.clamp(250, 15_000);
         self.ssh.connect_timeout_ms = self.ssh.connect_timeout_ms.clamp(1_000, 120_000);
         self.ssh.keepalive_interval_seconds = self.ssh.keepalive_interval_seconds.clamp(5, 600);
@@ -598,6 +723,8 @@ mod tests {
         assert_eq!(decoded.terminal.term, "xterm-256color");
         assert_eq!(decoded.blocks.max_live_lines, 20_000);
         assert_eq!(decoded.ergonomics.history.max_entries, 1_000_000);
+        assert!(decoded.git_review.enabled);
+        assert!(!decoded.ai.enabled);
     }
 
     #[test]

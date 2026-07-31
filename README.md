@@ -21,6 +21,9 @@ The workspace contains:
 - native `Ctrl+R` history, `Ctrl+T` filesystem navigation and `Ctrl+Space` completion overlays;
 - typed completion providers, replacement ranges, deterministic merge/dedup/ranking, generation checks and cancellation;
 - ghost suggestions, conservative syntax decoration, safe path validation and Git context;
+- a read-only Git Review surface opened from the dirty-count chip, with staged/unstaged/all-local modes, untracked files, rename/binary handling, bounded parsing and word-level change emphasis;
+- an optional compact mascot in the top bar that projects terminal and AI activity without owning business state;
+- an opt-in native Rust AI Ask/Analyze foundation with OpenAI Responses, OpenAI-compatible and Anthropic adapters, streaming cancellation, OS Keychain credentials, bounded/redacted context, opt-in latest-block inclusion and no hidden shell or file writes;
 - tab draft/overlay isolation, pin/reorder/duplicate/reopen metadata, explicit close controls and running/failure/unread indicators;
 - session-local zsh/Bash integration bootstrap, so native prompt and semantic blocks work without modifying the user's rc files;
 - system-OpenSSH connection broker with reusable ControlMaster sessions, native askpass routing and host-key confirmation;
@@ -30,7 +33,7 @@ The workspace contains:
 - classic/enhanced remote pane metadata, bounded transfer queues and port forwarding;
 - configuration, theme tokens, accessibility roles, CI, packaging, fuzz targets and stress fixtures.
 
-The optional shell-completion sidecar remains disabled. Cloud sync, team vaults, proprietary SSH cryptography, transparent restoration of remote processes, output persistence, AI, split panes, image protocols and plugin runtimes remain outside the approved scope.
+The optional shell-completion sidecar remains disabled. Cloud sync, team vaults, proprietary SSH cryptography, transparent restoration of remote processes, output persistence, AI file edits/command execution and autonomous agent loops, split panes, image protocols and plugin runtimes remain outside this iteration's approved scope.
 
 ## Platform and toolchain
 

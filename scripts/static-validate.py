@@ -431,6 +431,80 @@ def iteration_20_contracts() -> None:
         fail("iteration-20 contract: multiline history must not be flattened into one line")
 
 
+
+def iteration_21_contracts() -> None:
+    """Guard read-only Git Review, pure mascot projection and native Ask/Analyze AI."""
+    try:
+        root_manifest = tomllib.loads((ROOT / "Cargo.toml").read_text())
+        ui_manifest = tomllib.loads((ROOT / "crates/nexus-ui/Cargo.toml").read_text())
+    except Exception as error:  # noqa: BLE001
+        fail(f"iteration-21 contract could not parse manifests: {error}")
+        return
+
+    members = set(root_manifest.get("workspace", {}).get("members", []))
+    for member in ("crates/nexus-git-review", "crates/nexus-mascot", "crates/nexus-ai"):
+        if member not in members:
+            fail(f"iteration-21 contract: missing Cargo workspace member {member}")
+
+    ui_dependencies = ui_manifest.get("dependencies", {})
+    for name in ("nexus-git-review", "nexus-mascot", "nexus-ai"):
+        dependency = ui_dependencies.get(name)
+        if not (isinstance(dependency, dict) and dependency.get("path") == f"../{name}"):
+            fail(f"iteration-21 contract: nexus-ui must use local {name}")
+
+    git_review = (ROOT / "crates/nexus-git-review/src/lib.rs").read_text(errors="replace")
+    for marker in (
+        '"--no-ext-diff"',
+        '"GIT_TERMINAL_PROMPT", "0"',
+        '"GIT_OPTIONAL_LOCKS", "0"',
+        "parse_unified_diff",
+        "synthesize_untracked",
+        "decorate_word_changes",
+    ):
+        if marker not in git_review:
+            fail(f"iteration-21 contract: Git Review lost marker {marker!r}")
+    for forbidden in ("git2::", "libgit2", 'Command::new("sh")', 'Command::new("bash")'):
+        if forbidden in git_review:
+            fail(f"iteration-21 contract: Git Review contains forbidden path {forbidden!r}")
+
+    mascot = (ROOT / "crates/nexus-mascot/src/lib.rs").read_text(errors="replace")
+    for marker in ("project_mascot_state", "AppActivitySummary", "AwaitingApproval"):
+        if marker not in mascot:
+            fail(f"iteration-21 contract: mascot projection lost marker {marker!r}")
+    for forbidden in ("std::process", "tokio::", "gpui::"):
+        if forbidden in mascot:
+            fail(f"iteration-21 contract: mascot must remain a pure projection ({forbidden!r})")
+
+    ai = (ROOT / "crates/nexus-ai/src/lib.rs").read_text(errors="replace")
+    for marker in (
+        "OpenAiResponses",
+        "OpenAiCompatible",
+        "AnthropicMessages",
+        "PermissionPolicy",
+        "KEYCHAIN_SERVICE",
+        "compose_context",
+        "redact_secrets",
+    ):
+        if marker not in ai:
+            fail(f"iteration-21 contract: native AI foundation lost marker {marker!r}")
+    for forbidden in ('Command::new(', "std::fs::write", "tokio::process"):
+        if forbidden in ai:
+            fail(f"iteration-21 contract: AI MVP must not execute commands or write files ({forbidden!r})")
+
+    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(errors="replace")
+    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(errors="replace")
+    for marker in (
+        "ai_include_latest_block",
+        "latest block is opt-in",
+        "ensure_mascot_clock",
+        "OpenAiPanel",
+    ):
+        if marker not in workspace:
+            fail(f"iteration-21 contract: workspace integration lost marker {marker!r}")
+    for marker in ("open_git_review", "render_git_review", "ai_context_snapshot"):
+        if marker not in pane:
+            fail(f"iteration-21 contract: pane integration lost marker {marker!r}")
+
 def required_assets() -> None:
     required = [
         "assets/icons/NexusTerminal.icns",
@@ -471,6 +545,7 @@ def main() -> int:
     iteration_18_contracts()
     iteration_19_contracts()
     iteration_20_contracts()
+    iteration_21_contracts()
     rust_source_sanity()
     required_assets()
     shell_syntax()

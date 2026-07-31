@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.21 — Git Review, projected mascot and native AI foundation (2026-07-31)
+
+- Added a read-only Git Review service over system Git with bounded worker queues, timeout/output limits, staged/unstaged/all-local modes, untracked text synthesis, rename/copy/binary parsing and Unicode-safe word-level emphasis.
+- Made the existing Git changes chip open a full-pane review surface with file navigation, line numbers, colored additions/removals, binary cards, refresh/mode controls, file opening and Escape close.
+- Added an optional top-bar console mascot as a pure projection of terminal/AI activity, with one shared bounded animation clock and reduced-motion/static behavior.
+- Added an opt-in native Rust AI Ask/Analyze foundation with OpenAI Responses, OpenAI-compatible and Anthropic Messages adapters, normalized streaming events, cancellation, bounded queues, request limits and OS Keychain API keys.
+- Added bounded context composition, assignment-secret redaction, prompt-injection trust wording, no automatic remote scrollback, explicitly opt-in latest-block context, and an explicit MVP boundary that excludes hidden shell execution and file writes.
+- Added configuration, settings, source specifications, architecture notes and unit-test contracts for the three subsystems.
+
 ## 0.3.20 — focus-scoped selection, bounded multiline composer and sidebar overflow (2026-07-31)
 
 - Made the complete SSH and Project Workspace panel bodies true full-height vertical scroll areas with native scrollbars, including forms, notices, remote browser content and long inventories.

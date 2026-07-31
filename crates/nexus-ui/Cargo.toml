@@ -14,6 +14,9 @@ nexus-intelligence = { path = "../nexus-intelligence" }
 nexus-picker = { path = "../nexus-picker" }
 nexus-project-workspace = { path = "../nexus-project-workspace" }
 nexus-ssh = { path = "../nexus-ssh" }
+nexus-git-review = { path = "../nexus-git-review" }
+nexus-mascot = { path = "../nexus-mascot" }
+nexus-ai = { path = "../nexus-ai" }
 anyhow.workspace = true
 gpui.workspace = true
 gpui-component.workspace = true
