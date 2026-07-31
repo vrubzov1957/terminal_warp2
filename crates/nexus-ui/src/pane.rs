@@ -225,6 +225,7 @@ pub struct PaneView {
     session_bootstrap_started_at: Instant,
     session_runtime_attached_at: Option<Instant>,
     first_snapshot_received_at: Option<Instant>,
+    user_command_submitted: bool,
     _tasks: Vec<Task<()>>,
 }
 
@@ -350,6 +351,7 @@ impl PaneView {
             session_bootstrap_started_at,
             session_runtime_attached_at: None,
             first_snapshot_received_at: None,
+            user_command_submitted: false,
             _tasks: Vec::new(),
         };
 
@@ -644,11 +646,16 @@ impl PaneView {
                                 "received first terminal snapshot"
                             );
                         }
-                        this.session_bootstrap_phase = bootstrap_phase_for_snapshot(
+                        let next_bootstrap_phase = bootstrap_phase_for_snapshot(
                             &this.snapshot.pane_kind,
                             this.snapshot.status,
                             this.snapshot.interaction_mode,
                             this.session_bootstrap_started_at.elapsed(),
+                        );
+                        this.session_bootstrap_phase = stabilized_bootstrap_phase(
+                            this.session_bootstrap_phase,
+                            next_bootstrap_phase,
+                            this.user_command_submitted,
                         );
                         if matches!(
                             this.snapshot.interaction_mode,
@@ -918,16 +925,15 @@ impl PaneView {
         if self.force_classic {
             InteractionMode::ClassicTerminalFallback
         } else if matches!(self.snapshot.pane_kind, PaneKind::LocalShell)
+            && !self.user_command_submitted
             && self.session_bootstrap_phase.is_pending()
-            && !matches!(
-                self.snapshot.interaction_mode,
-                InteractionMode::AlternateScreenCapture
-            )
         {
             // Projection starts before the shell integration handshake has enough
             // information to classify the session. Keep the native prompt visible
-            // during that bounded startup window. A confirmed alternate-screen TUI
-            // remains authoritative and may replace the provisional prompt.
+            // during that bounded startup window. Startup scripts and prompt frameworks
+            // may transiently toggle inline or alternate-screen modes before the first
+            // real prompt; those transitions must not blank the pane. Once the user has
+            // submitted a command, the terminal mode becomes authoritative immediately.
             InteractionMode::NativePrompt
         } else {
             self.snapshot.interaction_mode
@@ -1002,6 +1008,7 @@ impl PaneView {
         if let Some(session) = &self.session {
             match session.queue_submit_with_source(command, source) {
                 Ok(()) => {
+                    self.user_command_submitted = true;
                     state.update(cx, |input, cx| set_input_value(input, "", window, cx));
                     self.controller.transition(ErgonomicsMode::Submitting);
                     self.reset_prompt_history_navigation();
@@ -3071,7 +3078,7 @@ impl PaneView {
         range_selected: bool,
         transcript: &TimelineTranscript,
         selection_range: Option<&std::ops::Range<usize>>,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let id = block.id;
@@ -5068,20 +5075,16 @@ fn render_transcript_line(
         TranscriptLineKind::Command => Palette::success(),
         TranscriptLineKind::Output => Palette::muted(),
     };
-    let selected = selection.and_then(|range| {
-        let start = range.start.max(line.start);
-        let end = range.end.min(line.end);
-        (start < end).then_some((start - line.start)..(end - line.start))
+    let selected = selection.and_then(|range| transcript_line_selection_range(line, range));
+    let split = selected.and_then(|range| {
+        Some((
+            line.text.get(..range.start)?.to_owned(),
+            Some(line.text.get(range.clone())?.to_owned()),
+            line.text.get(range.end..)?.to_owned(),
+        ))
     });
-    let (before, selected_text, after) = if let Some(range) = selected {
-        (
-            line.text[..range.start].to_owned(),
-            Some(line.text[range.clone()].to_owned()),
-            line.text[range.end..].to_owned(),
-        )
-    } else {
-        (line.text.clone(), None, String::new())
-    };
+    let (before, selected_text, after) =
+        split.unwrap_or_else(|| (line.text.clone(), None, String::new()));
 
     div()
         .id(id)
@@ -5104,6 +5107,31 @@ fn render_transcript_line(
             )
         })
         .child(after)
+}
+
+fn transcript_line_selection_range(
+    line: &TranscriptLine,
+    selection: &std::ops::Range<usize>,
+) -> Option<std::ops::Range<usize>> {
+    if selection.start >= line.end || selection.end <= line.start {
+        return None;
+    }
+
+    let start = selection.start.max(line.start);
+    let end = selection.end.min(line.end);
+    if start >= end {
+        return None;
+    }
+
+    let local_start = start.checked_sub(line.start)?;
+    let local_end = end.checked_sub(line.start)?;
+    if local_start > line.text.len() || local_end > line.text.len() {
+        return None;
+    }
+
+    let local_start = floor_char_boundary(&line.text, local_start);
+    let local_end = floor_char_boundary(&line.text, local_end);
+    (local_start < local_end).then(|| local_start..local_end)
 }
 
 fn timeline_scroll_is_near_bottom(handle: &ScrollHandle) -> bool {
@@ -5392,20 +5420,6 @@ fn path_decoration_summary(decorations: &[PathDecoration]) -> String {
     }
 }
 
-fn path_state_visual(state: PathValidationState) -> (&'static str, gpui::Rgba) {
-    match state {
-        PathValidationState::ExistingFile => ("file", Palette::success()),
-        PathValidationState::ExistingDirectory => ("directory", Palette::success()),
-        PathValidationState::ExistingExecutable => ("executable", Palette::success()),
-        PathValidationState::ExistingSymlink => ("symlink", Palette::success()),
-        PathValidationState::BrokenSymlink => ("broken", Palette::danger()),
-        PathValidationState::PermissionDenied => ("permission denied", Palette::warning()),
-        PathValidationState::TimedOut => ("timed out", Palette::faint()),
-        PathValidationState::NotFound => ("new or missing", Palette::faint()),
-        PathValidationState::Unknown => ("unknown", Palette::faint()),
-    }
-}
-
 fn format_duration(milliseconds: u64) -> String {
     if milliseconds < 1_000 {
         format!("{milliseconds} ms")
@@ -5431,15 +5445,32 @@ fn bootstrap_phase_for_snapshot(
         SessionStatus::Starting => SessionBootstrapPhase::WaitingForPrompt,
         SessionStatus::Ready
             if !matches!(pane_kind, PaneKind::LocalShell)
-                || matches!(
-                    interaction_mode,
-                    InteractionMode::NativePrompt | InteractionMode::AlternateScreenCapture
-                )
-                || elapsed >= LOCAL_BOOTSTRAP_FALLBACK_GRACE =>
+                || matches!(interaction_mode, InteractionMode::NativePrompt)
+                || (elapsed >= LOCAL_BOOTSTRAP_FALLBACK_GRACE
+                    && matches!(interaction_mode, InteractionMode::ClassicTerminalFallback)) =>
         {
             SessionBootstrapPhase::Ready
         }
         SessionStatus::Ready => SessionBootstrapPhase::WaitingForPrompt,
+    }
+}
+
+fn stabilized_bootstrap_phase(
+    current: SessionBootstrapPhase,
+    next: SessionBootstrapPhase,
+    user_command_submitted: bool,
+) -> SessionBootstrapPhase {
+    if user_command_submitted
+        && matches!(current, SessionBootstrapPhase::Ready)
+        && next.is_pending()
+    {
+        // Once a command has been accepted from a verified prompt, later
+        // inline/alternate-screen snapshots belong to that command. They must not
+        // reopen the bootstrap gate and replace the running surface with the
+        // provisional composer.
+        current
+    } else {
+        next
     }
 }
 
@@ -5460,13 +5491,13 @@ fn on_off(value: bool) -> &'static str {
 mod tests {
     use super::{
         ComposerVerticalRoute, SessionBootstrapPhase, TimelineSelection, TimelineTranscript,
-        TranscriptBlock, bootstrap_phase_for_snapshot, byte_offset_for_terminal_column,
-        byte_range_to_input_positions, composer_metrics, composer_vertical_route,
-        explicit_editor_rows, floor_char_boundary, git_context_summary, history_draft_command,
-        inline_suggestion_is_safe, ipv4_segments, is_down_key, is_enter_key, is_escape_key,
-        is_ipv4_address, is_right_key, is_tab_key, is_up_key,
+        TranscriptBlock, TranscriptLine, TranscriptLineKind, bootstrap_phase_for_snapshot,
+        byte_offset_for_terminal_column, byte_range_to_input_positions, composer_metrics,
+        composer_vertical_route, explicit_editor_rows, floor_char_boundary, git_context_summary,
+        history_draft_command, inline_suggestion_is_safe, ipv4_segments, is_down_key, is_enter_key,
+        is_escape_key, is_ipv4_address, is_right_key, is_tab_key, is_up_key,
         remove_inserted_newline_before_cursor, selected_timeline_block_ids_for,
-        timeline_selection_range_for,
+        stabilized_bootstrap_phase, timeline_selection_range_for, transcript_line_selection_range,
     };
     use gpui_component::input::Position;
     use nexus_domain::{BlockId, BlockStatus, ByteRange, InteractionMode, PaneKind, SessionStatus};
@@ -5511,10 +5542,48 @@ mod tests {
             bootstrap_phase_for_snapshot(
                 &PaneKind::LocalShell,
                 SessionStatus::Ready,
+                InteractionMode::AlternateScreenCapture,
+                Duration::from_secs(1),
+            ),
+            SessionBootstrapPhase::WaitingForPrompt
+        );
+        assert_eq!(
+            bootstrap_phase_for_snapshot(
+                &PaneKind::LocalShell,
+                SessionStatus::Ready,
+                InteractionMode::AlternateScreenCapture,
+                Duration::from_secs(10),
+            ),
+            SessionBootstrapPhase::WaitingForPrompt
+        );
+        assert_eq!(
+            bootstrap_phase_for_snapshot(
+                &PaneKind::LocalShell,
+                SessionStatus::Ready,
                 InteractionMode::ClassicTerminalFallback,
                 Duration::from_secs(6),
             ),
             SessionBootstrapPhase::Ready
+        );
+    }
+
+    #[test]
+    fn accepted_command_keeps_bootstrap_ready_during_terminal_capture() {
+        assert_eq!(
+            stabilized_bootstrap_phase(
+                SessionBootstrapPhase::Ready,
+                SessionBootstrapPhase::WaitingForPrompt,
+                true,
+            ),
+            SessionBootstrapPhase::Ready
+        );
+        assert_eq!(
+            stabilized_bootstrap_phase(
+                SessionBootstrapPhase::Ready,
+                SessionBootstrapPhase::Failed,
+                true,
+            ),
+            SessionBootstrapPhase::Failed
         );
     }
 
@@ -5591,6 +5660,23 @@ mod tests {
         assert_eq!(selected.len(), 2);
         assert!(selected.contains(&first));
         assert!(selected.contains(&second));
+    }
+
+    #[test]
+    fn transcript_line_selection_ignores_disjoint_global_ranges_without_underflow() {
+        let line = TranscriptLine {
+            text: "alpha".to_owned(),
+            start: 10,
+            end: 15,
+            kind: TranscriptLineKind::Output,
+        };
+        assert_eq!(transcript_line_selection_range(&line, &(0..5)), None);
+        assert_eq!(transcript_line_selection_range(&line, &(20..25)), None);
+        assert_eq!(transcript_line_selection_range(&line, &(8..12)), Some(0..2));
+        assert_eq!(
+            transcript_line_selection_range(&line, &(12..20)),
+            Some(2..5)
+        );
     }
 
     #[test]

@@ -93,3 +93,13 @@ Local-shell bootstrap retains the native composer while prompt classification is
 Tab titles use the current directory name, retain up to the final 32 characters, align long names to the right and fade their hidden leading edge. Tab color actions resolve the target by stable `TabId`; the menu-dismiss layer is now hit-tested underneath the occluding menu, allowing color clicks to mutate the runtime tab model. Reopening the menu derives its checkmark and tint from that model. Color persistence remains process-local and does not survive an application restart.
 
 This candidate still requires Rust formatting, compilation, Clippy, workspace tests and live macOS GPUI/PTY validation before promotion to the persistent `current` tree.
+
+## Iteration 16 crash and interaction hardening
+
+The current candidate fixes the reproducible cross-block selection panic reported in `backtrace15.txt`. Transcript lines now compute a checked global-to-local intersection before subtraction or UTF-8 slicing, and disjoint lines render without selection rather than evaluating an invalid unsigned offset. Unit coverage includes the before-line and after-line cases that triggered the crash.
+
+Local-shell bootstrap no longer treats transient alternate-screen startup state as readiness. Before the first accepted command, the native composer remains authoritative until a verified prompt or a post-grace classic fallback. After a command is accepted, readiness is latched so genuine inline and alternate-screen applications retain normal terminal capture.
+
+The tab color submenu is now a separate top-level overlay with its own pointer hitbox above the dismiss layer. Selection is committed on mouse-down to the stable `TabId` model, and reopening the menu reads that model for the current swatch, tint and checkmark. Tab color remains process-local and is not persisted across application restart.
+
+The candidate still requires Cargo formatting/check/Clippy/tests and live macOS GPUI/PTY validation before promotion to `current`.

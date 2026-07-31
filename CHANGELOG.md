@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.16 — crash-safe transcript selection, stable local bootstrap and actionable tab colors (2026-07-31)
+
+- Reproduced the cross-block selection crash from `backtrace15.txt` and replaced the eager disjoint-range subtraction with an explicit checked intersection before converting global transcript offsets to line-local offsets.
+- Added regression coverage for selections entirely before and after a rendered line, partial overlaps, and the original unsigned-underflow path.
+- Kept the native composer visible while local startup scripts transiently enter inline or alternate-screen modes; only a verified native prompt or the bounded classic fallback now completes bootstrap.
+- Latched bootstrap readiness after the first accepted user command so real inline/alternate-screen applications are not hidden by startup protection.
+- Rendered the tab color submenu as an independent top-level overlay instead of an absolutely positioned child outside the main menu hitbox.
+- Applied tab colors on mouse-down with propagation stopped, retained the model-backed checkmark on reopen, and displayed the current swatch in the parent Color row.
+- Removed the two compiler warnings reported with the crash log: the unused block-render window parameter and the dead path-state visual helper.
+
 ## 0.3.15 — exact transcript drag, non-blank local bootstrap and applied tab colors (2026-07-31)
 
 - Rebased the UI fixes on `archive_v14.zip`, retaining its GPUI gradient/import and lockfile corrections.

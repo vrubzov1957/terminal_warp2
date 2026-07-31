@@ -2816,35 +2816,12 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let viewport = window.viewport_size();
+        let (left, top, _, _) = tab_menu_positions(menu.anchor, viewport.width, viewport.height);
         let menu_width = px(184.0);
-        let menu_height = px(78.0);
-        let submenu_width = px(180.0);
-        let submenu_height = px(250.0);
-        let left = clamp_pixels(
-            menu.anchor.x,
-            px(8.0),
-            pixels_max(px(8.0), viewport.width - menu_width - px(8.0)),
-        );
-        let top = clamp_pixels(
-            menu.anchor.y,
-            px(42.0),
-            pixels_max(px(42.0), viewport.height - menu_height - px(8.0)),
-        );
-        let submenu_left = if left + menu_width + submenu_width + px(12.0) <= viewport.width {
-            left + menu_width - px(4.0)
-        } else {
-            pixels_max(px(8.0), left - submenu_width + px(4.0))
-        };
-        let submenu_top = clamp_pixels(
-            top + px(32.0),
-            px(42.0),
-            pixels_max(px(42.0), viewport.height - submenu_height - px(8.0)),
-        );
         let Some(tab_index) = self.tabs.iter().position(|tab| tab.id == menu.tab_id) else {
             self.tab_menu = None;
             return div().into_any_element();
         };
-        let tab_id = menu.tab_id;
         let current_color = self
             .tabs
             .get(tab_index)
@@ -2883,10 +2860,14 @@ impl WorkspaceView {
                             .text_color(Palette::faint())
                             .child("⌘W"),
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.tab_menu = None;
-                        this.request_close_at(tab_index, cx);
-                    })),
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.tab_menu = None;
+                            this.request_close_at(tab_index, cx);
+                        }),
+                    ),
             )
             .child(
                 div()
@@ -2902,9 +2883,23 @@ impl WorkspaceView {
                     .child("Color")
                     .child(
                         div()
-                            .text_size(px(14.0))
-                            .text_color(Palette::muted())
-                            .child("›"),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .size(px(9.0))
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(rgba_opacity(Palette::foreground(), 0.28))
+                                    .bg(current_color.swatch()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .text_color(Palette::muted())
+                                    .child("›"),
+                            ),
                     )
                     .on_mouse_move(cx.listener(|this, _, _, cx| {
                         if let Some(menu) = this.tab_menu.as_mut()
@@ -2913,68 +2908,111 @@ impl WorkspaceView {
                             menu.color_submenu_open = true;
                             cx.notify();
                         }
-                    })),
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            if let Some(menu) = this.tab_menu.as_mut()
+                                && !menu.color_submenu_open
+                            {
+                                menu.color_submenu_open = true;
+                                cx.notify();
+                            }
+                        }),
+                    ),
             )
-            .when(menu.color_submenu_open, |this| {
-                this.child(
-                    div()
-                        .absolute()
-                        .left(submenu_left - left)
-                        .top(submenu_top - top)
-                        .w(submenu_width)
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(Palette::border())
-                        .bg(Palette::surface_raised())
-                        .shadow_lg()
-                        .p_1()
-                        .children(TabColor::ALL.into_iter().enumerate().map(
-                            move |(index, color)| {
-                                let selected = current_color == color;
+            .into_any_element()
+    }
+
+    fn render_tab_color_submenu_overlay(
+        &mut self,
+        menu: TabMenuState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let viewport = window.viewport_size();
+        let (_, _, left, top) = tab_menu_positions(menu.anchor, viewport.width, viewport.height);
+        let submenu_width = px(180.0);
+        let Some(tab_index) = self.tabs.iter().position(|tab| tab.id == menu.tab_id) else {
+            self.tab_menu = None;
+            return div().into_any_element();
+        };
+        let tab_id = menu.tab_id;
+        let current_color = self
+            .tabs
+            .get(tab_index)
+            .map_or(TabColor::Standard, |tab| tab.color);
+
+        div()
+            .id("tab-color-submenu")
+            .absolute()
+            .left(left)
+            .top(top)
+            .w(submenu_width)
+            .rounded_lg()
+            .border_1()
+            .border_color(Palette::border())
+            .bg(Palette::surface_raised())
+            .shadow_lg()
+            .p_1()
+            .occlude()
+            .text_size(px(11.5))
+            .text_color(Palette::foreground())
+            .children(
+                TabColor::ALL
+                    .into_iter()
+                    .enumerate()
+                    .map(move |(index, color)| {
+                        let selected = current_color == color;
+                        div()
+                            .id(("tab-color-option", index))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .h(px(32.0))
+                            .px_2()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .hover(|this| this.bg(Palette::surface()))
+                            .when(selected, |this| this.bg(rgba_opacity(color.swatch(), 0.22)))
+                            .child(
                                 div()
-                                    .id(("tab-color-option", index))
                                     .flex()
                                     .items_center()
-                                    .justify_between()
                                     .gap_2()
-                                    .h(px(32.0))
-                                    .px_2()
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .hover(|this| this.bg(Palette::surface()))
-                                    .when(selected, |this| {
-                                        this.bg(rgba_opacity(color.swatch(), 0.22))
-                                    })
                                     .child(
                                         div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .size(px(10.0))
-                                                    .rounded_full()
-                                                    .border_1()
-                                                    .border_color(rgba_opacity(
-                                                        Palette::foreground(),
-                                                        0.28,
-                                                    ))
-                                                    .bg(color.swatch()),
-                                            )
-                                            .child(color.label()),
+                                            .size(px(10.0))
+                                            .rounded_full()
+                                            .border_1()
+                                            .border_color(rgba_opacity(Palette::foreground(), 0.28))
+                                            .bg(color.swatch()),
                                     )
-                                    .when(selected, |this| {
-                                        this.child(div().text_color(Palette::accent()).child("✓"))
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.set_tab_color(tab_id, color);
-                                        this.tab_menu = None;
-                                        cx.notify();
-                                    }))
-                            },
-                        )),
-                )
-            })
+                                    .child(color.label()),
+                            )
+                            .when(selected, |this| {
+                                this.child(div().text_color(Palette::accent()).child("✓"))
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let changed = this.set_tab_color(tab_id, color);
+                                    this.tab_menu = None;
+                                    if changed {
+                                        tracing::debug!(
+                                            %tab_id,
+                                            color = color.label(),
+                                            "updated tab color"
+                                        );
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                    }),
+            )
             .into_any_element()
     }
 
@@ -3500,6 +3538,10 @@ impl Render for WorkspaceView {
             .when_some(self.tab_menu, |this, menu| {
                 this.child(self.render_tab_menu_overlay(menu, window, cx))
             })
+            .when_some(
+                self.tab_menu.filter(|menu| menu.color_submenu_open),
+                |this, menu| this.child(self.render_tab_color_submenu_overlay(menu, window, cx)),
+            )
             .when(self.menu_open, |this| this.child(self.render_menu(cx)))
             .when(self.close_confirmation.is_some(), |this| {
                 this.child(self.render_close_confirmation(cx))
@@ -3518,6 +3560,38 @@ fn clamp_pixels(value: Pixels, minimum: Pixels, maximum: Pixels) -> Pixels {
     } else {
         value
     }
+}
+
+fn tab_menu_positions(
+    anchor: Point<Pixels>,
+    viewport_width: Pixels,
+    viewport_height: Pixels,
+) -> (Pixels, Pixels, Pixels, Pixels) {
+    let menu_width = px(184.0);
+    let menu_height = px(78.0);
+    let submenu_width = px(180.0);
+    let submenu_height = px(250.0);
+    let left = clamp_pixels(
+        anchor.x,
+        px(8.0),
+        pixels_max(px(8.0), viewport_width - menu_width - px(8.0)),
+    );
+    let top = clamp_pixels(
+        anchor.y,
+        px(42.0),
+        pixels_max(px(42.0), viewport_height - menu_height - px(8.0)),
+    );
+    let submenu_left = if left + menu_width + submenu_width + px(12.0) <= viewport_width {
+        left + menu_width - px(4.0)
+    } else {
+        pixels_max(px(8.0), left - submenu_width + px(4.0))
+    };
+    let submenu_top = clamp_pixels(
+        top + px(32.0),
+        px(42.0),
+        pixels_max(px(42.0), viewport_height - submenu_height - px(8.0)),
+    );
+    (left, top, submenu_left, submenu_top)
 }
 
 fn pixels_max(left: Pixels, right: Pixels) -> Pixels {
