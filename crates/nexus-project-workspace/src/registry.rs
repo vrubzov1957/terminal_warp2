@@ -116,6 +116,15 @@ impl WorkspaceRegistry {
         Ok(())
     }
 
+    pub fn forget(&self, workspace_id: ProjectWorkspaceId) -> anyhow::Result<bool> {
+        let connection = self.open()?;
+        let changed = connection.execute(
+            "DELETE FROM project_workspace_registry WHERE workspace_id=?1",
+            [workspace_id.to_string()],
+        )?;
+        Ok(changed > 0)
+    }
+
     pub fn set_trust(
         &self,
         definition: &ProjectWorkspaceDefinition,
@@ -265,5 +274,18 @@ mod tests {
             registry.trust_for(definition.id, "changed", true).unwrap(),
             WorkspaceTrustState::ExecutionChanged
         );
+    }
+    #[test]
+    fn forgetting_registry_entry_does_not_touch_workspace_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let registry = WorkspaceRegistry::new(temp.path().join("registry.sqlite3"));
+        let definition = definition(temp.path());
+        std::fs::create_dir_all(definition.config_path.parent().unwrap()).unwrap();
+        std::fs::write(&definition.config_path, "name = \"Example\"\n").unwrap();
+        registry.register(&definition).unwrap();
+        assert_eq!(registry.list().unwrap().len(), 1);
+        assert!(registry.forget(definition.id).unwrap());
+        assert!(registry.list().unwrap().is_empty());
+        assert!(definition.config_path.is_file());
     }
 }

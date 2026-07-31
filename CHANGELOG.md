@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.18 — unified Workspaces/SSH side panel and SFTP drop isolation (2026-07-31)
+
+- Replaced the separate Project Workspace modal and SSH-only drawer with one persistent side panel containing explicit Workspaces and SSH section tabs.
+- Changed the top-bar trigger to a neutral sidebar glyph and moved the lightning identity to the SSH section; `Cmd+Shift+S` now toggles the generic panel while `Cmd+Shift+N` opens and focuses Workspaces for compatibility.
+- Added sidebar-native Project Workspace search, explicit open/create, existing-tab focus, authoritative config editing and local-registry Forget semantics that never delete `.nexus/workspace.toml`.
+- Prevented forgetting an actively open workspace and retained the trust dialog as the explicit execution-security boundary.
+- Added file-backed SSH host editing that starts from the existing model and preserves authentication, tags, proxy, remote and UI fields not exposed by the compact form.
+- Added external file drag-and-drop only to the visible SFTP directory target, with section revalidation, bounded file count, folder rejection and transfer-queue reporting; the Workspaces section has no drop behavior.
+- Added regression contracts for the unified panel, modal removal, local-only workspace forget, file-backed host edit and scoped SFTP drop.
+
 ## 0.3.17 — file-backed SSH inventory and Project Workspace foundation (2026-07-31)
 
 - Replaced SQLite-owned SSH host definitions with one `*.host.toml` file per host under a user-owned Infrastructure Workspace; runtime SQLite now retains usage/migration metadata only.

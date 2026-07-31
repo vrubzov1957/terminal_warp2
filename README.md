@@ -24,7 +24,10 @@ The workspace contains:
 - tab draft/overlay isolation, pin/reorder/duplicate/reopen metadata, explicit close controls and running/failure/unread indicators;
 - session-local zsh/Bash integration bootstrap, so native prompt and semantic blocks work without modifying the user's rc files;
 - system-OpenSSH connection broker with reusable ControlMaster sessions, native askpass routing and host-key confirmation;
-- saved SSH hosts, classic/enhanced remote pane metadata, structured SFTP directory listing, bounded transfer queues and port forwarding;
+- file-backed SSH hosts in a user-owned Infrastructure Workspace, with device-local credential bindings, external-edit refresh and non-destructive legacy migration;
+- project-owned `.nexus/workspace.toml` definitions with stable IDs, immutable spawn environments, trust/restricted opening, startup through the normal block lifecycle and workspace-scoped history;
+- a unified Workspaces/SSH side panel for project open/create/edit, file-backed host editing, SFTP browsing, transfer status and SFTP-only external file drops;
+- classic/enhanced remote pane metadata, bounded transfer queues and port forwarding;
 - configuration, theme tokens, accessibility roles, CI, packaging, fuzz targets and stress fixtures.
 
 The optional shell-completion sidecar remains disabled. Cloud sync, team vaults, proprietary SSH cryptography, transparent restoration of remote processes, output persistence, AI, split panes, image protocols and plugin runtimes remain outside the approved scope.

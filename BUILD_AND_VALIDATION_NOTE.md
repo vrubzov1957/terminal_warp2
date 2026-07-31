@@ -129,3 +129,19 @@ cargo test --workspace --all-features
 ```
 
 Live first-paint timing, GPUI focus transfer, clipboard integration and alternate-screen behavior must be verified on macOS. This environment has no Rust toolchain, zsh, AppKit or Metal runtime.
+
+## Iteration 18 validation note
+
+The unified Workspaces/SSH side-panel candidate is source-validated in the packaging environment. The static contracts verify removal of the separate workspace launcher modal, presence of the two panel sections, local-only Project Workspace forget, file-backed SSH edit state and an SFTP-scoped external file-drop target.
+
+The packaging environment does not contain Cargo, rustc, rustfmt, zsh, AppKit or a macOS drag-and-drop runtime. The following remain mandatory on the target Mac:
+
+```bash
+cargo fmt --all -- --check
+cargo check --workspace --all-targets --all-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
+RUST_LOG=${RUST_LOG:-nexus=info} cargo run -p nexus-app
+```
+
+Manual verification must cover side-panel section switching, project create/open/edit/forget, trust/restricted opening, host field preservation, SFTP drop routing, section-switch state preservation and ordinary Finder drag-and-drop behavior.

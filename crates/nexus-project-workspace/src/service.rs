@@ -51,6 +51,12 @@ impl ProjectWorkspaceService {
         self.registry.list()
     }
 
+    /// Removes only the device-local registry entry. The project-owned
+    /// `.nexus/workspace.toml` file is deliberately left untouched.
+    pub fn forget(&self, workspace_id: ProjectWorkspaceId) -> anyhow::Result<bool> {
+        self.registry.forget(workspace_id)
+    }
+
     pub fn create_minimal(
         &self,
         folder: impl AsRef<Path>,
@@ -679,5 +685,17 @@ mod tests {
                 .iter()
                 .any(|diagnostic| diagnostic.code == "deprecated.init_command")
         );
+    }
+    #[test]
+    fn forget_removes_only_the_local_registry_entry() {
+        let temp = tempfile::tempdir().unwrap();
+        let service =
+            ProjectWorkspaceService::with_registry_path(temp.path().join("registry.sqlite3"));
+        let definition = service
+            .create_minimal(temp.path(), Some("Forget Me"))
+            .unwrap();
+        assert!(service.forget(definition.id).unwrap());
+        assert!(service.list_known().unwrap().is_empty());
+        assert!(temp.path().join(CONFIG_RELATIVE_PATH).is_file());
     }
 }

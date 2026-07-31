@@ -113,3 +113,13 @@ Project Workspaces now have a dedicated domain/service crate. `<project>/.nexus/
 History records and Ctrl+R requests carry the stable project workspace ID and session-template ID. Bootstrap commands are excluded unless the workspace explicitly opts in. `Cmd+Shift+N` opens a unified launcher containing known Project Workspaces and SSH hosts.
 
 This is not the complete scope of the fourth and fifth specifications. Fleet execution, snippets/runbooks, Remote Edit, full Infrastructure Workspace schemas/indexing/trust, device-local project secret resolution, event-driven Project Workspace reload, two-level Workspace Strip/session navigation, task/SSH template activation, complete restore and macOS runtime acceptance remain open. Cargo formatting/check/Clippy/tests and live GPUI/PTY validation could not be executed in the assembly environment because no Rust toolchain or AppKit runtime is installed.
+
+## Iteration 18 unified resource panel
+
+The current candidate moves the practical Project Workspace and SSH inventory workflows into one persistent side panel. Workspaces and SSH are explicit section tabs; the top bar uses a neutral sidebar trigger and the SSH section carries the lightning identity. The former Project Workspace modal is removed. `Cmd+Shift+N` now opens the Workspaces section for compatibility, while `Cmd+Shift+S` toggles the shared panel.
+
+Project Workspace search, explicit minimal creation, existing-config open, existing-tab focus, authoritative file editing and local-only Forget are available in the panel. Forget is blocked while the workspace session remains open and never mutates `.nexus/workspace.toml`. Execution trust remains an explicit modal boundary. SSH host editing preserves fields outside the compact form and continues through the file-backed host store.
+
+External operating-system file drops are accepted only on the visible SFTP directory target inside the SSH section. Workspace navigation has no drop handler, section changes preserve browser/transfer state, and a late drop is revalidated against the active SSH section. Folder upload and recursive transfer remain outside the MVP.
+
+Cargo formatting/check/Clippy/tests and live GPUI/AppKit/SFTP drag-and-drop validation remain mandatory on the target Mac because the assembly environment has no Rust toolchain or macOS runtime.

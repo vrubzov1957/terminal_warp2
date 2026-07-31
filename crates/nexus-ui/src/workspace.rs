@@ -1,8 +1,8 @@
 use crate::{PaneView, actions::*, services::AppServices, theme::Palette};
 use gpui::{
-    AnyElement, Context, Entity, IntoElement, MouseButton, MouseDownEvent, Pixels, Point, Render,
-    ScrollHandle, ScrollWheelEvent, SharedString, Task, Window, WindowControlArea, div,
-    linear_color_stop, linear_gradient, point, prelude::*, px,
+    AnyElement, Context, Entity, ExternalPaths, IntoElement, MouseButton, MouseDownEvent, Pixels,
+    Point, Render, ScrollHandle, ScrollWheelEvent, SharedString, Task, Window, WindowControlArea,
+    div, linear_color_stop, linear_gradient, point, prelude::*, px,
 };
 use gpui_component::input::{Input, InputState};
 use gpui_component::scroll::ScrollableElement;
@@ -28,6 +28,13 @@ use std::{
 enum WorkspaceScreen {
     Terminal,
     Settings,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum SidePanelSection {
+    #[default]
+    Workspaces,
+    Ssh,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -134,19 +141,23 @@ pub struct WorkspaceView {
     pending_integration_plan: Option<IntegrationPlan>,
     history_clear_pending: bool,
     close_confirmation: Option<usize>,
-    session_launcher_open: bool,
+    side_panel_open: bool,
+    side_panel_section: SidePanelSection,
+    project_workspace_filter: Entity<InputState>,
     project_workspace_path: Entity<InputState>,
+    project_workspace_name: Entity<InputState>,
+    project_workspace_form_open: bool,
     project_workspaces: Vec<ProjectWorkspaceSummary>,
     pending_project_workspace: Option<ProjectWorkspaceDefinition>,
     project_workspace_loading: bool,
     project_workspace_notice: Option<String>,
-    ssh_panel_open: bool,
     ssh_hosts: Vec<SshHost>,
     ssh_status: HashMap<SshHostId, ConnectionStatus>,
     ssh_status_detail: HashMap<SshHostId, String>,
     ssh_connection_log: HashMap<SshHostId, VecDeque<String>>,
     ssh_filter: Entity<InputState>,
     ssh_form_open: bool,
+    ssh_editing_host: Option<SshHostId>,
     ssh_label: Entity<InputState>,
     ssh_hostname: Entity<InputState>,
     ssh_port: Entity<InputState>,
@@ -213,9 +224,19 @@ impl WorkspaceView {
                 .placeholder("Search settings")
                 .clean_on_escape()
         });
+        let project_workspace_filter = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Search workspaces")
+                .clean_on_escape()
+        });
         let project_workspace_path = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("/path/to/project")
+                .clean_on_escape()
+        });
+        let project_workspace_name = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Optional display name")
                 .clean_on_escape()
         });
         let ssh_filter = cx.new(|cx| {
@@ -256,19 +277,23 @@ impl WorkspaceView {
             pending_integration_plan: None,
             history_clear_pending: false,
             close_confirmation: None,
-            session_launcher_open: false,
+            side_panel_open: false,
+            side_panel_section: SidePanelSection::Workspaces,
+            project_workspace_filter,
             project_workspace_path,
+            project_workspace_name,
+            project_workspace_form_open: false,
             project_workspaces: Vec::new(),
             pending_project_workspace: None,
             project_workspace_loading: false,
             project_workspace_notice: None,
-            ssh_panel_open: false,
             ssh_hosts: Vec::new(),
             ssh_status: HashMap::new(),
             ssh_status_detail: HashMap::new(),
             ssh_connection_log: HashMap::new(),
             ssh_filter,
             ssh_form_open: false,
+            ssh_editing_host: None,
             ssh_label,
             ssh_hostname,
             ssh_port,
@@ -390,19 +415,14 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.session_launcher_open = true;
+        self.side_panel_open = true;
+        self.side_panel_section = SidePanelSection::Workspaces;
         self.menu_open = false;
+        self.tab_menu = None;
         self.project_workspace_notice = None;
         self.refresh_project_workspaces(window, cx);
-        self.project_workspace_path
+        self.project_workspace_filter
             .update(cx, |input, cx| input.focus(window, cx));
-        cx.notify();
-    }
-
-    fn close_session_launcher(&mut self, cx: &mut Context<Self>) {
-        self.session_launcher_open = false;
-        self.pending_project_workspace = None;
-        self.project_workspace_loading = false;
         cx.notify();
     }
 
@@ -410,6 +430,7 @@ impl WorkspaceView {
         &mut self,
         path: PathBuf,
         create_if_missing: bool,
+        create_name: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -428,7 +449,7 @@ impl WorkspaceView {
                     let definition = match service.open_folder(&path) {
                         Ok(definition) => definition,
                         Err(error) if create_if_missing => service
-                            .create_minimal(&path, None)
+                            .create_minimal(&path, create_name.as_deref())
                             .map_err(|create_error| {
                                 anyhow::anyhow!(
                                     "open failed ({error}); create failed ({create_error})"
@@ -506,7 +527,102 @@ impl WorkspaceView {
         } else {
             PathBuf::from(value)
         };
-        self.request_project_workspace(expanded, create_if_missing, window, cx);
+        let create_name = create_if_missing
+            .then(|| {
+                self.project_workspace_name
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_owned()
+            })
+            .filter(|name| !name.is_empty());
+        self.request_project_workspace(expanded, create_if_missing, create_name, window, cx);
+    }
+
+    fn forget_project_workspace(
+        &mut self,
+        workspace_id: ProjectWorkspaceId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.project_workspace_loading {
+            return;
+        }
+        if self
+            .tabs
+            .iter()
+            .any(|tab| tab.project_workspace_id == Some(workspace_id))
+        {
+            self.project_workspace_notice = Some(
+                "Close the open workspace tab before forgetting its local registry entry."
+                    .to_owned(),
+            );
+            cx.notify();
+            return;
+        }
+        self.project_workspace_loading = true;
+        self.project_workspace_notice =
+            Some("Removing workspace from this device’s recent list…".to_owned());
+        let service = self.services.project_workspaces.clone();
+        let (sender, receiver) = flume::bounded(1);
+        let spawn = std::thread::Builder::new()
+            .name("nexus-project-workspace-forget".to_owned())
+            .spawn(move || {
+                let _ = sender.send(
+                    service
+                        .forget(workspace_id)
+                        .map_err(|error| error.to_string()),
+                );
+            });
+        if let Err(error) = spawn {
+            self.project_workspace_loading = false;
+            self.project_workspace_notice = Some(format!(
+                "Could not start workspace registry update: {error}"
+            ));
+            cx.notify();
+            return;
+        }
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let result = receiver.recv_async().await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.project_workspace_loading = false;
+                match result {
+                    Ok(Ok(true)) => {
+                        this.project_workspace_notice = Some(
+                            "Workspace was forgotten locally; its .nexus/workspace.toml file was not changed."
+                                .to_owned(),
+                        );
+                        this.refresh_project_workspaces(window, cx);
+                    }
+                    Ok(Ok(false)) => {
+                        this.project_workspace_notice =
+                            Some("Workspace was already absent from the local registry.".to_owned());
+                    }
+                    Ok(Err(error)) => this.project_workspace_notice = Some(error),
+                    Err(_) => {
+                        this.project_workspace_notice = Some(
+                            "Workspace registry update stopped unexpectedly".to_owned(),
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self._tasks.push(task);
+        cx.notify();
+    }
+
+    fn open_project_workspace_config(&mut self, config_path: PathBuf, cx: &mut Context<Self>) {
+        match open_path_with_system(&config_path) {
+            Ok(()) => {
+                self.project_workspace_notice = Some(format!(
+                    "Opened {} in the system editor.",
+                    config_path.display()
+                ));
+            }
+            Err(error) => self.project_workspace_notice = Some(error),
+        }
+        cx.notify();
     }
 
     fn resolve_pending_project_workspace(
@@ -588,8 +704,10 @@ impl WorkspaceView {
         {
             self.active_tab = index;
             self.tab_scroll.scroll_to_item(index);
-            self.session_launcher_open = false;
             self.pending_project_workspace = None;
+            self.project_workspace_form_open = false;
+            clear_input(&self.project_workspace_path, window, cx);
+            clear_input(&self.project_workspace_name, window, cx);
             self.focus_active(window, cx);
             return;
         }
@@ -613,8 +731,10 @@ impl WorkspaceView {
         self.active_tab = self.tabs.len().saturating_sub(1);
         self.tab_scroll.scroll_to_item(self.active_tab);
         self.screen = WorkspaceScreen::Terminal;
-        self.session_launcher_open = false;
         self.pending_project_workspace = None;
+        self.project_workspace_form_open = false;
+        clear_input(&self.project_workspace_path, window, cx);
+        clear_input(&self.project_workspace_name, window, cx);
         self.project_workspace_notice =
             Some(format!("Opened project workspace {}", definition.name));
         self.refresh_project_workspaces(window, cx);
@@ -779,15 +899,19 @@ impl WorkspaceView {
         }
     }
 
-    fn toggle_ssh_manager_action(
+    fn toggle_side_panel_action(
         &mut self,
-        _: &ToggleSshManager,
-        _: &mut Window,
+        _: &ToggleSidePanel,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.ssh_panel_open = !self.ssh_panel_open;
+        self.side_panel_open = !self.side_panel_open;
         self.screen = WorkspaceScreen::Terminal;
         self.menu_open = false;
+        self.tab_menu = None;
+        if self.side_panel_open && self.side_panel_section == SidePanelSection::Workspaces {
+            self.refresh_project_workspaces(window, cx);
+        }
         cx.notify();
     }
 
@@ -899,6 +1023,35 @@ impl WorkspaceView {
         self._tasks.push(task);
     }
 
+    fn begin_new_ssh_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ssh_editing_host = None;
+        self.ssh_form_open = true;
+        clear_input(&self.ssh_label, window, cx);
+        clear_input(&self.ssh_hostname, window, cx);
+        set_input_value(&self.ssh_port, "22", window, cx);
+        set_input_value(
+            &self.ssh_username,
+            std::env::var("USER").unwrap_or_default(),
+            window,
+            cx,
+        );
+        self.ssh_label
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    fn begin_edit_ssh_host(&mut self, host: SshHost, window: &mut Window, cx: &mut Context<Self>) {
+        self.ssh_editing_host = Some(host.id);
+        self.ssh_form_open = true;
+        set_input_value(&self.ssh_label, host.label, window, cx);
+        set_input_value(&self.ssh_hostname, host.hostname, window, cx);
+        set_input_value(&self.ssh_port, host.port.to_string(), window, cx);
+        set_input_value(&self.ssh_username, host.username, window, cx);
+        self.ssh_label
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
     fn save_ssh_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let label = self.ssh_label.read(cx).value().trim().to_owned();
         let hostname = self.ssh_hostname.read(cx).value().trim().to_owned();
@@ -917,13 +1070,16 @@ impl WorkspaceView {
                 }
             }
         };
-        let draft = SshHostDraft {
-            label,
-            hostname,
-            username,
-            port,
-            ..SshHostDraft::default()
-        };
+        let mut draft = self
+            .ssh_editing_host
+            .and_then(|host_id| self.ssh_hosts.iter().find(|host| host.id == host_id))
+            .map(ssh_host_draft_from_existing)
+            .unwrap_or_default();
+        draft.id = self.ssh_editing_host;
+        draft.label = label;
+        draft.hostname = hostname;
+        draft.username = username;
+        draft.port = port;
         let receiver = match self.services.ssh.save_host(draft) {
             Ok(receiver) => receiver,
             Err(error) => {
@@ -937,6 +1093,7 @@ impl WorkspaceView {
                 let _ = this.update_in(cx, |this, window, cx| match result {
                     Ok(host) => {
                         this.ssh_form_open = false;
+                        this.ssh_editing_host = None;
                         this.ssh_hosts.retain(|item| item.id != host.id);
                         this.ssh_hosts.push(host.clone());
                         this.ssh_hosts
@@ -1263,6 +1420,74 @@ impl WorkspaceView {
             }
         });
         self._tasks.push(task);
+    }
+
+    fn queue_dropped_uploads(
+        &mut self,
+        host_id: SshHostId,
+        destination_directory: RemotePath,
+        paths: &[PathBuf],
+        cx: &mut Context<Self>,
+    ) {
+        const MAX_DROPPED_FILES: usize = 32;
+        let mut queued = 0usize;
+        let mut rejected = 0usize;
+        let mut first_error = None;
+
+        for local_path in paths.iter().take(MAX_DROPPED_FILES) {
+            if !local_path.is_file() {
+                rejected += 1;
+                continue;
+            }
+            let Some(file_name) = local_path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .filter(|value| !value.is_empty())
+            else {
+                rejected += 1;
+                continue;
+            };
+            let result = destination_directory
+                .join(file_name)
+                .and_then(|remote_path| {
+                    self.services
+                        .ssh
+                        .start_transfer(TransferRequest::upload(
+                            host_id,
+                            local_path.clone(),
+                            remote_path,
+                        ))
+                        .map(|_| ())
+                        .map_err(|error| error.to_string())
+                });
+            match result {
+                Ok(()) => queued += 1,
+                Err(error) => {
+                    rejected += 1;
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+
+        rejected += paths.len().saturating_sub(MAX_DROPPED_FILES);
+        self.settings_notice = Some(match (queued, rejected, first_error) {
+            (0, _, Some(error)) => format!("No files were queued: {error}"),
+            (0, _, None) => {
+                "Drop regular files into the SFTP area; folders are not uploaded in the MVP."
+                    .to_owned()
+            }
+            (queued, 0, _) => format!(
+                "Queued {queued} file(s) for upload to {}.",
+                remote_path_display(&destination_directory)
+            ),
+            (queued, rejected, Some(error)) => {
+                format!("Queued {queued} file(s); skipped {rejected}. First error: {error}")
+            }
+            (queued, rejected, None) => {
+                format!("Queued {queued} file(s); skipped {rejected} non-file or excess item(s).")
+            }
+        });
+        cx.notify();
     }
 
     fn handle_ssh_event(&mut self, event: SshEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1662,6 +1887,112 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    fn render_side_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let section = self.side_panel_section;
+        let workspace_count = self.project_workspaces.len();
+        let host_count = self.ssh_hosts.len();
+        let active_transfers = self
+            .transfers
+            .values()
+            .filter(|transfer| {
+                matches!(
+                    transfer.state,
+                    TransferState::Queued
+                        | TransferState::Connecting
+                        | TransferState::Running
+                        | TransferState::Finalizing
+                )
+            })
+            .count();
+        let content: AnyElement = match section {
+            SidePanelSection::Workspaces => {
+                self.render_project_workspace_panel(cx).into_any_element()
+            }
+            SidePanelSection::Ssh => self.render_ssh_panel(cx).into_any_element(),
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .w(px(320.0))
+            .min_w(px(320.0))
+            .max_w(px(320.0))
+            .min_h_0()
+            .border_l_1()
+            .border_color(Palette::border())
+            .bg(Palette::surface_muted())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_2()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(Palette::border())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(side_panel_tab(
+                                "side-panel-workspaces",
+                                "▦",
+                                "Workspaces",
+                                workspace_count,
+                                section == SidePanelSection::Workspaces,
+                                cx.listener(|this, _, window, cx| {
+                                    this.side_panel_section = SidePanelSection::Workspaces;
+                                    this.refresh_project_workspaces(window, cx);
+                                    this.project_workspace_filter
+                                        .update(cx, |input, cx| input.focus(window, cx));
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(side_panel_tab(
+                                "side-panel-ssh",
+                                "⚡",
+                                "SSH",
+                                host_count,
+                                section == SidePanelSection::Ssh,
+                                cx.listener(|this, _, _, cx| {
+                                    this.side_panel_section = SidePanelSection::Ssh;
+                                    cx.notify();
+                                }),
+                            ))
+                            .when(active_transfers > 0, |this| {
+                                this.child(
+                                    div()
+                                        .ml_1()
+                                        .rounded_full()
+                                        .bg(Palette::accent())
+                                        .px_2()
+                                        .py(px(1.0))
+                                        .text_size(px(8.5))
+                                        .text_color(Palette::background())
+                                        .child(format!("{active_transfers}")),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("close-side-panel")
+                            .cursor_pointer()
+                            .rounded_md()
+                            .px_2()
+                            .py_1()
+                            .text_color(Palette::muted())
+                            .hover(|this| this.bg(Palette::surface_raised()))
+                            .child("×")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.side_panel_open = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(content)
+    }
+
     fn render_ssh_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let query = self.ssh_filter.read(cx).value().to_lowercase();
         let hosts = self
@@ -1704,40 +2035,8 @@ impl WorkspaceView {
         div()
             .flex()
             .flex_col()
-            .w(px(320.0))
+            .flex_1()
             .min_h_0()
-            .border_l_1()
-            .border_color(Palette::border())
-            .bg(Palette::surface_muted())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px_3()
-                    .py_3()
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .text_color(Palette::foreground())
-                            .child("SSH Manager"),
-                    )
-                    .child(
-                        div()
-                            .id("close-ssh-panel")
-                            .cursor_pointer()
-                            .rounded_md()
-                            .px_2()
-                            .py_1()
-                            .text_color(Palette::muted())
-                            .hover(|this| this.bg(Palette::surface_raised()))
-                            .child("×")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.ssh_panel_open = false;
-                                cx.notify();
-                            })),
-                    ),
-            )
             .child(
                 div()
                     .mx_3()
@@ -1759,9 +2058,14 @@ impl WorkspaceView {
                     .child(sidebar_button(
                         "add-ssh-host",
                         if self.ssh_form_open { "Cancel" } else { "+ Host" },
-                        cx.listener(|this, _, _, cx| {
-                            this.ssh_form_open = !this.ssh_form_open;
-                            cx.notify();
+                        cx.listener(|this, _, window, cx| {
+                            if this.ssh_form_open {
+                                this.ssh_form_open = false;
+                                this.ssh_editing_host = None;
+                                cx.notify();
+                            } else {
+                                this.begin_new_ssh_host(window, cx);
+                            }
                         }),
                     ))
                     .child(sidebar_button(
@@ -1804,12 +2108,30 @@ impl WorkspaceView {
                                 .justify_end()
                                 .child(sidebar_button(
                                     "save-ssh-host",
-                                    "Save host",
+                                    if self.ssh_editing_host.is_some() {
+                                        "Save changes"
+                                    } else {
+                                        "Save host"
+                                    },
                                     cx.listener(|this, _, window, cx| {
                                         this.save_ssh_host(window, cx);
                                     }),
                                 )),
                         ),
+                )
+            })
+            .when_some(self.settings_notice.clone(), |this, notice| {
+                this.child(
+                    div()
+                        .mx_3()
+                        .mb_2()
+                        .rounded_md()
+                        .bg(Palette::surface())
+                        .px_2()
+                        .py_2()
+                        .text_size(px(9.5))
+                        .text_color(Palette::muted())
+                        .child(notice),
                 )
             })
             .child(
@@ -1820,6 +2142,7 @@ impl WorkspaceView {
                     .when_some(remote_path, |this, path| {
                         let path_label = ellipsize_middle(&remote_path_display(&path), 42);
                         let parent = path.parent();
+                        let drop_destination = path.clone();
                         this.child(
                             div()
                                 .mx_3()
@@ -1946,6 +2269,47 @@ impl WorkspaceView {
                                                 .text_color(Palette::muted())
                                                 .child(path_label),
                                         ),
+                                )
+                                .child(
+                                    div()
+                                        .id("sftp-file-drop-target")
+                                        .mx_2()
+                                        .my_2()
+                                        .rounded_md()
+                                        .border_1()
+                                        .border_color(Palette::border())
+                                        .bg(Palette::surface_muted())
+                                        .px_3()
+                                        .py_2()
+                                        .text_size(px(9.2))
+                                        .text_color(Palette::muted())
+                                        .child(format!(
+                                            "Drop files here to upload into {}",
+                                            remote_path_display(&drop_destination)
+                                        ))
+                                        .can_drop(|value, _, _| {
+                                            value
+                                                .downcast_ref::<ExternalPaths>()
+                                                .is_some_and(|paths| !paths.paths().is_empty())
+                                        })
+                                        .on_drop(cx.listener({
+                                            let destination = drop_destination.clone();
+                                            move |this, paths: &ExternalPaths, _, cx| {
+                                                if this.side_panel_section
+                                                    != SidePanelSection::Ssh
+                                                {
+                                                    return;
+                                                }
+                                                if let Some(host_id) = remote_browser_host {
+                                                    this.queue_dropped_uploads(
+                                                        host_id,
+                                                        destination.clone(),
+                                                        paths.paths(),
+                                                        cx,
+                                                    );
+                                                }
+                                            }
+                                        })),
                                 )
                                 .when(remote_browser_loading, |this| {
                                     this.child(
@@ -2167,6 +2531,7 @@ impl WorkspaceView {
                     .when(self.remote_browser_path.is_none(), |this| {
                         this.children(hosts.into_iter().enumerate().map(|(index, host)| {
                             let host_id = host.id;
+                            let edit_host = host.clone();
                             let status = self
                                 .ssh_status
                                 .get(&host_id)
@@ -2237,6 +2602,17 @@ impl WorkspaceView {
                                             "Open",
                                             cx.listener(move |this, _, window, cx| {
                                                 this.connect_ssh_host(host_id, window, cx);
+                                            }),
+                                        ))
+                                        .child(sidebar_button(
+                                            ("edit-ssh-host", index),
+                                            "Edit",
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.begin_edit_ssh_host(
+                                                    edit_host.clone(),
+                                                    window,
+                                                    cx,
+                                                );
                                             }),
                                         ))
                                         .when(status == ConnectionStatus::Connected, |this| {
@@ -2738,7 +3114,7 @@ impl WorkspaceView {
     fn render_top_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active_tab = self.active_tab;
         let fullscreen = window.is_fullscreen();
-        let fixed_width = if fullscreen { 348.0 } else { 272.0 };
+        let fixed_width = if fullscreen { 300.0 } else { 224.0 };
         let available_width = pixels_max(window.viewport_size().width - px(fixed_width), px(96.0));
         let tab_width = if self.tabs.is_empty() {
             px(0.0)
@@ -3005,27 +3381,6 @@ impl WorkspaceView {
             })
             .child(
                 div()
-                    .id("session-launcher-button")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(48.0))
-                    .h_full()
-                    .flex_shrink_0()
-                    .cursor_pointer()
-                    .text_size(px(10.0))
-                    .text_color(Palette::muted())
-                    .hover(|this| {
-                        this.bg(Palette::surface_raised())
-                            .text_color(Palette::foreground())
-                    })
-                    .child("⌘⇧N")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_session_launcher_action(&OpenSessionLauncher, window, cx);
-                    })),
-            )
-            .child(
-                div()
                     .id("new-tab-button")
                     .flex()
                     .items_center()
@@ -3081,7 +3436,7 @@ impl WorkspaceView {
             )
             .child(
                 div()
-                    .id("ssh-manager-toggle")
+                    .id("side-panel-toggle")
                     .flex()
                     .items_center()
                     .justify_center()
@@ -3090,18 +3445,23 @@ impl WorkspaceView {
                     .flex_shrink_0()
                     .cursor_pointer()
                     .text_size(px(15.0))
-                    .text_color(if self.ssh_panel_open {
+                    .text_color(if self.side_panel_open {
                         Palette::accent()
                     } else {
                         Palette::muted()
                     })
                     .hover(|this| this.bg(Palette::surface_raised()))
-                    .child("⌁")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.ssh_panel_open = !this.ssh_panel_open;
+                    .child(side_panel_toggle_icon(self.side_panel_open))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.side_panel_open = !this.side_panel_open;
                         this.screen = WorkspaceScreen::Terminal;
                         this.menu_open = false;
                         this.tab_menu = None;
+                        if this.side_panel_open
+                            && this.side_panel_section == SidePanelSection::Workspaces
+                        {
+                            this.refresh_project_workspaces(window, cx);
+                        }
                         cx.notify();
                     })),
             )
@@ -3717,212 +4077,320 @@ impl WorkspaceView {
             )
     }
 
-    fn render_session_launcher(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let workspaces = self.project_workspaces.clone();
-        let ssh_hosts = self.ssh_hosts.clone();
+    fn render_project_workspace_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let query = self
+            .project_workspace_filter
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase();
+        let workspaces = self
+            .project_workspaces
+            .iter()
+            .filter(|workspace| {
+                query.is_empty()
+                    || workspace.name.to_lowercase().contains(&query)
+                    || workspace
+                        .root
+                        .to_string_lossy()
+                        .to_lowercase()
+                        .contains(&query)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
         let loading = self.project_workspace_loading;
         let notice = self.project_workspace_notice.clone();
+
         div()
-            .absolute()
-            .inset_0()
             .flex()
-            .items_start()
-            .justify_center()
-            .pt(px(76.0))
-            .bg(gpui::rgba(0x00000099))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.close_session_launcher(cx);
-                }),
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(
+                div()
+                    .px_3()
+                    .pt_3()
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(Palette::foreground())
+                            .child("Project workspaces"),
+                    )
+                    .child(
+                        div()
+                            .mt_1()
+                            .text_size(px(9.5))
+                            .text_color(Palette::muted())
+                            .child(
+                                "Open a familiar project shell with its own cwd, environment and startup plan.",
+                            ),
+                    ),
             )
             .child(
                 div()
-                    .id("session-launcher-card")
-                    .w(px(620.0))
-                    .max_h(px(650.0))
-                    .rounded_lg()
+                    .mx_3()
+                    .mt_3()
+                    .rounded_md()
                     .border_1()
                     .border_color(Palette::border())
-                    .bg(Palette::surface_raised())
-                    .p_4()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .bg(Palette::background())
+                    .px_2()
+                    .py_1()
+                    .child(Input::new(&self.project_workspace_filter).appearance(false)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_3()
+                    .child(sidebar_button(
+                        "toggle-project-workspace-form",
+                        if self.project_workspace_form_open {
+                            "Cancel"
+                        } else {
+                            "+ Workspace"
+                        },
+                        cx.listener(|this, _, window, cx| {
+                            this.project_workspace_form_open =
+                                !this.project_workspace_form_open;
+                            if this.project_workspace_form_open {
+                                this.project_workspace_path
+                                    .update(cx, |input, cx| input.focus(window, cx));
+                            }
+                            cx.notify();
+                        }),
+                    ))
+                    .child(sidebar_button(
+                        "refresh-project-workspaces",
+                        "Refresh",
+                        cx.listener(|this, _, window, cx| {
+                            this.refresh_project_workspaces(window, cx);
+                        }),
+                    )),
+            )
+            .when(self.project_workspace_form_open, |this| {
+                this.child(
+                    div()
+                        .mx_3()
+                        .mb_3()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(Palette::border())
+                        .bg(Palette::background())
+                        .p_3()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(form_input("Project folder", &self.project_workspace_path))
+                        .child(form_input(
+                            "Display name (creation only)",
+                            &self.project_workspace_name,
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(9.0))
+                                .text_color(Palette::faint())
+                                .child(
+                                    "Open uses an existing .nexus/workspace.toml. Create writes a minimal config only after this explicit action.",
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(sidebar_button(
+                                    "open-project-workspace",
+                                    "Open",
+                                    cx.listener(|this, _, window, cx| {
+                                        this.request_workspace_path(false, window, cx);
+                                    }),
+                                ))
+                                .child(sidebar_button(
+                                    "create-project-workspace",
+                                    "Create + open",
+                                    cx.listener(|this, _, window, cx| {
+                                        this.request_workspace_path(true, window, cx);
+                                    }),
+                                )),
+                        ),
+                )
+            })
+            .when_some(notice, |this, notice| {
+                this.child(
+                    div()
+                        .mx_3()
+                        .mb_2()
+                        .rounded_md()
+                        .bg(Palette::surface())
+                        .px_2()
+                        .py_2()
+                        .text_size(px(9.5))
+                        .text_color(if loading {
+                            Palette::accent()
+                        } else {
+                            Palette::muted()
+                        })
+                        .child(notice),
+                )
+            })
+            .child(
+                div()
+                    .px_3()
+                    .pb_2()
+                    .text_size(px(9.0))
+                    .text_color(Palette::faint())
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(16.0))
-                                    .text_color(Palette::foreground())
-                                    .child("Open session"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .text_color(Palette::muted())
-                                    .child("Projects and SSH hosts"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .mt_3()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(Palette::border())
-                            .bg(Palette::background())
-                            .px_2()
-                            .child(Input::new(&self.project_workspace_path).appearance(false)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .mt_2()
-                            .child(dialog_button(
-                                "open-project-workspace",
-                                "Open workspace",
-                                true,
-                                cx.listener(|this, _, window, cx| {
-                                    this.request_workspace_path(false, window, cx);
-                                }),
-                            ))
-                            .child(dialog_button(
-                                "create-project-workspace",
-                                "Create config and open",
-                                false,
-                                cx.listener(|this, _, window, cx| {
-                                    this.request_workspace_path(true, window, cx);
-                                }),
-                            ))
-                            .child(dialog_button(
-                                "cancel-session-launcher",
-                                "Cancel",
-                                false,
-                                cx.listener(|this, _, _, cx| {
-                                    this.close_session_launcher(cx);
-                                }),
-                            )),
-                    )
-                    .when_some(notice, |this, notice| {
+                        "Environment and startup rules stay in the project-owned config. Edit opens that file directly; Forget removes only this device’s registry entry.",
+                    ),
+            )
+            .child(
+                div()
+                    .id("project-workspace-sidebar-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .px_3()
+                    .pb_3()
+                    .when(workspaces.is_empty(), |this| {
                         this.child(
                             div()
-                                .mt_2()
+                                .rounded_lg()
+                                .border_1()
+                                .border_color(Palette::border())
+                                .bg(Palette::background())
+                                .p_3()
                                 .text_size(px(10.0))
-                                .text_color(if loading {
-                                    Palette::accent()
+                                .text_color(Palette::muted())
+                                .child(if query.is_empty() {
+                                    "No known project workspaces. Open a folder or create a minimal config."
                                 } else {
-                                    Palette::muted()
-                                })
-                                .child(notice),
+                                    "No workspace matches this search."
+                                }),
                         )
                     })
-                    .child(
-                        div()
-                            .mt_4()
-                            .text_size(px(10.0))
-                            .text_color(Palette::muted())
-                            .child("PROJECT WORKSPACES"),
-                    )
-                    .child(
-                        div()
-                            .id("known-project-workspaces-scroll")
-                            .mt_1()
-                            .max_h(px(220.0))
-                            .overflow_y_scroll()
-                            .children(workspaces.into_iter().enumerate().map(
-                                |(index, workspace)| {
-                                    let path = workspace.root.clone();
-                                    let trust = format!("{:?}", workspace.trust);
+                    .children(workspaces.into_iter().enumerate().map(
+                        |(index, workspace)| {
+                            let workspace_id = workspace.id;
+                            let root = workspace.root.clone();
+                            let config_path = workspace.config_path.clone();
+                            let trust = workspace_trust_label(workspace.trust);
+                            let open = self
+                                .tabs
+                                .iter()
+                                .any(|tab| tab.project_workspace_id == Some(workspace_id));
+                            let path_label =
+                                ellipsize_middle(&workspace.root.display().to_string(), 40);
+                            let invalid = workspace.invalid;
+                            div()
+                                .id(("project-workspace-row", index))
+                                .mb_2()
+                                .rounded_lg()
+                                .border_1()
+                                .border_color(if invalid {
+                                    Palette::danger()
+                                } else {
+                                    Palette::border()
+                                })
+                                .bg(Palette::background())
+                                .p_3()
+                                .child(
                                     div()
-                                        .id(("known-project-workspace", index))
                                         .flex()
-                                        .items_center()
+                                        .items_start()
                                         .justify_between()
-                                        .px_2()
-                                        .py_2()
-                                        .rounded_md()
-                                        .cursor_pointer()
-                                        .hover(|this| this.bg(Palette::surface()))
+                                        .gap_2()
                                         .child(
                                             div()
                                                 .min_w_0()
                                                 .child(
                                                     div()
-                                                        .text_size(px(12.0))
+                                                        .text_size(px(11.5))
                                                         .text_color(Palette::foreground())
                                                         .child(workspace.name),
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_size(px(9.0))
-                                                        .text_color(Palette::muted())
-                                                        .child(
-                                                            workspace.root.display().to_string(),
-                                                        ),
+                                                        .mt_1()
+                                                        .text_size(px(8.8))
+                                                        .text_color(Palette::faint())
+                                                        .child(path_label),
                                                 ),
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(9.0))
-                                                .text_color(Palette::muted())
-                                                .child(trust),
-                                        )
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.request_project_workspace(
-                                                path.clone(),
-                                                false,
-                                                window,
-                                                cx,
-                                            );
-                                        }))
-                                },
-                            )),
-                    )
-                    .child(
-                        div()
-                            .mt_3()
-                            .text_size(px(10.0))
-                            .text_color(Palette::muted())
-                            .child("SSH HOSTS"),
-                    )
-                    .child(
-                        div()
-                            .id("launcher-ssh-hosts-scroll")
-                            .mt_1()
-                            .max_h(px(160.0))
-                            .overflow_y_scroll()
-                            .children(ssh_hosts.into_iter().enumerate().map(|(index, host)| {
-                                let host_id = host.id;
-                                div()
-                                    .id(("launcher-ssh-host", index))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .px_2()
-                                    .py_2()
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .hover(|this| this.bg(Palette::surface()))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.0))
-                                            .text_color(Palette::foreground())
-                                            .child(host.label.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(9.0))
-                                            .text_color(Palette::muted())
-                                            .child(host.display_address()),
-                                    )
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.session_launcher_open = false;
-                                        this.connect_ssh_host(host_id, window, cx);
-                                    }))
-                            })),
-                    ),
+                                                .rounded_full()
+                                                .bg(if invalid {
+                                                    rgba_opacity(Palette::danger(), 0.18)
+                                                } else if open {
+                                                    rgba_opacity(Palette::success(), 0.18)
+                                                } else {
+                                                    Palette::surface()
+                                                })
+                                                .px_2()
+                                                .py(px(1.0))
+                                                .text_size(px(8.2))
+                                                .text_color(if invalid {
+                                                    Palette::danger()
+                                                } else if open {
+                                                    Palette::success()
+                                                } else {
+                                                    Palette::muted()
+                                                })
+                                                .child(if invalid {
+                                                    "INVALID"
+                                                } else if open {
+                                                    "OPEN"
+                                                } else {
+                                                    trust
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .mt_3()
+                                        .child(sidebar_button(
+                                            ("open-known-project-workspace", index),
+                                            if open { "Focus" } else { "Open" },
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.request_project_workspace(
+                                                    root.clone(),
+                                                    false,
+                                                    None,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        ))
+                                        .child(sidebar_button(
+                                            ("edit-project-workspace-config", index),
+                                            "Edit config",
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.open_project_workspace_config(
+                                                    config_path.clone(),
+                                                    cx,
+                                                );
+                                            }),
+                                        ))
+                                        .child(sidebar_button(
+                                            ("forget-project-workspace", index),
+                                            "Forget",
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.forget_project_workspace(
+                                                    workspace_id,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        )),
+                                )
+                        },
+                    )),
             )
     }
 
@@ -4117,7 +4585,7 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::clear_visual_history))
             .on_action(cx.listener(Self::previous_block))
             .on_action(cx.listener(Self::next_block))
-            .on_action(cx.listener(Self::toggle_ssh_manager_action))
+            .on_action(cx.listener(Self::toggle_side_panel_action))
             .on_action(cx.listener(Self::open_session_launcher_action))
             .on_action(cx.listener(Self::toggle_full_screen))
             .on_key_down(cx.listener(|this, _, window, cx| {
@@ -4153,8 +4621,8 @@ impl Render for WorkspaceView {
                                     .child(ssh_connection_overlay),
                             )
                         })
-                        .when(self.ssh_panel_open, |this| {
-                            this.child(self.render_ssh_panel(cx))
+                        .when(self.side_panel_open, |this| {
+                            this.child(self.render_side_panel(cx))
                         }),
                 )
             })
@@ -4192,10 +4660,6 @@ impl Render for WorkspaceView {
                 |this, menu| this.child(self.render_tab_color_submenu_overlay(menu, window, cx)),
             )
             .when(self.menu_open, |this| this.child(self.render_menu(cx)))
-            .when(
-                self.session_launcher_open && self.pending_project_workspace.is_none(),
-                |this| this.child(self.render_session_launcher(cx)),
-            )
             .when(self.pending_project_workspace.is_some(), |this| {
                 this.child(self.render_project_workspace_review(cx))
             })
@@ -4535,6 +4999,112 @@ fn remote_nav_button(
         })
 }
 
+fn side_panel_toggle_icon(active: bool) -> impl IntoElement {
+    let color = if active {
+        Palette::accent()
+    } else {
+        Palette::muted()
+    };
+    div()
+        .flex()
+        .w(px(16.0))
+        .h(px(13.0))
+        .rounded_md()
+        .border_1()
+        .border_color(color)
+        .child(
+            div()
+                .w(px(5.0))
+                .h_full()
+                .border_r_1()
+                .border_color(color)
+                .bg(rgba_opacity(color, if active { 0.24 } else { 0.12 })),
+        )
+}
+
+fn side_panel_tab(
+    id: &'static str,
+    icon: &'static str,
+    label: &'static str,
+    count: usize,
+    active: bool,
+    listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap_1()
+        .rounded_md()
+        .px_2()
+        .py_1()
+        .cursor_pointer()
+        .bg(if active {
+            Palette::surface_raised()
+        } else {
+            Palette::surface_muted()
+        })
+        .text_size(px(9.5))
+        .text_color(if active {
+            Palette::foreground()
+        } else {
+            Palette::muted()
+        })
+        .hover(|this| {
+            this.bg(Palette::surface_raised())
+                .text_color(Palette::foreground())
+        })
+        .child(icon)
+        .child(label)
+        .child(
+            div()
+                .ml_1()
+                .text_size(px(8.0))
+                .text_color(Palette::faint())
+                .child(count.to_string()),
+        )
+        .on_click(listener)
+}
+
+fn workspace_trust_label(trust: nexus_project_workspace::WorkspaceTrustState) -> &'static str {
+    match trust {
+        nexus_project_workspace::WorkspaceTrustState::Untrusted => "UNTRUSTED",
+        nexus_project_workspace::WorkspaceTrustState::Restricted => "RESTRICTED",
+        nexus_project_workspace::WorkspaceTrustState::Trusted => "TRUSTED",
+        nexus_project_workspace::WorkspaceTrustState::ExecutionChanged => "CHANGED",
+        nexus_project_workspace::WorkspaceTrustState::Revoked => "REVOKED",
+    }
+}
+
+fn open_path_with_system(path: &std::path::Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut command = std::process::Command::new("/usr/bin/open");
+        command.arg(path);
+        command
+    };
+
+    #[cfg(target_os = "linux")]
+    let mut command = {
+        let mut command = std::process::Command::new("xdg-open");
+        command.arg(path);
+        command
+    };
+
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut command = std::process::Command::new("cmd");
+        command.args(["/C", "start", ""]);
+        command.arg(path);
+        command
+    };
+
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("Could not open {}: {error}", path.display()))
+}
+
 fn sidebar_button(
     id: impl Into<gpui::ElementId>,
     label: &'static str,
@@ -4580,6 +5150,41 @@ fn form_input(label: &'static str, input: &Entity<InputState>) -> impl IntoEleme
                 .py_1()
                 .child(Input::new(input).appearance(false)),
         )
+}
+
+fn ssh_host_draft_from_existing(host: &SshHost) -> SshHostDraft {
+    SshHostDraft {
+        id: Some(host.id),
+        label: host.label.clone(),
+        hostname: host.hostname.clone(),
+        port: host.port,
+        username: host.username.clone(),
+        ssh_config_alias: host.ssh_config_alias.clone(),
+        folder: host.folder.clone(),
+        tags: host.tags.clone(),
+        favorite: host.favorite,
+        auth_mode: host.auth_mode,
+        identity_file: host.identity_file.clone(),
+        keychain_ref: host.keychain_ref.clone(),
+        proxy_jump: host.proxy_jump.clone(),
+        initial_remote_path: host.initial_remote_path.clone(),
+        remote_shell: host.remote_shell.clone(),
+        remote_mode: host.remote_mode,
+        host_key_policy: host.host_key_policy,
+        color: host.color.clone(),
+    }
+}
+
+fn set_input_value(
+    input: &Entity<InputState>,
+    value: impl Into<String>,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) {
+    let value = value.into();
+    input.update(cx, |input, cx| {
+        input.set_value(value, window, cx);
+    });
 }
 
 fn clear_input(input: &Entity<InputState>, window: &mut Window, cx: &mut gpui::App) {

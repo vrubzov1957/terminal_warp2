@@ -43,7 +43,7 @@ actions!(
         ClearVisualHistory,
         PreviousBlock,
         NextBlock,
-        ToggleSshManager,
+        ToggleSidePanel,
         OpenSessionLauncher,
         ToggleFullScreen,
     ]
@@ -145,7 +145,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-k", ClearVisualHistory, Some("NexusWorkspace")),
         KeyBinding::new("cmd-up", PreviousBlock, Some("NexusWorkspace")),
         KeyBinding::new("cmd-down", NextBlock, Some("NexusWorkspace")),
-        KeyBinding::new("cmd-shift-s", ToggleSshManager, Some("NexusWorkspace")),
+        KeyBinding::new("cmd-shift-s", ToggleSidePanel, Some("NexusWorkspace")),
         KeyBinding::new("cmd-shift-n", OpenSessionLauncher, Some("NexusWorkspace")),
         #[cfg(target_os = "macos")]
         KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, Some("NexusWorkspace")),

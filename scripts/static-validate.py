@@ -256,6 +256,57 @@ def iteration_17_contracts() -> None:
     if "environment_remove" not in profile or "env_remove" not in profile:
         fail("iteration-17 contract: session environment unsets are not wired to the process builder")
 
+def iteration_18_contracts() -> None:
+    """Guard the unified resource sidebar and scoped SFTP file-drop MVP."""
+    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(errors="replace")
+    actions = (ROOT / "crates/nexus-ui/src/actions.rs").read_text(errors="replace")
+    project_service = (
+        ROOT / "crates/nexus-project-workspace/src/service.rs"
+    ).read_text(errors="replace")
+    project_registry = (
+        ROOT / "crates/nexus-project-workspace/src/registry.rs"
+    ).read_text(errors="replace")
+
+    for marker in (
+        "enum SidePanelSection",
+        "render_side_panel",
+        "render_project_workspace_panel",
+        "side-panel-workspaces",
+        "side-panel-ssh",
+        "side-panel-toggle",
+        "Edit config",
+        "Forget",
+    ):
+        if marker not in workspace:
+            fail(f"iteration-18 contract: unified side panel lost marker {marker!r}")
+
+    if "session_launcher_open" in workspace or "render_session_launcher" in workspace:
+        fail("iteration-18 contract: project workspaces regressed to the modal launcher")
+
+    for marker in (
+        "ExternalPaths",
+        "sftp-file-drop-target",
+        "queue_dropped_uploads",
+        "SidePanelSection::Ssh",
+    ):
+        if marker not in workspace:
+            fail(f"iteration-18 contract: scoped SFTP drop lost marker {marker!r}")
+
+    for marker in ("ssh_editing_host", "begin_edit_ssh_host", "Save changes"):
+        if marker not in workspace:
+            fail(f"iteration-18 contract: SSH file-backed editing lost marker {marker!r}")
+
+    if "ToggleSidePanel" not in actions or "ToggleSshManager" in actions:
+        fail("iteration-18 contract: sidebar action is not the generic ToggleSidePanel action")
+    if 'KeyBinding::new("cmd-shift-n", OpenSessionLauncher' not in actions:
+        fail("iteration-18 contract: workspace shortcut no longer opens the workspace panel")
+
+    if "pub fn forget(" not in project_service:
+        fail("iteration-18 contract: project workspace service cannot forget a local registry row")
+    if "DELETE FROM project_workspace_registry" not in project_registry:
+        fail("iteration-18 contract: project workspace forget must delete only the registry row")
+
+
 def required_assets() -> None:
     required = [
         "assets/icons/NexusTerminal.icns",
@@ -293,6 +344,7 @@ def main() -> int:
     local_dependencies()
     terminal_core_contract()
     iteration_17_contracts()
+    iteration_18_contracts()
     rust_source_sanity()
     required_assets()
     shell_syntax()
