@@ -242,6 +242,7 @@ pub struct PaneView {
     terminal: Option<Entity<TerminalView>>,
     composer: Entity<InputState>,
     composer_enhanced: bool,
+    composer_focused: bool,
     overlay_query: Entity<InputState>,
     block_search: Entity<InputState>,
     controller: ErgonomicsController,
@@ -378,7 +379,7 @@ impl PaneView {
             // a tab never waits for syntax-highlighter setup before showing a prompt.
             InputState::new(window, cx)
                 .multi_line(true)
-                .rows(1)
+                .rows(COMPOSER_MAX_ROWS)
                 .soft_wrap(true)
                 .placeholder("Type a command…")
         });
@@ -402,6 +403,7 @@ impl PaneView {
             terminal: None,
             composer: composer.clone(),
             composer_enhanced: false,
+            composer_focused: true,
             overlay_query: overlay_query.clone(),
             block_search: block_search.clone(),
             controller: ErgonomicsController::new(initial_session),
@@ -567,6 +569,7 @@ impl PaneView {
                 InputEvent::Change => {
                     let new_text = state.read(cx).value().to_string();
                     this.timeline_selection = None;
+                    this.focused_block = None;
                     this.open_block_menu = None;
                     let history_overlay_open = this
                         .overlay
@@ -590,6 +593,10 @@ impl PaneView {
                     cx.notify();
                 }
                 InputEvent::Focus => {
+                    this.composer_focused = true;
+                    this.timeline_selection = None;
+                    this.focused_block = None;
+                    this.open_block_menu = None;
                     this.unread_output = false;
                     this.request_git_refresh(window, cx);
                     cx.notify();
@@ -618,7 +625,9 @@ impl PaneView {
                     // this path covers IME and platform dispatches that bypass it.
                     this.insert_composer_newline(window, cx);
                 }
-                InputEvent::Blur => {}
+                InputEvent::Blur => {
+                    this.composer_focused = false;
+                }
             },
         )
         .detach();
@@ -641,7 +650,7 @@ impl PaneView {
                 .code_editor("bash")
                 .line_number(false)
                 .searchable(false)
-                .rows(1)
+                .rows(COMPOSER_MAX_ROWS)
                 .soft_wrap(true)
                 .placeholder("Type a command…")
         });
@@ -1130,6 +1139,15 @@ impl PaneView {
     pub fn focus_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.unread_output = false;
         self.route_focus(self.effective_mode(), window, cx);
+    }
+
+    /// Clear the transient whole-block focus highlight when the user moves on to
+    /// another control. Text selection is intentionally left intact: block focus
+    /// and transcript selection are separate interaction modes.
+    pub fn clear_focused_block(&mut self, cx: &mut Context<Self>) {
+        if self.focused_block.take().is_some() {
+            cx.notify();
+        }
     }
 
     pub fn clear_visual_history(&mut self, cx: &mut Context<Self>) {
@@ -2815,6 +2833,9 @@ impl PaneView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.composer_focused {
+            return;
+        }
         self.select_all_timeline_text(cx);
     }
 
@@ -2824,6 +2845,9 @@ impl PaneView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.composer_focused {
+            return;
+        }
         self.copy_timeline_selection(cx);
     }
 
@@ -3352,6 +3376,16 @@ impl PaneView {
             .capture_action(cx.listener(Self::capture_input_select_all))
             .capture_action(cx.listener(Self::capture_input_copy))
             .capture_key_down(cx.listener(Self::handle_timeline_key_down))
+            .capture_any_mouse_down(cx.listener(
+                |this, event: &MouseDownEvent, _, cx| {
+                    if event.button == MouseButton::Left
+                        && (this.focused_block.take().is_some()
+                            || this.open_block_menu.take().is_some())
+                    {
+                        cx.notify();
+                    }
+                },
+            ))
             .on_action(cx.listener(Self::cancel_overlay))
             .on_action(cx.listener(Self::select_all_terminal_text))
             .on_action(cx.listener(Self::copy_terminal_selection))
@@ -3384,6 +3418,13 @@ impl PaneView {
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.timeline_scroll)
+                    .capture_any_mouse_down(cx.listener(
+                        |this, event: &MouseDownEvent, _, _| {
+                            if event.button == MouseButton::Left {
+                                this.composer_focused = false;
+                            }
+                        },
+                    ))
                     .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
                         if event.dragging()
                             && event.pressed_button == Some(MouseButton::Left)
@@ -4257,6 +4298,17 @@ impl PaneView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.composer_focused {
+            let changed = self.timeline_selection.take().is_some()
+                || self.focused_block.take().is_some()
+                || self.open_block_menu.take().is_some();
+            if changed {
+                cx.notify();
+            }
+            // Do not stop propagation. InputState owns the focused draft and must
+            // receive SelectAll so Cmd/Ctrl+A selects the complete composer value.
+            return;
+        }
         if self.overlay.is_none()
             && self.active_search_block.is_none()
             && self.timeline_is_visible()
@@ -4267,6 +4319,11 @@ impl PaneView {
     }
 
     fn capture_input_copy(&mut self, _: &InputCopy, _: &mut Window, cx: &mut Context<Self>) {
+        if self.composer_focused {
+            // Let the focused InputState copy its own selection. A stale transcript
+            // selection must never steal Cmd/Ctrl+C from the composer.
+            return;
+        }
         if self.timeline_selection.is_some() && self.copy_timeline_selection(cx) {
             cx.stop_propagation();
         }
@@ -4278,7 +4335,8 @@ impl PaneView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.overlay.is_some()
+        if self.composer_focused
+            || self.overlay.is_some()
             || self.active_search_block.is_some()
             || !self.timeline_is_visible()
         {
@@ -4473,7 +4531,11 @@ impl PaneView {
         } else {
             "NexusPrompt"
         };
-        let footer_hint = if editor_line_count > 1 {
+        let footer_hint = if editor_line_count > COMPOSER_MAX_ROWS {
+            format!(
+                "{editor_line_count} lines · showing {COMPOSER_MAX_ROWS} · scroll inside editor · Enter runs"
+            )
+        } else if editor_line_count > 1 {
             format!("{editor_line_count} lines · Enter runs · Shift+Enter newline")
         } else {
             "⌃R history · ⌃T files · Tab/→ accept · Alt+→ word".to_owned()
@@ -4591,6 +4653,20 @@ impl PaneView {
                     .flex()
                     .relative()
                     .h(px(metrics.editor_height))
+                    .capture_any_mouse_down(cx.listener(
+                        |this, event: &MouseDownEvent, _, cx| {
+                            if event.button == MouseButton::Left {
+                                let changed = !this.composer_focused
+                                    || this.timeline_selection.take().is_some()
+                                    || this.focused_block.take().is_some()
+                                    || this.open_block_menu.take().is_some();
+                                this.composer_focused = true;
+                                if changed {
+                                    cx.notify();
+                                }
+                            }
+                        },
+                    ))
                     .overflow_hidden()
                     .rounded_lg()
                     .bg(Palette::surface_muted())
@@ -4967,20 +5043,24 @@ fn pixels_min(left: Pixels, right: Pixels) -> Pixels {
 }
 
 fn history_draft_command(command: &str) -> String {
-    let normalized = command.replace("\r\n", "\n").replace('\r', "\n");
-    let mut result = String::new();
-    for raw_line in normalized.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let line = line.strip_suffix('\\').unwrap_or(line).trim_end();
-        if !result.is_empty() {
-            result.push(' ');
-        }
-        result.push_str(line);
-    }
-    result
+    // History is editor content, not a display label. Preserve explicit line
+    // boundaries and indentation so recalling a script never changes its shell
+    // semantics. Only platform line endings and terminal record separators at the
+    // outer edges are normalized.
+    command
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .trim_matches('\n')
+        .to_owned()
+}
+
+fn history_display_command(command: &str) -> String {
+    history_draft_command(command)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ↵ ")
 }
 
 fn overlay_badge_colors(tone: OverlayBadgeTone) -> (gpui::Rgba, gpui::Rgba) {
@@ -5061,7 +5141,7 @@ fn history_item(entry: HistoryEntry) -> OverlayItem {
     );
     OverlayItem {
         id: entry.id.to_string(),
-        primary: history_draft_command(&entry.command),
+        primary: history_display_command(&entry.command),
         secondary,
         badge: entry
             .exit_code
@@ -5089,7 +5169,7 @@ fn shell_history_item(entry: ShellHistoryEntry) -> OverlayItem {
             entry.path.display(),
             entry.line_number
         ),
-        primary: history_draft_command(&entry.command),
+        primary: history_display_command(&entry.command),
         secondary: format!("{} · line {}", file_name, entry.line_number),
         badge: format!("{} · L{}", source.label(), entry.line_number),
         badge_tone,
@@ -5988,7 +6068,7 @@ fn timeline_scroll_is_near_bottom(handle: &ScrollHandle) -> bool {
     maximum.height + offset.y <= px(24.0)
 }
 
-const COMPOSER_MAX_ROWS: usize = 6;
+const COMPOSER_MAX_ROWS: usize = 3;
 const COMPOSER_CHROME_HEIGHT: f32 = 56.0;
 const COMPOSER_MIN_EDITOR_HEIGHT: f32 = 36.0;
 const COMPOSER_EDITOR_VERTICAL_PADDING: f32 = 16.0;
@@ -6345,9 +6425,9 @@ mod tests {
         TranscriptBlock, TranscriptLine, TranscriptLineKind, bootstrap_phase_for_snapshot,
         byte_offset_for_terminal_column, byte_range_to_input_positions, composer_metrics,
         composer_vertical_route, explicit_editor_rows, floor_char_boundary, git_context_summary,
-        history_draft_command, inline_suggestion_is_safe, ipv4_segments, is_down_key, is_enter_key,
-        is_escape_key, is_ipv4_address, is_right_key, is_tab_key, is_up_key,
-        remove_inserted_newline_before_cursor, selected_timeline_block_ids_for,
+        history_display_command, history_draft_command, inline_suggestion_is_safe, ipv4_segments,
+        is_down_key, is_enter_key, is_escape_key, is_ipv4_address, is_right_key, is_tab_key,
+        is_up_key, remove_inserted_newline_before_cursor, selected_timeline_block_ids_for,
         stabilized_bootstrap_phase, timeline_selection_range_for, transcript_line_selection_range,
     };
     use gpui_component::input::Position;
@@ -6585,10 +6665,15 @@ mod tests {
     }
 
     #[test]
-    fn shell_history_multiline_command_becomes_a_safe_single_line_draft() {
+    fn shell_history_multiline_command_preserves_editor_semantics() {
         assert_eq!(
             history_draft_command(concat!("echo alpha \\", "\n", "  beta\n  gamma")),
-            "echo alpha beta gamma"
+            "echo alpha \\\n  beta\n  gamma"
+        );
+        assert_eq!(history_draft_command("\r\none\r\ntwo\r\n"), "one\ntwo");
+        assert_eq!(
+            history_display_command("one\n  two\n\nthree"),
+            "one ↵ two ↵ three"
         );
     }
 
@@ -6610,19 +6695,28 @@ mod tests {
 
     #[test]
     fn composer_reserves_rows_only_for_explicit_newlines() {
-        assert_eq!(explicit_editor_rows("echo ok", 6), 1);
-        assert_eq!(explicit_editor_rows("one\ntwo\nthree", 6), 3);
-        assert_eq!(explicit_editor_rows(&"x".repeat(1_000), 6), 1);
-        assert_eq!(explicit_editor_rows("1\n2\n3\n4\n5\n6\n7", 6), 6);
+        assert_eq!(explicit_editor_rows("echo ok", COMPOSER_MAX_ROWS), 1);
+        assert_eq!(
+            explicit_editor_rows("one\ntwo\nthree", COMPOSER_MAX_ROWS),
+            3
+        );
+        assert_eq!(
+            explicit_editor_rows(&"x".repeat(1_000), COMPOSER_MAX_ROWS),
+            1
+        );
+        assert_eq!(
+            explicit_editor_rows("1\n2\n3\n4\n5\n6\n7", COMPOSER_MAX_ROWS),
+            COMPOSER_MAX_ROWS
+        );
     }
 
     #[test]
     fn composer_metrics_grow_and_stop_at_the_row_cap() {
         let single = composer_metrics(14.0, 1.2, 1);
-        let six = composer_metrics(14.0, 1.2, 6);
+        let capped = composer_metrics(14.0, 1.2, COMPOSER_MAX_ROWS);
         let overflow = composer_metrics(14.0, 1.2, 100);
-        assert!(six.editor_height > single.editor_height);
-        assert_eq!(overflow, six);
+        assert!(capped.editor_height > single.editor_height);
+        assert_eq!(overflow, capped);
         assert!(single.total_height > single.editor_height);
     }
 

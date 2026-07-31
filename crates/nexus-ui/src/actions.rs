@@ -1,5 +1,5 @@
 use gpui::{App, KeyBinding, actions};
-use gpui_component::input::Enter;
+use gpui_component::input::{Enter, SelectAll as InputSelectAll};
 
 actions!(
     nexus_prompt,
@@ -173,12 +173,10 @@ pub fn init(cx: &mut App) {
         ),
         KeyBinding::new("ctrl-c", ClearPromptInput, Some("NexusPrompt && Input")),
         KeyBinding::new("ctrl-z", ClearPromptInput, Some("NexusPrompt && Input")),
-        KeyBinding::new(
-            "ctrl-a",
-            SelectAllTerminalText,
-            Some("NexusPrompt && Input"),
-        ),
-        KeyBinding::new("cmd-a", SelectAllTerminalText, Some("NexusPrompt && Input")),
+        KeyBinding::new("ctrl-a", InputSelectAll, Some("NexusPrompt && Input")),
+        KeyBinding::new("cmd-a", InputSelectAll, Some("NexusPrompt && Input")),
+        KeyBinding::new("ctrl-a", InputSelectAll, Some("NexusOverlay && Input")),
+        KeyBinding::new("cmd-a", InputSelectAll, Some("NexusOverlay && Input")),
         // History search deliberately keeps focus in the main composer. These are
         // therefore more specific than the normal prompt bindings and route list
         // navigation/acceptance to the open picker without a second text field.

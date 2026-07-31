@@ -20,7 +20,7 @@ The current source also uses the native transparent macOS titlebar with OS-owned
 
 The current source additionally anchors short block timelines at the bottom, provides browser-style SFTP navigation with stale-response protection, retries Git context safely across transient failures/CWD changes, and marks validated existing paths directly in the native editor. The authoritative terminal screen remains `gpui-terminal` backed by `alacritty_terminal`; the local `vte` parser is only a semantic metadata projection.
 
-The latest input hardening starts the composer at one row, grows it to a six-row cap, restores Shift+Enter multiline insertion, keeps Ctrl+R selection inside fixed visible rows and closes the focused query with Escape. Up/Down history combines current-pane commands with the bounded in-memory history cache, while multiline drafts retain editor-owned cursor navigation. Right-click no longer starts text selection, focuses the target block and opens a pointer-anchored action menu. Development launches also pass the repository root explicitly into new local shell sessions so Git context is not lost when the macOS bundle inherits an unrelated process CWD.
+The latest input hardening starts the composer at one row, grows it to a three-row cap and scrolls longer drafts internally. Shift+Enter inserts explicit newlines, while recalled Ctrl+R, shell-history and Up/Down commands preserve their multiline text instead of being flattened. Cmd/Ctrl+A is focus-scoped: it selects the composer while that input owns focus and selects the terminal transcript only after timeline interaction. Whole-block focus is transient and clears when the user moves to another control. Development launches also pass the repository root explicitly into new local shell sessions so Git context is not lost when the macOS bundle inherits an unrelated process CWD.
 
 ## Approved optional or excluded scope
 
@@ -56,7 +56,7 @@ This repository was assembled in an environment without Rust or a macOS runtime.
 
 ## Iteration 7 prompt/window correction
 
-The current candidate additionally uses a 960×600 default native macOS window with a 640×420 minimum, exposes a fullscreen-only exit action, and keeps AppKit responsible for traffic lights and edge resize. The native prompt is one AutoGrow surface capped at six rows; Enter submits, Shift+Enter inserts a newline, and Tab/Right/Alt+Right resolve suggestion state before completion or cursor fallback.
+The current candidate additionally uses a 960×600 default native macOS window with a 640×420 minimum, exposes a fullscreen-only exit action, and keeps AppKit responsible for traffic lights and edge resize. The native prompt is a bounded multiline surface capped at three visible rows; Enter submits, Shift+Enter inserts a newline, longer drafts scroll internally, and Tab/Right/Alt+Right resolve suggestion state before completion or cursor fallback.
 
 Ctrl+R now uses the main composer as its live query, restores the original draft on cancellation/toggle, and retains cyclic visible picker selection. Ordinary single-line Up/Down navigation combines current blocks, prefetched zsh/Bash history and the bounded Nexus hot cache without performing I/O in the key event. Recalled multiline history is normalized only for insertion, not rewritten in persistence.
 
@@ -133,3 +133,14 @@ Command validity now uses a conservative command-position resolver plus cached e
 Terminal output retains exact OSC 8 targets and adds bounded URL and source-location recognition. Cmd+Hover/Cmd+Click and target-specific block-menu actions respect existing transcript selection and resolve relative paths from the originating block's CWD. Remote targets enter the existing SFTP-based Remote Edit Phase A workflow with private temporary storage, external-editor launch, save watching and remote-change conflict protection.
 
 This is not the complete sixth specification. A native embedded editor, complete remote diff/recovery UI, persistent full-scrollback logical target indexing and Windows/PowerShell/WSL remain deferred. Cargo formatting/check/Clippy/tests and live macOS GPUI/SFTP interaction tests are still release gates.
+
+
+## Iteration 20 focus, selection and multiline correction
+
+The current candidate turns the entire SSH and Project Workspace bodies into bounded vertical scroll areas rather than relying on a nested inventory list whose flex height could remain unconstrained. Forms, diagnostics, SFTP content and long host/workspace inventories therefore share one predictable scroll owner.
+
+Select All is now routed by actual composer interaction state. The focused `InputState` receives its native Select All action and owns copy; clicking the terminal timeline leaves composer scope and restores pane-wide transcript selection. Focusing the composer clears stale transcript and whole-block focus. The whole-block highlight is also cleared by clicks elsewhere in the window, while the block header can immediately re-establish focus during its own click handler.
+
+History insertion and history display are now separate projections. Recalled commands retain normalized line endings, internal newlines, indentation and continuation characters. The Ctrl+R list remains compact by rendering a one-line `↵` preview. Composer geometry grows from one through three explicit lines and then remains fixed while the `InputState` scrolls internally to the caret.
+
+Cargo formatting/check/Clippy/tests and live GPUI validation on macOS remain release gates because the assembly environment has no Rust toolchain or AppKit runtime.

@@ -410,22 +410,20 @@ impl WorkspaceView {
     }
 
     fn refresh_ssh_hosts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Ok(hosts) = self.services.ssh.list_hosts() else {
-            self.settings_notice = Some("Could not reload SSH hosts.".to_owned());
-            return;
-        };
-        let task = cx.spawn_in(window, async move |this, cx| {
-            if let Ok(result) = hosts.recv_async().await {
-                let _ = this.update_in(cx, |this, _, cx| {
-                    match result {
-                        Ok(hosts) => this.ssh_hosts = hosts,
-                        Err(error) => this.settings_notice = Some(error.to_string()),
-                    }
-                    cx.notify();
-                });
-            }
-        });
-        self._tasks.push(task);
+        if let Ok(hosts) = self.services.ssh.list_hosts() {
+            let host_task = cx.spawn_in(window, async move |this, cx| {
+                if let Ok(result) = hosts.recv_async().await {
+                    let _ = this.update_in(cx, |this, _, cx| {
+                        match result {
+                            Ok(hosts) => this.ssh_hosts = hosts,
+                            Err(error) => this.settings_notice = Some(error.to_string()),
+                        }
+                        cx.notify();
+                    });
+                }
+            });
+            self._tasks.push(host_task);
+        }
     }
 
     fn open_session_launcher_action(
@@ -2121,10 +2119,14 @@ impl WorkspaceView {
         let transfers_for_files = transfers.clone();
 
         div()
+            .id("ssh-side-panel-scroll")
             .flex()
             .flex_col()
             .flex_1()
+            .w_full()
+            .h_full()
             .min_h_0()
+            .overflow_y_scrollbar()
             .child(
                 div()
                     .mx_3()
@@ -2224,9 +2226,10 @@ impl WorkspaceView {
             })
             .child(
                 div()
+                    .flex()
+                    .flex_col()
                     .flex_1()
-                    .min_h_0()
-                    .overflow_y_scrollbar()
+                    .flex_shrink_0()
                     .when_some(remote_path, |this, path| {
                         let path_label = ellipsize_middle(&remote_path_display(&path), 42);
                         let parent = path.parent();
@@ -4220,10 +4223,14 @@ impl WorkspaceView {
         let notice = self.project_workspace_notice.clone();
 
         div()
+            .id("project-workspace-side-panel-scroll")
             .flex()
             .flex_col()
             .flex_1()
+            .w_full()
+            .h_full()
             .min_h_0()
+            .overflow_y_scrollbar()
             .child(
                 div()
                     .px_3()
@@ -4366,10 +4373,10 @@ impl WorkspaceView {
             )
             .child(
                 div()
-                    .id("project-workspace-sidebar-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scrollbar()
+                    .id("project-workspace-sidebar-content")
+                    .flex()
+                    .flex_col()
+                    .flex_shrink_0()
                     .px_3()
                     .pb_3()
                     .when(workspaces.is_empty(), |this| {
@@ -4690,6 +4697,13 @@ impl Render for WorkspaceView {
         div()
             .relative()
             .key_context("NexusWorkspace")
+            .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                if event.button == MouseButton::Left
+                    && let Some(tab) = this.tabs.get(this.active_tab)
+                {
+                    tab.pane.update(cx, |pane, cx| pane.clear_focused_block(cx));
+                }
+            }))
             .on_action(cx.listener(Self::new_tab_action))
             .on_action(cx.listener(Self::close_tab_action))
             .on_action(cx.listener(Self::reopen_closed_tab))

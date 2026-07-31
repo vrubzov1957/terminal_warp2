@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.20 — focus-scoped selection, bounded multiline composer and sidebar overflow (2026-07-31)
+
+- Made the complete SSH and Project Workspace panel bodies true full-height vertical scroll areas with native scrollbars, including forms, notices, remote browser content and long inventories.
+- Routed Cmd/Ctrl+A to the focused composer `InputState`; pane-wide transcript selection now runs only after the user leaves the composer and interacts with the terminal timeline.
+- Prevented stale transcript selection from stealing copy actions while the composer owns focus.
+- Cleared transient whole-block focus when the user clicks the composer, empty terminal space, the top bar, side panel or another application control; clicking a block header still focuses that block normally.
+- Preserved CRLF-normalized multiline commands when recalling Ctrl+R, shell-history and Up/Down entries instead of flattening them into a different one-line command.
+- Reworked composer sizing around one to three explicit rows, with a fixed three-row viewport and internal editor scrolling for longer drafts.
+- Kept history-list rows compact through a separate display projection so preserving multiline draft semantics does not inflate the Ctrl+R result list.
+
 ## 0.3.19 — output targets, command validity and Remote Edit Phase A (2026-07-31)
 
 - Reordered the unified side panel so SSH is the default first section, replaced emoji tab glyphs with GPUI-drawn plug/workspace icons and made both long inventories vertically scrollable.

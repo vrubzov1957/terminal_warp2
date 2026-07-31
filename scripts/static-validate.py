@@ -394,6 +394,43 @@ def iteration_19_contracts() -> None:
         fail("iteration-19 contract: Remote Edit must reuse SFTP and must not add an SCP path")
 
 
+def iteration_20_contracts() -> None:
+    """Guard focus-scoped selection, bounded multiline input and sidebar overflow."""
+    actions = (ROOT / "crates/nexus-ui/src/actions.rs").read_text(errors="replace")
+    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(errors="replace")
+    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(errors="replace")
+
+    for marker in (
+        'id("ssh-side-panel-scroll")',
+        'id("project-workspace-side-panel-scroll")',
+        ".overflow_y_scrollbar()",
+    ):
+        if marker not in workspace:
+            fail(f"iteration-20 contract: sidebar overflow lost marker {marker!r}")
+
+    for marker in (
+        'KeyBinding::new("ctrl-a", InputSelectAll, Some("NexusPrompt && Input"))',
+        'KeyBinding::new("cmd-a", InputSelectAll, Some("NexusPrompt && Input"))',
+    ):
+        if marker not in actions:
+            fail(f"iteration-20 contract: composer Select All routing lost marker {marker!r}")
+
+    for marker in (
+        "composer_focused: bool",
+        "pub fn clear_focused_block",
+        "if self.composer_focused",
+        "const COMPOSER_MAX_ROWS: usize = 3;",
+        ".rows(COMPOSER_MAX_ROWS)",
+        "history_display_command",
+        ".trim_matches('\\n')",
+    ):
+        if marker not in pane:
+            fail(f"iteration-20 contract: pane ergonomics lost marker {marker!r}")
+
+    if "echo alpha beta gamma" in pane:
+        fail("iteration-20 contract: multiline history must not be flattened into one line")
+
+
 def required_assets() -> None:
     required = [
         "assets/icons/NexusTerminal.icns",
@@ -433,6 +470,7 @@ def main() -> int:
     iteration_17_contracts()
     iteration_18_contracts()
     iteration_19_contracts()
+    iteration_20_contracts()
     rust_source_sanity()
     required_assets()
     shell_syntax()
