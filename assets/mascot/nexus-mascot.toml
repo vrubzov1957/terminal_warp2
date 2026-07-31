@@ -1,0 +1,50 @@
+version = 1
+
+# Mascot frames are product assets rather than application state. Keeping them in
+# TOML makes the poses reviewable by design without introducing an animation runtime.
+# All frames should remain compact, single-line and approximately equal width.
+
+[state.idle]
+label = "Ready"
+frame_hold = 4
+frames = ["[•‿•]", "[•ᴗ•]", "[•‿•]", "[·ᴗ·]"]
+
+[state.listening]
+label = "Listening"
+frame_hold = 2
+frames = ["[•⌄•]", "[•◡•]"]
+
+[state.thinking]
+label = "Thinking"
+frame_hold = 2
+frames = ["[•…•]", "[…•…]", "[•⋯•]"]
+
+[state.working]
+label = "Working"
+frame_hold = 1
+frames = ["[•▿•]", "[•⌁•]", "[•▽•]", "[•⌁•]"]
+
+[state.awaiting_approval]
+label = "Approval required"
+frame_hold = 3
+frames = ["[•?•]", "[•!•]"]
+
+[state.success]
+label = "Completed"
+frame_hold = 3
+frames = ["[＾ᴗ＾]", "[✦ᴗ✦]"]
+
+[state.warning]
+label = "Attention"
+frame_hold = 3
+frames = ["[•△•]", "[•﹏•]"]
+
+[state.error]
+label = "Action failed"
+frame_hold = 3
+frames = ["[×﹏×]", "[×_×]"]
+
+[state.offline]
+label = "AI offline"
+frame_hold = 6
+frames = ["[－_－]", "[－.－]"]

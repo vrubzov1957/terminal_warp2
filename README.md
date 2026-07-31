@@ -21,10 +21,11 @@ The workspace contains:
 - native `Ctrl+R` history, `Ctrl+T` filesystem navigation and `Ctrl+Space` completion overlays;
 - typed completion providers, replacement ranges, deterministic merge/dedup/ranking, generation checks and cancellation;
 - ghost suggestions, conservative syntax decoration, safe path validation and Git context;
-- a read-only Git Review surface opened from the dirty-count chip, with staged/unstaged/all-local modes, untracked files, rename/binary handling, bounded parsing and word-level change emphasis;
-- an optional compact mascot in the top bar that projects terminal and AI activity without owning business state;
+- a read-only Git Review surface opened from the explicit `+−` changes chip, with staged/unstaged/all-local modes, untracked files, rename/binary handling, bounded parsing and word-level change emphasis;
+- an optional compact mascot in the top bar with TOML-authored breathing/emotion frames that projects terminal and AI activity without owning business state;
 - an opt-in native Rust AI Ask/Analyze foundation with OpenAI Responses, OpenAI-compatible and Anthropic adapters, streaming cancellation, OS Keychain credentials, bounded/redacted context, opt-in latest-block inclusion and no hidden shell or file writes;
 - tab draft/overlay isolation, pin/reorder/duplicate/reopen metadata, explicit close controls and running/failure/unread indicators;
+- clickable General/settings navigation with persisted mascot, motion and Git Review controls, plus normal macOS close-and-Dock-reopen window behavior;
 - session-local zsh/Bash integration bootstrap, so native prompt and semantic blocks work without modifying the user's rc files;
 - system-OpenSSH connection broker with reusable ControlMaster sessions, native askpass routing and host-key confirmation;
 - file-backed SSH hosts in a user-owned Infrastructure Workspace, with device-local credential bindings, external-edit refresh and non-destructive legacy migration;

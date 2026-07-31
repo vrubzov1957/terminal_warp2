@@ -146,7 +146,6 @@ pub struct AppearanceConfig {
     pub sync_with_os: bool,
     pub window_opacity: f32,
     pub window_blur_radius: f32,
-    pub show_in_dock: bool,
     pub zoom: f32,
     pub reduced_motion: bool,
 }
@@ -158,7 +157,6 @@ impl Default for AppearanceConfig {
             sync_with_os: false,
             window_opacity: 1.0,
             window_blur_radius: 1.0,
-            show_in_dock: true,
             zoom: 1.0,
             reduced_motion: false,
         }

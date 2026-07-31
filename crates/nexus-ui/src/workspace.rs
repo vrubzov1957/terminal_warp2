@@ -1,14 +1,20 @@
 use crate::{PaneView, actions::*, services::AppServices, theme::Palette};
 use gpui::{
     AnyElement, Context, Entity, ExternalPaths, IntoElement, MouseButton, MouseDownEvent, Pixels,
-    Point, Render, ScrollHandle, ScrollWheelEvent, SharedString, Task, Window, WindowControlArea,
-    div, linear_color_stop, linear_gradient, point, prelude::*, px,
+    Point, Render, ScrollHandle, ScrollWheelEvent, SharedString, Task, Timer, Window,
+    WindowControlArea, div, linear_color_stop, linear_gradient, point, prelude::*, px,
 };
 use gpui_component::input::{Input, InputState};
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::spinner::Spinner;
-use nexus_domain::{AppConfig, SessionStatus, TabId};
+use nexus_ai::{
+    AiActivityState, AiEvent, AiMessage, AiMessageRole, AiMode, AiTurnControl, AiTurnRequest,
+};
+use nexus_domain::{AiProviderKind, AppConfig, SessionStatus, TabId};
 use nexus_history::HistoryClearScope;
+use nexus_mascot::{
+    ActivityOutcome, AiActivity, AppActivitySummary, MascotState, frame_for, project_mascot_state,
+};
 use nexus_project_workspace::{
     ProjectWorkspaceDefinition, ProjectWorkspaceId, ProjectWorkspaceSummary,
 };
@@ -22,6 +28,7 @@ use std::{
     collections::{HashMap, VecDeque},
     path::PathBuf,
     sync::Arc,
+    time::Duration,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -31,10 +38,53 @@ enum WorkspaceScreen {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum SettingsSection {
+    #[default]
+    General,
+    Terminal,
+    ShellIntegration,
+    Appearance,
+    Ergonomics,
+    GitReviewAi,
+    HistoryPrivacy,
+    KeyboardShortcuts,
+    About,
+}
+
+impl SettingsSection {
+    const ALL: [(Self, &'static str); 9] = [
+        (Self::General, "General"),
+        (Self::Terminal, "Terminal"),
+        (Self::ShellIntegration, "Shell integration"),
+        (Self::Appearance, "Appearance"),
+        (Self::Ergonomics, "Ergonomics"),
+        (Self::GitReviewAi, "Git review & AI"),
+        (Self::HistoryPrivacy, "History & privacy"),
+        (Self::KeyboardShortcuts, "Keyboard shortcuts"),
+        (Self::About, "About"),
+    ];
+
+    const fn title(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Terminal => "Terminal",
+            Self::ShellIntegration => "Shell integration",
+            Self::Appearance => "Appearance",
+            Self::Ergonomics => "Ergonomics",
+            Self::GitReviewAi => "Git review & AI",
+            Self::HistoryPrivacy => "History & privacy",
+            Self::KeyboardShortcuts => "Keyboard shortcuts",
+            Self::About => "About",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum SidePanelSection {
     #[default]
     Ssh,
     Workspaces,
+    Ai,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -106,6 +156,7 @@ struct Tab {
     pane: Entity<PaneView>,
     pinned: bool,
     ssh_host_id: Option<SshHostId>,
+    ssh_title: Option<String>,
     project_workspace_id: Option<ProjectWorkspaceId>,
     color: TabColor,
 }
@@ -137,6 +188,7 @@ pub struct WorkspaceView {
     screen: WorkspaceScreen,
     menu_open: bool,
     settings_search: Entity<InputState>,
+    settings_section: SettingsSection,
     settings_notice: Option<String>,
     pending_integration_plan: Option<IntegrationPlan>,
     history_clear_pending: bool,
@@ -151,6 +203,23 @@ pub struct WorkspaceView {
     pending_project_workspace: Option<ProjectWorkspaceDefinition>,
     project_workspace_loading: bool,
     project_workspace_notice: Option<String>,
+    ai_prompt: Entity<InputState>,
+    ai_endpoint: Entity<InputState>,
+    ai_model: Entity<InputState>,
+    ai_api_key: Entity<InputState>,
+    ai_messages: Vec<AiMessage>,
+    ai_mode: AiMode,
+    ai_include_latest_block: bool,
+    ai_setup_open: bool,
+    ai_notice: Option<String>,
+    ai_active_turn: Option<AiTurnControl>,
+    ai_stream_message_id: Option<uuid::Uuid>,
+    ai_input_tokens: Option<u64>,
+    ai_output_tokens: Option<u64>,
+    ai_scroll: ScrollHandle,
+    mascot_tick: u64,
+    mascot_last_state: MascotState,
+    mascot_clock_running: bool,
     ssh_hosts: Vec<SshHost>,
     ssh_status: HashMap<SshHostId, ConnectionStatus>,
     ssh_status_detail: HashMap<SshHostId, String>,
@@ -255,6 +324,23 @@ impl WorkspaceView {
                 .masked(true)
                 .clean_on_escape()
         });
+        let ai_prompt = cx.new(|cx| {
+            InputState::new(window, cx)
+                .multi_line(true)
+                .rows(4)
+                .soft_wrap(true)
+                .placeholder("Ask about the active terminal context…")
+        });
+        let ai_endpoint = cx.new(|cx| InputState::new(window, cx).placeholder("Provider endpoint"));
+        let ai_model = cx.new(|cx| InputState::new(window, cx).placeholder("Model ID"));
+        let ai_api_key = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("API key (stored in Keychain)")
+                .masked(true)
+                .clean_on_escape()
+        });
+        set_input_value(&ai_endpoint, config.ai.endpoint.clone(), window, cx);
+        set_input_value(&ai_model, config.ai.model.clone(), window, cx);
         let mut view = Self {
             config,
             services: Arc::clone(&services),
@@ -263,6 +349,7 @@ impl WorkspaceView {
                 pane,
                 pinned: false,
                 ssh_host_id: None,
+                ssh_title: None,
                 project_workspace_id: None,
                 color: TabColor::Standard,
             }],
@@ -273,6 +360,7 @@ impl WorkspaceView {
             screen: WorkspaceScreen::Terminal,
             menu_open: false,
             settings_search,
+            settings_section: SettingsSection::General,
             settings_notice: None,
             pending_integration_plan: None,
             history_clear_pending: false,
@@ -287,6 +375,23 @@ impl WorkspaceView {
             pending_project_workspace: None,
             project_workspace_loading: false,
             project_workspace_notice: None,
+            ai_prompt,
+            ai_endpoint,
+            ai_model,
+            ai_api_key,
+            ai_messages: Vec::new(),
+            ai_mode: AiMode::Analyze,
+            ai_include_latest_block: false,
+            ai_setup_open: false,
+            ai_notice: None,
+            ai_active_turn: None,
+            ai_stream_message_id: None,
+            ai_input_tokens: None,
+            ai_output_tokens: None,
+            ai_scroll: ScrollHandle::new(),
+            mascot_tick: 0,
+            mascot_last_state: MascotState::Idle,
+            mascot_clock_running: false,
             ssh_hosts: Vec::new(),
             ssh_status: HashMap::new(),
             ssh_status_detail: HashMap::new(),
@@ -345,7 +450,53 @@ impl WorkspaceView {
             });
             view._tasks.push(host_task);
         }
+        view.ensure_mascot_clock(window, cx);
         view
+    }
+
+    fn ensure_mascot_clock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mascot_clock_running
+            || !self.config.mascot.enabled
+            || !self.config.mascot.animation
+            || self.config.appearance.reduced_motion
+        {
+            return;
+        }
+        self.mascot_clock_running = true;
+        let frame_delay =
+            Duration::from_millis(1_000_u64 / u64::from(self.config.mascot.max_fps.max(1)));
+        let mascot_task = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                Timer::after(frame_delay).await;
+                let keep_running = this.update_in(cx, |this, _, cx| {
+                    if !this.config.mascot.enabled
+                        || !this.config.mascot.animation
+                        || this.config.appearance.reduced_motion
+                    {
+                        this.mascot_clock_running = false;
+                        return false;
+                    }
+                    let state = project_mascot_state(this.mascot_summary(cx));
+                    if state != this.mascot_last_state {
+                        this.mascot_last_state = state;
+                        this.mascot_tick = 0;
+                        cx.notify();
+                        return true;
+                    }
+                    let current = frame_for(state, this.mascot_tick, false);
+                    this.mascot_tick = this.mascot_tick.wrapping_add(1);
+                    let next = frame_for(state, this.mascot_tick, false);
+                    if current.face != next.face {
+                        cx.notify();
+                    }
+                    true
+                });
+                if !matches!(keep_running, Ok(true)) {
+                    break;
+                }
+            }
+        });
+        self._tasks.push(mascot_task);
     }
 
     fn create_tab(
@@ -365,6 +516,7 @@ impl WorkspaceView {
                 pane,
                 pinned,
                 ssh_host_id: None,
+                ssh_title: None,
                 project_workspace_id: None,
                 color: TabColor::Standard,
             },
@@ -441,6 +593,262 @@ impl WorkspaceView {
         self.project_workspace_filter
             .update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
+    }
+
+    fn open_ai_panel_action(
+        &mut self,
+        _: &OpenAiPanel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.side_panel_open = true;
+        self.side_panel_section = SidePanelSection::Ai;
+        self.screen = WorkspaceScreen::Terminal;
+        self.menu_open = false;
+        self.tab_menu = None;
+        self.ai_setup_open = !self.config.ai.enabled || self.config.ai.model.trim().is_empty();
+        self.ai_prompt
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    fn cycle_ai_provider(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.config.ai.provider = match self.config.ai.provider {
+            AiProviderKind::OpenAiResponses => AiProviderKind::OpenAiCompatible,
+            AiProviderKind::OpenAiCompatible => AiProviderKind::AnthropicMessages,
+            AiProviderKind::AnthropicMessages => AiProviderKind::OpenAiResponses,
+        };
+        let endpoint = match self.config.ai.provider {
+            AiProviderKind::OpenAiResponses | AiProviderKind::OpenAiCompatible => {
+                "https://api.openai.com"
+            }
+            AiProviderKind::AnthropicMessages => "https://api.anthropic.com",
+        };
+        set_input_value(&self.ai_endpoint, endpoint, window, cx);
+        self.ai_notice = Some(format!(
+            "Provider changed to {}. Review endpoint and model before saving.",
+            self.config.ai.provider.label()
+        ));
+        cx.notify();
+    }
+
+    fn save_ai_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let endpoint = self.ai_endpoint.read(cx).value().trim().to_owned();
+        let model = self.ai_model.read(cx).value().trim().to_owned();
+        if endpoint.is_empty() || model.is_empty() {
+            self.ai_notice = Some("Provider endpoint and model ID are required".to_owned());
+            cx.notify();
+            return;
+        }
+        let mut candidate = self.config.ai.clone();
+        candidate.enabled = true;
+        candidate.endpoint = endpoint;
+        candidate.model = model;
+        if let Err(error) = self.services.ai.validate_profile(&candidate) {
+            self.ai_notice = Some(error.to_string());
+            cx.notify();
+            return;
+        }
+        let key = self.ai_api_key.read(cx).value().trim().to_owned();
+        if key.is_empty() && candidate.require_api_key && !self.services.ai.has_api_key(&candidate)
+        {
+            self.ai_notice =
+                Some("Enter an API key before enabling this provider profile".to_owned());
+            cx.notify();
+            return;
+        }
+        if !key.is_empty() {
+            if let Err(error) = self.services.ai.store_api_key(&candidate, &key) {
+                self.ai_notice = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+            clear_input(&self.ai_api_key, window, cx);
+        }
+        self.config.ai = candidate;
+        self.save_config(window, cx);
+        self.ai_setup_open = false;
+        self.ai_notice = Some(format!(
+            "{} profile saved. Credentials remain in the OS Keychain.",
+            self.config.ai.provider.label()
+        ));
+        cx.notify();
+    }
+
+    fn cycle_ai_mode(&mut self, cx: &mut Context<Self>) {
+        self.ai_mode = match self.ai_mode {
+            AiMode::Ask => AiMode::Analyze,
+            AiMode::Analyze | AiMode::Edit | AiMode::Agent => AiMode::Ask,
+        };
+        self.ai_notice = Some(
+            match self.ai_mode {
+                AiMode::Ask => {
+                    "Ask mode: only the explicit message and explicitly included context are sent."
+                }
+                AiMode::Analyze => {
+                    "Analyze mode: active CWD and Git summary are included; latest block is opt-in."
+                }
+                AiMode::Edit | AiMode::Agent => unreachable!("MVP UI exposes Ask and Analyze only"),
+            }
+            .to_owned(),
+        );
+        cx.notify();
+    }
+
+    fn current_ai_context(&self, cx: &Context<Self>) -> nexus_ai::AiContextSnapshot {
+        if self.ai_mode == AiMode::Ask && !self.ai_include_latest_block {
+            return Default::default();
+        }
+        let mut context = self
+            .tabs
+            .get(self.active_tab)
+            .map(|tab| {
+                tab.pane
+                    .read(cx)
+                    .ai_context_snapshot(self.ai_include_latest_block)
+            })
+            .unwrap_or_default();
+        if self.ai_mode == AiMode::Ask {
+            context.workspace_root = None;
+            context.current_directory = None;
+            context.git_branch = None;
+            context.git_summary = None;
+        }
+        context
+    }
+
+    fn start_ai_turn(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ai_active_turn.is_some() {
+            self.ai_notice = Some("Stop the active AI turn before starting another".to_owned());
+            cx.notify();
+            return;
+        }
+        if !self.config.ai.enabled || self.config.ai.model.trim().is_empty() {
+            self.ai_setup_open = true;
+            self.ai_notice = Some("Configure an AI provider before sending a message".to_owned());
+            cx.notify();
+            return;
+        }
+        let prompt = self.ai_prompt.read(cx).value().trim().to_owned();
+        if prompt.is_empty() {
+            self.ai_notice = Some("Enter a question first".to_owned());
+            cx.notify();
+            return;
+        }
+        let context = self.current_ai_context(cx);
+        self.ai_messages.push(AiMessage::user(prompt));
+        let assistant = AiMessage::assistant(String::new());
+        let assistant_id = assistant.id;
+        self.ai_messages.push(assistant);
+        self.ai_stream_message_id = Some(assistant_id);
+        self.ai_input_tokens = None;
+        self.ai_output_tokens = None;
+        self.ai_notice = Some("Sending selected context to the configured provider…".to_owned());
+        clear_input(&self.ai_prompt, window, cx);
+        let request = AiTurnRequest::new(
+            self.ai_mode,
+            self.config.ai.clone(),
+            self.ai_messages
+                .iter()
+                .filter(|message| message.id != assistant_id)
+                .cloned()
+                .collect(),
+            context,
+        );
+        let handle = match self.services.ai.start_turn(request) {
+            Ok(handle) => handle,
+            Err(error) => {
+                if let Some(message) = self
+                    .ai_messages
+                    .iter_mut()
+                    .find(|message| message.id == assistant_id)
+                {
+                    message.content = format!("AI request could not start: {error}");
+                }
+                self.ai_stream_message_id = None;
+                self.ai_notice = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        self.ai_active_turn = Some(handle.control.clone());
+        let events = handle.events;
+        let task = cx.spawn_in(window, async move |this, cx| {
+            while let Ok(event) = events.recv_async().await {
+                let terminal = matches!(
+                    &event,
+                    AiEvent::Completed { .. } | AiEvent::Canceled { .. } | AiEvent::Failed { .. }
+                );
+                let result = this.update_in(cx, |this, _, cx| {
+                    this.handle_ai_event(event);
+                    cx.notify();
+                });
+                if result.is_err() || terminal {
+                    break;
+                }
+            }
+        });
+        self._tasks.push(task);
+        cx.notify();
+    }
+
+    fn handle_ai_event(&mut self, event: AiEvent) {
+        match event {
+            AiEvent::Started { .. } => {
+                self.ai_notice = Some("AI turn started".to_owned());
+            }
+            AiEvent::TextDelta { delta, .. } => {
+                if let Some(message_id) = self.ai_stream_message_id
+                    && let Some(message) = self
+                        .ai_messages
+                        .iter_mut()
+                        .find(|message| message.id == message_id)
+                {
+                    message.content.push_str(&delta);
+                }
+                self.ai_notice = Some("Streaming response…".to_owned());
+            }
+            AiEvent::Usage {
+                input_tokens,
+                output_tokens,
+                ..
+            } => {
+                self.ai_input_tokens = input_tokens.or(self.ai_input_tokens);
+                self.ai_output_tokens = output_tokens.or(self.ai_output_tokens);
+            }
+            AiEvent::Completed { .. } => {
+                self.ai_active_turn = None;
+                self.ai_stream_message_id = None;
+                self.ai_notice = Some("AI turn completed".to_owned());
+            }
+            AiEvent::Canceled { .. } => {
+                self.ai_active_turn = None;
+                self.ai_stream_message_id = None;
+                self.ai_notice = Some("AI turn canceled".to_owned());
+            }
+            AiEvent::Failed { message, .. } => {
+                if let Some(message_id) = self.ai_stream_message_id
+                    && let Some(response) = self
+                        .ai_messages
+                        .iter_mut()
+                        .find(|response| response.id == message_id)
+                    && response.content.is_empty()
+                {
+                    response.content = format!("Provider error: {message}");
+                }
+                self.ai_active_turn = None;
+                self.ai_stream_message_id = None;
+                self.ai_notice = Some(message);
+            }
+        }
+    }
+
+    fn cancel_ai_turn(&mut self, cx: &mut Context<Self>) {
+        if let Some(control) = self.ai_active_turn.as_ref() {
+            control.cancel();
+            self.ai_notice = Some("Cancellation requested…".to_owned());
+            cx.notify();
+        }
     }
 
     fn request_project_workspace(
@@ -742,6 +1150,7 @@ impl WorkspaceView {
             pane,
             pinned: false,
             ssh_host_id: None,
+            ssh_title: None,
             project_workspace_id: Some(definition.id),
             color: TabColor::Standard,
         });
@@ -766,6 +1175,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let ssh_title = ssh_host_tab_title(&spec.host);
         let command = session_command(&spec);
         let pane = cx.new(|cx| {
             PaneView::new_ssh(
@@ -781,6 +1191,7 @@ impl WorkspaceView {
             pane,
             pinned: false,
             ssh_host_id: Some(host_id),
+            ssh_title: Some(ssh_title),
             project_workspace_id: None,
             color: TabColor::Standard,
         });
@@ -821,6 +1232,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let ssh_title = ssh_host_tab_title(&spec.host);
         let command = session_command(&spec);
         let pane = cx.new(|cx| {
             PaneView::new_ssh(
@@ -836,6 +1248,7 @@ impl WorkspaceView {
         };
         tab.pane = pane;
         tab.ssh_host_id = Some(host_id);
+        tab.ssh_title = Some(ssh_title);
         tab.project_workspace_id = None;
         self.active_tab = index;
         self.screen = WorkspaceScreen::Terminal;
@@ -1963,6 +2376,7 @@ impl WorkspaceView {
         let section = self.side_panel_section;
         let workspace_count = self.project_workspaces.len();
         let host_count = self.ssh_hosts.len();
+        let ai_count = self.ai_messages.len();
         let active_transfers = self
             .transfers
             .values()
@@ -1981,14 +2395,20 @@ impl WorkspaceView {
                 self.render_project_workspace_panel(cx).into_any_element()
             }
             SidePanelSection::Ssh => self.render_ssh_panel(cx).into_any_element(),
+            SidePanelSection::Ai => self.render_ai_panel(cx).into_any_element(),
+        };
+        let panel_width = if section == SidePanelSection::Ai {
+            390.0
+        } else {
+            320.0
         };
 
         div()
             .flex()
             .flex_col()
-            .w(px(320.0))
-            .min_w(px(320.0))
-            .max_w(px(320.0))
+            .w(px(panel_width))
+            .min_w(px(panel_width))
+            .max_w(px(panel_width))
             .h_full()
             .flex_1()
             .min_h_0()
@@ -2038,6 +2458,21 @@ impl WorkspaceView {
                                     cx.notify();
                                 }),
                             ))
+                            .child(side_panel_tab(
+                                "side-panel-ai",
+                                side_panel_ai_icon(section == SidePanelSection::Ai),
+                                "AI",
+                                ai_count,
+                                section == SidePanelSection::Ai,
+                                cx.listener(|this, _, window, cx| {
+                                    this.side_panel_section = SidePanelSection::Ai;
+                                    this.ai_setup_open = !this.config.ai.enabled
+                                        || this.config.ai.model.trim().is_empty();
+                                    this.ai_prompt
+                                        .update(cx, |input, cx| input.focus(window, cx));
+                                    cx.notify();
+                                }),
+                            ))
                             .when(active_transfers > 0, |this| {
                                 this.child(
                                     div()
@@ -2076,6 +2511,418 @@ impl WorkspaceView {
                     .min_h_0()
                     .overflow_hidden()
                     .child(content),
+            )
+    }
+
+    fn render_ai_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let configured = self.config.ai.enabled && !self.config.ai.model.trim().is_empty();
+        let active = self.ai_active_turn.is_some();
+        let mode_label = match self.ai_mode {
+            AiMode::Ask => "Ask",
+            AiMode::Analyze => "Analyze",
+            AiMode::Edit => "Edit",
+            AiMode::Agent => "Agent",
+        };
+        let context = self.current_ai_context(cx);
+        let can_include_latest_block = !context.remote;
+        let latest_block_included = self.ai_include_latest_block && can_include_latest_block;
+        let context_label = if context.remote {
+            "Remote session metadata only · output is not sent automatically".to_owned()
+        } else {
+            match (
+                context.current_directory.as_ref(),
+                context.last_command.as_deref(),
+            ) {
+                (Some(cwd), Some(command)) => format!(
+                    "{} · last block: {}",
+                    cwd.file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("workspace"),
+                    ellipsize_middle(command, 34)
+                ),
+                (Some(cwd), None) => cwd.display().to_string(),
+                (None, Some(command)) => {
+                    format!("Last block: {}", ellipsize_middle(command, 42))
+                }
+                (None, None) => "No terminal context selected".to_owned(),
+            }
+        };
+        let provider = self.config.ai.provider.label();
+        let messages = self.ai_messages.clone();
+        let usage = match (self.ai_input_tokens, self.ai_output_tokens) {
+            (Some(input), Some(output)) => Some(format!("{input} in · {output} out")),
+            (Some(input), None) => Some(format!("{input} input tokens")),
+            (None, Some(output)) => Some(format!("{output} output tokens")),
+            (None, None) => None,
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .border_b_1()
+                    .border_color(Palette::border())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(Palette::foreground())
+                                    .child("Nexus Assistant"),
+                            )
+                            .child(
+                                div()
+                                    .id("ai-setup-toggle")
+                                    .cursor_pointer()
+                                    .rounded_md()
+                                    .px_2()
+                                    .py_1()
+                                    .text_size(px(9.0))
+                                    .text_color(if configured {
+                                        Palette::muted()
+                                    } else {
+                                        Palette::warning()
+                                    })
+                                    .hover(|this| this.bg(Palette::surface_raised()))
+                                    .child(if configured {
+                                        "Configure"
+                                    } else {
+                                        "Setup required"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ai_setup_open = !this.ai_setup_open;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("ai-mode")
+                                    .cursor_pointer()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(Palette::border())
+                                    .bg(Palette::surface())
+                                    .px_2()
+                                    .py_1()
+                                    .text_size(px(9.0))
+                                    .text_color(Palette::accent())
+                                    .child(format!("Mode: {mode_label}"))
+                                    .on_click(cx.listener(|this, _, _, cx| this.cycle_ai_mode(cx))),
+                            )
+                            .child(
+                                div()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(Palette::border())
+                                    .px_2()
+                                    .py_1()
+                                    .text_size(px(9.0))
+                                    .text_color(Palette::muted())
+                                    .child(format!("{provider} · {}", self.config.ai.model)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(Palette::border())
+                            .bg(Palette::background())
+                            .px_2()
+                            .py_2()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(9.0))
+                                    .text_color(Palette::muted())
+                                    .child(format!("Context: {context_label}")),
+                            )
+                            .child(
+                                div()
+                                    .id("ai-latest-block-context")
+                                    .flex_shrink_0()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(if latest_block_included {
+                                        Palette::accent()
+                                    } else {
+                                        Palette::border()
+                                    })
+                                    .px_2()
+                                    .py_1()
+                                    .text_size(px(8.0))
+                                    .text_color(if latest_block_included {
+                                        Palette::accent()
+                                    } else {
+                                        Palette::faint()
+                                    })
+                                    .child(if !can_include_latest_block {
+                                        "Remote block excluded"
+                                    } else if latest_block_included {
+                                        "Latest block included"
+                                    } else {
+                                        "Include latest block"
+                                    })
+                                    .when(can_include_latest_block, |this| {
+                                        this.cursor_pointer()
+                                            .hover(|this| this.bg(Palette::surface_raised()))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.ai_include_latest_block =
+                                                    !this.ai_include_latest_block;
+                                                cx.notify();
+                                            }))
+                                    }),
+                            ),
+                    )
+                    .when(self.ai_setup_open, |this| {
+                        this.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .rounded_lg()
+                                .border_1()
+                                .border_color(Palette::border())
+                                .bg(Palette::background())
+                                .p_3()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_size(px(9.5))
+                                                .text_color(Palette::foreground())
+                                                .child("Provider profile"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("cycle-ai-provider")
+                                                .cursor_pointer()
+                                                .rounded_md()
+                                                .px_2()
+                                                .py_1()
+                                                .text_size(px(8.5))
+                                                .text_color(Palette::accent())
+                                                .hover(|this| this.bg(Palette::surface_raised()))
+                                                .child(self.config.ai.provider.label())
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.cycle_ai_provider(window, cx);
+                                                })),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .rounded_md()
+                                        .border_1()
+                                        .border_color(Palette::border())
+                                        .bg(Palette::surface_muted())
+                                        .px_2()
+                                        .py_1()
+                                        .child(Input::new(&self.ai_endpoint).appearance(false)),
+                                )
+                                .child(
+                                    div()
+                                        .rounded_md()
+                                        .border_1()
+                                        .border_color(Palette::border())
+                                        .bg(Palette::surface_muted())
+                                        .px_2()
+                                        .py_1()
+                                        .child(Input::new(&self.ai_model).appearance(false)),
+                                )
+                                .child(
+                                    div()
+                                        .rounded_md()
+                                        .border_1()
+                                        .border_color(Palette::border())
+                                        .bg(Palette::surface_muted())
+                                        .px_2()
+                                        .py_1()
+                                        .child(Input::new(&self.ai_api_key).appearance(false)),
+                                )
+                                .child(
+                                    div()
+                                        .id("save-ai-profile")
+                                        .cursor_pointer()
+                                        .rounded_md()
+                                        .bg(Palette::accent())
+                                        .px_3()
+                                        .py_2()
+                                        .text_size(px(9.0))
+                                        .text_color(Palette::background())
+                                        .child("Save provider profile")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.save_ai_profile(window, cx);
+                                        })),
+                                ),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .id("ai-message-scroll")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.ai_scroll)
+                    .p_3()
+                    .gap_3()
+                    .when(messages.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .justify_center()
+                                .flex_1()
+                                .gap_2()
+                                .text_size(px(10.0))
+                                .text_color(Palette::muted())
+                                .child("Ask about a failed command, output, CWD or Git state.")
+                                .child(
+                                    div().text_size(px(8.5)).text_color(Palette::faint()).child(
+                                        "MVP is read-only: no hidden shell and no file writes.",
+                                    ),
+                                ),
+                        )
+                    })
+                    .children(messages.into_iter().enumerate().map(|(index, message)| {
+                        let user = message.role == AiMessageRole::User;
+                        let content = if message.content.is_empty() {
+                            "…".to_owned()
+                        } else {
+                            message.content
+                        };
+                        div()
+                            .id(("ai-message", index))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(if user {
+                                rgba_opacity(Palette::accent(), 0.45)
+                            } else {
+                                Palette::border()
+                            })
+                            .bg(if user {
+                                rgba_opacity(Palette::accent(), 0.09)
+                            } else {
+                                Palette::background()
+                            })
+                            .p_3()
+                            .child(
+                                div()
+                                    .text_size(px(8.0))
+                                    .text_color(if user {
+                                        Palette::accent()
+                                    } else {
+                                        Palette::muted()
+                                    })
+                                    .child(if user { "YOU" } else { "NEXUS" }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .line_height(px(15.0))
+                                    .text_color(Palette::foreground())
+                                    .child(content),
+                            )
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .border_t_1()
+                    .border_color(Palette::border())
+                    .when_some(self.ai_notice.clone(), |this, notice| {
+                        this.child(
+                            div()
+                                .text_size(px(8.5))
+                                .text_color(Palette::muted())
+                                .child(notice),
+                        )
+                    })
+                    .when_some(usage, |this, usage| {
+                        this.child(
+                            div()
+                                .text_size(px(8.0))
+                                .text_color(Palette::faint())
+                                .child(usage),
+                        )
+                    })
+                    .child(
+                        div()
+                            .min_h(px(88.0))
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(Palette::border())
+                            .bg(Palette::background())
+                            .p_2()
+                            .child(Input::new(&self.ai_prompt).appearance(false)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_size(px(8.0)).text_color(Palette::faint()).child(
+                                "Explicit context · Keychain credentials · Esc does not execute",
+                            ))
+                            .child(
+                                div()
+                                    .id("ai-send-stop")
+                                    .cursor_pointer()
+                                    .rounded_md()
+                                    .bg(if active {
+                                        Palette::danger()
+                                    } else {
+                                        Palette::accent()
+                                    })
+                                    .px_3()
+                                    .py_2()
+                                    .text_size(px(9.0))
+                                    .text_color(Palette::background())
+                                    .child(if active { "Stop" } else { "Send" })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if active {
+                                            this.cancel_ai_turn(cx);
+                                        } else {
+                                            this.start_ai_turn(window, cx);
+                                        }
+                                    })),
+                            ),
+                    ),
             )
     }
 
@@ -3232,10 +4079,134 @@ impl WorkspaceView {
             )
     }
 
+    fn mascot_summary(&self, cx: &Context<Self>) -> AppActivitySummary {
+        let activity = self.services.ai.activity();
+        let ai_activity = match activity.state {
+            AiActivityState::Idle | AiActivityState::Completed | AiActivityState::Canceled => {
+                AiActivity::Idle
+            }
+            AiActivityState::Requesting => AiActivity::Requesting,
+            AiActivityState::Streaming => AiActivity::Streaming,
+            AiActivityState::Failed => AiActivity::Failed,
+            AiActivityState::Offline => AiActivity::Offline,
+        };
+        let active_block_count = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.pane.read(cx).has_running_job())
+            .count();
+        let ai_outcome = if activity.changed_at.elapsed() <= Duration::from_secs(3) {
+            match activity.state {
+                AiActivityState::Completed => Some(ActivityOutcome::Success),
+                AiActivityState::Canceled => Some(ActivityOutcome::Warning),
+                AiActivityState::Failed => Some(ActivityOutcome::Error),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let terminal_outcome = self.tabs.get(self.active_tab).and_then(|tab| {
+            tab.pane
+                .read(cx)
+                .recent_exit_failed(Duration::from_secs(3))
+                .map(|failed| {
+                    if failed {
+                        ActivityOutcome::Error
+                    } else {
+                        ActivityOutcome::Success
+                    }
+                })
+        });
+        let recent_outcome = ai_outcome.or(terminal_outcome);
+        AppActivitySummary {
+            ai_activity,
+            active_job_count: active_block_count,
+            active_block_count,
+            pending_approval_count: 0,
+            last_outcome: recent_outcome,
+            listening: self.side_panel_open && self.side_panel_section == SidePanelSection::Ai,
+            provider_online: !self.config.ai.enabled
+                || !matches!(activity.state, AiActivityState::Offline),
+        }
+    }
+
+    fn render_mascot(&self, cx: &Context<Self>) -> impl IntoElement {
+        let state = project_mascot_state(self.mascot_summary(cx));
+        let frame = frame_for(
+            state,
+            self.mascot_tick,
+            self.config.appearance.reduced_motion || !self.config.mascot.animation,
+        );
+        let active = self.side_panel_open && self.side_panel_section == SidePanelSection::Ai;
+        let state_color = match state {
+            MascotState::Success => Palette::success(),
+            MascotState::Warning | MascotState::AwaitingApproval => Palette::warning(),
+            MascotState::Error => Palette::danger(),
+            MascotState::Thinking | MascotState::Working | MascotState::Listening => {
+                Palette::accent()
+            }
+            MascotState::Idle | MascotState::Offline => Palette::pastel_teal(),
+        };
+        div()
+            .id("nexus-mascot")
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .h(px(32.0))
+            .min_w(px(116.0))
+            .mx_1()
+            .px_2()
+            .flex_shrink_0()
+            .cursor_pointer()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgba_opacity(state_color, if active { 0.8 } else { 0.38 }))
+            .bg(if active {
+                rgba_opacity(state_color, 0.16)
+            } else {
+                Palette::surface()
+            })
+            .hover(|this| this.bg(Palette::surface_raised()).border_color(state_color))
+            .child(
+                div()
+                    .font_family("Menlo")
+                    .text_size(px(12.5))
+                    .text_color(state_color)
+                    .child(frame.face),
+            )
+            .child(
+                div()
+                    .max_w(px(68.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_size(px(8.5))
+                    .text_color(if active {
+                        Palette::foreground()
+                    } else {
+                        Palette::muted()
+                    })
+                    .child(frame.label),
+            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_ai_panel_action(&OpenAiPanel, window, cx);
+            }))
+    }
+
     fn render_top_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active_tab = self.active_tab;
         let fullscreen = window.is_fullscreen();
-        let fixed_width = if fullscreen { 300.0 } else { 224.0 };
+        let mascot_width = if self.config.mascot.enabled {
+            124.0
+        } else {
+            0.0
+        };
+        let fixed_width = if fullscreen {
+            300.0 + mascot_width
+        } else {
+            224.0 + mascot_width
+        };
         let available_width = pixels_max(window.viewport_size().width - px(fixed_width), px(96.0));
         let tab_width = if self.tabs.is_empty() {
             px(0.0)
@@ -3293,7 +4264,22 @@ impl WorkspaceView {
                         let selected =
                             self.screen == WorkspaceScreen::Terminal && index == active_tab;
                         let pane = tab.pane.read(cx);
-                        let (title, title_trimmed) = tail_tab_title(&pane.tab_directory_name(), 32);
+                        let running_command = pane.active_command_name();
+                        let title_source = if let Some(host_id) = tab.ssh_host_id {
+                            running_command
+                                .filter(|command| command != "ssh")
+                                .or_else(|| tab.ssh_title.clone())
+                                .or_else(|| {
+                                    self.ssh_hosts
+                                        .iter()
+                                        .find(|host| host.id == host_id)
+                                        .map(ssh_host_tab_title)
+                                })
+                                .unwrap_or_else(|| "SSH session".to_owned())
+                        } else {
+                            running_command.unwrap_or_else(|| pane.tab_directory_name())
+                        };
+                        let (title, title_trimmed) = tail_tab_title(&title_source, 32);
                         let status = pane.status();
                         let draft = pane.has_draft(cx);
                         let running = pane.has_running_job();
@@ -3488,16 +4474,48 @@ impl WorkspaceView {
             .when(self.screen == WorkspaceScreen::Settings, |this| {
                 this.child(
                     div()
+                        .id("settings-tab")
+                        .relative()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .min_w(px(130.0))
+                        .w(tab_width)
+                        .min_w(tab_width)
+                        .max_w(tab_width)
                         .h_full()
+                        .flex_shrink_0()
+                        .overflow_hidden()
                         .px_3()
-                        .bg(Palette::surface_raised())
-                        .text_size(px(11.5))
+                        .border_r_1()
+                        .border_color(Palette::border())
+                        .bg(Palette::background())
+                        .text_size(px(11.0))
                         .text_color(Palette::foreground())
-                        .child("Settings"),
+                        .child("Settings")
+                        .child(
+                            div()
+                                .id("close-settings-tab")
+                                .absolute()
+                                .right(px(6.0))
+                                .top(px(10.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(22.0))
+                                .rounded_md()
+                                .cursor_pointer()
+                                .text_size(px(15.0))
+                                .text_color(Palette::faint())
+                                .hover(|this| {
+                                    this.bg(Palette::surface_raised())
+                                        .text_color(Palette::foreground())
+                                })
+                                .child("×")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.show_terminal(window, cx);
+                                })),
+                        ),
                 )
             })
             .child(
@@ -3555,6 +4573,9 @@ impl WorkspaceView {
                         this.toggle_full_screen(&ToggleFullScreen, window, cx);
                     })),
             )
+            .when(self.config.mascot.enabled, |this| {
+                this.child(self.render_mascot(cx))
+            })
             .child(
                 div()
                     .id("side-panel-toggle")
@@ -3845,17 +4866,19 @@ impl WorkspaceView {
                     .text_color(Palette::faint())
                     .child("Nexus Terminal · local-first"),
             )
-            .child(menu_item("menu-settings", "Settings", cx.listener(|this, _, _, cx| {
-                this.open_settings(cx);
-            })))
+            .child(menu_item(
+                "menu-settings",
+                "Settings",
+                cx.listener(|this, _, _, cx| {
+                    this.open_settings(cx);
+                }),
+            ))
             .child(menu_item(
                 "menu-shortcuts",
                 "Keyboard shortcuts",
                 cx.listener(|this, _, _, cx| {
-                    this.settings_notice = Some(
-                        "⌘T new · ⌘W close · ⇧⌘T reopen · Ctrl+Tab switch · Ctrl+R history · Ctrl+T files"
-                            .to_owned(),
-                    );
+                    this.settings_section = SettingsSection::KeyboardShortcuts;
+                    this.settings_notice = None;
                     this.open_settings(cx);
                 }),
             ))
@@ -3868,14 +4891,13 @@ impl WorkspaceView {
     }
 
     fn render_settings(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let integration_enabled = self.config.shell.integration_enabled;
-        let integration_pending = self.pending_integration_plan.is_some();
-        let sync_with_os = self.config.appearance.sync_with_os;
-        let show_in_dock = self.config.appearance.show_in_dock;
-        let ergonomics = self.config.ergonomics.enabled;
-        let suggestions = self.config.ergonomics.autosuggestions.enabled;
-        let history = self.config.ergonomics.history.enabled;
-        let git = self.config.ergonomics.git.enabled;
+        let selected = self.settings_section;
+        let search = self.settings_search.read(cx).value().trim().to_lowercase();
+        let sections = SettingsSection::ALL
+            .into_iter()
+            .filter(|(_, label)| search.is_empty() || label.to_lowercase().contains(&search))
+            .collect::<Vec<_>>();
+
         div()
             .flex()
             .flex_1()
@@ -3901,46 +4923,50 @@ impl WorkspaceView {
                             .child(Input::new(&self.settings_search).appearance(false)),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .mt_4()
-                            .gap_1()
-                            .children([
-                                "Terminal",
-                                "Shell integration",
-                                "Appearance",
-                                "Ergonomics",
-                                "History & privacy",
-                                "Keyboard shortcuts",
-                                "About",
-                            ]
-                            .into_iter()
-                            .enumerate()
-                            .map(|(index, label)| {
-                                div()
-                                    .id(("settings-nav", index))
-                                    .rounded_md()
-                                    .px_3()
-                                    .py_2()
-                                    .text_size(px(11.5))
-                                    .text_color(if label == "Ergonomics" {
-                                        Palette::background()
-                                    } else {
-                                        Palette::muted()
-                                    })
-                                    .bg(if label == "Ergonomics" {
-                                        Palette::accent()
-                                    } else {
-                                        Palette::surface_muted()
-                                    })
-                                    .child(label)
-                            })),
+                        div().flex().flex_col().mt_4().gap_1().children(
+                            sections
+                                .into_iter()
+                                .enumerate()
+                                .map(|(index, (section, label))| {
+                                    let active = section == selected;
+                                    div()
+                                        .id(("settings-nav", index))
+                                        .rounded_md()
+                                        .px_3()
+                                        .py_2()
+                                        .cursor_pointer()
+                                        .text_size(px(11.5))
+                                        .text_color(if active {
+                                            Palette::background()
+                                        } else {
+                                            Palette::muted()
+                                        })
+                                        .bg(if active {
+                                            Palette::accent()
+                                        } else {
+                                            Palette::surface_muted()
+                                        })
+                                        .hover(|this| {
+                                            if active {
+                                                this
+                                            } else {
+                                                this.bg(Palette::surface_raised())
+                                                    .text_color(Palette::foreground())
+                                            }
+                                        })
+                                        .child(label)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.settings_section = section;
+                                            this.settings_notice = None;
+                                            cx.notify();
+                                        }))
+                                }),
+                        ),
                     )
                     .child(div().flex_1())
                     .child(
                         div()
-                            .id("open-settings-file")
+                            .id("save-settings-file")
                             .rounded_md()
                             .border_1()
                             .border_color(Palette::border())
@@ -3949,8 +4975,14 @@ impl WorkspaceView {
                             .cursor_pointer()
                             .text_size(px(10.5))
                             .text_color(Palette::muted())
+                            .hover(|this| {
+                                this.bg(Palette::surface_raised())
+                                    .text_color(Palette::foreground())
+                            })
                             .child("</> Save settings file")
-                            .on_click(cx.listener(|this, _, window, cx| this.save_config(window, cx))),
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.save_config(window, cx);
+                            })),
                     ),
             )
             .child(
@@ -3961,241 +4993,366 @@ impl WorkspaceView {
                     .overflow_y_scroll()
                     .px_10()
                     .py_8()
+                    .child(self.render_settings_content(cx)),
+            )
+    }
+
+    fn render_settings_content(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let section = self.settings_section;
+        let header = div().child(section_title(section.title())).child(
+            div()
+                .mt_2()
+                .mb_5()
+                .text_size(px(10.5))
+                .text_color(Palette::faint())
+                .child(settings_section_description(section)),
+        );
+
+        let page = match section {
+            SettingsSection::General => header
+                .child(toggle_row(
+                    "Show Nexus mascot",
+                    "Display the compact assistant status projection in the title bar.",
+                    self.config.mascot.enabled,
+                    "general-mascot-toggle",
+                    cx.listener(|this, _, window, cx| {
+                        this.config.mascot.enabled = !this.config.mascot.enabled;
+                        this.ensure_mascot_clock(window, cx);
+                        this.save_config(window, cx);
+                    }),
+                ))
+                .child(toggle_row(
+                    "Animate mascot",
+                    "Use the bounded TOML frame sequence, including subtle idle breathing.",
+                    self.config.mascot.animation,
+                    "general-mascot-animation-toggle",
+                    cx.listener(|this, _, window, cx| {
+                        this.config.mascot.animation = !this.config.mascot.animation;
+                        this.ensure_mascot_clock(window, cx);
+                        this.save_config(window, cx);
+                    }),
+                ))
+                .child(toggle_row(
+                    "Reduced motion",
+                    "Keep status poses static and disable decorative animation.",
+                    self.config.appearance.reduced_motion,
+                    "general-reduced-motion-toggle",
+                    cx.listener(|this, _, window, cx| {
+                        this.config.appearance.reduced_motion =
+                            !this.config.appearance.reduced_motion;
+                        this.ensure_mascot_clock(window, cx);
+                        this.save_config(window, cx);
+                    }),
+                ))
+                .child(toggle_row(
+                    "Git Diff Viewer",
+                    "Enable the +− chip above the command editor and read-only change review.",
+                    self.config.git_review.enabled,
+                    "general-git-review-toggle",
+                    cx.listener(|this, _, window, cx| {
+                        this.config.git_review.enabled = !this.config.git_review.enabled;
+                        this.save_config(window, cx);
+                    }),
+                ))
+                .child(setting_value_row(
+                    "Mascot frame asset",
+                    "assets/mascot/nexus-mascot.toml".to_owned(),
+                )),
+            SettingsSection::Terminal => header
+                .child(setting_value_row(
+                    "Font family",
+                    self.config.terminal.resolved_font_family().to_owned(),
+                ))
+                .child(setting_value_row(
+                    "Font size",
+                    format!("{:.1} pt", self.config.terminal.font_size),
+                ))
+                .child(setting_value_row(
+                    "TERM",
+                    self.config.terminal.term.clone(),
+                ))
+                .child(setting_value_row(
+                    "Scrollback",
+                    format!("{} lines", self.config.terminal.scrollback_lines),
+                ))
+                .child(toggle_row(
+                    "Blink cursor",
+                    "Animate the terminal cursor while the pane owns keyboard focus.",
+                    self.config.terminal.cursor_blink,
+                    "terminal-cursor-blink-toggle",
+                    cx.listener(|this, _, window, cx| {
+                        this.config.terminal.cursor_blink = !this.config.terminal.cursor_blink;
+                        this.save_config(window, cx);
+                    }),
+                )),
+            SettingsSection::ShellIntegration => {
+                let integration_pending = self.pending_integration_plan.is_some();
+                header
+                    .child(toggle_row(
+                        "Enable semantic blocks",
+                        "Use the versioned OSC 133/7/633 integration for command boundaries and CWD.",
+                        self.config.shell.integration_enabled,
+                        "integration-toggle",
+                        cx.listener(|this, _, window, cx| {
+                            this.config.shell.integration_enabled =
+                                !this.config.shell.integration_enabled;
+                            this.save_config(window, cx);
+                        }),
+                    ))
                     .child(
                         div()
-                            .max_w(px(900.0))
-                            .child(section_title("Themes"))
-                            .child(
-                                div()
-                                    .mt_4()
-                                    .rounded_lg()
-                                    .bg(Palette::surface())
-                                    .border_1()
-                                    .border_color(Palette::border())
-                                    .p_5()
-                                    .child(
-                                        div()
-                                            .text_size(px(10.5))
-                                            .text_color(Palette::faint())
-                                            .child("Current theme"),
-                                    )
-                                    .child(
-                                        div()
-                                            .mt_2()
-                                            .flex()
-                                            .items_center()
-                                            .gap_4()
-                                            .child(theme_preview())
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.5))
-                                                    .text_color(Palette::foreground())
-                                                    .child("Nexus Eva Dim"),
-                                            ),
-                                    ),
-                            )
-                            .child(toggle_row(
-                                "Sync with OS",
-                                "Automatically switch when the system appearance changes.",
-                                sync_with_os,
-                                "sync-os",
-                                cx.listener(|this, _, window, cx| {
-                                    this.config.appearance.sync_with_os = !this.config.appearance.sync_with_os;
-                                    this.save_config(window, cx);
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .mt_4()
+                            .child(settings_action_button(
+                                "install-integration",
+                                if integration_pending {
+                                    "Confirm installation"
+                                } else {
+                                    "Preview installation"
+                                },
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.install_shell_integration(cx);
                                 }),
                             ))
-                            .child(toggle_row(
-                                "Show Nexus in Dock",
-                                "Keep the application visible in the macOS Dock.",
-                                show_in_dock,
-                                "show-dock",
-                                cx.listener(|this, _, window, cx| {
-                                    this.config.appearance.show_in_dock = !this.config.appearance.show_in_dock;
-                                    this.save_config(window, cx);
+                            .when(integration_pending, |this| {
+                                this.child(settings_action_button(
+                                    "cancel-integration",
+                                    "Cancel",
+                                    false,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.cancel_shell_integration(cx);
+                                    }),
+                                ))
+                            })
+                            .child(settings_action_button(
+                                "uninstall-integration",
+                                "Uninstall",
+                                true,
+                                cx.listener(|this, _, _, cx| {
+                                    this.uninstall_shell_integration(cx);
                                 }),
-                            ))
-                            .child(section_divider())
-                            .child(section_title("Native ergonomics"))
-                            .child(toggle_row(
-                                "Enable ergonomics layer",
-                                "Native history, completion, file picker, syntax and Git context.",
-                                ergonomics,
-                                "ergonomics-toggle",
-                                cx.listener(|this, _, window, cx| {
-                                    this.config.ergonomics.enabled = !this.config.ergonomics.enabled;
-                                    this.save_config(window, cx);
-                                }),
-                            ))
-                            .child(toggle_row(
-                                "Inline suggestions",
-                                "Local history suggestions only; never executes or contacts a network.",
-                                suggestions,
-                                "suggestions-toggle",
-                                cx.listener(|this, _, window, cx| {
-                                    this.config.ergonomics.autosuggestions.enabled =
-                                        !this.config.ergonomics.autosuggestions.enabled;
-                                    this.save_config(window, cx);
-                                }),
-                            ))
-                            .child(toggle_row(
-                                "Git context",
-                                "Use local Git CLI with credential prompts and network access disabled.",
-                                git,
-                                "git-toggle",
-                                cx.listener(|this, _, window, cx| {
-                                    this.config.ergonomics.git.enabled = !this.config.ergonomics.git.enabled;
-                                    this.save_config(window, cx);
-                                }),
-                            ))
-                            .child(section_divider())
-                            .child(section_title("History and privacy"))
-                            .child(toggle_row(
-                                "Record local command history",
-                                "SQLite/WAL/FTS5 metadata only. Full command output stays disabled.",
-                                history,
-                                "history-toggle",
-                                cx.listener(|this, _, window, cx| {
-                                    this.config.ergonomics.history.enabled = !this.config.ergonomics.history.enabled;
-                                    let _ = this.services.history.set_paused(!this.config.ergonomics.history.enabled);
-                                    this.save_config(window, cx);
-                                }),
-                            ))
-                            .child(setting_value_row(
-                                "History database cap",
-                                format!("{} MiB", self.config.ergonomics.history.max_database_mib),
-                            ))
-                            .child(setting_value_row(
-                                "History status",
-                                format!("{:?}", self.services.history.status()),
-                            ))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap_2()
-                                    .mt_3()
-                                    .child(settings_action_button(
-                                        "clear-cwd-history",
-                                        "Clear current directory",
-                                        false,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.clear_history_current_directory(cx);
-                                        }),
-                                    ))
-                                    .child(settings_action_button(
-                                        "clear-repo-history",
-                                        "Clear current repository",
-                                        false,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.clear_history_repository(cx);
-                                        }),
-                                    ))
-                                    .child(settings_action_button(
-                                        "clear-all-history",
-                                        if self.history_clear_pending {
-                                            "Confirm clear all history"
-                                        } else {
-                                            "Clear all history"
-                                        },
-                                        true,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.clear_history_all(cx);
-                                        }),
-                                    )),
-                            )
-                            .child(section_divider())
-                            .child(section_title("Shell integration"))
-                            .child(toggle_row(
-                                "Enable semantic blocks",
-                                "Source the versioned OSC 133/7/633 integration from zsh or Bash.",
-                                integration_enabled,
-                                "integration-toggle",
-                                cx.listener(|this, _, window, cx| {
-                                    this.config.shell.integration_enabled = !this.config.shell.integration_enabled;
-                                    this.save_config(window, cx);
-                                }),
-                            ))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .mt_3()
-                                    .child(
-                                        div()
-                                            .id("install-integration")
-                                            .flex()
-                                            .rounded_md()
-                                            .bg(Palette::accent())
-                                            .px_4()
-                                            .py_2()
-                                            .cursor_pointer()
-                                            .text_size(px(11.0))
-                                            .text_color(Palette::background())
-                                            .child(if integration_pending {
-                                                "Confirm installation"
-                                            } else {
-                                                "Preview installation"
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.install_shell_integration(cx);
-                                            })),
-                                    )
-                                    .when(integration_pending, |this| {
-                                        this.child(
-                                            div()
-                                                .id("cancel-integration")
-                                                .flex()
-                                                .rounded_md()
-                                                .border_1()
-                                                .border_color(Palette::border())
-                                                .px_4()
-                                                .py_2()
-                                                .cursor_pointer()
-                                                .text_size(px(11.0))
-                                                .text_color(Palette::muted())
-                                                .child("Cancel")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.cancel_shell_integration(cx);
-                                                })),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .id("uninstall-integration")
-                                            .flex()
-                                            .rounded_md()
-                                            .border_1()
-                                            .border_color(Palette::border())
-                                            .px_4()
-                                            .py_2()
-                                            .cursor_pointer()
-                                            .text_size(px(11.0))
-                                            .text_color(Palette::muted())
-                                            .child("Uninstall")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.uninstall_shell_integration(cx);
-                                            })),
-                                    ),
-                            )
-                            .when_some(self.settings_notice.clone(), |this, notice| {
-                                this.child(
+                            )),
+                    )
+            }
+            SettingsSection::Appearance => header
+                .child(
+                    div()
+                        .rounded_lg()
+                        .bg(Palette::surface())
+                        .border_1()
+                        .border_color(Palette::border())
+                        .p_5()
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(Palette::faint())
+                                .child("Current theme"),
+                        )
+                        .child(
+                            div()
+                                .mt_2()
+                                .flex()
+                                .items_center()
+                                .gap_4()
+                                .child(theme_preview())
+                                .child(
                                     div()
-                                        .mt_4()
-                                        .rounded_md()
-                                        .border_1()
-                                        .border_color(Palette::border())
-                                        .bg(Palette::surface_muted())
-                                        .px_3()
-                                        .py_2()
-                                        .text_size(px(10.5))
-                                        .text_color(Palette::muted())
-                                        .child(notice),
-                                )
+                                        .text_size(px(12.5))
+                                        .text_color(Palette::foreground())
+                                        .child("Nexus Eva Dim"),
+                                ),
+                        ),
+                )
+                .child(toggle_row(
+                    "Sync with OS",
+                    "Automatically follow the system appearance setting.",
+                    self.config.appearance.sync_with_os,
+                    "sync-os",
+                    cx.listener(|this, _, window, cx| {
+                        this.config.appearance.sync_with_os =
+                            !this.config.appearance.sync_with_os;
+                        this.save_config(window, cx);
+                    }),
+                ))
+                .child(setting_value_row(
+                    "Window close behavior",
+                    "Keep in Dock; reopen on Dock click".to_owned(),
+                )),
+            SettingsSection::Ergonomics => header
+                .child(toggle_row(
+                    "Enable ergonomics layer",
+                    "Native history, completion, file picker, syntax and Git context.",
+                    self.config.ergonomics.enabled,
+                    "ergonomics-toggle",
+                    cx.listener(|this, _, window, cx| {
+                        this.config.ergonomics.enabled = !this.config.ergonomics.enabled;
+                        this.save_config(window, cx);
+                    }),
+                ))
+                .child(toggle_row(
+                    "Inline suggestions",
+                    "Use local history and completion results as non-executing ghost text.",
+                    self.config.ergonomics.autosuggestions.enabled,
+                    "suggestions-toggle",
+                    cx.listener(|this, _, window, cx| {
+                        this.config.ergonomics.autosuggestions.enabled =
+                            !this.config.ergonomics.autosuggestions.enabled;
+                        this.save_config(window, cx);
+                    }),
+                ))
+                .child(toggle_row(
+                    "Git context",
+                    "Show repository branch and dirty counts above the command editor.",
+                    self.config.ergonomics.git.enabled,
+                    "git-context-toggle",
+                    cx.listener(|this, _, window, cx| {
+                        this.config.ergonomics.git.enabled = !this.config.ergonomics.git.enabled;
+                        this.save_config(window, cx);
+                    }),
+                )),
+            SettingsSection::GitReviewAi => header
+                .child(toggle_row(
+                    "Git Diff Viewer",
+                    "Open local staged, unstaged and untracked changes from the +− chip.",
+                    self.config.git_review.enabled,
+                    "git-review-toggle",
+                    cx.listener(|this, _, window, cx| {
+                        this.config.git_review.enabled = !this.config.git_review.enabled;
+                        this.save_config(window, cx);
+                    }),
+                ))
+                .child(toggle_row(
+                    "Word-level differences",
+                    "Highlight bounded intra-line edits in addition to line-level colors.",
+                    self.config.git_review.word_diff,
+                    "git-word-diff-toggle",
+                    cx.listener(|this, _, window, cx| {
+                        this.config.git_review.word_diff = !this.config.git_review.word_diff;
+                        this.save_config(window, cx);
+                    }),
+                ))
+                .child(toggle_row(
+                    "AI assistance",
+                    "Enable the native Ask/Analyze panel; no provider request occurs automatically.",
+                    self.config.ai.enabled,
+                    "ai-toggle",
+                    cx.listener(|this, _, window, cx| {
+                        this.config.ai.enabled = !this.config.ai.enabled;
+                        this.save_config(window, cx);
+                    }),
+                ))
+                .child(setting_value_row(
+                    "Provider adapter",
+                    self.config.ai.provider.label().to_owned(),
+                )),
+            SettingsSection::HistoryPrivacy => header
+                .child(toggle_row(
+                    "Local command history",
+                    "Persist command metadata locally for Ctrl+R and suggestions.",
+                    self.config.ergonomics.history.enabled,
+                    "history-toggle",
+                    cx.listener(|this, _, window, cx| {
+                        this.config.ergonomics.history.enabled =
+                            !this.config.ergonomics.history.enabled;
+                        let _ = this
+                            .services
+                            .history
+                            .set_paused(!this.config.ergonomics.history.enabled);
+                        this.save_config(window, cx);
+                    }),
+                ))
+                .child(setting_value_row(
+                    "History database cap",
+                    format!("{} MiB", self.config.ergonomics.history.max_database_mib),
+                ))
+                .child(setting_value_row(
+                    "History status",
+                    format!("{:?}", self.services.history.status()),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .mt_4()
+                        .child(settings_action_button(
+                            "clear-cwd-history",
+                            "Clear current directory",
+                            false,
+                            cx.listener(|this, _, _, cx| {
+                                this.clear_history_current_directory(cx);
                             }),
-                    ),
-            )
+                        ))
+                        .child(settings_action_button(
+                            "clear-repo-history",
+                            "Clear current repository",
+                            false,
+                            cx.listener(|this, _, _, cx| {
+                                this.clear_history_repository(cx);
+                            }),
+                        ))
+                        .child(settings_action_button(
+                            "clear-all-history",
+                            if self.history_clear_pending {
+                                "Confirm clear all history"
+                            } else {
+                                "Clear all history"
+                            },
+                            true,
+                            cx.listener(|this, _, _, cx| {
+                                this.clear_history_all(cx);
+                            }),
+                        )),
+                ),
+            SettingsSection::KeyboardShortcuts => header
+                .child(shortcut_row("New tab", "⌘T"))
+                .child(shortcut_row("Close tab / Settings", "⌘W"))
+                .child(shortcut_row("Reopen closed tab", "⇧⌘T"))
+                .child(shortcut_row("Switch tab", "Ctrl+Tab"))
+                .child(shortcut_row("History search", "Ctrl+R"))
+                .child(shortcut_row("File search", "Ctrl+T"))
+                .child(shortcut_row("Accept suggestion", "Tab / →")),
+            SettingsSection::About => header
+                .child(setting_value_row("Application", "Nexus Terminal".to_owned()))
+                .child(setting_value_row("Version", env!("CARGO_PKG_VERSION").to_owned()))
+                .child(setting_value_row("UI runtime", "Rust + GPUI".to_owned()))
+                .child(
+                    div()
+                        .mt_5()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(Palette::border())
+                        .bg(Palette::surface())
+                        .p_4()
+                        .text_size(px(10.5))
+                        .text_color(Palette::muted())
+                        .child("Local-first terminal UI. Git Review and the mascot remain useful when AI is disabled."),
+                ),
+        };
+
+        div()
+            .max_w(px(900.0))
+            .child(page)
+            .when_some(self.settings_notice.clone(), |this, notice| {
+                this.child(
+                    div()
+                        .mt_5()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(Palette::border())
+                        .bg(Palette::surface_muted())
+                        .px_3()
+                        .py_2()
+                        .text_size(px(10.5))
+                        .text_color(Palette::muted())
+                        .child(notice),
+                )
+            })
+            .into_any_element()
     }
 
     fn render_project_workspace_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -4719,6 +5876,7 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::next_block))
             .on_action(cx.listener(Self::toggle_side_panel_action))
             .on_action(cx.listener(Self::open_session_launcher_action))
+            .on_action(cx.listener(Self::open_ai_panel_action))
             .on_action(cx.listener(Self::toggle_full_screen))
             .on_key_down(cx.listener(|this, _, window, cx| {
                 this.reconnect_active_ssh_if_needed(window, cx);
@@ -4859,6 +6017,15 @@ fn rgba_opacity(mut color: gpui::Rgba, factor: f32) -> gpui::Rgba {
     color
 }
 
+fn ssh_host_tab_title(host: &SshHost) -> String {
+    let label = host.label.trim();
+    if label.is_empty() {
+        host.display_address()
+    } else {
+        label.to_owned()
+    }
+}
+
 fn tail_tab_title(value: &str, max_chars: usize) -> (String, bool) {
     let normalized = value.trim();
     let count = normalized.chars().count();
@@ -4898,6 +6065,63 @@ fn menu_item(
         .hover(|this| this.bg(Palette::surface()))
         .child(label)
         .on_click(listener)
+}
+
+fn settings_section_description(section: SettingsSection) -> &'static str {
+    match section {
+        SettingsSection::General => {
+            "Core application controls that take effect immediately and persist locally."
+        }
+        SettingsSection::Terminal => {
+            "Terminal rendering and scrollback values used by current and future panes."
+        }
+        SettingsSection::ShellIntegration => {
+            "Manage the explicit shell integration used for semantic blocks and CWD metadata."
+        }
+        SettingsSection::Appearance => {
+            "Theme, macOS application presence and visual motion preferences."
+        }
+        SettingsSection::Ergonomics => {
+            "Native history, completion, suggestions, path highlighting and Git context."
+        }
+        SettingsSection::GitReviewAi => {
+            "Read-only change review and explicitly enabled native AI assistance."
+        }
+        SettingsSection::HistoryPrivacy => {
+            "Local history retention, status and destructive cleanup controls."
+        }
+        SettingsSection::KeyboardShortcuts => "Primary navigation and command-editor shortcuts.",
+        SettingsSection::About => {
+            "Build identity and architecture summary for this Nexus installation."
+        }
+    }
+}
+
+fn shortcut_row(title: &'static str, shortcut: &'static str) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .mt_3()
+        .rounded_md()
+        .border_1()
+        .border_color(Palette::border())
+        .bg(Palette::surface())
+        .px_3()
+        .py_2()
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(Palette::foreground())
+                .child(title),
+        )
+        .child(
+            div()
+                .font_family("Menlo")
+                .text_size(px(10.0))
+                .text_color(Palette::muted())
+                .child(shortcut),
+        )
 }
 
 fn section_title(label: &'static str) -> impl IntoElement {
@@ -5208,6 +6432,26 @@ fn side_panel_workspace_icon(active: bool) -> impl IntoElement {
                         .border_color(color),
                 ),
         )
+}
+
+fn side_panel_ai_icon(active: bool) -> impl IntoElement {
+    let color = if active {
+        Palette::accent()
+    } else {
+        Palette::muted()
+    };
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(13.0))
+        .h(px(12.0))
+        .rounded_md()
+        .border_1()
+        .border_color(color)
+        .text_size(px(7.0))
+        .text_color(color)
+        .child("AI")
 }
 
 fn side_panel_ssh_icon(active: bool) -> impl IntoElement {

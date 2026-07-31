@@ -505,6 +505,83 @@ def iteration_21_contracts() -> None:
         if marker not in pane:
             fail(f"iteration-21 contract: pane integration lost marker {marker!r}")
 
+
+def iteration_22_contracts() -> None:
+    """Guard the Git Review entry point, mascot assets, settings UX and macOS reopen path."""
+    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(errors="replace")
+    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(errors="replace")
+    theme = (ROOT / "crates/nexus-ui/src/theme.rs").read_text(errors="replace")
+    transcript = (ROOT / "crates/nexus-terminal/src/transcript.rs").read_text(errors="replace")
+    app = (ROOT / "crates/nexus-app/src/main.rs").read_text(errors="replace")
+    mascot = (ROOT / "crates/nexus-mascot/src/lib.rs").read_text(errors="replace")
+    mascot_asset_path = ROOT / "assets/mascot/nexus-mascot.toml"
+
+    for marker in (
+        '.placeholder("Run command.")',
+        '"+−"',
+        "open_git_review",
+        "Palette::pastel_teal()",
+        "Palette::success()",
+    ):
+        if marker not in pane:
+            fail(f"iteration-22 contract: pane UX lost marker {marker!r}")
+
+    for marker in (
+        "SettingsSection::General",
+        '"Window close behavior"',
+        "render_mascot",
+        "active_command_name",
+        '"SSH session"',
+        "ssh_title",
+        '"assets/mascot/nexus-mascot.toml"',
+    ):
+        if marker not in workspace:
+            fail(f"iteration-22 contract: workspace UX lost marker {marker!r}")
+
+    for marker in ("PASTEL_TEAL_HEX", "0x8fcfc9", ".blue(0x8f, 0xcf, 0xc9)"):
+        if marker not in theme:
+            fail(f"iteration-22 contract: live terminal palette lost marker {marker!r}")
+    for marker in ("0x8fcfc9", "0xa6ded8", "standard_blue_uses_nexus_pastel_teal"):
+        if marker not in transcript:
+            fail(f"iteration-22 contract: transcript palette lost marker {marker!r}")
+
+    for marker in ("application.on_reopen", "cx.windows().is_empty()", "cx.activate(true)"):
+        if marker not in app:
+            fail(f"iteration-22 contract: macOS reopen path lost marker {marker!r}")
+
+    if not mascot_asset_path.is_file():
+        fail("iteration-22 contract: mascot TOML asset is missing")
+    else:
+        try:
+            mascot_asset = tomllib.loads(mascot_asset_path.read_text())
+            states = mascot_asset.get("state", {})
+            expected_states = {
+                "idle",
+                "listening",
+                "thinking",
+                "working",
+                "awaiting_approval",
+                "success",
+                "warning",
+                "error",
+                "offline",
+            }
+            if set(states) != expected_states:
+                fail("iteration-22 contract: mascot TOML state set is incomplete")
+            idle_frames = states.get("idle", {}).get("frames", [])
+            if len(idle_frames) < 3:
+                fail("iteration-22 contract: idle mascot must contain breathing frames")
+        except Exception as error:  # noqa: BLE001
+            fail(f"iteration-22 contract: mascot TOML is invalid: {error}")
+
+    for marker in ("mascot_last_state", "current.face != next.face", "self.mascot_tick"):
+        if marker not in workspace:
+            fail(f"iteration-22 contract: shared mascot breathing clock lost marker {marker!r}")
+
+    for marker in ("include_str!", "frame_hold", "reduced_motion", "ALL_STATES"):
+        if marker not in mascot:
+            fail(f"iteration-22 contract: mascot animation runtime lost marker {marker!r}")
+
 def required_assets() -> None:
     required = [
         "assets/icons/NexusTerminal.icns",
@@ -546,6 +623,7 @@ def main() -> int:
     iteration_19_contracts()
     iteration_20_contracts()
     iteration_21_contracts()
+    iteration_22_contracts()
     rust_source_sanity()
     required_assets()
     shell_syntax()

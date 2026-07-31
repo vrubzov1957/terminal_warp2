@@ -18,6 +18,7 @@ use gpui_component::{
     },
 };
 use gpui_terminal::{TerminalConfig as GpuiTerminalConfig, TerminalView};
+use nexus_ai::AiContextSnapshot;
 use nexus_domain::{
     AppConfig, BlockId, BlockRecord, BlockStatus, ByteRange, ClipboardRequest, CommandSource,
     HistoryEntryId, InteractionMode, Osc52Policy, PaneKind, ProjectionSnapshot, RequestId,
@@ -27,6 +28,10 @@ use nexus_ergonomics::{
     CommandDecoration, CommandValidityState, CompletionBatch, CompletionCandidate,
     CompletionRequest, CompletionSource, CompletionTrigger, EditorSnapshot, ErgonomicsController,
     ErgonomicsMode, Suggestion,
+};
+use nexus_git_review::{
+    DiffLine, DiffLineKind, GitDiffMode, GitFileDiff, GitFileStatus, GitReviewLimits,
+    GitReviewRequest, GitReviewSnapshot,
 };
 use nexus_history::{HistoryCompletion, HistoryEntry, HistoryRecordDraft, HistorySearchRequest};
 use nexus_intelligence::{
@@ -265,6 +270,15 @@ pub struct PaneView {
     last_git_refresh_at: Option<Instant>,
     git_request_pending: bool,
     git_refresh_failed: bool,
+    git_review_open: bool,
+    git_review_loading: bool,
+    git_review_generation: u64,
+    git_review_mode: GitDiffMode,
+    git_review_snapshot: Option<GitReviewSnapshot>,
+    git_review_error: Option<String>,
+    git_review_selected_file: usize,
+    git_review_file_scroll: ScrollHandle,
+    git_review_diff_scroll: ScrollHandle,
     last_catalog_generation: u64,
     last_git_completed_block: Option<BlockId>,
     unread_output: bool,
@@ -381,7 +395,7 @@ impl PaneView {
                 .multi_line(true)
                 .rows(COMPOSER_MAX_ROWS)
                 .soft_wrap(true)
-                .placeholder("Type a command…")
+                .placeholder("Run command.")
         });
         let overlay_query = cx.new(|cx| InputState::new(window, cx).placeholder("Filter results"));
         let block_search = cx.new(|cx| {
@@ -424,6 +438,15 @@ impl PaneView {
             last_git_refresh_at: None,
             git_request_pending: false,
             git_refresh_failed: false,
+            git_review_open: false,
+            git_review_loading: false,
+            git_review_generation: 0,
+            git_review_mode: GitDiffMode::AllLocal,
+            git_review_snapshot: None,
+            git_review_error: None,
+            git_review_selected_file: 0,
+            git_review_file_scroll: ScrollHandle::new(),
+            git_review_diff_scroll: ScrollHandle::new(),
             last_catalog_generation: 0,
             last_git_completed_block: None,
             unread_output: false,
@@ -652,7 +675,7 @@ impl PaneView {
                 .searchable(false)
                 .rows(COMPOSER_MAX_ROWS)
                 .soft_wrap(true)
-                .placeholder("Type a command…")
+                .placeholder("Run command.")
         });
         Self::subscribe_composer(&enhanced, window, cx);
         self.composer = enhanced.clone();
@@ -1064,6 +1087,16 @@ impl PaneView {
     }
 
     #[must_use]
+    pub fn active_command_name(&self) -> Option<String> {
+        self.snapshot
+            .blocks
+            .iter()
+            .rev()
+            .find(|block| block.is_running())
+            .and_then(|block| command_display_name(&block.command))
+    }
+
+    #[must_use]
     pub fn status(&self) -> SessionStatus {
         self.snapshot.status
     }
@@ -1110,6 +1143,22 @@ impl PaneView {
     }
 
     #[must_use]
+    pub fn recent_exit_failed(&self, max_age: Duration) -> Option<bool> {
+        let block = self
+            .snapshot
+            .blocks
+            .iter()
+            .rev()
+            .find(|block| matches!(block.status, BlockStatus::Completed))?;
+        let completed_at = block.completed_at?;
+        let age_ms = (time::OffsetDateTime::now_utc() - completed_at).whole_milliseconds();
+        if age_ms < 0 || age_ms > max_age.as_millis() as i128 {
+            return None;
+        }
+        block.exit_code.map(|code| code != 0)
+    }
+
+    #[must_use]
     pub fn unread_output(&self) -> bool {
         self.unread_output
     }
@@ -1134,6 +1183,49 @@ impl PaneView {
     #[must_use]
     pub fn current_git_root(&self) -> Option<PathBuf> {
         self.controller.git_context.repository_root.clone()
+    }
+
+    #[must_use]
+    pub fn ai_context_snapshot(&self, include_latest_block: bool) -> AiContextSnapshot {
+        let remote = matches!(self.snapshot.pane_kind, PaneKind::Ssh { .. });
+        if remote {
+            return AiContextSnapshot {
+                remote: true,
+                ..AiContextSnapshot::default()
+            };
+        }
+        let last_block = if include_latest_block {
+            self.snapshot
+                .blocks
+                .iter()
+                .rev()
+                .find(|block| !block.is_running())
+        } else {
+            None
+        };
+        AiContextSnapshot {
+            workspace_root: self
+                .workspace_context
+                .as_ref()
+                .map(|context| context.workspace_root.clone())
+                .or_else(|| self.controller.git_context.repository_root.clone()),
+            current_directory: Some(self.effective_cwd().to_path_buf()),
+            git_branch: self
+                .controller
+                .git_context
+                .display_branch()
+                .map(ToOwned::to_owned),
+            git_summary: self.controller.git_context.is_repository().then(|| {
+                git_context_summary(
+                    &self.controller.git_context,
+                    self.config.ergonomics.git.show_ahead_behind,
+                )
+            }),
+            last_command: last_block.map(|block| block.command.clone()),
+            last_output: last_block.map(BlockRecord::plain_output),
+            last_exit_code: last_block.and_then(|block| block.exit_code),
+            remote: false,
+        }
     }
 
     pub fn focus_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1567,6 +1659,139 @@ impl PaneView {
             }
         });
         self._tasks.push(task);
+    }
+
+    fn open_git_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.config.git_review.enabled {
+            self.status_message = Some("Git Review is disabled in settings".to_owned());
+            cx.notify();
+            return;
+        }
+        if self.snapshot.cwd_is_remote {
+            self.status_message =
+                Some("Git Review currently supports local repositories only".to_owned());
+            cx.notify();
+            return;
+        }
+        let Some(root) = self.controller.git_context.repository_root.clone() else {
+            self.status_message = Some("No Git repository is detected for this tab".to_owned());
+            cx.notify();
+            return;
+        };
+        self.git_review_open = true;
+        self.git_review_error = None;
+        self.status_message = Some("Opening Git Review…".to_owned());
+        self.request_git_review(root, self.git_review_mode, window, cx);
+    }
+
+    fn request_git_review(
+        &mut self,
+        repository_root: PathBuf,
+        mode: GitDiffMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.git_review_generation = self.git_review_generation.saturating_add(1);
+        let generation = self.git_review_generation;
+        self.git_review_loading = true;
+        self.git_review_error = None;
+        self.git_review_mode = mode;
+        let mebibyte = 1024usize * 1024;
+        let limits = GitReviewLimits {
+            soft_limit_lines: self.config.git_review.soft_limit_lines,
+            hard_limit_lines: self.config.git_review.hard_limit_lines,
+            soft_limit_bytes: self
+                .config
+                .git_review
+                .soft_limit_mib
+                .saturating_mul(mebibyte),
+            hard_limit_bytes: self
+                .config
+                .git_review
+                .hard_limit_mib
+                .saturating_mul(mebibyte),
+            max_untracked_file_bytes: self
+                .config
+                .git_review
+                .max_untracked_file_kib
+                .saturating_mul(1024),
+            word_diff: self.config.git_review.word_diff,
+        };
+        let request = GitReviewRequest {
+            request_id: RequestId::new(),
+            generation,
+            repository_root,
+            mode,
+            timeout: Duration::from_millis(
+                self.config
+                    .ergonomics
+                    .git
+                    .timeout_ms
+                    .saturating_mul(4)
+                    .max(1_000),
+            ),
+            limits,
+        };
+        let Ok(receiver) = self.services.git_review.request(request) else {
+            self.git_review_loading = false;
+            self.git_review_error = Some("Git Review service is busy".to_owned());
+            cx.notify();
+            return;
+        };
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let result = receiver.recv_async().await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                if this.git_review_generation != generation {
+                    return;
+                }
+                this.git_review_loading = false;
+                match result {
+                    Ok(Ok(response)) if response.generation == generation => {
+                        this.git_review_selected_file = this
+                            .git_review_selected_file
+                            .min(response.snapshot.files.len().saturating_sub(1));
+                        this.git_review_snapshot = Some(response.snapshot);
+                        this.git_review_error = None;
+                        this.git_review_file_scroll
+                            .set_offset(gpui::point(px(0.0), px(0.0)));
+                        this.git_review_diff_scroll
+                            .set_offset(gpui::point(px(0.0), px(0.0)));
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => {
+                        this.git_review_error = Some(error.to_string());
+                    }
+                    Err(_) => {
+                        this.git_review_error =
+                            Some("Git Review worker stopped unexpectedly".to_owned());
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self._tasks.push(task);
+        cx.notify();
+    }
+
+    fn switch_git_review_mode(
+        &mut self,
+        mode: GitDiffMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.git_review_mode == mode && self.git_review_snapshot.is_some() {
+            return;
+        }
+        if let Some(root) = self.controller.git_context.repository_root.clone() {
+            self.git_review_selected_file = 0;
+            self.request_git_review(root, mode, window, cx);
+        }
+    }
+
+    fn close_git_review(&mut self, cx: &mut Context<Self>) {
+        self.git_review_open = false;
+        self.git_review_error = None;
+        cx.notify();
     }
 
     fn apply_editor_diagnostics(&mut self, cx: &mut Context<Self>) {
@@ -4490,6 +4715,7 @@ impl PaneView {
         } else {
             "no .git".to_owned()
         };
+        let git_review_available = git.is_repository() && self.config.git_review.enabled;
         let dirty = if git.is_repository() {
             git_context_summary(git, self.config.ergonomics.git.show_ahead_behind)
         } else if self.git_request_pending {
@@ -4594,9 +4820,25 @@ impl PaneView {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(chip("▣", cwd))
-                            .child(chip("⑂", branch))
-                            .child(chip("±", dirty))
+                            .child(tinted_chip("▣", cwd, Palette::pastel_teal()))
+                            .child(tinted_chip(
+                                "⑂",
+                                branch,
+                                if git.is_repository() {
+                                    Palette::success()
+                                } else {
+                                    Palette::muted()
+                                },
+                            ))
+                            .child(clickable_chip(
+                                "open-git-review",
+                                "+−",
+                                dirty,
+                                git_review_available,
+                                cx.listener(|this, _, window, cx| {
+                                    this.open_git_review(window, cx);
+                                }),
+                            ))
                             .when(editor_line_count > 1, |this| {
                                 this.child(chip("↵", format!("{editor_line_count} lines")))
                             })
@@ -4979,6 +5221,381 @@ impl PaneView {
                     .child(footer),
             )
     }
+
+    fn render_git_review(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let snapshot = self.git_review_snapshot.clone();
+        let loading = self.git_review_loading;
+        let error = self.git_review_error.clone();
+        let mode = self.git_review_mode;
+        let selected_index = self.git_review_selected_file;
+        let font_family: SharedString = self
+            .config
+            .terminal
+            .resolved_font_family()
+            .to_owned()
+            .into();
+        let selected_file = snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.files.get(selected_index))
+            .cloned();
+        let repository_label = snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.repository_root.display().to_string())
+            .or_else(|| {
+                self.controller
+                    .git_context
+                    .repository_root
+                    .as_ref()
+                    .map(|root| root.display().to_string())
+            })
+            .unwrap_or_else(|| "Git repository".to_owned());
+        let summary = snapshot.as_ref().map(|snapshot| snapshot.summary);
+        let warning = snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.warning.clone());
+        let files = snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.files.clone())
+            .unwrap_or_default();
+
+        div()
+            .id("git-review-overlay")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .key_context("NexusGitReview")
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key.eq_ignore_ascii_case("escape") {
+                    cx.stop_propagation();
+                    this.close_git_review(cx);
+                }
+            }))
+            .flex()
+            .flex_col()
+            .bg(Palette::background())
+            .border_1()
+            .border_color(Palette::border())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .h(px(54.0))
+                    .flex_shrink_0()
+                    .px_4()
+                    .border_b_1()
+                    .border_color(Palette::border())
+                    .bg(Palette::surface_muted())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .text_color(Palette::foreground())
+                                    .child("Git Review"),
+                            )
+                            .child(
+                                div()
+                                    .max_w(px(620.0))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(9.5))
+                                    .text_color(Palette::faint())
+                                    .child(repository_label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .when_some(summary, |this, summary| {
+                                this.child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(Palette::muted())
+                                        .child(format!(
+                                            "{} files · +{} / -{}",
+                                            summary.files, summary.additions, summary.deletions
+                                        )),
+                                )
+                            })
+                            .child(action_button(
+                                "git-review-refresh",
+                                if loading { "Refreshing…" } else { "Refresh" },
+                                cx.listener(move |this, _, window, cx| {
+                                    if let Some(root) =
+                                        this.controller.git_context.repository_root.clone()
+                                    {
+                                        this.services.git_review.invalidate(&root);
+                                        this.request_git_review(root, mode, window, cx);
+                                    }
+                                }),
+                            ))
+                            .child(action_button(
+                                "git-review-close",
+                                "Esc · Close",
+                                cx.listener(|this, _, _, cx| this.close_git_review(cx)),
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .h(px(42.0))
+                    .flex_shrink_0()
+                    .px_4()
+                    .border_b_1()
+                    .border_color(Palette::border())
+                    .children(
+                        [
+                            GitDiffMode::AllLocal,
+                            GitDiffMode::Unstaged,
+                            GitDiffMode::Staged,
+                        ]
+                        .into_iter()
+                        .map(|candidate| {
+                            git_review_mode_button(
+                                candidate,
+                                candidate == mode,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.switch_git_review_mode(candidate, window, cx);
+                                }),
+                            )
+                        }),
+                    )
+                    .when_some(warning, |this, warning| {
+                        this.child(
+                            div()
+                                .ml_2()
+                                .flex_1()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(9.5))
+                                .text_color(Palette::warning())
+                                .child(warning),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .when(loading && snapshot.is_none(), |this| {
+                        this.child(
+                            div()
+                                .flex()
+                                .flex_1()
+                                .items_center()
+                                .justify_center()
+                                .gap_2()
+                                .text_size(px(11.0))
+                                .text_color(Palette::muted())
+                                .child(Spinner::new())
+                                .child("Loading repository changes…"),
+                        )
+                    })
+                    .when_some(error, |this, error| {
+                        this.child(
+                            div()
+                                .flex()
+                                .flex_1()
+                                .items_center()
+                                .justify_center()
+                                .p_8()
+                                .text_size(px(11.0))
+                                .text_color(Palette::danger())
+                                .child(error),
+                        )
+                    })
+                    .when(!loading && snapshot.is_some() && files.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .flex()
+                                .flex_1()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(12.0))
+                                .text_color(Palette::muted())
+                                .child("No changes in this Git Review mode"),
+                        )
+                    })
+                    .when(!files.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .id("git-review-file-list")
+                                .flex()
+                                .flex_col()
+                                .w(px(260.0))
+                                .min_w(px(220.0))
+                                .max_w(px(300.0))
+                                .h_full()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .track_scroll(&self.git_review_file_scroll)
+                                .border_r_1()
+                                .border_color(Palette::border())
+                                .bg(Palette::surface_muted())
+                                .p_2()
+                                .gap_1()
+                                .children(files.iter().enumerate().map(|(index, file)| {
+                                    let selected = index == selected_index;
+                                    let path = file.display_path().display().to_string();
+                                    let status = file.status;
+                                    div()
+                                        .id(("git-review-file", index))
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .rounded_md()
+                                        .px_2()
+                                        .py_2()
+                                        .cursor_pointer()
+                                        .border_1()
+                                        .border_color(if selected {
+                                            Palette::accent()
+                                        } else {
+                                            Palette::border()
+                                        })
+                                        .bg(if selected {
+                                            Palette::surface_raised()
+                                        } else {
+                                            Palette::surface_muted()
+                                        })
+                                        .hover(|this| this.bg(Palette::surface_raised()))
+                                        .child(
+                                            div()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .text_size(px(10.5))
+                                                .text_color(Palette::foreground())
+                                                .child(path),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .text_size(px(9.0))
+                                                .text_color(git_file_status_color(status))
+                                                .child(status.label())
+                                                .child(format!(
+                                                    "+{}  -{}",
+                                                    file.additions, file.deletions
+                                                )),
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.git_review_selected_file = index;
+                                            this.git_review_diff_scroll
+                                                .set_offset(gpui::point(px(0.0), px(0.0)));
+                                            cx.notify();
+                                        }))
+                                })),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .min_h_0()
+                                .overflow_hidden()
+                                .when_some(selected_file.clone(), |this, file| {
+                                    let open_path = file.display_path().to_path_buf();
+                                    this.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .h(px(42.0))
+                                            .flex_shrink_0()
+                                            .px_3()
+                                            .border_b_1()
+                                            .border_color(Palette::border())
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .min_w_0()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.5))
+                                                            .text_color(git_file_status_color(
+                                                                file.status,
+                                                            ))
+                                                            .child(file.status.label()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .overflow_hidden()
+                                                            .whitespace_nowrap()
+                                                            .text_ellipsis()
+                                                            .text_size(px(11.0))
+                                                            .text_color(Palette::foreground())
+                                                            .child(
+                                                                file.display_path()
+                                                                    .display()
+                                                                    .to_string(),
+                                                            ),
+                                                    ),
+                                            )
+                                            .child(action_button(
+                                                "git-review-open-file",
+                                                "Open file",
+                                                cx.listener(move |this, _, _, cx| {
+                                                    let path = this
+                                                        .controller
+                                                        .git_context
+                                                        .repository_root
+                                                        .as_ref()
+                                                        .map(|root| root.join(&open_path));
+                                                    this.status_message = Some(match path {
+                                                        Some(path) => {
+                                                            open_local_target(&path, None, None)
+                                                                .map(|()| {
+                                                                    "Opening changed file"
+                                                                        .to_owned()
+                                                                })
+                                                                .unwrap_or_else(|error| error)
+                                                        }
+                                                        None => "Repository root is unavailable"
+                                                            .to_owned(),
+                                                    });
+                                                    cx.notify();
+                                                }),
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("git-review-diff-scroll")
+                                            .flex()
+                                            .flex_col()
+                                            .flex_1()
+                                            .min_h_0()
+                                            .overflow_y_scroll()
+                                            .track_scroll(&self.git_review_diff_scroll)
+                                            .font_family(font_family.clone())
+                                            .bg(Palette::background())
+                                            .child(render_git_file_diff(
+                                                &file,
+                                                font_family.clone(),
+                                            )),
+                                    )
+                                }),
+                        )
+                    }),
+            )
+    }
 }
 
 impl Render for PaneView {
@@ -5021,7 +5638,293 @@ impl Render for PaneView {
             .when(self.clipboard_confirmation.is_some(), |this| {
                 this.child(self.render_clipboard_confirmation(cx))
             })
+            .when(self.git_review_open, |this| {
+                this.child(self.render_git_review(window, cx))
+            })
     }
+}
+
+fn git_review_mode_button(
+    mode: GitDiffMode,
+    active: bool,
+    listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(SharedString::from(format!(
+            "git-review-mode-{}",
+            mode.label()
+        )))
+        .rounded_md()
+        .px_3()
+        .py_1()
+        .cursor_pointer()
+        .border_1()
+        .border_color(if active {
+            Palette::accent()
+        } else {
+            Palette::border()
+        })
+        .bg(if active {
+            Palette::accent_soft()
+        } else {
+            Palette::surface_muted()
+        })
+        .text_size(px(10.0))
+        .text_color(if active {
+            Palette::foreground()
+        } else {
+            Palette::muted()
+        })
+        .hover(|this| this.bg(Palette::surface_raised()))
+        .child(mode.label())
+        .on_click(listener)
+}
+
+fn git_file_status_color(status: GitFileStatus) -> gpui::Rgba {
+    match status {
+        GitFileStatus::Added | GitFileStatus::Untracked => Palette::success(),
+        GitFileStatus::Deleted => Palette::danger(),
+        GitFileStatus::Renamed | GitFileStatus::Copied => Palette::accent(),
+        GitFileStatus::TypeChanged | GitFileStatus::Unmerged => Palette::warning(),
+        GitFileStatus::Modified | GitFileStatus::Binary => Palette::muted(),
+    }
+}
+
+fn render_git_file_diff(file: &GitFileDiff, font_family: SharedString) -> impl IntoElement {
+    if file.binary {
+        return div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .min_h(px(220.0))
+            .gap_2()
+            .text_color(Palette::muted())
+            .child(
+                div()
+                    .text_size(px(26.0))
+                    .text_color(Palette::faint())
+                    .child("◇"),
+            )
+            .child("Binary file changed")
+            .child(
+                div()
+                    .text_size(px(9.5))
+                    .text_color(Palette::faint())
+                    .child("Text diff is intentionally not generated for binary content."),
+            )
+            .into_any_element();
+    }
+
+    const MAX_RENDERED_LINES: usize = 5_000;
+    let total_lines = file
+        .hunks
+        .iter()
+        .map(|hunk| hunk.lines.len())
+        .sum::<usize>();
+    let mut rendered_lines = 0usize;
+    let mut sections = Vec::new();
+    for (hunk_index, hunk) in file.hunks.iter().enumerate() {
+        if rendered_lines >= MAX_RENDERED_LINES {
+            break;
+        }
+        let remaining = MAX_RENDERED_LINES.saturating_sub(rendered_lines);
+        let visible = hunk
+            .lines
+            .iter()
+            .take(remaining)
+            .cloned()
+            .collect::<Vec<_>>();
+        rendered_lines = rendered_lines.saturating_add(visible.len());
+        sections.push(
+            div()
+                .id(("git-review-hunk", hunk_index))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .border_y_1()
+                        .border_color(Palette::border())
+                        .bg(Palette::surface_muted())
+                        .font_family(font_family.clone())
+                        .text_size(px(10.0))
+                        .text_color(Palette::accent())
+                        .child(hunk.header.clone()),
+                )
+                .children(visible.into_iter().enumerate().map(|(line_index, line)| {
+                    render_git_diff_line(
+                        line,
+                        hunk_index.saturating_mul(MAX_RENDERED_LINES) + line_index,
+                        font_family.clone(),
+                    )
+                })),
+        );
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .children(sections)
+        .when(total_lines > MAX_RENDERED_LINES, |this| {
+            this.child(
+                div()
+                    .m_3()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(Palette::warning())
+                    .bg(Palette::surface_muted())
+                    .px_3()
+                    .py_2()
+                    .text_size(px(10.0))
+                    .text_color(Palette::warning())
+                    .child(format!(
+                        "Showing the first {MAX_RENDERED_LINES} of {total_lines} lines for this file. The service snapshot remains bounded."
+                    )),
+            )
+        })
+        .into_any_element()
+}
+
+fn render_git_diff_line(
+    line: DiffLine,
+    index: usize,
+    font_family: SharedString,
+) -> impl IntoElement {
+    let (prefix, background, foreground) = match line.kind {
+        DiffLineKind::Addition => (
+            "+",
+            rgba_opacity_local(Palette::success(), 0.12),
+            Palette::success(),
+        ),
+        DiffLineKind::Removal => (
+            "−",
+            rgba_opacity_local(Palette::danger(), 0.12),
+            Palette::danger(),
+        ),
+        DiffLineKind::Context => (" ", Palette::background(), Palette::muted()),
+        DiffLineKind::Meta => ("·", Palette::surface_muted(), Palette::faint()),
+    };
+    let mut cursor = 0usize;
+    let mut text_segments = Vec::<AnyElement>::new();
+    let mut spans = line.changed_spans.clone();
+    spans.sort_by_key(|span| (span.start, span.end));
+    for span in spans {
+        if span.start < cursor
+            || span.start > span.end
+            || span.end > line.text.len()
+            || !line.text.is_char_boundary(span.start)
+            || !line.text.is_char_boundary(span.end)
+        {
+            continue;
+        }
+        if span.start > cursor {
+            text_segments.push(
+                div()
+                    .text_color(foreground)
+                    .child(line.text[cursor..span.start].to_owned())
+                    .into_any_element(),
+            );
+        }
+        text_segments.push(
+            div()
+                .rounded_sm()
+                .bg(rgba_opacity_local(foreground, 0.25))
+                .text_color(Palette::foreground())
+                .child(line.text[span.start..span.end].to_owned())
+                .into_any_element(),
+        );
+        cursor = span.end;
+    }
+    if cursor < line.text.len() {
+        text_segments.push(
+            div()
+                .text_color(foreground)
+                .child(line.text[cursor..].to_owned())
+                .into_any_element(),
+        );
+    }
+    if text_segments.is_empty() {
+        text_segments.push(
+            div()
+                .text_color(foreground)
+                .child(line.text.clone())
+                .into_any_element(),
+        );
+    }
+
+    div()
+        .id(("git-review-line", index))
+        .flex()
+        .w_full()
+        .min_h(px(20.0))
+        .bg(background)
+        .font_family(font_family)
+        .text_size(px(10.5))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .w(px(46.0))
+                .flex_shrink_0()
+                .pr_2()
+                .border_r_1()
+                .border_color(Palette::border())
+                .text_size(px(9.0))
+                .text_color(Palette::faint())
+                .child(
+                    line.old_line
+                        .map(|line| line.to_string())
+                        .unwrap_or_default(),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .w(px(46.0))
+                .flex_shrink_0()
+                .pr_2()
+                .border_r_1()
+                .border_color(Palette::border())
+                .text_size(px(9.0))
+                .text_color(Palette::faint())
+                .child(
+                    line.new_line
+                        .map(|line| line.to_string())
+                        .unwrap_or_default(),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(22.0))
+                .flex_shrink_0()
+                .text_color(foreground)
+                .child(prefix),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .min_w_0()
+                .flex_1()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .px_2()
+                .children(text_segments),
+        )
+}
+
+fn rgba_opacity_local(mut color: gpui::Rgba, opacity: f32) -> gpui::Rgba {
+    color.a *= opacity.clamp(0.0, 1.0);
+    color
 }
 
 fn clamp_pixels(value: Pixels, minimum: Pixels, maximum: Pixels) -> Pixels {
@@ -5900,6 +6803,84 @@ fn chip(icon: &'static str, value: impl Into<String>) -> impl IntoElement {
         .child(value.into())
 }
 
+fn tinted_chip(
+    icon: &'static str,
+    value: impl Into<String>,
+    color: gpui::Rgba,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .rounded_md()
+        .border_1()
+        .border_color(rgba_opacity_local(color, 0.42))
+        .bg(Palette::surface_muted())
+        .px_2()
+        .py_1()
+        .text_size(px(10.0))
+        .text_color(color)
+        .child(icon)
+        .child(value.into())
+}
+
+fn clickable_chip(
+    id: impl Into<gpui::ElementId>,
+    icon: &'static str,
+    value: impl Into<String>,
+    enabled: bool,
+    listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap_1()
+        .rounded_md()
+        .border_1()
+        .border_color(if enabled {
+            Palette::accent()
+        } else {
+            Palette::border()
+        })
+        .bg(Palette::surface_muted())
+        .px_2()
+        .py_1()
+        .text_size(px(10.0))
+        .text_color(if enabled {
+            Palette::foreground()
+        } else {
+            Palette::muted()
+        })
+        .child(icon)
+        .child(value.into())
+        .cursor_pointer()
+        .hover(|this| this.bg(Palette::surface_raised()))
+        .on_click(listener)
+}
+
+fn command_display_name(command: &str) -> Option<String> {
+    let command = command.trim_start();
+    let first = match command.chars().next()? {
+        quote @ ('\'' | '"') => {
+            let body = &command[quote.len_utf8()..];
+            let end = body
+                .char_indices()
+                .find_map(|(index, character)| (character == quote).then_some(index))?;
+            &body[..end]
+        }
+        _ => command.split_whitespace().next()?,
+    };
+    if first.is_empty() {
+        return None;
+    }
+    std::path::Path::new(first)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .map(ToOwned::to_owned)
+}
+
 fn path_chip(value: impl Into<String>) -> impl IntoElement {
     div()
         .flex()
@@ -6626,6 +7607,23 @@ mod tests {
     fn path_byte_ranges_reject_invalid_utf8_boundaries() {
         let text = "é";
         assert!(byte_range_to_input_positions(text, ByteRange { start: 1, end: 2 }).is_none());
+    }
+
+    #[test]
+    fn tab_command_title_uses_first_executable_token() {
+        assert_eq!(
+            command_display_name("cargo test -p nexus-ui"),
+            Some("cargo".to_owned())
+        );
+        assert_eq!(
+            command_display_name("  /usr/bin/python3 script.py"),
+            Some("python3".to_owned())
+        );
+        assert_eq!(
+            command_display_name("\"/Applications/My Tool/tool\" --version"),
+            Some("tool".to_owned())
+        );
+        assert_eq!(command_display_name("   "), None);
     }
 
     #[test]

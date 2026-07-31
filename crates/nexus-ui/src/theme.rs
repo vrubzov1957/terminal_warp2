@@ -13,6 +13,7 @@ impl Palette {
     pub const FAINT_HEX: u32 = 0x708393;
     pub const ACCENT_HEX: u32 = 0x1dd6d3;
     pub const ACCENT_SOFT_HEX: u32 = 0x327a83;
+    pub const PASTEL_TEAL_HEX: u32 = 0x8fcfc9;
     pub const SUCCESS_HEX: u32 = 0x83e178;
     pub const WARNING_HEX: u32 = 0xf0c46c;
     pub const DANGER_HEX: u32 = 0xff6d7a;
@@ -66,6 +67,11 @@ impl Palette {
     }
 
     #[must_use]
+    pub fn pastel_teal() -> Rgba {
+        rgb(Self::PASTEL_TEAL_HEX)
+    }
+
+    #[must_use]
     pub fn success() -> Rgba {
         rgb(Self::SUCCESS_HEX)
     }
@@ -106,7 +112,7 @@ pub fn terminal_palette() -> gpui_terminal::ColorPalette {
         .red(0xff, 0x6d, 0x7a)
         .green(0x83, 0xe1, 0x78)
         .yellow(0xf0, 0xc4, 0x6c)
-        .blue(0x7a, 0xa2, 0xf7)
+        .blue(0x8f, 0xcf, 0xc9)
         .magenta(0xbb, 0x9a, 0xf7)
         .cyan(0x2a, 0xc3, 0xde)
         .white(0xc0, 0xca, 0xf5)
@@ -114,7 +120,7 @@ pub fn terminal_palette() -> gpui_terminal::ColorPalette {
         .bright_red(0xff, 0x89, 0x9d)
         .bright_green(0xb9, 0xf2, 0x7c)
         .bright_yellow(0xff, 0xc7, 0x77)
-        .bright_blue(0x89, 0xb4, 0xfa)
+        .bright_blue(0xa6, 0xde, 0xd8)
         .bright_magenta(0xcb, 0xa6, 0xf7)
         .bright_cyan(0x7d, 0xcf, 0xff)
         .bright_white(0xff, 0xff, 0xff)

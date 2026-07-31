@@ -21,7 +21,6 @@ theme = "nexus-eva-dim"
 sync_with_os = false
 window_opacity = 1.0
 window_blur_radius = 1.0
-show_in_dock = true
 zoom = 1.0
 reduced_motion = false
 

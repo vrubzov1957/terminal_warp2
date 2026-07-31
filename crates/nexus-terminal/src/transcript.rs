@@ -336,10 +336,10 @@ impl TranscriptBuffer {
 
 fn ansi_color(index: u16, bright: bool) -> RgbColor {
     const NORMAL: [u32; 8] = [
-        0x1d2430, 0xf7768e, 0x9ece6a, 0xe0af68, 0x7aa2f7, 0xbb9af7, 0x2ac3de, 0xc0caf5,
+        0x1d2430, 0xf7768e, 0x9ece6a, 0xe0af68, 0x8fcfc9, 0xbb9af7, 0x2ac3de, 0xc0caf5,
     ];
     const BRIGHT: [u32; 8] = [
-        0x414868, 0xff899d, 0xb9f27c, 0xffc777, 0x89b4fa, 0xcba6f7, 0x7dcfff, 0xffffff,
+        0x414868, 0xff899d, 0xb9f27c, 0xffc777, 0xa6ded8, 0xcba6f7, 0x7dcfff, 0xffffff,
     ];
     let palette = if bright { &BRIGHT } else { &NORMAL };
     RgbColor::from_hex(palette[index.min(7) as usize])
@@ -367,6 +367,12 @@ fn xterm_color(index: u8) -> RgbColor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standard_blue_uses_nexus_pastel_teal_for_directory_output() {
+        assert_eq!(ansi_color(4, false), RgbColor::from_hex(0x8fcfc9));
+        assert_eq!(ansi_color(4, true), RgbColor::from_hex(0xa6ded8));
+    }
 
     #[test]
     fn carriage_return_rewrites_progress_line() {

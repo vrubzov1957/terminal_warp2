@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.22 — actionable Git Review, animated mascot and window/settings polish (2026-08-01)
+
+- Made the `+−` Git changes chip an explicit clickable entry point in every state: valid repositories open the bounded full-pane review, while disabled, remote and non-repository states now show an exact diagnostic instead of appearing inert.
+- Added a reviewable TOML mascot asset with idle breathing plus listening, thinking, working, approval, success, warning, error and offline animations; the top-bar mascot now shows a compact face and status label and remains a pure projection of application activity.
+- Added a real General settings section and clickable settings navigation, persisted iOS-style toggles for mascot, mascot animation, Reduced Motion and Git Review, and made the Settings tab visually match normal tabs with an explicit close control.
+- Changed Git branch context to green and local CWD plus standard ANSI blue output to the Nexus pastel-teal token, so ordinary `ls` files keep the default foreground while directory output uses the muted turquoise palette.
+- Improved tab identity: SSH tabs prefer the saved host label/address, active commands temporarily use the executable/first token, and local idle tabs continue to show their directory.
+- Adopted normal macOS window lifecycle semantics: closing the last window keeps Nexus available in the Dock, and activating the Dock icon recreates and focuses a main window.
+- Replaced the command-editor placeholder with `Run command.` and pinned placeholder/muted text to a neutral gray.
+
 ## 0.3.21 — Git Review, projected mascot and native AI foundation (2026-07-31)
 
 - Added a read-only Git Review service over system Git with bounded worker queues, timeout/output limits, staged/unstaged/all-local modes, untracked text synthesis, rename/copy/binary parsing and Unicode-safe word-level emphasis.
