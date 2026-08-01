@@ -21,6 +21,7 @@ pub enum OverlayKind {
     Completion,
     History,
     Files,
+    WorkspaceSearch,
 }
 
 #[derive(Clone, Debug)]

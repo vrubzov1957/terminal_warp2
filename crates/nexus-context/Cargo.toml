@@ -1,0 +1,23 @@
+[package]
+name = "nexus-context"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+flume.workspace = true
+nexus-domain = { path = "../nexus-domain" }
+nexus-history = { path = "../nexus-history" }
+nexus-policy = { path = "../nexus-policy" }
+nexus-workspace-search = { path = "../nexus-workspace-search" }
+parking_lot.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+time.workspace = true
+
+[dev-dependencies]
+pretty_assertions.workspace = true
+
+[lints]
+workspace = true

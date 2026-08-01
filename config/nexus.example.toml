@@ -146,3 +146,46 @@ max_transfers_per_host = 2
 transfer_chunk_bytes = 65536
 default_remote_mode = "classic"
 accept_new_hosts = false
+
+[omnibox]
+enabled = true
+preserve_mode_drafts = true
+at_prefix_ai = false
+
+[workspace_search]
+enabled = true
+debounce_ms = 125
+max_results = 200
+max_preview_kib = 2048
+max_file_mib = 5
+timeout_ms = 2000
+respect_gitignore = true
+include_hidden = false
+fts_accelerator = false
+
+[session_archive]
+enabled = true
+max_archives = 30
+retention_days = 30
+max_command_refs = 100
+persist_output = false
+
+[mcp.server]
+enabled = false
+profile_id = "default"
+protocol_baseline = "2025-11-25"
+active_workspace_only = true
+allow_context_metadata = true
+allow_command_history = false
+allow_workspace_search = false
+allow_failure_summary = false
+allow_block_output = false
+disclose_absolute_paths = false
+disclose_host_labels = false
+max_items = 50
+max_bytes = 1048576
+
+[mcp.client]
+enabled = false
+local_stdio_only = true
+auto_start_workspace_servers = false

@@ -1,0 +1,24 @@
+[package]
+name = "nexus-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+directories.workspace = true
+keyring.workspace = true
+nexus-context = { path = "../nexus-context" }
+nexus-domain = { path = "../nexus-domain" }
+nexus-policy = { path = "../nexus-policy" }
+nexus-workspace-search = { path = "../nexus-workspace-search" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+pretty_assertions.workspace = true
+
+[lints]
+workspace = true

@@ -24,6 +24,11 @@ The workspace contains:
 - a read-only Git Review surface opened from the explicit `+−` changes chip, with staged/unstaged/all-local modes, untracked files, rename/binary handling, bounded parsing, word-level change emphasis and fixed-row GPUI virtualization and native wheel/trackpad scrolling for large patches;
 - an optional fixed-width compact mascot in the top bar with TOML-authored breathing/emotion frames that projects terminal and AI activity without owning business state or shifting adjacent controls;
 - an opt-in native Rust AI Ask/Analyze foundation with OpenAI Responses, OpenAI-compatible and Anthropic adapters, streaming cancellation, OS Keychain credentials, bounded/redacted context, opt-in latest-block inclusion and no hidden shell or file writes;
+- an explicit Context Omnibox foundation with separate Shell and Workspace Search drafts, `Cmd+Shift+F` live content search, `Cmd+P` quick open, bounded `ripgrep`/`ignore` providers and no heuristic intent guessing;
+- session-instance-local arrow history plus tab lineage and bounded `Cmd+Shift+T` context recreation for local, Project Workspace and SSH tabs as new processes;
+- reference-based activity and bounded Context Gateway contracts used by UI, AI, MCP and future platform plugins without exposing PTY or SQLite internals;
+- a disabled-by-default read-only MCP `2025-11-25` server over stdio plus authenticated local IPC, with granular data-class grants, Keychain capability storage and no command/file/Git/SSH mutations;
+- actor-neutral capability policy contracts for user actions, AI agents, MCP integrations and future platform plugins, separating read, write, execute and administrative access;
 - tab draft/overlay isolation, pin/reorder/duplicate/reopen metadata, explicit close controls and running/failure/unread indicators;
 - clickable General/settings navigation with persisted mascot, motion, running-command layout and Git Review controls, plus normal macOS close-and-Dock-reopen window behavior;
 - session-local zsh/Bash integration bootstrap, so native prompt and semantic blocks work without modifying the user's rc files;
@@ -34,7 +39,7 @@ The workspace contains:
 - classic/enhanced remote pane metadata, bounded transfer queues and port forwarding;
 - configuration, theme tokens, accessibility roles, CI, packaging, fuzz targets and stress fixtures.
 
-The optional shell-completion sidecar remains disabled. Cloud sync, team vaults, proprietary SSH cryptography, transparent restoration of remote processes, output persistence, AI file edits/command execution and autonomous agent loops, split panes, image protocols and plugin runtimes remain outside this iteration's approved scope.
+The optional shell-completion sidecar remains disabled. Cloud sync, team vaults, proprietary SSH cryptography, transparent restoration of remote processes, output persistence, FTS5 workspace indexing, MCP client/mutating tools, AI file edits/command execution and autonomous agent loops, split panes, image protocols and plugin runtimes remain outside this iteration's approved scope.
 
 ## Platform and toolchain
 

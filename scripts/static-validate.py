@@ -60,7 +60,11 @@ def local_dependencies() -> None:
 
 def rust_source_sanity() -> None:
     unfinished = re.compile(r"\b(?:todo|unimplemented)!\s*\(|panic!\s*\(\s*\"not implemented", re.I)
-    for path in sorted((ROOT / "crates").rglob("*.rs")):
+    rust_paths = [
+        *sorted((ROOT / "crates").rglob("*.rs")),
+        *sorted((ROOT / "tools").rglob("*.rs")),
+    ]
+    for path in rust_paths:
         text = path.read_text(errors="replace")
         if "\x00" in text:
             fail(f"{path.relative_to(ROOT)} contains a NUL byte")

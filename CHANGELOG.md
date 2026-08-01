@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.27 — context omnibox, session identity and read-only MCP foundation (2026-08-01)
+
+- Added explicit Workspace Search and Quick Open composer modes with separate drafts, debounced/cancelable live search and no heuristic shell/search intent guessing.
+- Added a bounded workspace search service using system `rg --json`, an `ignore`-based path provider and Rust fallback, with workspace scoping, sensitive-path policy and partial-result limits.
+- Added `TabLineageId`, history schema v3 and strict current-session arrow navigation; broader history remains an explicit `Ctrl+R` workflow.
+- Added bounded recent-closed-tab metadata and `Cmd+Shift+T` recreation for local, Project Workspace and SSH tabs as new processes with a read-only restored-context marker.
+- Added reference-based activity contracts and a shared bounded `ContextGateway` for UI, AI, MCP and future platform integrations.
+- Added actor-neutral `nexus-policy` capability classes, access levels, resource scopes and approval semantics shared by AI, MCP and future platform plugins.
+- Added a disabled-by-default local read-only MCP server, authenticated Unix-socket application bridge and `nexus-mcp-stdio` helper for MCP `2025-11-25`; mutating tools and network transports are intentionally absent.
+- Added Settings controls for Context Omnibox, Workspace Search, session reopen and granular MCP read classes.
+
 ## 0.3.26 — pane-owned foreground input and true Warp block flow (2026-08-01)
 
 - Added a dedicated pane-level GPUI focus target for foreground PTY ownership so running commands receive ordinary text, arrows, navigation, function keys and control combinations in both pinned and Warp-style presentations.

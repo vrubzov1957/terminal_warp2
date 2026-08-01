@@ -13,6 +13,10 @@ use hyper_util::{
 };
 use keyring::Entry;
 use nexus_domain::{AiConfig, AiProviderKind};
+use nexus_policy::{
+    AccessLevel, ActorKind, CapabilityClass, CapabilityGrant, CapabilityRequest,
+    PolicyDecision as SharedPolicyDecision, PolicyEngine, ResourceScope,
+};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -259,35 +263,52 @@ pub struct PermissionPolicy;
 
 impl PermissionPolicy {
     #[must_use]
-    pub const fn decide(self, class: PermissionClass, mode: AiMode) -> PermissionDecision {
-        match class {
-            PermissionClass::ReadWorkspace | PermissionClass::GitRead => {
-                if matches!(mode, AiMode::Analyze | AiMode::Edit | AiMode::Agent) {
-                    PermissionDecision::AllowAutomatically
-                } else {
-                    PermissionDecision::Deny
-                }
-            }
-            PermissionClass::ProposePatch => {
-                if matches!(mode, AiMode::Edit | AiMode::Agent) {
-                    PermissionDecision::AllowAutomatically
-                } else {
-                    PermissionDecision::Deny
-                }
-            }
-            PermissionClass::ApplyProjectPatch | PermissionClass::ExecuteProjectCommand => {
-                if matches!(mode, AiMode::Edit | AiMode::Agent) {
-                    PermissionDecision::RequireApproval
-                } else {
-                    PermissionDecision::Deny
-                }
-            }
-            PermissionClass::NetworkAccess
-            | PermissionClass::RemoteExecution
-            | PermissionClass::Credentials
-            | PermissionClass::GitMutation => PermissionDecision::Deny,
+    pub fn decide(self, class: PermissionClass, mode: AiMode) -> PermissionDecision {
+        let (capability, level) = permission_capability(class);
+        let request = CapabilityRequest::new(ActorKind::AiAgent, capability, level);
+        let grants = ai_mode_grants(mode);
+        match PolicyEngine.decide(&request, &grants) {
+            SharedPolicyDecision::Allow => PermissionDecision::AllowAutomatically,
+            SharedPolicyDecision::RequireApproval => PermissionDecision::RequireApproval,
+            SharedPolicyDecision::Deny => PermissionDecision::Deny,
         }
     }
+}
+
+fn permission_capability(class: PermissionClass) -> (CapabilityClass, AccessLevel) {
+    match class {
+        PermissionClass::ReadWorkspace => (CapabilityClass::WorkspaceFiles, AccessLevel::Read),
+        PermissionClass::GitRead => (CapabilityClass::Git, AccessLevel::Read),
+        PermissionClass::ProposePatch => (CapabilityClass::PatchProposal, AccessLevel::Read),
+        PermissionClass::ApplyProjectPatch => (CapabilityClass::WorkspaceFiles, AccessLevel::Write),
+        PermissionClass::ExecuteProjectCommand => (CapabilityClass::Process, AccessLevel::Execute),
+        PermissionClass::NetworkAccess => (CapabilityClass::Network, AccessLevel::Execute),
+        PermissionClass::RemoteExecution => (CapabilityClass::RemoteSession, AccessLevel::Execute),
+        PermissionClass::Credentials => (CapabilityClass::Credentials, AccessLevel::Read),
+        PermissionClass::GitMutation => (CapabilityClass::Git, AccessLevel::Write),
+    }
+}
+
+fn ai_mode_grants(mode: AiMode) -> Vec<CapabilityGrant> {
+    let mut grants = Vec::new();
+    let mut push = |class, max_level, approval_required| {
+        grants.push(CapabilityGrant {
+            class,
+            max_level,
+            scope: ResourceScope::ActiveContext,
+            approval_required,
+        });
+    };
+    if matches!(mode, AiMode::Analyze | AiMode::Edit | AiMode::Agent) {
+        push(CapabilityClass::WorkspaceFiles, AccessLevel::Read, false);
+        push(CapabilityClass::Git, AccessLevel::Read, false);
+    }
+    if matches!(mode, AiMode::Edit | AiMode::Agent) {
+        push(CapabilityClass::PatchProposal, AccessLevel::Read, false);
+        push(CapabilityClass::WorkspaceFiles, AccessLevel::Write, true);
+        push(CapabilityClass::Process, AccessLevel::Execute, true);
+    }
+    grants
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1222,6 +1243,19 @@ mod tests {
         assert_eq!(
             policy.decide(PermissionClass::ExecuteProjectCommand, AiMode::Analyze),
             PermissionDecision::Deny
+        );
+    }
+
+    #[test]
+    fn analyze_mode_cannot_propose_or_apply_patches() {
+        let policy = PermissionPolicy;
+        assert_eq!(
+            policy.decide(PermissionClass::ProposePatch, AiMode::Analyze),
+            PermissionDecision::Deny
+        );
+        assert_eq!(
+            policy.decide(PermissionClass::ProposePatch, AiMode::Edit),
+            PermissionDecision::AllowAutomatically
         );
     }
 

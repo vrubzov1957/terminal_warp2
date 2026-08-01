@@ -15,6 +15,12 @@ members = [
   "crates/nexus-git-review",
   "crates/nexus-mascot",
   "crates/nexus-ai",
+  "crates/nexus-policy",
+  "crates/nexus-activity",
+  "crates/nexus-workspace-search",
+  "crates/nexus-context",
+  "crates/nexus-mcp",
+  "tools/nexus-mcp-stdio",
 ]
 resolver = "2"
 

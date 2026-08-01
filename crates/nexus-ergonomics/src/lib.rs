@@ -1607,6 +1607,7 @@ mod tests {
             shell_family: "zsh".to_owned(),
             profile_id: None,
             session_id: Some(request.session_id),
+            tab_lineage_id: None,
             block_id: None,
             source: nexus_domain::CommandSource::History,
             cwd: Some(PathBuf::from("/tmp")),

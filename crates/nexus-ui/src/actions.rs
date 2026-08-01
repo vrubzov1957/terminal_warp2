@@ -6,6 +6,8 @@ actions!(
     [
         OpenHistory,
         OpenFiles,
+        OpenWorkspaceSearch,
+        OpenQuickOpen,
         OpenCompletion,
         AcceptSuggestion,
         AcceptSuggestionRight,
@@ -57,9 +59,13 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-r", OpenHistory, Some("NexusPrompt")),
         KeyBinding::new("ctrl-r", OpenHistory, Some("NexusOverlay")),
         KeyBinding::new("ctrl-t", OpenFiles, Some("NexusPrompt")),
+        KeyBinding::new("cmd-shift-f", OpenWorkspaceSearch, Some("NexusPrompt")),
+        KeyBinding::new("cmd-p", OpenQuickOpen, Some("NexusPrompt")),
         KeyBinding::new("ctrl-space", OpenCompletion, Some("NexusPrompt")),
         KeyBinding::new("up", PreviousCommand, Some("NexusPrompt")),
         KeyBinding::new("down", NextCommand, Some("NexusPrompt")),
+        KeyBinding::new("ctrl-p", PreviousCommand, Some("NexusPrompt")),
+        KeyBinding::new("ctrl-n", NextCommand, Some("NexusPrompt")),
         KeyBinding::new("tab", AcceptSuggestion, Some("NexusPrompt")),
         KeyBinding::new("right", AcceptSuggestionRight, Some("NexusPrompt")),
         KeyBinding::new("alt-right", AcceptSuggestionWord, Some("NexusPrompt")),
@@ -168,6 +174,8 @@ pub fn init(cx: &mut App) {
         // multiline-editing action.
         KeyBinding::new("up", PreviousCommand, Some("NexusPrompt && Input")),
         KeyBinding::new("down", NextCommand, Some("NexusPrompt && Input")),
+        KeyBinding::new("ctrl-p", PreviousCommand, Some("NexusPrompt && Input")),
+        KeyBinding::new("ctrl-n", NextCommand, Some("NexusPrompt && Input")),
         KeyBinding::new("enter", SubmitPrompt, Some("NexusPrompt && Input")),
         KeyBinding::new("tab", AcceptSuggestion, Some("NexusPrompt && Input")),
         KeyBinding::new("right", AcceptSuggestionRight, Some("NexusPrompt && Input")),
@@ -191,6 +199,12 @@ pub fn init(cx: &mut App) {
         // therefore more specific than the normal prompt bindings and route list
         // navigation/acceptance to the open picker without a second text field.
         KeyBinding::new("ctrl-r", OpenHistory, Some("NexusOverlay && Input")),
+        KeyBinding::new(
+            "cmd-shift-f",
+            OpenWorkspaceSearch,
+            Some("NexusOverlay && Input"),
+        ),
+        KeyBinding::new("cmd-p", OpenQuickOpen, Some("NexusOverlay && Input")),
         KeyBinding::new("up", PickerPrevious, Some("NexusOverlay && Input")),
         KeyBinding::new("down", PickerNext, Some("NexusOverlay && Input")),
         KeyBinding::new("enter", PickerAccept, Some("NexusOverlay && Input")),

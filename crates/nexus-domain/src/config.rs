@@ -32,6 +32,10 @@ pub struct AppConfig {
     pub git_review: GitReviewConfig,
     pub mascot: MascotConfig,
     pub ai: AiConfig,
+    pub omnibox: OmniboxConfig,
+    pub workspace_search: WorkspaceSearchConfig,
+    pub session_archive: SessionArchiveConfig,
+    pub mcp: McpConfig,
     pub ssh: SshConfig,
 }
 
@@ -523,6 +527,139 @@ impl Default for AiConfig {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
+pub struct OmniboxConfig {
+    pub enabled: bool,
+    pub preserve_mode_drafts: bool,
+    pub at_prefix_ai: bool,
+}
+
+impl Default for OmniboxConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            preserve_mode_drafts: true,
+            at_prefix_ai: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkspaceSearchConfig {
+    pub enabled: bool,
+    pub debounce_ms: u64,
+    pub max_results: usize,
+    pub max_preview_kib: usize,
+    pub max_file_mib: usize,
+    pub timeout_ms: u64,
+    pub respect_gitignore: bool,
+    pub include_hidden: bool,
+    pub fts_accelerator: bool,
+}
+
+impl Default for WorkspaceSearchConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            debounce_ms: 125,
+            max_results: 200,
+            max_preview_kib: 2_048,
+            max_file_mib: 5,
+            timeout_ms: 2_000,
+            respect_gitignore: true,
+            include_hidden: false,
+            fts_accelerator: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionArchiveConfig {
+    pub enabled: bool,
+    pub max_archives: usize,
+    pub retention_days: u32,
+    pub max_command_refs: usize,
+    pub persist_output: bool,
+}
+
+impl Default for SessionArchiveConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_archives: 30,
+            retention_days: 30,
+            max_command_refs: 100,
+            persist_output: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpConfig {
+    pub server: McpServerConfig,
+    pub client: McpClientConfig,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpServerConfig {
+    pub enabled: bool,
+    pub profile_id: String,
+    pub protocol_baseline: String,
+    pub active_workspace_only: bool,
+    pub allow_context_metadata: bool,
+    pub allow_command_history: bool,
+    pub allow_workspace_search: bool,
+    pub allow_failure_summary: bool,
+    pub allow_block_output: bool,
+    pub disclose_absolute_paths: bool,
+    pub disclose_host_labels: bool,
+    pub max_items: usize,
+    pub max_bytes: usize,
+}
+
+impl Default for McpServerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            profile_id: "default".to_owned(),
+            protocol_baseline: "2025-11-25".to_owned(),
+            active_workspace_only: true,
+            allow_context_metadata: true,
+            allow_command_history: false,
+            allow_workspace_search: false,
+            allow_failure_summary: false,
+            allow_block_output: false,
+            disclose_absolute_paths: false,
+            disclose_host_labels: false,
+            max_items: 50,
+            max_bytes: 1024 * 1024,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpClientConfig {
+    pub enabled: bool,
+    pub local_stdio_only: bool,
+    pub auto_start_workspace_servers: bool,
+}
+
+impl Default for McpClientConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            local_stdio_only: true,
+            auto_start_workspace_servers: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SshConfig {
     pub enabled: bool,
     pub openssh_path: Option<PathBuf>,
@@ -692,6 +829,25 @@ impl AppConfig {
         self.ai.request_timeout_ms = self.ai.request_timeout_ms.clamp(5_000, 600_000);
         self.ai.max_context_bytes = self.ai.max_context_bytes.clamp(4_096, 2 * 1024 * 1024);
         self.ai.max_output_tokens = self.ai.max_output_tokens.clamp(256, 65_536);
+        self.workspace_search.debounce_ms = self.workspace_search.debounce_ms.clamp(50, 2_000);
+        self.workspace_search.max_results = self.workspace_search.max_results.clamp(10, 5_000);
+        self.workspace_search.max_preview_kib =
+            self.workspace_search.max_preview_kib.clamp(64, 16 * 1024);
+        self.workspace_search.max_file_mib = self.workspace_search.max_file_mib.clamp(1, 64);
+        self.workspace_search.timeout_ms = self.workspace_search.timeout_ms.clamp(100, 30_000);
+        self.session_archive.max_archives = self.session_archive.max_archives.clamp(1, 500);
+        self.session_archive.retention_days = self.session_archive.retention_days.clamp(1, 3650);
+        self.session_archive.max_command_refs =
+            self.session_archive.max_command_refs.clamp(1, 1_000);
+        self.mcp.server.profile_id = self.mcp.server.profile_id.trim().to_owned();
+        if self.mcp.server.profile_id.is_empty() {
+            "default".clone_into(&mut self.mcp.server.profile_id);
+        }
+        if self.mcp.server.protocol_baseline != "2025-11-25" {
+            "2025-11-25".clone_into(&mut self.mcp.server.protocol_baseline);
+        }
+        self.mcp.server.max_items = self.mcp.server.max_items.clamp(1, 1_000);
+        self.mcp.server.max_bytes = self.mcp.server.max_bytes.clamp(4 * 1024, 16 * 1024 * 1024);
         self.shell.integration_timeout_ms = self.shell.integration_timeout_ms.clamp(250, 15_000);
         self.ssh.connect_timeout_ms = self.ssh.connect_timeout_ms.clamp(1_000, 120_000);
         self.ssh.keepalive_interval_seconds = self.ssh.keepalive_interval_seconds.clamp(5, 600);

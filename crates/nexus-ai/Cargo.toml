@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 nexus-domain = { path = "../nexus-domain" }
+nexus-policy = { path = "../nexus-policy" }
 flume.workspace = true
 parking_lot.workspace = true
 serde.workspace = true

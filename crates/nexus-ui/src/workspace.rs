@@ -1,4 +1,4 @@
-use crate::{PaneView, actions::*, services::AppServices, theme::Palette};
+use crate::{PaneView, RestoredSessionContext, actions::*, services::AppServices, theme::Palette};
 use gpui::{
     AnyElement, Context, Entity, ExternalPaths, IntoElement, MouseButton, MouseDownEvent, Pixels,
     Point, Render, ScrollHandle, ScrollWheelEvent, SharedString, Task, Timer, Window,
@@ -10,7 +10,9 @@ use gpui_component::spinner::Spinner;
 use nexus_ai::{
     AiActivityState, AiEvent, AiMessage, AiMessageRole, AiMode, AiTurnControl, AiTurnRequest,
 };
-use nexus_domain::{AiProviderKind, AppConfig, RunningCommandPresentation, SessionStatus, TabId};
+use nexus_domain::{
+    AiProviderKind, AppConfig, RunningCommandPresentation, SessionStatus, TabId, TabLineageId,
+};
 use nexus_history::HistoryClearScope;
 use nexus_mascot::{
     ActivityOutcome, AiActivity, AppActivitySummary, MascotState, frame_for, project_mascot_state,
@@ -162,10 +164,20 @@ struct Tab {
 }
 
 #[derive(Clone, Debug)]
+enum ClosedTabKind {
+    Local { cwd: PathBuf },
+    Project { root: PathBuf },
+    Ssh { host_id: SshHostId },
+}
+
+#[derive(Clone, Debug)]
 struct ClosedTab {
     title: String,
     pinned: bool,
     color: TabColor,
+    tab_lineage_id: TabLineageId,
+    kind: ClosedTabKind,
+    command_count: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -183,6 +195,7 @@ pub struct WorkspaceView {
     tabs: Vec<Tab>,
     active_tab: usize,
     recently_closed: VecDeque<ClosedTab>,
+    pending_reopen: Option<ClosedTab>,
     tab_scroll: ScrollHandle,
     tab_menu: Option<TabMenuState>,
     screen: WorkspaceScreen,
@@ -341,6 +354,7 @@ impl WorkspaceView {
         });
         set_input_value(&ai_endpoint, config.ai.endpoint.clone(), window, cx);
         set_input_value(&ai_model, config.ai.model.clone(), window, cx);
+        let archive_capacity = config.session_archive.max_archives;
         let mut view = Self {
             config,
             services: Arc::clone(&services),
@@ -354,7 +368,8 @@ impl WorkspaceView {
                 color: TabColor::Standard,
             }],
             active_tab: 0,
-            recently_closed: VecDeque::with_capacity(20),
+            recently_closed: VecDeque::with_capacity(archive_capacity),
+            pending_reopen: None,
             tab_scroll: ScrollHandle::new(),
             tab_menu: None,
             screen: WorkspaceScreen::Terminal,
@@ -1122,10 +1137,17 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(index) = self
-            .tabs
-            .iter()
-            .position(|tab| tab.project_workspace_id == Some(definition.id))
+        let has_matching_restore = self.pending_reopen.as_ref().is_some_and(|closed| {
+            matches!(&closed.kind, ClosedTabKind::Project { root } if *root == definition.root)
+        });
+        let restored = has_matching_restore
+            .then(|| self.pending_reopen.take())
+            .flatten();
+        if restored.is_none()
+            && let Some(index) = self
+                .tabs
+                .iter()
+                .position(|tab| tab.project_workspace_id == Some(definition.id))
         {
             self.active_tab = index;
             self.tab_scroll.scroll_to_item(index);
@@ -1136,23 +1158,45 @@ impl WorkspaceView {
             self.focus_active(window, cx);
             return;
         }
-        let pane = cx.new(|cx| {
-            PaneView::new_workspace(
-                window,
-                cx,
-                self.config.clone(),
-                Arc::clone(&self.services),
-                plan,
-            )
-        });
+        let pane = if let Some(closed) = restored.as_ref() {
+            let restored_context = RestoredSessionContext {
+                title: closed.title.clone(),
+                previous_cwd: Some(definition.root.clone()),
+                command_count: closed.command_count,
+            };
+            let lineage = closed.tab_lineage_id;
+            cx.new(|cx| {
+                PaneView::new_restored_workspace(
+                    window,
+                    cx,
+                    self.config.clone(),
+                    Arc::clone(&self.services),
+                    plan,
+                    lineage,
+                    restored_context,
+                )
+            })
+        } else {
+            cx.new(|cx| {
+                PaneView::new_workspace(
+                    window,
+                    cx,
+                    self.config.clone(),
+                    Arc::clone(&self.services),
+                    plan,
+                )
+            })
+        };
         self.tabs.push(Tab {
             id: TabId::new(),
             pane,
-            pinned: false,
+            pinned: restored.as_ref().is_some_and(|closed| closed.pinned),
             ssh_host_id: None,
             ssh_title: None,
             project_workspace_id: Some(definition.id),
-            color: TabColor::Standard,
+            color: restored
+                .as_ref()
+                .map_or(TabColor::Standard, |closed| closed.color),
         });
         self.active_tab = self.tabs.len().saturating_sub(1);
         self.tab_scroll.scroll_to_item(self.active_tab);
@@ -1177,23 +1221,51 @@ impl WorkspaceView {
     ) {
         let ssh_title = ssh_host_tab_title(&spec.host);
         let command = session_command(&spec);
-        let pane = cx.new(|cx| {
-            PaneView::new_ssh(
-                window,
-                cx,
-                self.config.clone(),
-                Arc::clone(&self.services),
-                command,
-            )
+        let has_matching_restore = self.pending_reopen.as_ref().is_some_and(|closed| {
+            matches!(&closed.kind, ClosedTabKind::Ssh { host_id: archived } if *archived == host_id)
         });
+        let restored = has_matching_restore
+            .then(|| self.pending_reopen.take())
+            .flatten();
+        let pane = if let Some(closed) = restored.as_ref() {
+            let restored_context = RestoredSessionContext {
+                title: closed.title.clone(),
+                previous_cwd: None,
+                command_count: closed.command_count,
+            };
+            let lineage = closed.tab_lineage_id;
+            cx.new(|cx| {
+                PaneView::new_restored_ssh(
+                    window,
+                    cx,
+                    self.config.clone(),
+                    Arc::clone(&self.services),
+                    command,
+                    lineage,
+                    restored_context,
+                )
+            })
+        } else {
+            cx.new(|cx| {
+                PaneView::new_ssh(
+                    window,
+                    cx,
+                    self.config.clone(),
+                    Arc::clone(&self.services),
+                    command,
+                )
+            })
+        };
         self.tabs.push(Tab {
             id: TabId::new(),
             pane,
-            pinned: false,
+            pinned: restored.as_ref().is_some_and(|closed| closed.pinned),
             ssh_host_id: Some(host_id),
             ssh_title: Some(ssh_title),
             project_workspace_id: None,
-            color: TabColor::Standard,
+            color: restored
+                .as_ref()
+                .map_or(TabColor::Standard, |closed| closed.color),
         });
         self.active_tab = self.tabs.len().saturating_sub(1);
         self.tab_scroll.scroll_to_item(self.active_tab);
@@ -2075,14 +2147,39 @@ impl WorkspaceView {
             return;
         }
         let tab = self.tabs.remove(index);
-        let title = tab.pane.read(cx).title();
+        let (title, cwd, lineage, command_count, workspace_root) = {
+            let pane = tab.pane.read(cx);
+            let context = pane.context_snapshot();
+            (
+                pane.title(),
+                pane.current_cwd().unwrap_or_default(),
+                pane.tab_lineage_id(),
+                pane.completed_command_count(),
+                context.workspace_root,
+            )
+        };
+        if self.config.session_archive.enabled {
+            let kind = if let Some(root) = workspace_root
+                && tab.project_workspace_id.is_some()
+            {
+                ClosedTabKind::Project { root }
+            } else if let Some(host_id) = tab.ssh_host_id {
+                ClosedTabKind::Ssh { host_id }
+            } else {
+                ClosedTabKind::Local { cwd }
+            };
+            self.recently_closed.push_front(ClosedTab {
+                title,
+                pinned: tab.pinned,
+                color: tab.color,
+                tab_lineage_id: lineage,
+                kind,
+                command_count,
+            });
+            self.recently_closed
+                .truncate(self.config.session_archive.max_archives);
+        }
         tab.pane.update(cx, |pane, _| pane.terminate_session());
-        self.recently_closed.push_front(ClosedTab {
-            title,
-            pinned: tab.pinned,
-            color: tab.color,
-        });
-        self.recently_closed.truncate(20);
         self.active_tab = self.active_tab.min(self.tabs.len().saturating_sub(1));
         self.close_confirmation = None;
         cx.notify();
@@ -2099,14 +2196,53 @@ impl WorkspaceView {
             cx.notify();
             return;
         };
-        self.create_tab(self.tabs.len(), closed.pinned, window, cx);
-        if let Some(tab) = self.tabs.last_mut() {
-            tab.color = closed.color;
+        let title = closed.title.clone();
+        match closed.kind.clone() {
+            ClosedTabKind::Local { cwd } => {
+                let restored_context = RestoredSessionContext {
+                    title: closed.title.clone(),
+                    previous_cwd: Some(cwd.clone()),
+                    command_count: closed.command_count,
+                };
+                let lineage = closed.tab_lineage_id;
+                let pane = cx.new(|cx| {
+                    PaneView::new_restored_local(
+                        window,
+                        cx,
+                        self.config.clone(),
+                        Arc::clone(&self.services),
+                        cwd,
+                        lineage,
+                        restored_context,
+                    )
+                });
+                self.tabs.push(Tab {
+                    id: TabId::new(),
+                    pane,
+                    pinned: closed.pinned,
+                    ssh_host_id: None,
+                    ssh_title: None,
+                    project_workspace_id: None,
+                    color: closed.color,
+                });
+                self.active_tab = self.tabs.len().saturating_sub(1);
+                self.tab_scroll.scroll_to_item(self.active_tab);
+                self.focus_active(window, cx);
+            }
+            ClosedTabKind::Project { root } => {
+                self.pending_reopen = Some(closed);
+                self.request_project_workspace(root, false, None, window, cx);
+            }
+            ClosedTabKind::Ssh { host_id } => {
+                self.pending_reopen = Some(closed);
+                self.connect_ssh_host(host_id, window, cx);
+            }
         }
+        self.screen = WorkspaceScreen::Terminal;
         self.settings_notice = Some(format!(
-            "Reopened “{}” as a new shell session; the previous process was not restored.",
-            closed.title
+            "Reopening “{title}” as a new session; the previous process is not restored."
         ));
+        cx.notify();
     }
 
     fn next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
@@ -5062,6 +5198,122 @@ impl WorkspaceView {
                         this.save_config(window, cx);
                     }),
                 ))
+                .child(toggle_row(
+                    "Context Omnibox",
+                    "Keep Shell and Workspace Search as explicit modes with separate drafts.",
+                    self.config.omnibox.enabled,
+                    "general-omnibox-toggle",
+                    cx.listener(|this, _, window, cx| {
+                        this.config.omnibox.enabled = !this.config.omnibox.enabled;
+                        this.save_config(window, cx);
+                    }),
+                ))
+                .child(toggle_row(
+                    "Workspace Search",
+                    "Enable bounded live project search with ripgrep and a Rust fallback.",
+                    self.config.workspace_search.enabled,
+                    "general-workspace-search-toggle",
+                    cx.listener(|this, _, window, cx| {
+                        this.config.workspace_search.enabled = !this.config.workspace_search.enabled;
+                        this.save_config(window, cx);
+                    }),
+                ))
+                .child(toggle_row(
+                    "Reopen closed sessions",
+                    "Keep bounded session metadata for Cmd+Shift+T; processes are always recreated.",
+                    self.config.session_archive.enabled,
+                    "general-session-archive-toggle",
+                    cx.listener(|this, _, window, cx| {
+                        this.config.session_archive.enabled = !this.config.session_archive.enabled;
+                        this.save_config(window, cx);
+                    }),
+                ))
+                .child(toggle_row(
+                    "Read-only MCP server",
+                    "Expose only explicitly granted local context through the stdio bridge. Restart Nexus after changing this setting.",
+                    self.config.mcp.server.enabled,
+                    "general-mcp-server-toggle",
+                    cx.listener(|this, _, window, cx| {
+                        this.config.mcp.server.enabled = !this.config.mcp.server.enabled;
+                        this.settings_notice = Some("MCP server setting saved; restart Nexus to apply it.".to_owned());
+                        this.save_config(window, cx);
+                    }),
+                ))
+                .child(toggle_row(
+                    "MCP command history",
+                    "Grant the local MCP profile read-only access to redacted user command history.",
+                    self.config.mcp.server.allow_command_history,
+                    "general-mcp-history-toggle",
+                    cx.listener(|this, _, window, cx| {
+                        this.config.mcp.server.allow_command_history =
+                            !this.config.mcp.server.allow_command_history;
+                        this.settings_notice = Some(
+                            "MCP data-class grant saved; restart Nexus to apply it.".to_owned(),
+                        );
+                        this.save_config(window, cx);
+                    }),
+                ))
+                .child(toggle_row(
+                    "MCP workspace search",
+                    "Grant bounded read-only search inside the active Project Workspace.",
+                    self.config.mcp.server.allow_workspace_search,
+                    "general-mcp-search-toggle",
+                    cx.listener(|this, _, window, cx| {
+                        this.config.mcp.server.allow_workspace_search =
+                            !this.config.mcp.server.allow_workspace_search;
+                        this.settings_notice = Some(
+                            "MCP data-class grant saved; restart Nexus to apply it.".to_owned(),
+                        );
+                        this.save_config(window, cx);
+                    }),
+                ))
+                .child(toggle_row(
+                    "MCP failure summaries",
+                    "Grant access to the latest failed user command metadata; raw scrollback remains unavailable.",
+                    self.config.mcp.server.allow_failure_summary,
+                    "general-mcp-failure-toggle",
+                    cx.listener(|this, _, window, cx| {
+                        this.config.mcp.server.allow_failure_summary =
+                            !this.config.mcp.server.allow_failure_summary;
+                        this.settings_notice = Some(
+                            "MCP data-class grant saved; restart Nexus to apply it.".to_owned(),
+                        );
+                        this.save_config(window, cx);
+                    }),
+                ))
+                .child(toggle_row(
+                    "MCP absolute paths",
+                    "Expose absolute local paths instead of workspace-relative or basename-only context.",
+                    self.config.mcp.server.disclose_absolute_paths,
+                    "general-mcp-absolute-paths-toggle",
+                    cx.listener(|this, _, window, cx| {
+                        this.config.mcp.server.disclose_absolute_paths =
+                            !this.config.mcp.server.disclose_absolute_paths;
+                        this.settings_notice = Some(
+                            "MCP path disclosure grant saved; restart Nexus to apply it.".to_owned(),
+                        );
+                        this.save_config(window, cx);
+                    }),
+                ))
+                .child(toggle_row(
+                    "MCP host labels",
+                    "Expose SSH host identifiers in active-context metadata. Disabled keeps host and connection identifiers redacted.",
+                    self.config.mcp.server.disclose_host_labels,
+                    "general-mcp-host-labels-toggle",
+                    cx.listener(|this, _, window, cx| {
+                        this.config.mcp.server.disclose_host_labels =
+                            !this.config.mcp.server.disclose_host_labels;
+                        this.settings_notice = Some(
+                            "MCP host-label disclosure grant saved; restart Nexus to apply it."
+                                .to_owned(),
+                        );
+                        this.save_config(window, cx);
+                    }),
+                ))
+                .child(setting_value_row(
+                    "MCP protocol baseline",
+                    format!("{} · local stdio · read-only", self.config.mcp.server.protocol_baseline),
+                ))
                 .child(setting_value_row(
                     "Mascot frame asset",
                     "assets/mascot/nexus-mascot.toml".to_owned(),
@@ -5857,6 +6109,11 @@ impl WorkspaceView {
 
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(tab) = self.tabs.get(self.active_tab) {
+            self.services
+                .context
+                .update_active_context(tab.pane.read(cx).context_snapshot());
+        }
         let active_pane = self.tabs.get(self.active_tab).map(|tab| tab.pane.clone());
         let ssh_connection_overlay = self.render_ssh_connection_overlay(cx).into_any_element();
         div()

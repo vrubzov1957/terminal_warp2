@@ -1,4 +1,5 @@
 use nexus_ai::AiService;
+use nexus_context::ContextGateway;
 use nexus_domain::AppConfig;
 use nexus_ergonomics::CompletionBroker;
 use nexus_git_review::GitReviewService;
@@ -6,13 +7,17 @@ use nexus_history::HistoryService;
 use nexus_intelligence::{
     FileScanner, GitContextService, PathIntelligenceService, ShellHistoryService,
 };
+use nexus_mcp::{McpRuntimeHandle, start_local_server};
 use nexus_project_workspace::ProjectWorkspaceService;
 use nexus_ssh::SshService;
+use nexus_workspace_search::WorkspaceSearchService;
 
 #[derive(Clone, Debug)]
 pub struct AppServices {
     pub history: HistoryService,
     pub filesystem: FileScanner,
+    pub workspace_search: WorkspaceSearchService,
+    pub context: ContextGateway,
     pub git: GitContextService,
     pub git_review: GitReviewService,
     pub ai: AiService,
@@ -21,6 +26,7 @@ pub struct AppServices {
     pub completion: CompletionBroker,
     pub ssh: SshService,
     pub project_workspaces: ProjectWorkspaceService,
+    pub mcp_runtime: Option<McpRuntimeHandle>,
 }
 
 impl AppServices {
@@ -28,6 +34,8 @@ impl AppServices {
     pub fn new(config: &AppConfig) -> Self {
         let history = HistoryService::open(config.ergonomics.history.clone());
         let filesystem = FileScanner::default();
+        let workspace_search = WorkspaceSearchService;
+        let context = ContextGateway::new(history.clone(), workspace_search.clone());
         let git = GitContextService::default();
         let git_review = GitReviewService::default();
         let ai = AiService::default();
@@ -36,9 +44,18 @@ impl AppServices {
         let completion = CompletionBroker::new(history.clone(), filesystem.clone(), git.clone());
         let ssh = SshService::open(config.ssh.clone());
         let project_workspaces = ProjectWorkspaceService::open_default();
+        let mcp_runtime = match start_local_server(config.mcp.server.clone(), context.clone()) {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                tracing::warn!(%error, "read-only MCP server is unavailable");
+                None
+            }
+        };
         Self {
             history,
             filesystem,
+            workspace_search,
+            context,
             git,
             git_review,
             ai,
@@ -47,6 +64,7 @@ impl AppServices {
             completion,
             ssh,
             project_workspaces,
+            mcp_runtime,
         }
     }
 }

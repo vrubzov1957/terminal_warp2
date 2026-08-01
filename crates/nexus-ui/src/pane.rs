@@ -23,10 +23,11 @@ use gpui_terminal::{
     TerminalConfig as GpuiTerminalConfig, TerminalView, input::keystroke_to_bytes,
 };
 use nexus_ai::AiContextSnapshot;
+use nexus_context::ActiveContextSnapshot;
 use nexus_domain::{
     AppConfig, BlockId, BlockRecord, BlockStatus, ByteRange, ClipboardRequest, CommandSource,
     HistoryEntryId, InteractionMode, Osc52Policy, PaneKind, ProjectionSnapshot, RequestId,
-    RunningCommandPresentation, SessionId, SessionStatus, ShellFamily, StyledLine,
+    RunningCommandPresentation, SessionId, SessionStatus, ShellFamily, StyledLine, TabLineageId,
     TerminalDimensions, TerminalModes,
 };
 use nexus_ergonomics::{
@@ -50,7 +51,13 @@ use nexus_picker::{OverlayKind, PickerItem, PickerState};
 use nexus_project_workspace::{
     StartupFailurePolicy, WorkspacePaneContext, WorkspaceSessionPlan, WorkspaceStartupStep,
 };
-use nexus_session::{SessionCommand, SessionEvent, SessionHandle, SessionIo, SessionManager};
+use nexus_session::{
+    SessionCommand, SessionEvent, SessionHandle, SessionIo, SessionManager, ShellProfile,
+};
+use nexus_workspace_search::{
+    SearchCompletionState as WorkspaceSearchCompletionState, WorkspaceSearchMatch,
+    WorkspaceSearchMode, WorkspaceSearchRequest,
+};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -69,6 +76,14 @@ enum OverlayPayload {
         replacement: ByteRange,
         token_raw: String,
     },
+    WorkspaceSearch(WorkspaceSearchMatch),
+}
+
+#[derive(Clone, Debug)]
+pub struct RestoredSessionContext {
+    pub title: String,
+    pub previous_cwd: Option<PathBuf>,
+    pub command_count: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -107,6 +122,7 @@ struct OverlayModel {
     request_generation: u64,
     cwd_filter: bool,
     repository_filter: bool,
+    workspace_search_mode: Option<WorkspaceSearchMode>,
 }
 
 const MAX_VIRTUALIZED_GIT_DIFF_ROWS: usize = 100_000;
@@ -280,6 +296,7 @@ pub struct PaneView {
     services: Arc<AppServices>,
     snapshot: ProjectionSnapshot,
     session_id: SessionId,
+    tab_lineage_id: TabLineageId,
     session_start_cwd: PathBuf,
     session: Option<SessionHandle>,
     terminal: Option<Entity<TerminalView>>,
@@ -308,6 +325,9 @@ pub struct PaneView {
     running_elapsed_seconds: u64,
     running_status_task: Option<Task<()>>,
     status_message: Option<String>,
+    restored_context: Option<RestoredSessionContext>,
+    workspace_search_draft: String,
+    workspace_search_cancellation: Option<CancellationToken>,
     last_git_cwd: Option<PathBuf>,
     last_git_refresh_at: Option<Instant>,
     git_request_pending: bool,
@@ -377,7 +397,7 @@ impl PaneView {
         config: AppConfig,
         services: Arc<AppServices>,
     ) -> Self {
-        Self::new_with_command(window, cx, config, services, None, None)
+        Self::new_with_command(window, cx, config, services, None, None, None, None)
     }
 
     pub fn new_ssh(
@@ -387,7 +407,16 @@ impl PaneView {
         services: Arc<AppServices>,
         command: SessionCommand,
     ) -> Self {
-        Self::new_with_command(window, cx, config, services, Some(command), None)
+        Self::new_with_command(
+            window,
+            cx,
+            config,
+            services,
+            Some(command),
+            None,
+            None,
+            None,
+        )
     }
 
     pub fn new_workspace(
@@ -404,6 +433,78 @@ impl PaneView {
             services,
             Some(plan.command),
             Some(plan.context),
+            None,
+            None,
+        )
+    }
+
+    pub fn new_restored_local(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        config: AppConfig,
+        services: Arc<AppServices>,
+        cwd: PathBuf,
+        tab_lineage_id: TabLineageId,
+        restored_context: RestoredSessionContext,
+    ) -> Self {
+        let command = ShellProfile::local_workspace(
+            &config.shell,
+            cwd,
+            std::iter::empty::<(std::ffi::OsString, std::ffi::OsString)>(),
+            std::iter::empty::<std::ffi::OsString>(),
+        )
+        .ok();
+        Self::new_with_command(
+            window,
+            cx,
+            config,
+            services,
+            command,
+            None,
+            Some(tab_lineage_id),
+            Some(restored_context),
+        )
+    }
+
+    pub fn new_restored_ssh(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        config: AppConfig,
+        services: Arc<AppServices>,
+        command: SessionCommand,
+        tab_lineage_id: TabLineageId,
+        restored_context: RestoredSessionContext,
+    ) -> Self {
+        Self::new_with_command(
+            window,
+            cx,
+            config,
+            services,
+            Some(command),
+            None,
+            Some(tab_lineage_id),
+            Some(restored_context),
+        )
+    }
+
+    pub fn new_restored_workspace(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        config: AppConfig,
+        services: Arc<AppServices>,
+        plan: WorkspaceSessionPlan,
+        tab_lineage_id: TabLineageId,
+        restored_context: RestoredSessionContext,
+    ) -> Self {
+        Self::new_with_command(
+            window,
+            cx,
+            config,
+            services,
+            Some(plan.command),
+            Some(plan.context),
+            Some(tab_lineage_id),
+            Some(restored_context),
         )
     }
 
@@ -414,6 +515,8 @@ impl PaneView {
         services: Arc<AppServices>,
         session_command: Option<SessionCommand>,
         workspace_context: Option<WorkspacePaneContext>,
+        tab_lineage_id: Option<TabLineageId>,
+        restored_context: Option<RestoredSessionContext>,
     ) -> Self {
         if let Some(context) = workspace_context.as_ref()
             && let Some(path) = context.path_environment.clone()
@@ -454,6 +557,7 @@ impl PaneView {
         let mut view = Self {
             snapshot: ProjectionSnapshot::empty(nexus_domain::PaneId::new()),
             session_id: initial_session,
+            tab_lineage_id: tab_lineage_id.unwrap_or_default(),
             session_start_cwd,
             config: config.clone(),
             services,
@@ -482,6 +586,9 @@ impl PaneView {
             running_elapsed_seconds: 0,
             running_status_task: None,
             status_message: None,
+            restored_context,
+            workspace_search_draft: String::new(),
+            workspace_search_cancellation: None,
             last_git_cwd: None,
             last_git_refresh_at: None,
             git_request_pending: false,
@@ -643,11 +750,15 @@ impl PaneView {
                     this.timeline_selection = None;
                     this.focused_block = None;
                     this.open_block_menu = None;
-                    let history_overlay_open = this
+                    let active_composer_overlay = this
                         .overlay
                         .as_ref()
-                        .is_some_and(|overlay| overlay.picker.kind == OverlayKind::History);
-                    if this.programmatic_history_change {
+                        .map(|overlay| overlay.picker.kind)
+                        .filter(|kind| {
+                            matches!(kind, OverlayKind::History | OverlayKind::WorkspaceSearch)
+                        });
+                    let programmatic_change = this.programmatic_history_change;
+                    if programmatic_change {
                         this.programmatic_history_change = false;
                     } else {
                         this.reset_prompt_history_navigation();
@@ -659,8 +770,16 @@ impl PaneView {
                     }
                     this.last_editor_text = new_text.clone();
                     this.update_editor_snapshot(window, cx);
-                    if history_overlay_open {
-                        this.refresh_history(new_text, window, cx);
+                    if !programmatic_change {
+                        match active_composer_overlay {
+                            Some(OverlayKind::History) => {
+                                this.refresh_history(new_text, window, cx);
+                            }
+                            Some(OverlayKind::WorkspaceSearch) => {
+                                this.refresh_workspace_search(new_text, window, cx);
+                            }
+                            _ => {}
+                        }
                     }
                     cx.notify();
                 }
@@ -1094,6 +1213,65 @@ impl PaneView {
             }
         }
         cx.notify();
+    }
+
+    #[must_use]
+    pub const fn session_id(&self) -> SessionId {
+        self.session_id
+    }
+
+    #[must_use]
+    pub const fn tab_lineage_id(&self) -> TabLineageId {
+        self.tab_lineage_id
+    }
+
+    #[must_use]
+    pub fn pane_kind(&self) -> PaneKind {
+        self.snapshot.pane_kind.clone()
+    }
+
+    #[must_use]
+    pub fn completed_command_count(&self) -> usize {
+        self.snapshot
+            .blocks
+            .iter()
+            .filter(|block| !block.is_running())
+            .count()
+    }
+
+    #[must_use]
+    pub fn context_snapshot(&self) -> ActiveContextSnapshot {
+        let last_completed = self
+            .snapshot
+            .blocks
+            .iter()
+            .rev()
+            .find(|block| !block.is_running());
+        ActiveContextSnapshot {
+            session_id: Some(self.session_id),
+            tab_lineage_id: Some(self.tab_lineage_id),
+            workspace_id: self
+                .workspace_context
+                .as_ref()
+                .map(|context| context.workspace_id.to_string()),
+            workspace_name: self
+                .workspace_context
+                .as_ref()
+                .map(|context| context.workspace_name.clone()),
+            workspace_root: self
+                .workspace_context
+                .as_ref()
+                .map(|context| context.workspace_root.clone())
+                .or_else(|| self.controller.git_context.repository_root.clone()),
+            cwd: Some(self.effective_cwd().to_path_buf()),
+            pane_kind: Some(self.snapshot.pane_kind.clone()),
+            shell_family: Some(self.shell_family().as_str().to_owned()),
+            terminal_mode: Some(format!("{:?}", self.effective_mode()).to_lowercase()),
+            last_command: None,
+            last_exit_code: last_completed.and_then(|block| block.exit_code),
+            last_failure_summary: None,
+            generation: self.snapshot.generation,
+        }
     }
 
     #[must_use]
@@ -2133,6 +2311,7 @@ impl PaneView {
                     shell_family: self.shell_family().as_str().to_owned(),
                     profile_id: None,
                     session_id: block.session_id,
+                    tab_lineage_id: self.tab_lineage_id,
                     block_id: block.id,
                     source: block.source,
                     cwd: block.cwd_before.clone(),
@@ -2348,6 +2527,7 @@ impl PaneView {
             request_generation: self.controller.overlay_generation.saturating_add(1),
             cwd_filter: false,
             repository_filter: false,
+            workspace_search_mode: None,
         });
         self.controller.transition(ErgonomicsMode::HistoryOpen);
         self.composer
@@ -2388,6 +2568,7 @@ impl PaneView {
             request_generation,
             cwd_filter: false,
             repository_filter: false,
+            workspace_search_mode: None,
         });
         self.controller.transition(ErgonomicsMode::FilePickerOpen);
         self.overlay_query.update(cx, |input, cx| {
@@ -2446,6 +2627,206 @@ impl PaneView {
         cx.notify();
     }
 
+    fn open_workspace_search(
+        &mut self,
+        _: &OpenWorkspaceSearch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_workspace_search_mode(WorkspaceSearchMode::Combined, window, cx);
+    }
+
+    fn open_quick_open(&mut self, _: &OpenQuickOpen, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_workspace_search_mode(WorkspaceSearchMode::Path, window, cx);
+    }
+
+    fn open_workspace_search_mode(
+        &mut self,
+        mode: WorkspaceSearchMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_open_prompt_overlay()
+            || !self.config.omnibox.enabled
+            || !self.config.workspace_search.enabled
+        {
+            return;
+        }
+        if self.overlay.as_ref().is_some_and(|overlay| {
+            overlay.picker.kind == OverlayKind::WorkspaceSearch
+                && overlay.workspace_search_mode == Some(mode)
+        }) {
+            self.close_overlay(true, window, cx);
+            return;
+        }
+        self.open_block_menu = None;
+        if let Some(token) = self.workspace_search_cancellation.take() {
+            token.cancel();
+        }
+        let input = self.composer.read(cx);
+        let shell_draft = input.value().to_string();
+        let cursor = input_cursor_byte(&input);
+        let search_draft = if self.config.omnibox.preserve_mode_drafts {
+            self.workspace_search_draft.clone()
+        } else {
+            String::new()
+        };
+        let request_generation = self.controller.overlay_generation.saturating_add(1);
+        self.overlay = Some(OverlayModel {
+            picker: PickerState::new(OverlayKind::WorkspaceSearch, shell_draft, cursor),
+            request_generation,
+            cwd_filter: false,
+            repository_filter: false,
+            workspace_search_mode: Some(mode),
+        });
+        self.controller.transition(ErgonomicsMode::FilePickerOpen);
+        self.programmatic_history_change = true;
+        self.composer.update(cx, |input, cx| {
+            set_input_value(input, &search_draft, window, cx);
+            input.focus(window, cx);
+        });
+        self.last_editor_text = search_draft.clone();
+        self.refresh_workspace_search(search_draft, window, cx);
+        cx.notify();
+    }
+
+    fn refresh_workspace_search(
+        &mut self,
+        query: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mode) = self
+            .overlay
+            .as_ref()
+            .filter(|overlay| overlay.picker.kind == OverlayKind::WorkspaceSearch)
+            .and_then(|overlay| overlay.workspace_search_mode)
+        else {
+            return;
+        };
+        self.workspace_search_draft = query.clone();
+        if let Some(token) = self.workspace_search_cancellation.take() {
+            token.cancel();
+        }
+        let cancellation = CancellationToken::new();
+        self.workspace_search_cancellation = Some(cancellation.clone());
+        let root = self
+            .workspace_context
+            .as_ref()
+            .map(|context| context.workspace_root.clone())
+            .or_else(|| self.controller.git_context.repository_root.clone())
+            .unwrap_or_else(|| self.effective_cwd().to_path_buf());
+        let workspace_id = self
+            .workspace_context
+            .as_ref()
+            .map(|context| context.workspace_id.to_string());
+        let config = self.config.workspace_search.clone();
+        let generation = if let Some(overlay) = self.overlay.as_mut() {
+            overlay.request_generation = overlay.request_generation.saturating_add(1);
+            overlay.picker.loading = !query.trim().is_empty();
+            overlay.picker.truncated = false;
+            overlay.picker.progress = None;
+            overlay.picker.set_query("");
+            overlay.picker.replace_items(Vec::new());
+            overlay.request_generation
+        } else {
+            return;
+        };
+        if query.trim().is_empty() {
+            cx.notify();
+            return;
+        }
+        let service = self.services.workspace_search.clone();
+        let task = cx.spawn_in(window, async move |this, cx| {
+            Timer::after(Duration::from_millis(config.debounce_ms)).await;
+            if cancellation.is_cancelled() {
+                return;
+            }
+            let mut request = WorkspaceSearchRequest::interactive(root, query);
+            request.workspace_id = workspace_id;
+            request.workspace_generation = generation;
+            request.mode = mode;
+            request.max_results = config.max_results;
+            request.max_preview_bytes = config.max_preview_kib.saturating_mul(1024);
+            request.max_file_bytes = (config.max_file_mib as u64).saturating_mul(1024 * 1024);
+            request.timeout = Duration::from_millis(config.timeout_ms);
+            request.respect_gitignore = config.respect_gitignore;
+            request.include_hidden = config.include_hidden;
+            request.cancellation = cancellation.clone();
+            let receiver = match service.search(request) {
+                Ok(receiver) => receiver,
+                Err(error) => {
+                    let _ = this.update_in(cx, |this, _, cx| {
+                        if let Some(overlay) = this.overlay.as_mut()
+                            && overlay.picker.kind == OverlayKind::WorkspaceSearch
+                            && overlay.request_generation == generation
+                        {
+                            overlay.picker.loading = false;
+                            this.status_message = Some(error.to_string());
+                        }
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            while let Ok(batch) = receiver.recv_async().await {
+                let final_batch = batch.final_state.is_some();
+                if this
+                    .update_in(cx, |this, _, cx| {
+                        this.apply_workspace_search_batch(batch);
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                if final_batch {
+                    break;
+                }
+            }
+        });
+        self._tasks.push(task);
+        cx.notify();
+    }
+
+    fn apply_workspace_search_batch(
+        &mut self,
+        batch: nexus_workspace_search::WorkspaceSearchBatch,
+    ) {
+        let Some(overlay) = self.overlay.as_mut() else {
+            return;
+        };
+        if overlay.picker.kind != OverlayKind::WorkspaceSearch
+            || overlay.request_generation != batch.workspace_generation
+        {
+            return;
+        }
+        overlay
+            .picker
+            .append_items(batch.matches.into_iter().map(workspace_search_item));
+        overlay.picker.truncated |= batch.truncated;
+        overlay.picker.progress = Some((
+            batch.total_matches,
+            self.config.workspace_search.max_results,
+        ));
+        if let Some(state) = batch.final_state {
+            overlay.picker.loading = false;
+            match state {
+                WorkspaceSearchCompletionState::Completed
+                | WorkspaceSearchCompletionState::Canceled => {}
+                WorkspaceSearchCompletionState::TimedOut => {
+                    self.status_message =
+                        Some("Workspace search timed out; partial results are shown".to_owned());
+                }
+                WorkspaceSearchCompletionState::Failed => {
+                    self.status_message = batch
+                        .error
+                        .or_else(|| Some("Workspace search failed".to_owned()));
+                }
+            }
+        }
+    }
+
     fn open_completion(&mut self, _: &OpenCompletion, window: &mut Window, cx: &mut Context<Self>) {
         self.open_completion_with_trigger(CompletionTrigger::Explicit, window, cx);
     }
@@ -2470,6 +2851,7 @@ impl PaneView {
             request_generation,
             cwd_filter: false,
             repository_filter: false,
+            workspace_search_mode: None,
         });
         self.controller.transition(ErgonomicsMode::CompletionOpen);
         self.overlay_query.update(cx, |input, cx| {
@@ -2554,6 +2936,10 @@ impl PaneView {
                 .workspace_context
                 .as_ref()
                 .map(|context| context.workspace_id.to_string()),
+            session_id: None,
+            tab_lineage_id: None,
+            failures_only: false,
+            user_commands_only: true,
             limit: 420,
         };
         let native_receiver = self.services.history.search(request);
@@ -2681,6 +3067,7 @@ impl PaneView {
         };
         match kind {
             OverlayKind::History => self.refresh_history(query, window, cx),
+            OverlayKind::WorkspaceSearch => self.refresh_workspace_search(query, window, cx),
             OverlayKind::Completion | OverlayKind::Files => {
                 if let Some(overlay) = self.overlay.as_mut() {
                     overlay.picker.set_query(query);
@@ -2903,20 +3290,9 @@ impl PaneView {
                     values.push(command);
                 }
             }
-            for command in &self.external_prompt_history {
-                if seen.insert(command.clone()) {
-                    values.push(command.clone());
-                }
-            }
-            // The hot cache is memory-only on this path. It extends ordinary
-            // Up/Down navigation beyond the current pane without adding SQLite
-            // or shell-process I/O to the input event.
-            for entry in self.services.history.hot_candidates("", 500) {
-                let command = history_draft_command(&entry.command);
-                if !command.is_empty() && seen.insert(command.clone()) {
-                    values.push(command);
-                }
-            }
+            // Up/Down is intentionally strict to this live session. Wider
+            // workspace, host, lineage, and global history remains available
+            // only through the explicit Ctrl+R history search surface.
             self.prompt_history_values = values;
             self.prompt_history_draft = current;
         }
@@ -2953,12 +3329,20 @@ impl PaneView {
     }
 
     fn close_overlay(&mut self, restore: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(overlay) = self.overlay.take()
-            && restore
-        {
-            let draft = overlay.picker.original_draft;
-            self.composer
-                .update(cx, |input, cx| set_input_value(input, &draft, window, cx));
+        if let Some(overlay) = self.overlay.take() {
+            if overlay.picker.kind == OverlayKind::WorkspaceSearch {
+                self.workspace_search_draft = self.composer.read(cx).value().to_string();
+                if let Some(token) = self.workspace_search_cancellation.take() {
+                    token.cancel();
+                }
+            }
+            if restore {
+                let draft = overlay.picker.original_draft;
+                self.programmatic_history_change = true;
+                self.composer
+                    .update(cx, |input, cx| set_input_value(input, &draft, window, cx));
+                self.last_editor_text = draft;
+            }
         }
         self.controller.cancel_all();
         self.controller.transition(ErgonomicsMode::from_interaction(
@@ -3024,6 +3408,37 @@ impl PaneView {
             return;
         };
         let original = overlay.picker.original_draft.clone();
+        if let OverlayPayload::WorkspaceSearch(found) = item.payload.clone() {
+            self.workspace_search_draft = self.composer.read(cx).value().to_string();
+            if let Some(token) = self.workspace_search_cancellation.take() {
+                token.cancel();
+            }
+            let root = self
+                .workspace_context
+                .as_ref()
+                .map(|context| context.workspace_root.clone())
+                .or_else(|| self.controller.git_context.repository_root.clone())
+                .unwrap_or_else(|| self.effective_cwd().to_path_buf());
+            let target = root.join(&found.relative_path);
+            self.status_message = match open_local_target(&target, found.line, found.column) {
+                Ok(()) => Some(format!("Opened {}", found.relative_path.display())),
+                Err(error) => Some(error),
+            };
+            self.controller.cancel_all();
+            self.programmatic_history_change = true;
+            self.composer.update(cx, |input, cx| {
+                set_input_value(input, &original, window, cx);
+                input.focus(window, cx);
+            });
+            self.last_editor_text = original;
+            self.controller.transition(ErgonomicsMode::from_interaction(
+                self.effective_mode(),
+                !self.composer.read(cx).value().is_empty(),
+            ));
+            self.update_editor_snapshot(window, cx);
+            cx.notify();
+            return;
+        }
         let replacement = match item.payload {
             OverlayPayload::History(entry) => Some(history_draft_command(&entry.command)),
             OverlayPayload::ShellHistory(entry) => Some(history_draft_command(&entry.command)),
@@ -3048,6 +3463,7 @@ impl PaneView {
                     })
                     .and_then(|quoted| apply_range(&original, replacement, &quoted))
             }
+            OverlayPayload::WorkspaceSearch(_) => None,
         };
         let Some(value) = replacement else {
             self.overlay = Some(overlay);
@@ -3075,7 +3491,9 @@ impl PaneView {
 
     fn active_overlay_query(&self, cx: &Context<Self>) -> String {
         match self.overlay.as_ref().map(|overlay| overlay.picker.kind) {
-            Some(OverlayKind::History) => self.composer.read(cx).value().to_string(),
+            Some(OverlayKind::History | OverlayKind::WorkspaceSearch) => {
+                self.composer.read(cx).value().to_string()
+            }
             Some(OverlayKind::Completion | OverlayKind::Files) | None => {
                 self.overlay_query.read(cx).value().to_string()
             }
@@ -3304,7 +3722,8 @@ impl PaneView {
             self.selectable_timeline_blocks().len() > self.config.blocks.max_materialized_blocks,
         );
         let startup_card = usize::from(self.should_render_startup_lines());
-        1 + omitted_notice + startup_card
+        let restored_marker = usize::from(self.restored_context.is_some());
+        1 + omitted_notice + restored_marker + startup_card
     }
 
     fn timeline_block_at_position(
@@ -3649,6 +4068,7 @@ impl PaneView {
         } else {
             Vec::new()
         };
+        let restored_context = self.restored_context.clone();
         let font_family: SharedString = self
             .config
             .terminal
@@ -3804,6 +4224,40 @@ impl PaneView {
                                 .child(format!(
                                     "{omitted_blocks} older blocks virtualized · use history search to retrieve commands"
                                 )),
+                        )
+                    })
+                    .when_some(restored_context, |this, restored| {
+                        let previous_cwd = restored
+                            .previous_cwd
+                            .as_ref()
+                            .map(|path| path.display().to_string())
+                            .unwrap_or_else(|| "not available".to_owned());
+                        this.child(
+                            div()
+                                .mx_3()
+                                .mt_3()
+                                .rounded_lg()
+                                .border_1()
+                                .border_color(Palette::border())
+                                .bg(Palette::surface_muted())
+                                .px_3()
+                                .py_2()
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(Palette::foreground())
+                                        .child(format!("Reopened {} as a new session", restored.title)),
+                                )
+                                .child(
+                                    div()
+                                        .mt_1()
+                                        .text_size(px(9.5))
+                                        .text_color(Palette::faint())
+                                        .child(format!(
+                                            "Previous CWD: {previous_cwd} · {} commands · previous process not restored",
+                                            restored.command_count
+                                        )),
+                                ),
                         )
                     })
                     .when(!startup_lines.is_empty(), |this| {
@@ -4965,6 +5419,18 @@ impl PaneView {
         } else {
             String::new()
         };
+        let workspace_search_active = self
+            .overlay
+            .as_ref()
+            .is_some_and(|overlay| overlay.picker.kind == OverlayKind::WorkspaceSearch);
+        let workspace_search_label = self
+            .overlay
+            .as_ref()
+            .and_then(|overlay| overlay.workspace_search_mode)
+            .map_or("Search", |mode| match mode {
+                WorkspaceSearchMode::Path => "Quick Open",
+                WorkspaceSearchMode::Content | WorkspaceSearchMode::Combined => "Search",
+            });
         let prompt_context = if !interactive {
             "NexusBusyPrompt"
         } else if self.overlay.is_some() {
@@ -5005,8 +5471,10 @@ impl PaneView {
             )
         } else if editor_line_count > 1 {
             format!("{editor_line_count} lines · Enter runs · Shift+Enter newline")
+        } else if workspace_search_active {
+            "Live workspace search · Enter opens · Esc returns to Shell".to_owned()
         } else {
-            "⌃R history · ⌃T files · Tab/→ accept · Alt+→ word".to_owned()
+            "⌃R history · ⇧⌘F search · ⌘P quick open · ⌃T insert path".to_owned()
         };
 
         let composer_height = if warp_running {
@@ -5038,6 +5506,8 @@ impl PaneView {
                 .capture_action(cx.listener(Self::capture_input_copy))
                 .capture_key_down(cx.listener(Self::handle_composer_key_down))
                 .on_action(cx.listener(Self::open_history))
+                .on_action(cx.listener(Self::open_workspace_search))
+                .on_action(cx.listener(Self::open_quick_open))
                 .on_action(cx.listener(Self::open_files))
                 .on_action(cx.listener(Self::open_completion))
                 .on_action(cx.listener(Self::accept_suggestion))
@@ -5200,8 +5670,28 @@ impl PaneView {
                             .flex_shrink_0()
                             .text_color(Palette::accent())
                             .font_family(font_family.clone())
-                            .child("❯"),
+                            .child(if workspace_search_active {
+                                "⌕"
+                            } else {
+                                "❯"
+                            }),
                     )
+                    .when(workspace_search_active, |this| {
+                        this.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_shrink_0()
+                                .mr_2()
+                                .px_2()
+                                .py(px(2.0))
+                                .rounded_md()
+                                .bg(Palette::accent_soft())
+                                .text_size(px(9.5))
+                                .text_color(Palette::accent())
+                                .child(workspace_search_label),
+                        )
+                    })
                     .child(
                         div()
                             .relative()
@@ -5394,6 +5884,7 @@ impl PaneView {
         let configured_row_limit = self.config.ergonomics.completion.max_visible_rows;
         let (visible_row_limit, row_height) = match overlay.picker.kind {
             OverlayKind::History => (configured_row_limit.clamp(1, 4), 52.0),
+            OverlayKind::WorkspaceSearch => (configured_row_limit.clamp(1, 6), 48.0),
             OverlayKind::Completion | OverlayKind::Files => {
                 (configured_row_limit.clamp(1, 5), 42.0)
             }
@@ -5419,6 +5910,10 @@ impl PaneView {
             OverlayKind::History => "Command history",
             OverlayKind::Completion => "Completion",
             OverlayKind::Files => "Files and directories",
+            OverlayKind::WorkspaceSearch => match overlay.workspace_search_mode {
+                Some(WorkspaceSearchMode::Path) => "Quick open",
+                _ => "Workspace search",
+            },
         };
         let delete_confirmation_active = self
             .pending_history_delete
@@ -5431,6 +5926,10 @@ impl PaneView {
             "Results truncated · refine the query".to_owned()
         } else {
             match selected_position {
+                Some(position) if overlay.picker.kind == OverlayKind::WorkspaceSearch => format!(
+                    "{position}/{} · Enter opens target · navigation wraps",
+                    overlay.picker.ranked.len()
+                ),
                 Some(position) => format!(
                     "{position}/{} · Enter inserts without executing · navigation wraps",
                     overlay.picker.ranked.len()
@@ -5447,6 +5946,8 @@ impl PaneView {
             .max_h(px(360.0))
             .key_context("NexusOverlay")
             .on_action(cx.listener(Self::open_history))
+            .on_action(cx.listener(Self::open_workspace_search))
+            .on_action(cx.listener(Self::open_quick_open))
             .on_action(cx.listener(Self::picker_next))
             .on_action(cx.listener(Self::picker_previous))
             .on_action(cx.listener(Self::picker_previous_page))
@@ -5484,22 +5985,32 @@ impl PaneView {
                                     on_off(overlay.cwd_filter),
                                     on_off(overlay.repository_filter)
                                 ),
+                                OverlayKind::WorkspaceSearch => {
+                                    "Live local search · Enter opens · Esc restores shell draft"
+                                        .to_owned()
+                                }
                                 _ => "↑↓ navigate · Esc restore draft".to_owned(),
                             }),
                     ),
             )
-            .when(overlay.picker.kind != OverlayKind::History, |this| {
-                this.child(
-                    div()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(Palette::border())
-                        .bg(Palette::background())
-                        .px_2()
-                        .py_1()
-                        .child(Input::new(&self.overlay_query).appearance(false)),
-                )
-            })
+            .when(
+                !matches!(
+                    overlay.picker.kind,
+                    OverlayKind::History | OverlayKind::WorkspaceSearch
+                ),
+                |this| {
+                    this.child(
+                        div()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(Palette::border())
+                            .bg(Palette::background())
+                            .px_2()
+                            .py_1()
+                            .child(Input::new(&self.overlay_query).appearance(false)),
+                    )
+                },
+            )
             .child(
                 div()
                     .flex()
@@ -6569,6 +7080,32 @@ fn file_item(candidate: FileCandidate, replacement: ByteRange, token_raw: &str) 
             replacement,
             token_raw: token_raw.to_owned(),
         },
+    }
+}
+
+fn workspace_search_item(found: WorkspaceSearchMatch) -> OverlayItem {
+    let location = match (found.line, found.column) {
+        (Some(line), Some(column)) => format!("{line}:{column}"),
+        (Some(line), None) => line.to_string(),
+        _ => "path".to_owned(),
+    };
+    let source = match found.source {
+        nexus_workspace_search::SearchResultSource::PathWalk => "path",
+        nexus_workspace_search::SearchResultSource::Ripgrep => "rg",
+        nexus_workspace_search::SearchResultSource::RustFallback => "scan",
+    };
+    let preview = found.preview.trim().to_owned();
+    OverlayItem {
+        id: found.stable_key(),
+        primary: found.relative_path.display().to_string(),
+        secondary: if preview.is_empty() {
+            location.clone()
+        } else {
+            format!("{location} · {preview}")
+        },
+        badge: source.to_owned(),
+        badge_tone: OverlayBadgeTone::Neutral,
+        payload: OverlayPayload::WorkspaceSearch(found),
     }
 }
 
