@@ -45,8 +45,8 @@ use nexus_intelligence::{
     GitRequest, OutputTargetCandidate, OutputTargetKind, PathDecoration, PathValidationRequest,
     PathValidationState, QuoteContext, ShellCatalog as IntelligenceShellCatalog, ShellHistoryEntry,
     ShellHistoryRequest, ShellHistorySource, SyntaxKind, TargetLocation, analyze_shell,
-    exact_uri_target, extract_output_targets, open_local_target as open_target_local, quoter_for,
-    token_at_cursor,
+    exact_uri_target, extract_output_targets, open_local_target as open_target_local,
+    open_local_target_checked, quoter_for, token_at_cursor,
 };
 use nexus_picker::{OverlayKind, PickerItem, PickerState};
 use nexus_project_workspace::{
@@ -333,6 +333,7 @@ pub struct PaneView {
     restored_blocks: Vec<BlockRecord>,
     workspace_search_draft: String,
     workspace_search_cancellation: Option<CancellationToken>,
+    target_open_generation: u64,
     last_git_cwd: Option<PathBuf>,
     last_git_refresh_at: Option<Instant>,
     git_request_pending: bool,
@@ -349,6 +350,7 @@ pub struct PaneView {
     git_review_render_rows: Arc<[GitReviewRenderRow]>,
     last_catalog_generation: u64,
     last_git_completed_block: Option<BlockId>,
+    tab_active: bool,
     unread_output: bool,
     focused_block: Option<BlockId>,
     timeline_scroll: ScrollHandle,
@@ -651,6 +653,7 @@ impl PaneView {
             restored_blocks: Vec::new(),
             workspace_search_draft: String::new(),
             workspace_search_cancellation: None,
+            target_open_generation: 0,
             last_git_cwd: None,
             last_git_refresh_at: None,
             git_request_pending: false,
@@ -667,6 +670,7 @@ impl PaneView {
             git_review_render_rows: Arc::from(Vec::<GitReviewRenderRow>::new()),
             last_catalog_generation: 0,
             last_git_completed_block: None,
+            tab_active: true,
             unread_output: false,
             focused_block: None,
             timeline_scroll: ScrollHandle::new(),
@@ -1024,7 +1028,8 @@ impl PaneView {
             while let Ok(snapshot) = snapshots.recv_async().await {
                 if this
                     .update_in(cx, |this, window, cx| {
-                        let old_generation = this.snapshot.generation;
+                        let old_activity_revision =
+                            snapshot_activity_revision(&this.snapshot);
                         let old_mode = this.effective_mode();
                         let old_foreground_input_active =
                             this.foreground_input_active_for_mode(old_mode);
@@ -1126,9 +1131,9 @@ impl PaneView {
                         if mode_changed || foreground_owner_changed {
                             this.route_focus(new_mode, window, cx);
                         }
-                        if this.snapshot.generation > old_generation
-                            && !matches!(new_mode, InteractionMode::NativePrompt)
-                        {
+                        let new_activity_revision =
+                            snapshot_activity_revision(&this.snapshot);
+                        if new_activity_revision != old_activity_revision && !this.tab_active {
                             this.unread_output = true;
                         }
                         cx.notify();
@@ -1449,6 +1454,8 @@ impl PaneView {
         let mut hasher = DefaultHasher::new();
         self.effective_cwd().hash(&mut hasher);
         self.snapshot.title.hash(&mut hasher);
+        std::mem::discriminant(&self.snapshot.status).hash(&mut hasher);
+        self.unread_output.hash(&mut hasher);
         for block in self.snapshot.blocks.iter().rev().take(500) {
             block.id.hash(&mut hasher);
             block.command.hash(&mut hasher);
@@ -1655,8 +1662,20 @@ impl PaneView {
     }
 
     pub fn focus_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tab_active = true;
         self.unread_output = false;
         self.route_focus(self.effective_mode(), window, cx);
+    }
+
+    pub fn set_tab_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.tab_active == active && (!active || !self.unread_output) {
+            return;
+        }
+        self.tab_active = active;
+        if active {
+            self.unread_output = false;
+        }
+        cx.notify();
     }
 
     /// Clear the transient whole-block focus highlight when the user moves on to
@@ -3527,6 +3546,7 @@ impl PaneView {
     fn close_overlay(&mut self, restore: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(overlay) = self.overlay.take() {
             if overlay.picker.kind == OverlayKind::WorkspaceSearch {
+                self.target_open_generation = self.target_open_generation.saturating_add(1);
                 self.workspace_search_draft = self.composer.read(cx).value().to_string();
                 if let Some(token) = self.workspace_search_cancellation.take() {
                     token.cancel();
@@ -3596,16 +3616,22 @@ impl PaneView {
     }
 
     fn accept_picker(&mut self, _: &PickerAccept, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(mut overlay) = self.overlay.take() else {
+        let Some(item) = self
+            .overlay
+            .as_ref()
+            .and_then(|overlay| overlay.picker.selected().cloned())
+        else {
             return;
         };
-        let Some(item) = overlay.picker.selected().cloned() else {
-            self.overlay = Some(overlay);
-            return;
-        };
-        let original = overlay.picker.original_draft.clone();
+
         if let OverlayPayload::WorkspaceSearch(found) = item.payload.clone() {
-            self.workspace_search_draft = self.composer.read(cx).value().to_string();
+            let Some(overlay) = self.overlay.as_mut() else {
+                return;
+            };
+            if overlay.picker.loading {
+                return;
+            }
+            overlay.picker.loading = true;
             if let Some(token) = self.workspace_search_cancellation.take() {
                 token.cancel();
             }
@@ -3616,31 +3642,67 @@ impl PaneView {
                 .or_else(|| self.controller.git_context.repository_root.clone())
                 .unwrap_or_else(|| self.effective_cwd().to_path_buf());
             let target = root.join(&found.relative_path);
-            self.status_message = match open_target_local(
-                &target,
-                TargetLocation {
-                    line: found.line,
-                    column: found.column,
-                },
-            ) {
-                Ok(()) => Some(format!("Opened {}", found.relative_path.display())),
-                Err(error) => Some(error),
+            let location = TargetLocation {
+                line: found.line,
+                column: found.column,
             };
-            self.controller.cancel_all();
-            self.programmatic_history_change = true;
-            self.composer.update(cx, |input, cx| {
-                set_input_value(input, &original, window, cx);
-                input.focus(window, cx);
+            let relative_path = found.relative_path.clone();
+            self.target_open_generation = self.target_open_generation.saturating_add(1);
+            let generation = self.target_open_generation;
+            let (sender, receiver) = flume::bounded(1);
+            let spawn = std::thread::Builder::new()
+                .name("nexus-open-search-target".to_owned())
+                .spawn(move || {
+                    let _ = sender.send(open_local_target_checked(&target, location));
+                });
+            if let Err(error) = spawn {
+                if let Some(overlay) = self.overlay.as_mut() {
+                    overlay.picker.loading = false;
+                }
+                self.status_message = Some(format!("Could not start target opener: {error}"));
+                cx.notify();
+                return;
+            }
+            let task = cx.spawn_in(window, async move |this, cx| {
+                let result = receiver.recv_async().await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if generation != this.target_open_generation {
+                        return;
+                    }
+                    match result {
+                        Ok(Ok(())) => {
+                            this.status_message =
+                                Some(format!("Opened {}", relative_path.display()));
+                            this.close_overlay(true, window, cx);
+                            this.update_editor_snapshot(window, cx);
+                        }
+                        Ok(Err(error)) => {
+                            if let Some(overlay) = this.overlay.as_mut() {
+                                overlay.picker.loading = false;
+                            }
+                            this.status_message = Some(error);
+                            cx.notify();
+                        }
+                        Err(_) => {
+                            if let Some(overlay) = this.overlay.as_mut() {
+                                overlay.picker.loading = false;
+                            }
+                            this.status_message =
+                                Some("Target opener stopped unexpectedly".to_owned());
+                            cx.notify();
+                        }
+                    }
+                });
             });
-            self.last_editor_text = original;
-            self.controller.transition(ErgonomicsMode::from_interaction(
-                self.effective_mode(),
-                !self.composer.read(cx).value().is_empty(),
-            ));
-            self.update_editor_snapshot(window, cx);
+            self._tasks.push(task);
             cx.notify();
             return;
         }
+
+        let Some(mut overlay) = self.overlay.take() else {
+            return;
+        };
+        let original = overlay.picker.original_draft.clone();
         let replacement = match item.payload {
             OverlayPayload::History(entry) => Some(history_draft_command(&entry.command)),
             OverlayPayload::ShellHistory(entry) => Some(history_draft_command(&entry.command)),
@@ -5468,12 +5530,15 @@ impl PaneView {
         // The history/completion overlay intentionally keeps focus in the composer.
         // Route its navigation explicitly before InputState can consume the arrows.
         if self.overlay.is_some() && plain {
-            let empty_workspace_search = self
+            let empty_workspace_search_or_cursor_at_start = self
                 .overlay
                 .as_ref()
                 .is_some_and(|overlay| overlay.picker.kind == OverlayKind::WorkspaceSearch)
-                && self.composer.read(cx).value().is_empty();
-            if empty_workspace_search && is_backspace_key(key) {
+                && {
+                    let input = self.composer.read(cx);
+                    input.value().is_empty() || input_cursor_byte(&input) == 0
+                };
+            if empty_workspace_search_or_cursor_at_start && is_backspace_key(key) {
                 cx.stop_propagation();
                 self.close_overlay(true, window, cx);
                 return;
@@ -7841,6 +7906,27 @@ fn remove_inserted_newline_before_cursor(value: &str, cursor: Position) -> Strin
     repaired
 }
 
+fn snapshot_activity_revision(snapshot: &ProjectionSnapshot) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    snapshot.active_block.hash(&mut hasher);
+    snapshot.blocks.len().hash(&mut hasher);
+    snapshot.startup_lines.len().hash(&mut hasher);
+    snapshot
+        .startup_lines
+        .iter()
+        .flat_map(|line| line.runs.iter())
+        .map(|run| run.text.len())
+        .sum::<usize>()
+        .hash(&mut hasher);
+    for block in snapshot.blocks.iter().rev().take(8) {
+        block.id.hash(&mut hasher);
+        std::mem::discriminant(&block.status).hash(&mut hasher);
+        block.output.len().hash(&mut hasher);
+        block.exit_code.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 fn input_cursor_byte(input: &InputState) -> usize {
     let value = input.value();
     let position = input.cursor_position();
@@ -8354,7 +8440,9 @@ fn is_escape_key(key: &str) -> bool {
 }
 
 fn is_backspace_key(key: &str) -> bool {
-    key.eq_ignore_ascii_case("backspace") || key.eq_ignore_ascii_case("delete")
+    key.eq_ignore_ascii_case("backspace")
+        || key.eq_ignore_ascii_case("delete")
+        || key.eq_ignore_ascii_case("deletebackward")
 }
 
 fn composer_vertical_route(key: &str, line: usize, last_line: usize) -> ComposerVerticalRoute {
@@ -8678,13 +8766,14 @@ mod tests {
         inline_suggestion_is_safe, ipv4_segments, is_down_key, is_enter_key, is_escape_key,
         is_ipv4_address, is_right_key, is_tab_key, is_up_key, normalize_foreground_paste,
         remove_inserted_newline_before_cursor, running_command_status,
-        selected_timeline_block_ids_for, stabilized_bootstrap_phase, timeline_selection_range_for,
-        transcript_line_selection_range,
+        selected_timeline_block_ids_for, snapshot_activity_revision, stabilized_bootstrap_phase,
+        timeline_selection_range_for, transcript_line_selection_range,
     };
     use gpui::Keystroke;
     use gpui_component::input::Position;
     use nexus_domain::{
-        BlockId, BlockStatus, ByteRange, InteractionMode, PaneKind, SessionStatus, TerminalModes,
+        BlockId, BlockStatus, ByteRange, InteractionMode, PaneId, PaneKind, ProjectionSnapshot,
+        SessionStatus, TerminalModes,
     };
     use nexus_ergonomics::{CompletionSource, Suggestion};
     use nexus_git_review::{DiffHunk, DiffLine, DiffLineKind, GitFileDiff, GitFileStatus};
@@ -8747,6 +8836,17 @@ mod tests {
             running_command_status(3),
             "Command is running… Press Ctrl+C to stop (3s)"
         );
+    }
+
+    #[test]
+    fn unread_activity_revision_ignores_repaint_generation_but_tracks_meaningful_activity() {
+        let mut snapshot = ProjectionSnapshot::empty(PaneId::new());
+        let baseline = snapshot_activity_revision(&snapshot);
+        snapshot.generation = 42;
+        assert_eq!(snapshot_activity_revision(&snapshot), baseline);
+
+        snapshot.active_block = Some(BlockId::new());
+        assert_ne!(snapshot_activity_revision(&snapshot), baseline);
     }
 
     #[test]

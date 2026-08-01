@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.29 — fixed title controls, actionable search and truthful SSH presence (2026-08-01)
+
+- Reserved the complete fixed-control footprint in the title bar so a long scrollable tab strip can no longer displace fullscreen, mascot, side-panel or profile/settings controls.
+- Changed tab activity to a selected-state-aware contract: output marks a tab unread only while it is inactive, the active tab clears the marker, and the blue dot is never rendered on the selected tab.
+- Made Workspace Search and Quick Open target activation asynchronous and checked. The picker remains open with its selected result on immediate launcher failure, and closes only after the system/editor opener accepts the request.
+- Added empty-or-left-edge Backspace escape from Search/Quick Open while retaining the separate search draft and restoring the exact Shell draft.
+- Separated OpenSSH ControlMaster availability from live terminal-channel presence. Host cards now show connected only for a live SSH pane, session ended after `exit`, archived for dormant tabs and ready for a reusable master without a live shell.
+- Added explicit Open/New SSH actions, retained Files/Disconnect for a ready managed connection and made host-card activation prefer an existing tab before creating a session.
+- Refreshed the visible SFTP directory after completed uploads and successful Remote Edit save-back.
+- Added typed, allocation-light IP highlighting to structured SSH host addresses without scanning terminal output or running regex during paint.
+- Moved SSH folder/search/import and Workspace search/refresh actions into compact top-right icon groups, centered full-width add cards and exposed the existing safe local Workspace forget pipeline.
+- Slowed the reviewable idle mascot breathing asset to the established animation budget.
+
 ## 0.3.28 — durable tabs, actionable search and remote workflow repair (2026-08-01)
 
 - Made Workspace Search and Quick Open rows open files/directories on click or Enter through one platform-aware target adapter, including source-location handoff to common macOS editors.

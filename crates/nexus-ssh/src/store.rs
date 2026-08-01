@@ -20,6 +20,15 @@ const WORKSPACE_SCHEMA_VERSION: u32 = 1;
 const MANIFEST_NAME: &str = "nexus.workspace.toml";
 const DEFAULT_WORKSPACE_NAME: &str = "Nexus SSH Hosts";
 
+pub fn default_infrastructure_workspace_root() -> anyhow::Result<PathBuf> {
+    let dirs = ProjectDirs::from("dev", "nexus", "NexusTerminal")
+        .ok_or_else(|| anyhow::anyhow!("unable to determine Nexus data directory"))?;
+    let data_directory = dirs.data_local_dir();
+    Ok(std::env::var_os("NEXUS_INFRA_WORKSPACE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_directory.join("infrastructure").join("default")))
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct InfrastructureManifest {
     schema_version: u32,
@@ -165,9 +174,7 @@ impl HostStore {
             .ok_or_else(|| anyhow::anyhow!("unable to determine Nexus data directory"))?;
         let data_directory = dirs.data_local_dir();
         fs::create_dir_all(data_directory)?;
-        let workspace_root = std::env::var_os("NEXUS_INFRA_WORKSPACE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| data_directory.join("infrastructure").join("default"));
+        let workspace_root = default_infrastructure_workspace_root()?;
         let runtime_path = data_directory.join("ssh-runtime.sqlite3");
         let legacy_path = data_directory.join("ssh.sqlite3");
         Self::open_paths(workspace_root, runtime_path, Some(legacy_path))

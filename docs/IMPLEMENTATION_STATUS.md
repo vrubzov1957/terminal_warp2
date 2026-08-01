@@ -200,3 +200,13 @@ The current candidate persists open local, Project Workspace and SSH tab topolog
 Workspace Search and Quick Open targets now open through a shared platform-aware local target service and empty Backspace returns to the preserved Shell draft. Remote Edit monitors editor atomic-save patterns and uploads through SFTP after remote-conflict validation. The active SFTP browser accepts bounded Finder drops across its full card, while the OpenSSH broker publishes periodic live Offline events. SSH and Project Workspace inventory views use compact full-width cards and the AI side panel is reduced to chat/preset/context controls; provider, key and optional custom system prompt are configured in Settings.
 
 Cargo formatting/check/Clippy/tests and all live macOS GPUI, editor, OpenSSH/SFTP, Finder drag-and-drop and Keychain checks remain mandatory release gates.
+
+## Iteration 29 title-bar, search activation and SSH-presence correction
+
+The current candidate reserves the complete non-tab title-bar footprint, so a large scrollable tab set cannot displace fullscreen, mascot, side-panel or profile/settings controls. Tab activity is now selected-state aware: only meaningful block/startup activity produced while a tab is inactive creates an unread marker, and activation clears it.
+
+Workspace Search and Quick Open retain selection while a bounded worker checks the editor/platform launcher. The overlay closes only after acknowledged success; an immediate launcher failure leaves results and selection intact. Empty or left-edge Backspace returns to the preserved Shell draft.
+
+SSH inventory status now combines managed OpenSSH-master state with actual pane lifecycle. A host is green/connected only while a live SSH terminal exists; an exited channel becomes session ended even when the reusable master remains ready. Existing tabs can be opened, additional channels can be created explicitly, and completed uploads or Remote Edit writes refresh the matching SFTP directory. Structured IP hosts receive pastel-teal address emphasis without regex scanning or terminal-renderer work. Compact icon toolbars and the existing registry-only Project Workspace forget pipeline complete the sidebar pass.
+
+Cargo formatting/check/Clippy/tests and live GPUI/AppKit/OpenSSH/SFTP/Finder validation remain release gates because the assembly environment does not provide the Rust 1.97.1 toolchain or macOS runtime.

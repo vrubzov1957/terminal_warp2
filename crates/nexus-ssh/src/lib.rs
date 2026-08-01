@@ -16,3 +16,4 @@ pub use model::{
     TransferDirection, TransferId, TransferSnapshot, TransferState, local_file_name,
 };
 pub use service::{SshService, TransferRequest, session_command};
+pub use store::default_infrastructure_workspace_root;

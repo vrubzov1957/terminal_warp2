@@ -26,7 +26,7 @@ use nexus_session::{IntegrationInstaller, IntegrationPlan};
 use nexus_ssh::{
     AuthPrompt, AuthPromptKind, ConnectionStatus, RemoteEditState, RemotePath, SshEvent, SshHost,
     SshHostDraft, SshHostId, TransferDirection, TransferId, TransferRequest, TransferSnapshot,
-    TransferState, session_command,
+    TransferState, default_infrastructure_workspace_root, session_command,
 };
 use std::{
     collections::{HashMap, VecDeque, hash_map::DefaultHasher},
@@ -40,6 +40,31 @@ use std::{
 enum WorkspaceScreen {
     Terminal,
     Settings,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum SshSessionOpenIntent {
+    #[default]
+    ReuseArchived,
+    New,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct SshTabPresence {
+    preferred_index: Option<usize>,
+    live_count: usize,
+    ended_count: usize,
+    dormant_count: usize,
+}
+
+impl SshTabPresence {
+    const fn has_tab(self) -> bool {
+        self.preferred_index.is_some()
+    }
+
+    const fn has_live_session(self) -> bool {
+        self.live_count > 0
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -572,6 +597,7 @@ impl WorkspaceView {
             });
             view._tasks.push(host_task);
         }
+        view.sync_tab_activity(cx);
         view.ensure_mascot_clock(window, cx);
         view.ensure_topology_clock(window, cx);
         view
@@ -636,6 +662,11 @@ impl WorkspaceView {
                         return true;
                     }
                     this.last_topology_signature = signature;
+                    // Pane status/unread state belongs to child entities.  The top bar and
+                    // SSH presence cards are rendered by the workspace, so notify the parent
+                    // whenever their persisted signature changes.  This keeps exited SSH
+                    // channels and background activity indicators current without a hot poll.
+                    cx.notify();
                     let state = this.persisted_workspace_state(cx);
                     let store = this.services.session_topology.clone();
                     let _ = std::thread::Builder::new()
@@ -1278,6 +1309,79 @@ impl WorkspaceView {
         self.request_project_workspace(expanded, create_if_missing, create_name, window, cx);
     }
 
+    fn forget_project_workspace(
+        &mut self,
+        workspace_id: ProjectWorkspaceId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.project_workspace_loading {
+            return;
+        }
+        if self
+            .tabs
+            .iter()
+            .any(|tab| tab.project_workspace_id == Some(workspace_id))
+        {
+            self.project_workspace_notice = Some(
+                "Close the open workspace tab before forgetting its local registry entry."
+                    .to_owned(),
+            );
+            cx.notify();
+            return;
+        }
+        self.project_workspace_loading = true;
+        self.project_workspace_notice =
+            Some("Removing workspace from this device’s recent list…".to_owned());
+        let service = self.services.project_workspaces.clone();
+        let (sender, receiver) = flume::bounded(1);
+        let spawn = std::thread::Builder::new()
+            .name("nexus-project-workspace-forget".to_owned())
+            .spawn(move || {
+                let _ = sender.send(
+                    service
+                        .forget(workspace_id)
+                        .map_err(|error| error.to_string()),
+                );
+            });
+        if let Err(error) = spawn {
+            self.project_workspace_loading = false;
+            self.project_workspace_notice = Some(format!(
+                "Could not start workspace registry update: {error}"
+            ));
+            cx.notify();
+            return;
+        }
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let result = receiver.recv_async().await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.project_workspace_loading = false;
+                match result {
+                    Ok(Ok(true)) => {
+                        this.project_workspace_notice = Some(
+                            "Workspace was forgotten locally; its .nexus/workspace.toml file was not changed."
+                                .to_owned(),
+                        );
+                        this.refresh_project_workspaces(window, cx);
+                    }
+                    Ok(Ok(false)) => {
+                        this.project_workspace_notice =
+                            Some("Workspace was already absent from the local registry.".to_owned());
+                    }
+                    Ok(Err(error)) => this.project_workspace_notice = Some(error),
+                    Err(_) => {
+                        this.project_workspace_notice = Some(
+                            "Workspace registry update stopped unexpectedly".to_owned(),
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self._tasks.push(task);
+        cx.notify();
+    }
+
     fn open_project_workspace_config(&mut self, config_path: PathBuf, cx: &mut Context<Self>) {
         match open_local_target(&config_path, TargetLocation::default()) {
             Ok(()) => {
@@ -1508,12 +1612,14 @@ impl WorkspaceView {
         &mut self,
         host_id: SshHostId,
         spec: nexus_ssh::SshTerminalSpec,
+        intent: SshSessionOpenIntent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let ssh_title = ssh_host_tab_title(&spec.host);
         let command = session_command(&spec);
-        if self.pending_persisted_activation.is_none()
+        if intent == SshSessionOpenIntent::ReuseArchived
+            && self.pending_persisted_activation.is_none()
             && let Some((index, state)) = self.tabs.iter().enumerate().find_map(|(index, tab)| {
                 let state = tab.dormant.as_ref()?;
                 matches!(
@@ -1526,17 +1632,24 @@ impl WorkspaceView {
         {
             self.pending_persisted_activation = Some(PendingPersistedActivation { index, state });
         }
-        let persisted = self
-            .pending_persisted_activation
-            .as_ref()
-            .is_some_and(|pending| {
-                matches!(&pending.state.pane_kind, PersistedPaneKind::Ssh { host_id: archived } if archived == &host_id.to_string())
-            })
+        let pending_matches_host = intent == SshSessionOpenIntent::ReuseArchived
+            && self
+                .pending_persisted_activation
+                .as_ref()
+                .is_some_and(|pending| {
+                    matches!(
+                        &pending.state.pane_kind,
+                        PersistedPaneKind::Ssh { host_id: archived }
+                            if archived == &host_id.to_string()
+                    )
+                });
+        let persisted = pending_matches_host
             .then(|| self.pending_persisted_activation.take())
             .flatten();
-        let has_matching_restore = self.pending_reopen.as_ref().is_some_and(|closed| {
-            matches!(&closed.kind, ClosedTabKind::Ssh { host_id: archived } if *archived == host_id)
-        });
+        let has_matching_restore = intent == SshSessionOpenIntent::ReuseArchived
+            && self.pending_reopen.as_ref().is_some_and(|closed| {
+                matches!(&closed.kind, ClosedTabKind::Ssh { host_id: archived } if *archived == host_id)
+            });
         let restored = has_matching_restore
             .then(|| self.pending_reopen.take())
             .flatten();
@@ -1796,6 +1909,85 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.connect_ssh_host_with_intent(host_id, SshSessionOpenIntent::ReuseArchived, window, cx);
+    }
+
+    fn ssh_tab_presence(&self, host_id: SshHostId, cx: &gpui::App) -> SshTabPresence {
+        let mut presence = SshTabPresence::default();
+        let mut first_any = None;
+        let mut first_live = None;
+        let mut active_match = None;
+        for (index, tab) in self.tabs.iter().enumerate() {
+            if tab.ssh_host_id != Some(host_id) {
+                continue;
+            }
+            first_any.get_or_insert(index);
+            if index == self.active_tab {
+                active_match = Some(index);
+            }
+            let pane = tab.pane.read(cx);
+            if pane.is_dormant() {
+                presence.dormant_count += 1;
+                continue;
+            }
+            match pane.status() {
+                SessionStatus::Starting | SessionStatus::Ready => {
+                    presence.live_count += 1;
+                    first_live.get_or_insert(index);
+                }
+                SessionStatus::Exited | SessionStatus::Disconnected | SessionStatus::Failed => {
+                    presence.ended_count += 1;
+                }
+            }
+        }
+        presence.preferred_index = first_live.or(active_match).or(first_any);
+        presence
+    }
+
+    fn open_existing_ssh_tab(
+        &mut self,
+        host_id: SshHostId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(index) = self.ssh_tab_presence(host_id, cx).preferred_index else {
+            return false;
+        };
+        self.active_tab = index;
+        self.screen = WorkspaceScreen::Terminal;
+        self.menu_open = false;
+        self.tab_menu = None;
+        self.tab_scroll.scroll_to_item(index);
+        if self
+            .tabs
+            .get(index)
+            .is_some_and(|tab| tab.pane.read(cx).is_dormant())
+        {
+            self.activate_persisted_tab(index, window, cx);
+        } else {
+            self.focus_active(window, cx);
+            self.reconnect_active_ssh_if_needed(window, cx);
+        }
+        cx.notify();
+        true
+    }
+
+    fn connect_new_ssh_session(
+        &mut self,
+        host_id: SshHostId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.connect_ssh_host_with_intent(host_id, SshSessionOpenIntent::New, window, cx);
+    }
+
+    fn connect_ssh_host_with_intent(
+        &mut self,
+        host_id: SshHostId,
+        intent: SshSessionOpenIntent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.ssh_connecting.is_some() {
             return;
         }
@@ -1820,7 +2012,7 @@ impl WorkspaceView {
         let task = cx.spawn_in(window, async move |this, cx| {
             let result = receiver.recv_async().await;
             let _ = this.update_in(cx, |this, window, cx| match result {
-                Ok(Ok(spec)) => this.create_ssh_tab(host_id, spec, window, cx),
+                Ok(Ok(spec)) => this.create_ssh_tab(host_id, spec, intent, window, cx),
                 Ok(Err(error)) => {
                     let detail = error.to_string();
                     this.ssh_connecting = None;
@@ -2009,6 +2201,17 @@ impl WorkspaceView {
         self._tasks.push(task);
     }
 
+    fn open_ssh_configuration_folder(&mut self, cx: &mut Context<Self>) {
+        self.settings_notice = Some(match default_infrastructure_workspace_root() {
+            Ok(path) => match open_local_target(&path, TargetLocation::default()) {
+                Ok(()) => format!("Opened SSH configuration folder: {}", path.display()),
+                Err(error) => error,
+            },
+            Err(error) => format!("Could not resolve SSH configuration folder: {error}"),
+        });
+        cx.notify();
+    }
+
     fn answer_ssh_prompt(&mut self, accepted: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(prompt) = self.ssh_auth_prompt.take() else {
             return;
@@ -2170,6 +2373,13 @@ impl WorkspaceView {
             return;
         };
         self.load_remote_path(host_id, path, window, cx);
+    }
+
+    fn remote_browser_contains(&self, host_id: SshHostId, remote_path: &RemotePath) -> bool {
+        self.remote_browser_host == Some(host_id)
+            && remote_path
+                .parent()
+                .is_some_and(|parent| self.remote_browser_path.as_ref() == Some(&parent))
     }
 
     fn download_remote_file(
@@ -2430,6 +2640,9 @@ impl WorkspaceView {
                 // observers, but must not bypass stale-response protection in this view.
             }
             SshEvent::TransferUpdated(snapshot) => {
+                let refresh_remote_directory = snapshot.direction == TransferDirection::Upload
+                    && snapshot.state == TransferState::Completed
+                    && self.remote_browser_contains(snapshot.host_id, &snapshot.remote_path);
                 if matches!(snapshot.state, TransferState::Completed) {
                     self.settings_notice = Some(format!(
                         "{} completed: {}",
@@ -2438,6 +2651,9 @@ impl WorkspaceView {
                     ));
                 }
                 self.transfers.insert(snapshot.id, snapshot);
+                if refresh_remote_directory {
+                    self.refresh_remote_browser(window, cx);
+                }
             }
             SshEvent::RemoteEditUpdated(snapshot) => match snapshot.state {
                 RemoteEditState::Ready => {
@@ -2455,10 +2671,15 @@ impl WorkspaceView {
                     }
                 }
                 RemoteEditState::Saved => {
+                    let refresh_remote_directory =
+                        self.remote_browser_contains(snapshot.host_id, &snapshot.remote_path);
                     self.settings_notice = Some(format!(
                         "Remote edit saved: {}",
                         snapshot.remote_path.as_str()
                     ));
+                    if refresh_remote_directory {
+                        self.refresh_remote_browser(window, cx);
+                    }
                 }
                 RemoteEditState::Conflict | RemoteEditState::Failed => {
                     self.settings_notice = snapshot.error.or_else(|| {
@@ -2548,6 +2769,7 @@ impl WorkspaceView {
         }
         tab.pane.update(cx, |pane, _| pane.terminate_session());
         self.active_tab = self.active_tab.min(self.tabs.len().saturating_sub(1));
+        self.sync_tab_activity(cx);
         self.close_confirmation = None;
         cx.notify();
     }
@@ -2705,15 +2927,25 @@ impl WorkspaceView {
     }
 
     fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_tab_activity(cx);
         if let Some(tab) = self.tabs.get(self.active_tab) {
             tab.pane
                 .update(cx, |pane, cx| pane.focus_prompt(window, cx));
         }
     }
 
+    fn sync_tab_activity(&mut self, cx: &mut Context<Self>) {
+        for (index, tab) in self.tabs.iter().enumerate() {
+            let active = self.screen == WorkspaceScreen::Terminal && index == self.active_tab;
+            tab.pane
+                .update(cx, |pane, cx| pane.set_tab_active(active, cx));
+        }
+    }
+
     fn open_settings(&mut self, cx: &mut Context<Self>) {
         self.screen = WorkspaceScreen::Settings;
         self.menu_open = false;
+        self.sync_tab_activity(cx);
         cx.notify();
     }
 
@@ -3467,28 +3699,41 @@ impl WorkspaceView {
                         })
                         .child(
                             div()
-                                .id("toggle-ssh-search")
                                 .ml_auto()
-                                .cursor_pointer()
-                                .rounded_md()
-                                .px_2()
-                                .py_1()
-                                .text_color(if self.ssh_search_open {
-                                    Palette::accent()
-                                } else {
-                                    Palette::muted()
-                                })
-                                .hover(|this| this.bg(Palette::surface_raised()))
-                                .child("⌕")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.ssh_search_open = !this.ssh_search_open;
-                                    if this.ssh_search_open {
-                                        this.ssh_filter.update(cx, |input, cx| input.focus(window, cx));
-                                    } else {
-                                        clear_input(&this.ssh_filter, window, cx);
-                                    }
-                                    cx.notify();
-                                })),
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(side_panel_icon_button(
+                                    "open-ssh-config-folder",
+                                    "▱",
+                                    false,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.open_ssh_configuration_folder(cx);
+                                    }),
+                                ))
+                                .child(side_panel_icon_button(
+                                    "toggle-ssh-search",
+                                    "⌕",
+                                    self.ssh_search_open,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.ssh_search_open = !this.ssh_search_open;
+                                        if this.ssh_search_open {
+                                            this.ssh_filter
+                                                .update(cx, |input, cx| input.focus(window, cx));
+                                        } else {
+                                            clear_input(&this.ssh_filter, window, cx);
+                                        }
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(side_panel_icon_button(
+                                    "import-ssh-config",
+                                    "⇧",
+                                    false,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.import_ssh_config(window, cx);
+                                    }),
+                                )),
                         )
                     }),
             )
@@ -3978,12 +4223,15 @@ impl WorkspaceView {
                         this.children(hosts.into_iter().enumerate().map(|(index, host)| {
                             let host_id = host.id;
                             let edit_host = host.clone();
-                            let status = self
+                            let broker_status = self
                                 .ssh_status
                                 .get(&host_id)
                                 .copied()
                                 .unwrap_or(ConnectionStatus::Offline);
                             let connecting = self.ssh_connecting == Some(host_id);
+                            let presence = self.ssh_tab_presence(host_id, cx);
+                            let (presence_label, presence_color) =
+                                ssh_presence_status(presence, broker_status, connecting);
                             let detail = self.ssh_status_detail.get(&host_id).cloned();
                             div()
                                 .id(("ssh-host", index))
@@ -3998,7 +4246,9 @@ impl WorkspaceView {
                                 .cursor_pointer()
                                 .hover(|this| this.bg(Palette::surface_raised()))
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.connect_ssh_host(host_id, window, cx);
+                                    if !this.open_existing_ssh_tab(host_id, window, cx) {
+                                        this.connect_ssh_host(host_id, window, cx);
+                                    }
                                 }))
                                 .child(
                                     div()
@@ -4018,11 +4268,7 @@ impl WorkspaceView {
                                                         .child(host.label.clone()),
                                                 )
                                                 .child(
-                                                    div()
-                                                        .mt_1()
-                                                        .text_size(px(9.0))
-                                                        .text_color(Palette::faint())
-                                                        .child(host.display_address()),
+                                                    ssh_host_address(&host),
                                                 )
                                                 .when_some(detail, |this, detail| {
                                                     this.child(
@@ -4044,12 +4290,8 @@ impl WorkspaceView {
                                                 .child(
                                                     div()
                                                         .text_size(px(8.5))
-                                                        .text_color(status_color(status))
-                                                        .child(if connecting {
-                                                            "connecting"
-                                                        } else {
-                                                            connection_status_label(status)
-                                                        }),
+                                                        .text_color(presence_color)
+                                                        .child(presence_label),
                                                 )
                                                 .child(
                                                     div()
@@ -4073,31 +4315,71 @@ impl WorkspaceView {
                                                 ),
                                         ),
                                 )
-                                .when(status == ConnectionStatus::Connected, |this| {
-                                    this.child(
-                                        div()
-                                            .mt_2()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(sidebar_button(
-                                                ("browse-ssh-host", index),
-                                                "Files",
+                                .child(
+                                    div()
+                                        .mt_2()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_2()
+                                        .when(presence.has_tab(), |this| {
+                                            this.child(sidebar_button(
+                                                ("open-ssh-host", index),
+                                                "Open",
                                                 cx.listener(move |this, _, window, cx| {
                                                     cx.stop_propagation();
-                                                    this.browse_remote_home(host_id, window, cx);
+                                                    let _ = this.open_existing_ssh_tab(
+                                                        host_id, window, cx,
+                                                    );
                                                 }),
                                             ))
                                             .child(sidebar_button(
-                                                ("disconnect-ssh-host", index),
-                                                "Disconnect",
+                                                ("new-ssh-host-session", index),
+                                                "New",
                                                 cx.listener(move |this, _, window, cx| {
                                                     cx.stop_propagation();
-                                                    this.disconnect_ssh_host(host_id, window, cx);
+                                                    this.connect_new_ssh_session(
+                                                        host_id, window, cx,
+                                                    );
                                                 }),
-                                            )),
-                                    )
-                                })
+                                            ))
+                                        })
+                                        .when(!presence.has_tab(), |this| {
+                                            this.child(sidebar_button(
+                                                ("open-new-ssh-host", index),
+                                                "Open",
+                                                cx.listener(move |this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.connect_ssh_host(host_id, window, cx);
+                                                }),
+                                            ))
+                                        })
+                                        .when(
+                                            broker_status == ConnectionStatus::Connected,
+                                            |this| {
+                                                this.child(sidebar_button(
+                                                    ("browse-ssh-host", index),
+                                                    "Files",
+                                                    cx.listener(move |this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.browse_remote_home(
+                                                            host_id, window, cx,
+                                                        );
+                                                    }),
+                                                ))
+                                                .child(sidebar_button(
+                                                    ("disconnect-ssh-host", index),
+                                                    "Disconnect",
+                                                    cx.listener(move |this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.disconnect_ssh_host(
+                                                            host_id, window, cx,
+                                                        );
+                                                    }),
+                                                ))
+                                            },
+                                        ),
+                                )
                         }))
                     })
             )
@@ -4113,6 +4395,9 @@ impl WorkspaceView {
                         .bg(Palette::surface())
                         .px_3()
                         .py_3()
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .cursor_pointer()
                         .text_size(px(10.0))
                         .text_color(Palette::accent())
@@ -4129,13 +4414,6 @@ impl WorkspaceView {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(sidebar_button(
-                            "import-ssh-config",
-                            "Import SSH config",
-                            cx.listener(|this, _, window, cx| {
-                                this.import_ssh_config(window, cx);
-                            }),
-                        ))
                         .when(active_is_remote, |this| {
                             this.child(sidebar_button(
                                 "upload-active-ssh",
@@ -4741,17 +5019,27 @@ impl WorkspaceView {
         } else {
             0.0
         };
+        // Reserve the complete non-tab footprint.  The previous calculation was
+        // 48 px short, so a full tab strip could push the profile/settings control
+        // beyond the right edge.  Settings is counted as a tab below and therefore
+        // shares the scroll budget instead of stealing space from fixed controls.
         let fixed_width = if fullscreen {
-            300.0 + mascot_width
+            348.0 + mascot_width
         } else {
-            224.0 + mascot_width
+            272.0 + mascot_width
         };
         let available_width = pixels_max(window.viewport_size().width - px(fixed_width), px(96.0));
-        let tab_width = if self.tabs.is_empty() {
+        let visible_tab_count = self.tabs.len()
+            + if self.screen == WorkspaceScreen::Settings {
+                1
+            } else {
+                0
+            };
+        let tab_width = if visible_tab_count == 0 {
             px(0.0)
         } else {
             clamp_pixels(
-                available_width / self.tabs.len() as f32,
+                available_width / visible_tab_count as f32,
                 px(104.0),
                 px(244.0),
             )
@@ -4983,7 +5271,7 @@ impl WorkspaceView {
                                     ))
                                     .when(running, |this| this.child("◌"))
                                     .when(draft, |this| this.child("✎"))
-                                    .when(unread, |this| {
+                                    .when(unread && !selected, |this| {
                                         this.child(
                                             div()
                                                 .size(px(5.0))
@@ -6199,31 +6487,35 @@ impl WorkspaceView {
                         })
                         .child(
                             div()
-                                .id("toggle-project-workspace-search")
                                 .ml_auto()
-                                .cursor_pointer()
-                                .rounded_md()
-                                .px_2()
-                                .py_1()
-                                .text_color(if self.project_workspace_search_open {
-                                    Palette::accent()
-                                } else {
-                                    Palette::muted()
-                                })
-                                .hover(|this| this.bg(Palette::surface_raised()))
-                                .child("⌕")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.project_workspace_search_open =
-                                        !this.project_workspace_search_open;
-                                    if this.project_workspace_search_open {
-                                        this.project_workspace_filter.update(cx, |input, cx| {
-                                            input.focus(window, cx);
-                                        });
-                                    } else {
-                                        clear_input(&this.project_workspace_filter, window, cx);
-                                    }
-                                    cx.notify();
-                                })),
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(side_panel_icon_button(
+                                    "toggle-project-workspace-search",
+                                    "⌕",
+                                    self.project_workspace_search_open,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.project_workspace_search_open =
+                                            !this.project_workspace_search_open;
+                                        if this.project_workspace_search_open {
+                                            this.project_workspace_filter.update(cx, |input, cx| {
+                                                input.focus(window, cx);
+                                            });
+                                        } else {
+                                            clear_input(&this.project_workspace_filter, window, cx);
+                                        }
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(side_panel_icon_button(
+                                    "refresh-project-workspaces",
+                                    "↻",
+                                    loading,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.refresh_project_workspaces(window, cx);
+                                    }),
+                                )),
                         )
                     }),
             )
@@ -6389,7 +6681,34 @@ impl WorkspaceView {
                                                                 cx,
                                                             );
                                                         })),
-                                                ),
+                                                )
+                                                .when(!open, |this| {
+                                                    this.child(
+                                                        div()
+                                                            .id(("forget-project-workspace", index))
+                                                            .cursor_pointer()
+                                                            .rounded_md()
+                                                            .px_2()
+                                                            .py_1()
+                                                            .text_size(px(11.0))
+                                                            .text_color(Palette::faint())
+                                                            .hover(|this| {
+                                                                this.bg(Palette::surface())
+                                                                    .text_color(Palette::danger())
+                                                            })
+                                                            .child("−")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.forget_project_workspace(
+                                                                        workspace_id,
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                }),
                                         ),
                                 )
                         }))
@@ -6407,6 +6726,9 @@ impl WorkspaceView {
                         .bg(Palette::surface())
                         .px_3()
                         .py_3()
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .cursor_pointer()
                         .text_size(px(10.0))
                         .text_color(Palette::accent())
@@ -6419,18 +6741,6 @@ impl WorkspaceView {
                             });
                             cx.notify();
                         })),
-                )
-                .child(
-                    div()
-                        .mx_3()
-                        .mb_3()
-                        .child(sidebar_button(
-                            "refresh-project-workspaces",
-                            "Refresh",
-                            cx.listener(|this, _, window, cx| {
-                                this.refresh_project_workspaces(window, cx);
-                            }),
-                        )),
                 )
             })
     }
@@ -7368,6 +7678,7 @@ fn side_panel_tab(
         .on_click(listener)
 }
 
+
 fn sidebar_button(
     id: impl Into<gpui::ElementId>,
     label: &'static str,
@@ -7390,6 +7701,76 @@ fn sidebar_button(
         })
         .child(label)
         .on_click(listener)
+}
+
+fn side_panel_icon_button(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(28.0))
+        .flex_shrink_0()
+        .rounded_md()
+        .cursor_pointer()
+        .text_size(px(13.0))
+        .text_color(if active {
+            Palette::accent()
+        } else {
+            Palette::muted()
+        })
+        .hover(|this| {
+            this.bg(Palette::surface_raised())
+                .text_color(Palette::foreground())
+        })
+        .child(label)
+        .on_click(listener)
+}
+
+fn ssh_host_address(host: &SshHost) -> AnyElement {
+    let parsed_address = host.hostname.parse::<std::net::IpAddr>().ok();
+    let host_color = if parsed_address.is_some() {
+        Palette::pastel_teal()
+    } else {
+        Palette::faint()
+    };
+    let display_hostname = match parsed_address {
+        Some(std::net::IpAddr::V6(_)) => format!("[{}]", host.hostname),
+        _ => host.hostname.clone(),
+    };
+    div()
+        .mt_1()
+        .flex()
+        .items_center()
+        .min_w_0()
+        .overflow_hidden()
+        .text_size(px(9.0))
+        .when_some(host.ssh_config_alias.clone(), |this, alias| {
+            this.child(div().mr_1().text_color(Palette::muted()).child(alias))
+                .child(div().mr_1().text_color(Palette::faint()).child("·"))
+        })
+        .when(!host.username.is_empty(), |this| {
+            this.child(
+                div()
+                    .text_color(Palette::faint())
+                    .child(host.username.clone()),
+            )
+            .child(div().text_color(Palette::faint()).child("@"))
+        })
+        .child(div().text_color(host_color).child(display_hostname))
+        .when(host.port != 22, |this| {
+            this.child(
+                div()
+                    .text_color(Palette::faint())
+                    .child(format!(":{}", host.port)),
+            )
+        })
+        .into_any_element()
 }
 
 fn form_input(label: &'static str, input: &Entity<InputState>) -> impl IntoElement {
@@ -7468,6 +7849,32 @@ fn connection_status_label(status: ConnectionStatus) -> &'static str {
         ConnectionStatus::Failed => "failed",
         ConnectionStatus::Closing => "closing",
     }
+}
+
+fn ssh_presence_status(
+    presence: SshTabPresence,
+    broker_status: ConnectionStatus,
+    connecting: bool,
+) -> (&'static str, gpui::Rgba) {
+    if connecting {
+        return ("connecting", Palette::warning());
+    }
+    if broker_status != ConnectionStatus::Connected {
+        return (
+            connection_status_label(broker_status),
+            status_color(broker_status),
+        );
+    }
+    if presence.has_live_session() {
+        return ("connected", Palette::success());
+    }
+    if presence.ended_count > 0 {
+        return ("session ended", Palette::warning());
+    }
+    if presence.dormant_count > 0 {
+        return ("archived", Palette::muted());
+    }
+    ("ready", Palette::accent())
 }
 
 fn status_color(status: ConnectionStatus) -> gpui::Rgba {
@@ -7684,8 +8091,11 @@ fn format_bytes(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ellipsize_middle, format_bytes, remote_path_display, tail_tab_title};
-    use nexus_ssh::RemotePath;
+    use super::{
+        SshTabPresence, ellipsize_middle, format_bytes, remote_path_display, ssh_presence_status,
+        tail_tab_title,
+    };
+    use nexus_ssh::{ConnectionStatus, RemotePath};
 
     #[test]
     fn middle_ellipsis_preserves_both_path_ends() {
@@ -7735,5 +8145,48 @@ mod tests {
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(1_536), "1.5 KiB");
         assert_eq!(format_bytes(2 * 1024 * 1024), "2.0 MiB");
+    }
+
+    #[test]
+    fn ssh_presence_distinguishes_live_session_from_reusable_master() {
+        let (live, _) = ssh_presence_status(
+            SshTabPresence {
+                preferred_index: Some(0),
+                live_count: 1,
+                ended_count: 0,
+                dormant_count: 0,
+            },
+            ConnectionStatus::Connected,
+            false,
+        );
+        let (ended, _) = ssh_presence_status(
+            SshTabPresence {
+                preferred_index: Some(0),
+                live_count: 0,
+                ended_count: 1,
+                dormant_count: 0,
+            },
+            ConnectionStatus::Connected,
+            false,
+        );
+        let (ready, _) = ssh_presence_status(
+            SshTabPresence::default(),
+            ConnectionStatus::Connected,
+            false,
+        );
+        let (offline, _) = ssh_presence_status(
+            SshTabPresence {
+                preferred_index: Some(0),
+                live_count: 1,
+                ended_count: 0,
+                dormant_count: 0,
+            },
+            ConnectionStatus::Offline,
+            false,
+        );
+        assert_eq!(live, "connected");
+        assert_eq!(ended, "session ended");
+        assert_eq!(ready, "ready");
+        assert_eq!(offline, "offline");
     }
 }
