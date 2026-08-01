@@ -145,3 +145,19 @@ RUST_LOG=${RUST_LOG:-nexus=info} cargo run -p nexus-app
 ```
 
 Manual verification must cover side-panel section switching, project create/open/edit/forget, trust/restricted opening, host field preservation, SFTP drop routing, section-switch state preservation and ordinary Finder drag-and-drop behavior.
+
+## Iteration 28 durable topology, OpenTarget and SSH workflow note
+
+The 2026-08-01 pass makes Workspace Search/Quick Open results actionable, adds empty-Backspace return to Shell, persists bounded open-tab topology with lazy process-free restoration, repairs Remote Edit upload-back for atomic editor saves, broadens Finder drops to the active remote browser, probes OpenSSH masters for live status and compacts the SSH/Workspace/AI side-panel UX. Details are in `docs/ITERATION_28_SESSION_TOPOLOGY_OPEN_TARGET_REMOTE_SYNC_SIDEBAR_2026-08-01.md`.
+
+Dependency-free validation is performed in the packaging environment. The mandatory native release gates remain:
+
+```bash
+cargo fmt --all -- --check
+cargo check --workspace --all-targets --all-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
+RUST_LOG=${RUST_LOG:-nexus=info} cargo run -p nexus-app
+```
+
+Live macOS acceptance must cover editor launch, tab persistence across a real app quit/relaunch, dormant-tab activation, Zed/VS Code atomic saves, SFTP Finder drops, network-loss/ControlMaster status timing, GPUI form focus and Keychain-backed AI settings. The packaging environment has no Rust toolchain, zsh, OpenSSH test host, SFTP server, AppKit, Finder drag-and-drop or macOS GUI runtime.

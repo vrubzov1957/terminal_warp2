@@ -21,6 +21,7 @@ nexus-context = { path = "../nexus-context" }
 nexus-mcp = { path = "../nexus-mcp" }
 nexus-workspace-search = { path = "../nexus-workspace-search" }
 nexus-policy = { path = "../nexus-policy" }
+nexus-activity = { path = "../nexus-activity" }
 anyhow.workspace = true
 gpui.workspace = true
 gpui-component.workspace = true

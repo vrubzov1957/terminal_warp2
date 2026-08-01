@@ -25,6 +25,8 @@ The workspace contains:
 - an optional fixed-width compact mascot in the top bar with TOML-authored breathing/emotion frames that projects terminal and AI activity without owning business state or shifting adjacent controls;
 - an opt-in native Rust AI Ask/Analyze foundation with OpenAI Responses, OpenAI-compatible and Anthropic adapters, streaming cancellation, OS Keychain credentials, bounded/redacted context, opt-in latest-block inclusion and no hidden shell or file writes;
 - an explicit Context Omnibox foundation with separate Shell and Workspace Search drafts, `Cmd+Shift+F` live content search, `Cmd+P` quick open, bounded `ripgrep`/`ignore` providers and no heuristic intent guessing;
+- actionable Workspace Search/Quick Open results that open files, source locations and directories through one platform-aware adapter, plus empty-Backspace return to the preserved Shell draft;
+- bounded durable open-tab topology: local, Project Workspace and SSH tabs restore with drafts and archived block history but remain process-free until explicit activation;
 - session-instance-local arrow history plus tab lineage and bounded `Cmd+Shift+T` context recreation for local, Project Workspace and SSH tabs as new processes;
 - reference-based activity and bounded Context Gateway contracts used by UI, AI, MCP and future platform plugins without exposing PTY or SQLite internals;
 - a disabled-by-default read-only MCP `2025-11-25` server over stdio plus authenticated local IPC, with granular data-class grants, Keychain capability storage and no command/file/Git/SSH mutations;
@@ -35,11 +37,12 @@ The workspace contains:
 - system-OpenSSH connection broker with reusable ControlMaster sessions, native askpass routing and host-key confirmation;
 - file-backed SSH hosts in a user-owned Infrastructure Workspace, with device-local credential bindings, external-edit refresh and non-destructive legacy migration;
 - project-owned `.nexus/workspace.toml` definitions with stable IDs, immutable spawn environments, trust/restricted opening, startup through the normal block lifecycle and workspace-scoped history;
-- a unified Workspaces/SSH side panel for project open/create/edit, file-backed host editing, SFTP browsing, transfer status and SFTP-only external file drops;
+- a unified compact Workspaces/SSH side panel with on-demand search, full-width inventory cards, inline edit controls and back/check creation flows;
+- SFTP Remote Edit upload-back hardened for atomic editor saves, full-card Finder drops into the visible remote directory, and broker-driven realtime connection status;
 - classic/enhanced remote pane metadata, bounded transfer queues and port forwarding;
 - configuration, theme tokens, accessibility roles, CI, packaging, fuzz targets and stress fixtures.
 
-The optional shell-completion sidecar remains disabled. Cloud sync, team vaults, proprietary SSH cryptography, transparent restoration of remote processes, output persistence, FTS5 workspace indexing, MCP client/mutating tools, AI file edits/command execution and autonomous agent loops, split panes, image protocols and plugin runtimes remain outside this iteration's approved scope.
+The optional shell-completion sidecar remains disabled. Cloud sync, team vaults, proprietary SSH cryptography, transparent restoration of remote processes, full raw terminal replay/output persistence, FTS5 workspace indexing, MCP client/mutating tools, AI file edits/command execution and autonomous agent loops, split panes, image protocols and plugin runtimes remain outside this iteration's approved scope.
 
 ## Platform and toolchain
 

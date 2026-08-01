@@ -295,6 +295,32 @@ impl ConnectionBroker {
         true
     }
 
+    /// Probe existing ControlMaster sockets and publish status changes without
+    /// waiting for the next user action. Network loss, server shutdown, and a
+    /// remotely terminated master therefore become visible in the host panel.
+    pub fn poll_connections(&mut self) {
+        let dead = self
+            .connections
+            .iter()
+            .filter_map(|(key, connection)| (!self.check(connection)).then(|| key.clone()))
+            .collect::<Vec<_>>();
+        for key in dead {
+            if let Some(connection) = self.connections.remove(&key) {
+                let host_id = connection.host.id;
+                let connection_id = connection.id;
+                connection.stop();
+                let _ = self.event_tx.try_send(SshEvent::ConnectionStatus {
+                    host_id,
+                    connection_id: Some(connection_id),
+                    status: ConnectionStatus::Offline,
+                    detail: Some(
+                        "OpenSSH master is no longer reachable; reconnect to continue".to_owned(),
+                    ),
+                });
+            }
+        }
+    }
+
     pub fn start_forward(&mut self, spec: ForwardSpec) -> anyhow::Result<()> {
         let connection = self
             .connection_for_host(spec.host_id)

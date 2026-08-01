@@ -44,8 +44,9 @@ use nexus_intelligence::{
     CancellationToken, FileCandidate, FileScanBatch, FileScanOptions, FileScanRequest, GitContext,
     GitRequest, OutputTargetCandidate, OutputTargetKind, PathDecoration, PathValidationRequest,
     PathValidationState, QuoteContext, ShellCatalog as IntelligenceShellCatalog, ShellHistoryEntry,
-    ShellHistoryRequest, ShellHistorySource, SyntaxKind, analyze_shell, exact_uri_target,
-    extract_output_targets, quoter_for, token_at_cursor,
+    ShellHistoryRequest, ShellHistorySource, SyntaxKind, TargetLocation, analyze_shell,
+    exact_uri_target, extract_output_targets, open_local_target as open_target_local, quoter_for,
+    token_at_cursor,
 };
 use nexus_picker::{OverlayKind, PickerItem, PickerState};
 use nexus_project_workspace::{
@@ -59,7 +60,8 @@ use nexus_workspace_search::{
     WorkspaceSearchMode, WorkspaceSearchRequest,
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::DefaultHasher},
+    hash::{Hash, Hasher},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -229,6 +231,7 @@ impl TimelineTranscript {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SessionBootstrapPhase {
+    Dormant,
     Spawning,
     Attaching,
     WaitingForPrompt,
@@ -247,6 +250,7 @@ impl SessionBootstrapPhase {
 
     const fn label(self) -> &'static str {
         match self {
+            Self::Dormant => "Archived session",
             Self::Spawning => "Starting shell",
             Self::Attaching => "Attaching terminal",
             Self::WaitingForPrompt => "Waiting for prompt",
@@ -326,6 +330,7 @@ pub struct PaneView {
     running_status_task: Option<Task<()>>,
     status_message: Option<String>,
     restored_context: Option<RestoredSessionContext>,
+    restored_blocks: Vec<BlockRecord>,
     workspace_search_draft: String,
     workspace_search_cancellation: Option<CancellationToken>,
     last_git_cwd: Option<PathBuf>,
@@ -397,7 +402,9 @@ impl PaneView {
         config: AppConfig,
         services: Arc<AppServices>,
     ) -> Self {
-        Self::new_with_command(window, cx, config, services, None, None, None, None)
+        Self::new_with_command(
+            window, cx, config, services, None, None, None, None, None, true,
+        )
     }
 
     pub fn new_ssh(
@@ -416,6 +423,8 @@ impl PaneView {
             None,
             None,
             None,
+            None,
+            true,
         )
     }
 
@@ -435,6 +444,8 @@ impl PaneView {
             Some(plan.context),
             None,
             None,
+            None,
+            true,
         )
     }
 
@@ -463,6 +474,8 @@ impl PaneView {
             None,
             Some(tab_lineage_id),
             Some(restored_context),
+            None,
+            true,
         )
     }
 
@@ -484,6 +497,8 @@ impl PaneView {
             None,
             Some(tab_lineage_id),
             Some(restored_context),
+            None,
+            true,
         )
     }
 
@@ -505,6 +520,32 @@ impl PaneView {
             Some(plan.context),
             Some(tab_lineage_id),
             Some(restored_context),
+            None,
+            true,
+        )
+    }
+
+    pub fn new_archived(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        config: AppConfig,
+        services: Arc<AppServices>,
+        snapshot: ProjectionSnapshot,
+        draft: String,
+        tab_lineage_id: TabLineageId,
+        restored_context: RestoredSessionContext,
+    ) -> Self {
+        Self::new_with_command(
+            window,
+            cx,
+            config,
+            services,
+            None,
+            None,
+            Some(tab_lineage_id),
+            Some(restored_context),
+            Some((snapshot, draft)),
+            false,
         )
     }
 
@@ -517,6 +558,8 @@ impl PaneView {
         workspace_context: Option<WorkspacePaneContext>,
         tab_lineage_id: Option<TabLineageId>,
         restored_context: Option<RestoredSessionContext>,
+        archived_state: Option<(ProjectionSnapshot, String)>,
+        spawn_session: bool,
     ) -> Self {
         if let Some(context) = workspace_context.as_ref()
             && let Some(path) = context.path_environment.clone()
@@ -529,6 +572,11 @@ impl PaneView {
         let session_start_cwd = session_command
             .as_ref()
             .map(|command| command.cwd.clone())
+            .or_else(|| {
+                archived_state
+                    .as_ref()
+                    .and_then(|(snapshot, _)| snapshot.cwd.clone())
+            })
             .or_else(|| config.shell.initial_cwd.clone())
             .or_else(|| std::env::var_os("NEXUS_INITIAL_CWD").map(PathBuf::from))
             .or_else(|| std::env::current_dir().ok())
@@ -554,8 +602,21 @@ impl PaneView {
         let workspace_bootstrap = workspace_context
             .as_ref()
             .and_then(|context| WorkspaceBootstrapRuntime::new(context.startup.clone()));
+        let archived_draft = archived_state
+            .as_ref()
+            .map(|(_, draft)| draft.clone())
+            .unwrap_or_default();
+        let initial_snapshot = archived_state
+            .as_ref()
+            .map(|(snapshot, _)| snapshot.clone())
+            .unwrap_or_else(|| ProjectionSnapshot::empty(nexus_domain::PaneId::new()));
+        let archived_block_ids = initial_snapshot
+            .blocks
+            .iter()
+            .map(|block| block.id)
+            .collect::<HashSet<_>>();
         let mut view = Self {
-            snapshot: ProjectionSnapshot::empty(nexus_domain::PaneId::new()),
+            snapshot: initial_snapshot,
             session_id: initial_session,
             tab_lineage_id: tab_lineage_id.unwrap_or_default(),
             session_start_cwd,
@@ -574,8 +635,8 @@ impl PaneView {
             collapsed: HashSet::new(),
             hidden_blocks: HashSet::new(),
             styled_blocks: HashSet::new(),
-            history_recorded: HashSet::new(),
-            history_completed: HashSet::new(),
+            history_recorded: archived_block_ids.clone(),
+            history_completed: archived_block_ids,
             block_search_queries: HashMap::new(),
             active_search_block: None,
             path_decorations: Vec::new(),
@@ -587,6 +648,7 @@ impl PaneView {
             running_status_task: None,
             status_message: None,
             restored_context,
+            restored_blocks: Vec::new(),
             workspace_search_draft: String::new(),
             workspace_search_cancellation: None,
             last_git_cwd: None,
@@ -623,7 +685,11 @@ impl PaneView {
             prompt_history_draft: String::new(),
             programmatic_history_change: false,
             fallback_suggestion_hidden_generation: None,
-            session_bootstrap_phase: SessionBootstrapPhase::Spawning,
+            session_bootstrap_phase: if spawn_session {
+                SessionBootstrapPhase::Spawning
+            } else {
+                SessionBootstrapPhase::Dormant
+            },
             session_bootstrap_started_at,
             session_runtime_attached_at: None,
             first_snapshot_received_at: None,
@@ -633,53 +699,71 @@ impl PaneView {
             _tasks: Vec::new(),
         };
 
+        if !archived_draft.is_empty() {
+            composer.update(cx, |input, cx| {
+                set_input_value(input, &archived_draft, window, cx);
+            });
+            view.last_editor_text = archived_draft;
+        }
+
         // PTY creation and shell startup may take seconds (slow rc files, SSH setup,
         // security prompts). Keep all of that work off the GPUI constructor path so a
-        // newly opened tab paints its native composer immediately.
-        view.snapshot.interaction_mode = InteractionMode::NativePrompt;
-        view.status_message = Some("Starting shell…".to_owned());
-        let (spawn_tx, spawn_rx) = flume::bounded(1);
-        let spawn_config = config.clone();
-        let spawn_thread = std::thread::Builder::new()
-            .name("nexus-session-bootstrap".to_owned())
-            .spawn(move || {
-                let result = match session_command {
-                    Some(command) => SessionManager::spawn_command(&spawn_config, command),
-                    None => SessionManager::spawn(&spawn_config),
-                }
-                .map_err(|error| error.to_string());
-                let _ = spawn_tx.send(result);
-            });
-        match spawn_thread {
-            Ok(_) => {
-                let bootstrap_task = cx.spawn_in(window, async move |this, cx| {
-                    let result = spawn_rx.recv_async().await;
-                    let _ = this.update_in(cx, |this, window, cx| {
-                        match result {
-                            Ok(Ok(io)) => this.attach_session_io(io, window, cx),
-                            Ok(Err(error)) => {
-                                this.status_message = Some(error);
-                                this.snapshot.status = SessionStatus::Failed;
-                                this.session_bootstrap_phase = SessionBootstrapPhase::Failed;
-                            }
-                            Err(_) => {
-                                this.status_message = Some(
-                                    "Session bootstrap channel closed unexpectedly".to_owned(),
-                                );
-                                this.snapshot.status = SessionStatus::Failed;
-                                this.session_bootstrap_phase = SessionBootstrapPhase::Failed;
-                            }
-                        }
-                        cx.notify();
-                    });
+        // newly opened tab paints its native composer immediately. Persisted tabs stay
+        // dormant until the user explicitly activates them.
+        if spawn_session {
+            view.snapshot.interaction_mode = InteractionMode::NativePrompt;
+            view.status_message = Some("Starting shell…".to_owned());
+            let (spawn_tx, spawn_rx) = flume::bounded(1);
+            let spawn_config = config.clone();
+            let spawn_thread = std::thread::Builder::new()
+                .name("nexus-session-bootstrap".to_owned())
+                .spawn(move || {
+                    let result = match session_command {
+                        Some(command) => SessionManager::spawn_command(&spawn_config, command),
+                        None => SessionManager::spawn(&spawn_config),
+                    }
+                    .map_err(|error| error.to_string());
+                    let _ = spawn_tx.send(result);
                 });
-                view._tasks.push(bootstrap_task);
+            match spawn_thread {
+                Ok(_) => {
+                    let bootstrap_task = cx.spawn_in(window, async move |this, cx| {
+                        let result = spawn_rx.recv_async().await;
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            match result {
+                                Ok(Ok(io)) => this.attach_session_io(io, window, cx),
+                                Ok(Err(error)) => {
+                                    this.status_message = Some(error);
+                                    this.snapshot.status = SessionStatus::Failed;
+                                    this.session_bootstrap_phase = SessionBootstrapPhase::Failed;
+                                }
+                                Err(_) => {
+                                    this.status_message = Some(
+                                        "Session bootstrap channel closed unexpectedly".to_owned(),
+                                    );
+                                    this.snapshot.status = SessionStatus::Failed;
+                                    this.session_bootstrap_phase = SessionBootstrapPhase::Failed;
+                                }
+                            }
+                            cx.notify();
+                        });
+                    });
+                    view._tasks.push(bootstrap_task);
+                }
+                Err(error) => {
+                    view.status_message =
+                        Some(format!("failed to start session bootstrap: {error}"));
+                    view.snapshot.status = SessionStatus::Failed;
+                    view.session_bootstrap_phase = SessionBootstrapPhase::Failed;
+                }
             }
-            Err(error) => {
-                view.status_message = Some(format!("failed to start session bootstrap: {error}"));
-                view.snapshot.status = SessionStatus::Failed;
-                view.session_bootstrap_phase = SessionBootstrapPhase::Failed;
-            }
+        } else {
+            view.snapshot.active_block = None;
+            view.snapshot.status = SessionStatus::Exited;
+            view.snapshot.interaction_mode = InteractionMode::NativePrompt;
+            view.status_message = Some(
+                "Archived session — select this tab to start a new terminal process".to_owned(),
+            );
         }
 
         Self::subscribe_composer(&composer, window, cx);
@@ -951,6 +1035,15 @@ impl PaneView {
                             .blocks
                             .last()
                             .map(|block| (block.id, block.output.len()));
+                        let mut snapshot = snapshot;
+                        if !this.restored_blocks.is_empty() {
+                            let mut blocks = Vec::with_capacity(
+                                this.restored_blocks.len().saturating_add(snapshot.blocks.len()),
+                            );
+                            blocks.extend(this.restored_blocks.iter().cloned());
+                            blocks.extend(snapshot.blocks);
+                            snapshot.blocks = blocks;
+                        }
                         this.snapshot = snapshot;
                         if this.first_snapshot_received_at.is_none() {
                             this.first_snapshot_received_at = Some(Instant::now());
@@ -1231,6 +1324,11 @@ impl PaneView {
     }
 
     #[must_use]
+    pub fn current_cwd(&self) -> PathBuf {
+        self.effective_cwd().to_path_buf()
+    }
+
+    #[must_use]
     pub fn completed_command_count(&self) -> usize {
         self.snapshot
             .blocks
@@ -1332,6 +1430,109 @@ impl PaneView {
     }
 
     #[must_use]
+    pub fn is_dormant(&self) -> bool {
+        matches!(self.session_bootstrap_phase, SessionBootstrapPhase::Dormant)
+    }
+
+    #[must_use]
+    pub fn snapshot_generation(&self) -> u64 {
+        self.snapshot.generation
+    }
+
+    /// A stable, low-cost revision for session-topology persistence.
+    ///
+    /// Live PTY snapshots advance for every repaint. Persisting on that counter
+    /// would clone and write the full archive while a command is streaming. This
+    /// revision changes only when user-visible restorable state changes.
+    #[must_use]
+    pub fn persistence_generation(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        self.effective_cwd().hash(&mut hasher);
+        self.snapshot.title.hash(&mut hasher);
+        for block in self.snapshot.blocks.iter().rev().take(500) {
+            block.id.hash(&mut hasher);
+            block.command.hash(&mut hasher);
+            std::mem::discriminant(&block.status).hash(&mut hasher);
+            block.exit_code.hash(&mut hasher);
+            block.duration_ms.hash(&mut hasher);
+            if !block.is_running() {
+                block
+                    .plain_output_cache
+                    .as_ref()
+                    .map_or(block.output.len(), String::len)
+                    .hash(&mut hasher);
+            }
+        }
+        hasher.finish()
+    }
+
+    #[must_use]
+    pub fn draft_text(&self, cx: &gpui::App) -> String {
+        self.composer.read(cx).value().to_string()
+    }
+
+    #[must_use]
+    pub fn persisted_snapshot(
+        &self,
+        max_blocks: usize,
+        max_output_bytes: usize,
+    ) -> ProjectionSnapshot {
+        let mut snapshot = self.snapshot.clone();
+        snapshot.active_block = None;
+        snapshot.status = SessionStatus::Exited;
+        snapshot.interaction_mode = InteractionMode::NativePrompt;
+        if snapshot.blocks.len() > max_blocks {
+            let keep_from = snapshot.blocks.len().saturating_sub(max_blocks);
+            snapshot.blocks.drain(..keep_from);
+        }
+        let mut remaining = max_output_bytes;
+        for block in snapshot.blocks.iter_mut().rev() {
+            if block.is_running() {
+                block.status = BlockStatus::Interrupted;
+                block.flags.interrupted = true;
+                block.flags.metadata_unreliable = true;
+                block
+                    .diagnostics
+                    .push("The application closed before this command completed".to_owned());
+            }
+            let bytes = block
+                .plain_output_cache
+                .as_ref()
+                .map_or_else(|| block.plain_output().len(), |value| value.len());
+            if bytes <= remaining {
+                remaining = remaining.saturating_sub(bytes);
+            } else {
+                block.output.clear();
+                block.plain_output_cache = None;
+                block.flags.output_truncated_before = true;
+                remaining = 0;
+            }
+        }
+        snapshot
+    }
+
+    pub fn seed_restored_snapshot(
+        &mut self,
+        snapshot: ProjectionSnapshot,
+        draft: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.restored_blocks = snapshot.blocks.clone();
+        self.history_recorded
+            .extend(self.restored_blocks.iter().map(|block| block.id));
+        self.history_completed
+            .extend(self.restored_blocks.iter().map(|block| block.id));
+        if !draft.is_empty() {
+            self.composer.update(cx, |input, cx| {
+                set_input_value(input, &draft, window, cx);
+            });
+            self.last_editor_text = draft;
+            self.update_editor_snapshot(window, cx);
+        }
+    }
+
+    #[must_use]
     pub fn has_running_job(&self) -> bool {
         self.snapshot.blocks.iter().any(BlockRecord::is_running)
     }
@@ -1396,11 +1597,6 @@ impl PaneView {
     #[must_use]
     pub fn git_branch(&self) -> Option<&str> {
         self.controller.git_context.display_branch()
-    }
-
-    #[must_use]
-    pub fn current_cwd(&self) -> Option<PathBuf> {
-        Some(self.effective_cwd().to_path_buf())
     }
 
     fn effective_cwd(&self) -> &Path {
@@ -3420,7 +3616,13 @@ impl PaneView {
                 .or_else(|| self.controller.git_context.repository_root.clone())
                 .unwrap_or_else(|| self.effective_cwd().to_path_buf());
             let target = root.join(&found.relative_path);
-            self.status_message = match open_local_target(&target, found.line, found.column) {
+            self.status_message = match open_target_local(
+                &target,
+                TargetLocation {
+                    line: found.line,
+                    column: found.column,
+                },
+            ) {
                 Ok(()) => Some(format!("Opened {}", found.relative_path.display())),
                 Err(error) => Some(error),
             };
@@ -5266,6 +5468,16 @@ impl PaneView {
         // The history/completion overlay intentionally keeps focus in the composer.
         // Route its navigation explicitly before InputState can consume the arrows.
         if self.overlay.is_some() && plain {
+            let empty_workspace_search = self
+                .overlay
+                .as_ref()
+                .is_some_and(|overlay| overlay.picker.kind == OverlayKind::WorkspaceSearch)
+                && self.composer.read(cx).value().is_empty();
+            if empty_workspace_search && is_backspace_key(key) {
+                cx.stop_propagation();
+                self.close_overlay(true, window, cx);
+                return;
+            }
             if is_up_key(key) {
                 cx.stop_propagation();
                 self.picker_previous(&PickerPrevious, window, cx);
@@ -5444,8 +5656,12 @@ impl PaneView {
             SessionBootstrapPhase::ClassicFallbackReady
         );
         let terminal_failed = matches!(self.session_bootstrap_phase, SessionBootstrapPhase::Failed);
-        let command_running =
-            !session_starting && !classic_fallback_ready && !terminal_failed && !interactive;
+        let dormant = matches!(self.session_bootstrap_phase, SessionBootstrapPhase::Dormant);
+        let command_running = !dormant
+            && !session_starting
+            && !classic_fallback_ready
+            && !terminal_failed
+            && !interactive;
         let persistent_running = command_running
             && matches!(
                 self.config.terminal.running_command_presentation,
@@ -5457,7 +5673,9 @@ impl PaneView {
                 RunningCommandPresentation::WarpLike
             );
         let startup_label = self.session_bootstrap_phase.label();
-        let footer_hint = if session_starting {
+        let footer_hint = if dormant {
+            "Archived tab history · select the tab again to start a new process".to_owned()
+        } else if session_starting {
             "Input is locked while the PTY and shell integration are starting".to_owned()
         } else if classic_fallback_ready {
             "Semantic prompt was not detected; the classic terminal is ready".to_owned()
@@ -5472,7 +5690,8 @@ impl PaneView {
         } else if editor_line_count > 1 {
             format!("{editor_line_count} lines · Enter runs · Shift+Enter newline")
         } else if workspace_search_active {
-            "Live workspace search · Enter opens · Esc returns to Shell".to_owned()
+            "Live workspace search · Enter opens · Esc or empty Backspace returns to Shell"
+                .to_owned()
         } else {
             "⌃R history · ⇧⌘F search · ⌘P quick open · ⌃T insert path".to_owned()
         };
@@ -5789,7 +6008,9 @@ impl PaneView {
                             .font_family(font_family.clone())
                             .text_size(px(self.config.terminal.font_size))
                             .text_color(Palette::faint())
-                            .child(if session_starting {
+                            .child(if dormant {
+                                "Archived session — click the tab to reconnect".to_owned()
+                            } else if session_starting {
                                 "Terminal is loading…".to_owned()
                             } else if classic_fallback_ready {
                                 "Semantic prompt not detected — classic terminal is ready"
@@ -5986,31 +6207,27 @@ impl PaneView {
                                     on_off(overlay.repository_filter)
                                 ),
                                 OverlayKind::WorkspaceSearch => {
-                                    "Live local search · Enter opens · Esc restores shell draft"
-                                        .to_owned()
+                                    "Live local search · Enter opens · Esc or empty Backspace restores shell draft".to_owned()
                                 }
                                 _ => "↑↓ navigate · Esc restore draft".to_owned(),
                             }),
                     ),
             )
             .when(
-                !matches!(
-                    overlay.picker.kind,
-                    OverlayKind::History | OverlayKind::WorkspaceSearch
-                ),
+                !matches!(overlay.picker.kind, OverlayKind::History | OverlayKind::WorkspaceSearch),
                 |this| {
-                    this.child(
-                        div()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(Palette::border())
-                            .bg(Palette::background())
-                            .px_2()
-                            .py_1()
-                            .child(Input::new(&self.overlay_query).appearance(false)),
-                    )
-                },
-            )
+
+                this.child(
+                    div()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(Palette::border())
+                        .bg(Palette::background())
+                        .px_2()
+                        .py_1()
+                        .child(Input::new(&self.overlay_query).appearance(false)),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -6289,9 +6506,11 @@ impl PaneView {
                                     .as_ref()
                                     .map(|root| root.join(&open_path));
                                 this.status_message = Some(match path {
-                                    Some(path) => open_local_target(&path, None, None)
-                                        .map(|()| "Opening changed file".to_owned())
-                                        .unwrap_or_else(|error| error),
+                                    Some(path) => {
+                                        open_target_local(&path, TargetLocation::default())
+                                            .map(|()| "Opening changed file".to_owned())
+                                            .unwrap_or_else(|error| error)
+                                    }
                                     None => "Repository root is unavailable".to_owned(),
                                 });
                                 cx.notify();
@@ -7444,7 +7663,7 @@ impl PaneView {
                 } else {
                     resolve_local_output_path(&path, context.cwd.as_deref())
                         .ok_or_else(|| "The output path could not be resolved".to_owned())
-                        .and_then(|path| open_local_target(&path, line, column))
+                        .and_then(|path| open_target_local(&path, TargetLocation { line, column }))
                 }
             }
         };
@@ -7586,61 +7805,6 @@ fn open_uri_with_system(uri: &str) -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|error| format!("Could not open output link: {error}"))
-}
-
-fn open_local_target(path: &Path, line: Option<u32>, column: Option<u32>) -> Result<(), String> {
-    if !path.exists() {
-        return Err(format!("Output path does not exist: {}", path.display()));
-    }
-    if path.is_dir() || line.is_none() {
-        return open_local_path_with_system(path);
-    }
-
-    let line = line.unwrap_or(1);
-    let column = column.unwrap_or(1);
-    let zed_target = format!("{}:{line}:{column}", path.display());
-    if std::process::Command::new("zed")
-        .arg(&zed_target)
-        .spawn()
-        .is_ok()
-    {
-        return Ok(());
-    }
-    if std::process::Command::new("code")
-        .arg("--goto")
-        .arg(&zed_target)
-        .spawn()
-        .is_ok()
-    {
-        return Ok(());
-    }
-    open_local_path_with_system(path)
-}
-
-fn open_local_path_with_system(path: &Path) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    let mut command = {
-        let mut command = std::process::Command::new("/usr/bin/open");
-        command.arg(path);
-        command
-    };
-    #[cfg(target_os = "linux")]
-    let mut command = {
-        let mut command = std::process::Command::new("xdg-open");
-        command.arg(path);
-        command
-    };
-    #[cfg(target_os = "windows")]
-    let mut command = {
-        let mut command = std::process::Command::new("cmd");
-        command.args(["/C", "start", ""]);
-        command.arg(path);
-        command
-    };
-    command
-        .spawn()
-        .map(|_| ())
-        .map_err(|error| format!("Could not open {}: {error}", path.display()))
 }
 
 fn block_exit_failed(status: BlockStatus, exit_code: Option<i32>) -> bool {
@@ -8187,6 +8351,10 @@ fn foreground_paste_bytes(text: &str, bracketed_paste: bool) -> Vec<u8> {
 
 fn is_escape_key(key: &str) -> bool {
     key.eq_ignore_ascii_case("escape") || key.eq_ignore_ascii_case("esc")
+}
+
+fn is_backspace_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("backspace") || key.eq_ignore_ascii_case("delete")
 }
 
 fn composer_vertical_route(key: &str, line: usize, last_line: usize) -> ComposerVerticalRoute {

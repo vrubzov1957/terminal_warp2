@@ -126,6 +126,7 @@ provider = "open_ai_responses"
 profile_id = "default"
 endpoint = "https://api.openai.com"
 model = ""
+system_prompt = ""
 require_api_key = true
 connect_timeout_ms = 10000
 request_timeout_ms = 120000

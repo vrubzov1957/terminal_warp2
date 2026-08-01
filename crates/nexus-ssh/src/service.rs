@@ -12,6 +12,9 @@ use crate::{
 };
 use nexus_domain::SshConfig;
 use parking_lot::Mutex;
+use sha2::{Digest, Sha256};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::{
     collections::HashMap,
     fs,
@@ -22,7 +25,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant, SystemTime},
 };
 
 const COMMAND_QUEUE_CAPACITY: usize = 64;
@@ -344,8 +347,16 @@ fn run_worker(
     } else {
         None
     };
+    let health_interval = Duration::from_secs(config.keepalive_interval_seconds.clamp(2, 5));
+    let mut last_health_probe = Instant::now();
 
     loop {
+        if last_health_probe.elapsed() >= health_interval {
+            if let Some(broker) = broker.as_mut() {
+                broker.poll_connections();
+            }
+            last_health_probe = Instant::now();
+        }
         let command = match command_rx.recv_timeout(Duration::from_millis(750)) {
             Ok(command) => command,
             Err(flume::RecvTimeoutError::Timeout) => {
@@ -732,40 +743,62 @@ fn run_remote_edit(
         );
 
         let mut baseline = remote_fingerprint(&baseline);
-        let mut local_modified = fs::metadata(&local_path)
-            .and_then(|value| value.modified())
-            .ok();
+        // Editors on macOS commonly save by writing a sibling file and atomically
+        // renaming it over the original. Track mtime/length plus file identity, and
+        // hash content only after the inexpensive stamp changes. This catches both
+        // in-place and atomic-save workflows without rereading the file twice a second.
+        let initial_stamp = local_file_stamp(&local_path)?;
+        let mut local_fingerprint = local_file_fingerprint(&local_path, initial_stamp)?;
         let expires_at = std::time::Instant::now() + Duration::from_secs(12 * 60 * 60);
         let mut closed = false;
+        let mut missing_polls = 0_u8;
         while std::time::Instant::now() < expires_at {
             thread::sleep(Duration::from_millis(450));
-            if !local_path.exists() {
-                publish_remote_edit(
-                    &event_tx,
-                    &remote_edits,
-                    RemoteEditSnapshot {
-                        id,
-                        host_id,
-                        remote_path: remote_path.clone(),
-                        local_path: Some(local_path.clone()),
-                        state: RemoteEditState::Closed,
-                        error: None,
-                    },
-                );
-                closed = true;
-                break;
-            }
-            let modified = fs::metadata(&local_path)
-                .and_then(|value| value.modified())
-                .ok();
-            if modified.is_none() || modified == local_modified {
+            let changed_stamp = match local_file_stamp(&local_path) {
+                Ok(value) => {
+                    missing_polls = 0;
+                    value
+                }
+                Err(error)
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    // Some editors briefly unlink the old file before renaming the
+                    // replacement. Tolerate that transient window before treating the
+                    // edit session as closed.
+                    missing_polls = missing_polls.saturating_add(1);
+                    if missing_polls < 5 {
+                        continue;
+                    }
+                    publish_remote_edit(
+                        &event_tx,
+                        &remote_edits,
+                        RemoteEditSnapshot {
+                            id,
+                            host_id,
+                            remote_path: remote_path.clone(),
+                            local_path: Some(local_path.clone()),
+                            state: RemoteEditState::Closed,
+                            error: None,
+                        },
+                    );
+                    closed = true;
+                    break;
+                }
+                Err(error) => return Err(error),
+            };
+            if changed_stamp == local_fingerprint.stamp {
                 continue;
             }
             thread::sleep(Duration::from_millis(350));
-            let stable_modified = fs::metadata(&local_path)
-                .and_then(|value| value.modified())
-                .ok();
-            if stable_modified != modified {
+            let stable_stamp = local_file_stamp(&local_path)?;
+            if stable_stamp != changed_stamp {
+                continue;
+            }
+            let stable_fingerprint = local_file_fingerprint(&local_path, stable_stamp)?;
+            if stable_fingerprint.digest == local_fingerprint.digest {
+                local_fingerprint = stable_fingerprint;
                 continue;
             }
             let mut client = SftpClient::connect(&connection)?;
@@ -815,7 +848,7 @@ fn run_remote_edit(
             baseline = client
                 .metadata(&remote_path)?
                 .map_or(baseline, |metadata| remote_fingerprint(&metadata));
-            local_modified = stable_modified;
+            local_fingerprint = stable_fingerprint;
             publish_remote_edit(
                 &event_tx,
                 &remote_edits,
@@ -946,6 +979,57 @@ fn validate_remote_edit_file_type(metadata: &RemoteMetadata) -> anyhow::Result<(
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct LocalFileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct LocalFileFingerprint {
+    stamp: LocalFileStamp,
+    digest: [u8; 32],
+}
+
+fn local_file_stamp(path: &Path) -> anyhow::Result<LocalFileStamp> {
+    let metadata = fs::metadata(path)?;
+    if !metadata.is_file() {
+        anyhow::bail!("local edit copy is no longer a regular file")
+    }
+    Ok(LocalFileStamp {
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+        #[cfg(unix)]
+        device: metadata.dev(),
+        #[cfg(unix)]
+        inode: metadata.ino(),
+    })
+}
+
+fn local_file_fingerprint(
+    path: &Path,
+    stamp: LocalFileStamp,
+) -> anyhow::Result<LocalFileFingerprint> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let amount = file.read(&mut buffer)?;
+        if amount == 0 {
+            break;
+        }
+        hasher.update(&buffer[..amount]);
+    }
+    Ok(LocalFileFingerprint {
+        stamp,
+        digest: hasher.finalize().into(),
+    })
+}
+
 fn remote_fingerprint(metadata: &RemoteMetadata) -> (Option<u64>, Option<u32>, Option<u32>) {
     (metadata.size, metadata.modified_at, metadata.permissions)
 }
@@ -1024,5 +1108,18 @@ mod tests {
     fn remote_edit_temp_name_is_sanitized() {
         let path = RemotePath::new("/etc/my config?.toml").expect("valid remote path");
         assert_eq!(remote_edit_file_name(&path), "my_config_.toml");
+    }
+
+    #[test]
+    fn remote_edit_fingerprint_detects_same_length_content_change() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("remote.txt");
+        fs::write(&path, b"alpha").expect("write baseline");
+        let baseline_stamp = local_file_stamp(&path).expect("baseline stamp");
+        let baseline = local_file_fingerprint(&path, baseline_stamp).expect("baseline hash");
+        fs::write(&path, b"bravo").expect("write changed content");
+        let changed_stamp = local_file_stamp(&path).expect("changed stamp");
+        let changed = local_file_fingerprint(&path, changed_stamp).expect("changed hash");
+        assert_ne!(baseline.digest, changed.digest);
     }
 }

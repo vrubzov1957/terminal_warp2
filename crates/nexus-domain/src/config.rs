@@ -501,6 +501,7 @@ pub struct AiConfig {
     pub profile_id: String,
     pub endpoint: String,
     pub model: String,
+    pub system_prompt: String,
     pub require_api_key: bool,
     pub connect_timeout_ms: u64,
     pub request_timeout_ms: u64,
@@ -516,6 +517,7 @@ impl Default for AiConfig {
             profile_id: "default".to_owned(),
             endpoint: "https://api.openai.com".to_owned(),
             model: String::new(),
+            system_prompt: String::new(),
             require_api_key: true,
             connect_timeout_ms: 10_000,
             request_timeout_ms: 120_000,
@@ -825,6 +827,7 @@ impl AppConfig {
         }
         self.ai.endpoint = self.ai.endpoint.trim().trim_end_matches('/').to_owned();
         self.ai.model = self.ai.model.trim().to_owned();
+        self.ai.system_prompt = self.ai.system_prompt.trim().chars().take(16_384).collect();
         self.ai.connect_timeout_ms = self.ai.connect_timeout_ms.clamp(1_000, 60_000);
         self.ai.request_timeout_ms = self.ai.request_timeout_ms.clamp(5_000, 600_000);
         self.ai.max_context_bytes = self.ai.max_context_bytes.clamp(4_096, 2 * 1024 * 1024);

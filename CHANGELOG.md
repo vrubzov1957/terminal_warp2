@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.28 — durable tabs, actionable search and remote workflow repair (2026-08-01)
+
+- Made Workspace Search and Quick Open rows open files/directories on click or Enter through one platform-aware target adapter, including source-location handoff to common macOS editors.
+- Added empty-field Backspace/Delete escape for Search/Quick Open while preserving the exact Shell draft.
+- Added bounded, atomic and user-private persistence of open local, Project Workspace and SSH tabs, including drafts, tab metadata and completed block history; restored tabs stay dormant until explicitly activated and never impersonate old processes.
+- Hardened SFTP Remote Edit save-back for atomic editor saves with file-identity stamps, SHA-256 change confirmation, transient rename tolerance and remote conflict checks.
+- Expanded Finder drag-and-drop to the entire active remote-browser card and retained the explicit Upload fallback.
+- Added periodic off-UI OpenSSH ControlMaster health probes and live Offline events for host cards.
+- Reworked SSH and Project Workspace panels around hidden-on-demand search, full-width cards, inline edit controls and back/check add flows.
+- Reduced the AI side panel to conversation, preset and context controls; provider/model/key and optional preset system prompt now live in Settings.
+
 ## 0.3.27 — context omnibox, session identity and read-only MCP foundation (2026-08-01)
 
 - Added explicit Workspace Search and Quick Open composer modes with separate drafts, debounced/cancelable live search and no heuristic shell/search intent guessing.

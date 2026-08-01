@@ -192,3 +192,11 @@ Foreground command input no longer depends on a disabled composer or an unmounte
 Warp-style presentation now removes the complete footer rather than only the editor. The running block replaces its initial vertical budget at the bottom and grows upward with output. Completion restores CWD/Git/input below the finished block. Pinned presentation retains the locked footer and elapsed status. Neither path performs a timed transition to the full terminal.
 
 True alternate-screen state remains protocol-authoritative and continues to render `TerminalView`. Source-level contracts and unit tests were added, but native macOS key dispatch, fullscreen Vim behavior and Cargo gates remain mandatory before promotion.
+
+## Iteration 28 durable session topology and remote workflow repair
+
+The current candidate persists open local, Project Workspace and SSH tab topology in a bounded, atomic, user-private store. On application launch, tabs, drafts and bounded block history are restored as archived projections without creating PTYs, running workspace startup or opening SSH connections. Explicit activation creates a new process/connection and preserves tab lineage; old PID/PTY/socket state is never represented as alive. The MVP store is JSON rather than final SQLite topology storage, and full terminal replay remains excluded.
+
+Workspace Search and Quick Open targets now open through a shared platform-aware local target service and empty Backspace returns to the preserved Shell draft. Remote Edit monitors editor atomic-save patterns and uploads through SFTP after remote-conflict validation. The active SFTP browser accepts bounded Finder drops across its full card, while the OpenSSH broker publishes periodic live Offline events. SSH and Project Workspace inventory views use compact full-width cards and the AI side panel is reduced to chat/preset/context controls; provider, key and optional custom system prompt are configured in Settings.
+
+Cargo formatting/check/Clippy/tests and all live macOS GPUI, editor, OpenSSH/SFTP, Finder drag-and-drop and Keychain checks remain mandatory release gates.

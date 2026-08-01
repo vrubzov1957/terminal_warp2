@@ -11,7 +11,7 @@ Legend: **Implemented** means the source path exists; **Core delegated** means b
 | FR-TERM-001..011 | Core delegated + adapters | pinned `gpui-terminal`/`alacritty_terminal`, session input/resize, projection mode tracking |
 | FR-TERM-012..014 | Partial/Core delegated | OSC title/hyperlink core capability; OSC 52 policy and synchronized-output state/caps |
 | FR-BLK-001..009 | Implemented | `nexus-terminal`, `nexus-domain/block.rs`, `nexus-ui/pane.rs` |
-| FR-BLK-010 | Implemented for command metadata | SQLite history; full visual block/output restoration intentionally disabled |
+| FR-BLK-010 | Implemented as bounded application-topology archive; native acceptance pending | SQLite history plus user-private topology snapshots with bounded block projections; full raw VT replay remains disabled |
 | FR-SH-001..008 | Implemented | shell scripts, installer plan/confirm/uninstall, OSC 7/133/633, version diagnostics |
 | PTY bounded I/O/backpressure | Implemented | reader, writer, projection, resize and wait workers; capacity-one snapshots |
 | `RunningUnconfirmed` watchdog | Implemented | session timer and projection transition; no false completion by inactivity |
@@ -41,3 +41,19 @@ Legend: **Implemented** means the source path exists; **Core delegated** means b
 AI, cloud sync, output persistence, plugin marketplace, JavaScript specs, full shell grammar, arbitrary previews, shell-owned buffer, Git fetch/pull, split panes, process restoration and terminal image protocols remain excluded or deferred by the base and ergonomics specifications.
 
 Remote filesystem browsing is no longer an excluded item: the Stage 3 source includes a structured SFTP implementation and sidebar browser. Deep remote/tmux semantics and complete Enhanced Remote integration remain subsequent work.
+
+## Iteration 28 runtime continuity and resource-panel correction
+
+| Requirement | Status | Primary implementation |
+|---|---|---|
+| Workspace Search/Quick Open opens selected target | Implemented; native acceptance pending | `nexus-intelligence/open_target.rs`, `nexus-ui/pane.rs` row click/accept path |
+| Empty Backspace exits Search/Quick Open | Implemented | `PaneView::handle_composer_key_down`, preserved separate Shell/Search drafts |
+| Open tabs survive application restart | Implemented as bounded topology MVP; crash durability/native acceptance pending | `nexus-activity::SessionTopologyStore`, dormant `PaneView`, `WorkspaceView` lazy activation |
+| Restored history does not claim process continuity | Implemented | archived `ProjectionSnapshot`, new local/Project/SSH session on explicit activation |
+| Remote Edit save uploads through SFTP | Implemented; real editor/server acceptance pending | `nexus-ssh/service.rs` file stamp, SHA-256 confirmation, conflict-aware upload |
+| Finder drop uploads to visible remote directory | Implemented; AppKit acceptance pending | full remote-browser `ExternalPaths` drop target and bounded transfer enqueue |
+| SSH loss visible without next action | Implemented at broker-probe granularity | periodic `ConnectionBroker::poll_connections`, `ConnectionStatus::Offline` event |
+| Compact SSH/Workspace panel grammar | Implemented | hidden search toggles, full-width cards, inline pencil, add back/check states |
+| AI panel is chat-focused; provider/prompt in Settings | Implemented | `WorkspaceView` AI panel and Git Review & AI settings section |
+
+The topology repository is an atomic bounded JSON MVP store rather than the final SQLite topology model described by the central roadmap. It persists product-level block projections, not raw VT state, PID, PTY descriptor, socket or authentication state.

@@ -4,6 +4,7 @@
 
 pub mod filesystem;
 pub mod git;
+mod open_target;
 pub mod output_target;
 pub mod path;
 pub mod shell_catalog;
@@ -12,6 +13,7 @@ pub mod syntax;
 
 pub use filesystem::*;
 pub use git::*;
+pub use open_target::{TargetLocation, open_local_target, reveal_local_target};
 pub use output_target::*;
 pub use path::*;
 pub use shell_catalog::*;

@@ -1,3 +1,4 @@
+use nexus_activity::SessionTopologyStore;
 use nexus_ai::AiService;
 use nexus_context::ContextGateway;
 use nexus_domain::AppConfig;
@@ -27,6 +28,7 @@ pub struct AppServices {
     pub ssh: SshService,
     pub project_workspaces: ProjectWorkspaceService,
     pub mcp_runtime: Option<McpRuntimeHandle>,
+    pub session_topology: SessionTopologyStore,
 }
 
 impl AppServices {
@@ -44,6 +46,7 @@ impl AppServices {
         let completion = CompletionBroker::new(history.clone(), filesystem.clone(), git.clone());
         let ssh = SshService::open(config.ssh.clone());
         let project_workspaces = ProjectWorkspaceService::open_default();
+        let session_topology = SessionTopologyStore::open_default();
         let mcp_runtime = match start_local_server(config.mcp.server.clone(), context.clone()) {
             Ok(runtime) => runtime,
             Err(error) => {
@@ -65,6 +68,7 @@ impl AppServices {
             ssh,
             project_workspaces,
             mcp_runtime,
+            session_topology,
         }
     }
 }
