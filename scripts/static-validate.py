@@ -193,7 +193,7 @@ def terminal_core_contract() -> None:
         fail("terminal-core contract: nexus-ui must depend on workspace gpui-terminal")
 
     pane_source = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(errors="replace")
-    if "use gpui_terminal::{TerminalConfig as GpuiTerminalConfig, TerminalView};" not in pane_source:
+    if "TerminalView" not in pane_source or "gpui_terminal" not in pane_source:
         fail("terminal-core contract: pane adapter no longer imports gpui-terminal TerminalView")
     if "TerminalView::new(" not in pane_source:
         fail("terminal-core contract: pane adapter no longer constructs the authoritative terminal view")
@@ -517,7 +517,7 @@ def iteration_22_contracts() -> None:
     mascot_asset_path = ROOT / "assets/mascot/nexus-mascot.toml"
 
     for marker in (
-        '.placeholder("Run command.")',
+        '.placeholder("Run command")',
         '"+−"',
         "open_git_review",
         "Palette::pastel_teal()",
@@ -635,18 +635,13 @@ def iteration_24_contracts() -> None:
     """Guard restored diff scrolling, PTY key routing and stable startup surfaces."""
     pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(errors="replace")
     actions = (ROOT / "crates/nexus-ui/src/actions.rs").read_text(errors="replace")
-    config = (ROOT / "crates/nexus-domain/src/config.rs").read_text(errors="replace")
-    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(errors="replace")
 
     for marker in (
-        "SHORT_COMMAND_CAPTURE_GRACE",
         "prepare_running_command_surface",
         "handle_busy_composer_key_down",
         "Command is running… Press Ctrl+C to stop",
         "Terminal is loading…",
         "ClassicFallbackReady",
-        "write_raw(vec![0x1a])",
-        "write_raw(vec![0x1c])",
     ):
         if marker not in pane:
             fail(f"iteration-24 contract: command/startup UX lost marker {marker!r}")
@@ -660,10 +655,91 @@ def iteration_24_contracts() -> None:
         fail("iteration-24 contract: Git Review UniformList must remain the scroll owner")
     if "InterruptRunningCommand" not in actions or 'Some("NexusBusyPrompt")' not in actions:
         fail("iteration-24 contract: busy-prompt Ctrl+C action binding is missing")
-    if "keep_command_bar_for_short_commands" not in config:
-        fail("iteration-24 contract: short-command surface setting is missing")
-    if '"Keep command bar for short commands"' not in workspace:
-        fail("iteration-24 contract: General settings toggle is missing")
+
+
+def iteration_25_contracts() -> None:
+    """Guard dual running-command layouts, full PTY input and prompt-fast startup."""
+    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(errors="replace")
+    config = (ROOT / "crates/nexus-domain/src/config.rs").read_text(errors="replace")
+    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(errors="replace")
+    bash = (ROOT / "assets/shell-integration/nexus-bash-integration.bash").read_text(errors="replace")
+    zsh = (ROOT / "assets/shell-integration/nexus-zsh-integration.zsh").read_text(errors="replace")
+
+    for marker in (
+        "RunningCommandPresentation",
+        "PersistentComposer",
+        "WarpLike",
+        "running_command_presentation",
+    ):
+        if marker not in config:
+            fail(f"iteration-25 contract: running layout config lost marker {marker!r}")
+    for marker in (
+        "keystroke_to_bytes",
+        "TermMode::APP_CURSOR",
+        "running_elapsed_seconds",
+        "running_command_status",
+        "warp_running",
+        "persistent_running",
+        "PTY input active",
+    ):
+        if marker not in pane:
+            fail(f"iteration-25 contract: PTY/layout flow lost marker {marker!r}")
+    for marker in (
+        '"Running command layout"',
+        '"Pinned command bar"',
+        '"Warp-style blocks"',
+    ):
+        if marker not in workspace:
+            fail(f"iteration-25 contract: General settings lost marker {marker!r}")
+
+    if "SHORT_COMMAND_CAPTURE_GRACE" in pane or "LOCAL_BOOTSTRAP_FALLBACK_GRACE" in pane:
+        fail("iteration-25 contract: automatic timed terminal handoff returned")
+    if "integration_timeout_ms: 1_000" not in config:
+        fail("iteration-25 contract: local shell timeout is not the one-second authoritative gate")
+    for shell_name, source in (("bash", bash), ("zsh", zsh)):
+        if "__nexus_schedule_catalog_once" not in source:
+            fail(f"iteration-25 contract: {shell_name} lost deferred shell catalog scheduling")
+        prompt_section = source.split("__nexus_prompt_command", 1)[-1] if shell_name == "bash" else source.split("__nexus_precmd", 1)[-1]
+        if "__nexus_emit_catalog_once" in prompt_section:
+            fail(f"iteration-25 contract: {shell_name} catalog returned to the first-prompt critical path")
+
+def iteration_26_contracts() -> None:
+    """Guard pane-owned foreground input and the true Warp block lifecycle."""
+    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(errors="replace")
+    actions = (ROOT / "crates/nexus-ui/src/actions.rs").read_text(errors="replace")
+
+    for marker in (
+        "foreground_input_focus",
+        ".track_focus(&self.foreground_input_focus)",
+        "NexusForegroundProcess NexusBusyPrompt",
+        "foreground_input_active_for_mode",
+        "active_block_running",
+        "foreground_keystroke_bytes",
+        "modified_terminal_key_bytes",
+        "foreground_paste_bytes",
+        "MAX_FOREGROUND_PASTE_BYTES",
+        "WARP_RUNNING_BLOCK_MIN_HEIGHT",
+        "let footer: Option<AnyElement> = if warp_running",
+        "this.min_h(px(WARP_RUNNING_BLOCK_MIN_HEIGHT))",
+        "InteractionMode::AlternateScreenCapture",
+    ):
+        if marker not in pane:
+            fail(f"iteration-26 contract: foreground/Warp flow lost marker {marker!r}")
+
+    if pane.find("if self.foreground_input_active_for_mode(mode)") > pane.find(
+        "else if matches!(mode, InteractionMode::NativePrompt)"
+    ):
+        fail("iteration-26 contract: NativePrompt is checked before foreground PTY ownership")
+    if re.search(
+        r"let composer_interactive = matches!\(self\.effective_mode\(\), InteractionMode::NativePrompt\)"
+        r"(?![\s\S]{0,160}!foreground_input_active)",
+        pane,
+    ):
+        fail("iteration-26 contract: running block can still leave the native composer editable")
+    if "SHORT_COMMAND_CAPTURE_GRACE" in pane or "Timer::after(Duration::from_secs(1)).await;\n            self.expand_inline_capture" in pane:
+        fail("iteration-26 contract: timed full-terminal handoff returned")
+    if "PasteForegroundInput" not in actions or 'Some("NexusForegroundProcess")' not in actions:
+        fail("iteration-26 contract: scoped foreground paste action is missing")
 
 
 def required_assets() -> None:
@@ -710,6 +786,8 @@ def main() -> int:
     iteration_22_contracts()
     iteration_23_contracts()
     iteration_24_contracts()
+    iteration_25_contracts()
+    iteration_26_contracts()
     rust_source_sanity()
     required_assets()
     shell_syntax()

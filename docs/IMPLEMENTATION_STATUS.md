@@ -176,3 +176,19 @@ instead the stable loading surface offers an explicit Open terminal action. A pe
 setting can disable the short-command grace and enter terminal capture immediately.
 
 Cargo formatting/check/Clippy/tests and live macOS GPUI/PTY testing remain mandatory release gates.
+
+## Iteration 25 dual running-command presentation and startup path
+
+The current candidate removes the experimental one-second automatic switch from semantic blocks to the full terminal surface. Settings now expose two explicit modes: `PersistentComposer` keeps a locked command bar and low-frequency elapsed timer, while `WarpLike` removes only the editor surface and lets the new running block occupy that space. Both modes keep CWD/Git chrome stable and use the shared `gpui-terminal` key encoder for foreground PTY input. Genuine alternate-screen applications continue to use terminal capture.
+
+Bootstrap no longer combines the session timeout with a second six-second UI timer. The session snapshot is authoritative, the default integration timeout is one second, and expensive shell symbol discovery runs as a disowned one-shot task rather than inside the synchronous first-prompt hook. The classic fallback state is presented as usable terminal readiness rather than a shell failure.
+
+This remains a source candidate until Rust compilation and macOS GPUI/PTY acceptance tests pass.
+
+## Iteration 26 foreground input and Warp-style lifecycle
+
+Foreground command input no longer depends on a disabled composer or an unmounted terminal entity. A pane-owned GPUI focus handle is active whenever a local block is submitted/running outside alternate-screen capture. The associated key context excludes timeline selection shortcuts, converts terminal keystrokes through the shared encoder, adds modified xterm navigation/F-key sequences, supports bounded bracketed paste, and retains explicit session interruption for `Ctrl+C`.
+
+Warp-style presentation now removes the complete footer rather than only the editor. The running block replaces its initial vertical budget at the bottom and grows upward with output. Completion restores CWD/Git/input below the finished block. Pinned presentation retains the locked footer and elapsed status. Neither path performs a timed transition to the full terminal.
+
+True alternate-screen state remains protocol-authoritative and continues to render `TerminalView`. Source-level contracts and unit tests were added, but native macOS key dispatch, fullscreen Vim behavior and Cargo gates remain mandatory before promotion.

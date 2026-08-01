@@ -21,6 +21,7 @@ anyhow.workspace = true
 gpui.workspace = true
 gpui-component.workspace = true
 gpui-terminal.workspace = true
+alacritty_terminal.workspace = true
 tracing.workspace = true
 time.workspace = true
 flume.workspace = true

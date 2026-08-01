@@ -10,7 +10,7 @@ use gpui_component::spinner::Spinner;
 use nexus_ai::{
     AiActivityState, AiEvent, AiMessage, AiMessageRole, AiMode, AiTurnControl, AiTurnRequest,
 };
-use nexus_domain::{AiProviderKind, AppConfig, SessionStatus, TabId};
+use nexus_domain::{AiProviderKind, AppConfig, RunningCommandPresentation, SessionStatus, TabId};
 use nexus_history::HistoryClearScope;
 use nexus_mascot::{
     ActivityOutcome, AiActivity, AppActivitySummary, MascotState, frame_for, project_mascot_state,
@@ -5039,14 +5039,16 @@ impl WorkspaceView {
                         this.save_config(window, cx);
                     }),
                 ))
-                .child(toggle_row(
-                    "Keep command bar for short commands",
-                    "Avoid layout jumps for quick commands; long-running and interactive commands still open the real terminal surface after a short grace period.",
-                    self.config.terminal.keep_command_bar_for_short_commands,
-                    "general-short-command-bar-toggle",
+                .child(running_command_layout_row(
+                    self.config.terminal.running_command_presentation,
                     cx.listener(|this, _, window, cx| {
-                        this.config.terminal.keep_command_bar_for_short_commands =
-                            !this.config.terminal.keep_command_bar_for_short_commands;
+                        this.config.terminal.running_command_presentation =
+                            RunningCommandPresentation::PersistentComposer;
+                        this.save_config(window, cx);
+                    }),
+                    cx.listener(|this, _, window, cx| {
+                        this.config.terminal.running_command_presentation =
+                            RunningCommandPresentation::WarpLike;
                         this.save_config(window, cx);
                     }),
                 ))
@@ -6138,10 +6140,6 @@ fn section_title(label: &'static str) -> impl IntoElement {
         .child(label)
 }
 
-fn section_divider() -> impl IntoElement {
-    div().my_7().h(px(1.0)).bg(Palette::border())
-}
-
 fn theme_preview() -> impl IntoElement {
     div()
         .relative()
@@ -6170,6 +6168,90 @@ fn theme_preview() -> impl IntoElement {
                 .h(px(12.0))
                 .bg(Palette::accent()),
         )
+}
+
+fn running_command_layout_row(
+    selected: RunningCommandPresentation,
+    persistent_listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    warp_listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_6()
+        .mt_5()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(Palette::foreground())
+                        .child("Running command layout"),
+                )
+                .child(
+                    div()
+                        .max_w(px(500.0))
+                        .text_size(px(10.5))
+                        .text_color(Palette::muted())
+                        .child("Choose a locked command bar with full PTY key routing, or a Warp-style block flow that hides only the editor while a command runs."),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .w(px(300.0))
+                .rounded_lg()
+                .border_1()
+                .border_color(Palette::border())
+                .bg(Palette::background())
+                .p_1()
+                .child(running_command_layout_option(
+                    "running-layout-persistent",
+                    "Pinned command bar",
+                    matches!(selected, RunningCommandPresentation::PersistentComposer),
+                    persistent_listener,
+                ))
+                .child(running_command_layout_option(
+                    "running-layout-warp",
+                    "Warp-style blocks",
+                    matches!(selected, RunningCommandPresentation::WarpLike),
+                    warp_listener,
+                )),
+        )
+}
+
+fn running_command_layout_option(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex_1()
+        .rounded_md()
+        .px_3()
+        .py_2()
+        .cursor_pointer()
+        .text_size(px(10.5))
+        .text_color(if active {
+            Palette::foreground()
+        } else {
+            Palette::muted()
+        })
+        .bg(if active {
+            Palette::surface_raised()
+        } else {
+            Palette::background()
+        })
+        .hover(|this| this.bg(Palette::surface_raised()))
+        .child(label)
+        .on_click(listener)
 }
 
 fn toggle_row(

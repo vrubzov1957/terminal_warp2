@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.3.26 — pane-owned foreground input and true Warp block flow (2026-08-01)
+
+- Added a dedicated pane-level GPUI focus target for foreground PTY ownership so running commands receive ordinary text, arrows, navigation, function keys and control combinations in both pinned and Warp-style presentations.
+- Made foreground ownership depend on the active submitted/running block as well as `InlinePassthrough`, closing the shell-integration transition window where the projected mode could still read `NativePrompt`.
+- Added xterm modifier encoding for modified arrows, navigation and F-keys, retained application-cursor mode, explicit `Ctrl+C` interruption, and bounded bracketed clipboard paste.
+- Removed transcript selection key contexts while a foreground command owns stdin and reasserted the foreground focus after output clicks.
+- Reworked Warp-style execution so the entire CWD/Git/input footer disappears, the running block takes an equivalent initial vertical budget at the bottom, and output grows the block upward; the completed block remains above the restored footer.
+- Kept alternate-screen protocol state authoritative: Vim, Neovim, tmux and other fullscreen programs still render and receive input through the existing `TerminalView` capture surface.
+- Added unit and static contracts for terminal key bytes, paste normalization, focus ordering, Warp geometry and the absence of any timed fullscreen handoff.
+
+## 0.3.25 — dual running-command layouts and prompt-fast shell bootstrap (2026-08-01)
+
+- Removed the one-second automatic handoff to the full terminal surface; non-alternate-screen commands now remain in the block timeline for their complete lifetime.
+- Added two persisted General settings modes: a pinned locked command bar with elapsed time, and a Warp-style block flow that hides only the editor while preserving CWD/Git chrome.
+- Routed ordinary text, navigation, function and control keys through `gpui-terminal`'s terminal encoder while either block presentation is active; `Ctrl+C` retains the session interrupt path.
+- Kept true alternate-screen programs on the authoritative terminal capture surface rather than allowing a presentation preference to override PTY protocol state.
+- Removed the UI-owned six-second bootstrap fallback timer and made the session snapshot plus one-second integration timeout the only readiness authority.
+- Moved expensive alias/function/builtin/environment catalog enumeration into a one-shot disowned shell task so OSC 133/OSC 7 and prompt readiness are no longer blocked by large shell frameworks.
+- Replaced the misleading transient shell-unavailable text with neutral classic-terminal readiness and added migration from the iteration 24 boolean setting.
+- Added source contracts and unit-test cases for layout migration, timed status text and authoritative bootstrap transitions.
+
 ## 0.3.24 — scrollable Git Review and PTY-safe running-command handoff (2026-08-01)
 
 - Restored wheel/trackpad scrolling in the virtualized Git Review by keeping `UniformList` as the scroll owner and moving clipping responsibility to the fixed-height surrounding detail pane.
@@ -27,7 +48,7 @@
 - Changed Git branch context to green and local CWD plus standard ANSI blue output to the Nexus pastel-teal token, so ordinary `ls` files keep the default foreground while directory output uses the muted turquoise palette.
 - Improved tab identity: SSH tabs prefer the saved host label/address, active commands temporarily use the executable/first token, and local idle tabs continue to show their directory.
 - Adopted normal macOS window lifecycle semantics: closing the last window keeps Nexus available in the Dock, and activating the Dock icon recreates and focuses a main window.
-- Replaced the command-editor placeholder with `Run command.` and pinned placeholder/muted text to a neutral gray.
+- Replaced the command-editor placeholder with `Run command` and pinned placeholder/muted text to a neutral gray.
 
 ## 0.3.21 — Git Review, projected mascot and native AI foundation (2026-07-31)
 

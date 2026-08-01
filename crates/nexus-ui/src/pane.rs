@@ -3,11 +3,12 @@ use crate::{
     services::AppServices,
     theme::{Palette, domain_color, terminal_palette},
 };
+use alacritty_terminal::term::TermMode;
 use gpui::{
-    AnyElement, ClipboardItem, Context, Edges, Entity, EntityInputHandler, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render,
-    ScrollHandle, SharedString, Task, TextRun, Timer, UniformListScrollHandle, Window, div, font,
-    prelude::*, px, uniform_list,
+    AnyElement, ClipboardItem, Context, Edges, Entity, EntityInputHandler, FocusHandle,
+    IntoElement, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, Render, ScrollHandle, SharedString, Task, TextRun, Timer,
+    UniformListScrollHandle, Window, div, font, prelude::*, px, uniform_list,
 };
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::spinner::Spinner;
@@ -18,12 +19,15 @@ use gpui_component::{
         MoveToNextWord, MoveUp, Position, SelectAll as InputSelectAll,
     },
 };
-use gpui_terminal::{TerminalConfig as GpuiTerminalConfig, TerminalView};
+use gpui_terminal::{
+    TerminalConfig as GpuiTerminalConfig, TerminalView, input::keystroke_to_bytes,
+};
 use nexus_ai::AiContextSnapshot;
 use nexus_domain::{
     AppConfig, BlockId, BlockRecord, BlockStatus, ByteRange, ClipboardRequest, CommandSource,
     HistoryEntryId, InteractionMode, Osc52Policy, PaneKind, ProjectionSnapshot, RequestId,
-    SessionId, SessionStatus, ShellFamily, StyledLine, TerminalDimensions,
+    RunningCommandPresentation, SessionId, SessionStatus, ShellFamily, StyledLine,
+    TerminalDimensions, TerminalModes,
 };
 use nexus_ergonomics::{
     CommandDecoration, CommandValidityState, CompletionBatch, CompletionCandidate,
@@ -282,6 +286,7 @@ pub struct PaneView {
     composer: Entity<InputState>,
     composer_enhanced: bool,
     composer_focused: bool,
+    foreground_input_focus: FocusHandle,
     overlay_query: Entity<InputState>,
     block_search: Entity<InputState>,
     controller: ErgonomicsController,
@@ -300,6 +305,8 @@ pub struct PaneView {
     force_classic: bool,
     inline_capture_expanded: bool,
     running_surface_generation: u64,
+    running_elapsed_seconds: u64,
+    running_status_task: Option<Task<()>>,
     status_message: Option<String>,
     last_git_cwd: Option<PathBuf>,
     last_git_refresh_at: Option<Instant>,
@@ -431,8 +438,9 @@ impl PaneView {
                 .multi_line(true)
                 .rows(COMPOSER_MAX_ROWS)
                 .soft_wrap(true)
-                .placeholder("Run command.")
+                .placeholder("Run command")
         });
+        let foreground_input_focus = cx.focus_handle();
         let overlay_query = cx.new(|cx| InputState::new(window, cx).placeholder("Filter results"));
         let block_search = cx.new(|cx| {
             InputState::new(window, cx)
@@ -454,6 +462,7 @@ impl PaneView {
             composer: composer.clone(),
             composer_enhanced: false,
             composer_focused: true,
+            foreground_input_focus,
             overlay_query: overlay_query.clone(),
             block_search: block_search.clone(),
             controller: ErgonomicsController::new(initial_session),
@@ -470,6 +479,8 @@ impl PaneView {
             force_classic: false,
             inline_capture_expanded: false,
             running_surface_generation: 0,
+            running_elapsed_seconds: 0,
+            running_status_task: None,
             status_message: None,
             last_git_cwd: None,
             last_git_refresh_at: None,
@@ -713,7 +724,7 @@ impl PaneView {
                 .searchable(false)
                 .rows(COMPOSER_MAX_ROWS)
                 .soft_wrap(true)
-                .placeholder("Run command.")
+                .placeholder("Run command")
         });
         Self::subscribe_composer(&enhanced, window, cx);
         self.composer = enhanced.clone();
@@ -749,7 +760,6 @@ impl PaneView {
         self.snapshot.interaction_mode = InteractionMode::NativePrompt;
         self.session = Some(handle.clone());
         self.session_bootstrap_started_at = Instant::now();
-        let bootstrap_started_at = self.session_bootstrap_started_at;
         self.session_bootstrap_phase = SessionBootstrapPhase::Attaching;
         self.session_runtime_attached_at = Some(Instant::now());
         tracing::info!(
@@ -813,6 +823,8 @@ impl PaneView {
                     .update_in(cx, |this, window, cx| {
                         let old_generation = this.snapshot.generation;
                         let old_mode = this.effective_mode();
+                        let old_foreground_input_active =
+                            this.foreground_input_active_for_mode(old_mode);
                         let was_near_tail = this.pending_scroll_to_tail
                             || timeline_scroll_is_near_bottom(&this.timeline_scroll);
                         let old_tail = this
@@ -836,7 +848,6 @@ impl PaneView {
                             &this.snapshot.pane_kind,
                             this.snapshot.status,
                             this.snapshot.interaction_mode,
-                            this.session_bootstrap_started_at.elapsed(),
                         );
                         this.session_bootstrap_phase = stabilized_bootstrap_phase(
                             this.session_bootstrap_phase,
@@ -877,21 +888,30 @@ impl PaneView {
                         this.refresh_shell_catalog();
                         this.request_git_refresh(window, cx);
                         let new_mode = this.effective_mode();
-                        if old_mode != new_mode {
+                        let new_foreground_input_active =
+                            this.foreground_input_active_for_mode(new_mode);
+                        let mode_changed = old_mode != new_mode;
+                        let foreground_owner_changed =
+                            old_foreground_input_active != new_foreground_input_active;
+                        if mode_changed {
                             this.close_overlay(false, window, cx);
-                            if matches!(new_mode, InteractionMode::NativePrompt) {
-                                this.inline_capture_expanded = false;
-                                this.running_surface_generation =
-                                    this.running_surface_generation.wrapping_add(1);
-                            } else if matches!(new_mode, InteractionMode::InlinePassthrough)
-                                && matches!(this.snapshot.pane_kind, PaneKind::LocalShell)
-                            {
-                                this.prepare_running_command_surface(window, cx);
-                            }
                             this.controller.transition(ErgonomicsMode::from_interaction(
                                 new_mode,
                                 !this.composer.read(cx).value().is_empty(),
                             ));
+                        }
+                        if foreground_owner_changed {
+                            if new_foreground_input_active {
+                                this.prepare_running_command_surface(window, cx);
+                            } else {
+                                this.inline_capture_expanded = false;
+                                this.running_surface_generation =
+                                    this.running_surface_generation.wrapping_add(1);
+                                this.running_elapsed_seconds = 0;
+                                this.running_status_task = None;
+                            }
+                        }
+                        if mode_changed || foreground_owner_changed {
                             this.route_focus(new_mode, window, cx);
                         }
                         if this.snapshot.generation > old_generation
@@ -908,21 +928,6 @@ impl PaneView {
             }
         });
         self._tasks.push(snapshot_task);
-
-        let fallback_snapshot_task = cx.spawn_in(window, async move |this, cx| {
-            Timer::after(LOCAL_BOOTSTRAP_FALLBACK_GRACE).await;
-            let _ = this.update_in(cx, |this, _, _| {
-                if this.session_bootstrap_started_at == bootstrap_started_at
-                    && this.session_bootstrap_phase.is_pending()
-                    && matches!(&this.snapshot.pane_kind, PaneKind::LocalShell)
-                    && matches!(this.snapshot.status, SessionStatus::Ready)
-                    && let Some(session) = this.session.as_ref()
-                {
-                    session.request_snapshot();
-                }
-            });
-        });
-        self._tasks.push(fallback_snapshot_task);
 
         let event_task = cx.spawn_in(window, async move |this, cx| {
             while let Ok(event) = events.recv_async().await {
@@ -1333,12 +1338,17 @@ impl PaneView {
 
     pub fn apply_config(&mut self, config: AppConfig, window: &mut Window, cx: &mut Context<Self>) {
         let ergonomics_was_enabled = self.config.ergonomics.enabled;
+        let running_presentation_changed = self.config.terminal.running_command_presentation
+            != config.terminal.running_command_presentation;
         self.config = config;
         if ergonomics_was_enabled && !self.config.ergonomics.enabled {
             self.close_overlay(false, window, cx);
             self.controller.cancel_all();
             self.controller.suggestion = None;
             self.path_decorations.clear();
+        }
+        if running_presentation_changed && self.foreground_input_active() {
+            self.prepare_running_command_surface(window, cx);
         }
         self.update_editor_snapshot(window, cx);
         cx.notify();
@@ -1396,27 +1406,60 @@ impl PaneView {
     }
 
     fn route_focus(&self, mode: InteractionMode, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(mode, InteractionMode::NativePrompt) {
+        if self.foreground_input_active_for_mode(mode) {
+            // A submitted/running block owns stdin even during the brief interval where
+            // shell integration has not yet switched the projected mode away from
+            // NativePrompt. Check foreground ownership before the mode-only prompt branch.
+            self.foreground_input_focus.focus(window);
+        } else if matches!(mode, InteractionMode::NativePrompt) {
             self.composer
                 .update(cx, |input, cx| input.focus(window, cx));
-        } else if !matches!(mode, InteractionMode::InlinePassthrough)
-            || self.inline_capture_expanded
-            || matches!(&self.snapshot.pane_kind, PaneKind::Ssh { .. })
-        {
+        } else {
             self.focus_terminal(window, cx);
         }
+    }
+
+    fn foreground_input_active_for_mode(&self, mode: InteractionMode) -> bool {
+        if self.inline_capture_expanded
+            || !matches!(&self.snapshot.pane_kind, PaneKind::LocalShell)
+            || matches!(
+                mode,
+                InteractionMode::AlternateScreenCapture
+                    | InteractionMode::ClassicTerminalFallback
+            )
+        {
+            return false;
+        }
+
+        let active_block_running = self
+            .snapshot
+            .active_block
+            .and_then(|id| self.snapshot.blocks.iter().find(|block| block.id == id))
+            .is_some_and(BlockRecord::is_running);
+        matches!(mode, InteractionMode::InlinePassthrough) || active_block_running
+    }
+
+    fn foreground_input_active(&self) -> bool {
+        self.foreground_input_active_for_mode(self.effective_mode())
+    }
+
+    fn warp_running_layout_active(&self) -> bool {
+        self.foreground_input_active()
+            && matches!(
+                self.config.terminal.running_command_presentation,
+                RunningCommandPresentation::WarpLike
+            )
+            && self
+                .snapshot
+                .active_block
+                .and_then(|id| self.snapshot.blocks.iter().find(|block| block.id == id))
+                .is_some_and(BlockRecord::is_running)
     }
 
     fn focus_terminal(&self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(terminal) = &self.terminal {
             terminal.read(cx).focus_handle().focus(window);
         }
-    }
-
-    fn expand_inline_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.inline_capture_expanded = true;
-        self.focus_terminal(window, cx);
-        cx.notify();
     }
 
     fn collapse_inline_capture(&mut self, cx: &mut Context<Self>) {
@@ -1454,40 +1497,50 @@ impl PaneView {
     fn prepare_running_command_surface(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.running_surface_generation = self.running_surface_generation.wrapping_add(1);
         let generation = self.running_surface_generation;
-        if !self.config.terminal.keep_command_bar_for_short_commands {
-            self.inline_capture_expanded = true;
-            self.focus_terminal(window, cx);
+        self.running_elapsed_seconds = 0;
+        self.inline_capture_expanded = false;
+
+        // Keep the block timeline visible, but move focus to a dedicated pane-level
+        // node. The composer may be disabled or completely absent in Warp mode, so it
+        // cannot be the keyboard owner while the foreground process is running.
+        self.composer_focused = false;
+        self.foreground_input_focus.focus(window);
+
+        self.running_status_task = None;
+        if !matches!(
+            self.config.terminal.running_command_presentation,
+            RunningCommandPresentation::PersistentComposer
+        ) {
             return;
         }
 
-        self.inline_capture_expanded = false;
-        let task = cx.spawn_in(window, async move |this, cx| {
-            Timer::after(SHORT_COMMAND_CAPTURE_GRACE).await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                if this.running_surface_generation != generation {
-                    return;
+        self.running_status_task = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                Timer::after(Duration::from_secs(1)).await;
+                let keep_ticking = this
+                    .update_in(cx, |this, _, cx| {
+                        let still_running = this.running_surface_generation == generation
+                            && this.foreground_input_active()
+                            && this
+                                .snapshot
+                                .active_block
+                                .and_then(|id| {
+                                    this.snapshot.blocks.iter().find(|block| block.id == id)
+                                })
+                                .is_some_and(BlockRecord::is_running);
+                        if still_running {
+                            this.running_elapsed_seconds =
+                                this.running_elapsed_seconds.saturating_add(1);
+                            cx.notify();
+                        }
+                        still_running
+                    })
+                    .unwrap_or(false);
+                if !keep_ticking {
+                    break;
                 }
-                let still_running = this
-                    .snapshot
-                    .active_block
-                    .and_then(|id| this.snapshot.blocks.iter().find(|block| block.id == id))
-                    .is_some_and(BlockRecord::is_running);
-                if still_running
-                    && matches!(
-                        this.snapshot.interaction_mode,
-                        InteractionMode::InlinePassthrough
-                    )
-                {
-                    // A short command keeps the stable command bar. A command which survives
-                    // the grace period is treated as interactive/streaming and receives the
-                    // genuine terminal input surface, preserving every PTY key protocol.
-                    this.inline_capture_expanded = true;
-                    this.focus_terminal(window, cx);
-                    cx.notify();
-                }
-            });
-        });
-        self._tasks.push(task);
+            }
+        }));
     }
 
     fn submit(
@@ -3612,7 +3665,14 @@ impl PaneView {
             .map_or_else(HashSet::new, |selection| {
                 selected_timeline_block_ids_for(&transcript, selection)
             });
-        let pane_context = if selection_range.is_some() {
+        let foreground_input_active = self.foreground_input_active();
+        let warp_running = self.warp_running_layout_active();
+        let pane_context = if foreground_input_active {
+            // Foreground PTY input intentionally excludes NexusPane selection bindings.
+            // Otherwise Ctrl+A/C are claimed by transcript actions before the running
+            // process can receive them.
+            "NexusForegroundProcess NexusBusyPrompt"
+        } else if selection_range.is_some() {
             // GPUI contexts may contain multiple identifiers. Preserve the ordinary
             // pane scope while adding a selection-specific identifier so both global
             // pane actions and transcript copy bindings remain active.
@@ -3643,19 +3703,39 @@ impl PaneView {
             })
             .collect();
         let composer_interactive = matches!(self.effective_mode(), InteractionMode::NativePrompt)
+            && !foreground_input_active
             && matches!(self.session_bootstrap_phase, SessionBootstrapPhase::Ready)
             && self.session.is_some();
-        let footer: AnyElement = self
-            .render_composer(cwd, composer_interactive, window, cx)
-            .into_any_element();
+        let footer: Option<AnyElement> = if warp_running {
+            None
+        } else {
+            Some(
+                self.render_composer(cwd, composer_interactive, window, cx)
+                    .into_any_element(),
+            )
+        };
 
         div()
             .key_context(pane_context)
-            .capture_action(cx.listener(Self::capture_input_select_all))
-            .capture_action(cx.listener(Self::capture_input_copy))
-            .capture_key_down(cx.listener(Self::handle_timeline_key_down))
+            .track_focus(&self.foreground_input_focus)
+            .when(!foreground_input_active, |this| {
+                this.capture_action(cx.listener(Self::capture_input_select_all))
+                    .capture_action(cx.listener(Self::capture_input_copy))
+                    .capture_key_down(cx.listener(Self::handle_timeline_key_down))
+            })
+            .when(foreground_input_active, |this| {
+                this.capture_key_down(cx.listener(Self::handle_busy_composer_key_down))
+                    .on_action(cx.listener(Self::interrupt_running_command))
+                    .on_action(cx.listener(Self::paste_foreground_input))
+            })
             .capture_any_mouse_down(cx.listener(
-                |this, event: &MouseDownEvent, _, cx| {
+                |this, event: &MouseDownEvent, window, cx| {
+                    if event.button == MouseButton::Left && this.foreground_input_active() {
+                        // Clicking output must not strand keyboard focus on an incidental child.
+                        // While a foreground process owns stdin, the pane-level terminal input
+                        // focus remains authoritative in both pinned and Warp-style layouts.
+                        this.foreground_input_focus.focus(window);
+                    }
                     if event.button == MouseButton::Left
                         && (this.focused_block.take().is_some()
                             || this.open_block_menu.take().is_some())
@@ -3766,7 +3846,7 @@ impl PaneView {
                             .flex_shrink_0(),
                     ),
             )
-            .child(footer)
+            .when_some(footer, |this, footer| this.child(footer))
             .when(self.open_block_menu.is_some(), |this| {
                 this.child(
                     div()
@@ -3861,6 +3941,9 @@ impl PaneView {
             .to_owned()
             .into();
         let transcript_block = transcript.block(id);
+        let warp_running_block = block.is_running()
+            && self.warp_running_layout_active()
+            && self.snapshot.active_block == Some(id);
 
         div()
             .id(("block", index))
@@ -3869,6 +3952,9 @@ impl PaneView {
             .flex_col()
             .mx_3()
             .mt_3()
+            .when(warp_running_block, |this| {
+                this.min_h(px(WARP_RUNNING_BLOCK_MIN_HEIGHT))
+            })
             .rounded_lg()
             .border_1()
             .border_color(if focused {
@@ -4647,35 +4733,65 @@ impl PaneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !matches!(self.effective_mode(), InteractionMode::InlinePassthrough)
-            || self.inline_capture_expanded
-        {
+        if !self.foreground_input_active() {
             return;
         }
         let modifiers = event.keystroke.modifiers;
-        if !modifiers.control || modifiers.alt || modifiers.shift || modifiers.platform {
+        if modifiers.platform {
+            // Platform shortcuts remain application-owned. Cmd+V is routed through the
+            // scoped PasteForegroundInput action to avoid dispatching clipboard content twice.
             return;
         }
-        let key = event.keystroke.key.as_str();
-        if is_c_key(key) {
+        if modifiers.control && is_c_key(event.keystroke.key.as_str()) {
             cx.stop_propagation();
             self.interrupt_running_command(&InterruptRunningCommand, window, cx);
-        } else if key.eq_ignore_ascii_case("z") {
-            cx.stop_propagation();
-            if let Some(session) = &self.session
-                && let Err(error) = session.write_raw(vec![0x1a])
-            {
-                self.status_message = Some(error.to_string());
-                cx.notify();
-            }
-        } else if key == "\\" {
-            cx.stop_propagation();
-            if let Some(session) = &self.session
-                && let Err(error) = session.write_raw(vec![0x1c])
-            {
-                self.status_message = Some(error.to_string());
-                cx.notify();
-            }
+            return;
+        }
+
+        let Some(bytes) = foreground_keystroke_bytes(&event.keystroke, &self.snapshot.modes) else {
+            return;
+        };
+        cx.stop_propagation();
+        self.write_foreground_bytes(bytes, cx);
+    }
+
+    fn paste_foreground_input(
+        &mut self,
+        _: &PasteForegroundInput,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.foreground_input_active() {
+            return;
+        }
+        cx.stop_propagation();
+        self.paste_clipboard_into_foreground(cx);
+    }
+
+    fn paste_clipboard_into_foreground(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
+        let normalized = normalize_foreground_paste(&text);
+        if normalized.len() > MAX_FOREGROUND_PASTE_BYTES {
+            self.status_message = Some(format!(
+                "Paste is too large for direct terminal input ({} bytes; limit {} bytes)",
+                normalized.len(),
+                MAX_FOREGROUND_PASTE_BYTES
+            ));
+            cx.notify();
+            return;
+        }
+        let bytes = foreground_paste_bytes(&normalized, self.snapshot.modes.bracketed_paste);
+        self.write_foreground_bytes(bytes, cx);
+    }
+
+    fn write_foreground_bytes(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        if let Some(session) = &self.session
+            && let Err(error) = session.write_raw(bytes)
+        {
+            self.status_message = Some(error.to_string());
+            cx.notify();
         }
     }
 
@@ -4865,11 +4981,21 @@ impl PaneView {
         let terminal_failed = matches!(self.session_bootstrap_phase, SessionBootstrapPhase::Failed);
         let command_running =
             !session_starting && !classic_fallback_ready && !terminal_failed && !interactive;
+        let persistent_running = command_running
+            && matches!(
+                self.config.terminal.running_command_presentation,
+                RunningCommandPresentation::PersistentComposer
+            );
+        let warp_running = command_running
+            && matches!(
+                self.config.terminal.running_command_presentation,
+                RunningCommandPresentation::WarpLike
+            );
         let startup_label = self.session_bootstrap_phase.label();
         let footer_hint = if session_starting {
             "Input is locked while the PTY and shell integration are starting".to_owned()
         } else if classic_fallback_ready {
-            "Shell integration was not detected; open the classic terminal to continue".to_owned()
+            "Semantic prompt was not detected; the classic terminal is ready".to_owned()
         } else if terminal_failed {
             "The terminal session is unavailable".to_owned()
         } else if !interactive {
@@ -4884,13 +5010,18 @@ impl PaneView {
             "⌃R history · ⌃T files · Tab/→ accept · Alt+→ word".to_owned()
         };
 
+        let composer_height = if warp_running {
+            COMPOSER_CHROME_HEIGHT
+        } else {
+            metrics.total_height
+        };
         let root = div()
             .key_context(prompt_context)
             .flex()
             .flex_col()
             .flex_shrink_0()
             .w_full()
-            .min_h(px(metrics.total_height))
+            .min_h(px(composer_height))
             .h_auto()
             .border_t_1()
             .border_color(Palette::border())
@@ -4928,8 +5059,10 @@ impl PaneView {
                 .on_action(cx.listener(Self::select_all_terminal_text))
                 .on_action(cx.listener(Self::copy_terminal_selection))
         } else {
-            root.capture_key_down(cx.listener(Self::handle_busy_composer_key_down))
-                .on_action(cx.listener(Self::interrupt_running_command))
+            // The disabled composer is presentation only. Foreground input is captured by
+            // the pane-level focus node so the same keyboard path works when Warp mode
+            // removes the footer completely.
+            root
         };
 
         let right_controls: AnyElement = if interactive {
@@ -5022,13 +5155,6 @@ impl PaneView {
                         .child("Running"),
                 )
                 .child(action_button(
-                    "expand-inline-capture",
-                    "Terminal input",
-                    cx.listener(|this, _, window, cx| {
-                        this.expand_inline_capture(window, cx);
-                    }),
-                ))
-                .child(action_button(
                     "interrupt-running-command",
                     "Interrupt",
                     cx.listener(|this, _, window, cx| {
@@ -5040,146 +5166,153 @@ impl PaneView {
             div().into_any_element()
         };
 
-        let editor_surface: AnyElement = if interactive {
-            div()
-                .flex()
-                .relative()
-                .h(px(metrics.editor_height))
-                .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                    if event.button == MouseButton::Left {
-                        let changed = !this.composer_focused
-                            || this.timeline_selection.take().is_some()
-                            || this.focused_block.take().is_some()
-                            || this.open_block_menu.take().is_some();
-                        this.composer_focused = true;
-                        if changed {
-                            cx.notify();
+        let editor_surface: Option<AnyElement> = if interactive {
+            Some(
+                div()
+                    .flex()
+                    .relative()
+                    .h(px(metrics.editor_height))
+                    .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                        if event.button == MouseButton::Left {
+                            let changed = !this.composer_focused
+                                || this.timeline_selection.take().is_some()
+                                || this.focused_block.take().is_some()
+                                || this.open_block_menu.take().is_some();
+                            this.composer_focused = true;
+                            if changed {
+                                cx.notify();
+                            }
                         }
-                    }
-                }))
-                .overflow_hidden()
-                .rounded_lg()
-                .bg(Palette::surface_muted())
-                .border_1()
-                .border_color(Palette::border())
-                .px_2()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .min_h(px(metrics.editor_height - 2.0))
-                        .h_auto()
-                        .w(px(28.0))
-                        .flex_shrink_0()
-                        .text_color(Palette::accent())
-                        .font_family(font_family.clone())
-                        .child("❯"),
-                )
-                .child(
-                    div()
-                        .relative()
-                        .flex()
-                        .items_center()
-                        .flex_1()
-                        .w_full()
-                        .h(px(metrics.editor_height - 2.0))
-                        .min_w_0()
-                        .overflow_hidden()
-                        .font_family(font_family.clone())
-                        .text_size(px(self.config.terminal.font_size))
-                        .line_height(input_line_height)
-                        .text_color(input_color)
-                        .when_some(inline_ghost.clone(), |this, suffix| {
-                            this.child(
-                                div()
-                                    .absolute()
-                                    .top(px(0.0))
-                                    .bottom(px(0.0))
-                                    .left(ghost_prefix_width)
-                                    .right(px(0.0))
-                                    .flex()
-                                    .items_center()
+                    }))
+                    .overflow_hidden()
+                    .rounded_lg()
+                    .bg(Palette::surface_muted())
+                    .border_1()
+                    .border_color(Palette::border())
+                    .px_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .min_h(px(metrics.editor_height - 2.0))
+                            .h_auto()
+                            .w(px(28.0))
+                            .flex_shrink_0()
+                            .text_color(Palette::accent())
+                            .font_family(font_family.clone())
+                            .child("❯"),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .flex_1()
+                            .w_full()
+                            .h(px(metrics.editor_height - 2.0))
+                            .min_w_0()
+                            .overflow_hidden()
+                            .font_family(font_family.clone())
+                            .text_size(px(self.config.terminal.font_size))
+                            .line_height(input_line_height)
+                            .text_color(input_color)
+                            .when_some(inline_ghost.clone(), |this, suffix| {
+                                this.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(0.0))
+                                        .bottom(px(0.0))
+                                        .left(ghost_prefix_width)
+                                        .right(px(0.0))
+                                        .flex()
+                                        .items_center()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .font_family(font_family.clone())
+                                        .text_size(px(self.config.terminal.font_size))
+                                        .line_height(input_line_height)
+                                        .text_color(Palette::faint())
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .line_clamp(1)
+                                                .child(suffix),
+                                        ),
+                                )
+                            })
+                            .child(
+                                Input::new(&self.composer)
+                                    .appearance(false)
+                                    .px_0()
+                                    .py_0()
+                                    .h(px(editor_content_height))
+                                    .flex_1()
+                                    .w_full()
                                     .min_w_0()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
                                     .font_family(font_family.clone())
                                     .text_size(px(self.config.terminal.font_size))
                                     .line_height(input_line_height)
-                                    .text_color(Palette::faint())
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .min_w_0()
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_ellipsis()
-                                            .line_clamp(1)
-                                            .child(suffix),
-                                    ),
-                            )
-                        })
-                        .child(
-                            Input::new(&self.composer)
-                                .appearance(false)
-                                .px_0()
-                                .py_0()
-                                .h(px(editor_content_height))
-                                .flex_1()
-                                .w_full()
-                                .min_w_0()
-                                .font_family(font_family.clone())
-                                .text_size(px(self.config.terminal.font_size))
-                                .line_height(input_line_height)
-                                .text_color(input_color),
-                        ),
-                )
-                .into_any_element()
+                                    .text_color(input_color),
+                            ),
+                    )
+                    .into_any_element(),
+            )
+        } else if warp_running {
+            None
         } else {
-            div()
-                .flex()
-                .relative()
-                .h(px(metrics.editor_height))
-                .overflow_hidden()
-                .rounded_lg()
-                .bg(Palette::surface_muted())
-                .border_1()
-                .border_color(Palette::border())
-                .px_2()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .min_h(px(metrics.editor_height - 2.0))
-                        .w(px(28.0))
-                        .flex_shrink_0()
-                        .font_family(font_family.clone())
-                        .text_color(Palette::faint())
-                        .child("❯"),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .h(px(metrics.editor_height - 2.0))
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .font_family(font_family.clone())
-                        .text_size(px(self.config.terminal.font_size))
-                        .text_color(Palette::faint())
-                        .child(if session_starting {
-                            "Terminal is loading…"
-                        } else if classic_fallback_ready {
-                            "Shell integration unavailable — open classic terminal"
-                        } else if terminal_failed {
-                            "Terminal is unavailable"
-                        } else {
-                            "Command is running… Press Ctrl+C to stop"
-                        }),
-                )
-                .into_any_element()
+            Some(
+                div()
+                    .flex()
+                    .relative()
+                    .h(px(metrics.editor_height))
+                    .overflow_hidden()
+                    .rounded_lg()
+                    .bg(Palette::surface_muted())
+                    .border_1()
+                    .border_color(Palette::border())
+                    .px_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .min_h(px(metrics.editor_height - 2.0))
+                            .w(px(28.0))
+                            .flex_shrink_0()
+                            .font_family(font_family.clone())
+                            .text_color(Palette::faint())
+                            .child("❯"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .h(px(metrics.editor_height - 2.0))
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .font_family(font_family.clone())
+                            .text_size(px(self.config.terminal.font_size))
+                            .text_color(Palette::faint())
+                            .child(if session_starting {
+                                "Terminal is loading…".to_owned()
+                            } else if classic_fallback_ready {
+                                "Semantic prompt not detected — classic terminal is ready"
+                                    .to_owned()
+                            } else if terminal_failed {
+                                "Terminal is unavailable".to_owned()
+                            } else {
+                                running_command_status(self.running_elapsed_seconds)
+                            }),
+                    )
+                    .into_any_element(),
+            )
         };
 
         root.child(
@@ -5220,7 +5353,9 @@ impl PaneView {
                 )
                 .child(right_controls),
         )
-        .child(editor_surface)
+        .when_some(editor_surface, |this, editor_surface| {
+            this.child(editor_surface)
+        })
         .child(
             div()
                 .flex()
@@ -5234,8 +5369,12 @@ impl PaneView {
                     self.status_message
                         .clone()
                         .unwrap_or_else(|| mode_label(self.effective_mode()).to_owned())
+                } else if persistent_running {
+                    "PTY input active".to_owned()
+                } else if warp_running {
+                    "Running block · PTY input active".to_owned()
                 } else {
-                    "running".to_owned()
+                    self.session_bootstrap_phase.label().to_owned()
                 }),
         )
     }
@@ -7371,6 +7510,10 @@ const COMPOSER_MAX_ROWS: usize = 3;
 const COMPOSER_CHROME_HEIGHT: f32 = 56.0;
 const COMPOSER_MIN_EDITOR_HEIGHT: f32 = 36.0;
 const COMPOSER_EDITOR_VERTICAL_PADDING: f32 = 16.0;
+// mt_3 contributes the remaining 12 px, so the initial Warp running block occupies
+// the same 92 px vertical budget as the one-row composer it replaces.
+const WARP_RUNNING_BLOCK_MIN_HEIGHT: f32 = 80.0;
+const MAX_FOREGROUND_PASTE_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ComposerVerticalRoute {
@@ -7411,6 +7554,99 @@ fn is_a_key(key: &str) -> bool {
 
 fn is_c_key(key: &str) -> bool {
     key.eq_ignore_ascii_case("c")
+}
+
+fn foreground_keystroke_bytes(keystroke: &Keystroke, modes: &TerminalModes) -> Option<Vec<u8>> {
+    if let Some(bytes) = modified_terminal_key_bytes(keystroke) {
+        return Some(bytes);
+    }
+
+    // gpui-terminal owns the canonical ordinary terminal mapping (text, Ctrl+A-Z,
+    // Alt, navigation, F-keys). Preserve application-cursor mode for foreground
+    // programs that negotiate it while they are still rendered inside a block.
+    let mut mode = TermMode::empty();
+    if modes.application_cursor {
+        mode.insert(TermMode::APP_CURSOR);
+    }
+
+    if keystroke.modifiers.alt
+        && !keystroke.modifiers.control
+        && let Some(key_char) = keystroke.key_char.as_deref()
+        && !key_char.is_ascii()
+    {
+        let mut bytes = Vec::with_capacity(1 + key_char.len());
+        bytes.push(0x1b);
+        bytes.extend_from_slice(key_char.as_bytes());
+        return Some(bytes);
+    }
+
+    keystroke_to_bytes(keystroke, mode)
+}
+
+fn modified_terminal_key_bytes(keystroke: &Keystroke) -> Option<Vec<u8>> {
+    let modifiers = keystroke.modifiers;
+    if modifiers.platform || modifiers.function {
+        return None;
+    }
+    let modifier_code = 1
+        + u8::from(modifiers.shift)
+        + 2 * u8::from(modifiers.alt)
+        + 4 * u8::from(modifiers.control);
+    if modifiers.shift
+        && !modifiers.alt
+        && !modifiers.control
+        && keystroke.key.eq_ignore_ascii_case("tab")
+    {
+        return Some(b"\x1b[Z".to_vec());
+    }
+    if modifier_code == 1 {
+        return None;
+    }
+
+    let key = keystroke.key.to_ascii_lowercase();
+    let sequence = match key.as_str() {
+        "up" => format!("\x1b[1;{modifier_code}A"),
+        "down" => format!("\x1b[1;{modifier_code}B"),
+        "right" => format!("\x1b[1;{modifier_code}C"),
+        "left" => format!("\x1b[1;{modifier_code}D"),
+        "home" => format!("\x1b[1;{modifier_code}H"),
+        "end" => format!("\x1b[1;{modifier_code}F"),
+        "insert" => format!("\x1b[2;{modifier_code}~"),
+        "delete" => format!("\x1b[3;{modifier_code}~"),
+        "pageup" => format!("\x1b[5;{modifier_code}~"),
+        "pagedown" => format!("\x1b[6;{modifier_code}~"),
+        "f1" => format!("\x1b[1;{modifier_code}P"),
+        "f2" => format!("\x1b[1;{modifier_code}Q"),
+        "f3" => format!("\x1b[1;{modifier_code}R"),
+        "f4" => format!("\x1b[1;{modifier_code}S"),
+        "f5" => format!("\x1b[15;{modifier_code}~"),
+        "f6" => format!("\x1b[17;{modifier_code}~"),
+        "f7" => format!("\x1b[18;{modifier_code}~"),
+        "f8" => format!("\x1b[19;{modifier_code}~"),
+        "f9" => format!("\x1b[20;{modifier_code}~"),
+        "f10" => format!("\x1b[21;{modifier_code}~"),
+        "f11" => format!("\x1b[23;{modifier_code}~"),
+        "f12" => format!("\x1b[24;{modifier_code}~"),
+        _ => return None,
+    };
+    Some(sequence.into_bytes())
+}
+
+fn normalize_foreground_paste(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\0', "")
+}
+
+fn foreground_paste_bytes(text: &str, bracketed_paste: bool) -> Vec<u8> {
+    if !bracketed_paste {
+        return text.as_bytes().to_vec();
+    }
+    let mut bytes = Vec::with_capacity(text.len() + 12);
+    bytes.extend_from_slice(b"\x1b[200~");
+    bytes.extend_from_slice(text.as_bytes());
+    bytes.extend_from_slice(b"\x1b[201~");
+    bytes
 }
 
 fn is_escape_key(key: &str) -> bool {
@@ -7660,33 +7896,35 @@ fn format_duration(milliseconds: u64) -> String {
     }
 }
 
-const SHORT_COMMAND_CAPTURE_GRACE: Duration = Duration::from_secs(1);
-const LOCAL_BOOTSTRAP_FALLBACK_GRACE: Duration = Duration::from_secs(6);
+fn running_command_status(elapsed_seconds: u64) -> String {
+    const BASE: &str = "Command is running… Press Ctrl+C to stop";
+    if elapsed_seconds > 1 {
+        format!("{BASE} ({elapsed_seconds}s)")
+    } else {
+        BASE.to_owned()
+    }
+}
 
 fn bootstrap_phase_for_snapshot(
     pane_kind: &PaneKind,
     status: SessionStatus,
     interaction_mode: InteractionMode,
-    elapsed: Duration,
 ) -> SessionBootstrapPhase {
     match status {
         SessionStatus::Failed | SessionStatus::Exited | SessionStatus::Disconnected => {
             SessionBootstrapPhase::Failed
         }
         SessionStatus::Starting => SessionBootstrapPhase::WaitingForPrompt,
-        SessionStatus::Ready
-            if !matches!(pane_kind, PaneKind::LocalShell)
-                || matches!(interaction_mode, InteractionMode::NativePrompt)
-                || (elapsed >= LOCAL_BOOTSTRAP_FALLBACK_GRACE
-                    && matches!(interaction_mode, InteractionMode::ClassicTerminalFallback)) =>
-        {
-            if matches!(interaction_mode, InteractionMode::ClassicTerminalFallback) {
-                SessionBootstrapPhase::ClassicFallbackReady
-            } else {
-                SessionBootstrapPhase::Ready
-            }
+        SessionStatus::Ready if !matches!(pane_kind, PaneKind::LocalShell) => {
+            SessionBootstrapPhase::Ready
         }
-        SessionStatus::Ready => SessionBootstrapPhase::WaitingForPrompt,
+        SessionStatus::Ready => match interaction_mode {
+            InteractionMode::NativePrompt => SessionBootstrapPhase::Ready,
+            InteractionMode::ClassicTerminalFallback => SessionBootstrapPhase::ClassicFallbackReady,
+            InteractionMode::InlinePassthrough | InteractionMode::AlternateScreenCapture => {
+                SessionBootstrapPhase::WaitingForPrompt
+            }
+        },
     }
 }
 
@@ -7725,22 +7963,28 @@ fn on_off(value: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        ComposerVerticalRoute, SessionBootstrapPhase, TimelineSelection, TimelineTranscript,
-        TranscriptBlock, TranscriptLine, TranscriptLineKind, bootstrap_phase_for_snapshot,
-        byte_offset_for_terminal_column, byte_range_to_input_positions, composer_metrics,
-        composer_vertical_route, explicit_editor_rows, floor_char_boundary, git_context_summary,
-        git_review_render_rows, history_display_command, history_draft_command,
-        inline_suggestion_is_safe, ipv4_segments, is_down_key, is_enter_key, is_escape_key,
-        is_ipv4_address, is_right_key, is_tab_key, is_up_key,
-        remove_inserted_newline_before_cursor, selected_timeline_block_ids_for,
-        stabilized_bootstrap_phase, timeline_selection_range_for, transcript_line_selection_range,
+        COMPOSER_CHROME_HEIGHT, COMPOSER_MIN_EDITOR_HEIGHT, ComposerVerticalRoute,
+        SessionBootstrapPhase, TimelineSelection, TimelineTranscript, TranscriptBlock,
+        TranscriptLine, TranscriptLineKind, WARP_RUNNING_BLOCK_MIN_HEIGHT,
+        bootstrap_phase_for_snapshot, byte_offset_for_terminal_column,
+        byte_range_to_input_positions, composer_metrics, composer_vertical_route,
+        explicit_editor_rows, floor_char_boundary, foreground_keystroke_bytes,
+        foreground_paste_bytes, git_context_summary, git_review_render_rows,
+        history_display_command, history_draft_command, inline_suggestion_is_safe, ipv4_segments,
+        is_down_key, is_enter_key, is_escape_key, is_ipv4_address, is_right_key, is_tab_key,
+        is_up_key, normalize_foreground_paste, remove_inserted_newline_before_cursor,
+        running_command_status, selected_timeline_block_ids_for, stabilized_bootstrap_phase,
+        timeline_selection_range_for, transcript_line_selection_range,
     };
+    use gpui::Keystroke;
     use gpui_component::input::Position;
-    use nexus_domain::{BlockId, BlockStatus, ByteRange, InteractionMode, PaneKind, SessionStatus};
+    use nexus_domain::{
+        BlockId, BlockStatus, ByteRange, InteractionMode, PaneKind, SessionStatus, TerminalModes,
+    };
     use nexus_ergonomics::{CompletionSource, Suggestion};
     use nexus_git_review::{DiffHunk, DiffLine, DiffLineKind, GitFileDiff, GitFileStatus};
     use nexus_intelligence::{GitContext, GitOperation};
-    use std::{path::PathBuf, sync::Arc, time::Duration};
+    use std::{path::PathBuf, sync::Arc};
 
     #[test]
     fn session_bootstrap_phase_exposes_only_real_pending_states() {
@@ -7757,22 +8001,20 @@ mod tests {
     }
 
     #[test]
-    fn local_bootstrap_waits_for_native_prompt_before_revealing_terminal_surface() {
+    fn local_bootstrap_uses_the_authoritative_session_state_without_a_second_grace_timer() {
         assert_eq!(
             bootstrap_phase_for_snapshot(
                 &PaneKind::LocalShell,
                 SessionStatus::Ready,
                 InteractionMode::ClassicTerminalFallback,
-                Duration::from_secs(1),
             ),
-            SessionBootstrapPhase::WaitingForPrompt
+            SessionBootstrapPhase::ClassicFallbackReady
         );
         assert_eq!(
             bootstrap_phase_for_snapshot(
                 &PaneKind::LocalShell,
                 SessionStatus::Ready,
                 InteractionMode::NativePrompt,
-                Duration::from_secs(1),
             ),
             SessionBootstrapPhase::Ready
         );
@@ -7781,27 +8023,71 @@ mod tests {
                 &PaneKind::LocalShell,
                 SessionStatus::Ready,
                 InteractionMode::AlternateScreenCapture,
-                Duration::from_secs(1),
             ),
             SessionBootstrapPhase::WaitingForPrompt
         );
+    }
+
+    #[test]
+    fn running_command_label_adds_a_counter_only_after_one_second() {
         assert_eq!(
-            bootstrap_phase_for_snapshot(
-                &PaneKind::LocalShell,
-                SessionStatus::Ready,
-                InteractionMode::AlternateScreenCapture,
-                Duration::from_secs(10),
-            ),
-            SessionBootstrapPhase::WaitingForPrompt
+            running_command_status(0),
+            "Command is running… Press Ctrl+C to stop"
         );
         assert_eq!(
-            bootstrap_phase_for_snapshot(
-                &PaneKind::LocalShell,
-                SessionStatus::Ready,
-                InteractionMode::ClassicTerminalFallback,
-                Duration::from_secs(6),
-            ),
-            SessionBootstrapPhase::ClassicFallbackReady
+            running_command_status(1),
+            "Command is running… Press Ctrl+C to stop"
+        );
+        assert_eq!(
+            running_command_status(3),
+            "Command is running… Press Ctrl+C to stop (3s)"
+        );
+    }
+
+    #[test]
+    fn foreground_input_uses_terminal_control_and_modified_key_sequences() {
+        let modes = TerminalModes::default();
+        assert_eq!(
+            foreground_keystroke_bytes(&Keystroke::parse("ctrl-z").unwrap(), &modes),
+            Some(vec![0x1a])
+        );
+        assert_eq!(
+            foreground_keystroke_bytes(&Keystroke::parse("ctrl-\\").unwrap(), &modes),
+            Some(vec![0x1c])
+        );
+        assert_eq!(
+            foreground_keystroke_bytes(&Keystroke::parse("ctrl-shift-up").unwrap(), &modes),
+            Some(b"\x1b[1;6A".to_vec())
+        );
+        assert_eq!(
+            foreground_keystroke_bytes(&Keystroke::parse("shift-tab").unwrap(), &modes),
+            Some(b"\x1b[Z".to_vec())
+        );
+        assert_eq!(
+            foreground_keystroke_bytes(&Keystroke::parse("f8").unwrap(), &modes),
+            Some(b"\x1b[19~".to_vec())
+        );
+    }
+
+    #[test]
+    fn foreground_paste_is_normalized_bounded_and_bracket_aware() {
+        let normalized = normalize_foreground_paste("one\r\ntwo\rthree\0");
+        assert_eq!(normalized, "one\ntwo\nthree");
+        assert_eq!(
+            foreground_paste_bytes(&normalized, false),
+            b"one\ntwo\nthree".to_vec()
+        );
+        assert_eq!(
+            foreground_paste_bytes(&normalized, true),
+            b"\x1b[200~one\ntwo\nthree\x1b[201~".to_vec()
+        );
+    }
+
+    #[test]
+    fn warp_running_block_replaces_the_single_row_composer_budget() {
+        assert_eq!(
+            WARP_RUNNING_BLOCK_MIN_HEIGHT + 12.0,
+            COMPOSER_CHROME_HEIGHT + COMPOSER_MIN_EDITOR_HEIGHT
         );
     }
 
@@ -7837,7 +8123,6 @@ mod tests {
                 &remote,
                 SessionStatus::Ready,
                 InteractionMode::InlinePassthrough,
-                Duration::ZERO,
             ),
             SessionBootstrapPhase::Ready
         );

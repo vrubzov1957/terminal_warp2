@@ -13,6 +13,7 @@ actions!(
         CancelOverlay,
         ClearPromptInput,
         InterruptRunningCommand,
+        PasteForegroundInput,
         PreviousCommand,
         NextCommand,
         PickerNext,
@@ -70,6 +71,11 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-c", ClearPromptInput, Some("NexusOverlay")),
         KeyBinding::new("ctrl-z", ClearPromptInput, Some("NexusOverlay")),
         KeyBinding::new("ctrl-c", InterruptRunningCommand, Some("NexusBusyPrompt")),
+        KeyBinding::new(
+            "cmd-v",
+            PasteForegroundInput,
+            Some("NexusForegroundProcess"),
+        ),
         KeyBinding::new("ctrl-a", SelectAllTerminalText, Some("NexusPane")),
         KeyBinding::new("cmd-a", SelectAllTerminalText, Some("NexusPane")),
         KeyBinding::new(

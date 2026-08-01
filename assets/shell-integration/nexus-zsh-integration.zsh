@@ -47,6 +47,7 @@ __nexus_emit_cwd() {
   __nexus_osc "7;file://${host}${path}"
 }
 
+
 __nexus_catalog_values() {
   local kind="$1"
   shift
@@ -61,13 +62,18 @@ __nexus_catalog_values() {
   [[ -n "$result" ]] && __nexus_osc "633;Nexus;session=${NEXUS_SESSION_ID};version=2;shell=zsh;catalog=${kind};values=${result}"
 }
 
-__nexus_emit_catalog_once() {
+__nexus_schedule_catalog_once() {
   (( __NEXUS_CATALOG_SENT )) && return 0
   typeset -g __NEXUS_CATALOG_SENT=1
-  __nexus_catalog_values aliases ${(k)aliases}
-  __nexus_catalog_values functions ${(k)functions}
-  __nexus_catalog_values builtins ${(k)builtins}
-  __nexus_catalog_values env ${(k)parameters}
+  # Large Oh My Zsh installations may expose thousands of symbols. A disowned
+  # subshell keeps enumeration off the first-prompt critical path while the
+  # private catalog events remain compatible with the existing projection.
+  (
+    __nexus_catalog_values aliases ${(k)aliases}
+    __nexus_catalog_values functions ${(k)functions}
+    __nexus_catalog_values builtins ${(k)builtins}
+    __nexus_catalog_values env ${(k)parameters}
+  ) &!
 }
 
 __nexus_preexec() {
@@ -84,7 +90,7 @@ __nexus_precmd() {
   typeset -g __NEXUS_COMMAND_ACTIVE=0
   __nexus_emit_marker A
   __nexus_emit_cwd
-  __nexus_emit_catalog_once
+  __nexus_schedule_catalog_once
   return "$exit_code"
 }
 

@@ -5,7 +5,7 @@ login = true
 # initial_cwd = "/Users/me/Developer"
 integration_enabled = true
 integration_mode = "session_wrapper"
-integration_timeout_ms = 1500
+integration_timeout_ms = 1000
 
 [terminal]
 font_family = "Menlo"
@@ -14,7 +14,7 @@ line_height = 1.22
 scrollback_lines = 100000
 cursor_blink = true
 cursor_style = "beam"
-keep_command_bar_for_short_commands = true
+running_command_presentation = "persistent_composer"
 term = "xterm-256color"
 
 [appearance]

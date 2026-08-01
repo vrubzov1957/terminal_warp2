@@ -42,6 +42,7 @@ __nexus_emit_cwd() {
   __nexus_osc "7;file://${host}$(__nexus_uri_escape "$PWD")"
 }
 
+
 __nexus_emit_catalog_kind() {
   local kind="$1" item result="" count=0
   shift
@@ -55,13 +56,20 @@ __nexus_emit_catalog_kind() {
   [[ -n "$result" ]] && __nexus_osc "633;Nexus;session=${NEXUS_SESSION_ID};version=2;shell=bash;catalog=${kind};values=${result}"
 }
 
-__nexus_emit_catalog_once() {
+__nexus_schedule_catalog_once() {
   (( __NEXUS_CATALOG_SENT )) && return 0
   __NEXUS_CATALOG_SENT=1
-  __nexus_emit_catalog_kind aliases -a
-  __nexus_emit_catalog_kind functions -A function
-  __nexus_emit_catalog_kind builtins -b
-  __nexus_emit_catalog_kind env -e
+  # Catalog discovery can be expensive with large frameworks. Run it in a
+  # disowned subshell so OSC 133/CWD and the interactive prompt stay on the
+  # startup critical path while completion metadata arrives incrementally.
+  (
+    __nexus_emit_catalog_kind aliases -a
+    __nexus_emit_catalog_kind functions -A function
+    __nexus_emit_catalog_kind builtins -b
+    __nexus_emit_catalog_kind env -e
+  ) &
+  local catalog_pid=$!
+  disown "$catalog_pid" 2>/dev/null || true
 }
 
 __nexus_preexec() {
@@ -81,7 +89,7 @@ __nexus_prompt_command() {
   __NEXUS_COMMAND_ACTIVE=0
   __nexus_emit_marker A
   __nexus_emit_cwd
-  __nexus_emit_catalog_once
+  __nexus_schedule_catalog_once
   __NEXUS_IN_PROMPT_COMMAND=0
   return "$exit_code"
 }

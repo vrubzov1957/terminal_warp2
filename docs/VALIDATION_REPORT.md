@@ -143,3 +143,48 @@ large-diff macOS manual/performance checklist pass.
 | macOS Git scrolling / PTY controls / 5-second startup reproduction | not run | Requires the AppKit/Metal/GPUI runtime on the target Mac. |
 
 The candidate remains unpromoted until Cargo gates and the manual macOS checklist pass.
+
+## Iteration 25 validation (2026-08-01)
+
+| Check | Result | Notes |
+|---|---|---|
+| `python3 scripts/static-validate.py` | passed | Workspace/TOML/plist/local-dependency checks, Rust lexical scan and iteration 17–25 contracts passed. |
+| Bash integration syntax | passed | `bash -n assets/shell-integration/nexus-bash-integration.bash` reported no syntax errors. |
+| Python source compilation | passed | Repository Python scripts compiled from source without errors. |
+| TOML parsing | passed | Workspace, crate and example configuration TOML parsed successfully. |
+| Baseline whitespace scan | passed | `git diff --no-index --check` produced no whitespace diagnostics; exit status reflects changed files. |
+| Running-layout source audit | passed | Both persisted modes, legacy migration, fixed Warp-style chrome and one-hertz status counter are present. |
+| PTY input source audit | passed | Busy block mode uses the shared terminal key encoder and application-cursor mode; `Ctrl+C` retains explicit interrupt handling. |
+| Startup critical-path audit | passed | The six-second UI timer is absent; shell catalogs are scheduled asynchronously and the default session timeout is one second. |
+| `cargo fmt --all -- --check` | not run | Rust toolchain is unavailable in the packaging container. |
+| `cargo check --workspace --all-features` | not run | Rust toolchain is unavailable. |
+| `cargo clippy --workspace --all-targets --all-features -- -D warnings` | not run | Rust toolchain is unavailable. |
+| `cargo test --workspace --all-features` | not run | Rust toolchain is unavailable. |
+| zsh syntax/runtime | not run | zsh is unavailable in the packaging container. |
+| GPUI/AppKit/PTY runtime and startup timing | not run | Linux cannot validate macOS window focus, actual key dispatch, shell startup time or frame behavior. |
+
+The candidate must pass the native macOS gate before replacing the persistent `current` tree.
+
+## Iteration 26 validation (2026-08-01)
+
+| Check | Result | Notes |
+|---|---|---|
+| `python3 scripts/static-validate.py` | passed | 207 files; iteration 17–26 contracts, local path dependencies, TOML/plist data, required assets, Rust lexical structure and shell syntax passed. |
+| `bash -n assets/shell-integration/nexus-bash-integration.bash` and `bash -n scripts/*.sh` | passed | Bash integration and repository shell scripts reported no syntax errors. |
+| Python source compilation | passed | Repository Python sources compiled from source text without creating cache output. |
+| TOML/plist parsing | passed | All repository TOML and plist files parsed successfully. |
+| `python3 scripts/git-review-stress-fixture.py --force /tmp/nexus-git-review-iteration26-fixture` | passed | Reproduced the large-diff fixture with exactly 2,000 additions, 400 deletions and 2,408 patch lines. |
+| `git diff --no-index --check` | passed | The command returned the expected changed-tree status with empty stdout/stderr; no whitespace diagnostics were emitted. |
+| Foreground key source audit | passed | Dedicated pane focus, active-block ownership, ordinary and modified terminal-key encoding, explicit interrupt handling, Shift+Tab and bounded bracketed paste are present. |
+| Warp lifecycle source audit | passed | The complete footer is omitted while the active Warp block runs, its minimum block budget matches the one-row footer, and no elapsed-time terminal handoff exists. |
+| Alternate-screen isolation audit | passed | `AlternateScreenCapture` disables pane-level block input ownership and continues to render/focus the existing `TerminalView`. |
+| Secret/build-cache scan | passed | No common credential patterns or excluded build/cache directories were found in the candidate tree. |
+| `cargo fmt --all -- --check` | not run | Command failed with `cargo: command not found` in the packaging environment. |
+| `cargo check --workspace --all-features` | not run | Command failed with `cargo: command not found`. |
+| `cargo clippy --workspace --all-targets --all-features -- -D warnings` | not run | Command failed with `cargo: command not found`. |
+| `cargo test --workspace --all-features` | not run | Command failed with `cargo: command not found`; the new Rust unit tests therefore remain unexecuted. |
+| zsh syntax/runtime | not run | `zsh` is unavailable in the packaging environment. |
+| macOS GPUI/PTY/Vim manual matrix | not run | Requires the target AppKit/Metal runtime and real keyboard dispatch. |
+
+The candidate must not replace the persistent `current` tree until the native Cargo and macOS acceptance gates pass.
+

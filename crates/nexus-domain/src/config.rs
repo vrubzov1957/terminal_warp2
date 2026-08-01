@@ -73,7 +73,7 @@ impl Default for ShellConfig {
             initial_cwd: None,
             integration_enabled: true,
             integration_mode: ShellIntegrationMode::SessionWrapper,
-            integration_timeout_ms: 1_500,
+            integration_timeout_ms: 1_000,
         }
     }
 }
@@ -90,6 +90,18 @@ pub enum ShellIntegrationMode {
     Disabled,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunningCommandPresentation {
+    /// Keep the command chrome and a read-only status field visible while the
+    /// authoritative PTY continues to own all keyboard input.
+    #[default]
+    PersistentComposer,
+    /// Remove the editor after submit so the new running block occupies the
+    /// command area, matching Warp's block-first visual flow.
+    WarpLike,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TerminalConfig {
@@ -99,9 +111,11 @@ pub struct TerminalConfig {
     pub scrollback_lines: usize,
     pub cursor_blink: bool,
     pub cursor_style: CursorStyle,
-    /// Keep the stable command bar for very short commands, then hand long-running
-    /// and interactive commands to the real terminal capture surface.
-    pub keep_command_bar_for_short_commands: bool,
+    pub running_command_presentation: RunningCommandPresentation,
+    /// Read-only compatibility input for configs written by iteration 24.
+    /// The value is migrated in `AppConfig::validated` and is never serialized.
+    #[serde(skip_serializing)]
+    pub keep_command_bar_for_short_commands: Option<bool>,
     pub term: String,
 }
 
@@ -114,7 +128,8 @@ impl Default for TerminalConfig {
             scrollback_lines: 100_000,
             cursor_blink: true,
             cursor_style: CursorStyle::Beam,
-            keep_command_bar_for_short_commands: true,
+            running_command_presentation: RunningCommandPresentation::PersistentComposer,
+            keep_command_bar_for_short_commands: None,
             term: "xterm-256color".to_owned(),
         }
     }
@@ -585,6 +600,13 @@ impl AppConfig {
     }
 
     pub fn validated(mut self) -> Result<Self, ConfigError> {
+        if let Some(legacy_keep_bar) = self.terminal.keep_command_bar_for_short_commands.take() {
+            self.terminal.running_command_presentation = if legacy_keep_bar {
+                RunningCommandPresentation::PersistentComposer
+            } else {
+                RunningCommandPresentation::WarpLike
+            };
+        }
         if self.terminal.font_size <= 0.0 || !self.terminal.font_size.is_finite() {
             return Err(ConfigError::Validation(
                 "terminal.font_size must be a positive finite number".to_owned(),
@@ -735,5 +757,28 @@ mod tests {
         config.ergonomics.file_picker.max_candidates = usize::MAX;
         let config = config.validated().expect("valid");
         assert_eq!(config.ergonomics.file_picker.max_candidates, 1_000_000);
+    }
+
+    #[test]
+    fn iteration_24_running_surface_setting_is_migrated() {
+        let encoded = r#"
+[terminal]
+keep_command_bar_for_short_commands = false
+"#;
+        let decoded: AppConfig = toml::from_str(encoded).expect("parse legacy config");
+        let migrated = decoded.validated().expect("validate legacy config");
+        assert_eq!(
+            migrated.terminal.running_command_presentation,
+            RunningCommandPresentation::WarpLike
+        );
+        assert!(
+            migrated
+                .terminal
+                .keep_command_bar_for_short_commands
+                .is_none()
+        );
+        let saved = toml::to_string(&migrated).expect("serialize migrated config");
+        assert!(!saved.contains("keep_command_bar_for_short_commands"));
+        assert!(saved.contains("running_command_presentation = \"warp_like\""));
     }
 }
