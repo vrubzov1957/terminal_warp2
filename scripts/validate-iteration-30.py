@@ -61,7 +61,7 @@ def main() -> int:
     require(
         "crates/nexus-ui/src/pane.rs",
         "IpSemanticColorReader::new(reader)",
-        "open_local_target_checked",
+        "open_local_target_with_system_checked",
         "target_open_generation",
         "input.value().is_empty() || input_cursor_byte(&input) == 0",
         "is_backspace_key(key)",
@@ -106,7 +106,7 @@ def main() -> int:
         "crates/nexus-ui/src/workspace.rs",
         "let panel_width = 320.0",
         "side_panel_icon_button",
-        "Open AI settings",
+        "assistant_settings_button",
         "Delete host",
         "Delete workspace",
         "+ SSH Server",

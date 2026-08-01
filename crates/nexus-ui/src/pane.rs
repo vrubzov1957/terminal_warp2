@@ -47,7 +47,7 @@ use nexus_intelligence::{
     PathValidationState, QuoteContext, ShellCatalog as IntelligenceShellCatalog, ShellHistoryEntry,
     ShellHistoryRequest, ShellHistorySource, SyntaxKind, TargetLocation, analyze_shell,
     exact_uri_target, extract_output_targets, open_local_target as open_target_local,
-    open_local_target_checked, quoter_for, token_at_cursor,
+    open_local_target_with_system_checked, quoter_for, token_at_cursor,
 };
 use nexus_picker::{OverlayKind, PickerItem, PickerState};
 use nexus_project_workspace::{
@@ -126,6 +126,8 @@ struct OverlayModel {
     cwd_filter: bool,
     repository_filter: bool,
     workspace_search_mode: Option<WorkspaceSearchMode>,
+    workspace_search_root: Option<PathBuf>,
+    opening_target: bool,
 }
 
 const MAX_VIRTUALIZED_GIT_DIFF_ROWS: usize = 100_000;
@@ -252,10 +254,8 @@ impl SessionBootstrapPhase {
     const fn label(self) -> &'static str {
         match self {
             Self::Dormant => "Archived session",
-            Self::Spawning => "Starting shell",
-            Self::Attaching => "Attaching terminal",
-            Self::WaitingForPrompt => "Waiting for prompt",
-            Self::ClassicFallbackReady => "Classic terminal ready",
+            Self::Spawning | Self::Attaching => "Connecting to terminal",
+            Self::WaitingForPrompt | Self::ClassicFallbackReady => "Warming up terminal",
             Self::Ready => "Ready",
             Self::Failed => "Session failed",
         }
@@ -717,17 +717,27 @@ impl PaneView {
         // dormant until the user explicitly activates them.
         if spawn_session {
             view.snapshot.interaction_mode = InteractionMode::NativePrompt;
-            view.status_message = Some("Starting shell…".to_owned());
+            view.status_message = Some("Connecting to terminal…".to_owned());
+            tracing::info!(
+                managed_command = session_command.is_some(),
+                "terminal bootstrap requested"
+            );
             let (spawn_tx, spawn_rx) = flume::bounded(1);
             let spawn_config = config.clone();
             let spawn_thread = std::thread::Builder::new()
                 .name("nexus-session-bootstrap".to_owned())
                 .spawn(move || {
+                    let worker_started_at = Instant::now();
                     let result = match session_command {
                         Some(command) => SessionManager::spawn_command(&spawn_config, command),
                         None => SessionManager::spawn(&spawn_config),
                     }
                     .map_err(|error| error.to_string());
+                    tracing::info!(
+                        elapsed_ms = worker_started_at.elapsed().as_millis(),
+                        success = result.is_ok(),
+                        "terminal bootstrap worker completed"
+                    );
                     let _ = spawn_tx.send(result);
                 });
             match spawn_thread {
@@ -897,7 +907,11 @@ impl PaneView {
                     });
                     this.last_editor_text = repaired;
                     this.update_editor_snapshot(window, cx);
-                    this.submit_prompt(&SubmitPrompt, window, cx);
+                    if this.overlay.is_some() {
+                        this.accept_picker(&PickerAccept, window, cx);
+                    } else {
+                        this.submit_prompt(&SubmitPrompt, window, cx);
+                    }
                 }
                 InputEvent::PressEnter { secondary: true } => {
                     // Secondary Enter is the framework fallback for Shift+Enter. The
@@ -967,13 +981,15 @@ impl PaneView {
         self.snapshot = ProjectionSnapshot::empty(pane_id);
         self.snapshot.interaction_mode = InteractionMode::NativePrompt;
         self.session = Some(handle.clone());
-        self.session_bootstrap_started_at = Instant::now();
+        let attached_at = Instant::now();
+        let ui_elapsed = self.session_bootstrap_started_at.elapsed();
         self.session_bootstrap_phase = SessionBootstrapPhase::Attaching;
-        self.session_runtime_attached_at = Some(Instant::now());
+        self.session_runtime_attached_at = Some(attached_at);
         tracing::info!(
             %session_id,
             backend_ms = bootstrap_elapsed.as_millis(),
-            ui_elapsed_ms = self.session_bootstrap_started_at.elapsed().as_millis(),
+            ui_elapsed_ms = ui_elapsed.as_millis(),
+            overhead_ms = ui_elapsed.saturating_sub(bootstrap_elapsed).as_millis(),
             "attached terminal runtime to pane"
         );
 
@@ -1072,11 +1088,23 @@ impl PaneView {
                             this.snapshot.status,
                             this.snapshot.interaction_mode,
                         );
+                        let previous_bootstrap_phase = this.session_bootstrap_phase;
                         this.session_bootstrap_phase = stabilized_bootstrap_phase(
-                            this.session_bootstrap_phase,
+                            previous_bootstrap_phase,
                             next_bootstrap_phase,
                             this.user_command_submitted,
                         );
+                        if this.session_bootstrap_phase != previous_bootstrap_phase {
+                            tracing::info!(
+                                %this.session_id,
+                                previous = ?previous_bootstrap_phase,
+                                next = ?this.session_bootstrap_phase,
+                                elapsed_ms = this.session_bootstrap_started_at.elapsed().as_millis(),
+                                status = ?this.snapshot.status,
+                                interaction_mode = ?this.snapshot.interaction_mode,
+                                "terminal bootstrap phase changed"
+                            );
+                        }
                         if matches!(
                             this.snapshot.interaction_mode,
                             InteractionMode::NativePrompt
@@ -1099,8 +1127,8 @@ impl PaneView {
                         }
                         if matches!(this.snapshot.status, SessionStatus::Ready)
                             && this.status_message.as_deref().is_some_and(|message| {
-                                message == "Starting shell…"
-                                    || message == "Waiting for shell prompt…"
+                                message == "Connecting to terminal…"
+                                    || message == "Warming up terminal…"
                             })
                         {
                             this.status_message = None;
@@ -1165,7 +1193,7 @@ impl PaneView {
         });
         self._tasks.push(event_task);
         self.session_bootstrap_phase = SessionBootstrapPhase::WaitingForPrompt;
-        self.status_message = Some("Waiting for shell prompt…".to_owned());
+        self.status_message = Some("Warming up terminal…".to_owned());
         self.update_editor_snapshot(window, cx);
         self.route_focus(self.effective_mode(), window, cx);
         handle.request_snapshot();
@@ -1971,7 +1999,13 @@ impl PaneView {
             return;
         }
         if let Some(session) = &self.session {
-            match session.queue_submit_with_source(command, source) {
+            let submission =
+                if self.history_incognito && source != CommandSource::WorkspaceBootstrap {
+                    session.queue_submit_private_with_source(command, source)
+                } else {
+                    session.queue_submit_with_source(command, source)
+                };
+            match submission {
                 Ok(()) => {
                     self.user_command_submitted = true;
                     state.update(cx, |input, cx| set_input_value(input, "", window, cx));
@@ -2766,6 +2800,8 @@ impl PaneView {
             cwd_filter: false,
             repository_filter: false,
             workspace_search_mode: None,
+            workspace_search_root: None,
+            opening_target: false,
         });
         self.controller.transition(ErgonomicsMode::HistoryOpen);
         self.composer
@@ -2807,6 +2843,8 @@ impl PaneView {
             cwd_filter: false,
             repository_filter: false,
             workspace_search_mode: None,
+            workspace_search_root: None,
+            opening_target: false,
         });
         self.controller.transition(ErgonomicsMode::FilePickerOpen);
         self.overlay_query.update(cx, |input, cx| {
@@ -2910,12 +2948,20 @@ impl PaneView {
             String::new()
         };
         let request_generation = self.controller.overlay_generation.saturating_add(1);
+        let workspace_search_root = self
+            .workspace_context
+            .as_ref()
+            .map(|context| context.workspace_root.clone())
+            .or_else(|| self.controller.git_context.repository_root.clone())
+            .unwrap_or_else(|| self.effective_cwd().to_path_buf());
         self.overlay = Some(OverlayModel {
             picker: PickerState::new(OverlayKind::WorkspaceSearch, shell_draft, cursor),
             request_generation,
             cwd_filter: false,
             repository_filter: false,
             workspace_search_mode: Some(mode),
+            workspace_search_root: Some(workspace_search_root),
+            opening_target: false,
         });
         self.controller.transition(ErgonomicsMode::FilePickerOpen);
         self.programmatic_history_change = true;
@@ -2934,11 +2980,16 @@ impl PaneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(mode) = self
+        let Some((mode, root)) = self
             .overlay
             .as_ref()
             .filter(|overlay| overlay.picker.kind == OverlayKind::WorkspaceSearch)
-            .and_then(|overlay| overlay.workspace_search_mode)
+            .and_then(|overlay| {
+                Some((
+                    overlay.workspace_search_mode?,
+                    overlay.workspace_search_root.clone()?,
+                ))
+            })
         else {
             return;
         };
@@ -2948,12 +2999,6 @@ impl PaneView {
         }
         let cancellation = CancellationToken::new();
         self.workspace_search_cancellation = Some(cancellation.clone());
-        let root = self
-            .workspace_context
-            .as_ref()
-            .map(|context| context.workspace_root.clone())
-            .or_else(|| self.controller.git_context.repository_root.clone())
-            .unwrap_or_else(|| self.effective_cwd().to_path_buf());
         let workspace_id = self
             .workspace_context
             .as_ref()
@@ -3000,6 +3045,7 @@ impl PaneView {
                             && overlay.request_generation == generation
                         {
                             overlay.picker.loading = false;
+                            overlay.opening_target = false;
                             this.status_message = Some(error.to_string());
                         }
                         cx.notify();
@@ -3090,6 +3136,8 @@ impl PaneView {
             cwd_filter: false,
             repository_filter: false,
             workspace_search_mode: None,
+            workspace_search_root: None,
+            opening_target: false,
         });
         self.controller.transition(ErgonomicsMode::CompletionOpen);
         self.overlay_query.update(cx, |input, cx| {
@@ -3400,6 +3448,7 @@ impl PaneView {
             // Native macOS fullscreen can hide the system titlebar until AppKit reveals it.
             // Escape therefore remains a deterministic, framework-level exit route even when
             // the traffic lights are temporarily unavailable.
+            tracing::info!("leaving native fullscreen through Escape; AppKit owns menu-bar reveal");
             window.toggle_fullscreen();
             cx.notify();
         } else {
@@ -3655,21 +3704,17 @@ impl PaneView {
             // selected row is already a stable target and must remain activatable.
             // Cancellation below freezes the current result set while the opener is
             // verified, so Enter/click never looks inert during a long search.
-            overlay.picker.loading = true;
+            overlay.opening_target = true;
             if let Some(token) = self.workspace_search_cancellation.take() {
                 token.cancel();
             }
-            let root = self
-                .workspace_context
-                .as_ref()
-                .map(|context| context.workspace_root.clone())
-                .or_else(|| self.controller.git_context.repository_root.clone())
-                .unwrap_or_else(|| self.effective_cwd().to_path_buf());
-            let target = root.join(&found.relative_path);
-            let location = TargetLocation {
-                line: found.line,
-                column: found.column,
+            let Some(root) = overlay.workspace_search_root.clone() else {
+                overlay.opening_target = false;
+                self.status_message = Some("Workspace search root is unavailable".to_owned());
+                cx.notify();
+                return;
             };
+            let target = root.join(&found.relative_path);
             let relative_path = found.relative_path.clone();
             self.target_open_generation = self.target_open_generation.saturating_add(1);
             let generation = self.target_open_generation;
@@ -3677,11 +3722,12 @@ impl PaneView {
             let spawn = std::thread::Builder::new()
                 .name("nexus-open-search-target".to_owned())
                 .spawn(move || {
-                    let _ = sender.send(open_local_target_checked(&target, location));
+                    tracing::info!(path = %target.display(), "opening workspace search target");
+                    let _ = sender.send(open_local_target_with_system_checked(&target));
                 });
             if let Err(error) = spawn {
                 if let Some(overlay) = self.overlay.as_mut() {
-                    overlay.picker.loading = false;
+                    overlay.opening_target = false;
                 }
                 self.status_message = Some(format!("Could not start target opener: {error}"));
                 cx.notify();
@@ -3702,14 +3748,14 @@ impl PaneView {
                         }
                         Ok(Err(error)) => {
                             if let Some(overlay) = this.overlay.as_mut() {
-                                overlay.picker.loading = false;
+                                overlay.opening_target = false;
                             }
                             this.status_message = Some(error);
                             cx.notify();
                         }
                         Err(_) => {
                             if let Some(overlay) = this.overlay.as_mut() {
-                                overlay.picker.loading = false;
+                                overlay.opening_target = false;
                             }
                             this.status_message =
                                 Some("Target opener stopped unexpectedly".to_owned());
@@ -3758,7 +3804,7 @@ impl PaneView {
             return;
         };
 
-        overlay.picker.loading = false;
+        overlay.opening_target = false;
         self.controller.cancel_all();
         self.overlay_query.update(cx, |input, cx| {
             set_input_value(input, "", window, cx);
@@ -5659,6 +5705,7 @@ impl PaneView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let force_classic = self.force_classic;
+        let cwd_label = ellipsize_middle_text(&cwd, 52);
         let font_family: SharedString = self
             .config
             .terminal
@@ -5732,8 +5779,18 @@ impl PaneView {
                 WorkspaceSearchMode::Path => "Quick Open",
                 WorkspaceSearchMode::Content | WorkspaceSearchMode::Combined => "Search",
             });
+        let workspace_search_at_exit_boundary = self
+            .overlay
+            .as_ref()
+            .is_some_and(|overlay| overlay.picker.kind == OverlayKind::WorkspaceSearch)
+            && {
+                let input = self.composer.read(cx);
+                input.value().is_empty() || input_cursor_byte(&input) == 0
+            };
         let prompt_context = if !interactive {
             "NexusBusyPrompt"
+        } else if workspace_search_at_exit_boundary {
+            "NexusWorkspaceSearchBoundary NexusOverlay"
         } else if self.overlay.is_some() {
             "NexusOverlay"
         } else {
@@ -5765,9 +5822,9 @@ impl PaneView {
         let footer_hint = if dormant {
             "Archived tab history · select the tab again to start a new process".to_owned()
         } else if session_starting {
-            "Input is locked while the PTY and shell integration are starting".to_owned()
+            "Connecting the PTY and terminal runtime".to_owned()
         } else if classic_fallback_ready {
-            "Semantic prompt was not detected; the classic terminal is ready".to_owned()
+            "Warming up shell integration; classic terminal fallback remains available".to_owned()
         } else if terminal_failed {
             "The terminal session is unavailable".to_owned()
         } else if !interactive {
@@ -5870,7 +5927,7 @@ impl PaneView {
                     cx.listener(|this, _, _, cx| {
                         this.history_incognito = !this.history_incognito;
                         this.status_message = Some(if this.history_incognito {
-                            "Incognito history enabled for this tab; submitted commands will not be persisted.".to_owned()
+                            "Private mode enabled; typed commands are excluded from Nexus and shell history.".to_owned()
                         } else {
                             "Incognito history disabled for this tab.".to_owned()
                         });
@@ -5905,7 +5962,7 @@ impl PaneView {
                         .mr_1()
                         .text_size(px(10.0))
                         .text_color(Palette::muted())
-                        .child("Classic terminal ready"),
+                        .child("Warming up terminal"),
                 )
                 .child(action_button(
                     "open-classic-terminal",
@@ -5963,7 +6020,11 @@ impl PaneView {
                     }))
                     .overflow_hidden()
                     .rounded_lg()
-                    .bg(Palette::surface_muted())
+                    .bg(if self.history_incognito {
+                        Palette::private_surface()
+                    } else {
+                        Palette::surface_muted()
+                    })
                     .border_1()
                     .border_color(Palette::border())
                     .px_2()
@@ -6100,10 +6161,9 @@ impl PaneView {
                             .child(if dormant {
                                 "Archived session — click the tab to reconnect".to_owned()
                             } else if session_starting {
-                                "Terminal is loading…".to_owned()
+                                "Connecting to terminal…".to_owned()
                             } else if classic_fallback_ready {
-                                "Semantic prompt not detected — classic terminal is ready"
-                                    .to_owned()
+                                "Warming up terminal…".to_owned()
                             } else if terminal_failed {
                                 "Terminal is unavailable".to_owned()
                             } else {
@@ -6123,8 +6183,11 @@ impl PaneView {
                     div()
                         .flex()
                         .items_center()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
                         .gap_2()
-                        .child(tinted_chip("▣", cwd, Palette::pastel_teal()))
+                        .child(cwd_chip(cwd_label))
                         .child(tinted_chip(
                             "⑂",
                             branch,
@@ -6228,7 +6291,9 @@ impl PaneView {
         let delete_confirmation_active = self
             .pending_history_delete
             .is_some_and(|(_, deadline)| Instant::now() <= deadline);
-        let footer = if delete_confirmation_active && overlay.picker.kind == OverlayKind::History {
+        let footer = if overlay.opening_target {
+            "Opening selected target…".to_owned()
+        } else if delete_confirmation_active && overlay.picker.kind == OverlayKind::History {
             "Press Shift+Delete again to confirm deletion".to_owned()
         } else if overlay.picker.loading {
             "Loading…".to_owned()
@@ -8104,6 +8169,47 @@ fn chip(icon: &'static str, value: impl Into<String>) -> impl IntoElement {
         .child(value.into())
 }
 
+fn ellipsize_middle_text(value: &str, max_chars: usize) -> String {
+    let characters = value.chars().collect::<Vec<_>>();
+    if characters.len() <= max_chars || max_chars < 5 {
+        return value.to_owned();
+    }
+    let retained = max_chars.saturating_sub(1);
+    let head = retained.div_ceil(2);
+    let tail = retained / 2;
+    let prefix = characters[..head].iter().collect::<String>();
+    let suffix = characters[characters.len() - tail..]
+        .iter()
+        .collect::<String>();
+    format!("{prefix}…{suffix}")
+}
+
+fn cwd_chip(value: String) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .min_w_0()
+        .max_w(px(340.0))
+        .overflow_hidden()
+        .gap_1()
+        .rounded_md()
+        .border_1()
+        .border_color(rgba_opacity_local(Palette::pastel_teal(), 0.42))
+        .bg(Palette::surface_muted())
+        .px_2()
+        .py_1()
+        .text_size(px(10.0))
+        .text_color(Palette::pastel_teal())
+        .child(div().flex_shrink_0().child("▣"))
+        .child(
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(value),
+        )
+}
+
 fn tinted_chip(
     icon: &'static str,
     value: impl Into<String>,
@@ -9081,6 +9187,19 @@ mod tests {
         assert!(is_backspace_key("BackwardDelete"));
         assert!(!is_backspace_key("delete_forward"));
         assert!(!is_backspace_key("left"));
+    }
+
+    #[test]
+    fn middle_ellipsis_is_unicode_safe_and_bounded() {
+        assert_eq!(ellipsize_middle_text("/tmp/Проект", 32), "/tmp/Проект");
+        let shortened = ellipsize_middle_text(
+            "/Users/user/Очень-длинная-папка/вложенная-папка/project",
+            24,
+        );
+        assert!(shortened.contains('…'));
+        assert!(shortened.chars().count() <= 24);
+        assert!(shortened.starts_with("/Users"));
+        assert!(shortened.ends_with("project"));
     }
 
     #[test]

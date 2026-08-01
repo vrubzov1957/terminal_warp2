@@ -109,7 +109,7 @@ impl SessionHandle {
         let acknowledgement = ack_rx
             .recv_timeout(Duration::from_secs(2))
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "projection submit timed out"))?;
-        let bytes = encode_command(command.text(), acknowledgement.bracketed_paste);
+        let bytes = encode_command(command.text(), acknowledgement.bracketed_paste, false);
         self.inner
             .writer_tx
             .send(bytes)
@@ -128,10 +128,34 @@ impl SessionHandle {
         command: String,
         source: CommandSource,
     ) -> io::Result<()> {
+        self.queue_submit_with_source_and_privacy(command, source, false)
+    }
+
+    /// Queues a command while keeping its semantic block text unchanged but
+    /// prefixing the PTY payload with one space. Nexus shell integration enables
+    /// the corresponding zsh/bash history policy, so the real shell omits the
+    /// command from its persistent history as well.
+    pub fn queue_submit_private_with_source(
+        &self,
+        command: String,
+        source: CommandSource,
+    ) -> io::Result<()> {
+        self.queue_submit_with_source_and_privacy(command, source, true)
+    }
+
+    fn queue_submit_with_source_and_privacy(
+        &self,
+        command: String,
+        source: CommandSource,
+        suppress_shell_history: bool,
+    ) -> io::Result<()> {
         let command = prepare_command(&command, source)?;
         self.inner
             .core_tx
-            .try_send(CoreCommand::QueueSubmit { command })
+            .try_send(CoreCommand::QueueSubmit {
+                command,
+                suppress_shell_history,
+            })
             .map_err(|error| match error {
                 flume::TrySendError::Full(_) => io::Error::new(
                     io::ErrorKind::WouldBlock,
@@ -248,7 +272,7 @@ impl SessionManager {
             .map_err(SessionSpawnError::ResolveProfile)?
             .into_command();
         profile.bind_runtime(session_id, &config.terminal.term);
-        tracing::debug!(
+        tracing::info!(
             %session_id,
             elapsed_ms = started_at.elapsed().as_millis(),
             "resolved local shell profile"
@@ -263,6 +287,12 @@ impl SessionManager {
         let started_at = Instant::now();
         let session_id = SessionId::new();
         command.bind_runtime(session_id, &config.terminal.term);
+        tracing::info!(
+            %session_id,
+            elapsed_ms = started_at.elapsed().as_millis(),
+            pane_kind = ?command.pane_kind,
+            "prepared managed terminal profile"
+        );
         Self::spawn_resolved(config, session_id, command, started_at)
     }
 
@@ -284,7 +314,7 @@ impl SessionManager {
                 pixel_height: dimensions.pixel_height,
             })
             .map_err(SessionSpawnError::OpenPty)?;
-        tracing::debug!(
+        tracing::info!(
             %session_id,
             elapsed_ms = open_pty_started_at.elapsed().as_millis(),
             total_ms = started_at.elapsed().as_millis(),
@@ -362,7 +392,7 @@ impl SessionManager {
             _bootstrap_guard: profile.bootstrap_guard(),
         });
         let bootstrap_elapsed = started_at.elapsed();
-        tracing::debug!(
+        tracing::info!(
             %session_id,
             elapsed_ms = bootstrap_elapsed.as_millis(),
             "session runtime workers ready"
@@ -394,6 +424,7 @@ struct SubmitAcknowledgement {
 enum CoreCommand {
     QueueSubmit {
         command: PreparedCommand,
+        suppress_shell_history: bool,
     },
     Submit {
         command: PreparedCommand,
@@ -554,6 +585,12 @@ fn spawn_projection_worker(
                                 && started_at.elapsed() >= integration_timeout
                             {
                                 integration_timed_out = true;
+                                tracing::info!(
+                                    %session_id,
+                                    timeout_ms = integration_timeout.as_millis(),
+                                    elapsed_ms = started_at.elapsed().as_millis(),
+                                    "shell integration warm-up reached fallback timeout"
+                                );
                                 snapshot_dirty |= engine.integration_timeout();
                             }
                             if let Some((block_id, submitted_at)) = pending_unconfirmed
@@ -569,12 +606,19 @@ fn spawn_projection_worker(
                             }
                         }
                         WorkerMessage::SnapshotTick(Err(_)) => break,
-                        WorkerMessage::Command(Ok(CoreCommand::QueueSubmit { command })) => {
+                        WorkerMessage::Command(Ok(CoreCommand::QueueSubmit {
+                            command,
+                            suppress_shell_history,
+                        })) => {
                             let block_id = engine.submit_command(&command);
                             pending_unconfirmed = Some((block_id, Instant::now()));
                             let bracketed_paste = engine.snapshot().modes.bracketed_paste;
                             match writer_tx
-                                .try_send(encode_command(command.text(), bracketed_paste))
+                                .try_send(encode_command(
+                                    command.text(),
+                                    bracketed_paste,
+                                    suppress_shell_history,
+                                ))
                             {
                                 Ok(()) => {}
                                 Err(flume::TrySendError::Full(bytes)) => {
@@ -737,13 +781,20 @@ fn command_rejection_to_io(error: CommandRejection) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, error)
 }
 
-fn encode_command(command: &str, bracketed_paste: bool) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(command.len() + 16);
+fn encode_command(command: &str, bracketed_paste: bool, suppress_shell_history: bool) -> Vec<u8> {
+    let private_prefix = suppress_shell_history && !command.starts_with(' ');
+    let mut bytes = Vec::with_capacity(command.len() + 17);
     if command.contains('\n') && bracketed_paste {
         bytes.extend_from_slice(b"\x1b[200~");
+        if private_prefix {
+            bytes.push(b' ');
+        }
         bytes.extend_from_slice(command.as_bytes());
         bytes.extend_from_slice(b"\x1b[201~");
     } else {
+        if private_prefix {
+            bytes.push(b' ');
+        }
         bytes.extend_from_slice(command.as_bytes());
     }
     bytes.push(b'\r');
@@ -756,7 +807,23 @@ mod tests {
 
     #[test]
     fn enter_is_carriage_return() {
-        assert_eq!(encode_command("pwd", false), b"pwd\r");
+        assert_eq!(encode_command("pwd", false, false), b"pwd\r");
+    }
+
+    #[test]
+    fn private_submission_prefixes_transport_without_mutating_command_text() {
+        assert_eq!(
+            encode_command("echo secret", false, true),
+            b" echo secret\r"
+        );
+        assert_eq!(
+            encode_command(" echo secret", false, true),
+            b" echo secret\r"
+        );
+        assert_eq!(
+            encode_command("printf 'one\ntwo'", true, true),
+            b"\x1b[200~ printf 'one\ntwo'\x1b[201~\r"
+        );
     }
 
     #[test]
@@ -772,7 +839,7 @@ mod tests {
     #[test]
     fn multiline_uses_bracketed_paste_when_enabled() {
         assert_eq!(
-            encode_command("echo one\necho two", true),
+            encode_command("echo one\necho two", true, false),
             b"\x1b[200~echo one\necho two\x1b[201~\r"
         );
     }

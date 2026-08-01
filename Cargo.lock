@@ -4023,6 +4023,7 @@ version = "0.3.0"
 dependencies = [
  "base64",
  "nexus-domain",
+ "percent-encoding",
  "pretty_assertions",
  "smallvec",
  "time",

@@ -14,7 +14,8 @@ pub mod syntax;
 pub use filesystem::*;
 pub use git::*;
 pub use open_target::{
-    TargetLocation, open_local_target, open_local_target_checked, reveal_local_target,
+    TargetLocation, open_local_target, open_local_target_checked, open_local_target_with_system,
+    open_local_target_with_system_checked, reveal_local_target,
 };
 pub use output_target::*;
 pub use path::*;

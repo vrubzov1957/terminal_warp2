@@ -10,6 +10,10 @@ typeset -g __NEXUS_COMMAND_ACTIVE=0
 typeset -g __NEXUS_CATALOG_SENT=0
 typeset -g NEXUS_SHELL_INTEGRATION_VERSION=2
 
+# Native private submissions are sent with one leading space. Keep the standard
+# zsh policy enabled so those commands are not persisted by the shell itself.
+setopt HIST_IGNORE_SPACE
+
 : "${NEXUS_SESSION_ID:=unknown}"
 autoload -Uz add-zsh-hook
 if (( $+functions[add-zle-hook-widget] == 0 )); then

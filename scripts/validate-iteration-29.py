@@ -115,8 +115,8 @@ def main() -> int:
     require(
         "crates/nexus-ui/src/pane.rs",
         "target_open_generation",
-        "open_local_target_checked",
-        "overlay.picker.loading = true",
+        "open_local_target_with_system_checked",
+        "overlay.opening_target = true",
         "empty_workspace_search_or_cursor_at_start",
         "input_cursor_byte(&input) == 0",
         "tab_active",

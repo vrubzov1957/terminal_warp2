@@ -5,6 +5,7 @@ use nexus_domain::{
     PreparedCommand, ProjectionSnapshot, RemoteCwdConfidence, RemoteInteractionMode, SessionId,
     SessionStatus,
 };
+use percent_encoding::percent_decode_str;
 use std::{collections::BTreeSet, path::PathBuf};
 use url::Url;
 use vte::{Params, Parser, Perform};
@@ -884,10 +885,10 @@ fn decode_file_uri(raw: &str) -> Option<(PathBuf, bool)> {
         && host != "localhost"
         && host != "127.0.0.1"
         && (local_host.is_empty() || host != local_host);
-    let path = url
-        .to_file_path()
-        .ok()
-        .unwrap_or_else(|| PathBuf::from(url.path()));
+    let path = url.to_file_path().ok().unwrap_or_else(|| {
+        let decoded = percent_decode_str(url.path()).decode_utf8_lossy();
+        PathBuf::from(decoded.as_ref())
+    });
     Some((path, remote))
 }
 
@@ -1041,6 +1042,15 @@ mod tests {
         let (path, remote) = decode_file_uri("file://localhost/Users/dev/My%20Project").unwrap();
         assert_eq!(path, PathBuf::from("/Users/dev/My Project"));
         assert!(!remote);
+    }
+
+    #[test]
+    fn decodes_non_local_hostname_cwd_with_cyrillic_path() {
+        let (path, remote) =
+            decode_file_uri("file://developer-mac/Users/dev/%D0%9F%D1%80%D0%BE%D0%B5%D0%BA%D1%82")
+                .unwrap();
+        assert_eq!(path, PathBuf::from("/Users/dev/Проект"));
+        assert!(remote);
     }
 
     #[test]

@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.31 — actionable search, private transport and side-panel polish (2026-08-01)
+
+- Replaced the right-panel section controls with compact Nexus-blue icon-and-label tabs for SSH, Workspaces and AI, while retaining fixed panel geometry.
+- Pre-filled a new Project Workspace folder from the active local terminal pane CWD and kept remote/project panes from supplying an ambiguous root.
+- Made Workspace Search and Quick Open use the operating system association for selected files and directories, freeze the search root and current result viewport during activation, and leave the overlay intact when the opener fails.
+- Added Backspace exit from Workspace Search at either an empty query or the leftmost cursor boundary, matching Escape without losing the separate Shell draft.
+- Percent-decoded OSC 7 file paths before presenting the CWD and added Unicode-safe middle ellipsis plus a bounded path chip so long or Cyrillic paths no longer corrupt the composer layout.
+- Hid host-list search/folder/import controls inside the SFTP browser and added an explicit Hosts return action that resets browser-only navigation state.
+- Removed the unconfigured Assistant text warning and moved its state to a red exclamation badge and border on the settings control.
+- Preserved native GPUI/AppKit fullscreen transitions and the explicit Exit fullscreen fallback, while adding transition diagnostics for target-macOS investigation of menu-bar/titlebar reveal.
+- Added private submission transport: Nexus history remains incognito, the PTY payload receives a leading space, bundled zsh enables `HIST_IGNORE_SPACE`, bundled Bash preserves `HISTCONTROL` while ensuring `ignorespace`, and the composer uses a distinct gray private surface.
+- Renamed bootstrap UX to Connecting to terminal and Warming up terminal, and added phase, worker, PTY and shell-integration timing logs to isolate slow startup on the target Mac.
+- Added dependency-free iteration-31 acceptance checks covering the search, encoding, privacy, side-panel and startup contracts.
+
 ## 0.3.30 — lifecycle-correct SSH, semantic IP output and compact resource panels (2026-08-01)
 
 - Made Workspace Search/Quick Open activation cancel the streaming query, retain the selected row and scroll position while the platform opener is checked, and close the overlay only after a successful file or directory handoff.

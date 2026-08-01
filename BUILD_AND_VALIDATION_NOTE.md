@@ -177,3 +177,11 @@ RUST_LOG=${RUST_LOG:-nexus=info} cargo run -p nexus-app
 ```
 
 Live macOS acceptance must cover checked file/folder opening, search overlay position retention on opener failure, SSH `exit` and network-loss state transitions, unread markers, ANSI-colored IP output, drag-and-drop SFTP refresh, destructive-action rollback and GPUI tooltip/form behavior. This packaging environment has no Rust toolchain, OpenSSH/SFTP test host, AppKit, Finder drag-and-drop or macOS GUI runtime.
+
+## Iteration 31 search/privacy/sidebar/startup pass
+
+The 2026-08-01 pass continues from the iteration-30 result archive. It makes Workspace Search/Quick Open activation use the operating-system association while retaining picker state during launcher verification, adds empty/left-boundary Backspace exit, percent-decodes and middle-ellipsizes CWD paths, restores labeled Nexus-styled side-panel tabs, separates SFTP browser controls from the SSH host list, and moves the Assistant setup warning onto its settings icon.
+
+Private submission now keeps semantic command text intact while prefixing only the PTY payload; the bundled Bash and zsh integrations enable the corresponding ignore-leading-space history policy. Startup labels are reduced to Connecting/Warming phases and structured timing events were added around profile resolution, PTY spawn, worker readiness, UI attachment, first snapshot and shell-integration timeout. Native fullscreen still uses GPUI/AppKit and retains the explicit exit control; menu-bar/titlebar reveal must be verified on macOS because the packaging environment has no AppKit runtime and the pinned GPUI API has no supported presentation-options control.
+
+Details are in `docs/ITERATION_31_SEARCH_PRIVACY_SIDEBAR_STARTUP_2026-08-01.md`. Dependency-free acceptance is provided by `scripts/validate-iteration-31.py`. Cargo, rustfmt, Clippy, Rust tests and live GPUI/OpenSSH/SFTP behavior remain mandatory target-Mac release gates.

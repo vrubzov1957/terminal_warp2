@@ -644,7 +644,8 @@ def iteration_24_contracts() -> None:
         "prepare_running_command_surface",
         "handle_busy_composer_key_down",
         "Command is running… Press Ctrl+C to stop",
-        "Terminal is loading…",
+        "Connecting to terminal",
+        "Warming up terminal",
         "ClassicFallbackReady",
     ):
         if marker not in pane:

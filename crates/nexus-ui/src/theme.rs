@@ -8,6 +8,7 @@ impl Palette {
     pub const SURFACE_HEX: u32 = 0x30465a;
     pub const SURFACE_RAISED_HEX: u32 = 0x384d60;
     pub const SURFACE_MUTED_HEX: u32 = 0x273b4e;
+    pub const PRIVATE_SURFACE_HEX: u32 = 0x343941;
     pub const FOREGROUND_HEX: u32 = 0xd7dde4;
     pub const MUTED_HEX: u32 = 0x9aa9b6;
     pub const FAINT_HEX: u32 = 0x708393;
@@ -40,6 +41,11 @@ impl Palette {
     #[must_use]
     pub fn surface_muted() -> Rgba {
         rgb(Self::SURFACE_MUTED_HEX)
+    }
+
+    #[must_use]
+    pub fn private_surface() -> Rgba {
+        rgb(Self::PRIVATE_SURFACE_HEX)
     }
 
     #[must_use]

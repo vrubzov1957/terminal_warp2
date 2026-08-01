@@ -12,6 +12,13 @@ __NEXUS_CATALOG_SENT=0
 NEXUS_SHELL_INTEGRATION_VERSION=2
 : "${NEXUS_SESSION_ID:=unknown}"
 
+# Native private submissions are sent with one leading space. Preserve the
+# user's other HISTCONTROL values while ensuring Bash omits those commands.
+case ":${HISTCONTROL:-}:" in
+  *:ignorespace:*|*:ignoreboth:*) ;;
+  *) HISTCONTROL="${HISTCONTROL:+${HISTCONTROL}:}ignorespace" ;;
+esac
+
 __nexus_osc() {
   printf '\e]%s\e\\' "$1"
 }

@@ -226,6 +226,15 @@ pub fn init(cx: &mut App) {
             Some("NexusOverlay && Input"),
         ),
         KeyBinding::new("escape", CancelOverlay, Some("NexusOverlay && Input")),
+        // The composer remains the focused input during Workspace Search. A
+        // boundary-specific key context lets Backspace leave the mode before the
+        // generic Input action consumes the key, while ordinary Backspace keeps
+        // editing non-empty queries away from the left edge.
+        KeyBinding::new(
+            "backspace",
+            CancelOverlay,
+            Some("NexusWorkspaceSearchBoundary && Input"),
+        ),
         KeyBinding::new("ctrl-c", ClearPromptInput, Some("NexusOverlay && Input")),
         KeyBinding::new("ctrl-z", ClearPromptInput, Some("NexusOverlay && Input")),
     ]);

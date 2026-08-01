@@ -16,7 +16,8 @@ use nexus_ai::{
     AiActivityState, AiEvent, AiMessage, AiMessageRole, AiMode, AiTurnControl, AiTurnRequest,
 };
 use nexus_domain::{
-    AiProviderKind, AppConfig, RunningCommandPresentation, SessionStatus, TabId, TabLineageId,
+    AiProviderKind, AppConfig, PaneKind, RunningCommandPresentation, SessionStatus, TabId,
+    TabLineageId,
 };
 use nexus_history::HistoryClearScope;
 use nexus_intelligence::{TargetLocation, open_local_target};
@@ -1839,6 +1840,11 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let entering_fullscreen = !window.is_fullscreen();
+        tracing::info!(
+            entering_fullscreen,
+            "requesting native fullscreen transition; AppKit owns menu-bar and titlebar reveal"
+        );
         window.toggle_fullscreen();
         self.menu_open = false;
         cx.notify();
@@ -3270,15 +3276,13 @@ impl WorkspaceView {
                 .map(|cwd| ellipsize_middle(&cwd.display().to_string(), 42))
                 .unwrap_or_else(|| "No active terminal context".to_owned())
         };
-        let preset_label = if configured {
+        let preset_label = configured.then(|| {
             format!(
                 "{} · {}",
                 self.config.ai.provider.label(),
                 self.config.ai.model
             )
-        } else {
-            "Setup required".to_owned()
-        };
+        });
         let messages = self.ai_messages.clone();
         let usage = match (self.ai_input_tokens, self.ai_output_tokens) {
             (Some(input), Some(output)) => Some(format!("{input} in · {output} out")),
@@ -3335,11 +3339,8 @@ impl WorkspaceView {
                                             })),
                                     ),
                             )
-                            .child(side_panel_icon_button(
-                                "open-ai-settings",
-                                "⚙",
-                                "Open AI settings",
-                                false,
+                            .child(assistant_settings_button(
+                                configured,
                                 cx.listener(|this, _, _, cx| {
                                     this.settings_section = SettingsSection::GitReviewAi;
                                     this.screen = WorkspaceScreen::Settings;
@@ -3348,20 +3349,18 @@ impl WorkspaceView {
                                 }),
                             )),
                     )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_size(px(8.2))
-                            .text_color(if configured {
-                                Palette::muted()
-                            } else {
-                                Palette::warning()
-                            })
-                            .child(preset_label),
-                    )
+                    .when_some(preset_label, |this, preset_label| {
+                        this.child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(8.2))
+                                .text_color(Palette::muted())
+                                .child(preset_label),
+                        )
+                    })
                     .child(
                         div()
                             .flex()
@@ -3649,7 +3648,7 @@ impl WorkspaceView {
                                 })),
                         )
                     })
-                    .when(!self.ssh_form_open, |this| {
+                    .when(!self.ssh_form_open && self.remote_browser_path.is_none(), |this| {
                         this.when(self.ssh_search_open, |this| {
                             this.child(
                                 div()
@@ -3859,10 +3858,13 @@ impl WorkspaceView {
                                                 .px_2()
                                                 .py_1()
                                                 .text_size(px(10.0))
+                                                .border_1()
+                                                .border_color(Palette::accent_soft())
+                                                .bg(Palette::surface())
                                                 .text_color(Palette::accent())
-                                                .hover(|this| this.bg(Palette::surface_raised()))
-                                                .child("Hosts")
-                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                .hover(|this| this.bg(Palette::accent_soft()))
+                                                .child("← Hosts")
+                                                .on_click(cx.listener(|this, _, window, cx| {
                                                     this.remote_browser_host = None;
                                                     this.remote_browser_path = None;
                                                     this.remote_entries.clear();
@@ -3870,6 +3872,8 @@ impl WorkspaceView {
                                                     this.remote_history_index = None;
                                                     this.remote_browser_loading = false;
                                                     this.remote_browser_error = None;
+                                                    this.ssh_search_open = false;
+                                                    clear_input(&this.ssh_filter, window, cx);
                                                     cx.notify();
                                                 })),
                                         ),
@@ -7029,12 +7033,26 @@ impl WorkspaceView {
                         .hover(|this| this.bg(Palette::surface_raised()))
                         .child("+ Workspace")
                         .on_click(cx.listener(|this, _, window, cx| {
+                            let active_cwd = this.tabs.get(this.active_tab).and_then(|tab| {
+                                let pane = tab.pane.read(cx);
+                                matches!(pane.pane_kind(), PaneKind::LocalShell)
+                                    .then(|| pane.current_cwd())
+                            });
                             this.project_workspace_form_open = true;
                             this.project_workspace_editing = None;
                             this.project_workspace_delete_pending = None;
-                            clear_input(&this.project_workspace_path, window, cx);
+                            if let Some(cwd) = active_cwd {
+                                set_input_value(
+                                    &this.project_workspace_path,
+                                    cwd.display().to_string(),
+                                    window,
+                                    cx,
+                                );
+                            } else {
+                                clear_input(&this.project_workspace_path, window, cx);
+                            }
                             clear_input(&this.project_workspace_name, window, cx);
-                            this.project_workspace_path
+                            this.project_workspace_name
                                 .update(cx, |input, cx| input.focus(window, cx));
                             cx.notify();
                         })),
@@ -7931,6 +7949,52 @@ fn side_panel_ssh_icon(active: bool) -> impl IntoElement {
         .child(div().w(px(2.0)).h(px(4.0)).rounded_sm().bg(color))
 }
 
+fn assistant_settings_button(
+    configured: bool,
+    listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id("open-ai-settings")
+        .relative()
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(30.0))
+        .h(px(30.0))
+        .rounded_md()
+        .border_1()
+        .border_color(if configured {
+            Palette::border()
+        } else {
+            Palette::danger()
+        })
+        .bg(Palette::surface())
+        .cursor_pointer()
+        .text_size(px(12.0))
+        .text_color(Palette::muted())
+        .hover(|this| this.bg(Palette::surface_raised()))
+        .child("⚙")
+        .when(!configured, |this| {
+            this.child(
+                div()
+                    .absolute()
+                    .top(px(-4.0))
+                    .right(px(-4.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(13.0))
+                    .h(px(13.0))
+                    .rounded_full()
+                    .bg(Palette::danger())
+                    .text_size(px(8.0))
+                    .text_color(Palette::background())
+                    .child("!"),
+            )
+        })
+        .on_click(listener)
+}
+
 fn side_panel_tab(
     id: &'static str,
     icon: impl IntoElement,
@@ -7939,28 +8003,49 @@ fn side_panel_tab(
     active: bool,
     listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
-    Button::new(id)
-        .compact()
-        .tooltip(label)
-        .selected(active)
-        .w(px(44.0))
-        .h(px(28.0))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap_1()
-                .child(icon)
-                .when(count > 0, |this| {
-                    this.child(
-                        div()
-                            .text_size(px(8.0))
-                            .text_color(Palette::faint())
-                            .child(count.to_string()),
-                    )
-                }),
-        )
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap_1()
+        .h(px(30.0))
+        .min_w(px(if label == "Workspaces" { 104.0 } else { 62.0 }))
+        .rounded_md()
+        .border_1()
+        .border_color(if active {
+            Palette::accent_soft()
+        } else {
+            Palette::border()
+        })
+        .bg(if active {
+            Palette::accent_soft()
+        } else {
+            Palette::surface()
+        })
+        .px_2()
+        .cursor_pointer()
+        .text_size(px(8.8))
+        .text_color(if active {
+            Palette::accent()
+        } else {
+            Palette::muted()
+        })
+        .hover(|this| this.bg(Palette::surface_raised()))
+        .child(icon)
+        .child(label)
+        .when(count > 0, |this| {
+            this.child(
+                div()
+                    .rounded_full()
+                    .bg(Palette::background())
+                    .px_1()
+                    .py(px(1.0))
+                    .text_size(px(7.5))
+                    .text_color(Palette::faint())
+                    .child(count.to_string()),
+            )
+        })
         .on_click(listener)
 }
 

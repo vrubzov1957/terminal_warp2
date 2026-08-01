@@ -19,12 +19,7 @@ pub struct TargetLocation {
 }
 
 pub fn open_local_target(path: &Path, location: TargetLocation) -> Result<(), String> {
-    let path = path.canonicalize().map_err(|error| {
-        format!(
-            "Target does not exist or is inaccessible ({}): {error}",
-            path.display()
-        )
-    })?;
+    let path = canonical_local_target(path)?;
     if path.is_dir() {
         return open_with_platform(&path);
     }
@@ -48,20 +43,30 @@ pub fn open_local_target(path: &Path, location: TargetLocation) -> Result<(), St
     open_with_platform(&path)
 }
 
+/// Opens a file or directory with the operating system's associated application.
+///
+/// Workspace Search and Quick Open intentionally use this path instead of an
+/// editor-specific CLI. The selected result therefore behaves like a Finder
+/// activation on macOS and does not depend on GUI-process `PATH` contents.
+pub fn open_local_target_with_system(path: &Path) -> Result<(), String> {
+    let path = canonical_local_target(path)?;
+    open_with_platform(&path)
+}
+
+/// Checked variant of [`open_local_target_with_system`] for worker-thread use.
+pub fn open_local_target_with_system_checked(path: &Path) -> Result<(), String> {
+    let path = canonical_local_target(path)?;
+    open_with_platform_checked(&path)
+}
+
 /// Opens a local target and detects launcher failures that happen immediately.
 ///
-/// Search result activation uses this checked variant from a worker thread. A
-/// successful `spawn()` alone is not sufficient: editor CLIs can start and then
+/// A successful `spawn()` alone is not sufficient: editor CLIs can start and then
 /// exit non-zero before opening anything. A launcher that remains alive after the
 /// short verification window is treated as accepted and is never terminated by
 /// Nexus.
 pub fn open_local_target_checked(path: &Path, location: TargetLocation) -> Result<(), String> {
-    let path = path.canonicalize().map_err(|error| {
-        format!(
-            "Target does not exist or is inaccessible ({}): {error}",
-            path.display()
-        )
-    })?;
+    let path = canonical_local_target(path)?;
     if path.is_dir() {
         return open_with_platform_checked(&path);
     }
@@ -86,12 +91,7 @@ pub fn open_local_target_checked(path: &Path, location: TargetLocation) -> Resul
 }
 
 pub fn reveal_local_target(path: &Path) -> Result<(), String> {
-    let path = path.canonicalize().map_err(|error| {
-        format!(
-            "Target does not exist or is inaccessible ({}): {error}",
-            path.display()
-        )
-    })?;
+    let path = canonical_local_target(path)?;
     #[cfg(target_os = "macos")]
     {
         if path.is_file() {
@@ -150,6 +150,15 @@ fn resolve_in_path(name: &str) -> Option<PathBuf> {
         std::env::split_paths(&paths)
             .map(|directory| directory.join(name))
             .find(|candidate| candidate.is_file())
+    })
+}
+
+fn canonical_local_target(path: &Path) -> Result<PathBuf, String> {
+    path.canonicalize().map_err(|error| {
+        format!(
+            "Target does not exist or is inaccessible ({}): {error}",
+            path.display()
+        )
     })
 }
 
@@ -269,6 +278,14 @@ mod tests {
             Path::new("/definitely/not/a/nexus-target"),
             TargetLocation::default(),
         );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn system_open_rejects_missing_target_before_launch() {
+        let result = open_local_target_with_system_checked(Path::new(
+            "/definitely/not/a/nexus-system-target",
+        ));
         assert!(result.is_err());
     }
 }
