@@ -42,7 +42,7 @@ Primary target:
 
 - macOS 14 or later;
 - Apple Silicon required for the blocking release target; Intel macOS is best effort;
-- Rust 1.90.0;
+- Rust 1.97.1;
 - Xcode command-line tools;
 - Python 3 with Pillow only when regenerating icons.
 

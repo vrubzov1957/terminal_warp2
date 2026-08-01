@@ -19,4 +19,4 @@ This iteration is scoped to the release gates of the terminal foundation, native
 
 ## Validation boundary
 
-The source archive includes dependency-free validation for TOML, plist, local dependency paths, shell syntax, balanced Rust delimiters and required assets. Rust build, formatting, Clippy, tests and macOS GPUI/OpenSSH runtime validation remain mandatory release gates and require a Rust 1.90 toolchain on macOS.
+The source archive includes dependency-free validation for TOML, plist, local dependency paths, shell syntax, balanced Rust delimiters and required assets. Rust build, formatting, Clippy, tests and macOS GPUI/OpenSSH runtime validation remain mandatory release gates and require a Rust 1.97.1 toolchain on macOS.
