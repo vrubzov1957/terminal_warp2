@@ -1278,79 +1278,6 @@ impl WorkspaceView {
         self.request_project_workspace(expanded, create_if_missing, create_name, window, cx);
     }
 
-    fn forget_project_workspace(
-        &mut self,
-        workspace_id: ProjectWorkspaceId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.project_workspace_loading {
-            return;
-        }
-        if self
-            .tabs
-            .iter()
-            .any(|tab| tab.project_workspace_id == Some(workspace_id))
-        {
-            self.project_workspace_notice = Some(
-                "Close the open workspace tab before forgetting its local registry entry."
-                    .to_owned(),
-            );
-            cx.notify();
-            return;
-        }
-        self.project_workspace_loading = true;
-        self.project_workspace_notice =
-            Some("Removing workspace from this device’s recent list…".to_owned());
-        let service = self.services.project_workspaces.clone();
-        let (sender, receiver) = flume::bounded(1);
-        let spawn = std::thread::Builder::new()
-            .name("nexus-project-workspace-forget".to_owned())
-            .spawn(move || {
-                let _ = sender.send(
-                    service
-                        .forget(workspace_id)
-                        .map_err(|error| error.to_string()),
-                );
-            });
-        if let Err(error) = spawn {
-            self.project_workspace_loading = false;
-            self.project_workspace_notice = Some(format!(
-                "Could not start workspace registry update: {error}"
-            ));
-            cx.notify();
-            return;
-        }
-        let task = cx.spawn_in(window, async move |this, cx| {
-            let result = receiver.recv_async().await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.project_workspace_loading = false;
-                match result {
-                    Ok(Ok(true)) => {
-                        this.project_workspace_notice = Some(
-                            "Workspace was forgotten locally; its .nexus/workspace.toml file was not changed."
-                                .to_owned(),
-                        );
-                        this.refresh_project_workspaces(window, cx);
-                    }
-                    Ok(Ok(false)) => {
-                        this.project_workspace_notice =
-                            Some("Workspace was already absent from the local registry.".to_owned());
-                    }
-                    Ok(Err(error)) => this.project_workspace_notice = Some(error),
-                    Err(_) => {
-                        this.project_workspace_notice = Some(
-                            "Workspace registry update stopped unexpectedly".to_owned(),
-                        );
-                    }
-                }
-                cx.notify();
-            });
-        });
-        self._tasks.push(task);
-        cx.notify();
-    }
-
     fn open_project_workspace_config(&mut self, config_path: PathBuf, cx: &mut Context<Self>) {
         match open_local_target(&config_path, TargetLocation::default()) {
             Ok(()) => {
@@ -7439,16 +7366,6 @@ fn side_panel_tab(
                 .child(count.to_string()),
         )
         .on_click(listener)
-}
-
-fn workspace_trust_label(trust: nexus_project_workspace::WorkspaceTrustState) -> &'static str {
-    match trust {
-        nexus_project_workspace::WorkspaceTrustState::Untrusted => "UNTRUSTED",
-        nexus_project_workspace::WorkspaceTrustState::Restricted => "RESTRICTED",
-        nexus_project_workspace::WorkspaceTrustState::Trusted => "TRUSTED",
-        nexus_project_workspace::WorkspaceTrustState::ExecutionChanged => "CHANGED",
-        nexus_project_workspace::WorkspaceTrustState::Revoked => "REVOKED",
-    }
 }
 
 fn sidebar_button(
