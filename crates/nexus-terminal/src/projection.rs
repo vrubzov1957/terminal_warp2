@@ -68,6 +68,11 @@ impl ProjectionEngine {
         Self::new(session_id, pane_id, max_live_lines, DEFAULT_OSC_LIMIT, true)
     }
 
+    #[must_use]
+    pub fn session_id(&self) -> SessionId {
+        self.performer.session_id
+    }
+
     pub fn advance(&mut self, bytes: &[u8]) {
         self.parser.advance(&mut self.performer, bytes);
     }
@@ -282,6 +287,7 @@ enum ProtocolState {
     Desynchronized,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 struct SemanticPerformer {
     session_id: SessionId,
     snapshot: ProjectionSnapshot,
@@ -903,6 +909,7 @@ fn sanitize_catalog_value(value: &str) -> Option<String> {
 mod tests {
     use super::*;
     use nexus_domain::CommandSource;
+    use std::path::Path;
 
     fn command(value: &str) -> PreparedCommand {
         PreparedCommand::prepare(value, CommandSource::Typed).expect("valid command")

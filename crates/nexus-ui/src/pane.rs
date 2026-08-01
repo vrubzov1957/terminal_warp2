@@ -7962,18 +7962,19 @@ fn on_off(value: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        COMPOSER_CHROME_HEIGHT, COMPOSER_MIN_EDITOR_HEIGHT, ComposerVerticalRoute,
-        SessionBootstrapPhase, TimelineSelection, TimelineTranscript, TranscriptBlock,
-        TranscriptLine, TranscriptLineKind, WARP_RUNNING_BLOCK_MIN_HEIGHT,
+        COMPOSER_CHROME_HEIGHT, COMPOSER_MAX_ROWS, COMPOSER_MIN_EDITOR_HEIGHT,
+        ComposerVerticalRoute, SessionBootstrapPhase, TimelineSelection, TimelineTranscript,
+        TranscriptBlock, TranscriptLine, TranscriptLineKind, WARP_RUNNING_BLOCK_MIN_HEIGHT,
         bootstrap_phase_for_snapshot, byte_offset_for_terminal_column,
-        byte_range_to_input_positions, composer_metrics, composer_vertical_route,
-        explicit_editor_rows, floor_char_boundary, foreground_keystroke_bytes,
-        foreground_paste_bytes, git_context_summary, git_review_render_rows,
-        history_display_command, history_draft_command, inline_suggestion_is_safe, ipv4_segments,
-        is_down_key, is_enter_key, is_escape_key, is_ipv4_address, is_right_key, is_tab_key,
-        is_up_key, normalize_foreground_paste, remove_inserted_newline_before_cursor,
-        running_command_status, selected_timeline_block_ids_for, stabilized_bootstrap_phase,
-        timeline_selection_range_for, transcript_line_selection_range,
+        byte_range_to_input_positions, command_display_name, composer_metrics,
+        composer_vertical_route, explicit_editor_rows, floor_char_boundary,
+        foreground_keystroke_bytes, foreground_paste_bytes, git_context_summary,
+        git_review_render_rows, history_display_command, history_draft_command,
+        inline_suggestion_is_safe, ipv4_segments, is_down_key, is_enter_key, is_escape_key,
+        is_ipv4_address, is_right_key, is_tab_key, is_up_key, normalize_foreground_paste,
+        remove_inserted_newline_before_cursor, running_command_status,
+        selected_timeline_block_ids_for, stabilized_bootstrap_phase, timeline_selection_range_for,
+        transcript_line_selection_range,
     };
     use gpui::Keystroke;
     use gpui_component::input::Position;

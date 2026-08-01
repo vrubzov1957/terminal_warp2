@@ -12,21 +12,16 @@ pub enum InteractionMode {
     AlternateScreenCapture,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum PaneKind {
+    #[default]
     LocalShell,
     Ssh {
         host_id: String,
         connection_id: String,
         remote_mode: RemoteInteractionMode,
     },
-}
-
-impl Default for PaneKind {
-    fn default() -> Self {
-        Self::LocalShell
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -112,6 +107,7 @@ impl Default for TerminalDimensions {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct TerminalModes {
     pub alternate_screen: bool,
     pub bracketed_paste: bool,

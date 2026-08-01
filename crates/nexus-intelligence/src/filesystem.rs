@@ -91,6 +91,7 @@ pub struct FileCandidate {
 }
 
 #[derive(Clone, Debug)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct FileScanBatch {
     pub request_id: RequestId,
     pub session_id: SessionId,

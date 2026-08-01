@@ -24,6 +24,7 @@ impl RgbColor {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct TextStyle {
     pub foreground: Option<RgbColor>,
     pub background: Option<RgbColor>,

@@ -32,6 +32,7 @@ pub enum BlockStatus {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct BlockFlags {
     pub metadata_unreliable: bool,
     pub output_truncated_before: bool,

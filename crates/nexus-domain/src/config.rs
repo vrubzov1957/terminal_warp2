@@ -20,7 +20,7 @@ pub enum ConfigError {
     Validation(String),
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub shell: ShellConfig,
@@ -33,23 +33,6 @@ pub struct AppConfig {
     pub mascot: MascotConfig,
     pub ai: AiConfig,
     pub ssh: SshConfig,
-}
-
-impl Default for AppConfig {
-    fn default() -> Self {
-        Self {
-            shell: ShellConfig::default(),
-            terminal: TerminalConfig::default(),
-            appearance: AppearanceConfig::default(),
-            security: SecurityConfig::default(),
-            blocks: BlockUiConfig::default(),
-            ergonomics: ErgonomicsConfig::default(),
-            git_review: GitReviewConfig::default(),
-            mascot: MascotConfig::default(),
-            ai: AiConfig::default(),
-            ssh: SshConfig::default(),
-        }
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -302,6 +285,7 @@ impl Default for AutosuggestionsConfig {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct CompletionConfig {
     pub enabled: bool,
     pub explicit_key: String,
@@ -330,6 +314,7 @@ impl Default for CompletionConfig {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct HistoryConfig {
     pub enabled: bool,
     pub key: String,
@@ -372,6 +357,7 @@ impl Default for HistoryConfig {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct FilePickerConfig {
     pub enabled: bool,
     pub key: String,
@@ -418,6 +404,7 @@ impl Default for PathHighlightingConfig {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct GitConfig {
     pub enabled: bool,
     pub show_context_chip: bool,
@@ -588,7 +575,7 @@ impl AppConfig {
     pub fn load_or_default() -> Result<Self, ConfigError> {
         let path = Self::config_path()?;
         if !path.exists() {
-            return Ok(Self::default().validated()?);
+            return Self::default().validated();
         }
         Self::load_from(path)
     }
@@ -619,7 +606,7 @@ impl AppConfig {
                 .trim()
                 .eq_ignore_ascii_case("SF Mono")
         {
-            self.terminal.font_family = "Menlo".to_owned();
+            "Menlo".clone_into(&mut self.terminal.font_family);
         }
         self.terminal.font_size = self.terminal.font_size.clamp(8.0, 72.0);
         self.terminal.line_height = self.terminal.line_height.clamp(0.9, 2.5);
@@ -697,7 +684,7 @@ impl AppConfig {
         self.mascot.max_fps = self.mascot.max_fps.clamp(1, 10);
         self.ai.profile_id = self.ai.profile_id.trim().to_owned();
         if self.ai.profile_id.is_empty() {
-            self.ai.profile_id = "default".to_owned();
+            "default".clone_into(&mut self.ai.profile_id);
         }
         self.ai.endpoint = self.ai.endpoint.trim().trim_end_matches('/').to_owned();
         self.ai.model = self.ai.model.trim().to_owned();
@@ -761,10 +748,10 @@ mod tests {
 
     #[test]
     fn iteration_24_running_surface_setting_is_migrated() {
-        let encoded = r#"
+        let encoded = r"
 [terminal]
 keep_command_bar_for_short_commands = false
-"#;
+";
         let decoded: AppConfig = toml::from_str(encoded).expect("parse legacy config");
         let migrated = decoded.validated().expect("validate legacy config");
         assert_eq!(

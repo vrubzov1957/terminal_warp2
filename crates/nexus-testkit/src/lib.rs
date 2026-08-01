@@ -41,13 +41,40 @@ mod tests {
     use super::*;
     use nexus_domain::{BlockStatus, CommandSource, InteractionMode, PreparedCommand};
 
+    fn trusted_marker(session_id: SessionId, marker: &str) -> Vec<u8> {
+        format!(
+            "\x1b]633;Nexus;session={};version=2;shell=zsh;event={};caps=osc133,osc7,catalog{OSC_ST}",
+            session_id, marker
+        )
+        .into_bytes()
+    }
+
+    fn advance_trusted_marker(engine: &mut ProjectionEngine, marker: &str) {
+        let session_id = engine.session_id();
+        engine.advance(&trusted_marker(session_id, marker));
+        engine.advance(format!("\x1b]133;{marker}{OSC_ST}").as_bytes());
+    }
+
+    fn advance_trusted_marker_with_exit(
+        engine: &mut ProjectionEngine,
+        marker: &str,
+        exit_code: i32,
+    ) {
+        let session_id = engine.session_id();
+        engine.advance(&trusted_marker(session_id, marker));
+        engine.advance(format!("\x1b]133;{marker};{exit_code}{OSC_ST}").as_bytes());
+    }
+
     #[test]
     fn semantic_fixture_closes_block() {
         let mut engine = ProjectionEngine::with_defaults(SessionId::new(), PaneId::new(), 20_000);
-        engine.advance(format!("\x1b]133;A{OSC_ST}\x1b]133;B{OSC_ST}").as_bytes());
+        advance_trusted_marker(&mut engine, "A");
+        advance_trusted_marker(&mut engine, "B");
         engine
             .submit_command(&PreparedCommand::prepare("printf ok", CommandSource::Typed).unwrap());
-        engine.advance(format!("\x1b]133;C{OSC_ST}ok\r\n\x1b]133;D;0{OSC_ST}").as_bytes());
+        advance_trusted_marker(&mut engine, "C");
+        engine.advance(b"ok\r\n");
+        advance_trusted_marker_with_exit(&mut engine, "D", 0);
         let snapshot = engine.snapshot();
         assert_eq!(snapshot.blocks.len(), 1);
         assert_eq!(snapshot.blocks[0].status, BlockStatus::Completed);
