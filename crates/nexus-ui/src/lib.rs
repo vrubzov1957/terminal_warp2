@@ -1,5 +1,6 @@
 mod actions;
 mod pane;
+mod semantic_output;
 mod services;
 mod theme;
 mod workspace;

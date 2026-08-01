@@ -4,9 +4,13 @@ use gpui::{
     Point, Render, ScrollHandle, ScrollWheelEvent, SharedString, Task, Timer, Window,
     WindowControlArea, div, linear_color_stop, linear_gradient, point, prelude::*, px,
 };
-use gpui_component::input::{Input, InputState};
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::spinner::Spinner;
+use gpui_component::{
+    Selectable,
+    button::Button,
+    input::{Input, InputState},
+};
 use nexus_activity::{PersistedPaneKind, PersistedTabState, PersistedWorkspaceState};
 use nexus_ai::{
     AiActivityState, AiEvent, AiMessage, AiMessageRole, AiMode, AiTurnControl, AiTurnRequest,
@@ -274,6 +278,8 @@ pub struct WorkspaceView {
     project_workspace_path: Entity<InputState>,
     project_workspace_name: Entity<InputState>,
     project_workspace_form_open: bool,
+    project_workspace_editing: Option<ProjectWorkspaceId>,
+    project_workspace_delete_pending: Option<ProjectWorkspaceId>,
     project_workspace_search_open: bool,
     project_workspaces: Vec<ProjectWorkspaceSummary>,
     pending_project_workspace: Option<ProjectWorkspaceDefinition>,
@@ -304,6 +310,7 @@ pub struct WorkspaceView {
     ssh_search_open: bool,
     ssh_form_open: bool,
     ssh_editing_host: Option<SshHostId>,
+    ssh_delete_pending: Option<SshHostId>,
     ssh_label: Entity<InputState>,
     ssh_hostname: Entity<InputState>,
     ssh_port: Entity<InputState>,
@@ -516,6 +523,8 @@ impl WorkspaceView {
             project_workspace_path,
             project_workspace_name,
             project_workspace_form_open: false,
+            project_workspace_editing: None,
+            project_workspace_delete_pending: None,
             project_workspace_search_open: false,
             project_workspaces: Vec::new(),
             pending_project_workspace: None,
@@ -546,6 +555,7 @@ impl WorkspaceView {
             ssh_search_open: false,
             ssh_form_open: false,
             ssh_editing_host: None,
+            ssh_delete_pending: None,
             ssh_label,
             ssh_hostname,
             ssh_port,
@@ -1309,79 +1319,6 @@ impl WorkspaceView {
         self.request_project_workspace(expanded, create_if_missing, create_name, window, cx);
     }
 
-    fn forget_project_workspace(
-        &mut self,
-        workspace_id: ProjectWorkspaceId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.project_workspace_loading {
-            return;
-        }
-        if self
-            .tabs
-            .iter()
-            .any(|tab| tab.project_workspace_id == Some(workspace_id))
-        {
-            self.project_workspace_notice = Some(
-                "Close the open workspace tab before forgetting its local registry entry."
-                    .to_owned(),
-            );
-            cx.notify();
-            return;
-        }
-        self.project_workspace_loading = true;
-        self.project_workspace_notice =
-            Some("Removing workspace from this device’s recent list…".to_owned());
-        let service = self.services.project_workspaces.clone();
-        let (sender, receiver) = flume::bounded(1);
-        let spawn = std::thread::Builder::new()
-            .name("nexus-project-workspace-forget".to_owned())
-            .spawn(move || {
-                let _ = sender.send(
-                    service
-                        .forget(workspace_id)
-                        .map_err(|error| error.to_string()),
-                );
-            });
-        if let Err(error) = spawn {
-            self.project_workspace_loading = false;
-            self.project_workspace_notice = Some(format!(
-                "Could not start workspace registry update: {error}"
-            ));
-            cx.notify();
-            return;
-        }
-        let task = cx.spawn_in(window, async move |this, cx| {
-            let result = receiver.recv_async().await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.project_workspace_loading = false;
-                match result {
-                    Ok(Ok(true)) => {
-                        this.project_workspace_notice = Some(
-                            "Workspace was forgotten locally; its .nexus/workspace.toml file was not changed."
-                                .to_owned(),
-                        );
-                        this.refresh_project_workspaces(window, cx);
-                    }
-                    Ok(Ok(false)) => {
-                        this.project_workspace_notice =
-                            Some("Workspace was already absent from the local registry.".to_owned());
-                    }
-                    Ok(Err(error)) => this.project_workspace_notice = Some(error),
-                    Err(_) => {
-                        this.project_workspace_notice = Some(
-                            "Workspace registry update stopped unexpectedly".to_owned(),
-                        );
-                    }
-                }
-                cx.notify();
-            });
-        });
-        self._tasks.push(task);
-        cx.notify();
-    }
-
     fn open_project_workspace_config(&mut self, config_path: PathBuf, cx: &mut Context<Self>) {
         match open_local_target(&config_path, TargetLocation::default()) {
             Ok(()) => {
@@ -1504,6 +1441,8 @@ impl WorkspaceView {
             self.tab_scroll.scroll_to_item(index);
             self.pending_project_workspace = None;
             self.project_workspace_form_open = false;
+            self.project_workspace_editing = None;
+            self.project_workspace_delete_pending = None;
             clear_input(&self.project_workspace_path, window, cx);
             clear_input(&self.project_workspace_name, window, cx);
             self.focus_active(window, cx);
@@ -1599,6 +1538,8 @@ impl WorkspaceView {
         self.screen = WorkspaceScreen::Terminal;
         self.pending_project_workspace = None;
         self.project_workspace_form_open = false;
+        self.project_workspace_editing = None;
+        self.project_workspace_delete_pending = None;
         clear_input(&self.project_workspace_path, window, cx);
         clear_input(&self.project_workspace_name, window, cx);
         self.project_workspace_notice =
@@ -2083,6 +2024,7 @@ impl WorkspaceView {
 
     fn begin_new_ssh_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ssh_editing_host = None;
+        self.ssh_delete_pending = None;
         self.ssh_form_open = true;
         clear_input(&self.ssh_label, window, cx);
         clear_input(&self.ssh_hostname, window, cx);
@@ -2100,6 +2042,7 @@ impl WorkspaceView {
 
     fn begin_edit_ssh_host(&mut self, host: SshHost, window: &mut Window, cx: &mut Context<Self>) {
         self.ssh_editing_host = Some(host.id);
+        self.ssh_delete_pending = None;
         self.ssh_form_open = true;
         set_input_value(&self.ssh_label, host.label, window, cx);
         set_input_value(&self.ssh_hostname, host.hostname, window, cx);
@@ -2152,6 +2095,7 @@ impl WorkspaceView {
                     Ok(host) => {
                         this.ssh_form_open = false;
                         this.ssh_editing_host = None;
+                        this.ssh_delete_pending = None;
                         this.ssh_hosts.retain(|item| item.id != host.id);
                         this.ssh_hosts.push(host.clone());
                         this.ssh_hosts
@@ -2169,6 +2113,67 @@ impl WorkspaceView {
                     }
                 });
             }
+        });
+        self._tasks.push(task);
+    }
+
+    fn delete_ssh_host(&mut self, host_id: SshHostId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ssh_editing_host != Some(host_id) {
+            return;
+        }
+        if self.ssh_tab_presence(host_id, cx).has_tab() {
+            self.settings_notice = Some(
+                "Close all tabs for this host before deleting its saved configuration.".to_owned(),
+            );
+            cx.notify();
+            return;
+        }
+        if self.ssh_delete_pending != Some(host_id) {
+            self.ssh_delete_pending = Some(host_id);
+            self.settings_notice = Some(
+                "Press Delete host again to remove the saved host and its local records."
+                    .to_owned(),
+            );
+            cx.notify();
+            return;
+        }
+        self.ssh_delete_pending = None;
+        let receiver = match self.services.ssh.delete_host(host_id) {
+            Ok(receiver) => receiver,
+            Err(error) => {
+                self.settings_notice = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let result = receiver.recv_async().await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(Ok(true)) => {
+                        this.ssh_hosts.retain(|host| host.id != host_id);
+                        this.ssh_status.remove(&host_id);
+                        this.ssh_status_detail.remove(&host_id);
+                        this.ssh_connection_log.remove(&host_id);
+                        this.ssh_form_open = false;
+                        this.ssh_editing_host = None;
+                        clear_input(&this.ssh_label, window, cx);
+                        clear_input(&this.ssh_hostname, window, cx);
+                        clear_input(&this.ssh_port, window, cx);
+                        clear_input(&this.ssh_username, window, cx);
+                        this.settings_notice = Some("SSH host deleted locally.".to_owned());
+                    }
+                    Ok(Ok(false)) => {
+                        this.settings_notice = Some("SSH host was already absent.".to_owned());
+                    }
+                    Ok(Err(error)) => this.settings_notice = Some(error.to_string()),
+                    Err(_) => {
+                        this.settings_notice =
+                            Some("SSH service stopped before deletion completed.".to_owned());
+                    }
+                }
+                cx.notify();
+            });
         });
         self._tasks.push(task);
     }
@@ -3135,11 +3140,7 @@ impl WorkspaceView {
             SidePanelSection::Ssh => self.render_ssh_panel(cx).into_any_element(),
             SidePanelSection::Ai => self.render_ai_panel(cx).into_any_element(),
         };
-        let panel_width = if section == SidePanelSection::Ai {
-            390.0
-        } else {
-            320.0
-        };
+        let panel_width = 320.0;
 
         div()
             .flex()
@@ -3261,22 +3262,22 @@ impl WorkspaceView {
         let can_include_latest_block = !context.remote;
         let latest_block_included = self.ai_include_latest_block && can_include_latest_block;
         let context_label = if context.remote {
-            "Remote metadata only; output stays local unless selected".to_owned()
+            "Remote metadata only; output remains local unless explicitly included".to_owned()
         } else {
             context
                 .current_directory
                 .as_ref()
-                .map(|cwd| ellipsize_middle(&cwd.display().to_string(), 48))
+                .map(|cwd| ellipsize_middle(&cwd.display().to_string(), 42))
                 .unwrap_or_else(|| "No active terminal context".to_owned())
         };
-        let preset_label = if self.config.ai.model.trim().is_empty() {
-            "No agent preset".to_owned()
-        } else {
+        let preset_label = if configured {
             format!(
                 "{} · {}",
                 self.config.ai.provider.label(),
                 self.config.ai.model
             )
+        } else {
+            "Setup required".to_owned()
         };
         let messages = self.ai_messages.clone();
         let usage = match (self.ai_input_tokens, self.ai_output_tokens) {
@@ -3296,8 +3297,9 @@ impl WorkspaceView {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    .p_3()
+                    .gap_1()
+                    .px_3()
+                    .py_2()
                     .border_b_1()
                     .border_color(Palette::border())
                     .child(
@@ -3305,74 +3307,60 @@ impl WorkspaceView {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(Palette::foreground())
-                                    .child("Nexus Assistant"),
-                            )
-                            .child(
-                                div()
-                                    .id("open-ai-settings")
-                                    .cursor_pointer()
-                                    .rounded_md()
-                                    .px_2()
-                                    .py_1()
-                                    .text_size(px(8.5))
-                                    .text_color(if configured {
-                                        Palette::muted()
-                                    } else {
-                                        Palette::warning()
-                                    })
-                                    .hover(|this| this.bg(Palette::surface_raised()))
-                                    .child(if configured {
-                                        "Agent settings"
-                                    } else {
-                                        "Setup required"
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.settings_section = SettingsSection::GitReviewAi;
-                                        this.screen = WorkspaceScreen::Settings;
-                                        this.side_panel_open = false;
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
                             .gap_2()
                             .child(
                                 div()
-                                    .id("ai-mode")
-                                    .cursor_pointer()
-                                    .rounded_md()
-                                    .border_1()
-                                    .border_color(Palette::border())
-                                    .bg(Palette::surface())
-                                    .px_2()
-                                    .py_1()
-                                    .text_size(px(9.0))
-                                    .text_color(Palette::accent())
-                                    .child(format!("Preset: {mode_label}"))
-                                    .on_click(cx.listener(|this, _, _, cx| this.cycle_ai_mode(cx))),
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(Palette::foreground())
+                                            .child("Assistant"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("ai-mode")
+                                            .cursor_pointer()
+                                            .rounded_md()
+                                            .px_2()
+                                            .py_1()
+                                            .text_size(px(8.5))
+                                            .text_color(Palette::accent())
+                                            .hover(|this| this.bg(Palette::surface_raised()))
+                                            .child(mode_label)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.cycle_ai_mode(cx);
+                                            })),
+                                    ),
                             )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .rounded_md()
-                                    .border_1()
-                                    .border_color(Palette::border())
-                                    .px_2()
-                                    .py_1()
-                                    .text_size(px(8.5))
-                                    .text_color(Palette::muted())
-                                    .child(preset_label),
-                            ),
+                            .child(side_panel_icon_button(
+                                "open-ai-settings",
+                                "⚙",
+                                "Open AI settings",
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.settings_section = SettingsSection::GitReviewAi;
+                                    this.screen = WorkspaceScreen::Settings;
+                                    this.side_panel_open = false;
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(8.2))
+                            .text_color(if configured {
+                                Palette::muted()
+                            } else {
+                                Palette::warning()
+                            })
+                            .child(preset_label),
                     )
                     .child(
                         div()
@@ -3380,20 +3368,14 @@ impl WorkspaceView {
                             .items_center()
                             .justify_between()
                             .gap_2()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(Palette::border())
-                            .bg(Palette::background())
-                            .px_2()
-                            .py_2()
                             .child(
                                 div()
                                     .min_w_0()
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_ellipsis()
-                                    .text_size(px(8.5))
-                                    .text_color(Palette::muted())
+                                    .text_size(px(8.2))
+                                    .text_color(Palette::faint())
                                     .child(context_label),
                             )
                             .child(
@@ -3402,12 +3384,6 @@ impl WorkspaceView {
                                     .flex_shrink_0()
                                     .cursor_pointer()
                                     .rounded_md()
-                                    .border_1()
-                                    .border_color(if latest_block_included {
-                                        Palette::accent()
-                                    } else {
-                                        Palette::border()
-                                    })
                                     .px_2()
                                     .py_1()
                                     .text_size(px(8.0))
@@ -3417,11 +3393,11 @@ impl WorkspaceView {
                                         Palette::faint()
                                     })
                                     .child(if !can_include_latest_block {
-                                        "Remote excluded"
+                                        "Remote"
                                     } else if latest_block_included {
-                                        "Block included"
+                                        "Block ✓"
                                     } else {
-                                        "+ Latest block"
+                                        "Block +"
                                     })
                                     .when(can_include_latest_block, |this| {
                                         this.hover(|this| this.bg(Palette::surface_raised()))
@@ -3449,19 +3425,12 @@ impl WorkspaceView {
                         this.child(
                             div()
                                 .flex()
-                                .flex_col()
                                 .items_center()
                                 .justify_center()
                                 .flex_1()
-                                .gap_2()
-                                .text_size(px(10.0))
+                                .text_size(px(9.5))
                                 .text_color(Palette::muted())
-                                .child("Ask about the active terminal context.")
-                                .child(
-                                    div().text_size(px(8.5)).text_color(Palette::faint()).child(
-                                        "Provider and system prompt are configured in Settings.",
-                                    ),
-                                ),
+                                .child("Ask about the active terminal context."),
                         )
                     })
                     .children(messages.into_iter().enumerate().map(|(index, message)| {
@@ -3534,7 +3503,7 @@ impl WorkspaceView {
                     })
                     .child(
                         div()
-                            .min_h(px(88.0))
+                            .min_h(px(72.0))
                             .rounded_lg()
                             .border_1()
                             .border_color(Palette::border())
@@ -3551,7 +3520,7 @@ impl WorkspaceView {
                                 div()
                                     .text_size(px(8.0))
                                     .text_color(Palette::faint())
-                                    .child("Chat only · explicit context"),
+                                    .child("Explicit context only"),
                             )
                             .child(
                                 div()
@@ -3612,10 +3581,6 @@ impl WorkspaceView {
         let remote_can_forward = self
             .remote_history_index
             .is_some_and(|index| index + 1 < self.remote_history.len());
-        let active_is_remote = self
-            .tabs
-            .get(self.active_tab)
-            .is_some_and(|tab| tab.ssh_host_id.is_some());
         let mut transfers = self.transfers.values().cloned().collect::<Vec<_>>();
         transfers.sort_by_key(|transfer| transfer_state_rank(transfer.state));
         let transfers_for_files = transfers.clone();
@@ -3651,6 +3616,7 @@ impl WorkspaceView {
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.ssh_form_open = false;
                                     this.ssh_editing_host = None;
+                                    this.ssh_delete_pending = None;
                                     clear_input(&this.ssh_label, window, cx);
                                     clear_input(&this.ssh_hostname, window, cx);
                                     clear_input(&this.ssh_port, window, cx);
@@ -3705,7 +3671,8 @@ impl WorkspaceView {
                                 .gap_1()
                                 .child(side_panel_icon_button(
                                     "open-ssh-config-folder",
-                                    "▱",
+                                    "⌂",
+                                    "Open SSH configuration folder",
                                     false,
                                     cx.listener(|this, _, _, cx| {
                                         this.open_ssh_configuration_folder(cx);
@@ -3714,6 +3681,7 @@ impl WorkspaceView {
                                 .child(side_panel_icon_button(
                                     "toggle-ssh-search",
                                     "⌕",
+                                    "Search SSH hosts",
                                     self.ssh_search_open,
                                     cx.listener(|this, _, window, cx| {
                                         this.ssh_search_open = !this.ssh_search_open;
@@ -3728,7 +3696,8 @@ impl WorkspaceView {
                                 ))
                                 .child(side_panel_icon_button(
                                     "import-ssh-config",
-                                    "⇧",
+                                    "↧",
+                                    "Import hosts from ~/.ssh/config",
                                     false,
                                     cx.listener(|this, _, window, cx| {
                                         this.import_ssh_config(window, cx);
@@ -3753,7 +3722,44 @@ impl WorkspaceView {
                         .child(form_input("Label", &self.ssh_label))
                         .child(form_input("Hostname", &self.ssh_hostname))
                         .child(form_input("Port", &self.ssh_port))
-                        .child(form_input("Username", &self.ssh_username)),
+                        .child(form_input("Username", &self.ssh_username))
+                        .when_some(self.ssh_editing_host, |this, host_id| {
+                            let confirming = self.ssh_delete_pending == Some(host_id);
+                            this.child(
+                                div()
+                                    .id("delete-ssh-host")
+                                    .mt_2()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(Palette::danger())
+                                    .bg(if confirming {
+                                        Palette::danger()
+                                    } else {
+                                        Palette::danger_soft()
+                                    })
+                                    .px_3()
+                                    .py_2()
+                                    .cursor_pointer()
+                                    .text_size(px(9.5))
+                                    .text_color(if confirming {
+                                        Palette::background()
+                                    } else {
+                                        Palette::danger()
+                                    })
+                                    .child(if confirming {
+                                        "Confirm delete host"
+                                    } else {
+                                        "Delete host"
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.delete_ssh_host(host_id, window, cx);
+                                    })),
+                            )
+                        }),
                 )
             })
             .when_some(self.settings_notice.clone(), |this, notice| {
@@ -4406,23 +4412,6 @@ impl WorkspaceView {
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.begin_new_ssh_host(window, cx);
                         })),
-                )
-                .child(
-                    div()
-                        .mx_3()
-                        .mb_3()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .when(active_is_remote, |this| {
-                            this.child(sidebar_button(
-                                "upload-active-ssh",
-                                "Upload…",
-                                cx.listener(|this, _, window, cx| {
-                                    this.upload_to_active_host(window, cx);
-                                }),
-                            ))
-                        }),
                 )
             })
             .when(!transfers.is_empty(), |this| {
@@ -6371,7 +6360,91 @@ impl WorkspaceView {
             .into_any_element()
     }
 
+    fn begin_edit_project_workspace(
+        &mut self,
+        workspace: ProjectWorkspaceSummary,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.project_workspace_form_open = true;
+        self.project_workspace_editing = Some(workspace.id);
+        self.project_workspace_delete_pending = None;
+        set_input_value(
+            &self.project_workspace_path,
+            workspace.root.display().to_string(),
+            window,
+            cx,
+        );
+        set_input_value(&self.project_workspace_name, workspace.name, window, cx);
+        self.project_workspace_name
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
     fn submit_project_workspace_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(workspace_id) = self.project_workspace_editing {
+            let name = self
+                .project_workspace_name
+                .read(cx)
+                .value()
+                .trim()
+                .to_owned();
+            if name.is_empty() {
+                self.project_workspace_notice = Some("Workspace name is required.".to_owned());
+                cx.notify();
+                return;
+            }
+            if self.project_workspace_loading {
+                return;
+            }
+            self.project_workspace_loading = true;
+            self.project_workspace_notice = Some("Saving workspace definition…".to_owned());
+            let service = self.services.project_workspaces.clone();
+            let (sender, receiver) = flume::bounded(1);
+            let spawn = std::thread::Builder::new()
+                .name("nexus-project-workspace-rename".to_owned())
+                .spawn(move || {
+                    let _ = sender.send(
+                        service
+                            .rename(workspace_id, &name)
+                            .map_err(|error| error.to_string()),
+                    );
+                });
+            if let Err(error) = spawn {
+                self.project_workspace_loading = false;
+                self.project_workspace_notice =
+                    Some(format!("Could not start workspace update: {error}"));
+                cx.notify();
+                return;
+            }
+            let task = cx.spawn_in(window, async move |this, cx| {
+                let result = receiver.recv_async().await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.project_workspace_loading = false;
+                    match result {
+                        Ok(Ok(definition)) => {
+                            this.project_workspace_form_open = false;
+                            this.project_workspace_editing = None;
+                            this.project_workspace_delete_pending = None;
+                            clear_input(&this.project_workspace_path, window, cx);
+                            clear_input(&this.project_workspace_name, window, cx);
+                            this.project_workspace_notice =
+                                Some(format!("Saved workspace {}.", definition.name));
+                            this.refresh_project_workspaces(window, cx);
+                        }
+                        Ok(Err(error)) => this.project_workspace_notice = Some(error),
+                        Err(_) => {
+                            this.project_workspace_notice =
+                                Some("Workspace update worker stopped unexpectedly.".to_owned());
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+            self._tasks.push(task);
+            return;
+        }
+
         let raw = self
             .project_workspace_path
             .read(cx)
@@ -6390,8 +6463,88 @@ impl WorkspaceView {
         self.request_workspace_path(create_if_missing, window, cx);
     }
 
+    fn delete_project_workspace_definition(
+        &mut self,
+        workspace_id: ProjectWorkspaceId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .tabs
+            .iter()
+            .any(|tab| tab.project_workspace_id == Some(workspace_id))
+        {
+            self.project_workspace_notice = Some(
+                "Close all tabs for this workspace before deleting its definition.".to_owned(),
+            );
+            cx.notify();
+            return;
+        }
+        if self.project_workspace_delete_pending != Some(workspace_id) {
+            self.project_workspace_delete_pending = Some(workspace_id);
+            self.project_workspace_notice = Some(
+                "Press Delete workspace again to remove .nexus/workspace.toml and its local registry record."
+                    .to_owned(),
+            );
+            cx.notify();
+            return;
+        }
+        if self.project_workspace_loading {
+            return;
+        }
+        self.project_workspace_delete_pending = None;
+        self.project_workspace_loading = true;
+        self.project_workspace_notice = Some("Deleting workspace definition…".to_owned());
+        let service = self.services.project_workspaces.clone();
+        let (sender, receiver) = flume::bounded(1);
+        let spawn = std::thread::Builder::new()
+            .name("nexus-project-workspace-delete".to_owned())
+            .spawn(move || {
+                let _ = sender.send(
+                    service
+                        .delete_definition(workspace_id)
+                        .map_err(|error| error.to_string()),
+                );
+            });
+        if let Err(error) = spawn {
+            self.project_workspace_loading = false;
+            self.project_workspace_notice =
+                Some(format!("Could not start workspace deletion: {error}"));
+            cx.notify();
+            return;
+        }
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let result = receiver.recv_async().await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.project_workspace_loading = false;
+                match result {
+                    Ok(Ok(true)) => {
+                        this.project_workspace_form_open = false;
+                        this.project_workspace_editing = None;
+                        clear_input(&this.project_workspace_path, window, cx);
+                        clear_input(&this.project_workspace_name, window, cx);
+                        this.project_workspace_notice = Some(
+                            "Workspace definition and local registry record deleted.".to_owned(),
+                        );
+                        this.refresh_project_workspaces(window, cx);
+                    }
+                    Ok(Ok(false)) => {
+                        this.project_workspace_notice =
+                            Some("Workspace definition was already absent.".to_owned());
+                    }
+                    Ok(Err(error)) => this.project_workspace_notice = Some(error),
+                    Err(_) => {
+                        this.project_workspace_notice =
+                            Some("Workspace deletion worker stopped unexpectedly.".to_owned());
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self._tasks.push(task);
+    }
+
     fn render_project_workspace_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        // Traceability: the pencil replaces "Edit config"; registry "Forget" remains a service action.
         let query = self
             .project_workspace_filter
             .read(cx)
@@ -6414,6 +6567,19 @@ impl WorkspaceView {
             .collect::<Vec<_>>();
         let loading = self.project_workspace_loading;
         let notice = self.project_workspace_notice.clone();
+        let editing_workspace_id = self.project_workspace_editing;
+        let editing_workspace = editing_workspace_id.and_then(|workspace_id| {
+            self.project_workspaces
+                .iter()
+                .find(|workspace| workspace.id == workspace_id)
+                .cloned()
+        });
+        let edit_config_path = editing_workspace
+            .as_ref()
+            .map(|workspace| workspace.config_path.clone());
+        let edit_root_label = editing_workspace
+            .as_ref()
+            .map(|workspace| workspace.root.display().to_string());
 
         div()
             .id("project-workspace-side-panel-scroll")
@@ -6445,6 +6611,8 @@ impl WorkspaceView {
                                 .child("←")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.project_workspace_form_open = false;
+                                    this.project_workspace_editing = None;
+                                    this.project_workspace_delete_pending = None;
                                     clear_input(&this.project_workspace_path, window, cx);
                                     clear_input(&this.project_workspace_name, window, cx);
                                     cx.notify();
@@ -6454,7 +6622,11 @@ impl WorkspaceView {
                             div()
                                 .text_size(px(10.5))
                                 .text_color(Palette::foreground())
-                                .child("Add project workspace"),
+                                .child(if editing_workspace_id.is_some() {
+                                    "Edit project workspace"
+                                } else {
+                                    "Add project workspace"
+                                }),
                         )
                         .child(
                             div()
@@ -6482,7 +6654,10 @@ impl WorkspaceView {
                                     .bg(Palette::background())
                                     .px_2()
                                     .py_1()
-                                    .child(Input::new(&self.project_workspace_filter).appearance(false)),
+                                    .child(
+                                        Input::new(&self.project_workspace_filter)
+                                            .appearance(false),
+                                    ),
                             )
                         })
                         .child(
@@ -6494,16 +6669,22 @@ impl WorkspaceView {
                                 .child(side_panel_icon_button(
                                     "toggle-project-workspace-search",
                                     "⌕",
+                                    "Search project workspaces",
                                     self.project_workspace_search_open,
                                     cx.listener(|this, _, window, cx| {
                                         this.project_workspace_search_open =
                                             !this.project_workspace_search_open;
                                         if this.project_workspace_search_open {
-                                            this.project_workspace_filter.update(cx, |input, cx| {
-                                                input.focus(window, cx);
-                                            });
+                                            this.project_workspace_filter.update(
+                                                cx,
+                                                |input, cx| input.focus(window, cx),
+                                            );
                                         } else {
-                                            clear_input(&this.project_workspace_filter, window, cx);
+                                            clear_input(
+                                                &this.project_workspace_filter,
+                                                window,
+                                                cx,
+                                            );
                                         }
                                         cx.notify();
                                     }),
@@ -6511,6 +6692,7 @@ impl WorkspaceView {
                                 .child(side_panel_icon_button(
                                     "refresh-project-workspaces",
                                     "↻",
+                                    "Refresh project workspaces",
                                     loading,
                                     cx.listener(|this, _, window, cx| {
                                         this.refresh_project_workspaces(window, cx);
@@ -6532,14 +6714,129 @@ impl WorkspaceView {
                         .flex()
                         .flex_col()
                         .gap_2()
-                        .child(form_input("Project folder", &self.project_workspace_path))
-                        .child(form_input("Display name (optional)", &self.project_workspace_name))
+                        .when(editing_workspace_id.is_none(), |this| {
+                            this.child(form_input(
+                                "Project folder",
+                                &self.project_workspace_path,
+                            ))
+                        })
+                        .when_some(edit_root_label, |this, root| {
+                            this.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_size(px(8.5))
+                                            .text_color(Palette::muted())
+                                            .child("Project folder"),
+                                    )
+                                    .child(
+                                        div()
+                                            .rounded_md()
+                                            .border_1()
+                                            .border_color(Palette::border())
+                                            .bg(Palette::surface_muted())
+                                            .px_2()
+                                            .py_2()
+                                            .text_size(px(9.0))
+                                            .text_color(Palette::faint())
+                                            .child(ellipsize_middle(&root, 44)),
+                                    ),
+                            )
+                        })
+                        .child(form_input(
+                            if editing_workspace_id.is_some() {
+                                "Display name"
+                            } else {
+                                "Display name (optional)"
+                            },
+                            &self.project_workspace_name,
+                        ))
                         .child(
                             div()
                                 .text_size(px(8.8))
                                 .text_color(Palette::faint())
-                                .child("Existing config is opened; otherwise a minimal .nexus/workspace.toml is created."),
-                        ),
+                                .child(if editing_workspace_id.is_some() {
+                                    "The project root is fixed. Changes are written atomically to .nexus/workspace.toml."
+                                } else {
+                                    "Existing config is opened; otherwise a minimal .nexus/workspace.toml is created."
+                                }),
+                        )
+                        .when_some(edit_config_path, |this, config_path| {
+                            this.child(
+                                div()
+                                    .id("open-project-workspace-config")
+                                    .mt_1()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(Palette::border())
+                                    .bg(Palette::surface())
+                                    .px_3()
+                                    .py_2()
+                                    .cursor_pointer()
+                                    .text_size(px(9.0))
+                                    .text_color(Palette::muted())
+                                    .hover(|this| {
+                                        this.bg(Palette::surface_raised())
+                                            .text_color(Palette::foreground())
+                                    })
+                                    .child("Open configuration file")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_project_workspace_config(
+                                            config_path.clone(),
+                                            cx,
+                                        );
+                                    })),
+                            )
+                        })
+                        .when_some(editing_workspace_id, |this, workspace_id| {
+                            let confirming =
+                                self.project_workspace_delete_pending == Some(workspace_id);
+                            this.child(
+                                div()
+                                    .id("delete-project-workspace")
+                                    .mt_1()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(Palette::danger())
+                                    .bg(if confirming {
+                                        Palette::danger()
+                                    } else {
+                                        Palette::danger_soft()
+                                    })
+                                    .px_3()
+                                    .py_2()
+                                    .cursor_pointer()
+                                    .text_size(px(9.0))
+                                    .text_color(if confirming {
+                                        Palette::background()
+                                    } else {
+                                        Palette::danger()
+                                    })
+                                    .child(if confirming {
+                                        "Confirm delete workspace"
+                                    } else {
+                                        "Delete workspace"
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.delete_project_workspace_definition(
+                                            workspace_id,
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                        }),
                 )
             })
             .when_some(notice, |this, notice| {
@@ -6552,7 +6849,11 @@ impl WorkspaceView {
                         .px_2()
                         .py_2()
                         .text_size(px(9.0))
-                        .text_color(if loading { Palette::accent() } else { Palette::muted() })
+                        .text_color(if loading {
+                            Palette::accent()
+                        } else {
+                            Palette::muted()
+                        })
                         .child(notice),
                 )
             })
@@ -6561,157 +6862,150 @@ impl WorkspaceView {
                     .flex()
                     .flex_col()
                     .flex_shrink_0()
-                    .when(workspaces.is_empty() && !self.project_workspace_form_open, |this| {
-                        this.child(
-                            div()
-                                .mx_3()
-                                .mb_2()
-                                .rounded_lg()
-                                .border_1()
-                                .border_color(Palette::border())
-                                .bg(Palette::background())
-                                .p_3()
-                                .text_size(px(9.5))
-                                .text_color(Palette::muted())
-                                .child(if query.is_empty() {
-                                    "No project workspaces yet."
-                                } else {
-                                    "No workspace matches this search."
-                                }),
-                        )
-                    })
+                    .when(
+                        workspaces.is_empty() && !self.project_workspace_form_open,
+                        |this| {
+                            this.child(
+                                div()
+                                    .mx_3()
+                                    .mb_2()
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(Palette::border())
+                                    .bg(Palette::background())
+                                    .p_3()
+                                    .text_size(px(9.5))
+                                    .text_color(Palette::muted())
+                                    .child(if query.is_empty() {
+                                        "No project workspaces yet."
+                                    } else {
+                                        "No workspace matches this search."
+                                    }),
+                            )
+                        },
+                    )
                     .when(!self.project_workspace_form_open, |this| {
-                        this.children(workspaces.into_iter().enumerate().map(|(index, workspace)| {
-                            let workspace_id = workspace.id;
-                            let root = workspace.root.clone();
-                            let config_path = workspace.config_path.clone();
-                            let open = self.tabs.iter().any(|tab| {
-                                tab.project_workspace_id == Some(workspace_id)
-                                    || tab.dormant.as_ref().is_some_and(|state| {
-                                        matches!(
-                                            &state.pane_kind,
-                                            PersistedPaneKind::Project { root }
-                                                if *root == workspace.root
-                                        )
+                        this.children(workspaces.into_iter().enumerate().map(
+                            |(index, workspace)| {
+                                let workspace_id = workspace.id;
+                                let workspace_for_edit = workspace.clone();
+                                let root = workspace.root.clone();
+                                let open = self.tabs.iter().any(|tab| {
+                                    tab.project_workspace_id == Some(workspace_id)
+                                        || tab.dormant.as_ref().is_some_and(|state| {
+                                            matches!(
+                                                &state.pane_kind,
+                                                PersistedPaneKind::Project { root }
+                                                    if *root == workspace.root
+                                            )
+                                        })
+                                });
+                                let path_label = ellipsize_middle(
+                                    &workspace.root.display().to_string(),
+                                    42,
+                                );
+                                let invalid = workspace.invalid;
+                                div()
+                                    .id(("project-workspace-row", index))
+                                    .mx_3()
+                                    .mb_2()
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(if invalid {
+                                        Palette::danger()
+                                    } else {
+                                        Palette::border()
                                     })
-                            });
-                            let path_label = ellipsize_middle(&workspace.root.display().to_string(), 42);
-                            let invalid = workspace.invalid;
-                            div()
-                                .id(("project-workspace-row", index))
-                                .mx_3()
-                                .mb_2()
-                                .rounded_lg()
-                                .border_1()
-                                .border_color(if invalid { Palette::danger() } else { Palette::border() })
-                                .bg(Palette::background())
-                                .p_3()
-                                .cursor_pointer()
-                                .hover(|this| this.bg(Palette::surface_raised()))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.request_project_workspace(
-                                        root.clone(),
-                                        false,
-                                        None,
-                                        window,
-                                        cx,
-                                    );
-                                }))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_start()
-                                        .justify_between()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .min_w_0()
-                                                .child(
-                                                    div()
-                                                        .text_size(px(11.0))
-                                                        .text_color(Palette::foreground())
-                                                        .child(workspace.name),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .mt_1()
-                                                        .text_size(px(8.8))
-                                                        .text_color(Palette::faint())
-                                                        .child(path_label),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_2()
-                                                .child(
-                                                    div()
-                                                        .text_size(px(8.2))
-                                                        .text_color(if invalid {
-                                                            Palette::danger()
-                                                        } else if open {
-                                                            Palette::success()
-                                                        } else {
-                                                            Palette::muted()
-                                                        })
-                                                        .child(if invalid {
-                                                            "invalid"
-                                                        } else if open {
-                                                            "open"
-                                                        } else {
-                                                            "ready"
-                                                        }),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .id(("edit-project-workspace-config", index))
-                                                        .cursor_pointer()
-                                                        .rounded_md()
-                                                        .px_2()
-                                                        .py_1()
-                                                        .text_size(px(10.0))
-                                                        .text_color(Palette::muted())
-                                                        .hover(|this| this.bg(Palette::surface()))
-                                                        .child("✎")
-                                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                                            cx.stop_propagation();
-                                                            this.open_project_workspace_config(
-                                                                config_path.clone(),
-                                                                cx,
-                                                            );
-                                                        })),
-                                                )
-                                                .when(!open, |this| {
-                                                    this.child(
+                                    .bg(Palette::background())
+                                    .p_3()
+                                    .cursor_pointer()
+                                    .hover(|this| this.bg(Palette::surface_raised()))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.request_project_workspace(
+                                            root.clone(),
+                                            false,
+                                            None,
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_start()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .child(
                                                         div()
-                                                            .id(("forget-project-workspace", index))
+                                                            .text_size(px(11.0))
+                                                            .text_color(Palette::foreground())
+                                                            .child(workspace.name),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .mt_1()
+                                                            .text_size(px(8.8))
+                                                            .text_color(Palette::faint())
+                                                            .child(path_label),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(8.2))
+                                                            .text_color(if invalid {
+                                                                Palette::danger()
+                                                            } else if open {
+                                                                Palette::success()
+                                                            } else {
+                                                                Palette::muted()
+                                                            })
+                                                            .child(if invalid {
+                                                                "invalid"
+                                                            } else if open {
+                                                                "open"
+                                                            } else {
+                                                                "ready"
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id((
+                                                                "edit-project-workspace",
+                                                                index,
+                                                            ))
                                                             .cursor_pointer()
                                                             .rounded_md()
                                                             .px_2()
                                                             .py_1()
-                                                            .text_size(px(11.0))
-                                                            .text_color(Palette::faint())
+                                                            .text_size(px(10.0))
+                                                            .text_color(Palette::muted())
                                                             .hover(|this| {
                                                                 this.bg(Palette::surface())
-                                                                    .text_color(Palette::danger())
                                                             })
-                                                            .child("−")
+                                                            .child("✎")
                                                             .on_click(cx.listener(
                                                                 move |this, _, window, cx| {
                                                                     cx.stop_propagation();
-                                                                    this.forget_project_workspace(
-                                                                        workspace_id,
+                                                                    this.begin_edit_project_workspace(
+                                                                        workspace_for_edit.clone(),
                                                                         window,
                                                                         cx,
                                                                     );
                                                                 },
                                                             )),
-                                                    )
-                                                }),
-                                        ),
-                                )
-                        }))
+                                                    ),
+                                            ),
+                                    )
+                            },
+                        ))
                     }),
             )
             .when(!self.project_workspace_form_open, |this| {
@@ -6736,9 +7030,12 @@ impl WorkspaceView {
                         .child("+ Workspace")
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.project_workspace_form_open = true;
-                            this.project_workspace_path.update(cx, |input, cx| {
-                                input.focus(window, cx);
-                            });
+                            this.project_workspace_editing = None;
+                            this.project_workspace_delete_pending = None;
+                            clear_input(&this.project_workspace_path, window, cx);
+                            clear_input(&this.project_workspace_name, window, cx);
+                            this.project_workspace_path
+                                .update(cx, |input, cx| input.focus(window, cx));
                             cx.notify();
                         })),
                 )
@@ -7642,42 +7939,30 @@ fn side_panel_tab(
     active: bool,
     listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .gap_1()
-        .rounded_md()
-        .px_2()
-        .py_1()
-        .cursor_pointer()
-        .bg(if active {
-            Palette::surface_raised()
-        } else {
-            Palette::surface_muted()
-        })
-        .text_size(px(9.5))
-        .text_color(if active {
-            Palette::foreground()
-        } else {
-            Palette::muted()
-        })
-        .hover(|this| {
-            this.bg(Palette::surface_raised())
-                .text_color(Palette::foreground())
-        })
-        .child(icon)
-        .child(label)
+    Button::new(id)
+        .compact()
+        .tooltip(label)
+        .selected(active)
+        .w(px(44.0))
+        .h(px(28.0))
         .child(
             div()
-                .ml_1()
-                .text_size(px(8.0))
-                .text_color(Palette::faint())
-                .child(count.to_string()),
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap_1()
+                .child(icon)
+                .when(count > 0, |this| {
+                    this.child(
+                        div()
+                            .text_size(px(8.0))
+                            .text_color(Palette::faint())
+                            .child(count.to_string()),
+                    )
+                }),
         )
         .on_click(listener)
 }
-
 
 fn sidebar_button(
     id: impl Into<gpui::ElementId>,
@@ -7706,29 +7991,17 @@ fn sidebar_button(
 fn side_panel_icon_button(
     id: &'static str,
     label: &'static str,
+    tooltip: &'static str,
     active: bool,
     listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .justify_center()
-        .size(px(28.0))
-        .flex_shrink_0()
-        .rounded_md()
-        .cursor_pointer()
-        .text_size(px(13.0))
-        .text_color(if active {
-            Palette::accent()
-        } else {
-            Palette::muted()
-        })
-        .hover(|this| {
-            this.bg(Palette::surface_raised())
-                .text_color(Palette::foreground())
-        })
-        .child(label)
+    Button::new(id)
+        .compact()
+        .tooltip(tooltip)
+        .selected(active)
+        .label(label)
+        .w(px(28.0))
+        .h(px(28.0))
         .on_click(listener)
 }
 

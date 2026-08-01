@@ -1,5 +1,6 @@
 use crate::{
     actions::*,
+    semantic_output::{IpSemanticColorReader, ipv4_ranges, ipv4_segments},
     services::AppServices,
     theme::{Palette, domain_color, terminal_palette},
 };
@@ -1002,25 +1003,30 @@ impl PaneView {
         };
         let interrupt_session = handle.clone();
         let terminal = cx.new(|cx| {
-            TerminalView::new(writer, reader, terminal_config, cx)
-                .with_resize_callback(move |cols, rows| {
-                    resize.resize(TerminalDimensions {
-                        cols: cols.min(u16::MAX as usize) as u16,
-                        rows: rows.min(u16::MAX as usize) as u16,
-                        pixel_width: 0,
-                        pixel_height: 0,
-                    });
-                })
-                .with_key_handler(move |event| {
-                    if event.keystroke.modifiers.control
-                        && (event.keystroke.key == "c" || event.keystroke.key == "C")
-                    {
-                        let _ = interrupt_session.interrupt();
-                        return true;
-                    }
-                    false
-                })
-                .with_exit_callback(|_, _| {})
+            TerminalView::new(
+                writer,
+                Box::new(IpSemanticColorReader::new(reader)),
+                terminal_config,
+                cx,
+            )
+            .with_resize_callback(move |cols, rows| {
+                resize.resize(TerminalDimensions {
+                    cols: cols.min(u16::MAX as usize) as u16,
+                    rows: rows.min(u16::MAX as usize) as u16,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                });
+            })
+            .with_key_handler(move |event| {
+                if event.keystroke.modifiers.control
+                    && (event.keystroke.key == "c" || event.keystroke.key == "C")
+                {
+                    let _ = interrupt_session.interrupt();
+                    return true;
+                }
+                false
+            })
+            .with_exit_callback(|_, _| {})
         });
         self.terminal = Some(terminal);
 
@@ -1028,8 +1034,6 @@ impl PaneView {
             while let Ok(snapshot) = snapshots.recv_async().await {
                 if this
                     .update_in(cx, |this, window, cx| {
-                        let old_activity_revision =
-                            snapshot_activity_revision(&this.snapshot);
                         let old_mode = this.effective_mode();
                         let old_foreground_input_active =
                             this.foreground_input_active_for_mode(old_mode);
@@ -1049,6 +1053,8 @@ impl PaneView {
                             blocks.extend(snapshot.blocks);
                             snapshot.blocks = blocks;
                         }
+                        let meaningful_background_activity =
+                            snapshot_has_meaningful_activity(&this.snapshot, &snapshot);
                         this.snapshot = snapshot;
                         if this.first_snapshot_received_at.is_none() {
                             this.first_snapshot_received_at = Some(Instant::now());
@@ -1131,9 +1137,7 @@ impl PaneView {
                         if mode_changed || foreground_owner_changed {
                             this.route_focus(new_mode, window, cx);
                         }
-                        let new_activity_revision =
-                            snapshot_activity_revision(&this.snapshot);
-                        if new_activity_revision != old_activity_revision && !this.tab_active {
+                        if meaningful_background_activity && !this.tab_active {
                             this.unread_output = true;
                         }
                         cx.notify();
@@ -2696,6 +2700,11 @@ impl PaneView {
                 if self.session_bootstrap_phase.is_pending() {
                     self.session_bootstrap_phase = SessionBootstrapPhase::Failed;
                 }
+                self.snapshot.status = SessionStatus::Exited;
+                self.snapshot.interaction_mode = InteractionMode::ClassicTerminalFallback;
+                if !self.tab_active {
+                    self.unread_output = true;
+                }
                 self.status_message = Some(match code {
                     Some(code) => format!("Shell exited with code {code}"),
                     None => "Shell exited".to_owned(),
@@ -2705,6 +2714,16 @@ impl PaneView {
                 if self.session_bootstrap_phase.is_pending() {
                     self.session_bootstrap_phase = SessionBootstrapPhase::Failed;
                 }
+                if !matches!(
+                    self.snapshot.status,
+                    SessionStatus::Exited | SessionStatus::Failed
+                ) {
+                    self.snapshot.status = SessionStatus::Disconnected;
+                    self.snapshot.interaction_mode = InteractionMode::ClassicTerminalFallback;
+                    if !self.tab_active {
+                        self.unread_output = true;
+                    }
+                }
                 self.status_message = Some("PTY output stream closed".to_owned());
             }
             SessionEvent::Warning(message) => {
@@ -2712,8 +2731,12 @@ impl PaneView {
             }
             SessionEvent::Fatal(message) | SessionEvent::PaneCrashed(message) => {
                 self.snapshot.status = SessionStatus::Failed;
+                self.snapshot.interaction_mode = InteractionMode::ClassicTerminalFallback;
                 self.session_bootstrap_phase = SessionBootstrapPhase::Failed;
                 self.force_classic = true;
+                if !self.tab_active {
+                    self.unread_output = true;
+                }
                 self.status_message = Some(message);
             }
         }
@@ -3628,9 +3651,10 @@ impl PaneView {
             let Some(overlay) = self.overlay.as_mut() else {
                 return;
             };
-            if overlay.picker.loading {
-                return;
-            }
+            // Streaming search may still be producing later batches. A materialized,
+            // selected row is already a stable target and must remain activatable.
+            // Cancellation below freezes the current result set while the opener is
+            // verified, so Enter/click never looks inert during a long search.
             overlay.picker.loading = true;
             if let Some(token) = self.workspace_search_cancellation.take() {
                 token.cancel();
@@ -7543,6 +7567,14 @@ impl PaneView {
         for target in &targets {
             breaks.extend([target.range.start, target.range.end]);
         }
+        let ip_ranges = if line.kind == TranscriptLineKind::Output {
+            ipv4_ranges(&line.text)
+        } else {
+            Vec::new()
+        };
+        for range in &ip_ranges {
+            breaks.extend([range.start, range.end]);
+        }
         if let Some(styled) = &line.styled {
             let mut offset = 0usize;
             for run in &styled.runs {
@@ -7574,7 +7606,15 @@ impl PaneView {
                     })
                     .flatten()
                     .cloned();
-                let color = transcript_segment_color(line, start);
+                let is_ip_address = line.kind == TranscriptLineKind::Output
+                    && ip_ranges
+                        .iter()
+                        .any(|range| start >= range.start && end <= range.end);
+                let color = if is_ip_address {
+                    Palette::ip_address()
+                } else {
+                    transcript_segment_color(line, start)
+                };
                 if let Some(target) = target {
                     let key = OutputTargetKey {
                         block_id: block.id,
@@ -7906,25 +7946,43 @@ fn remove_inserted_newline_before_cursor(value: &str, cursor: Position) -> Strin
     repaired
 }
 
-fn snapshot_activity_revision(snapshot: &ProjectionSnapshot) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    snapshot.active_block.hash(&mut hasher);
-    snapshot.blocks.len().hash(&mut hasher);
-    snapshot.startup_lines.len().hash(&mut hasher);
-    snapshot
-        .startup_lines
-        .iter()
-        .flat_map(|line| line.runs.iter())
-        .map(|run| run.text.len())
-        .sum::<usize>()
-        .hash(&mut hasher);
-    for block in snapshot.blocks.iter().rev().take(8) {
-        block.id.hash(&mut hasher);
-        std::mem::discriminant(&block.status).hash(&mut hasher);
-        block.output.len().hash(&mut hasher);
-        block.exit_code.hash(&mut hasher);
+fn snapshot_has_meaningful_activity(
+    previous: &ProjectionSnapshot,
+    current: &ProjectionSnapshot,
+) -> bool {
+    let disconnected = previous.status != current.status
+        && matches!(
+            current.status,
+            SessionStatus::Exited | SessionStatus::Disconnected | SessionStatus::Failed
+        );
+    if disconnected {
+        return true;
     }
-    hasher.finish()
+
+    current.blocks.iter().rev().take(16).any(|block| {
+        let Some(previous_block) = previous.blocks.iter().find(|item| item.id == block.id) else {
+            return !block.output.is_empty() || block_status_needs_attention(block.status);
+        };
+        if block.output.len() != previous_block.output.len() {
+            return true;
+        }
+        let previous_tail = previous_block.output.last().map(StyledLine::plain_text);
+        let current_tail = block.output.last().map(StyledLine::plain_text);
+        if previous_tail != current_tail {
+            return true;
+        }
+        previous_block.status != block.status && block_status_needs_attention(block.status)
+    })
+}
+
+fn block_status_needs_attention(status: BlockStatus) -> bool {
+    matches!(
+        status,
+        BlockStatus::Completed
+            | BlockStatus::Cancelled
+            | BlockStatus::Interrupted
+            | BlockStatus::FailedToSubmit
+    )
 }
 
 fn input_cursor_byte(input: &InputState) -> usize {
@@ -8440,9 +8498,15 @@ fn is_escape_key(key: &str) -> bool {
 }
 
 fn is_backspace_key(key: &str) -> bool {
-    key.eq_ignore_ascii_case("backspace")
-        || key.eq_ignore_ascii_case("delete")
-        || key.eq_ignore_ascii_case("deletebackward")
+    let normalized = key
+        .bytes()
+        .filter(|byte| byte.is_ascii_alphanumeric())
+        .map(|byte| byte.to_ascii_lowercase())
+        .collect::<Vec<_>>();
+    matches!(
+        normalized.as_slice(),
+        b"backspace" | b"delete" | b"deletebackward" | b"backwarddelete"
+    )
 }
 
 fn composer_vertical_route(key: &str, line: usize, last_line: usize) -> ComposerVerticalRoute {
@@ -8507,78 +8571,25 @@ fn render_output_line(
         .when(matched, |this| this.bg(Palette::accent_soft()))
         .children(line.runs.iter().map(|run| {
             let linked = run.hyperlink.is_some();
-            let color = if linked {
+            let base_color = if linked {
                 Palette::accent()
             } else {
                 run.style.foreground.map(domain_color).unwrap_or(fallback)
             };
-            let highlight_ipv4 = !linked && run.style.foreground.is_none();
-            div()
-                .text_color(color)
-                .when(highlight_ipv4, |this| {
-                    this.children(
-                        ipv4_segments(&run.text)
-                            .into_iter()
-                            .map(|(text, is_address)| {
-                                div()
-                                    .text_color(if is_address {
-                                        Palette::accent()
-                                    } else {
-                                        fallback
-                                    })
-                                    .child(text)
-                            }),
-                    )
-                })
-                .when(!highlight_ipv4, |this| this.child(run.text.clone()))
+            div().children(
+                ipv4_segments(&run.text)
+                    .into_iter()
+                    .map(move |(text, is_address)| {
+                        div()
+                            .text_color(if is_address && !linked {
+                                Palette::ip_address()
+                            } else {
+                                base_color
+                            })
+                            .child(text)
+                    }),
+            )
         }))
-}
-
-fn ipv4_segments(text: &str) -> Vec<(String, bool)> {
-    let mut segments = Vec::new();
-    let mut cursor = 0usize;
-    let bytes = text.as_bytes();
-    let mut index = 0usize;
-    while index < bytes.len() {
-        if !bytes[index].is_ascii_digit() {
-            index += 1;
-            continue;
-        }
-        let start = index;
-        while index < bytes.len() && (bytes[index].is_ascii_digit() || bytes[index] == b'.') {
-            index += 1;
-        }
-        let candidate = &text[start..index];
-        if is_ipv4_address(candidate) {
-            if start > cursor {
-                segments.push((text[cursor..start].to_owned(), false));
-            }
-            segments.push((candidate.to_owned(), true));
-            cursor = index;
-        }
-    }
-    if cursor < text.len() {
-        segments.push((text[cursor..].to_owned(), false));
-    }
-    if segments.is_empty() {
-        segments.push((text.to_owned(), false));
-    }
-    segments
-}
-
-fn is_ipv4_address(candidate: &str) -> bool {
-    let mut count = 0usize;
-    for octet in candidate.split('.') {
-        if octet.is_empty()
-            || octet.len() > 3
-            || !octet.bytes().all(|byte| byte.is_ascii_digit())
-            || octet.parse::<u8>().is_err()
-        {
-            return false;
-        }
-        count += 1;
-    }
-    count == 4
 }
 
 fn command_decoration_is_direct(text: &str, decoration: &CommandDecoration) -> bool {
@@ -8763,11 +8774,11 @@ mod tests {
         composer_vertical_route, explicit_editor_rows, floor_char_boundary,
         foreground_keystroke_bytes, foreground_paste_bytes, git_context_summary,
         git_review_render_rows, history_display_command, history_draft_command,
-        inline_suggestion_is_safe, ipv4_segments, is_down_key, is_enter_key, is_escape_key,
-        is_ipv4_address, is_right_key, is_tab_key, is_up_key, normalize_foreground_paste,
+        inline_suggestion_is_safe, ipv4_segments, is_backspace_key, is_down_key, is_enter_key,
+        is_escape_key, is_right_key, is_tab_key, is_up_key, normalize_foreground_paste,
         remove_inserted_newline_before_cursor, running_command_status,
-        selected_timeline_block_ids_for, snapshot_activity_revision, stabilized_bootstrap_phase,
-        timeline_selection_range_for, transcript_line_selection_range,
+        selected_timeline_block_ids_for, snapshot_has_meaningful_activity,
+        stabilized_bootstrap_phase, timeline_selection_range_for, transcript_line_selection_range,
     };
     use gpui::Keystroke;
     use gpui_component::input::Position;
@@ -8839,14 +8850,15 @@ mod tests {
     }
 
     #[test]
-    fn unread_activity_revision_ignores_repaint_generation_but_tracks_meaningful_activity() {
-        let mut snapshot = ProjectionSnapshot::empty(PaneId::new());
-        let baseline = snapshot_activity_revision(&snapshot);
-        snapshot.generation = 42;
-        assert_eq!(snapshot_activity_revision(&snapshot), baseline);
+    fn unread_activity_ignores_repaint_generation_but_tracks_disconnect() {
+        let snapshot = ProjectionSnapshot::empty(PaneId::new());
+        let mut repaint_only = snapshot.clone();
+        repaint_only.generation = 42;
+        assert!(!snapshot_has_meaningful_activity(&snapshot, &repaint_only));
 
-        snapshot.active_block = Some(BlockId::new());
-        assert_ne!(snapshot_activity_revision(&snapshot), baseline);
+        let mut disconnected = repaint_only;
+        disconnected.status = SessionStatus::Disconnected;
+        assert!(snapshot_has_meaningful_activity(&snapshot, &disconnected));
     }
 
     #[test]
@@ -9063,10 +9075,16 @@ mod tests {
     }
 
     #[test]
+    fn backspace_key_normalization_covers_gpui_variants() {
+        assert!(is_backspace_key("backspace"));
+        assert!(is_backspace_key("delete_backward"));
+        assert!(is_backspace_key("BackwardDelete"));
+        assert!(!is_backspace_key("delete_forward"));
+        assert!(!is_backspace_key("left"));
+    }
+
+    #[test]
     fn ipv4_highlighting_accepts_only_valid_octets() {
-        assert!(is_ipv4_address("95.182.114.99"));
-        assert!(!is_ipv4_address("999.182.114.99"));
-        assert!(!is_ipv4_address("1.2.3"));
         let segments = ipv4_segments("from 95.182.114.99:22 to 10.0.0.1");
         assert_eq!(
             segments

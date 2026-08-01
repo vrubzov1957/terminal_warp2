@@ -338,14 +338,161 @@ impl HostStore {
         let Some(path) = self.find_host_path(id)? else {
             return Ok(false);
         };
-        fs::remove_file(path)?;
-        self.runtime.execute(
+        let host_contents = fs::read(&path)?;
+        let bindings_before = match fs::read(&self.bindings_path) {
+            Ok(contents) => Some(contents),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        let runtime_before = self
+            .runtime
+            .query_row(
+                "SELECT last_connected_at FROM ssh_host_runtime WHERE host_id = ?1",
+                [id.to_string()],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()?;
+        let parent = path
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("SSH host path has no parent"))?;
+        let tombstone = parent.join(format!(
+            ".{}.{}.deleting",
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("nexus-host"),
+            Uuid::new_v4()
+        ));
+        fs::rename(&path, &tombstone)?;
+
+        if let Err(error) = self.set_device_credential(id, None) {
+            return Err(self.delete_failure(
+                "remove device credential binding",
+                error,
+                &path,
+                &tombstone,
+                &host_contents,
+                bindings_before.as_deref(),
+                runtime_before,
+                id,
+            ));
+        }
+        if let Err(error) = self.runtime.execute(
             "DELETE FROM ssh_host_runtime WHERE host_id = ?1",
             [id.to_string()],
-        )?;
-        self.set_device_credential(id, None)?;
-        self.fingerprint = self.compute_fingerprint()?;
+        ) {
+            return Err(self.delete_failure(
+                "remove SSH runtime metadata",
+                error.into(),
+                &path,
+                &tombstone,
+                &host_contents,
+                bindings_before.as_deref(),
+                runtime_before,
+                id,
+            ));
+        }
+        if let Err(error) = fs::remove_file(&tombstone) {
+            return Err(self.delete_failure(
+                "finalize SSH host file deletion",
+                error.into(),
+                &path,
+                &tombstone,
+                &host_contents,
+                bindings_before.as_deref(),
+                runtime_before,
+                id,
+            ));
+        }
+
+        match self.compute_fingerprint() {
+            Ok(fingerprint) => self.fingerprint = fingerprint,
+            Err(error) => {
+                self.fingerprint = [0; 32];
+                self.diagnostics.push(format!(
+                    "SSH host was deleted, but the workspace fingerprint could not be refreshed: {error}"
+                ));
+            }
+        }
         Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn delete_failure(
+        &mut self,
+        operation: &str,
+        error: anyhow::Error,
+        path: &Path,
+        tombstone: &Path,
+        host_contents: &[u8],
+        bindings_before: Option<&[u8]>,
+        runtime_before: Option<Option<i64>>,
+        id: SshHostId,
+    ) -> anyhow::Error {
+        let rollback = self.rollback_host_delete(
+            path,
+            tombstone,
+            host_contents,
+            bindings_before,
+            runtime_before,
+            id,
+        );
+        if rollback.is_empty() {
+            anyhow::anyhow!("failed to {operation}: {error}; deletion was rolled back")
+        } else {
+            anyhow::anyhow!(
+                "failed to {operation}: {error}; rollback also reported: {}",
+                rollback.join("; ")
+            )
+        }
+    }
+
+    fn rollback_host_delete(
+        &mut self,
+        path: &Path,
+        tombstone: &Path,
+        host_contents: &[u8],
+        bindings_before: Option<&[u8]>,
+        runtime_before: Option<Option<i64>>,
+        id: SshHostId,
+    ) -> Vec<String> {
+        let mut errors = Vec::new();
+        let host_result = if path.is_file() {
+            if tombstone.is_file() {
+                fs::remove_file(tombstone)
+            } else {
+                Ok(())
+            }
+        } else if tombstone.is_file() {
+            fs::rename(tombstone, path)
+        } else {
+            atomic_write_bytes(path, host_contents)
+                .map_err(|error| io::Error::other(error.to_string()))
+        };
+        if let Err(error) = host_result {
+            errors.push(format!("restore host file: {error}"));
+        }
+        if let Err(error) = restore_optional_file(&self.bindings_path, bindings_before) {
+            errors.push(format!("restore device bindings: {error}"));
+        }
+        let runtime_result = match runtime_before {
+            Some(timestamp) => self.runtime.execute(
+                "INSERT INTO ssh_host_runtime(host_id, last_connected_at) VALUES(?1, ?2)
+                 ON CONFLICT(host_id) DO UPDATE SET last_connected_at=excluded.last_connected_at",
+                params![id.to_string(), timestamp],
+            ),
+            None => self.runtime.execute(
+                "DELETE FROM ssh_host_runtime WHERE host_id = ?1",
+                [id.to_string()],
+            ),
+        };
+        if let Err(error) = runtime_result {
+            errors.push(format!("restore runtime metadata: {error}"));
+        }
+        match self.compute_fingerprint() {
+            Ok(fingerprint) => self.fingerprint = fingerprint,
+            Err(error) => errors.push(format!("refresh workspace fingerprint: {error}")),
+        }
+        errors
     }
 
     pub fn mark_connected(&mut self, id: SshHostId) -> anyhow::Result<()> {
@@ -457,6 +604,13 @@ impl HostStore {
             }
             None => {
                 bindings.credentials.remove(&id.to_string());
+            }
+        }
+        if bindings.credentials.is_empty() {
+            match fs::remove_file(&self.bindings_path) {
+                Ok(()) => return Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(error.into()),
             }
         }
         atomic_write_toml(&self.bindings_path, &bindings)
@@ -657,11 +811,15 @@ fn collect_host_files(root: &Path) -> io::Result<Vec<PathBuf>> {
 }
 
 fn atomic_write_toml(path: &Path, value: &impl Serialize) -> anyhow::Result<()> {
+    let content = toml::to_string_pretty(value)?;
+    atomic_write_bytes(path, content.as_bytes())
+}
+
+fn atomic_write_bytes(path: &Path, content: &[u8]) -> anyhow::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("configuration path has no parent"))?;
     fs::create_dir_all(parent)?;
-    let content = toml::to_string_pretty(value)?;
     let temporary = parent.join(format!(
         ".{}.{}.tmp",
         path.file_name()
@@ -670,7 +828,7 @@ fn atomic_write_toml(path: &Path, value: &impl Serialize) -> anyhow::Result<()> 
         Uuid::new_v4()
     ));
     let mut file = File::create(&temporary)?;
-    file.write_all(content.as_bytes())?;
+    file.write_all(content)?;
     file.sync_all()?;
     fs::rename(&temporary, path)?;
     #[cfg(unix)]
@@ -679,6 +837,17 @@ fn atomic_write_toml(path: &Path, value: &impl Serialize) -> anyhow::Result<()> 
         directory.sync_all()?;
     }
     Ok(())
+}
+
+fn restore_optional_file(path: &Path, content: Option<&[u8]>) -> anyhow::Result<()> {
+    if let Some(content) = content {
+        return atomic_write_bytes(path, content);
+    }
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn validate_relative_directory(value: &str) -> anyhow::Result<PathBuf> {
@@ -863,6 +1032,52 @@ mod tests {
         );
         let bindings = fs::read_to_string(&store.bindings_path).unwrap();
         assert!(bindings.contains("nexus://credential/password-host"));
+    }
+
+    #[test]
+    fn delete_removes_host_runtime_and_device_binding() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("infra");
+        let mut store = HostStore::open(workspace.clone()).unwrap();
+        let host = store
+            .upsert(SshHostDraft {
+                label: "Disposable".to_owned(),
+                hostname: "192.0.2.10".to_owned(),
+                username: "deploy".to_owned(),
+                keychain_ref: Some("nexus://credential/disposable".to_owned()),
+                ..SshHostDraft::default()
+            })
+            .unwrap();
+        store.mark_connected(host.id).unwrap();
+        assert!(
+            store
+                .get_host(host.id)
+                .unwrap()
+                .unwrap()
+                .last_connected_at
+                .is_some()
+        );
+        assert!(store.bindings_path.is_file());
+
+        assert!(store.delete(host.id).unwrap());
+        assert!(store.get_host(host.id).unwrap().is_none());
+        assert!(
+            collect_host_files(&workspace.join("hosts"))
+                .unwrap()
+                .is_empty()
+        );
+        let runtime_rows: i64 = store
+            .runtime
+            .query_row(
+                "SELECT COUNT(*) FROM ssh_host_runtime WHERE host_id = ?1",
+                [host.id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(runtime_rows, 0);
+        assert!(!store.bindings_path.is_file());
+        assert!(workspace.join(MANIFEST_NAME).is_file());
+        assert!(workspace.is_dir());
     }
 
     #[test]

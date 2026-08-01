@@ -278,8 +278,8 @@ def iteration_18_contracts() -> None:
         "side-panel-workspaces",
         "side-panel-ssh",
         "side-panel-toggle",
-        "Edit config",
-        "Forget",
+        "Open configuration file",
+        "Delete workspace",
     ):
         if marker not in workspace:
             fail(f"iteration-18 contract: unified side panel lost marker {marker!r}")

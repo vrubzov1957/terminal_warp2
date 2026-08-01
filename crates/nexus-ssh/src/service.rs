@@ -451,7 +451,7 @@ fn run_worker(
                     Ok(connection.terminal_spec())
                 })();
                 if let Err(error) = &result {
-                    let _ = event_tx.try_send(SshEvent::ConnectionStatus {
+                    let _ = event_tx.send(SshEvent::ConnectionStatus {
                         host_id: id,
                         connection_id: None,
                         status: crate::model::ConnectionStatus::Failed,
@@ -595,8 +595,9 @@ fn run_worker(
                                 TransferState::Failed
                             }
                         };
-                        let _ =
-                            event_for_transfer.try_send(SshEvent::TransferUpdated(final_snapshot));
+                        // Progress snapshots are coalescible, but the terminal state is
+                        // authoritative for queue cleanup and SFTP directory refresh.
+                        let _ = event_for_transfer.send(SshEvent::TransferUpdated(final_snapshot));
                         cancellations_for_transfer.lock().remove(&transfer_id);
                     });
                 if let Err(error) = spawn_result {

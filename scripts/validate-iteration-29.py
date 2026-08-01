@@ -120,8 +120,8 @@ def main() -> int:
         "empty_workspace_search_or_cursor_at_start",
         "input_cursor_byte(&input) == 0",
         "tab_active",
-        "snapshot_activity_revision",
-        "new_activity_revision != old_activity_revision && !this.tab_active",
+        "snapshot_has_meaningful_activity",
+        "meaningful_background_activity && !this.tab_active",
     )
     require(
         "crates/nexus-ui/src/workspace.rs",
@@ -139,7 +139,7 @@ def main() -> int:
         "open-ssh-config-folder",
         "import-ssh-config",
         "refresh-project-workspaces",
-        "forget-project-workspace",
+        "delete-project-workspace",
         "parse::<std::net::IpAddr>()",
         ".justify_center()",
     )

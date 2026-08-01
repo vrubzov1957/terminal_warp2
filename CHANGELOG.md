@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.30 — lifecycle-correct SSH, semantic IP output and compact resource panels (2026-08-01)
+
+- Made Workspace Search/Quick Open activation cancel the streaming query, retain the selected row and scroll position while the platform opener is checked, and close the overlay only after a successful file or directory handoff.
+- Added Backspace/Delete escape from Workspace Search at either an empty draft or the leftmost cursor position, preserving the independent Shell draft.
+- Replaced generation/hash-based tab unread detection with output and terminal-state transitions only; background completion, interruption, failure and disconnect mark unread, while repaint-only snapshots do not.
+- Made PTY EOF, child exit and fatal lifecycle events non-droppable between session workers and the UI, so SSH panes move to exited/disconnected state after `exit` or transport loss and host cards stop reporting a live session.
+- Added an ANSI-aware, bounded IPv4 presentation adapter for the terminal surface. It ignores control payloads, preserves the original projection stream, restores application foreground colors and uses the Nexus bright-magenta semantic target token in live output and completed blocks.
+- Made terminal transfer completion events authoritative and non-droppable so successful drag-and-drop uploads refresh the currently visible SFTP directory.
+- Added transactional-style host deletion with same-directory tombstones and rollback across host TOML, device-local credential bindings and runtime SQLite metadata; Project Workspace edit/delete now preserves unrelated project files and removes only the Nexus definition plus local registry record.
+- Reworked SSH, Workspaces and AI into one fixed 320 px side-panel contract, compacted the AI surface, replaced ambiguous toolbar actions with tooltip-backed icon buttons and removed the redundant bottom Import/Upload actions from the SSH host list.
+- Added full-width red two-step Delete controls to SSH host and Project Workspace edit forms, and slowed the reviewable idle mascot asset to the established animation budget.
+
 ## 0.3.29 — fixed title controls, actionable search and truthful SSH presence (2026-08-01)
 
 - Reserved the complete fixed-control footprint in the title bar so a long scrollable tab strip can no longer displace fullscreen, mascot, side-panel or profile/settings controls.

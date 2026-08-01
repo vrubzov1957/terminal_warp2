@@ -161,3 +161,19 @@ RUST_LOG=${RUST_LOG:-nexus=info} cargo run -p nexus-app
 ```
 
 Live macOS acceptance must cover editor launch, tab persistence across a real app quit/relaunch, dormant-tab activation, Zed/VS Code atomic saves, SFTP Finder drops, network-loss/ControlMaster status timing, GPUI form focus and Keychain-backed AI settings. The packaging environment has no Rust toolchain, zsh, OpenSSH test host, SFTP server, AppKit, Finder drag-and-drop or macOS GUI runtime.
+
+## Iteration 30 search, SSH lifecycle, semantic IP and side-panel note
+
+The 2026-08-01 pass continues from `archive_v29.zip`. It keeps Workspace Search results stable until checked target activation succeeds, adds empty/left-edge Backspace return to Shell, makes PTY/SSH terminal lifecycle events reliable, derives host presence from live pane state, corrects unread-dot semantics, refreshes SFTP listings after terminal upload completion, adds bounded ANSI-aware IPv4 presentation, and introduces scoped host/Project Workspace delete workflows. SSH, Workspaces and AI now share a fixed compact side-panel width. Details are in `docs/ITERATION_30_SEARCH_SSH_LIFECYCLE_SEMANTIC_IP_SIDEBAR_2026-08-01.md`.
+
+Dependency-free validation is performed in the packaging environment with `scripts/validate-iteration-30.py`. The mandatory native release gates remain:
+
+```bash
+cargo fmt --all -- --check
+cargo check --workspace --all-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
+RUST_LOG=${RUST_LOG:-nexus=info} cargo run -p nexus-app
+```
+
+Live macOS acceptance must cover checked file/folder opening, search overlay position retention on opener failure, SSH `exit` and network-loss state transitions, unread markers, ANSI-colored IP output, drag-and-drop SFTP refresh, destructive-action rollback and GPUI tooltip/form behavior. This packaging environment has no Rust toolchain, OpenSSH/SFTP test host, AppKit, Finder drag-and-drop or macOS GUI runtime.

@@ -256,7 +256,7 @@ impl ConnectionBroker {
             stopped: AtomicBool::new(false),
         });
         self.connections.insert(key, Arc::clone(&connection));
-        let _ = self.event_tx.try_send(SshEvent::ConnectionStatus {
+        let _ = self.event_tx.send(SshEvent::ConnectionStatus {
             host_id: host.id,
             connection_id: Some(connection_id),
             status: ConnectionStatus::Connected,
@@ -285,7 +285,7 @@ impl ConnectionBroker {
         };
         if let Some(connection) = self.connections.remove(&key) {
             connection.stop();
-            let _ = self.event_tx.try_send(SshEvent::ConnectionStatus {
+            let _ = self.event_tx.send(SshEvent::ConnectionStatus {
                 host_id,
                 connection_id: Some(connection.id),
                 status: ConnectionStatus::Offline,
@@ -309,7 +309,7 @@ impl ConnectionBroker {
                 let host_id = connection.host.id;
                 let connection_id = connection.id;
                 connection.stop();
-                let _ = self.event_tx.try_send(SshEvent::ConnectionStatus {
+                let _ = self.event_tx.send(SshEvent::ConnectionStatus {
                     host_id,
                     connection_id: Some(connection_id),
                     status: ConnectionStatus::Offline,

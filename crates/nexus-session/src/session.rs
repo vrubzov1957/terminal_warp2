@@ -430,7 +430,7 @@ fn spawn_reader_worker(
             loop {
                 match reader.read(&mut buffer) {
                     Ok(0) => {
-                        let _ = event_tx.try_send(SessionEvent::ReaderClosed);
+                        let _ = event_tx.send(SessionEvent::ReaderClosed);
                         break;
                     }
                     Ok(amount) => {
@@ -443,8 +443,8 @@ fn spawn_reader_worker(
                     }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     Err(error) => {
-                        let _ = event_tx
-                            .try_send(SessionEvent::Fatal(format!("PTY read failed: {error}")));
+                        let _ =
+                            event_tx.send(SessionEvent::Fatal(format!("PTY read failed: {error}")));
                         break;
                     }
                 }
@@ -466,8 +466,8 @@ fn spawn_writer_worker(
         .spawn(move || {
             while let Ok(bytes) = writer_rx.recv() {
                 if let Err(error) = writer.write_all(&bytes).and_then(|_| writer.flush()) {
-                    let _ = event_tx
-                        .try_send(SessionEvent::Fatal(format!("PTY write failed: {error}")));
+                    let _ =
+                        event_tx.send(SessionEvent::Fatal(format!("PTY write failed: {error}")));
                     break;
                 }
             }
@@ -599,7 +599,7 @@ fn spawn_projection_worker(
                                         block_id,
                                         "PTY writer closed while submitting command",
                                     );
-                                    let _ = event_tx.try_send(SessionEvent::Fatal(
+                                    let _ = event_tx.send(SessionEvent::Fatal(
                                         "PTY writer closed while submitting command".to_owned(),
                                     ));
                                 }
@@ -662,7 +662,7 @@ fn spawn_projection_worker(
             }));
 
             if result.is_err() {
-                let _ = panic_event_tx.try_send(SessionEvent::PaneCrashed(
+                let _ = panic_event_tx.send(SessionEvent::PaneCrashed(
                     "semantic projection worker panicked; the pane was isolated".to_owned(),
                 ));
             }
@@ -704,10 +704,10 @@ fn spawn_wait_worker(
             Ok(status) => {
                 let code = Some(status.exit_code() as i32);
                 let _ = core_tx.send(CoreCommand::ChildExited(code));
-                let _ = event_tx.try_send(SessionEvent::ChildExited(code));
+                let _ = event_tx.send(SessionEvent::ChildExited(code));
             }
             Err(error) => {
-                let _ = event_tx.try_send(SessionEvent::Fatal(format!(
+                let _ = event_tx.send(SessionEvent::Fatal(format!(
                     "waiting for shell failed: {error}"
                 )));
             }

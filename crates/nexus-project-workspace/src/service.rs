@@ -57,6 +57,84 @@ impl ProjectWorkspaceService {
         self.registry.forget(workspace_id)
     }
 
+    /// Updates only the user-visible workspace name while preserving the complete
+    /// project-owned configuration file.
+    pub fn rename(
+        &self,
+        workspace_id: ProjectWorkspaceId,
+        name: &str,
+    ) -> anyhow::Result<ProjectWorkspaceDefinition> {
+        let name = name.trim();
+        if name.is_empty() {
+            anyhow::bail!("workspace name is required");
+        }
+        let summary = self
+            .registry
+            .list()?
+            .into_iter()
+            .find(|workspace| workspace.id == workspace_id)
+            .ok_or_else(|| anyhow::anyhow!("workspace is not present in the local registry"))?;
+        let source = fs::read_to_string(&summary.config_path)?;
+        if has_conflict_markers(&source) {
+            anyhow::bail!("workspace config contains unresolved merge conflict markers");
+        }
+        let mut file: WorkspaceFile = toml::from_str(&source)?;
+        if file.workspace_id != Some(workspace_id) {
+            anyhow::bail!("workspace config identity does not match the registry entry");
+        }
+        file.name = name.to_owned();
+        atomic_write_toml(&summary.config_path, &file)?;
+        self.open_folder(summary.root)
+    }
+
+    /// Deletes the Nexus-owned workspace definition and its rebuildable registry
+    /// entry. The project directory and all non-Nexus files are never removed.
+    ///
+    /// The config is first moved to a same-directory tombstone. Registry failure
+    /// restores it; tombstone removal failure also restores and re-registers the
+    /// definition, avoiding a half-deleted workspace.
+    pub fn delete_definition(&self, workspace_id: ProjectWorkspaceId) -> anyhow::Result<bool> {
+        let Some(summary) = self
+            .registry
+            .list()?
+            .into_iter()
+            .find(|workspace| workspace.id == workspace_id)
+        else {
+            return Ok(false);
+        };
+        let source = fs::read_to_string(&summary.config_path)?;
+        let file: WorkspaceFile = toml::from_str(&source)?;
+        if file.workspace_id != Some(workspace_id) {
+            anyhow::bail!("workspace config identity does not match the registry entry");
+        }
+        let file_name = summary
+            .config_path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or("workspace.toml");
+        let tombstone = summary
+            .config_path
+            .with_file_name(format!(".{file_name}.nexus-delete-{}", Uuid::new_v4()));
+        fs::rename(&summary.config_path, &tombstone)?;
+        if let Err(error) = self.registry.forget(workspace_id) {
+            let _ = fs::rename(&tombstone, &summary.config_path);
+            return Err(error);
+        }
+        if let Err(error) = fs::remove_file(&tombstone) {
+            let _ = fs::rename(&tombstone, &summary.config_path);
+            let _ = self.open_folder(&summary.root);
+            return Err(error.into());
+        }
+        if let Some(directory) = summary.config_path.parent()
+            && directory
+                .read_dir()
+                .is_ok_and(|mut entries| entries.next().is_none())
+        {
+            let _ = fs::remove_dir(directory);
+        }
+        Ok(true)
+    }
+
     pub fn create_minimal(
         &self,
         folder: impl AsRef<Path>,
@@ -695,6 +773,48 @@ mod tests {
                 .any(|diagnostic| diagnostic.code == "deprecated.init_command")
         );
     }
+    #[test]
+    fn rename_updates_only_the_display_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let service =
+            ProjectWorkspaceService::with_registry_path(temp.path().join("registry.sqlite3"));
+        let definition = service
+            .create_minimal(temp.path(), Some("Before Rename"))
+            .unwrap();
+        let config_path = temp.path().join(CONFIG_RELATIVE_PATH);
+        let mut file: WorkspaceFile =
+            toml::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
+        file.description = Some("preserve me".to_owned());
+        atomic_write_toml(&config_path, &file).unwrap();
+
+        let renamed = service.rename(definition.id, "After Rename").unwrap();
+        assert_eq!(renamed.name, "After Rename");
+        let persisted: WorkspaceFile =
+            toml::from_str(&fs::read_to_string(config_path).unwrap()).unwrap();
+        assert_eq!(persisted.name, "After Rename");
+        assert_eq!(persisted.description.as_deref(), Some("preserve me"));
+        assert_eq!(service.list_known().unwrap()[0].name, "After Rename");
+    }
+
+    #[test]
+    fn delete_definition_removes_only_nexus_owned_config_and_registry_record() {
+        let temp = tempfile::tempdir().unwrap();
+        let service =
+            ProjectWorkspaceService::with_registry_path(temp.path().join("registry.sqlite3"));
+        let definition = service
+            .create_minimal(temp.path(), Some("Delete Me"))
+            .unwrap();
+        let unrelated = temp.path().join("README.md");
+        fs::write(&unrelated, "keep").unwrap();
+
+        assert!(service.delete_definition(definition.id).unwrap());
+        assert!(service.list_known().unwrap().is_empty());
+        assert!(!temp.path().join(CONFIG_RELATIVE_PATH).exists());
+        assert!(temp.path().is_dir());
+        assert_eq!(fs::read_to_string(unrelated).unwrap(), "keep");
+        assert!(!service.delete_definition(definition.id).unwrap());
+    }
+
     #[test]
     fn forget_removes_only_the_local_registry_entry() {
         let temp = tempfile::tempdir().unwrap();

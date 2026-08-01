@@ -14,6 +14,7 @@ impl Palette {
     pub const ACCENT_HEX: u32 = 0x1dd6d3;
     pub const ACCENT_SOFT_HEX: u32 = 0x327a83;
     pub const PASTEL_TEAL_HEX: u32 = 0x8fcfc9;
+    pub const IP_ADDRESS_HEX: u32 = 0xcba6f7;
     pub const SUCCESS_HEX: u32 = 0x83e178;
     pub const WARNING_HEX: u32 = 0xf0c46c;
     pub const DANGER_HEX: u32 = 0xff6d7a;
@@ -69,6 +70,11 @@ impl Palette {
     #[must_use]
     pub fn pastel_teal() -> Rgba {
         rgb(Self::PASTEL_TEAL_HEX)
+    }
+
+    #[must_use]
+    pub fn ip_address() -> Rgba {
+        rgb(Self::IP_ADDRESS_HEX)
     }
 
     #[must_use]
