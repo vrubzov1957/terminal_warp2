@@ -1424,8 +1424,7 @@ impl PaneView {
             || !matches!(&self.snapshot.pane_kind, PaneKind::LocalShell)
             || matches!(
                 mode,
-                InteractionMode::AlternateScreenCapture
-                    | InteractionMode::ClassicTerminalFallback
+                InteractionMode::AlternateScreenCapture | InteractionMode::ClassicTerminalFallback
             )
         {
             return false;

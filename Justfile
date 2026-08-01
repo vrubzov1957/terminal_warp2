@@ -12,6 +12,9 @@ static:
 fmt:
     cargo fmt --all
 
+fmt-ci:
+    cargo fmt --all --
+
 fmt-check:
     cargo fmt --all -- --check
 
@@ -44,4 +47,3 @@ icons:
 
 stress mode="lines":
     ./scripts/stress.sh {{mode}}
-
