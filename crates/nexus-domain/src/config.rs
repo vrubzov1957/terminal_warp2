@@ -99,6 +99,9 @@ pub struct TerminalConfig {
     pub scrollback_lines: usize,
     pub cursor_blink: bool,
     pub cursor_style: CursorStyle,
+    /// Keep the stable command bar for very short commands, then hand long-running
+    /// and interactive commands to the real terminal capture surface.
+    pub keep_command_bar_for_short_commands: bool,
     pub term: String,
 }
 
@@ -111,6 +114,7 @@ impl Default for TerminalConfig {
             scrollback_lines: 100_000,
             cursor_blink: true,
             cursor_style: CursorStyle::Beam,
+            keep_command_bar_for_short_commands: true,
             term: "xterm-256color".to_owned(),
         }
     }

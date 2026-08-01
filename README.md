@@ -13,7 +13,7 @@ The workspace contains:
 - bounded PTY read/write/resize/control paths;
 - a continuous terminal surface backed by `gpui-terminal`/`alacritty_terminal`;
 - OSC 7, OSC 133 and versioned OSC 633 semantic projection;
-- native multiline input, command submission through the real shell line editor, CR enter encoding, bracketed paste and a geometry-stable disabled composer while local commands run;
+- native multiline input, command submission through the real shell line editor, CR enter encoding, bracketed paste and a hybrid running-command surface: short commands keep a stable locked bar while long/interactive commands hand off to the real PTY terminal after one second;
 - semantic command blocks with CWD before/after, source, status, duration, exit code, truncation and interaction metadata;
 - automatic `NativePrompt`, `InlinePassthrough`, `AlternateScreenCapture` and classic fallback routing;
 - reversible, preview-before-write zsh and Bash shell integration;
@@ -21,7 +21,7 @@ The workspace contains:
 - native `Ctrl+R` history, `Ctrl+T` filesystem navigation and `Ctrl+Space` completion overlays;
 - typed completion providers, replacement ranges, deterministic merge/dedup/ranking, generation checks and cancellation;
 - ghost suggestions, conservative syntax decoration, safe path validation and Git context;
-- a read-only Git Review surface opened from the explicit `+−` changes chip, with staged/unstaged/all-local modes, untracked files, rename/binary handling, bounded parsing, word-level change emphasis and fixed-row GPUI virtualization for large patches;
+- a read-only Git Review surface opened from the explicit `+−` changes chip, with staged/unstaged/all-local modes, untracked files, rename/binary handling, bounded parsing, word-level change emphasis and fixed-row GPUI virtualization and native wheel/trackpad scrolling for large patches;
 - an optional fixed-width compact mascot in the top bar with TOML-authored breathing/emotion frames that projects terminal and AI activity without owning business state or shifting adjacent controls;
 - an opt-in native Rust AI Ask/Analyze foundation with OpenAI Responses, OpenAI-compatible and Anthropic adapters, streaming cancellation, OS Keychain credentials, bounded/redacted context, opt-in latest-block inclusion and no hidden shell or file writes;
 - tab draft/overlay isolation, pin/reorder/duplicate/reopen metadata, explicit close controls and running/failure/unread indicators;

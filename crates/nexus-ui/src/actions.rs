@@ -12,6 +12,7 @@ actions!(
         AcceptSuggestionWord,
         CancelOverlay,
         ClearPromptInput,
+        InterruptRunningCommand,
         PreviousCommand,
         NextCommand,
         PickerNext,
@@ -68,6 +69,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-z", ClearPromptInput, Some("NexusPrompt")),
         KeyBinding::new("ctrl-c", ClearPromptInput, Some("NexusOverlay")),
         KeyBinding::new("ctrl-z", ClearPromptInput, Some("NexusOverlay")),
+        KeyBinding::new("ctrl-c", InterruptRunningCommand, Some("NexusBusyPrompt")),
         KeyBinding::new("ctrl-a", SelectAllTerminalText, Some("NexusPane")),
         KeyBinding::new("cmd-a", SelectAllTerminalText, Some("NexusPane")),
         KeyBinding::new(

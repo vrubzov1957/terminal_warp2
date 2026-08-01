@@ -5040,6 +5040,17 @@ impl WorkspaceView {
                     }),
                 ))
                 .child(toggle_row(
+                    "Keep command bar for short commands",
+                    "Avoid layout jumps for quick commands; long-running and interactive commands still open the real terminal surface after a short grace period.",
+                    self.config.terminal.keep_command_bar_for_short_commands,
+                    "general-short-command-bar-toggle",
+                    cx.listener(|this, _, window, cx| {
+                        this.config.terminal.keep_command_bar_for_short_commands =
+                            !this.config.terminal.keep_command_bar_for_short_commands;
+                        this.save_config(window, cx);
+                    }),
+                ))
+                .child(toggle_row(
                     "Git Diff Viewer",
                     "Enable the +− chip above the command editor and read-only change review.",
                     self.config.git_review.enabled,

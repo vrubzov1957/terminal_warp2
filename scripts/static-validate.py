@@ -598,7 +598,7 @@ def iteration_23_contracts() -> None:
         "GIT_DIFF_ROW_HEIGHT",
         "Command is running…",
         "NexusBusyPrompt",
-        "Input is locked until the shell returns to a verified prompt",
+        "Input is owned by the running command; Ctrl+C requests interruption",
         "Git Review is a full-pane surface",
     ):
         if marker not in pane:
@@ -629,6 +629,41 @@ def iteration_23_contracts() -> None:
                 fail("iteration-23 contract: idle mascot breathing is too fast")
         except Exception:
             pass
+
+
+def iteration_24_contracts() -> None:
+    """Guard restored diff scrolling, PTY key routing and stable startup surfaces."""
+    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(errors="replace")
+    actions = (ROOT / "crates/nexus-ui/src/actions.rs").read_text(errors="replace")
+    config = (ROOT / "crates/nexus-domain/src/config.rs").read_text(errors="replace")
+    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(errors="replace")
+
+    for marker in (
+        "SHORT_COMMAND_CAPTURE_GRACE",
+        "prepare_running_command_surface",
+        "handle_busy_composer_key_down",
+        "Command is running… Press Ctrl+C to stop",
+        "Terminal is loading…",
+        "ClassicFallbackReady",
+        "write_raw(vec![0x1a])",
+        "write_raw(vec![0x1c])",
+    ):
+        if marker not in pane:
+            fail(f"iteration-24 contract: command/startup UX lost marker {marker!r}")
+
+    if re.search(
+        r"track_scroll\(self\.git_review_diff_scroll\.clone\(\)\)"
+        r".{0,240}?overflow_hidden\(\)",
+        pane,
+        flags=re.S,
+    ):
+        fail("iteration-24 contract: Git Review UniformList must remain the scroll owner")
+    if "InterruptRunningCommand" not in actions or 'Some("NexusBusyPrompt")' not in actions:
+        fail("iteration-24 contract: busy-prompt Ctrl+C action binding is missing")
+    if "keep_command_bar_for_short_commands" not in config:
+        fail("iteration-24 contract: short-command surface setting is missing")
+    if '"Keep command bar for short commands"' not in workspace:
+        fail("iteration-24 contract: General settings toggle is missing")
 
 
 def required_assets() -> None:
@@ -674,6 +709,7 @@ def main() -> int:
     iteration_21_contracts()
     iteration_22_contracts()
     iteration_23_contracts()
+    iteration_24_contracts()
     rust_source_sanity()
     required_assets()
     shell_syntax()

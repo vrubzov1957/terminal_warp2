@@ -126,3 +126,20 @@ The candidate must not replace the persistent `current` tree until native checks
 
 The candidate must not be promoted to the persistent `current` tree until the Cargo gates and the
 large-diff macOS manual/performance checklist pass.
+
+## Iteration 24 validation (2026-08-01)
+
+| Check | Result | Notes |
+|---|---|---|
+| `python3 scripts/static-validate.py` | passed | 205 files; iteration 17–24 contracts, TOML/plist, local dependencies, lexical Rust structure, required assets and shell syntax passed. |
+| `python3 scripts/git-review-stress-fixture.py --force /tmp/nexus-git-review-iteration24-fixture` | passed | Produced exact `2000 additions / 400 deletions` and a 2,408-line patch. |
+| `git diff --no-index --check` | passed | No whitespace errors were emitted for the iteration delta. |
+| TOML parse | passed | All repository TOML files parsed successfully, including the new terminal setting. |
+| Secret pattern scan | passed | No common API-key or private-key material was found outside excluded specifications/docs. |
+| `cargo fmt --all -- --check` | not run | `cargo`/`rustfmt` are unavailable in the packaging environment. |
+| `cargo check --workspace --all-targets --all-features` | not run | Rust toolchain is unavailable. |
+| `cargo clippy --workspace --all-targets --all-features -- -D warnings` | not run | Rust toolchain is unavailable. |
+| `cargo test --workspace --all-features` | not run | Rust toolchain is unavailable. |
+| macOS Git scrolling / PTY controls / 5-second startup reproduction | not run | Requires the AppKit/Metal/GPUI runtime on the target Mac. |
+
+The candidate remains unpromoted until Cargo gates and the manual macOS checklist pass.

@@ -161,3 +161,18 @@ bar slot without a variable-width label.
 These are source-complete changes. Release-build FPS, Instruments traces, GPUI type compatibility and
 macOS focus behavior remain mandatory runtime gates because the packaging environment has no Rust or
 macOS runtime.
+
+## Iteration 24 Git scrolling, PTY handoff and startup stabilization
+
+The Git Review diff keeps its fixed-row `UniformList` virtualization but restores wheel/trackpad
+scrolling by making the list the scroll owner and leaving clipping on the surrounding fixed-height
+pane. The running-command experiment is now bounded: quick commands retain the stable locked command
+bar, while commands that remain active for one second automatically focus the authoritative terminal
+surface. `Ctrl+C`, `Ctrl+Z` and `Ctrl+\` remain available during the short handoff window.
+
+The command editor is non-editable until the PTY and verified prompt are ready. A shell-integration
+timeout no longer switches the entire pane automatically to a potentially empty classic capture;
+instead the stable loading surface offers an explicit Open terminal action. A persisted General
+setting can disable the short-command grace and enter terminal capture immediately.
+
+Cargo formatting/check/Clippy/tests and live macOS GPUI/PTY testing remain mandatory release gates.

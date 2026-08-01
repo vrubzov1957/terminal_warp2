@@ -212,6 +212,7 @@ enum SessionBootstrapPhase {
     Spawning,
     Attaching,
     WaitingForPrompt,
+    ClassicFallbackReady,
     Ready,
     Failed,
 }
@@ -229,6 +230,7 @@ impl SessionBootstrapPhase {
             Self::Spawning => "Starting shell",
             Self::Attaching => "Attaching terminal",
             Self::WaitingForPrompt => "Waiting for prompt",
+            Self::ClassicFallbackReady => "Classic terminal ready",
             Self::Ready => "Ready",
             Self::Failed => "Session failed",
         }
@@ -297,6 +299,7 @@ pub struct PaneView {
     command_decorations: Vec<CommandDecoration>,
     force_classic: bool,
     inline_capture_expanded: bool,
+    running_surface_generation: u64,
     status_message: Option<String>,
     last_git_cwd: Option<PathBuf>,
     last_git_refresh_at: Option<Instant>,
@@ -466,6 +469,7 @@ impl PaneView {
             command_decorations: Vec::new(),
             force_classic: false,
             inline_capture_expanded: false,
+            running_surface_generation: 0,
             status_message: None,
             last_git_cwd: None,
             last_git_refresh_at: None,
@@ -877,6 +881,12 @@ impl PaneView {
                             this.close_overlay(false, window, cx);
                             if matches!(new_mode, InteractionMode::NativePrompt) {
                                 this.inline_capture_expanded = false;
+                                this.running_surface_generation =
+                                    this.running_surface_generation.wrapping_add(1);
+                            } else if matches!(new_mode, InteractionMode::InlinePassthrough)
+                                && matches!(this.snapshot.pane_kind, PaneKind::LocalShell)
+                            {
+                                this.prepare_running_command_surface(window, cx);
                             }
                             this.controller.transition(ErgonomicsMode::from_interaction(
                                 new_mode,
@@ -952,8 +962,11 @@ impl PaneView {
             cx.notify();
             return;
         }
-        if matches!(self.session_bootstrap_phase, SessionBootstrapPhase::Ready)
-            && matches!(interaction_mode, InteractionMode::ClassicTerminalFallback)
+        if matches!(
+            self.session_bootstrap_phase,
+            SessionBootstrapPhase::ClassicFallbackReady
+        ) || (matches!(self.session_bootstrap_phase, SessionBootstrapPhase::Ready)
+            && matches!(interaction_mode, InteractionMode::ClassicTerminalFallback))
         {
             runtime.failed = Some(
                 "Workspace startup is pending because verified shell integration is unavailable; run the steps manually or enable integration"
@@ -1347,7 +1360,11 @@ impl PaneView {
             InteractionMode::ClassicTerminalFallback
         } else if matches!(self.snapshot.pane_kind, PaneKind::LocalShell)
             && !self.user_command_submitted
-            && self.session_bootstrap_phase.is_pending()
+            && (self.session_bootstrap_phase.is_pending()
+                || matches!(
+                    self.session_bootstrap_phase,
+                    SessionBootstrapPhase::ClassicFallbackReady
+                ))
         {
             // Projection starts before the shell integration handshake has enough
             // information to classify the session. Keep the native prompt visible
@@ -1409,6 +1426,70 @@ impl PaneView {
         cx.notify();
     }
 
+    fn interrupt_running_command(
+        &mut self,
+        _: &InterruptRunningCommand,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let running = matches!(
+            self.snapshot.interaction_mode,
+            InteractionMode::InlinePassthrough
+        ) || self
+            .snapshot
+            .active_block
+            .and_then(|id| self.snapshot.blocks.iter().find(|block| block.id == id))
+            .is_some_and(BlockRecord::is_running);
+        if !running {
+            return;
+        }
+        if let Some(session) = &self.session
+            && let Err(error) = session.interrupt()
+        {
+            self.status_message = Some(error.to_string());
+        }
+        cx.notify();
+    }
+
+    fn prepare_running_command_surface(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.running_surface_generation = self.running_surface_generation.wrapping_add(1);
+        let generation = self.running_surface_generation;
+        if !self.config.terminal.keep_command_bar_for_short_commands {
+            self.inline_capture_expanded = true;
+            self.focus_terminal(window, cx);
+            return;
+        }
+
+        self.inline_capture_expanded = false;
+        let task = cx.spawn_in(window, async move |this, cx| {
+            Timer::after(SHORT_COMMAND_CAPTURE_GRACE).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.running_surface_generation != generation {
+                    return;
+                }
+                let still_running = this
+                    .snapshot
+                    .active_block
+                    .and_then(|id| this.snapshot.blocks.iter().find(|block| block.id == id))
+                    .is_some_and(BlockRecord::is_running);
+                if still_running
+                    && matches!(
+                        this.snapshot.interaction_mode,
+                        InteractionMode::InlinePassthrough
+                    )
+                {
+                    // A short command keeps the stable command bar. A command which survives
+                    // the grace period is treated as interactive/streaming and receives the
+                    // genuine terminal input surface, preserving every PTY key protocol.
+                    this.inline_capture_expanded = true;
+                    this.focus_terminal(window, cx);
+                    cx.notify();
+                }
+            });
+        });
+        self._tasks.push(task);
+    }
+
     fn submit(
         &mut self,
         command: String,
@@ -1420,9 +1501,11 @@ impl PaneView {
         if command.trim().is_empty() {
             return;
         }
-        if self.session_bootstrap_phase.is_pending() {
-            self.status_message =
-                Some("Shell is still starting; the draft was preserved".to_owned());
+        if !matches!(self.session_bootstrap_phase, SessionBootstrapPhase::Ready) {
+            self.status_message = Some(
+                "The terminal is not ready for native command submission; the draft was preserved"
+                    .to_owned(),
+            );
             cx.notify();
             return;
         }
@@ -3559,7 +3642,9 @@ impl PaneView {
                 .into_any_element()
             })
             .collect();
-        let composer_interactive = matches!(self.effective_mode(), InteractionMode::NativePrompt);
+        let composer_interactive = matches!(self.effective_mode(), InteractionMode::NativePrompt)
+            && matches!(self.session_bootstrap_phase, SessionBootstrapPhase::Ready)
+            && self.session.is_some();
         let footer: AnyElement = self
             .render_composer(cwd, composer_interactive, window, cx)
             .into_any_element();
@@ -4556,6 +4641,44 @@ impl PaneView {
         }
     }
 
+    fn handle_busy_composer_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.effective_mode(), InteractionMode::InlinePassthrough)
+            || self.inline_capture_expanded
+        {
+            return;
+        }
+        let modifiers = event.keystroke.modifiers;
+        if !modifiers.control || modifiers.alt || modifiers.shift || modifiers.platform {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        if is_c_key(key) {
+            cx.stop_propagation();
+            self.interrupt_running_command(&InterruptRunningCommand, window, cx);
+        } else if key.eq_ignore_ascii_case("z") {
+            cx.stop_propagation();
+            if let Some(session) = &self.session
+                && let Err(error) = session.write_raw(vec![0x1a])
+            {
+                self.status_message = Some(error.to_string());
+                cx.notify();
+            }
+        } else if key == "\\" {
+            cx.stop_propagation();
+            if let Some(session) = &self.session
+                && let Err(error) = session.write_raw(vec![0x1c])
+            {
+                self.status_message = Some(error.to_string());
+                cx.notify();
+            }
+        }
+    }
+
     fn handle_composer_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -4734,8 +4857,23 @@ impl PaneView {
         } else {
             "NexusPrompt"
         };
-        let footer_hint = if !interactive {
-            "Input is locked until the shell returns to a verified prompt".to_owned()
+        let session_starting = self.session_bootstrap_phase.is_pending();
+        let classic_fallback_ready = matches!(
+            self.session_bootstrap_phase,
+            SessionBootstrapPhase::ClassicFallbackReady
+        );
+        let terminal_failed = matches!(self.session_bootstrap_phase, SessionBootstrapPhase::Failed);
+        let command_running =
+            !session_starting && !classic_fallback_ready && !terminal_failed && !interactive;
+        let startup_label = self.session_bootstrap_phase.label();
+        let footer_hint = if session_starting {
+            "Input is locked while the PTY and shell integration are starting".to_owned()
+        } else if classic_fallback_ready {
+            "Shell integration was not detected; open the classic terminal to continue".to_owned()
+        } else if terminal_failed {
+            "The terminal session is unavailable".to_owned()
+        } else if !interactive {
+            "Input is owned by the running command; Ctrl+C requests interruption".to_owned()
         } else if editor_line_count > COMPOSER_MAX_ROWS {
             format!(
                 "{editor_line_count} lines · showing {COMPOSER_MAX_ROWS} · scroll inside editor · Enter runs"
@@ -4745,8 +4883,6 @@ impl PaneView {
         } else {
             "⌃R history · ⌃T files · Tab/→ accept · Alt+→ word".to_owned()
         };
-        let session_starting = self.session_bootstrap_phase.is_pending();
-        let startup_label = self.session_bootstrap_phase.label();
 
         let root = div()
             .key_context(prompt_context)
@@ -4792,7 +4928,8 @@ impl PaneView {
                 .on_action(cx.listener(Self::select_all_terminal_text))
                 .on_action(cx.listener(Self::copy_terminal_selection))
         } else {
-            root
+            root.capture_key_down(cx.listener(Self::handle_busy_composer_key_down))
+                .on_action(cx.listener(Self::interrupt_running_command))
         };
 
         let right_controls: AnyElement = if interactive {
@@ -4838,7 +4975,37 @@ impl PaneView {
                     }),
                 ))
                 .into_any_element()
-        } else {
+        } else if session_starting {
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .text_size(px(10.0))
+                .text_color(Palette::muted())
+                .child(Spinner::new())
+                .child(startup_label)
+                .into_any_element()
+        } else if classic_fallback_ready {
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .mr_1()
+                        .text_size(px(10.0))
+                        .text_color(Palette::muted())
+                        .child("Classic terminal ready"),
+                )
+                .child(action_button(
+                    "open-classic-terminal",
+                    "Open terminal",
+                    cx.listener(|this, _, window, cx| {
+                        this.set_force_classic(true, window, cx);
+                    }),
+                ))
+                .into_any_element()
+        } else if command_running {
             div()
                 .flex()
                 .items_center()
@@ -4864,16 +5031,13 @@ impl PaneView {
                 .child(action_button(
                     "interrupt-running-command",
                     "Interrupt",
-                    cx.listener(|this, _, _, cx| {
-                        if let Some(session) = &this.session
-                            && let Err(error) = session.interrupt()
-                        {
-                            this.status_message = Some(error.to_string());
-                        }
-                        cx.notify();
+                    cx.listener(|this, _, window, cx| {
+                        this.interrupt_running_command(&InterruptRunningCommand, window, cx);
                     }),
                 ))
                 .into_any_element()
+        } else {
+            div().into_any_element()
         };
 
         let editor_surface: AnyElement = if interactive {
@@ -5005,7 +5169,15 @@ impl PaneView {
                         .font_family(font_family.clone())
                         .text_size(px(self.config.terminal.font_size))
                         .text_color(Palette::faint())
-                        .child("Command is running…"),
+                        .child(if session_starting {
+                            "Terminal is loading…"
+                        } else if classic_fallback_ready {
+                            "Shell integration unavailable — open classic terminal"
+                        } else if terminal_failed {
+                            "Terminal is unavailable"
+                        } else {
+                            "Command is running… Press Ctrl+C to stop"
+                        }),
                 )
                 .into_any_element()
         };
@@ -5397,7 +5569,9 @@ impl PaneView {
                     .h_full()
                     .min_h_0()
                     .w_full()
-                    .overflow_hidden()
+                    // UniformList is the scroll owner. Applying overflow:hidden to the
+                    // list itself prevents GPUI from routing wheel/trackpad deltas to its
+                    // virtual scroll state. Clipping remains on the surrounding detail pane.
                     .bg(Palette::background())
                     .into_any_element()
                 }
@@ -7486,6 +7660,7 @@ fn format_duration(milliseconds: u64) -> String {
     }
 }
 
+const SHORT_COMMAND_CAPTURE_GRACE: Duration = Duration::from_secs(1);
 const LOCAL_BOOTSTRAP_FALLBACK_GRACE: Duration = Duration::from_secs(6);
 
 fn bootstrap_phase_for_snapshot(
@@ -7505,7 +7680,11 @@ fn bootstrap_phase_for_snapshot(
                 || (elapsed >= LOCAL_BOOTSTRAP_FALLBACK_GRACE
                     && matches!(interaction_mode, InteractionMode::ClassicTerminalFallback)) =>
         {
-            SessionBootstrapPhase::Ready
+            if matches!(interaction_mode, InteractionMode::ClassicTerminalFallback) {
+                SessionBootstrapPhase::ClassicFallbackReady
+            } else {
+                SessionBootstrapPhase::Ready
+            }
         }
         SessionStatus::Ready => SessionBootstrapPhase::WaitingForPrompt,
     }
@@ -7568,6 +7747,7 @@ mod tests {
         assert!(SessionBootstrapPhase::Spawning.is_pending());
         assert!(SessionBootstrapPhase::Attaching.is_pending());
         assert!(SessionBootstrapPhase::WaitingForPrompt.is_pending());
+        assert!(!SessionBootstrapPhase::ClassicFallbackReady.is_pending());
         assert!(!SessionBootstrapPhase::Ready.is_pending());
         assert!(!SessionBootstrapPhase::Failed.is_pending());
         assert_eq!(
@@ -7621,7 +7801,7 @@ mod tests {
                 InteractionMode::ClassicTerminalFallback,
                 Duration::from_secs(6),
             ),
-            SessionBootstrapPhase::Ready
+            SessionBootstrapPhase::ClassicFallbackReady
         );
     }
 

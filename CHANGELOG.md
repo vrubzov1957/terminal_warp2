@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.24 — scrollable Git Review and PTY-safe running-command handoff (2026-08-01)
+
+- Restored wheel/trackpad scrolling in the virtualized Git Review by keeping `UniformList` as the scroll owner and moving clipping responsibility to the fixed-height surrounding detail pane.
+- Replaced the experimental permanently disabled composer with a bounded hybrid: short commands keep the stable command bar, while commands still running after one second automatically open and focus the genuine terminal capture surface.
+- Added direct busy-surface handling for `Ctrl+C`, `Ctrl+Z` and `Ctrl+\` during the short grace period; after handoff, all keyboard input uses the existing terminal encoder and PTY path.
+- Added a persisted General setting, “Keep command bar for short commands”; disabling it enters terminal capture immediately for every running local command.
+- Made the command editor genuinely non-editable while the PTY/session bootstrap is incomplete and displays `Terminal is loading…` instead of accepting drafts that cannot be submitted safely.
+- Removed the transient six-second blank-pane switch: an integration timeout now keeps the stable bootstrap surface and offers an explicit “Open terminal” action until a verified native prompt arrives.
+- Added static contracts for Git Review scroll ownership, busy-prompt control routing, loading/fallback states and the new configuration field.
+
 ## 0.3.23 — virtualized Git Review and stable running composer (2026-08-01)
 
 - Replaced full diff-tree materialization with GPUI `uniform_list`, a stable `UniformListScrollHandle`, immutable `Arc<GitReviewSnapshot>` sharing and compact hunk/line row indices; only visible fixed-height diff rows now allocate and shape text.
