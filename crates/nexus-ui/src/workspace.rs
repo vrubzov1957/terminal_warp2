@@ -29,9 +29,9 @@ use nexus_project_workspace::{
 };
 use nexus_session::{IntegrationInstaller, IntegrationPlan};
 use nexus_ssh::{
-    AuthPrompt, AuthPromptKind, ConnectionStatus, RemoteEditState, RemotePath, SshEvent, SshHost,
-    SshHostDraft, SshHostId, TransferDirection, TransferId, TransferRequest, TransferSnapshot,
-    TransferState, default_infrastructure_workspace_root, session_command,
+    AuthPrompt, AuthPromptKind, ConnectionStatus, RemoteEditState, RemoteMode, RemotePath,
+    SshEvent, SshHost, SshHostDraft, SshHostId, TransferDirection, TransferId, TransferRequest,
+    TransferSnapshot, TransferState, default_infrastructure_workspace_root, session_command,
 };
 use std::{
     collections::{HashMap, VecDeque, hash_map::DefaultHasher},
@@ -577,6 +577,7 @@ pub struct WorkspaceView {
     ssh_hostname: Entity<InputState>,
     ssh_port: Entity<InputState>,
     ssh_username: Entity<InputState>,
+    ssh_enhanced_integration: bool,
     ssh_auth_prompt: Option<AuthPrompt>,
     ssh_auth_response: Entity<InputState>,
     ssh_remember_password: bool,
@@ -823,6 +824,7 @@ impl WorkspaceView {
             ssh_hostname,
             ssh_port,
             ssh_username,
+            ssh_enhanced_integration: false,
             ssh_auth_prompt: None,
             ssh_auth_response,
             ssh_remember_password: false,
@@ -873,6 +875,26 @@ impl WorkspaceView {
         view.sync_tab_activity(cx);
         view.ensure_mascot_clock(window, cx);
         view.ensure_topology_clock(window, cx);
+
+        // Restored local and project tabs are historical context plus a new process,
+        // not click-to-activate archives. Start the selected local tab immediately;
+        // inactive restored tabs remain lightweight until the user selects them.
+        let active_restore_is_local = view
+            .tabs
+            .get(view.active_tab)
+            .and_then(|tab| tab.dormant.as_ref())
+            .is_some_and(|state| {
+                matches!(
+                    &state.pane_kind,
+                    PersistedPaneKind::Local { .. } | PersistedPaneKind::Project { .. }
+                )
+            });
+        if active_restore_is_local {
+            let active_index = view.active_tab;
+            view.activate_persisted_tab(active_index, window, cx);
+        } else {
+            view.focus_active(window, cx);
+        }
         view
     }
 
@@ -928,7 +950,7 @@ impl WorkspaceView {
         self.topology_clock_running = true;
         let task = cx.spawn_in(window, async move |this, cx| {
             loop {
-                Timer::after(Duration::from_millis(750)).await;
+                Timer::after(Duration::from_millis(200)).await;
                 let keep_running = this.update_in(cx, |this, _, cx| {
                     let signature = this.topology_signature(cx);
                     if signature == this.last_topology_signature {
@@ -1239,6 +1261,22 @@ impl WorkspaceView {
             "Provider changed to {}. Review endpoint and model before saving.",
             self.config.ai.provider.label()
         ));
+        cx.notify();
+    }
+
+    fn apply_openrouter_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.config.ai.provider = AiProviderKind::OpenAiCompatible;
+        self.config.ai.profile_id = "openrouter".to_owned();
+        set_input_value(
+            &self.ai_endpoint,
+            "https://openrouter.ai/api/v1",
+            window,
+            cx,
+        );
+        self.ai_notice = Some(
+            "OpenRouter preset selected. Review the model route and save; the API key remains in Keychain."
+                .to_owned(),
+        );
         cx.notify();
     }
 
@@ -1949,6 +1987,7 @@ impl WorkspaceView {
         self.ssh_connecting = None;
         self.ssh_status.insert(host_id, ConnectionStatus::Connected);
         self.ssh_status_detail.remove(&host_id);
+        self.push_ssh_log(host_id, spec.integration_detail.clone());
         self.push_ssh_log(host_id, "Interactive terminal channel is ready");
         self.focus_active(window, cx);
         cx.notify();
@@ -2304,6 +2343,7 @@ impl WorkspaceView {
             window,
             cx,
         );
+        self.ssh_enhanced_integration = false;
         self.ssh_label
             .update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
@@ -2317,6 +2357,7 @@ impl WorkspaceView {
         set_input_value(&self.ssh_hostname, host.hostname, window, cx);
         set_input_value(&self.ssh_port, host.port.to_string(), window, cx);
         set_input_value(&self.ssh_username, host.username, window, cx);
+        self.ssh_enhanced_integration = host.remote_mode == RemoteMode::Enhanced;
         self.ssh_label
             .update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
@@ -2350,6 +2391,12 @@ impl WorkspaceView {
         draft.hostname = hostname;
         draft.username = username;
         draft.port = port;
+        draft.remote_mode = if self.ssh_enhanced_integration {
+            RemoteMode::Enhanced
+        } else {
+            RemoteMode::Classic
+        };
+        draft.remote_shell = None;
         let receiver = match self.services.ssh.save_host(draft) {
             Ok(receiver) => receiver,
             Err(error) => {
@@ -3940,6 +3987,62 @@ impl WorkspaceView {
                         .child(form_input("Hostname", &self.ssh_hostname))
                         .child(form_input("Port", &self.ssh_port))
                         .child(form_input("Username", &self.ssh_username))
+                        .child(
+                            div()
+                                .id("ssh-enhanced-integration-toggle")
+                                .flex()
+                                .items_start()
+                                .gap_2()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(if self.ssh_enhanced_integration {
+                                    Palette::accent()
+                                } else {
+                                    Palette::border()
+                                })
+                                .bg(if self.ssh_enhanced_integration {
+                                    rgba_opacity(Palette::accent(), 0.08)
+                                } else {
+                                    Palette::surface_muted()
+                                })
+                                .p_2()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.ssh_enhanced_integration =
+                                        !this.ssh_enhanced_integration;
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .w(px(18.0))
+                                        .text_color(if self.ssh_enhanced_integration {
+                                            Palette::accent()
+                                        } else {
+                                            Palette::faint()
+                                        })
+                                        .child(if self.ssh_enhanced_integration { "✓" } else { "○" }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .text_color(Palette::foreground())
+                                                .child("Enhanced Bash blocks"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(9.0))
+                                                .text_color(Palette::muted())
+                                                .child(
+                                                    "Opt-in ephemeral Bash rcfile. No remote dotfiles are changed; unsupported hosts fall back to Classic SSH.",
+                                                ),
+                                        ),
+                                ),
+                        )
                         .when_some(self.ssh_editing_host, |this, host_id| {
                             let confirming = self.ssh_delete_pending == Some(host_id);
                             this.child(
@@ -6375,7 +6478,11 @@ impl WorkspaceView {
                 ))
                 .child(setting_value_row(
                     "Scrollback",
-                    format!("{} lines", self.config.terminal.scrollback_lines),
+                    format!(
+                        "{} logical lines · {} MiB estimated ceiling",
+                        self.config.terminal.scrollback_lines,
+                        self.config.terminal.scrollback_max_estimated_mib
+                    ),
                 ))
                 .child(toggle_row(
                     "Blink cursor",
@@ -6583,6 +6690,26 @@ impl WorkspaceView {
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.cycle_ai_provider(window, cx);
                                         })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(settings_action_button(
+                                    "settings-openrouter-preset",
+                                    "Use OpenRouter preset",
+                                    self.config.ai.profile_id == "openrouter",
+                                    cx.listener(|this, _, window, cx| {
+                                        this.apply_openrouter_preset(window, cx);
+                                    }),
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(px(9.0))
+                                        .text_color(Palette::muted())
+                                        .child("OpenAI-compatible transport · no separate runtime"),
                                 ),
                         )
                         .child(form_input("Provider endpoint", &self.ai_endpoint))
@@ -7586,11 +7713,6 @@ impl Render for WorkspaceView {
                 .update_active_context(tab.pane.read(cx).context_snapshot());
         }
         let active_pane = self.tabs.get(self.active_tab).map(|tab| tab.pane.clone());
-        let active_tab_index = self.active_tab;
-        let active_tab_dormant = self
-            .tabs
-            .get(active_tab_index)
-            .is_some_and(|tab| tab.dormant.is_some());
         let ssh_connection_overlay = self.render_ssh_connection_overlay(cx).into_any_element();
         div()
             .relative()
@@ -7649,30 +7771,6 @@ impl Render for WorkspaceView {
                                     .min_h_0()
                                     .overflow_hidden()
                                     .child(pane)
-                                    .when(active_tab_dormant, |this| {
-                                        this.child(
-                                            div()
-                                                .id(("activate-archived-input", active_tab_index))
-                                                .absolute()
-                                                .left_0()
-                                                .right_0()
-                                                .bottom_0()
-                                                .h(px(120.0))
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        cx.stop_propagation();
-                                                        this.activate_persisted_tab(
-                                                            active_tab_index,
-                                                            window,
-                                                            cx,
-                                                        );
-                                                        this.focus_active(window, cx);
-                                                        cx.notify();
-                                                    },
-                                                )),
-                                        )
-                                    })
                                     .child(ssh_connection_overlay),
                             )
                         })

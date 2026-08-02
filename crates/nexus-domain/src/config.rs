@@ -96,7 +96,11 @@ pub struct TerminalConfig {
     pub font_family: String,
     pub font_size: f32,
     pub line_height: f32,
+    /// Maximum logical scrollback lines retained per pane.
     pub scrollback_lines: usize,
+    /// Secondary estimated memory ceiling. The terminal grid remains the only
+    /// owner of cells; this value is translated conservatively into a line cap.
+    pub scrollback_max_estimated_mib: usize,
     pub cursor_blink: bool,
     pub cursor_style: CursorStyle,
     pub running_command_presentation: RunningCommandPresentation,
@@ -113,7 +117,8 @@ impl Default for TerminalConfig {
             font_family: "Menlo".to_owned(),
             font_size: 14.0,
             line_height: 1.22,
-            scrollback_lines: 100_000,
+            scrollback_lines: 50_000,
+            scrollback_max_estimated_mib: 64,
             cursor_blink: true,
             cursor_style: CursorStyle::Beam,
             running_command_presentation: RunningCommandPresentation::PersistentComposer,
@@ -128,6 +133,18 @@ impl TerminalConfig {
     /// to be available to third-party applications and can silently fall back
     /// to a proportional face in the renderer.
     #[must_use]
+    pub fn effective_scrollback_lines(&self) -> usize {
+        // 256 bytes per logical line is intentionally conservative for styles,
+        // hyperlinks, wide cells and block metadata. The line and byte budgets
+        // are both enforced by selecting the lower cap.
+        let byte_cap = self
+            .scrollback_max_estimated_mib
+            .saturating_mul(1024 * 1024)
+            .saturating_div(256)
+            .max(1_000);
+        self.scrollback_lines.min(byte_cap)
+    }
+
     pub fn resolved_font_family(&self) -> &str {
         let configured = self.font_family.trim();
         if configured.is_empty() || configured.eq_ignore_ascii_case("SF Mono") {
@@ -779,6 +796,8 @@ impl AppConfig {
         self.terminal.font_size = self.terminal.font_size.clamp(8.0, 72.0);
         self.terminal.line_height = self.terminal.line_height.clamp(0.9, 2.5);
         self.terminal.scrollback_lines = self.terminal.scrollback_lines.clamp(1_000, 2_000_000);
+        self.terminal.scrollback_max_estimated_mib =
+            self.terminal.scrollback_max_estimated_mib.clamp(8, 1_024);
         self.appearance.window_opacity = self.appearance.window_opacity.clamp(0.25, 1.0);
         self.appearance.zoom = self.appearance.zoom.clamp(0.5, 3.0);
         self.security.max_osc_payload_bytes =

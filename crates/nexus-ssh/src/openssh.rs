@@ -23,6 +23,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use wait_timeout::ChildExt;
 
 const ERROR_CAPTURE_LIMIT: usize = 64 * 1024;
 
@@ -52,13 +53,36 @@ impl MasterConnection {
         ];
         args.extend(control_client_args(&self.socket_path, &self.host));
         args.push(OsString::from(self.host.target()));
-        if self.host.remote_mode == RemoteMode::Enhanced {
-            let bootstrap = self.host.remote_shell.as_deref().unwrap_or("$SHELL -l");
-            args.push(OsString::from(format!(
-                "NEXUS_REMOTE=1 NEXUS_SESSION_ID={} TERM_PROGRAM=NexusTerminal {bootstrap}",
-                nexus_session::SessionCommand::SESSION_ID_PLACEHOLDER
-            )));
-        }
+        let (enhanced_requested, integration_detail) =
+            if self.host.remote_mode == RemoteMode::Enhanced {
+                match self.probe_ephemeral_bash() {
+                    Ok(version) => {
+                        let launcher = ephemeral_bash_launcher(
+                            nexus_session::SessionCommand::SESSION_ID_PLACEHOLDER,
+                        );
+                        tracing::info!(
+                            host_id = %self.host.id,
+                            bash_version = %version,
+                            "SSH enhanced Bash integration selected"
+                        );
+                        args.push(OsString::from(launcher));
+                        (
+                            true,
+                            format!("Enhanced Bash integration active (Bash {version})"),
+                        )
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            host_id = %self.host.id,
+                            error = %error,
+                            "SSH enhanced integration unavailable; falling back to classic terminal"
+                        );
+                        (false, format!("Classic SSH fallback: {error}"))
+                    }
+                }
+            } else {
+                (false, "Classic SSH mode selected".to_owned())
+            };
         SshTerminalSpec {
             host: self.host.clone(),
             connection_id: self.id,
@@ -66,8 +90,56 @@ impl MasterConnection {
             args,
             environment: Vec::new(),
             cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
-            enhanced_requested: self.host.remote_mode == RemoteMode::Enhanced,
+            enhanced_requested,
+            integration_detail,
         }
+    }
+
+    fn probe_ephemeral_bash(&self) -> anyhow::Result<String> {
+        const PROBE: &str = "bash --noprofile --norc -c 'printf NEXUS_BASH:%s \"$BASH_VERSION\"'";
+        let mut command = Command::new(&self.ssh);
+        command
+            .args(control_client_args(&self.socket_path, &self.host))
+            .arg("-o")
+            .arg("BatchMode=yes")
+            .arg(self.host.target())
+            .arg(PROBE)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn()?;
+        let status = child.wait_timeout(Duration::from_secs(4))?.ok_or_else(|| {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::anyhow!("Bash capability probe timed out")
+        })?;
+        let mut stdout = String::new();
+        if let Some(pipe) = child.stdout.take() {
+            pipe.take(4 * 1024).read_to_string(&mut stdout)?;
+        }
+        let mut stderr = String::new();
+        if let Some(pipe) = child.stderr.take() {
+            pipe.take(4 * 1024).read_to_string(&mut stderr)?;
+        }
+        if !status.success() {
+            let detail = stderr
+                .lines()
+                .next()
+                .unwrap_or("bash is unavailable")
+                .trim();
+            anyhow::bail!("Bash probe failed: {detail}");
+        }
+        let version = stdout
+            .trim()
+            .strip_prefix("NEXUS_BASH:")
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("Bash probe returned an invalid response"))?;
+        if !version.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '(' | ')' | '_')
+        }) {
+            anyhow::bail!("Bash probe returned an unsafe version string");
+        }
+        Ok(version.to_owned())
     }
 
     pub fn stop(&self) {
@@ -86,6 +158,33 @@ impl MasterConnection {
         let _ = child.kill();
         let _ = child.wait();
     }
+}
+
+fn shell_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn ephemeral_bash_launcher(session_placeholder: &str) -> String {
+    let rc = format!(
+        r#"source /etc/bash.bashrc 2>/dev/null || true
+source ~/.bashrc 2>/dev/null || true
+__nexus_emit_cwd() {{ printf '\033]7;file://%s%s\033\\' "${{HOSTNAME:-remote}}" "$PWD"; }}
+__nexus_prompt() {{ local __nexus_status=$?; printf '\033]133;D;%s\033\\' "$__nexus_status"; __nexus_emit_cwd; printf '\033]133;A\033\\'; return "$__nexus_status"; }}
+if [[ -n "${{PROMPT_COMMAND:-}}" ]]; then PROMPT_COMMAND="__nexus_prompt;${{PROMPT_COMMAND}}"; else PROMPT_COMMAND="__nexus_prompt"; fi
+PS0=$'\033]133;C\033\\'"${{PS0:-}}"
+PS1="${{PS1:-}}"'\[\033]133;B\033\\\]'
+printf '\033]633;NEXUS_REMOTE;1;{}\033\\'
+"#,
+        session_placeholder
+    );
+    let inner = format!(
+        "exec bash --noprofile --rcfile <(printf '%s' {}) -i",
+        shell_single_quote(&rc)
+    );
+    format!(
+        "NEXUS_REMOTE=1 TERM_PROGRAM=NexusTerminal bash --noprofile --norc -c {}",
+        shell_single_quote(&inner)
+    )
 }
 
 impl Drop for MasterConnection {
@@ -719,5 +818,24 @@ mod tests {
             target_port: Some(80),
         };
         assert!(spec.exposes_publicly());
+    }
+
+    #[test]
+    fn ephemeral_launcher_keeps_process_substitution_inside_inner_bash() {
+        let launcher = ephemeral_bash_launcher("__SESSION__");
+        assert!(
+            launcher.starts_with(
+                "NEXUS_REMOTE=1 TERM_PROGRAM=NexusTerminal bash --noprofile --norc -c "
+            )
+        );
+        assert!(launcher.contains("exec bash --noprofile --rcfile <(printf"));
+        assert!(launcher.contains("__SESSION__"));
+        assert!(launcher.contains("source ~/.bashrc"));
+        assert!(!launcher.contains("$SHELL -l"));
+    }
+
+    #[test]
+    fn shell_single_quote_does_not_leave_literal_quotes_open() {
+        assert_eq!(shell_single_quote("a'b"), "'a'\\''b'");
     }
 }

@@ -296,3 +296,33 @@ Mini-Apps cannot construct arbitrary GPUI trees, store entity handles/callbacks,
 The Luau layer is suitable for trusted-local and curated dogfood packages. It bounds VM memory, instructions, wall time, host calls, process count and output; it rejects package symlinks and path escapes; it invokes only manifest-declared direct executables and rechecks executable identity immediately before spawn.
 
 It is not kernel isolation. An allowed executable can internally spawn helpers or perform behavior not visible in argv, the path adapter is not yet openat/capability-handle based, and timeout currently guarantees cleanup of the direct child rather than every descendant. Do not describe arbitrary public packages as safely sandboxed until those boundaries are replaced by process/Wasm isolation and independent security review.
+
+## Typed named and compact arguments
+
+`[[args]]` remains the single schema used by `/skill`, the host form and the Luau `arg`/`host.context.arguments()` surfaces. Positional arguments remain compatible, while named values and explicit compact aliases are available for predictable Tailwind-like invocation:
+
+```toml
+[[args]]
+name = "meta"
+type = "enum"
+values = ["yes", "no"]
+default = "yes"
+flag = "--meta"
+aliases = { meta-no = "no", meta-yes = "yes" }
+
+[[args]]
+name = "target"
+type = "file"
+required = true
+flag = "--target"
+```
+
+Equivalent invocations:
+
+```text
+/skill converter --meta=no --target ./image.jpg
+/skill converter --target ./image.jpg --meta no
+/skill converter meta-no ./image.jpg
+```
+
+Compact tokens are never inferred globally. They work only when explicitly declared in `aliases`, preventing ambiguous package-specific parsing. Invalid enum values, duplicate scalar flags and missing required values are rejected before permission preparation and VM startup.

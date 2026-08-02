@@ -23,6 +23,7 @@ tempfile.workspace = true
 tracing.workspace = true
 sha2.workspace = true
 zeroize.workspace = true
+wait-timeout.workspace = true
 keyring.workspace = true
 
 [dev-dependencies]

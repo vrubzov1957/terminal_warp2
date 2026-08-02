@@ -26,7 +26,7 @@ The workspace contains:
 - an opt-in native Rust AI Ask/Analyze foundation with OpenAI Responses, OpenAI-compatible and Anthropic adapters, streaming cancellation, OS Keychain credentials, bounded/redacted context, opt-in latest-block inclusion and no hidden shell or file writes;
 - an explicit Context Omnibox foundation with separate Shell and Workspace Search drafts, `Cmd+Shift+F` live content search, `Cmd+P` quick open, bounded `ripgrep`/`ignore` providers and no heuristic intent guessing;
 - actionable Workspace Search/Quick Open results that open files, source locations and directories through one platform-aware adapter, plus empty-Backspace return to the preserved Shell draft;
-- bounded durable open-tab topology: local, Project Workspace and SSH tabs restore with drafts and archived block history but remain process-free until explicit activation;
+- bounded durable open-tab topology: local and Project Workspace tabs restore drafts/history and automatically create a new process when active/selected; SSH placeholders remain policy-gated and no old process is represented as live;
 - session-instance-local arrow history plus tab lineage and bounded `Cmd+Shift+T` context recreation for local, Project Workspace and SSH tabs as new processes;
 - reference-based activity and bounded Context Gateway contracts used by UI, AI, MCP and future platform plugins without exposing PTY or SQLite internals;
 - a disabled-by-default read-only MCP `2025-11-25` server over stdio plus authenticated local IPC, with granular data-class grants, Keychain capability storage and no command/file/Git/SSH mutations;

@@ -1,3 +1,13 @@
+## 0.3.39 — 2026-08-02
+
+- Replaced click-to-activate restored local/project tabs with automatic new-session startup for the active tab and lazy automatic startup when another restored tab is selected.
+- Preserved Search Review file-list scroll position, narrowed its sidebar with temporary width controls, removed diagonal content scrolling and enabled wrapped source lines.
+- Added wrapped variable-height Unified Git Review while retaining deterministic fixed-row Split mode and separating vertical from horizontal wheel ownership.
+- Added opt-in ephemeral Bash SSH integration with a bounded ControlMaster probe, fixed inner-Bash rcfile launcher, OSC 7/133 markers, Classic fallback and local diagnostics without modifying remote dotfiles.
+- Expanded the native static completion pack and added bounded package.json, Justfile and conservative Makefile project-task providers without runtime TypeScript or per-keystroke shell completion.
+- Extended Mini-App `[[args]]` with enum values, canonical flags and explicitly declared compact aliases, normalized before permission/runtime execution.
+- Added per-pane line/estimated-byte scrollback budgets, shell-quoted local/project path drops and an OpenRouter preset over the existing OpenAI-compatible adapter.
+
 ## 0.3.38 — 2026-08-02
 
 - Repaired iteration-37 Rust/GPUI compiler regressions in composer input clearing, scroll APIs and moved-string diagnostics.

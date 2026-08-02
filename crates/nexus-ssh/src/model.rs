@@ -308,6 +308,8 @@ pub struct SshTerminalSpec {
     pub environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
     pub cwd: PathBuf,
     pub enhanced_requested: bool,
+    /// Human-readable local diagnostic for the enhanced/fallback decision.
+    pub integration_detail: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

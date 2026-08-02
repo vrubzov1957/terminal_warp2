@@ -3879,6 +3879,7 @@ dependencies = [
  "nexus-picker",
  "parking_lot",
  "pretty_assertions",
+ "serde_json",
  "smallvec",
  "tempfile",
  "thiserror 2.0.19",
@@ -4075,6 +4076,7 @@ dependencies = [
  "toml 0.9.12+spec-1.1.0",
  "tracing",
  "uuid",
+ "wait-timeout",
  "zeroize",
 ]
 

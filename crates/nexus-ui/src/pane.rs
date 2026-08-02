@@ -8,8 +8,9 @@ use alacritty_terminal::term::TermMode;
 use gpui::{
     AnyElement, ClipboardItem, Context, Edges, Entity, EntityInputHandler, ExternalPaths,
     FocusHandle, IntoElement, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, Render, ScrollHandle, SharedString, Task, TextRun, Timer,
-    UniformListScrollHandle, Window, div, font, prelude::*, px, uniform_list,
+    MouseUpEvent, Pixels, Point, Render, ScrollHandle, ScrollWheelEvent, SharedString, Task,
+    TextRun, Timer, UniformListScrollHandle, Window, div, font, point, prelude::*, px,
+    uniform_list,
 };
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::spinner::Spinner;
@@ -232,6 +233,7 @@ struct WorkspaceSearchReviewState {
     all_matches: Arc<[WorkspaceSearchMatch]>,
     selected_index: usize,
     files_visible: bool,
+    sidebar_width: f32,
     preview_generation: u64,
     preview_loading: bool,
     preview: Option<Arc<WorkspaceSearchPreview>>,
@@ -470,6 +472,8 @@ pub struct PaneView {
     git_review_error: Option<String>,
     git_review_selected_file: usize,
     git_review_file_scroll: ScrollHandle,
+    git_review_unified_scroll: ScrollHandle,
+    git_review_horizontal_scroll: ScrollHandle,
     git_review_diff_scroll: UniformListScrollHandle,
     git_review_render_rows: Arc<[GitReviewRenderRow]>,
     workspace_search_review: Option<WorkspaceSearchReviewState>,
@@ -802,6 +806,8 @@ impl PaneView {
             git_review_error: None,
             git_review_selected_file: 0,
             git_review_file_scroll: ScrollHandle::new(),
+            git_review_unified_scroll: ScrollHandle::new(),
+            git_review_horizontal_scroll: ScrollHandle::new(),
             git_review_diff_scroll: UniformListScrollHandle::new(),
             git_review_render_rows: Arc::from(Vec::<GitReviewRenderRow>::new()),
             workspace_search_review: None,
@@ -912,9 +918,7 @@ impl PaneView {
             view.snapshot.active_block = None;
             view.snapshot.status = SessionStatus::Exited;
             view.snapshot.interaction_mode = InteractionMode::NativePrompt;
-            view.status_message = Some(
-                "Archived session — select this tab to start a new terminal process".to_owned(),
-            );
+            view.status_message = Some("Restored history".to_owned());
         }
 
         Self::subscribe_composer(&composer, window, cx);
@@ -1190,7 +1194,7 @@ impl PaneView {
             font_size: px(self.config.terminal.font_size),
             cols: 120,
             rows: 36,
-            scrollback: self.config.terminal.scrollback_lines,
+            scrollback: self.config.terminal.effective_scrollback_lines(),
             line_height_multiplier: self.config.terminal.line_height,
             padding: Edges {
                 top: px(8.0),
@@ -1980,6 +1984,76 @@ impl PaneView {
             .unwrap_or(ShellFamily::Zsh)
     }
 
+    fn insert_dropped_local_paths(
+        &mut self,
+        paths: &ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.paths().is_empty()
+            || !matches!(self.snapshot.pane_kind, PaneKind::LocalShell)
+            || !matches!(self.effective_mode(), InteractionMode::NativePrompt)
+        {
+            return;
+        }
+        let Some(quoter) = quoter_for(self.shell_family()) else {
+            self.status_message = Some("Cannot quote dropped paths for this shell".to_owned());
+            cx.notify();
+            return;
+        };
+        let mut quoted = Vec::new();
+        for path in paths.paths() {
+            let context = QuoteContext {
+                append_separator: path.is_dir(),
+                ..QuoteContext::default()
+            };
+            match quoter.quote_path(path.as_os_str(), context) {
+                Ok(value) => quoted.push(value),
+                Err(error) => {
+                    self.status_message = Some(format!("Cannot insert dropped path: {error}"));
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        let insertion = quoted.join(" ");
+        self.composer.update(cx, |input, cx| {
+            let value = input.value().to_string();
+            let cursor = input_cursor_byte(input);
+            let leading = cursor > 0
+                && !value[..cursor]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_whitespace);
+            let trailing = cursor < value.len()
+                && !value[cursor..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_whitespace);
+            let mut replacement = String::new();
+            if leading {
+                replacement.push(' ');
+            }
+            replacement.push_str(&insertion);
+            if trailing {
+                replacement.push(' ');
+            }
+            if let Some(updated) = apply_range(&value, ByteRange::new(cursor, cursor), &replacement)
+            {
+                let new_cursor = cursor.saturating_add(replacement.len());
+                set_input_value(input, &updated, window, cx);
+                input.set_cursor_position(
+                    byte_offset_to_input_position(&updated, new_cursor.min(updated.len())),
+                    window,
+                    cx,
+                );
+            }
+        });
+        self.status_message = Some(format!("Inserted {} dropped path(s)", paths.paths().len()));
+        self.update_editor_snapshot(window, cx);
+        cx.notify();
+    }
+
     fn effective_mode(&self) -> InteractionMode {
         if self.force_classic {
             InteractionMode::ClassicTerminalFallback
@@ -2598,6 +2672,8 @@ impl PaneView {
             .and_then(|snapshot| snapshot.files.get(self.git_review_selected_file))
             .map(|file| git_review_render_rows(file, self.git_review_layout))
             .unwrap_or_else(|| Arc::from(Vec::<GitReviewRenderRow>::new()));
+        self.git_review_unified_scroll = ScrollHandle::new();
+        self.git_review_horizontal_scroll = ScrollHandle::new();
         self.git_review_diff_scroll = UniformListScrollHandle::new();
     }
 
@@ -3968,6 +4044,7 @@ impl PaneView {
             all_matches: Arc::from(self.workspace_search_matches.clone()),
             selected_index,
             files_visible: true,
+            sidebar_width: 164.0,
             preview_generation: 0,
             preview_loading: false,
             preview: None,
@@ -3992,10 +4069,6 @@ impl PaneView {
             return;
         }
         review.selected_index = selected_index.min(review.entries.len().saturating_sub(1));
-        review.file_scroll.set_offset(gpui::point(
-            px(0.0),
-            px((review.selected_index as f32 * 62.0).max(0.0)),
-        ));
         review.preview_generation = review.preview_generation.saturating_add(1);
         review.preview_loading = true;
         review.preview = None;
@@ -4045,16 +4118,6 @@ impl PaneView {
                 review.preview_loading = false;
                 match result {
                     Ok(Ok(preview)) => {
-                        if let Some(line) = review
-                            .entries
-                            .get(review.selected_index)
-                            .and_then(|entry| entry.line)
-                        {
-                            let offset = workspace_search_preview_line_offset(&preview, line);
-                            review
-                                .content_scroll
-                                .set_offset(gpui::point(px(0.0), px(offset)));
-                        }
                         review.preview = Some(Arc::new(preview));
                     }
                     Ok(Err(error)) => review.preview_error = Some(error),
@@ -4127,6 +4190,13 @@ impl PaneView {
     fn toggle_workspace_search_review_files(&mut self, cx: &mut Context<Self>) {
         if let Some(review) = self.workspace_search_review.as_mut() {
             review.files_visible = !review.files_visible;
+            cx.notify();
+        }
+    }
+
+    fn adjust_workspace_search_review_sidebar(&mut self, delta: f32, cx: &mut Context<Self>) {
+        if let Some(review) = self.workspace_search_review.as_mut() {
+            review.sidebar_width = (review.sidebar_width + delta).clamp(132.0, 320.0);
             cx.notify();
         }
     }
@@ -7205,7 +7275,7 @@ impl PaneView {
                             .text_size(px(self.config.terminal.font_size))
                             .text_color(Palette::faint())
                             .child(if dormant {
-                                "Archived session — click the tab to reconnect".to_owned()
+                                "Restored history".to_owned()
                             } else if session_starting {
                                 "Connecting to terminal…".to_owned()
                             } else if classic_fallback_ready {
@@ -7354,6 +7424,7 @@ impl PaneView {
                                 SkillArgumentType::Directory => "directory",
                                 SkillArgumentType::Integer => "integer",
                                 SkillArgumentType::Boolean => "boolean",
+                                SkillArgumentType::Enum => "enum",
                             };
                             format!(
                                 "{}: {}{}{}",
@@ -8391,6 +8462,7 @@ impl PaneView {
         let entries = review.entries.clone();
         let selected_index = review.selected_index;
         let files_visible = review.files_visible;
+        let sidebar_width = review.sidebar_width;
         let file_scroll = &review.file_scroll;
         let content_scroll = &review.content_scroll;
         let preview_loading = review.preview_loading;
@@ -8554,9 +8626,9 @@ impl PaneView {
                             div()
                                 .flex()
                                 .flex_col()
-                                .w(px(286.0))
-                                .min_w(px(230.0))
-                                .max_w(px(340.0))
+                                .w(px(sidebar_width))
+                                .min_w(px(sidebar_width))
+                                .max_w(px(sidebar_width))
                                 .h_full()
                                 .min_h_0()
                                 .flex_shrink_0()
@@ -8576,13 +8648,33 @@ impl PaneView {
                                         .text_size(px(10.0))
                                         .text_color(Palette::muted())
                                         .child("Search results")
-                                        .child(action_button(
-                                            "workspace-search-review-hide-files",
-                                            "Hide ◀",
-                                            cx.listener(|this, _, _, cx| {
-                                                this.toggle_workspace_search_review_files(cx);
-                                            }),
-                                        )),
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(action_button(
+                                                    "workspace-search-review-narrow-files",
+                                                    "−",
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.adjust_workspace_search_review_sidebar(-24.0, cx);
+                                                    }),
+                                                ))
+                                                .child(action_button(
+                                                    "workspace-search-review-widen-files",
+                                                    "+",
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.adjust_workspace_search_review_sidebar(24.0, cx);
+                                                    }),
+                                                ))
+                                                .child(action_button(
+                                                    "workspace-search-review-hide-files",
+                                                    "Hide ◀",
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.toggle_workspace_search_review_files(cx);
+                                                    }),
+                                                )),
+                                        ),
                                 )
                                 .child(
                                     div()
@@ -8841,47 +8933,91 @@ impl PaneView {
                 Some(snapshot_for_rows) => {
                     let rows = diff_rows.clone();
                     let row_font = font_family.clone();
-                    let minimum_width = if layout == GitReviewLayout::Split {
-                        1100.0
-                    } else {
-                        900.0
-                    };
-                    div()
-                        .flex()
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_x_scrollbar()
-                        .bg(Palette::background())
-                        .child(
-                            uniform_list(
-                                "git-review-virtual-diff",
-                                rows.len(),
-                                move |visible_range, _, _| {
-                                    let Some(file) = snapshot_for_rows.files.get(selected_index)
-                                    else {
-                                        return Vec::new();
-                                    };
-                                    visible_range
-                                        .map(|index| {
-                                            render_git_review_row(
-                                                file,
-                                                rows[index].clone(),
-                                                index,
-                                                row_font.clone(),
-                                            )
-                                            .into_any_element()
-                                        })
-                                        .collect::<Vec<_>>()
-                                },
-                            )
-                            .track_scroll(self.git_review_diff_scroll.clone())
+                    if layout == GitReviewLayout::Split {
+                        div()
+                            .id("git-review-split-horizontal")
+                            .flex()
                             .flex_1()
-                            .h_full()
                             .min_h_0()
-                            .min_w(px(minimum_width))
-                            .bg(Palette::background()),
-                        )
-                        .into_any_element()
+                            .track_scroll(&self.git_review_horizontal_scroll)
+                            .overflow_x_scrollbar()
+                            .on_scroll_wheel(cx.listener(
+                                |this, event: &ScrollWheelEvent, _, cx| {
+                                    let delta = event.delta.pixel_delta(px(24.0));
+                                    // A vertical wheel/trackpad gesture belongs to the inner
+                                    // virtual list. Horizontal movement is accepted only for a
+                                    // genuinely horizontal gesture, avoiding diagonal drift.
+                                    if delta.x != px(0.0) && delta.y == px(0.0) {
+                                        let offset = this.git_review_horizontal_scroll.offset();
+                                        let maximum =
+                                            this.git_review_horizontal_scroll.max_offset();
+                                        let next_x = clamp_pixels(
+                                            offset.x + delta.x,
+                                            -maximum.width,
+                                            px(0.0),
+                                        );
+                                        this.git_review_horizontal_scroll
+                                            .set_offset(point(next_x, px(0.0)));
+                                        cx.notify();
+                                    }
+                                    cx.stop_propagation();
+                                },
+                            ))
+                            .bg(Palette::background())
+                            .child(
+                                uniform_list(
+                                    "git-review-virtual-diff",
+                                    rows.len(),
+                                    move |visible_range, _, _| {
+                                        let Some(file) =
+                                            snapshot_for_rows.files.get(selected_index)
+                                        else {
+                                            return Vec::new();
+                                        };
+                                        visible_range
+                                            .map(|index| {
+                                                render_git_review_row(
+                                                    file,
+                                                    rows[index].clone(),
+                                                    index,
+                                                    row_font.clone(),
+                                                )
+                                                .into_any_element()
+                                            })
+                                            .collect::<Vec<_>>()
+                                    },
+                                )
+                                .track_scroll(self.git_review_diff_scroll.clone())
+                                .flex_1()
+                                .h_full()
+                                .min_h_0()
+                                .min_w(px(1100.0))
+                                .bg(Palette::background()),
+                            )
+                            .into_any_element()
+                    } else if let Some(file) = snapshot_for_rows.files.get(selected_index) {
+                        div()
+                            .id("git-review-unified-diff")
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .track_scroll(&self.git_review_unified_scroll)
+                            .overflow_y_scrollbar()
+                            .bg(Palette::background())
+                            .children(rows.iter().enumerate().map(|(index, row)| {
+                                render_git_review_row_wrapped(
+                                    file,
+                                    row.clone(),
+                                    index,
+                                    row_font.clone(),
+                                )
+                            }))
+                            .into_any_element()
+                    } else {
+                        div().into_any_element()
+                    }
                 }
                 None => div().into_any_element(),
             },
@@ -9311,6 +9447,21 @@ impl Render for PaneView {
             .font_family(self.config.terminal.resolved_font_family().to_owned())
             .text_color(Palette::foreground())
             .when(
+                matches!(self.snapshot.pane_kind, PaneKind::LocalShell),
+                |this| {
+                    this.can_drop(|value, _, _| {
+                        value
+                            .downcast_ref::<ExternalPaths>()
+                            .is_some_and(|paths| !paths.paths().is_empty())
+                    })
+                    .on_drop(cx.listener(
+                        |this, paths: &ExternalPaths, window, cx| {
+                            this.insert_dropped_local_paths(paths, window, cx);
+                        },
+                    ))
+                },
+            )
+            .when(
                 !review_surface_open
                     && matches!(mode, InteractionMode::ClassicTerminalFallback)
                     && self.force_classic,
@@ -9361,105 +9512,95 @@ fn render_workspace_search_preview(
     };
 
     div()
+        .id("workspace-search-preview-content")
         .flex()
+        .flex_col()
         .flex_1()
+        .min_w_0()
         .min_h_0()
-        .overflow_x_scrollbar()
+        .track_scroll(content_scroll)
+        .overflow_y_scrollbar()
         .bg(Palette::background())
-        .child(
+        .when_some(preview.warning.clone(), |this, warning| {
+            this.child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(Palette::warning())
+                    .bg(rgba_opacity_local(Palette::warning(), 0.08))
+                    .text_size(px(10.0))
+                    .text_color(Palette::warning())
+                    .child(warning),
+            )
+        })
+        .when(preview.hunks.is_empty(), |this| {
+            this.child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .p_8()
+                    .text_size(px(11.0))
+                    .text_color(Palette::muted())
+                    .child(empty_message),
+            )
+        })
+        .children(preview.hunks.iter().enumerate().map(|(hunk_index, hunk)| {
             div()
-                .id("workspace-search-preview-content")
+                .id(("workspace-search-preview-hunk", hunk_index))
                 .flex()
                 .flex_col()
-                .flex_1()
-                .min_h_0()
-                .min_w(px(900.0))
-                .track_scroll(content_scroll)
-                .overflow_y_scrollbar()
-                .when_some(preview.warning.clone(), |this, warning| {
-                    this.child(
-                        div()
-                            .px_3()
-                            .py_2()
-                            .border_b_1()
-                            .border_color(Palette::warning())
-                            .bg(rgba_opacity_local(Palette::warning(), 0.08))
-                            .text_size(px(10.0))
-                            .text_color(Palette::warning())
-                            .child(warning),
-                    )
-                })
-                .when(preview.hunks.is_empty(), |this| {
-                    this.child(
-                        div()
-                            .flex()
-                            .flex_1()
-                            .items_center()
-                            .justify_center()
-                            .p_8()
-                            .text_size(px(11.0))
-                            .text_color(Palette::muted())
-                            .child(empty_message),
-                    )
-                })
-                .children(preview.hunks.iter().enumerate().map(|(hunk_index, hunk)| {
+                .child(
                     div()
-                        .id(("workspace-search-preview-hunk", hunk_index))
                         .flex()
-                        .flex_col()
+                        .items_center()
+                        .h(px(24.0))
+                        .px_3()
+                        .border_y_1()
+                        .border_color(Palette::border())
+                        .bg(Palette::surface_muted())
+                        .font_family(font_family.clone())
+                        .text_size(px(10.0))
+                        .text_color(Palette::accent())
+                        .child(format!("@@ lines {}–{} @@", hunk.start_line, hunk.end_line)),
+                )
+                .children(hunk.lines.iter().enumerate().map(|(line_index, line)| {
+                    let matched = !line.match_ranges.is_empty();
+                    div()
+                        .id(SharedString::from(format!(
+                            "workspace-search-preview-line-{hunk_index}-{line_index}"
+                        )))
+                        .flex()
+                        .items_start()
+                        .min_h(px(GIT_DIFF_ROW_HEIGHT))
+                        .py_1()
+                        .bg(if matched {
+                            rgba_opacity_local(Palette::accent(), 0.10)
+                        } else {
+                            Palette::background()
+                        })
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .h(px(24.0))
-                                .px_3()
-                                .border_y_1()
-                                .border_color(Palette::border())
-                                .bg(Palette::surface_muted())
-                                .font_family(font_family.clone())
-                                .text_size(px(10.0))
-                                .text_color(Palette::accent())
-                                .child(format!(
-                                    "@@ lines {}–{} @@",
-                                    hunk.start_line, hunk.end_line
-                                )),
-                        )
-                        .children(hunk.lines.iter().enumerate().map(|(line_index, line)| {
-                            let matched = !line.match_ranges.is_empty();
-                            div()
-                                .id(SharedString::from(format!(
-                                    "workspace-search-preview-line-{hunk_index}-{line_index}"
-                                )))
-                                .flex()
-                                .items_center()
-                                .h(px(GIT_DIFF_ROW_HEIGHT))
+                                .justify_end()
+                                .w(px(66.0))
                                 .min_h(px(GIT_DIFF_ROW_HEIGHT))
-                                .max_h(px(GIT_DIFF_ROW_HEIGHT))
-                                .bg(if matched {
-                                    rgba_opacity_local(Palette::accent(), 0.10)
-                                } else {
-                                    Palette::background()
-                                })
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_end()
-                                        .w(px(66.0))
-                                        .h_full()
-                                        .flex_shrink_0()
-                                        .pr_2()
-                                        .border_r_1()
-                                        .border_color(Palette::border())
-                                        .font_family(font_family.clone())
-                                        .text_size(px(9.5))
-                                        .text_color(Palette::faint())
-                                        .child(line.line_number.to_string()),
-                                )
-                                .child(render_workspace_search_line_text(line, font_family.clone()))
-                        }))
-                })),
-        )
+                                .flex_shrink_0()
+                                .pr_2()
+                                .pt_1()
+                                .border_r_1()
+                                .border_color(Palette::border())
+                                .font_family(font_family.clone())
+                                .text_size(px(9.5))
+                                .text_color(Palette::faint())
+                                .child(line.line_number.to_string()),
+                        )
+                        .child(render_workspace_search_line_text(line, font_family.clone()))
+                }))
+        }))
 }
 
 fn render_workspace_search_line_text(
@@ -9482,14 +9623,12 @@ fn render_workspace_search_line_text(
         if cursor < range.start {
             segments.push(
                 div()
-                    .whitespace_nowrap()
                     .child(line.text[cursor..range.start].to_owned())
                     .into_any_element(),
             );
         }
         segments.push(
             div()
-                .whitespace_nowrap()
                 .bg(rgba_opacity_local(Palette::accent(), 0.30))
                 .text_color(Palette::foreground())
                 .child(line.text[range.start..range.end].to_owned())
@@ -9500,28 +9639,24 @@ fn render_workspace_search_line_text(
     if cursor < line.text.len() {
         segments.push(
             div()
-                .whitespace_nowrap()
                 .child(line.text[cursor..].to_owned())
                 .into_any_element(),
         );
     }
     if segments.is_empty() {
-        segments.push(
-            div()
-                .whitespace_nowrap()
-                .child(line.text.clone())
-                .into_any_element(),
-        );
+        segments.push(div().child(line.text.clone()).into_any_element());
     }
     div()
         .flex()
+        .flex_wrap()
         .items_center()
-        .h_full()
+        .flex_1()
+        .min_w_0()
         .pl_2()
+        .pr_3()
         .font_family(font_family)
         .text_size(px(10.5))
         .text_color(Palette::foreground())
-        .whitespace_nowrap()
         .children(segments)
         .into_any_element()
 }
@@ -9693,6 +9828,202 @@ fn git_review_render_rows(
     }
 
     Arc::from(rows)
+}
+
+fn render_git_review_row_wrapped(
+    file: &GitFileDiff,
+    row: GitReviewRenderRow,
+    index: usize,
+    font_family: SharedString,
+) -> AnyElement {
+    match row {
+        GitReviewRenderRow::HunkHeader(header) => div()
+            .id(("git-review-wrapped-hunk-row", index))
+            .flex()
+            .items_center()
+            .w_full()
+            .min_h(px(24.0))
+            .px_3()
+            .py_1()
+            .border_y_1()
+            .border_color(Palette::border())
+            .bg(Palette::surface_muted())
+            .font_family(font_family)
+            .text_size(px(10.0))
+            .text_color(Palette::accent())
+            .child(header.to_string())
+            .into_any_element(),
+        GitReviewRenderRow::Line {
+            hunk_index,
+            line_index,
+        } => file
+            .hunks
+            .get(hunk_index)
+            .and_then(|hunk| hunk.lines.get(line_index))
+            .map(|line| render_git_diff_line_wrapped(line, index, font_family))
+            .unwrap_or_else(|| {
+                div()
+                    .id(("git-review-wrapped-missing-row", index))
+                    .min_h(px(GIT_DIFF_ROW_HEIGHT))
+                    .bg(Palette::surface_muted())
+                    .into_any_element()
+            }),
+        GitReviewRenderRow::TruncationNotice { shown, total } => div()
+            .id(("git-review-wrapped-truncation-row", index))
+            .flex()
+            .items_center()
+            .w_full()
+            .min_h(px(24.0))
+            .px_3()
+            .py_1()
+            .border_y_1()
+            .border_color(Palette::warning())
+            .bg(Palette::surface_muted())
+            .font_family(font_family)
+            .text_size(px(10.0))
+            .text_color(Palette::warning())
+            .child(format!("Showing {shown} of {total} diff lines"))
+            .into_any_element(),
+        GitReviewRenderRow::SplitLine { .. } => div().into_any_element(),
+    }
+}
+
+fn render_git_diff_line_wrapped(
+    line: &DiffLine,
+    index: usize,
+    font_family: SharedString,
+) -> AnyElement {
+    let (prefix, background, foreground) = match line.kind {
+        DiffLineKind::Addition => (
+            "+",
+            rgba_opacity_local(Palette::success(), 0.12),
+            Palette::success(),
+        ),
+        DiffLineKind::Removal => (
+            "−",
+            rgba_opacity_local(Palette::danger(), 0.12),
+            Palette::danger(),
+        ),
+        DiffLineKind::Context => (" ", Palette::background(), Palette::muted()),
+        DiffLineKind::Meta => ("·", Palette::surface_muted(), Palette::faint()),
+    };
+    let mut cursor = 0usize;
+    let mut text_segments = Vec::<AnyElement>::new();
+    for span in &line.changed_spans {
+        if span.start < cursor
+            || span.start > span.end
+            || span.end > line.text.len()
+            || !line.text.is_char_boundary(span.start)
+            || !line.text.is_char_boundary(span.end)
+        {
+            continue;
+        }
+        if span.start > cursor {
+            text_segments.push(
+                div()
+                    .text_color(foreground)
+                    .child(line.text[cursor..span.start].to_owned())
+                    .into_any_element(),
+            );
+        }
+        text_segments.push(
+            div()
+                .rounded_sm()
+                .bg(rgba_opacity_local(foreground, 0.25))
+                .text_color(Palette::foreground())
+                .child(line.text[span.start..span.end].to_owned())
+                .into_any_element(),
+        );
+        cursor = span.end;
+    }
+    if cursor < line.text.len() {
+        text_segments.push(
+            div()
+                .text_color(foreground)
+                .child(line.text[cursor..].to_owned())
+                .into_any_element(),
+        );
+    }
+    if text_segments.is_empty() {
+        text_segments.push(
+            div()
+                .text_color(foreground)
+                .child(line.text.clone())
+                .into_any_element(),
+        );
+    }
+
+    div()
+        .id(("git-review-wrapped-line", index))
+        .flex()
+        .items_start()
+        .w_full()
+        .min_h(px(GIT_DIFF_ROW_HEIGHT))
+        .py_1()
+        .bg(background)
+        .font_family(font_family)
+        .text_size(px(10.5))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .w(px(46.0))
+                .min_h(px(GIT_DIFF_ROW_HEIGHT))
+                .flex_shrink_0()
+                .pr_2()
+                .pt_1()
+                .border_r_1()
+                .border_color(Palette::border())
+                .text_size(px(9.0))
+                .text_color(Palette::faint())
+                .child(
+                    line.old_line
+                        .map_or_else(String::new, |value| value.to_string()),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .w(px(46.0))
+                .min_h(px(GIT_DIFF_ROW_HEIGHT))
+                .flex_shrink_0()
+                .pr_2()
+                .pt_1()
+                .border_r_1()
+                .border_color(Palette::border())
+                .text_size(px(9.0))
+                .text_color(Palette::faint())
+                .child(
+                    line.new_line
+                        .map_or_else(String::new, |value| value.to_string()),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(22.0))
+                .min_h(px(GIT_DIFF_ROW_HEIGHT))
+                .flex_shrink_0()
+                .pt_1()
+                .text_color(foreground)
+                .child(prefix),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .min_w_0()
+                .flex_1()
+                .px_2()
+                .children(text_segments),
+        )
+        .into_any_element()
 }
 
 fn render_git_review_row(
@@ -10519,9 +10850,10 @@ fn validate_gui_path_argument(
         SkillArgumentType::File => path.is_file(),
         SkillArgumentType::Directory => path.is_dir(),
         SkillArgumentType::Path => path.exists(),
-        SkillArgumentType::String | SkillArgumentType::Integer | SkillArgumentType::Boolean => {
-            false
-        }
+        SkillArgumentType::String
+        | SkillArgumentType::Integer
+        | SkillArgumentType::Boolean
+        | SkillArgumentType::Enum => false,
     };
     if matches_kind {
         Ok(())
@@ -10711,20 +11043,6 @@ fn build_workspace_search_preview(
         hunks,
         warning: None,
     })
-}
-
-fn workspace_search_preview_line_offset(preview: &WorkspaceSearchPreview, target_line: u32) -> f32 {
-    let mut offset = 0.0_f32;
-    for hunk in &preview.hunks {
-        offset += 24.0;
-        for line in &hunk.lines {
-            if line.line_number == target_line {
-                return offset.max(0.0);
-            }
-            offset += GIT_DIFF_ROW_HEIGHT;
-        }
-    }
-    0.0
 }
 
 fn brief_status(message: &str) -> String {

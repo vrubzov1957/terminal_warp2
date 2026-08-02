@@ -1,6 +1,9 @@
 use semver::Version;
 use serde::{Deserialize, Serialize};
-use std::{cmp::Ordering, collections::BTreeSet};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+};
 
 fn default_entrypoint() -> String {
     "main.lua".to_owned()
@@ -526,6 +529,7 @@ pub enum SkillArgumentType {
     Directory,
     Integer,
     Boolean,
+    Enum,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -538,9 +542,22 @@ pub struct SkillArgument {
     pub required: bool,
     pub multiple: bool,
     pub default: Option<String>,
+    /// Allowed values for `type = "enum"`.
+    pub values: Vec<String>,
+    /// Canonical named form. Defaults to `--<name>` when omitted.
+    pub flag: Option<String>,
+    /// Explicit compact tokens such as `meta-no = "no"`.
+    pub aliases: BTreeMap<String, String>,
 }
 
 impl SkillArgument {
+    #[must_use]
+    pub fn effective_flag(&self) -> String {
+        self.flag
+            .clone()
+            .unwrap_or_else(|| format!("--{}", self.name))
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if !valid_identifier(&self.name) {
             return Err(format!(
@@ -579,6 +596,62 @@ impl SkillArgument {
                 "multiple argument {} cannot declare a scalar default",
                 self.name
             ));
+        }
+        if matches!(self.kind, SkillArgumentType::Enum) {
+            if self.values.is_empty() {
+                return Err(format!("enum argument {} must declare values", self.name));
+            }
+            let mut unique = BTreeSet::new();
+            for value in &self.values {
+                if value.trim().is_empty()
+                    || value.len() > 256
+                    || value
+                        .chars()
+                        .any(|character| matches!(character, '\0' | '\n' | '\r'))
+                {
+                    return Err(format!(
+                        "enum argument {} values must contain 1..=256 printable characters",
+                        self.name
+                    ));
+                }
+                if !unique.insert(value) {
+                    return Err(format!(
+                        "enum argument {} contains duplicate value {value:?}",
+                        self.name
+                    ));
+                }
+            }
+        } else if !self.values.is_empty() {
+            return Err(format!(
+                "argument {} may declare values only when type = enum",
+                self.name
+            ));
+        }
+        let flag = self.effective_flag();
+        if !flag.starts_with("--")
+            || flag.len() < 3
+            || flag.chars().skip(2).any(|character| {
+                !(character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+            })
+        {
+            return Err(format!(
+                "argument {} flag must use --kebab-or_snake syntax",
+                self.name
+            ));
+        }
+        for (token, value) in &self.aliases {
+            if token.trim().is_empty()
+                || token.len() > 128
+                || token.starts_with('-')
+                || token.contains('=')
+                || token.chars().any(char::is_whitespace)
+            {
+                return Err(format!(
+                    "argument {} alias tokens must be compact non-flag words",
+                    self.name
+                ));
+            }
+            self.validate_value(value)?;
         }
         if let Some(default) = self.default.as_deref() {
             self.validate_value(default)?;
@@ -619,6 +692,17 @@ impl SkillArgument {
                     Err(format!("argument {} expects a non-empty path", self.name))
                 } else {
                     Ok(())
+                }
+            }
+            SkillArgumentType::Enum => {
+                if self.values.iter().any(|candidate| candidate == value) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "argument {} expects one of [{}], got {value:?}",
+                        self.name,
+                        self.values.join(", ")
+                    ))
                 }
             }
             SkillArgumentType::String => Ok(()),
@@ -777,46 +861,95 @@ impl SkillManifest {
     pub fn normalize_arguments(&self, supplied: Vec<String>) -> Result<Vec<String>, String> {
         // Packages created before the argument schema remain compatible: an empty
         // declaration means an untyped variadic argv surface. New packages should
-        // declare [[args]] so the picker can provide counts, labels and validation.
+        // declare [[args]] so CLI, completion, forms and Luau receive one model.
         if self.args.is_empty() {
             return Ok(supplied);
         }
 
-        let mut normalized = Vec::new();
-        let mut cursor = 0usize;
-        for argument in &self.args {
-            if argument.multiple {
-                let remaining = &supplied[cursor..];
-                if remaining.is_empty() && argument.required {
-                    return Err(format!("missing required argument {}", argument.name));
-                }
-                for value in remaining {
-                    argument.validate_value(value)?;
-                    normalized.push(value.clone());
-                }
-                cursor = supplied.len();
-                continue;
-            }
-
-            if let Some(value) = supplied.get(cursor) {
-                argument.validate_value(value)?;
-                normalized.push(value.clone());
-                cursor += 1;
-            } else if let Some(default) = argument.default.as_deref() {
-                argument.validate_value(default)?;
-                normalized.push(default.to_owned());
-            } else if argument.required {
-                return Err(format!("missing required argument {}", argument.name));
+        let mut values = vec![Vec::<String>::new(); self.args.len()];
+        let mut flags = BTreeMap::<String, usize>::new();
+        let mut aliases = BTreeMap::<String, (usize, String)>::new();
+        for (index, argument) in self.args.iter().enumerate() {
+            flags.insert(argument.effective_flag(), index);
+            flags.insert(argument.name.clone(), index);
+            for (token, value) in &argument.aliases {
+                aliases.insert(token.clone(), (index, value.clone()));
             }
         }
 
-        if cursor < supplied.len() {
-            return Err(format!(
-                "{} accepts at most {} positional arguments, but {} were supplied",
-                self.name,
-                self.args.len(),
-                supplied.len()
-            ));
+        let mut positional_cursor = 0usize;
+        let mut token_index = 0usize;
+        while token_index < supplied.len() {
+            let token = &supplied[token_index];
+            if let Some((argument_index, alias_value)) = aliases.get(token) {
+                push_argument_value(
+                    &self.args[*argument_index],
+                    &mut values[*argument_index],
+                    alias_value.clone(),
+                )?;
+                token_index += 1;
+                continue;
+            }
+
+            let named = token
+                .split_once('=')
+                .and_then(|(name, value)| {
+                    flags.get(name).copied().map(|index| (index, Some(value)))
+                })
+                .or_else(|| flags.get(token).copied().map(|index| (index, None)));
+            if let Some((argument_index, inline_value)) = named {
+                let argument = &self.args[argument_index];
+                let value = if let Some(value) = inline_value {
+                    value.to_owned()
+                } else if matches!(argument.kind, SkillArgumentType::Boolean) {
+                    "true".to_owned()
+                } else {
+                    token_index += 1;
+                    supplied
+                        .get(token_index)
+                        .cloned()
+                        .ok_or_else(|| format!("{} requires a value", argument.effective_flag()))?
+                };
+                push_argument_value(argument, &mut values[argument_index], value)?;
+                token_index += 1;
+                continue;
+            }
+            if token.starts_with("--")
+                || token
+                    .split_once('=')
+                    .is_some_and(|(name, _)| valid_identifier(name))
+            {
+                return Err(format!("unknown named argument {token:?}"));
+            }
+
+            while positional_cursor < self.args.len()
+                && !self.args[positional_cursor].multiple
+                && !values[positional_cursor].is_empty()
+            {
+                positional_cursor += 1;
+            }
+            let Some(argument) = self.args.get(positional_cursor) else {
+                return Err(format!("unexpected argument {token:?}"));
+            };
+            push_argument_value(argument, &mut values[positional_cursor], token.clone())?;
+            if !argument.multiple {
+                positional_cursor += 1;
+            }
+            token_index += 1;
+        }
+
+        let mut normalized = Vec::new();
+        for (index, argument) in self.args.iter().enumerate() {
+            if values[index].is_empty() {
+                if let Some(default) = argument.default.as_deref() {
+                    argument.validate_value(default)?;
+                    normalized.push(default.to_owned());
+                } else if argument.required {
+                    return Err(format!("missing required argument {}", argument.name));
+                }
+            } else {
+                normalized.extend(values[index].iter().cloned());
+            }
         }
         Ok(normalized)
     }
@@ -958,6 +1091,8 @@ impl SkillManifest {
         }
 
         let mut argument_names = BTreeSet::new();
+        let mut argument_flags = BTreeSet::new();
+        let mut argument_aliases = BTreeSet::new();
         let mut saw_optional = false;
         for (index, argument) in self.args.iter().enumerate() {
             if let Err(error) = argument.validate() {
@@ -965,6 +1100,15 @@ impl SkillManifest {
             }
             if !argument_names.insert(argument.name.clone()) {
                 errors.push(format!("duplicate argument name {:?}", argument.name));
+            }
+            let flag = argument.effective_flag();
+            if !argument_flags.insert(flag.clone()) {
+                errors.push(format!("duplicate argument flag {flag:?}"));
+            }
+            for alias in argument.aliases.keys() {
+                if !argument_aliases.insert(alias.clone()) {
+                    errors.push(format!("duplicate compact argument alias {alias:?}"));
+                }
             }
             if argument.multiple && index + 1 != self.args.len() {
                 errors.push(format!(
@@ -981,6 +1125,13 @@ impl SkillManifest {
                 }
             } else {
                 saw_optional = true;
+            }
+        }
+        for alias in &argument_aliases {
+            if argument_names.contains(alias) {
+                errors.push(format!(
+                    "compact argument alias {alias:?} collides with an argument name"
+                ));
             }
         }
         if self.args.len() > 32 {
@@ -1044,6 +1195,22 @@ impl SkillManifest {
             Err(errors)
         }
     }
+}
+
+fn push_argument_value(
+    argument: &SkillArgument,
+    values: &mut Vec<String>,
+    value: String,
+) -> Result<(), String> {
+    if !argument.multiple && !values.is_empty() {
+        return Err(format!(
+            "argument {} was supplied more than once",
+            argument.name
+        ));
+    }
+    argument.validate_value(&value)?;
+    values.push(value);
+    Ok(())
 }
 
 fn valid_entrypoint_path(value: &str) -> bool {
@@ -1296,6 +1463,70 @@ mod tests {
         assert!(
             manifest
                 .normalize_arguments(vec!["nope".to_owned()])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn named_enum_flags_and_declared_compact_aliases_normalize_in_manifest_order() {
+        let manifest = SkillManifest {
+            name: "Converter".to_owned(),
+            args: vec![
+                SkillArgument {
+                    name: "meta".to_owned(),
+                    kind: SkillArgumentType::Enum,
+                    values: vec!["yes".to_owned(), "no".to_owned()],
+                    default: Some("yes".to_owned()),
+                    aliases: BTreeMap::from([("meta-no".to_owned(), "no".to_owned())]),
+                    ..SkillArgument::default()
+                },
+                SkillArgument {
+                    name: "target".to_owned(),
+                    kind: SkillArgumentType::Path,
+                    required: true,
+                    ..SkillArgument::default()
+                },
+            ],
+            ..SkillManifest::default()
+        };
+        assert_eq!(
+            manifest
+                .normalize_arguments(vec!["meta-no".to_owned(), "./image.png".to_owned()])
+                .expect("compact alias"),
+            vec!["no".to_owned(), "./image.png".to_owned()]
+        );
+        assert_eq!(
+            manifest
+                .normalize_arguments(vec![
+                    "--target=./image.png".to_owned(),
+                    "--meta".to_owned(),
+                    "yes".to_owned(),
+                ])
+                .expect("named flags"),
+            vec!["yes".to_owned(), "./image.png".to_owned()]
+        );
+    }
+
+    #[test]
+    fn named_arguments_reject_duplicates_and_unknown_enum_values() {
+        let manifest = SkillManifest {
+            name: "Converter".to_owned(),
+            args: vec![SkillArgument {
+                name: "meta".to_owned(),
+                kind: SkillArgumentType::Enum,
+                values: vec!["yes".to_owned(), "no".to_owned()],
+                ..SkillArgument::default()
+            }],
+            ..SkillManifest::default()
+        };
+        assert!(
+            manifest
+                .normalize_arguments(vec!["--meta=maybe".to_owned()])
+                .is_err()
+        );
+        assert!(
+            manifest
+                .normalize_arguments(vec!["--meta=yes".to_owned(), "--meta=no".to_owned()])
                 .is_err()
         );
     }

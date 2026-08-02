@@ -218,6 +218,7 @@ pub enum CompletionSource {
     History,
     Environment,
     Git,
+    Project,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -751,6 +752,7 @@ fn completion_worker(receiver: &Receiver<CompletionJob>, context: &Arc<ProviderC
         candidates.extend(catalog_candidates(context, &job.request, &token));
         candidates.extend(environment_candidates(&job.request, &token));
         candidates.extend(static_candidates(context, &job.request, &token));
+        candidates.extend(project_task_candidates(&job.request, &token));
         candidates = rank_and_dedupe(candidates, &token.query);
         cap_completion_memory(&mut candidates);
         if !send_completion_batch(&job, candidates.clone(), false, degraded.clone()) {
@@ -1037,6 +1039,142 @@ fn static_candidates(
         }
     }
     values
+}
+
+fn project_task_candidates(
+    request: &CompletionRequest,
+    token: &TokenContext,
+) -> Vec<CompletionCandidate> {
+    let cwd = request.cwd.as_path();
+    let words = request
+        .buffer
+        .get(..request.cursor_byte.min(request.buffer.len()))
+        .unwrap_or_default()
+        .split_ascii_whitespace()
+        .collect::<Vec<_>>();
+    let command = words.first().copied().unwrap_or_default();
+    let mut values = Vec::<(String, String)>::new();
+    if matches!(command, "npm" | "pnpm" | "yarn" | "bun")
+        && (words.len() <= 2 || words.get(1).is_some_and(|value| *value == "run"))
+    {
+        values.extend(package_script_names(cwd));
+    } else if command == "just" {
+        values.extend(conservative_just_recipes(cwd));
+    } else if command == "make" {
+        values.extend(conservative_make_targets(cwd));
+    } else {
+        return Vec::new();
+    }
+    values
+        .into_iter()
+        .filter(|(value, _)| fuzzy_positions(value, &token.query).is_some())
+        .take(200)
+        .map(|(value, description)| {
+            make_candidate(
+                token.replacement,
+                &value,
+                Some(&description),
+                CompletionKind::Argument,
+                CompletionGroup::Arguments,
+                CompletionSource::Project,
+                92.0,
+                true,
+                false,
+                None,
+                &token.query,
+            )
+        })
+        .collect()
+}
+
+fn package_script_names(cwd: &Path) -> Vec<(String, String)> {
+    let path = cwd.join("package.json");
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    if bytes.len() > 2 * 1024 * 1024 {
+        return Vec::new();
+    }
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return Vec::new();
+    };
+    value
+        .get("scripts")
+        .and_then(serde_json::Value::as_object)
+        .into_iter()
+        .flat_map(|scripts| scripts.keys())
+        .filter(|name| !name.is_empty() && name.len() <= 128 && !name.chars().any(char::is_control))
+        .take(200)
+        .map(|name| (name.clone(), "package.json script".to_owned()))
+        .collect()
+}
+
+fn conservative_just_recipes(cwd: &Path) -> Vec<(String, String)> {
+    let path = ["justfile", "Justfile", ".justfile"]
+        .into_iter()
+        .map(|name| cwd.join(name))
+        .find(|path| path.is_file());
+    let Some(path) = path else {
+        return Vec::new();
+    };
+    conservative_target_lines(&path, false)
+        .into_iter()
+        .map(|target| (target, "Just recipe (static parse)".to_owned()))
+        .collect()
+}
+
+fn conservative_make_targets(cwd: &Path) -> Vec<(String, String)> {
+    let path = ["Makefile", "makefile", "GNUmakefile"]
+        .into_iter()
+        .map(|name| cwd.join(name))
+        .find(|path| path.is_file());
+    let Some(path) = path else {
+        return Vec::new();
+    };
+    conservative_target_lines(&path, true)
+        .into_iter()
+        .map(|target| (target, "Make target (static parse)".to_owned()))
+        .collect()
+}
+
+fn conservative_target_lines(path: &Path, make: bool) -> Vec<String> {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return Vec::new();
+    };
+    if !metadata.is_file() || metadata.len() > 2 * 1024 * 1024 {
+        return Vec::new();
+    }
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut values = BTreeMap::<String, ()>::new();
+    for line in text.lines().take(20_000) {
+        if line.chars().next().is_some_and(char::is_whitespace) || line.starts_with('#') {
+            continue;
+        }
+        let Some((head, _)) = line.split_once(':') else {
+            continue;
+        };
+        for candidate in head.split_ascii_whitespace() {
+            if candidate.is_empty()
+                || candidate.starts_with('.')
+                || candidate.contains('%')
+                || candidate.contains('$')
+                || candidate.contains('=')
+                || candidate.len() > 128
+                || !candidate.chars().all(|character| {
+                    character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.' | '/')
+                })
+            {
+                continue;
+            }
+            if make && matches!(candidate, "include" | "define" | "override") {
+                continue;
+            }
+            values.insert(candidate.to_owned(), ());
+        }
+    }
+    values.into_keys().take(200).collect()
 }
 
 fn filesystem_candidates(
@@ -1417,36 +1555,357 @@ fn metadata_is_executable(_metadata: &std::fs::Metadata) -> bool {
 }
 
 fn default_specs() -> Vec<StaticCommandSpec> {
-    vec![
+    fn spec(command: &str, subcommands: &[&str], options: &[&str]) -> StaticCommandSpec {
         StaticCommandSpec {
-            command: "git".to_owned(),
-            options: vec![
-                ("--help".to_owned(), "show Git help".to_owned()),
-                ("--version".to_owned(), "show Git version".to_owned()),
-                (
-                    "-C".to_owned(),
-                    "run as if Git was started in a path".to_owned(),
-                ),
-            ],
-            subcommands: [
-                "add", "branch", "checkout", "clone", "commit", "diff", "fetch", "log", "merge",
-                "pull", "push", "rebase", "restore", "status", "switch",
-            ]
-            .into_iter()
-            .map(|value| (value.to_owned(), format!("git {value}")))
-            .collect(),
-        },
-        StaticCommandSpec {
-            command: "cargo".to_owned(),
-            options: vec![(
-                "--locked".to_owned(),
-                "require Cargo.lock to remain unchanged".to_owned(),
-            )],
-            subcommands: ["build", "check", "clippy", "fmt", "run", "test", "update"]
-                .into_iter()
-                .map(|value| (value.to_owned(), format!("cargo {value}")))
+            command: command.to_owned(),
+            options: options
+                .iter()
+                .map(|value| ((*value).to_owned(), format!("{command} option {value}")))
                 .collect(),
-        },
+            subcommands: subcommands
+                .iter()
+                .map(|value| ((*value).to_owned(), format!("{command} {value}")))
+                .collect(),
+        }
+    }
+    vec![
+        spec(
+            "git",
+            &[
+                "add", "branch", "checkout", "clone", "commit", "diff", "fetch", "log", "merge",
+                "pull", "push", "rebase", "restore", "status", "switch", "tag", "worktree",
+            ],
+            &["--help", "--version", "-C"],
+        ),
+        spec(
+            "cargo",
+            &[
+                "add",
+                "bench",
+                "build",
+                "check",
+                "clean",
+                "clippy",
+                "doc",
+                "fetch",
+                "fix",
+                "fmt",
+                "generate-lockfile",
+                "install",
+                "metadata",
+                "publish",
+                "remove",
+                "run",
+                "search",
+                "test",
+                "tree",
+                "update",
+            ],
+            &[
+                "--locked",
+                "--offline",
+                "--release",
+                "--workspace",
+                "--all-features",
+            ],
+        ),
+        spec(
+            "docker",
+            &[
+                "build",
+                "compose",
+                "container",
+                "exec",
+                "image",
+                "images",
+                "inspect",
+                "logs",
+                "network",
+                "ps",
+                "pull",
+                "push",
+                "rm",
+                "run",
+                "start",
+                "stats",
+                "stop",
+                "system",
+                "volume",
+            ],
+            &["--help", "--version", "--context", "--config"],
+        ),
+        spec(
+            "kubectl",
+            &[
+                "apply",
+                "config",
+                "create",
+                "delete",
+                "describe",
+                "edit",
+                "exec",
+                "explain",
+                "get",
+                "logs",
+                "port-forward",
+                "rollout",
+                "scale",
+                "top",
+                "version",
+            ],
+            &[
+                "--namespace",
+                "--context",
+                "--kubeconfig",
+                "--output",
+                "--selector",
+            ],
+        ),
+        spec(
+            "npm",
+            &[
+                "ci",
+                "exec",
+                "install",
+                "outdated",
+                "publish",
+                "run",
+                "start",
+                "test",
+                "uninstall",
+                "update",
+                "version",
+            ],
+            &["--workspace", "--global", "--save-dev", "--silent"],
+        ),
+        spec(
+            "pnpm",
+            &[
+                "add", "build", "deploy", "exec", "install", "list", "outdated", "publish",
+                "remove", "run", "test", "update",
+            ],
+            &["--filter", "--recursive", "--workspace-root", "--offline"],
+        ),
+        spec(
+            "yarn",
+            &[
+                "add", "build", "config", "exec", "install", "remove", "run", "set", "test", "up",
+                "why",
+            ],
+            &["--cwd", "--immutable", "--silent"],
+        ),
+        spec(
+            "bun",
+            &[
+                "add", "build", "create", "install", "link", "remove", "run", "test", "update", "x",
+            ],
+            &["--cwd", "--filter", "--production"],
+        ),
+        spec(
+            "gh",
+            &[
+                "api", "auth", "browse", "issue", "pr", "release", "repo", "run", "search",
+                "workflow",
+            ],
+            &["--help", "--hostname", "--repo"],
+        ),
+        spec(
+            "brew",
+            &[
+                "bundle",
+                "cleanup",
+                "doctor",
+                "info",
+                "install",
+                "list",
+                "services",
+                "tap",
+                "uninstall",
+                "update",
+                "upgrade",
+            ],
+            &["--cask", "--formula", "--quiet"],
+        ),
+        spec(
+            "go",
+            &[
+                "build", "clean", "env", "fmt", "generate", "get", "install", "list", "mod", "run",
+                "test", "tool", "version", "vet", "work",
+            ],
+            &["-C", "-mod", "-race", "-v"],
+        ),
+        spec("python", &["-m"], &["--version", "-c", "-m", "-O"]),
+        spec(
+            "pip",
+            &[
+                "cache",
+                "check",
+                "download",
+                "freeze",
+                "install",
+                "list",
+                "show",
+                "uninstall",
+                "wheel",
+            ],
+            &["--requirement", "--upgrade", "--user", "--no-cache-dir"],
+        ),
+        spec(
+            "terraform",
+            &[
+                "apply",
+                "destroy",
+                "fmt",
+                "force-unlock",
+                "get",
+                "graph",
+                "import",
+                "init",
+                "output",
+                "plan",
+                "providers",
+                "refresh",
+                "show",
+                "state",
+                "validate",
+                "workspace",
+            ],
+            &["-chdir", "-var", "-var-file", "-auto-approve"],
+        ),
+        spec(
+            "ansible",
+            &["all"],
+            &[
+                "--inventory",
+                "--module-name",
+                "--args",
+                "--limit",
+                "--check",
+            ],
+        ),
+        spec(
+            "ansible-playbook",
+            &[],
+            &[
+                "--inventory",
+                "--limit",
+                "--tags",
+                "--skip-tags",
+                "--check",
+                "--diff",
+            ],
+        ),
+        spec(
+            "helm",
+            &[
+                "create",
+                "dependency",
+                "get",
+                "history",
+                "install",
+                "lint",
+                "list",
+                "package",
+                "plugin",
+                "repo",
+                "rollback",
+                "search",
+                "show",
+                "status",
+                "template",
+                "test",
+                "uninstall",
+                "upgrade",
+            ],
+            &["--namespace", "--kube-context", "--values", "--set"],
+        ),
+        spec(
+            "just",
+            &["--list", "--dump", "--choose"],
+            &[
+                "--justfile",
+                "--working-directory",
+                "--dry-run",
+                "--unsorted",
+            ],
+        ),
+        spec("make", &[], &["-C", "-f", "-j", "-n", "-s"]),
+        spec(
+            "jq",
+            &[],
+            &[
+                "--raw-output",
+                "--compact-output",
+                "--slurp",
+                "--arg",
+                "--argjson",
+            ],
+        ),
+        spec(
+            "rg",
+            &[],
+            &[
+                "--hidden",
+                "--glob",
+                "--type",
+                "--type-not",
+                "--files",
+                "--json",
+                "--fixed-strings",
+            ],
+        ),
+        spec(
+            "ssh",
+            &[],
+            &["-F", "-i", "-J", "-L", "-R", "-D", "-p", "-t", "-v"],
+        ),
+        spec("scp", &[], &["-F", "-i", "-J", "-P", "-r", "-v"]),
+        spec(
+            "rsync",
+            &[],
+            &[
+                "--archive",
+                "--delete",
+                "--dry-run",
+                "--exclude",
+                "--progress",
+                "--recursive",
+            ],
+        ),
+        spec(
+            "systemctl",
+            &[
+                "daemon-reload",
+                "disable",
+                "enable",
+                "is-active",
+                "list-units",
+                "reload",
+                "restart",
+                "show",
+                "start",
+                "status",
+                "stop",
+            ],
+            &["--user", "--system", "--now", "--no-pager"],
+        ),
+        spec(
+            "rustup",
+            &[
+                "component",
+                "default",
+                "doc",
+                "override",
+                "run",
+                "self",
+                "show",
+                "target",
+                "toolchain",
+                "update",
+                "which",
+            ],
+            &["--help", "--version"],
+        ),
     ]
 }
 
@@ -1651,5 +2110,46 @@ mod tests {
         let value =
             candidate_from_file(ShellFamily::Zsh, &token, candidate, Path::new("/repo/src"));
         assert_eq!(value.insert_text.as_ref(), "./src/utils.rs");
+    }
+
+    #[test]
+    fn project_task_sources_are_static_and_bounded() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            directory.path().join("package.json"),
+            r#"{"scripts":{"build":"vite build","test":"vitest"}}"#,
+        )
+        .expect("package.json");
+        std::fs::write(
+            directory.path().join("Makefile"),
+            "build: src\n\t@echo build\n.PHONY: ignored\nunsafe$(X):\n",
+        )
+        .expect("Makefile");
+        assert_eq!(
+            package_script_names(directory.path())
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>(),
+            vec!["build".to_owned(), "test".to_owned()]
+        );
+        assert_eq!(
+            conservative_make_targets(directory.path())
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>(),
+            vec!["build".to_owned()]
+        );
+    }
+
+    #[test]
+    fn static_completion_pack_contains_high_value_cli_specs() {
+        let commands = default_specs()
+            .into_iter()
+            .map(|spec| spec.command)
+            .collect::<HashSet<_>>();
+        for command in ["git", "docker", "kubectl", "cargo", "terraform", "helm"] {
+            assert!(commands.contains(command), "missing {command}");
+        }
+        assert!(commands.len() >= 25);
     }
 }
