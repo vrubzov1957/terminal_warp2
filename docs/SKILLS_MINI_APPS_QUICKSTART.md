@@ -128,7 +128,7 @@ The canonical launcher is:
 /skill <name-or-directory> [arguments...]
 ```
 
-Typing `/skill ` opens the installed-package picker. Each row shows the package name, kind, description and positional argument bounds. Enter inserts the selected name into the composer without executing it; the `GUI` action opens the host-rendered launch form. Escape closes the picker and restores the composer draft.
+Typing `/` opens the internal-command picker. Selecting `/skill` inserts `/skill ` and opens the installed-package picker. Each package row shows the package name, kind, description and positional argument bounds. Enter inserts the selected name into the composer without executing it; the `GUI` action opens the host-rendered launch form. Escape closes the current picker and restores the composer draft.
 
 Resolution is deterministic:
 
@@ -196,6 +196,8 @@ The setting below optionally materializes completed mini-app output as a normal 
 [skills]
 emit_completion_block = false
 ```
+
+The same option is visible as **Settings → General → Mini-app completion blocks**. The mini-app panel displays the current On/Off state so the behavior is discoverable while testing a package.
 
 ## Catalog configuration
 

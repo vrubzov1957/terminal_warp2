@@ -47,7 +47,7 @@ use nexus_intelligence::{
     PathValidationState, QuoteContext, ShellCatalog as IntelligenceShellCatalog, ShellHistoryEntry,
     ShellHistoryRequest, ShellHistorySource, SyntaxKind, TargetLocation, analyze_shell,
     exact_uri_target, extract_output_targets, open_local_target as open_target_local,
-    open_local_target_with_system_checked, quoter_for, token_at_cursor,
+    open_local_target_with_system_checked, quoter_for, reveal_local_target, token_at_cursor,
 };
 use nexus_picker::{OverlayKind, PickerItem, PickerState};
 use nexus_project_workspace::{
@@ -67,6 +67,7 @@ use nexus_workspace_search::{
 };
 use std::{
     collections::{HashMap, HashSet, hash_map::DefaultHasher},
+    fs,
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
     sync::Arc,
@@ -85,8 +86,22 @@ enum OverlayPayload {
         token_raw: String,
     },
     WorkspaceSearch(WorkspaceSearchMatch),
+    InternalCommand(InternalCommandSummary),
     Skill(SkillSummary),
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct InternalCommandSummary {
+    name: &'static str,
+    description: &'static str,
+    insertion: &'static str,
+}
+
+const INTERNAL_COMMANDS: [InternalCommandSummary; 1] = [InternalCommandSummary {
+    name: "/skill",
+    description: "Run, inspect, or manage a trusted-local skill or mini-app",
+    insertion: "/skill ",
+}];
 
 #[derive(Clone, Debug)]
 pub struct RestoredSessionContext {
@@ -173,6 +188,22 @@ enum MiniAppPanelState {
 const MAX_VIRTUALIZED_GIT_DIFF_ROWS: usize = 100_000;
 const GIT_DIFF_ROW_HEIGHT: f32 = 22.0;
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum GitReviewLayout {
+    #[default]
+    Unified,
+    Split,
+}
+
+impl GitReviewLayout {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Unified => "Unified",
+            Self::Split => "Split",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 enum GitReviewRenderRow {
     HunkHeader(Arc<str>),
@@ -180,10 +211,53 @@ enum GitReviewRenderRow {
         hunk_index: usize,
         line_index: usize,
     },
+    SplitLine {
+        hunk_index: usize,
+        left_line_index: Option<usize>,
+        right_line_index: Option<usize>,
+    },
     TruncationNotice {
         shown: usize,
         total: usize,
     },
+}
+
+struct WorkspaceSearchReviewState {
+    return_overlay: OverlayModel,
+    root: PathBuf,
+    query: String,
+    entries: Arc<[WorkspaceSearchMatch]>,
+    selected_index: usize,
+    files_visible: bool,
+    preview_generation: u64,
+    preview_loading: bool,
+    preview: Option<Arc<WorkspaceSearchPreview>>,
+    preview_error: Option<String>,
+    file_scroll: ScrollHandle,
+    content_scroll: ScrollHandle,
+}
+
+#[derive(Clone, Debug)]
+struct WorkspaceSearchPreview {
+    relative_path: PathBuf,
+    is_directory: bool,
+    matched_by_path: bool,
+    hunks: Vec<WorkspaceSearchPreviewHunk>,
+    warning: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct WorkspaceSearchPreviewHunk {
+    start_line: u32,
+    end_line: u32,
+    lines: Vec<WorkspaceSearchPreviewLine>,
+}
+
+#[derive(Clone, Debug)]
+struct WorkspaceSearchPreviewLine {
+    line_number: u32,
+    text: String,
+    match_ranges: Vec<ByteRange>,
 }
 
 #[derive(Clone, Debug)]
@@ -386,12 +460,15 @@ pub struct PaneView {
     git_review_loading: bool,
     git_review_generation: u64,
     git_review_mode: GitDiffMode,
+    git_review_layout: GitReviewLayout,
+    git_review_files_visible: bool,
     git_review_snapshot: Option<Arc<GitReviewSnapshot>>,
     git_review_error: Option<String>,
     git_review_selected_file: usize,
     git_review_file_scroll: ScrollHandle,
     git_review_diff_scroll: UniformListScrollHandle,
     git_review_render_rows: Arc<[GitReviewRenderRow]>,
+    workspace_search_review: Option<WorkspaceSearchReviewState>,
     last_catalog_generation: u64,
     last_git_completed_block: Option<BlockId>,
     tab_active: bool,
@@ -714,12 +791,15 @@ impl PaneView {
             git_review_loading: false,
             git_review_generation: 0,
             git_review_mode: GitDiffMode::AllLocal,
+            git_review_layout: GitReviewLayout::Unified,
+            git_review_files_visible: true,
             git_review_snapshot: None,
             git_review_error: None,
             git_review_selected_file: 0,
             git_review_file_scroll: ScrollHandle::new(),
             git_review_diff_scroll: UniformListScrollHandle::new(),
             git_review_render_rows: Arc::from(Vec::<GitReviewRenderRow>::new()),
+            workspace_search_review: None,
             last_catalog_generation: 0,
             last_git_completed_block: None,
             tab_active: true,
@@ -910,6 +990,7 @@ impl PaneView {
                                 kind,
                                 OverlayKind::History
                                     | OverlayKind::WorkspaceSearch
+                                    | OverlayKind::Commands
                                     | OverlayKind::Skills
                             )
                         });
@@ -934,6 +1015,16 @@ impl PaneView {
                             Some(OverlayKind::WorkspaceSearch) => {
                                 this.refresh_workspace_search(new_text, window, cx);
                             }
+                            Some(OverlayKind::Commands) => {
+                                if internal_command_query(&new_text).is_some() {
+                                    this.refresh_internal_commands(&new_text, cx);
+                                } else if new_text.starts_with("/skill ") {
+                                    this.overlay.take();
+                                    this.open_skills_from_composer(window, cx);
+                                } else {
+                                    this.close_overlay(false, window, cx);
+                                }
+                            }
                             Some(OverlayKind::Skills) => {
                                 if new_text == "/skill" {
                                     this.close_overlay(false, window, cx);
@@ -948,6 +1039,10 @@ impl PaneView {
                                     && !previous_text.starts_with("/skill ")
                                 {
                                     this.open_skills_from_composer(window, cx);
+                                } else if internal_command_query(&new_text).is_some()
+                                    && internal_command_query(&previous_text).is_none()
+                                {
+                                    this.open_internal_commands(window, cx);
                                 }
                             }
                         }
@@ -2161,7 +2256,9 @@ impl PaneView {
             self.config.ergonomics.autosuggestions.max_buffer_bytes,
             self.config.ergonomics.autosuggestions.max_suggestion_bytes,
         );
-        if editor_is_empty {
+        if editor_is_empty
+            || is_internal_command_draft(self.controller.editor_snapshot.text.as_ref())
+        {
             self.path_decorations.clear();
             self.command_decorations.clear();
             self.controller.hide_suggestion();
@@ -2484,9 +2581,22 @@ impl PaneView {
             .git_review_snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.files.get(self.git_review_selected_file))
-            .map(git_review_render_rows)
+            .map(|file| git_review_render_rows(file, self.git_review_layout))
             .unwrap_or_else(|| Arc::from(Vec::<GitReviewRenderRow>::new()));
         self.git_review_diff_scroll = UniformListScrollHandle::new();
+    }
+
+    fn switch_git_review_layout(&mut self, layout: GitReviewLayout, cx: &mut Context<Self>) {
+        if self.git_review_layout != layout {
+            self.git_review_layout = layout;
+            self.rebuild_git_review_rows();
+            cx.notify();
+        }
+    }
+
+    fn toggle_git_review_files(&mut self, cx: &mut Context<Self>) {
+        self.git_review_files_visible = !self.git_review_files_visible;
+        cx.notify();
     }
 
     fn close_git_review(&mut self, cx: &mut Context<Self>) {
@@ -2982,6 +3092,49 @@ impl PaneView {
         cx.notify();
     }
 
+    fn open_internal_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_open_prompt_overlay() {
+            return;
+        }
+        let input = self.composer.read(cx);
+        let draft = input.value().to_string();
+        let cursor = input_cursor_byte(&input);
+        if internal_command_query(&draft).is_none() {
+            return;
+        }
+        let mut picker = PickerState::new(OverlayKind::Commands, draft.clone(), cursor);
+        picker.replace_items(
+            INTERNAL_COMMANDS
+                .into_iter()
+                .map(internal_command_item)
+                .collect(),
+        );
+        picker.set_query(internal_command_query(&draft).unwrap_or_default());
+        self.overlay = Some(OverlayModel {
+            picker,
+            request_generation: self.controller.overlay_generation.saturating_add(1),
+            cwd_filter: false,
+            repository_filter: false,
+            workspace_search_mode: None,
+            workspace_search_root: None,
+            opening_target: false,
+        });
+        self.composer
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    fn refresh_internal_commands(&mut self, draft: &str, cx: &mut Context<Self>) {
+        if let Some(overlay) = self.overlay.as_mut()
+            && overlay.picker.kind == OverlayKind::Commands
+        {
+            overlay
+                .picker
+                .set_query(internal_command_query(draft).unwrap_or_default());
+            cx.notify();
+        }
+    }
+
     fn open_skills_from_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.can_open_prompt_overlay() || self.overlay.is_some() {
             return;
@@ -3079,7 +3232,7 @@ impl PaneView {
                         this.show_skill_notice(notice);
                     }
                     Ok(Err(error)) => {
-                        this.status_message = Some(error.to_string());
+                        this.status_message = Some(brief_status(&error.to_string()));
                         this.mini_app_panel = Some(MiniAppPanelState::Failed {
                             name: "Skills".to_owned(),
                             message: error.to_string(),
@@ -3103,7 +3256,7 @@ impl PaneView {
     }
 
     fn show_skill_notice(&mut self, notice: SkillCommandNotice) {
-        self.status_message = Some(notice.message.clone());
+        self.status_message = Some(brief_status(&notice.message));
         self.mini_app_panel = Some(MiniAppPanelState::Notice {
             title: notice.title,
             message: notice.message,
@@ -3150,7 +3303,7 @@ impl PaneView {
         let arguments = match skill_gui_arguments(&launch.summary, &launch.paths, extra_arguments) {
             Ok(arguments) => arguments,
             Err(message) => {
-                self.status_message = Some(message);
+                self.status_message = Some(brief_status(&message));
                 self.mini_app_panel = Some(MiniAppPanelState::Launch(launch));
                 cx.notify();
                 return;
@@ -3227,7 +3380,7 @@ impl PaneView {
             let _ = this.update_in(cx, |this, _, cx| match result {
                 Ok(Ok(paths)) => this.add_paths_to_skill_gui(&paths, cx),
                 Ok(Err(error)) => {
-                    this.status_message = Some(error);
+                    this.status_message = Some(brief_status(&error));
                     cx.notify();
                 }
                 Err(_) => {
@@ -3288,7 +3441,7 @@ impl PaneView {
                 match result {
                     Ok(Ok(prepared)) => this.run_prepared_skill(prepared, window, cx),
                     Ok(Err(error)) => {
-                        this.status_message = Some(error.to_string());
+                        this.status_message = Some(brief_status(&error.to_string()));
                         this.mini_app_panel = Some(MiniAppPanelState::Failed {
                             name: "Mini-app".to_owned(),
                             message: error.to_string(),
@@ -3395,7 +3548,8 @@ impl PaneView {
                             package_name,
                             message,
                         } => {
-                            this.status_message = Some(message.clone());
+                            this.status_message =
+                                Some(format!("{package_name} failed · see the mini-app panel"));
                             this.mini_app_panel = Some(MiniAppPanelState::Failed {
                                 name: package_name,
                                 message,
@@ -3691,6 +3845,213 @@ impl PaneView {
         }
     }
 
+    fn open_workspace_search_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mut overlay) = self.overlay.take() else {
+            return;
+        };
+        if overlay.picker.kind != OverlayKind::WorkspaceSearch {
+            self.overlay = Some(overlay);
+            return;
+        }
+        let Some(root) = overlay.workspace_search_root.clone() else {
+            self.status_message = Some("Workspace search root is unavailable".to_owned());
+            self.overlay = Some(overlay);
+            cx.notify();
+            return;
+        };
+        let entries = overlay
+            .picker
+            .ranked
+            .iter()
+            .filter_map(|row| match &row.item.payload {
+                OverlayPayload::WorkspaceSearch(found) => Some(found.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if entries.is_empty() {
+            self.overlay = Some(overlay);
+            return;
+        }
+        let selected_index = overlay
+            .picker
+            .selected_index()
+            .unwrap_or(0)
+            .min(entries.len().saturating_sub(1));
+        overlay.picker.loading = false;
+        overlay.opening_target = false;
+        if let Some(token) = self.workspace_search_cancellation.take() {
+            token.cancel();
+        }
+        let query = self.composer.read(cx).value().to_string();
+        self.workspace_search_review = Some(WorkspaceSearchReviewState {
+            return_overlay: overlay,
+            root,
+            query,
+            entries: Arc::from(entries),
+            selected_index,
+            files_visible: true,
+            preview_generation: 0,
+            preview_loading: false,
+            preview: None,
+            preview_error: None,
+            file_scroll: ScrollHandle::new(),
+            content_scroll: ScrollHandle::new(),
+        });
+        self.request_workspace_search_preview(selected_index, window, cx);
+        cx.notify();
+    }
+
+    fn request_workspace_search_preview(
+        &mut self,
+        selected_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(review) = self.workspace_search_review.as_mut() else {
+            return;
+        };
+        if review.entries.is_empty() {
+            return;
+        }
+        review.selected_index = selected_index.min(review.entries.len().saturating_sub(1));
+        review.file_scroll.set_offset(gpui::point(
+            px(0.0),
+            px((review.selected_index as f32 * 62.0).max(0.0)),
+        ));
+        review.preview_generation = review.preview_generation.saturating_add(1);
+        review.preview_loading = true;
+        review.preview = None;
+        review.preview_error = None;
+        review.content_scroll = ScrollHandle::new();
+        let generation = review.preview_generation;
+        let root = review.root.clone();
+        let query = review.query.clone();
+        let selected_path = review.entries[review.selected_index].relative_path.clone();
+        let matches = review
+            .entries
+            .iter()
+            .filter(|entry| entry.relative_path == selected_path)
+            .cloned()
+            .collect::<Vec<_>>();
+        let max_file_bytes =
+            (self.config.workspace_search.max_file_mib as u64).saturating_mul(1024 * 1024);
+        let (sender, receiver) = flume::bounded(1);
+        let spawn = std::thread::Builder::new()
+            .name("nexus-search-preview".to_owned())
+            .spawn(move || {
+                let result = build_workspace_search_preview(
+                    &root,
+                    &selected_path,
+                    &query,
+                    &matches,
+                    3,
+                    max_file_bytes,
+                );
+                let _ = sender.send(result);
+            });
+        if let Err(error) = spawn {
+            review.preview_loading = false;
+            review.preview_error = Some(format!("Could not start search preview: {error}"));
+            cx.notify();
+            return;
+        }
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let result = receiver.recv_async().await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                let Some(review) = this.workspace_search_review.as_mut() else {
+                    return;
+                };
+                if review.preview_generation != generation {
+                    return;
+                }
+                review.preview_loading = false;
+                match result {
+                    Ok(Ok(preview)) => {
+                        if let Some(line) = review
+                            .entries
+                            .get(review.selected_index)
+                            .and_then(|entry| entry.line)
+                        {
+                            let offset = workspace_search_preview_line_offset(&preview, line);
+                            review
+                                .content_scroll
+                                .set_offset(gpui::point(px(0.0), px(offset)));
+                        }
+                        review.preview = Some(Arc::new(preview));
+                    }
+                    Ok(Err(error)) => review.preview_error = Some(error),
+                    Err(_) => {
+                        review.preview_error =
+                            Some("Search preview worker stopped unexpectedly".to_owned())
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self._tasks.push(task);
+    }
+
+    fn close_workspace_search_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mut review) = self.workspace_search_review.take() else {
+            return;
+        };
+        if let Some(selected) = review.entries.get(review.selected_index) {
+            review.return_overlay.picker.selected_id = Some(selected.stable_key());
+        }
+        self.workspace_search_draft = review.query.clone();
+        self.overlay = Some(review.return_overlay);
+        self.composer
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    fn open_workspace_search_review_target(&mut self, cx: &mut Context<Self>) {
+        let Some(review) = self.workspace_search_review.as_ref() else {
+            return;
+        };
+        let Some(found) = review.entries.get(review.selected_index) else {
+            return;
+        };
+        let target = review.root.join(&found.relative_path);
+        let location = TargetLocation {
+            line: found.line,
+            column: found.column,
+        };
+        self.status_message = Some(
+            if target.is_dir() {
+                open_local_target_with_system_checked(&target)
+            } else {
+                open_target_local(&target, location)
+            }
+            .map(|()| format!("Opening {}", found.relative_path.display()))
+            .unwrap_or_else(|error| error),
+        );
+        cx.notify();
+    }
+
+    fn reveal_workspace_search_review_target(&mut self, cx: &mut Context<Self>) {
+        let Some(review) = self.workspace_search_review.as_ref() else {
+            return;
+        };
+        let Some(found) = review.entries.get(review.selected_index) else {
+            return;
+        };
+        let target = review.root.join(&found.relative_path);
+        self.status_message = Some(
+            reveal_local_target(&target)
+                .map(|()| format!("Revealing {}", found.relative_path.display()))
+                .unwrap_or_else(|error| error),
+        );
+        cx.notify();
+    }
+
+    fn toggle_workspace_search_review_files(&mut self, cx: &mut Context<Self>) {
+        if let Some(review) = self.workspace_search_review.as_mut() {
+            review.files_visible = !review.files_visible;
+            cx.notify();
+        }
+    }
+
     fn open_completion(&mut self, _: &OpenCompletion, window: &mut Window, cx: &mut Context<Self>) {
         self.open_completion_with_trigger(CompletionTrigger::Explicit, window, cx);
     }
@@ -3934,6 +4295,7 @@ impl PaneView {
         match kind {
             OverlayKind::History => self.refresh_history(query, window, cx),
             OverlayKind::WorkspaceSearch => self.refresh_workspace_search(query, window, cx),
+            OverlayKind::Commands => self.refresh_internal_commands(&query, cx),
             OverlayKind::Skills => self.refresh_skills(&query, cx),
             OverlayKind::Completion | OverlayKind::Files => {
                 if let Some(overlay) = self.overlay.as_mut() {
@@ -4059,10 +4421,24 @@ impl PaneView {
                 self.dispatch_skill_command(skill_command, window, cx);
                 return;
             }
+            Ok(None)
+                if is_internal_command_draft(&command) && !known_internal_command(&command) =>
+            {
+                let name = command.split_whitespace().next().unwrap_or("/");
+                let message =
+                    format!("Unknown internal command {name}. Type / to see available commands.");
+                self.status_message = Some(message.clone());
+                self.mini_app_panel = Some(MiniAppPanelState::Failed {
+                    name: "Internal command".to_owned(),
+                    message,
+                });
+                cx.notify();
+                return;
+            }
             Ok(None) => {}
             Err(error) => {
                 let message = error.to_string();
-                self.status_message = Some(message.clone());
+                self.status_message = Some(brief_status(&message));
                 self.mini_app_panel = Some(MiniAppPanelState::Failed {
                     name: "Skills".to_owned(),
                     message,
@@ -4303,75 +4679,28 @@ impl PaneView {
             return;
         };
 
-        if let OverlayPayload::WorkspaceSearch(found) = item.payload.clone() {
-            let Some(overlay) = self.overlay.as_mut() else {
-                return;
-            };
-            // Streaming search may still be producing later batches. A materialized,
-            // selected row is already a stable target and must remain activatable.
-            // Cancellation below freezes the current result set while the opener is
-            // verified, so Enter/click never looks inert during a long search.
-            overlay.opening_target = true;
-            if let Some(token) = self.workspace_search_cancellation.take() {
-                token.cancel();
-            }
-            let Some(root) = overlay.workspace_search_root.clone() else {
-                overlay.opening_target = false;
-                self.status_message = Some("Workspace search root is unavailable".to_owned());
-                cx.notify();
-                return;
-            };
-            let target = root.join(&found.relative_path);
-            let relative_path = found.relative_path.clone();
-            self.target_open_generation = self.target_open_generation.saturating_add(1);
-            let generation = self.target_open_generation;
-            let (sender, receiver) = flume::bounded(1);
-            let spawn = std::thread::Builder::new()
-                .name("nexus-open-search-target".to_owned())
-                .spawn(move || {
-                    tracing::info!(path = %target.display(), "opening workspace search target");
-                    let _ = sender.send(open_local_target_with_system_checked(&target));
-                });
-            if let Err(error) = spawn {
-                if let Some(overlay) = self.overlay.as_mut() {
-                    overlay.opening_target = false;
-                }
-                self.status_message = Some(format!("Could not start target opener: {error}"));
-                cx.notify();
-                return;
-            }
-            let task = cx.spawn_in(window, async move |this, cx| {
-                let result = receiver.recv_async().await;
-                let _ = this.update_in(cx, |this, window, cx| {
-                    if generation != this.target_open_generation {
-                        return;
-                    }
-                    match result {
-                        Ok(Ok(())) => {
-                            this.status_message =
-                                Some(format!("Opened {}", relative_path.display()));
-                            this.close_overlay(true, window, cx);
-                            this.update_editor_snapshot(window, cx);
-                        }
-                        Ok(Err(error)) => {
-                            if let Some(overlay) = this.overlay.as_mut() {
-                                overlay.opening_target = false;
-                            }
-                            this.status_message = Some(error);
-                            cx.notify();
-                        }
-                        Err(_) => {
-                            if let Some(overlay) = this.overlay.as_mut() {
-                                overlay.opening_target = false;
-                            }
-                            this.status_message =
-                                Some("Target opener stopped unexpectedly".to_owned());
-                            cx.notify();
-                        }
-                    }
-                });
+        if let OverlayPayload::WorkspaceSearch(_) = item.payload.clone() {
+            self.open_workspace_search_review(window, cx);
+            return;
+        }
+
+        if let OverlayPayload::InternalCommand(command) = item.payload.clone() {
+            self.overlay.take();
+            self.controller.cancel_all();
+            self.programmatic_history_change = true;
+            self.composer.update(cx, |input, cx| {
+                set_input_value(input, command.insertion, window, cx);
             });
-            self._tasks.push(task);
+            self.last_editor_text = command.insertion.to_owned();
+            self.reset_prompt_history_navigation();
+            self.update_editor_snapshot(window, cx);
+            if command.name == "/skill" {
+                self.open_skills_from_composer(window, cx);
+            } else {
+                self.composer
+                    .update(cx, |input, cx| input.focus(window, cx));
+            }
+            self.status_message = Some(format!("Selected internal command {}", command.name));
             cx.notify();
             return;
         }
@@ -4428,7 +4757,9 @@ impl PaneView {
                     })
                     .and_then(|quoted| apply_range(&original, replacement, &quoted))
             }
-            OverlayPayload::WorkspaceSearch(_) | OverlayPayload::Skill(_) => None,
+            OverlayPayload::WorkspaceSearch(_)
+            | OverlayPayload::InternalCommand(_)
+            | OverlayPayload::Skill(_) => None,
         };
         let Some(value) = replacement else {
             self.overlay = Some(overlay);
@@ -4456,9 +4787,12 @@ impl PaneView {
 
     fn active_overlay_query(&self, cx: &Context<Self>) -> String {
         match self.overlay.as_ref().map(|overlay| overlay.picker.kind) {
-            Some(OverlayKind::History | OverlayKind::WorkspaceSearch | OverlayKind::Skills) => {
-                self.composer.read(cx).value().to_string()
-            }
+            Some(
+                OverlayKind::History
+                | OverlayKind::WorkspaceSearch
+                | OverlayKind::Commands
+                | OverlayKind::Skills,
+            ) => self.composer.read(cx).value().to_string(),
             Some(OverlayKind::Completion | OverlayKind::Files) | None => {
                 self.overlay_query.read(cx).value().to_string()
             }
@@ -6240,7 +6574,8 @@ impl PaneView {
                 let cursor = input_cursor_byte(&input);
                 match overlay.picker.kind {
                     OverlayKind::WorkspaceSearch => value.is_empty() || cursor == 0,
-                    OverlayKind::Skills => value == "/" || cursor <= 1,
+                    OverlayKind::Commands => value == "/" || cursor <= 1,
+                    OverlayKind::Skills => value == "/skill " || cursor <= "/skill ".len(),
                     OverlayKind::Completion | OverlayKind::History | OverlayKind::Files => false,
                 }
             });
@@ -6421,7 +6756,8 @@ impl PaneView {
             let cursor = input_cursor_byte(&input);
             match overlay.picker.kind {
                 OverlayKind::WorkspaceSearch => value.is_empty() || cursor == 0,
-                OverlayKind::Skills => value == "/" || cursor <= 1,
+                OverlayKind::Commands => value == "/" || cursor <= 1,
+                OverlayKind::Skills => value == "/skill " || cursor <= "/skill ".len(),
                 OverlayKind::Completion | OverlayKind::History | OverlayKind::Files => false,
             }
         });
@@ -7528,6 +7864,23 @@ impl PaneView {
             .bg(Palette::surface_raised())
             .p_3()
             .child(body)
+            .child(
+                div()
+                    .mt_2()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(Palette::border())
+                    .text_size(px(9.0))
+                    .text_color(Palette::faint())
+                    .child(format!(
+                        "Completion block: {} · Settings → General → Mini-app completion blocks",
+                        if self.config.skills.emit_completion_block {
+                            "On"
+                        } else {
+                            "Off"
+                        }
+                    )),
+            )
     }
 
     fn render_overlay(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -7546,7 +7899,7 @@ impl PaneView {
         let configured_row_limit = self.config.ergonomics.completion.max_visible_rows;
         let (visible_row_limit, row_height) = match overlay.picker.kind {
             OverlayKind::History => (configured_row_limit.clamp(1, 4), 52.0),
-            OverlayKind::WorkspaceSearch | OverlayKind::Skills => {
+            OverlayKind::WorkspaceSearch | OverlayKind::Commands | OverlayKind::Skills => {
                 (configured_row_limit.clamp(1, 6), 48.0)
             }
             OverlayKind::Completion | OverlayKind::Files => {
@@ -7578,6 +7931,7 @@ impl PaneView {
                 Some(WorkspaceSearchMode::Path) => "Quick open",
                 _ => "Workspace search",
             },
+            OverlayKind::Commands => "Internal commands",
             OverlayKind::Skills => "Installed skills and mini-apps",
         };
         let delete_confirmation_active = self
@@ -7594,7 +7948,11 @@ impl PaneView {
         } else {
             match selected_position {
                 Some(position) if overlay.picker.kind == OverlayKind::WorkspaceSearch => format!(
-                    "{position}/{} · Enter opens target · navigation wraps",
+                    "{position}/{} · Enter opens search review · navigation wraps",
+                    overlay.picker.ranked.len()
+                ),
+                Some(position) if overlay.picker.kind == OverlayKind::Commands => format!(
+                    "{position}/{} · Enter inserts command · Esc closes",
                     overlay.picker.ranked.len()
                 ),
                 Some(position) if overlay.picker.kind == OverlayKind::Skills => format!(
@@ -7657,7 +8015,10 @@ impl PaneView {
                                     on_off(overlay.repository_filter)
                                 ),
                                 OverlayKind::WorkspaceSearch => {
-                                    "Live local search · Enter opens · Esc or empty Backspace restores shell draft".to_owned()
+                                    "Live local search · Enter opens review · Esc or empty Backspace restores shell draft".to_owned()
+                                }
+                                OverlayKind::Commands => {
+                                    "Internal commands never go to the shell · Enter inserts the selected command".to_owned()
                                 }
                                 OverlayKind::Skills => {
                                     "Type after /skill to filter · Esc closes · GUI accepts files and folders".to_owned()
@@ -7671,7 +8032,10 @@ impl PaneView {
             .when(
                 !matches!(
                     overlay.picker.kind,
-                    OverlayKind::History | OverlayKind::WorkspaceSearch | OverlayKind::Skills
+                    OverlayKind::History
+                        | OverlayKind::WorkspaceSearch
+                        | OverlayKind::Commands
+                        | OverlayKind::Skills
                 ),
                 |this| {
 
@@ -7812,11 +8176,383 @@ impl PaneView {
             )
     }
 
+    fn render_workspace_search_review(
+        &self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let Some(review) = self.workspace_search_review.as_ref() else {
+            return div().id("empty-workspace-search-review").into_any_element();
+        };
+        let entries = review.entries.clone();
+        let selected_index = review.selected_index;
+        let files_visible = review.files_visible;
+        let file_scroll = &review.file_scroll;
+        let content_scroll = &review.content_scroll;
+        let preview_loading = review.preview_loading;
+        let preview_error = review.preview_error.clone();
+        let preview = review.preview.clone();
+        let selected_is_directory = preview.as_ref().is_some_and(|preview| preview.is_directory);
+        let query = review.query.clone();
+        let root_label = review.root.display().to_string();
+        let selected = entries.get(selected_index).cloned();
+        let selected_label = selected
+            .as_ref()
+            .map(|entry| entry.relative_path.display().to_string())
+            .unwrap_or_else(|| "Search result".to_owned());
+
+        let preview_body: AnyElement = if preview_loading {
+            div()
+                .flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .text_size(px(11.0))
+                .text_color(Palette::muted())
+                .child(Spinner::new())
+                .child("Loading search context…")
+                .into_any_element()
+        } else if let Some(error) = preview_error {
+            div()
+                .flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .p_8()
+                .text_size(px(11.0))
+                .text_color(Palette::danger())
+                .child(error)
+                .into_any_element()
+        } else if let Some(preview) = preview {
+            render_workspace_search_preview(
+                preview.as_ref(),
+                content_scroll,
+                self.config
+                    .terminal
+                    .resolved_font_family()
+                    .to_owned()
+                    .into(),
+            )
+            .into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.0))
+                .text_color(Palette::muted())
+                .child("Select a result")
+                .into_any_element()
+        };
+
+        div()
+            .id("workspace-search-review-overlay")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .key_context("NexusWorkspaceSearchReview")
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if is_escape_key(&event.keystroke.key) {
+                    cx.stop_propagation();
+                    this.close_workspace_search_review(window, cx);
+                } else if is_up_key(&event.keystroke.key) {
+                    let next = this
+                        .workspace_search_review
+                        .as_ref()
+                        .map(|review| review.selected_index.saturating_sub(1));
+                    if let Some(next) = next {
+                        cx.stop_propagation();
+                        this.request_workspace_search_preview(next, window, cx);
+                    }
+                } else if is_down_key(&event.keystroke.key) {
+                    let next = this.workspace_search_review.as_ref().map(|review| {
+                        review
+                            .selected_index
+                            .saturating_add(1)
+                            .min(review.entries.len().saturating_sub(1))
+                    });
+                    if let Some(next) = next {
+                        cx.stop_propagation();
+                        this.request_workspace_search_preview(next, window, cx);
+                    }
+                } else if is_enter_key(&event.keystroke.key) {
+                    cx.stop_propagation();
+                    this.open_workspace_search_review_target(cx);
+                }
+            }))
+            .flex()
+            .flex_col()
+            .bg(Palette::background())
+            .border_1()
+            .border_color(Palette::border())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .h(px(54.0))
+                    .flex_shrink_0()
+                    .px_4()
+                    .border_b_1()
+                    .border_color(Palette::border())
+                    .bg(Palette::surface_muted())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .text_color(Palette::foreground())
+                                    .child(format!("Search Review · {query}")),
+                            )
+                            .child(
+                                div()
+                                    .max_w(px(620.0))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(9.5))
+                                    .text_color(Palette::faint())
+                                    .child(root_label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(Palette::muted())
+                                    .child(format!("{} results", entries.len())),
+                            )
+                            .child(action_button(
+                                "workspace-search-review-close",
+                                "Esc · Back to results",
+                                cx.listener(|this, _, window, cx| {
+                                    this.close_workspace_search_review(window, cx);
+                                }),
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .when(files_visible, |this| {
+                        this.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .w(px(286.0))
+                                .min_w(px(230.0))
+                                .max_w(px(340.0))
+                                .h_full()
+                                .min_h_0()
+                                .flex_shrink_0()
+                                .border_r_1()
+                                .border_color(Palette::border())
+                                .bg(Palette::surface_muted())
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .h(px(36.0))
+                                        .flex_shrink_0()
+                                        .px_3()
+                                        .border_b_1()
+                                        .border_color(Palette::border())
+                                        .text_size(px(10.0))
+                                        .text_color(Palette::muted())
+                                        .child("Search results")
+                                        .child(action_button(
+                                            "workspace-search-review-hide-files",
+                                            "Hide ◀",
+                                            cx.listener(|this, _, _, cx| {
+                                                this.toggle_workspace_search_review_files(cx);
+                                            }),
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .id("workspace-search-review-file-list")
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .overflow_y_scroll()
+                                        .track_scroll(file_scroll)
+                                        .p_2()
+                                        .gap_1()
+                                        .children(entries.iter().cloned().enumerate().map(
+                                            |(index, entry)| {
+                                                let selected = index == selected_index;
+                                                let line_label = entry.line.map_or_else(
+                                                    || "name/path match".to_owned(),
+                                                    |line| format!("line {line}"),
+                                                );
+                                                div()
+                                                    .id(("workspace-search-review-result", index))
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_1()
+                                                    .rounded_md()
+                                                    .px_2()
+                                                    .py_2()
+                                                    .cursor_pointer()
+                                                    .border_1()
+                                                    .border_color(if selected {
+                                                        Palette::accent()
+                                                    } else {
+                                                        Palette::border()
+                                                    })
+                                                    .bg(if selected {
+                                                        Palette::surface_raised()
+                                                    } else {
+                                                        Palette::surface_muted()
+                                                    })
+                                                    .hover(|this| {
+                                                        this.bg(Palette::surface_raised())
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .overflow_hidden()
+                                                            .whitespace_nowrap()
+                                                            .text_ellipsis()
+                                                            .text_size(px(10.5))
+                                                            .text_color(Palette::foreground())
+                                                            .child(
+                                                                entry
+                                                                    .relative_path
+                                                                    .display()
+                                                                    .to_string(),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap_2()
+                                                            .text_size(px(9.0))
+                                                            .text_color(Palette::faint())
+                                                            .child(line_label)
+                                                            .child(
+                                                                div()
+                                                                    .min_w_0()
+                                                                    .overflow_hidden()
+                                                                    .whitespace_nowrap()
+                                                                    .text_ellipsis()
+                                                                    .child(entry.preview),
+                                                            ),
+                                                    )
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.request_workspace_search_preview(
+                                                                index, window, cx,
+                                                            );
+                                                        },
+                                                    ))
+                                            },
+                                        )),
+                                ),
+                        )
+                    })
+                    .when(!files_visible, |this| {
+                        this.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .w(px(40.0))
+                                .h_full()
+                                .flex_shrink_0()
+                                .border_r_1()
+                                .border_color(Palette::border())
+                                .bg(Palette::surface_muted())
+                                .pt_2()
+                                .child(action_button(
+                                    "workspace-search-review-show-files",
+                                    "▶",
+                                    cx.listener(|this, _, _, cx| {
+                                        this.toggle_workspace_search_review_files(cx);
+                                    }),
+                                )),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .h(px(42.0))
+                                    .flex_shrink_0()
+                                    .px_3()
+                                    .border_b_1()
+                                    .border_color(Palette::border())
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_size(px(11.0))
+                                            .text_color(Palette::foreground())
+                                            .child(selected_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(action_button(
+                                                "workspace-search-review-open-file",
+                                                if selected_is_directory {
+                                                    "Open folder"
+                                                } else {
+                                                    "Open file"
+                                                },
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.open_workspace_search_review_target(cx);
+                                                }),
+                                            ))
+                                            .child(action_button(
+                                                "workspace-search-review-reveal-file",
+                                                "Reveal folder",
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.reveal_workspace_search_review_target(cx);
+                                                }),
+                                            )),
+                                    ),
+                            )
+                            .child(preview_body),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn render_git_review(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let snapshot = self.git_review_snapshot.clone();
         let loading = self.git_review_loading;
         let error = self.git_review_error.clone();
         let mode = self.git_review_mode;
+        let layout = self.git_review_layout;
+        let files_visible = self.git_review_files_visible;
         let selected_index = self.git_review_selected_file;
         let font_family: SharedString = self
             .config
@@ -7901,36 +8637,47 @@ impl PaneView {
                 Some(snapshot_for_rows) => {
                     let rows = diff_rows.clone();
                     let row_font = font_family.clone();
-                    uniform_list(
-                        "git-review-virtual-diff",
-                        rows.len(),
-                        move |visible_range, _, _| {
-                            let Some(file) = snapshot_for_rows.files.get(selected_index) else {
-                                return Vec::new();
-                            };
-                            visible_range
-                                .map(|index| {
-                                    render_git_review_row(
-                                        file,
-                                        rows[index].clone(),
-                                        index,
-                                        row_font.clone(),
-                                    )
-                                    .into_any_element()
-                                })
-                                .collect::<Vec<_>>()
-                        },
-                    )
-                    .track_scroll(self.git_review_diff_scroll.clone())
-                    .flex_1()
-                    .h_full()
-                    .min_h_0()
-                    .w_full()
-                    // UniformList is the scroll owner. Applying overflow:hidden to the
-                    // list itself prevents GPUI from routing wheel/trackpad deltas to its
-                    // virtual scroll state. Clipping remains on the surrounding detail pane.
-                    .bg(Palette::background())
-                    .into_any_element()
+                    let minimum_width = if layout == GitReviewLayout::Split {
+                        1100.0
+                    } else {
+                        900.0
+                    };
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_x_scrollbar()
+                        .bg(Palette::background())
+                        .child(
+                            uniform_list(
+                                "git-review-virtual-diff",
+                                rows.len(),
+                                move |visible_range, _, _| {
+                                    let Some(file) = snapshot_for_rows.files.get(selected_index)
+                                    else {
+                                        return Vec::new();
+                                    };
+                                    visible_range
+                                        .map(|index| {
+                                            render_git_review_row(
+                                                file,
+                                                rows[index].clone(),
+                                                index,
+                                                row_font.clone(),
+                                            )
+                                            .into_any_element()
+                                        })
+                                        .collect::<Vec<_>>()
+                                },
+                            )
+                            .track_scroll(self.git_review_diff_scroll.clone())
+                            .flex_1()
+                            .h_full()
+                            .min_h_0()
+                            .min_w(px(minimum_width))
+                            .bg(Palette::background()),
+                        )
+                        .into_any_element()
                 }
                 None => div().into_any_element(),
             },
@@ -8126,6 +8873,20 @@ impl PaneView {
                             )
                         }),
                     )
+                    .child(div().w(px(1.0)).h(px(22.0)).mx_1().bg(Palette::border()))
+                    .children(
+                        [GitReviewLayout::Unified, GitReviewLayout::Split]
+                            .into_iter()
+                            .map(|candidate| {
+                                git_review_layout_button(
+                                    candidate,
+                                    candidate == layout,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.switch_git_review_layout(candidate, cx);
+                                    }),
+                                )
+                            }),
+                    )
                     .when_some(warning, |this, warning| {
                         this.child(
                             div()
@@ -8185,78 +8946,137 @@ impl PaneView {
                         )
                     })
                     .when(!files.is_empty(), |this| {
-                        this.child(
-                            div()
-                                .id("git-review-file-list")
-                                .flex()
-                                .flex_col()
-                                .w(px(260.0))
-                                .min_w(px(220.0))
-                                .max_w(px(300.0))
-                                .h_full()
-                                .min_h_0()
-                                .overflow_y_scroll()
-                                .track_scroll(&self.git_review_file_scroll)
-                                .border_r_1()
-                                .border_color(Palette::border())
-                                .bg(Palette::surface_muted())
-                                .p_2()
-                                .gap_1()
-                                .children(files.iter().cloned().enumerate().map(
-                                    |(index, file)| {
-                                        let selected = index == selected_index;
-                                        let status = file.status;
+                        this.when(files_visible, |this| {
+                            this.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .w(px(260.0))
+                                    .min_w(px(220.0))
+                                    .max_w(px(300.0))
+                                    .h_full()
+                                    .min_h_0()
+                                    .border_r_1()
+                                    .border_color(Palette::border())
+                                    .bg(Palette::surface_muted())
+                                    .child(
                                         div()
-                                            .id(("git-review-file", index))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .h(px(36.0))
+                                            .flex_shrink_0()
+                                            .px_3()
+                                            .border_b_1()
+                                            .border_color(Palette::border())
+                                            .text_size(px(10.0))
+                                            .text_color(Palette::muted())
+                                            .child(format!("Files ({})", files.len()))
+                                            .child(action_button(
+                                                "git-review-hide-files",
+                                                "Hide ◀",
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.toggle_git_review_files(cx);
+                                                }),
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("git-review-file-list")
                                             .flex()
                                             .flex_col()
+                                            .flex_1()
+                                            .min_h_0()
+                                            .overflow_y_scroll()
+                                            .track_scroll(&self.git_review_file_scroll)
+                                            .p_2()
                                             .gap_1()
-                                            .rounded_md()
-                                            .px_2()
-                                            .py_2()
-                                            .cursor_pointer()
-                                            .border_1()
-                                            .border_color(if selected {
-                                                Palette::accent()
-                                            } else {
-                                                Palette::border()
-                                            })
-                                            .bg(if selected {
-                                                Palette::surface_raised()
-                                            } else {
-                                                Palette::surface_muted()
-                                            })
-                                            .hover(|this| this.bg(Palette::surface_raised()))
-                                            .child(
-                                                div()
-                                                    .overflow_hidden()
-                                                    .whitespace_nowrap()
-                                                    .text_ellipsis()
-                                                    .text_size(px(10.5))
-                                                    .text_color(Palette::foreground())
-                                                    .child(file.path),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .text_size(px(9.0))
-                                                    .text_color(git_file_status_color(status))
-                                                    .child(status.label())
-                                                    .child(format!(
-                                                        "+{}  -{}",
-                                                        file.additions, file.deletions
-                                                    )),
-                                            )
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.git_review_selected_file = index;
-                                                this.rebuild_git_review_rows();
-                                                cx.notify();
-                                            }))
-                                    },
-                                )),
-                        )
+                                            .children(files.iter().cloned().enumerate().map(
+                                                |(index, file)| {
+                                                    let selected = index == selected_index;
+                                                    let status = file.status;
+                                                    div()
+                                                        .id(("git-review-file", index))
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap_1()
+                                                        .rounded_md()
+                                                        .px_2()
+                                                        .py_2()
+                                                        .cursor_pointer()
+                                                        .border_1()
+                                                        .border_color(if selected {
+                                                            Palette::accent()
+                                                        } else {
+                                                            Palette::border()
+                                                        })
+                                                        .bg(if selected {
+                                                            Palette::surface_raised()
+                                                        } else {
+                                                            Palette::surface_muted()
+                                                        })
+                                                        .hover(|this| {
+                                                            this.bg(Palette::surface_raised())
+                                                        })
+                                                        .child(
+                                                            div()
+                                                                .overflow_hidden()
+                                                                .whitespace_nowrap()
+                                                                .text_ellipsis()
+                                                                .text_size(px(10.5))
+                                                                .text_color(Palette::foreground())
+                                                                .child(file.path),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .text_size(px(9.0))
+                                                                .text_color(git_file_status_color(
+                                                                    status,
+                                                                ))
+                                                                .child(status.label())
+                                                                .child(format!(
+                                                                    "+{}  -{}",
+                                                                    file.additions, file.deletions
+                                                                )),
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.git_review_selected_file =
+                                                                    index;
+                                                                this.rebuild_git_review_rows();
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                },
+                                            )),
+                                    ),
+                            )
+                        })
+                        .when(!files_visible, |this| {
+                            this.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .w(px(40.0))
+                                    .h_full()
+                                    .flex_shrink_0()
+                                    .border_r_1()
+                                    .border_color(Palette::border())
+                                    .bg(Palette::surface_muted())
+                                    .pt_2()
+                                    .child(action_button(
+                                        "git-review-show-files",
+                                        "▶",
+                                        cx.listener(|this, _, _, cx| {
+                                            this.toggle_git_review_files(cx);
+                                        }),
+                                    )),
+                            )
+                        })
                         .child(file_detail)
                     }),
             )
@@ -8269,8 +9089,10 @@ impl Render for PaneView {
         let inline_capture_visible = matches!(mode, InteractionMode::InlinePassthrough)
             && (self.inline_capture_expanded
                 || matches!(&self.snapshot.pane_kind, PaneKind::Ssh { .. }));
-        // Git Review is a full-pane surface. Do not build the occluded terminal/timeline tree
-        // while it is open; otherwise unrelated workspace repaints still pay for both views.
+        let review_surface_open = self.git_review_open || self.workspace_search_review.is_some();
+        // Git Review is a full-pane surface; Search Review follows the same review-surface rule.
+        // Do not build the occluded terminal/timeline tree while
+        // either one is open; unrelated workspace repaints should not pay for both views.
         div()
             .relative()
             .flex()
@@ -8285,36 +9107,219 @@ impl Render for PaneView {
             .font_family(self.config.terminal.resolved_font_family().to_owned())
             .text_color(Palette::foreground())
             .when(
-                !self.git_review_open
+                !review_surface_open
                     && matches!(mode, InteractionMode::ClassicTerminalFallback)
                     && self.force_classic,
                 |this| this.child(self.render_forced_classic_capture(cx)),
             )
             .when(
-                !self.git_review_open
+                !review_surface_open
                     && ((matches!(mode, InteractionMode::ClassicTerminalFallback)
                         && !self.force_classic)
                         || matches!(mode, InteractionMode::AlternateScreenCapture)),
                 |this| this.child(self.render_capture(cx)),
             )
-            .when(!self.git_review_open && inline_capture_visible, |this| {
+            .when(!review_surface_open && inline_capture_visible, |this| {
                 this.child(self.render_inline_capture(window, cx))
             })
             .when(
-                !self.git_review_open
+                !review_surface_open
                     && (matches!(mode, InteractionMode::NativePrompt)
                         || (matches!(mode, InteractionMode::InlinePassthrough)
                             && !inline_capture_visible)),
                 |this| this.child(self.render_timeline(window, cx)),
             )
             .when(
-                !self.git_review_open && self.clipboard_confirmation.is_some(),
+                !review_surface_open && self.clipboard_confirmation.is_some(),
                 |this| this.child(self.render_clipboard_confirmation(cx)),
             )
             .when(self.git_review_open, |this| {
                 this.child(self.render_git_review(window, cx))
             })
+            .when(self.workspace_search_review.is_some(), |this| {
+                this.child(self.render_workspace_search_review(window, cx))
+            })
     }
+}
+
+fn render_workspace_search_preview(
+    preview: &WorkspaceSearchPreview,
+    content_scroll: &ScrollHandle,
+    font_family: SharedString,
+) -> impl IntoElement {
+    let relative_path = preview.relative_path.display().to_string();
+    let empty_message = if preview.is_directory {
+        format!("{relative_path} is a directory matched by name/path.")
+    } else if preview.matched_by_path {
+        format!("{relative_path} matched by name/path. Open the file to inspect its contents.")
+    } else {
+        "No readable content hunks were produced for this result.".to_owned()
+    };
+
+    div()
+        .flex()
+        .flex_1()
+        .min_h_0()
+        .overflow_x_scrollbar()
+        .bg(Palette::background())
+        .child(
+            div()
+                .id("workspace-search-preview-content")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .min_w(px(900.0))
+                .overflow_y_scroll()
+                .track_scroll(content_scroll)
+                .when_some(preview.warning.clone(), |this, warning| {
+                    this.child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .border_b_1()
+                            .border_color(Palette::warning())
+                            .bg(rgba_opacity_local(Palette::warning(), 0.08))
+                            .text_size(px(10.0))
+                            .text_color(Palette::warning())
+                            .child(warning),
+                    )
+                })
+                .when(preview.hunks.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .items_center()
+                            .justify_center()
+                            .p_8()
+                            .text_size(px(11.0))
+                            .text_color(Palette::muted())
+                            .child(empty_message),
+                    )
+                })
+                .children(preview.hunks.iter().enumerate().map(|(hunk_index, hunk)| {
+                    div()
+                        .id(("workspace-search-preview-hunk", hunk_index))
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .h(px(24.0))
+                                .px_3()
+                                .border_y_1()
+                                .border_color(Palette::border())
+                                .bg(Palette::surface_muted())
+                                .font_family(font_family.clone())
+                                .text_size(px(10.0))
+                                .text_color(Palette::accent())
+                                .child(format!(
+                                    "@@ lines {}–{} @@",
+                                    hunk.start_line, hunk.end_line
+                                )),
+                        )
+                        .children(hunk.lines.iter().enumerate().map(|(line_index, line)| {
+                            let matched = !line.match_ranges.is_empty();
+                            div()
+                                .id(SharedString::from(format!(
+                                    "workspace-search-preview-line-{hunk_index}-{line_index}"
+                                )))
+                                .flex()
+                                .items_center()
+                                .h(px(GIT_DIFF_ROW_HEIGHT))
+                                .min_h(px(GIT_DIFF_ROW_HEIGHT))
+                                .max_h(px(GIT_DIFF_ROW_HEIGHT))
+                                .bg(if matched {
+                                    rgba_opacity_local(Palette::accent(), 0.10)
+                                } else {
+                                    Palette::background()
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_end()
+                                        .w(px(66.0))
+                                        .h_full()
+                                        .flex_shrink_0()
+                                        .pr_2()
+                                        .border_r_1()
+                                        .border_color(Palette::border())
+                                        .font_family(font_family.clone())
+                                        .text_size(px(9.5))
+                                        .text_color(Palette::faint())
+                                        .child(line.line_number.to_string()),
+                                )
+                                .child(render_workspace_search_line_text(line, font_family.clone()))
+                        }))
+                })),
+        )
+}
+
+fn render_workspace_search_line_text(
+    line: &WorkspaceSearchPreviewLine,
+    font_family: SharedString,
+) -> AnyElement {
+    let mut cursor = 0usize;
+    let mut segments = Vec::<AnyElement>::new();
+    let mut ranges = line.match_ranges.clone();
+    ranges.sort_by_key(|range| (range.start, range.end));
+    for range in ranges {
+        if range.start < cursor
+            || range.start > range.end
+            || range.end > line.text.len()
+            || !line.text.is_char_boundary(range.start)
+            || !line.text.is_char_boundary(range.end)
+        {
+            continue;
+        }
+        if cursor < range.start {
+            segments.push(
+                div()
+                    .whitespace_nowrap()
+                    .child(line.text[cursor..range.start].to_owned())
+                    .into_any_element(),
+            );
+        }
+        segments.push(
+            div()
+                .whitespace_nowrap()
+                .bg(rgba_opacity_local(Palette::accent(), 0.30))
+                .text_color(Palette::foreground())
+                .child(line.text[range.start..range.end].to_owned())
+                .into_any_element(),
+        );
+        cursor = range.end;
+    }
+    if cursor < line.text.len() {
+        segments.push(
+            div()
+                .whitespace_nowrap()
+                .child(line.text[cursor..].to_owned())
+                .into_any_element(),
+        );
+    }
+    if segments.is_empty() {
+        segments.push(
+            div()
+                .whitespace_nowrap()
+                .child(line.text.clone())
+                .into_any_element(),
+        );
+    }
+    div()
+        .flex()
+        .items_center()
+        .h_full()
+        .pl_2()
+        .font_family(font_family)
+        .text_size(px(10.5))
+        .text_color(Palette::foreground())
+        .whitespace_nowrap()
+        .children(segments)
+        .into_any_element()
 }
 
 fn git_review_mode_button(
@@ -8353,6 +9358,42 @@ fn git_review_mode_button(
         .on_click(listener)
 }
 
+fn git_review_layout_button(
+    layout: GitReviewLayout,
+    active: bool,
+    listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(SharedString::from(format!(
+            "git-review-layout-{}",
+            layout.label()
+        )))
+        .rounded_md()
+        .px_3()
+        .py_1()
+        .cursor_pointer()
+        .border_1()
+        .border_color(if active {
+            Palette::accent()
+        } else {
+            Palette::border()
+        })
+        .bg(if active {
+            Palette::accent_soft()
+        } else {
+            Palette::surface_muted()
+        })
+        .text_size(px(10.0))
+        .text_color(if active {
+            Palette::foreground()
+        } else {
+            Palette::muted()
+        })
+        .hover(|this| this.bg(Palette::surface_raised()))
+        .child(layout.label())
+        .on_click(listener)
+}
+
 fn git_file_status_color(status: GitFileStatus) -> gpui::Rgba {
     match status {
         GitFileStatus::Added | GitFileStatus::Untracked => Palette::success(),
@@ -8363,30 +9404,80 @@ fn git_file_status_color(status: GitFileStatus) -> gpui::Rgba {
     }
 }
 
-fn git_review_render_rows(file: &GitFileDiff) -> Arc<[GitReviewRenderRow]> {
-    let total_lines = file
-        .hunks
-        .iter()
-        .map(|hunk| hunk.lines.len())
-        .sum::<usize>();
-    let mut rows =
-        Vec::with_capacity(total_lines.min(MAX_VIRTUALIZED_GIT_DIFF_ROWS) + file.hunks.len());
+fn git_review_render_rows(
+    file: &GitFileDiff,
+    layout: GitReviewLayout,
+) -> Arc<[GitReviewRenderRow]> {
+    let mut rows = Vec::new();
     let mut shown_lines = 0usize;
+    let mut total_lines = 0usize;
 
     for (hunk_index, hunk) in file.hunks.iter().enumerate() {
-        if shown_lines >= MAX_VIRTUALIZED_GIT_DIFF_ROWS {
-            break;
-        }
         rows.push(GitReviewRenderRow::HunkHeader(Arc::from(
             hunk.header.as_str(),
         )));
-        let remaining = MAX_VIRTUALIZED_GIT_DIFF_ROWS.saturating_sub(shown_lines);
-        for line_index in 0..hunk.lines.len().min(remaining) {
-            rows.push(GitReviewRenderRow::Line {
-                hunk_index,
-                line_index,
-            });
-            shown_lines = shown_lines.saturating_add(1);
+        match layout {
+            GitReviewLayout::Unified => {
+                total_lines = total_lines.saturating_add(hunk.lines.len());
+                for line_index in 0..hunk.lines.len() {
+                    if shown_lines >= MAX_VIRTUALIZED_GIT_DIFF_ROWS {
+                        break;
+                    }
+                    rows.push(GitReviewRenderRow::Line {
+                        hunk_index,
+                        line_index,
+                    });
+                    shown_lines = shown_lines.saturating_add(1);
+                }
+            }
+            GitReviewLayout::Split => {
+                let mut line_index = 0usize;
+                while line_index < hunk.lines.len() {
+                    let line = &hunk.lines[line_index];
+                    if matches!(line.kind, DiffLineKind::Context | DiffLineKind::Meta) {
+                        total_lines = total_lines.saturating_add(1);
+                        if shown_lines < MAX_VIRTUALIZED_GIT_DIFF_ROWS {
+                            rows.push(GitReviewRenderRow::SplitLine {
+                                hunk_index,
+                                left_line_index: Some(line_index),
+                                right_line_index: Some(line_index),
+                            });
+                            shown_lines = shown_lines.saturating_add(1);
+                        }
+                        line_index = line_index.saturating_add(1);
+                        continue;
+                    }
+
+                    let block_start = line_index;
+                    while line_index < hunk.lines.len()
+                        && matches!(
+                            hunk.lines[line_index].kind,
+                            DiffLineKind::Addition | DiffLineKind::Removal
+                        )
+                    {
+                        line_index = line_index.saturating_add(1);
+                    }
+                    let removals = (block_start..line_index)
+                        .filter(|index| hunk.lines[*index].kind == DiffLineKind::Removal)
+                        .collect::<Vec<_>>();
+                    let additions = (block_start..line_index)
+                        .filter(|index| hunk.lines[*index].kind == DiffLineKind::Addition)
+                        .collect::<Vec<_>>();
+                    let visual_rows = removals.len().max(additions.len());
+                    total_lines = total_lines.saturating_add(visual_rows);
+                    for offset in 0..visual_rows {
+                        if shown_lines >= MAX_VIRTUALIZED_GIT_DIFF_ROWS {
+                            continue;
+                        }
+                        rows.push(GitReviewRenderRow::SplitLine {
+                            hunk_index,
+                            left_line_index: removals.get(offset).copied(),
+                            right_line_index: additions.get(offset).copied(),
+                        });
+                        shown_lines = shown_lines.saturating_add(1);
+                    }
+                }
+            }
         }
     }
 
@@ -8444,6 +9535,18 @@ fn render_git_review_row(
                     .bg(Palette::surface_muted())
                     .into_any_element()
             }),
+        GitReviewRenderRow::SplitLine {
+            hunk_index,
+            left_line_index,
+            right_line_index,
+        } => {
+            let hunk = file.hunks.get(hunk_index);
+            let left = left_line_index
+                .and_then(|line_index| hunk.and_then(|hunk| hunk.lines.get(line_index)));
+            let right = right_line_index
+                .and_then(|line_index| hunk.and_then(|hunk| hunk.lines.get(line_index)));
+            render_git_split_line(left, right, index, font_family).into_any_element()
+        }
         GitReviewRenderRow::TruncationNotice { shown, total } => div()
             .id(("git-review-truncation-row", index))
             .flex()
@@ -8462,6 +9565,164 @@ fn render_git_review_row(
             .child(format!("Showing {shown} of {total} diff lines"))
             .into_any_element(),
     }
+}
+
+fn render_git_split_line(
+    left: Option<&DiffLine>,
+    right: Option<&DiffLine>,
+    index: usize,
+    font_family: SharedString,
+) -> impl IntoElement {
+    div()
+        .id(("git-review-split-line", index))
+        .flex()
+        .w_full()
+        .min_w(px(1100.0))
+        .h(px(GIT_DIFF_ROW_HEIGHT))
+        .min_h(px(GIT_DIFF_ROW_HEIGHT))
+        .max_h(px(GIT_DIFF_ROW_HEIGHT))
+        .font_family(font_family.clone())
+        .text_size(px(10.5))
+        .child(render_git_split_cell(left, true, font_family.clone()))
+        .child(render_git_split_cell(right, false, font_family))
+}
+
+fn render_git_split_cell(
+    line: Option<&DiffLine>,
+    left: bool,
+    font_family: SharedString,
+) -> AnyElement {
+    let Some(line) = line else {
+        return div()
+            .flex()
+            .flex_1()
+            .h_full()
+            .border_r_1()
+            .border_color(Palette::border())
+            .bg(Palette::surface_muted())
+            .into_any_element();
+    };
+    let (prefix, background, foreground, line_number) = match line.kind {
+        DiffLineKind::Removal => (
+            "−",
+            rgba_opacity_local(Palette::danger(), 0.12),
+            Palette::danger(),
+            line.old_line,
+        ),
+        DiffLineKind::Addition => (
+            "+",
+            rgba_opacity_local(Palette::success(), 0.12),
+            Palette::success(),
+            line.new_line,
+        ),
+        DiffLineKind::Context => (
+            " ",
+            Palette::background(),
+            Palette::muted(),
+            if left { line.old_line } else { line.new_line },
+        ),
+        DiffLineKind::Meta => (
+            "·",
+            Palette::surface_muted(),
+            Palette::faint(),
+            if left { line.old_line } else { line.new_line },
+        ),
+    };
+    let mut cursor = 0usize;
+    let mut text_segments = Vec::<AnyElement>::new();
+    for span in &line.changed_spans {
+        if span.start < cursor
+            || span.start > span.end
+            || span.end > line.text.len()
+            || !line.text.is_char_boundary(span.start)
+            || !line.text.is_char_boundary(span.end)
+        {
+            continue;
+        }
+        if cursor < span.start {
+            text_segments.push(
+                div()
+                    .whitespace_nowrap()
+                    .text_color(foreground)
+                    .child(line.text[cursor..span.start].to_owned())
+                    .into_any_element(),
+            );
+        }
+        text_segments.push(
+            div()
+                .whitespace_nowrap()
+                .rounded_sm()
+                .bg(rgba_opacity_local(foreground, 0.25))
+                .text_color(Palette::foreground())
+                .child(line.text[span.start..span.end].to_owned())
+                .into_any_element(),
+        );
+        cursor = span.end;
+    }
+    if cursor < line.text.len() {
+        text_segments.push(
+            div()
+                .whitespace_nowrap()
+                .text_color(foreground)
+                .child(line.text[cursor..].to_owned())
+                .into_any_element(),
+        );
+    }
+    if text_segments.is_empty() {
+        text_segments.push(
+            div()
+                .whitespace_nowrap()
+                .text_color(foreground)
+                .child(line.text.clone())
+                .into_any_element(),
+        );
+    }
+    div()
+        .flex()
+        .flex_1()
+        .h_full()
+        .min_w(px(550.0))
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .border_r_1()
+        .border_color(Palette::border())
+        .bg(background)
+        .font_family(font_family)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .w(px(54.0))
+                .h_full()
+                .flex_shrink_0()
+                .pr_2()
+                .bg(rgba_opacity_local(background, 0.88))
+                .text_color(Palette::faint())
+                .child(line_number.map_or_else(String::new, |value| value.to_string())),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(22.0))
+                .h_full()
+                .flex_shrink_0()
+                .text_color(foreground)
+                .child(prefix),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .h_full()
+                .min_w_0()
+                .whitespace_nowrap()
+                .text_color(foreground)
+                .children(text_segments),
+        )
+        .into_any_element()
 }
 
 fn render_git_diff_line(
@@ -9037,6 +10298,246 @@ fn validate_gui_path_argument(
             path.display()
         ))
     }
+}
+
+fn build_workspace_search_preview(
+    root: &Path,
+    relative_path: &Path,
+    query: &str,
+    matches: &[WorkspaceSearchMatch],
+    context_lines: u32,
+    max_file_bytes: u64,
+) -> Result<WorkspaceSearchPreview, String> {
+    let canonical_root = fs::canonicalize(root)
+        .map_err(|error| format!("Could not resolve search root {}: {error}", root.display()))?;
+    let candidate = canonical_root.join(relative_path);
+    let canonical_target = fs::canonicalize(&candidate).map_err(|error| {
+        format!(
+            "Could not resolve search result {}: {error}",
+            relative_path.display()
+        )
+    })?;
+    if !canonical_target.starts_with(&canonical_root) {
+        return Err(format!(
+            "Search result resolves outside the workspace: {}",
+            relative_path.display()
+        ));
+    }
+    let metadata = fs::metadata(&canonical_target).map_err(|error| {
+        format!(
+            "Could not inspect search result {}: {error}",
+            relative_path.display()
+        )
+    })?;
+    if metadata.is_dir() {
+        return Ok(WorkspaceSearchPreview {
+            relative_path: relative_path.to_path_buf(),
+            is_directory: true,
+            matched_by_path: true,
+            hunks: Vec::new(),
+            warning: None,
+        });
+    }
+    if !metadata.is_file() {
+        return Err(format!(
+            "Search result is not a regular file: {}",
+            relative_path.display()
+        ));
+    }
+    let matched_by_path = matches.iter().all(|entry| entry.line.is_none());
+    if matched_by_path {
+        return Ok(WorkspaceSearchPreview {
+            relative_path: relative_path.to_path_buf(),
+            is_directory: false,
+            matched_by_path: true,
+            hunks: Vec::new(),
+            warning: None,
+        });
+    }
+    if metadata.len() > max_file_bytes {
+        return Ok(WorkspaceSearchPreview {
+            relative_path: relative_path.to_path_buf(),
+            is_directory: false,
+            matched_by_path: false,
+            hunks: Vec::new(),
+            warning: Some(format!(
+                "Preview skipped because the file is {} bytes; the configured limit is {} bytes.",
+                metadata.len(),
+                max_file_bytes
+            )),
+        });
+    }
+    let bytes = fs::read(&canonical_target).map_err(|error| {
+        format!(
+            "Could not read search result {}: {error}",
+            relative_path.display()
+        )
+    })?;
+    if bytes.iter().take(8 * 1024).any(|byte| *byte == 0) {
+        return Ok(WorkspaceSearchPreview {
+            relative_path: relative_path.to_path_buf(),
+            is_directory: false,
+            matched_by_path: false,
+            hunks: Vec::new(),
+            warning: Some("Binary content is not rendered in Search Review.".to_owned()),
+        });
+    }
+    let text = String::from_utf8(bytes).map_err(|_| {
+        format!(
+            "Search result is not valid UTF-8 and cannot be previewed: {}",
+            relative_path.display()
+        )
+    })?;
+    let source_lines = text.lines().collect::<Vec<_>>();
+    let mut matched_lines = matches
+        .iter()
+        .filter_map(|entry| entry.line)
+        .filter(|line| *line > 0 && (*line as usize) <= source_lines.len())
+        .collect::<Vec<_>>();
+    matched_lines.sort_unstable();
+    matched_lines.dedup();
+    let no_valid_content_lines = matched_lines.is_empty();
+    if no_valid_content_lines {
+        return Ok(WorkspaceSearchPreview {
+            relative_path: relative_path.to_path_buf(),
+            is_directory: false,
+            matched_by_path: true,
+            hunks: Vec::new(),
+            warning: None,
+        });
+    }
+
+    let last_line = source_lines.len().min(u32::MAX as usize) as u32;
+    let mut ranges = matched_lines
+        .iter()
+        .map(|line| {
+            (
+                line.saturating_sub(context_lines).max(1),
+                line.saturating_add(context_lines).min(last_line),
+            )
+        })
+        .collect::<Vec<_>>();
+    ranges.sort_unstable();
+    let mut merged_ranges = Vec::<(u32, u32)>::new();
+    for (start, end) in ranges {
+        if let Some((_, previous_end)) = merged_ranges.last_mut()
+            && start <= previous_end.saturating_add(1)
+        {
+            *previous_end = (*previous_end).max(end);
+        } else {
+            merged_ranges.push((start, end));
+        }
+    }
+
+    let mut hunks = Vec::with_capacity(merged_ranges.len());
+    for (start_line, end_line) in merged_ranges {
+        let mut lines = Vec::with_capacity((end_line - start_line + 1) as usize);
+        for line_number in start_line..=end_line {
+            let line_text = source_lines[(line_number - 1) as usize].to_owned();
+            let mut match_ranges = matches
+                .iter()
+                .filter(|entry| entry.line == Some(line_number))
+                .filter_map(|entry| {
+                    let start = entry.match_start?;
+                    let end = entry.match_end?;
+                    (start <= end
+                        && end <= line_text.len()
+                        && line_text.is_char_boundary(start)
+                        && line_text.is_char_boundary(end))
+                    .then_some(ByteRange::new(start, end))
+                })
+                .collect::<Vec<_>>();
+            if match_ranges.is_empty() && !query.is_empty() {
+                match_ranges.extend(
+                    line_text
+                        .match_indices(query)
+                        .map(|(start, found)| ByteRange::new(start, start + found.len())),
+                );
+            }
+            match_ranges.sort_by_key(|range| (range.start, range.end));
+            match_ranges.dedup_by_key(|range| (range.start, range.end));
+            lines.push(WorkspaceSearchPreviewLine {
+                line_number,
+                text: line_text,
+                match_ranges,
+            });
+        }
+        hunks.push(WorkspaceSearchPreviewHunk {
+            start_line,
+            end_line,
+            lines,
+        });
+    }
+
+    Ok(WorkspaceSearchPreview {
+        relative_path: relative_path.to_path_buf(),
+        is_directory: false,
+        matched_by_path: false,
+        hunks,
+        warning: None,
+    })
+}
+
+fn workspace_search_preview_line_offset(preview: &WorkspaceSearchPreview, target_line: u32) -> f32 {
+    let mut offset = 0.0_f32;
+    for hunk in &preview.hunks {
+        offset += 24.0;
+        for line in &hunk.lines {
+            if line.line_number == target_line {
+                return offset.max(0.0);
+            }
+            offset += GIT_DIFF_ROW_HEIGHT;
+        }
+    }
+    0.0
+}
+
+fn brief_status(message: &str) -> String {
+    let first_line = message.lines().next().unwrap_or_default().trim();
+    if first_line.chars().count() <= 96 {
+        return first_line.to_owned();
+    }
+    let prefix = first_line.chars().take(93).collect::<String>();
+    format!("{prefix}…")
+}
+
+fn internal_command_item(command: InternalCommandSummary) -> OverlayItem {
+    OverlayItem {
+        id: command.name.to_owned(),
+        primary: command.name.to_owned(),
+        secondary: command.description.to_owned(),
+        badge: "internal".to_owned(),
+        badge_tone: OverlayBadgeTone::Neutral,
+        payload: OverlayPayload::InternalCommand(command),
+    }
+}
+
+fn internal_command_query(draft: &str) -> Option<String> {
+    if !draft.starts_with('/') || draft.chars().any(char::is_whitespace) || draft[1..].contains('/')
+    {
+        return None;
+    }
+    Some(draft.trim_start_matches('/').to_owned())
+}
+
+fn is_internal_command_draft(draft: &str) -> bool {
+    let token = draft.split_whitespace().next().unwrap_or_default();
+    token.starts_with('/')
+        && !token[1..].contains('/')
+        && token[1..]
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '-')
+}
+
+fn known_internal_command(draft: &str) -> bool {
+    let token = draft.split_whitespace().next().unwrap_or_default();
+    INTERNAL_COMMANDS
+        .iter()
+        .any(|command| command.name == token)
+        || matches!(
+            token,
+            "/skills" | "/skill-dev" | "/skill-dev-init" | "/skill-dev-hash"
+        )
 }
 
 fn skill_item(summary: SkillSummary) -> OverlayItem {
@@ -10482,15 +11983,17 @@ fn on_off(value: bool) -> &'static str {
 mod tests {
     use super::{
         COMPOSER_CHROME_HEIGHT, COMPOSER_MAX_ROWS, COMPOSER_MIN_EDITOR_HEIGHT,
-        ComposerVerticalRoute, SessionBootstrapPhase, TimelineSelection, TimelineTranscript,
-        TranscriptBlock, TranscriptLine, TranscriptLineKind, WARP_RUNNING_BLOCK_MIN_HEIGHT,
-        bootstrap_phase_for_snapshot, byte_offset_for_terminal_column,
+        ComposerVerticalRoute, GitReviewLayout, GitReviewRenderRow, SessionBootstrapPhase,
+        TimelineSelection, TimelineTranscript, TranscriptBlock, TranscriptLine, TranscriptLineKind,
+        WARP_RUNNING_BLOCK_MIN_HEIGHT, bootstrap_phase_for_snapshot, brief_status,
+        build_workspace_search_preview, byte_offset_for_terminal_column,
         byte_range_to_input_positions, command_display_name, composer_metrics,
         composer_vertical_route, explicit_editor_rows, floor_char_boundary,
         foreground_keystroke_bytes, foreground_paste_bytes, git_context_summary,
         git_review_render_rows, history_display_command, history_draft_command,
-        inline_suggestion_is_safe, ipv4_segments, is_backspace_key, is_down_key, is_enter_key,
-        is_escape_key, is_right_key, is_tab_key, is_up_key, normalize_foreground_paste,
+        inline_suggestion_is_safe, internal_command_query, ipv4_segments, is_backspace_key,
+        is_down_key, is_enter_key, is_escape_key, is_internal_command_draft, is_right_key,
+        is_tab_key, is_up_key, known_internal_command, normalize_foreground_paste,
         remove_inserted_newline_before_cursor, running_command_status,
         selected_timeline_block_ids_for, skill_gui_arguments, snapshot_has_meaningful_activity,
         stabilized_bootstrap_phase, timeline_selection_range_for, transcript_line_selection_range,
@@ -10505,7 +12008,9 @@ mod tests {
     use nexus_git_review::{DiffHunk, DiffLine, DiffLineKind, GitFileDiff, GitFileStatus};
     use nexus_intelligence::{GitContext, GitOperation};
     use nexus_skills::{MiniAppUi, PackageKind, SkillArgument, SkillArgumentType, SkillSummary};
-    use std::{path::PathBuf, sync::Arc};
+    use nexus_workspace_search::{SearchResultSource, WorkspaceSearchMatch};
+    use std::{fs, path::PathBuf, sync::Arc};
+    use uuid::Uuid;
 
     fn test_skill_summary(arguments: Vec<SkillArgument>) -> SkillSummary {
         let minimum_argument_count = arguments
@@ -11038,7 +12543,7 @@ mod tests {
             }],
         };
 
-        let rows = git_review_render_rows(&file);
+        let rows = git_review_render_rows(&file, GitReviewLayout::Unified);
         assert_eq!(rows.len(), 3);
         assert!(matches!(&rows[0], super::GitReviewRenderRow::HunkHeader(_)));
         assert!(matches!(
@@ -11055,6 +12560,82 @@ mod tests {
                 line_index: 1
             }
         ));
+
+        let split_rows = git_review_render_rows(&file, GitReviewLayout::Split);
+        assert_eq!(split_rows.len(), 2);
+        assert!(matches!(&split_rows[0], GitReviewRenderRow::HunkHeader(_)));
+        assert!(matches!(
+            &split_rows[1],
+            GitReviewRenderRow::SplitLine {
+                hunk_index: 0,
+                left_line_index: Some(0),
+                right_line_index: Some(1),
+            }
+        ));
+    }
+
+    #[test]
+    fn internal_commands_are_distinct_from_filesystem_paths() {
+        assert_eq!(internal_command_query("/"), Some(String::new()));
+        assert_eq!(internal_command_query("/ski"), Some("ski".to_owned()));
+        assert_eq!(internal_command_query("/skill "), None);
+        assert!(is_internal_command_draft("/skill example"));
+        assert!(known_internal_command("/skill example"));
+        assert!(!is_internal_command_draft("/usr/bin/env"));
+    }
+
+    #[test]
+    fn brief_status_keeps_multiline_errors_out_of_prompt_chrome() {
+        let status = brief_status(
+            "host-call budget exceeded while rendering inventory\nfull diagnostic belongs in panel",
+        );
+        assert_eq!(
+            status,
+            "host-call budget exceeded while rendering inventory"
+        );
+        assert!(!status.contains('\n'));
+    }
+
+    #[test]
+    fn workspace_search_preview_merges_three_line_context_and_highlights_match() {
+        let root = std::env::temp_dir().join(format!("nexus-search-preview-{}", Uuid::new_v4()));
+        fs::create_dir_all(root.join("src")).expect("create search preview fixture");
+        let path = root.join("src/lib.rs");
+        fs::write(
+            &path,
+            "one\ntwo\nthree\nfour needle\nfive\nsix\nseven\neight\n",
+        )
+        .expect("write search preview fixture");
+        let found = WorkspaceSearchMatch {
+            id: Uuid::new_v4(),
+            relative_path: PathBuf::from("src/lib.rs"),
+            line: Some(4),
+            column: Some(6),
+            preview: "four needle".to_owned(),
+            match_start: Some(5),
+            match_end: Some(11),
+            source: SearchResultSource::Ripgrep,
+        };
+
+        let preview = build_workspace_search_preview(
+            &root,
+            PathBuf::from("src/lib.rs").as_path(),
+            "needle",
+            &[found],
+            3,
+            1024 * 1024,
+        )
+        .expect("build search preview");
+        assert_eq!(preview.hunks.len(), 1);
+        assert_eq!(preview.hunks[0].start_line, 1);
+        assert_eq!(preview.hunks[0].end_line, 7);
+        let matched = preview.hunks[0]
+            .lines
+            .iter()
+            .find(|line| line.line_number == 4)
+            .expect("matched line");
+        assert_eq!(matched.match_ranges, vec![ByteRange::new(5, 11)]);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

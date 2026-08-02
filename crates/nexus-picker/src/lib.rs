@@ -22,6 +22,7 @@ pub enum OverlayKind {
     History,
     Files,
     WorkspaceSearch,
+    Commands,
     Skills,
 }
 

@@ -1,3 +1,12 @@
+## 0.3.36 — internal commands, split Git review and search review (2026-08-02)
+
+- Added a dedicated internal-command picker: typing `/` opens the bounded command list, `/skill` is inserted through picker acceptance, and internal commands bypass shell executable validation while remaining subject to their own parser and runtime checks.
+- Corrected the Workspace Inventory budget model so bounded `print` output consumes the output-byte budget rather than privileged Host API call budget; full failures stay in the mini-app panel and prompt chrome receives only compact state.
+- Made mini-app completion blocks discoverable in General settings and in the active mini-app panel, while retaining the bounded synthetic block implementation behind the existing configuration flag.
+- Added Unified/Split Git Review layout switching, paired deletion/addition rows, changed-span emphasis, no-wrap horizontal scrolling and collapsible file navigation.
+- Added a full-pane Search Review opened from Workspace Search/Quick Open without losing result ordering or selection. It preserves the picker model for return, renders three-line-context hunks with line numbers and blue match emphasis, supports keyboard navigation, and provides Open/Reveal actions.
+- Reused the same review-surface geometry, file-sidebar behavior, action controls and bounded no-wrap content strategy across Git and Search while keeping their domain data models separate.
+
 ## 0.3.34 — indexed skill resolution and local package-manager scaffold (2026-08-02)
 
 - Fixed all direct `compile2.md` regressions: restored `OverlayKind::Skills`, applied GPUI scroll tracking before the scrollbar wrapper, and removed obsolete compatibility aliases that produced dead-code warnings.

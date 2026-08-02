@@ -662,7 +662,9 @@ fn install_safe_environment(lua: &Lua, state: &Arc<RuntimeState>) -> mlua::Resul
     globals.set(
         "print",
         lua.create_function(move |_, values: Variadic<Value>| {
-            print_state.host_call().map_err(mlua::Error::external)?;
+            // `print` is bounded by the output byte budget, not by privileged Host API calls.
+            // Counting every output line made ordinary inventory/report scripts exhaust a
+            // security budget intended for filesystem/process/network transitions.
             let line = values
                 .iter()
                 .map(lua_value_to_string)
@@ -1769,6 +1771,52 @@ ui = true
             vec!["first".to_owned(), "second".to_owned()]
         );
         assert!(result.stdout.iter().any(|line| line == "2"));
+    }
+
+    #[test]
+    fn ordinary_print_output_does_not_consume_privileged_host_call_budget() {
+        let root = tempfile::tempdir().expect("root");
+        let source = "for index = 1, 40 do print('entry', index) end";
+        fs::write(root.path().join("main.lua"), source).expect("entrypoint");
+        let hash = hex_lower(&Sha256::digest(source.as_bytes()));
+        fs::write(
+            root.path().join("skill.toml"),
+            format!(
+                r#"schema_version = 1
+id = "print-budget"
+name = "Print Budget"
+version = "0.1.0"
+description = "Exercises bounded stdout"
+entrypoint = "main.lua"
+
+[integrity]
+entrypoint_sha256 = "{hash}"
+
+[capabilities]
+context_read = false
+ui = false
+
+[permissions]
+fs_scope = "cwd_recursive"
+max_level = "read"
+
+[limits]
+max_host_calls = 1
+"#
+            ),
+        )
+        .expect("manifest");
+        let package = Arc::new(SkillPackage::load(root.path()).expect("package"));
+        let result = execute(
+            package,
+            BTreeMap::new(),
+            root.path().to_path_buf(),
+            Vec::new(),
+            Vec::new(),
+            allow_all_broker(),
+        )
+        .expect("print output should use the output budget");
+        assert_eq!(result.stdout.len(), 40);
     }
 
     #[test]

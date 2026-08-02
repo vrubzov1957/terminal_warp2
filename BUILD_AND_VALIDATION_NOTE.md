@@ -185,3 +185,9 @@ The 2026-08-01 pass continues from the iteration-30 result archive. It makes Wor
 Private submission now keeps semantic command text intact while prefixing only the PTY payload; the bundled Bash and zsh integrations enable the corresponding ignore-leading-space history policy. Startup labels are reduced to Connecting/Warming phases and structured timing events were added around profile resolution, PTY spawn, worker readiness, UI attachment, first snapshot and shell-integration timeout. Native fullscreen still uses GPUI/AppKit and retains the explicit exit control; menu-bar/titlebar reveal must be verified on macOS because the packaging environment has no AppKit runtime and the pinned GPUI API has no supported presentation-options control.
 
 Details are in `docs/ITERATION_31_SEARCH_PRIVACY_SIDEBAR_STARTUP_2026-08-01.md`. Dependency-free acceptance is provided by `scripts/validate-iteration-31.py`. Cargo, rustfmt, Clippy, Rust tests and live GPUI/OpenSSH/SFTP behavior remain mandatory target-Mac release gates.
+
+## Iteration 36 internal commands, split Git Review and Search Review
+
+The 2026-08-02 pass introduces application-owned slash-command discovery, corrects Mini-App print-budget accounting, exposes the completion-block preference, adds deterministic side-by-side Git diff rendering and opens Workspace Search/Quick Open results in a state-preserving review surface. Details and target-macOS acceptance steps are in `docs/ITERATION_36_INTERNAL_COMMANDS_GIT_SPLIT_SEARCH_REVIEW_2026-08-02.md`.
+
+Dependency-free validation is available through `scripts/validate-iteration-36.py` and the existing static contracts. The packaging environment still lacks Cargo, rustc, rustfmt, Clippy and a macOS GPUI/AppKit runtime; native build, test, formatting and interactive checks remain mandatory release gates.

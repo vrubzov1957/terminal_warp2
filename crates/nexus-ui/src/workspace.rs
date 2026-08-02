@@ -5873,15 +5873,15 @@ impl WorkspaceView {
                     }),
                 ))
                 .child(toggle_row(
-                    "Add mini-app results to blocks",
-                    "Keep the mini-app panel and also append a completed synthetic block to the active terminal timeline.",
+                    "Mini-app completion blocks",
+                    "After /skill finishes, keep its panel and also append stdout, logs, warnings, and headings as a completed block in the active terminal timeline.",
                     self.config.skills.emit_completion_block,
                     "general-skill-result-block-toggle",
                     cx.listener(|this, _, window, cx| {
                         this.config.skills.emit_completion_block =
                             !this.config.skills.emit_completion_block;
                         this.settings_notice = Some(
-                            "Mini-app completion block preference saved; new and reopened tabs use the updated value."
+                            "Mini-app completion block preference saved and applied to open terminal tabs."
                                 .to_owned(),
                         );
                         this.save_config(window, cx);
