@@ -129,7 +129,7 @@ def main() -> int:
         "crates/nexus-ui/src/pane.rs",
         "OverlayKind::Skills",
         ".overflow_y_scrollbar()",
-        '"Skills and mini-apps"',
+        '"Installed skills and mini-apps"',
         'value == "/" || cursor <= 1',
         '"Allow once"',
         '"Deny"',

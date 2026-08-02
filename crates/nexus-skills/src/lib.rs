@@ -24,7 +24,8 @@ pub use development::{
 };
 pub use manifest::{
     BinaryAccess, BinaryRequirement, CommandDeclaration, FsScope, MiniAppCapabilities,
-    MiniAppLimits, MiniAppPermissions, PackageKind, PermissionLevel, ProbeCommand, SkillManifest,
+    MiniAppLimits, MiniAppPermissions, MiniAppUi, PackageKind, PermissionLevel, ProbeCommand,
+    SkillArgument, SkillArgumentType, SkillManifest,
 };
 pub use package::{
     PackageDiagnostic, PackageDiagnosticLevel, PackageLoadMode, SkillPackage, SkillSummary,

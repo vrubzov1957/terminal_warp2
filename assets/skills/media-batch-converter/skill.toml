@@ -5,12 +5,26 @@ name = "Media Batch Converter"
 version = "0.2.0"
 description = "Converts video and image files into a _processed directory using manifest-declared tools."
 entrypoint = "main.lua"
-trigger = "/media-convert"
+trigger = "media-batch-converter"
 min_api_version = "1.0"
 tested_on_host = "0.3.0"
 
+[[args]]
+name = "inputs"
+type = "path"
+description = "One or more media files or directories."
+required = false
+multiple = true
+
+[ui]
+enabled = true
+title = "Media Batch Converter"
+accepts_files = true
+accepts_directories = true
+allow_multiple = true
+
 [integrity]
-entrypoint_sha256 = "a4aece03f4dbbd2f4404b56bd2ec7d3a4d3c71333cd77f34f5723f487d376dc9"
+entrypoint_sha256 = "a5743f37cdc27e51e9493e823c8eddfeba855b118e59daa46b5a09536e8954fe"
 
 [capabilities]
 context_read = true

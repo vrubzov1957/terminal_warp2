@@ -1,9 +1,10 @@
 local api = host or nexus
 local context = api.context.current()
-local entries = api.files.list(".")
+local target = (arg and arg[1]) or "."
+local entries = api.files.list(target)
 
 api.ui.heading("Workspace Inventory")
-api.ui.markdown("Active directory: `" .. context.cwd .. "`")
+api.ui.markdown("Target: `" .. target .. "` · active directory: `" .. context.cwd .. "`")
 
 local shown = math.min(#entries, 100)
 for index = 1, shown do

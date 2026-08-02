@@ -140,6 +140,8 @@ enabled = true
 catalog_url = ""
 # catalog_cache_dir = "/Users/me/Library/Application Support/Nexus Terminal/skills/catalog"
 additional_roots = []
+# Also append completed mini-app output to the terminal block timeline.
+emit_completion_block = false
 
 [ssh]
 enabled = true

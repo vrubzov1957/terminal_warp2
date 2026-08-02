@@ -125,8 +125,10 @@ This is a trusted-local, in-process runtime. It limits Luau APIs, files, child-p
 The canonical launcher is:
 
 ```text
-/skill <name-or-directory>
+/skill <name-or-directory> [arguments...]
 ```
+
+Typing `/skill ` opens the installed-package picker. Each row shows the package name, kind, description and positional argument bounds. Enter inserts the selected name into the composer without executing it; the `GUI` action opens the host-rendered launch form. Escape closes the picker and restores the composer draft.
 
 Resolution is deterministic:
 
@@ -164,6 +166,36 @@ Package-management scaffold:
 ```
 
 Local-directory installation, uninstall, local-mirror update, local-artifact upgrade, and tap registration work in the MVP. HTTP/GitHub fetch and remote artifact download are intentionally deferred; the commands emit structured logs and continue using the existing local mirror.
+
+
+## Positional arguments and host GUI
+
+Declare arguments in the order received by the Lua global `arg` table and `host.context.arguments()`:
+
+```toml
+[[args]]
+name = "inputs"
+type = "path"
+description = "Files or directories to process."
+required = false
+multiple = true
+
+[ui]
+enabled = true
+title = "My Mini-App"
+accepts_files = true
+accepts_directories = true
+allow_multiple = true
+```
+
+Supported argument types are `string`, `path`, `file`, `directory`, `integer`, and `boolean`. A variadic argument must be last. Packages without `[[args]]` retain an untyped variadic surface. Packages without an enabled UI still use the standard host path-list launcher with native file/folder selection, drag-and-drop, scrolling and an explicit Run button.
+
+The setting below optionally materializes completed mini-app output as a normal bounded terminal block:
+
+```toml
+[skills]
+emit_completion_block = false
+```
 
 ## Catalog configuration
 

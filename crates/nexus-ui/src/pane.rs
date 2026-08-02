@@ -6,8 +6,8 @@ use crate::{
 };
 use alacritty_terminal::term::TermMode;
 use gpui::{
-    AnyElement, ClipboardItem, Context, Edges, Entity, EntityInputHandler, FocusHandle,
-    IntoElement, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent,
+    AnyElement, ClipboardItem, Context, Edges, Entity, EntityInputHandler, ExternalPaths,
+    FocusHandle, IntoElement, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, Pixels, Point, Render, ScrollHandle, SharedString, Task, TextRun, Timer,
     UniformListScrollHandle, Window, div, font, prelude::*, px, uniform_list,
 };
@@ -28,8 +28,8 @@ use nexus_context::ActiveContextSnapshot;
 use nexus_domain::{
     AppConfig, BlockId, BlockRecord, BlockStatus, ByteRange, ClipboardRequest, CommandSource,
     HistoryEntryId, InteractionMode, Osc52Policy, PaneKind, ProjectionSnapshot, RequestId,
-    RunningCommandPresentation, SessionId, SessionStatus, ShellFamily, StyledLine, TabLineageId,
-    TerminalDimensions, TerminalModes,
+    RunningCommandPresentation, SessionId, SessionStatus, ShellFamily, StyledLine, StyledRun,
+    TabLineageId, TerminalDimensions, TerminalModes, TextStyle,
 };
 use nexus_ergonomics::{
     CommandDecoration, CommandValidityState, CompletionBatch, CompletionCandidate,
@@ -57,9 +57,9 @@ use nexus_session::{
     SessionCommand, SessionEvent, SessionHandle, SessionIo, SessionManager, ShellProfile,
 };
 use nexus_skills::{
-    FileAccessKind, MiniAppRunResult, MiniAppRuntimeEvent, PermissionPrompt, PermissionRequestKind,
-    PreparedSkillAction, SkillCommandNotice, SkillCommandOutcome, SkillNoticeLevel, SkillSummary,
-    parse_skill_cli,
+    FileAccessKind, MiniAppRunResult, MiniAppRuntimeEvent, PackageKind, PermissionPrompt,
+    PermissionRequestKind, PreparedSkillAction, SkillArgumentType, SkillCommandNotice,
+    SkillCommandOutcome, SkillNoticeLevel, SkillSummary, parse_skill_cli,
 };
 use nexus_workspace_search::{
     SearchCompletionState as WorkspaceSearchCompletionState, WorkspaceSearchMatch,
@@ -137,7 +137,14 @@ struct OverlayModel {
 }
 
 #[derive(Clone, Debug)]
+struct MiniAppLaunchState {
+    summary: SkillSummary,
+    paths: Vec<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
 enum MiniAppPanelState {
+    Launch(MiniAppLaunchState),
     Preparing {
         id: String,
         name: String,
@@ -368,6 +375,8 @@ pub struct PaneView {
     workspace_search_draft: String,
     workspace_search_cancellation: Option<CancellationToken>,
     mini_app_panel: Option<MiniAppPanelState>,
+    mini_app_launch_args: Entity<InputState>,
+    mini_app_blocks: Vec<BlockRecord>,
     target_open_generation: u64,
     last_git_cwd: Option<PathBuf>,
     last_git_refresh_at: Option<Instant>,
@@ -635,6 +644,11 @@ impl PaneView {
                 .placeholder("Search in block")
                 .clean_on_escape()
         });
+        let mini_app_launch_args = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Additional arguments (quotes supported)")
+                .clean_on_escape()
+        });
         let initial_session = SessionId::new();
         let workspace_bootstrap = workspace_context
             .as_ref()
@@ -689,6 +703,8 @@ impl PaneView {
             workspace_search_draft: String::new(),
             workspace_search_cancellation: None,
             mini_app_panel: None,
+            mini_app_launch_args: mini_app_launch_args.clone(),
+            mini_app_blocks: Vec::new(),
             target_open_generation: 0,
             last_git_cwd: None,
             last_git_refresh_at: None,
@@ -919,17 +935,18 @@ impl PaneView {
                                 this.refresh_workspace_search(new_text, window, cx);
                             }
                             Some(OverlayKind::Skills) => {
-                                if new_text.chars().any(char::is_whitespace) {
-                                    // Once `/skill …` becomes a full internal command, the
-                                    // picker must yield Enter back to command dispatch instead
-                                    // of running whichever row happened to be selected.
+                                if new_text == "/skill" {
                                     this.close_overlay(false, window, cx);
-                                } else {
+                                } else if new_text.starts_with("/skill ") {
                                     this.refresh_skills(&new_text, cx);
+                                } else {
+                                    this.close_overlay(false, window, cx);
                                 }
                             }
                             _ => {
-                                if previous_text.is_empty() && new_text == "/" {
+                                if new_text.starts_with("/skill ")
+                                    && !previous_text.starts_with("/skill ")
+                                {
                                     this.open_skills_from_composer(window, cx);
                                 }
                             }
@@ -1116,12 +1133,19 @@ impl PaneView {
                             .last()
                             .map(|block| (block.id, block.output.len()));
                         let mut snapshot = snapshot;
-                        if !this.restored_blocks.is_empty() {
+                        if !this.restored_blocks.is_empty() || !this.mini_app_blocks.is_empty() {
                             let mut blocks = Vec::with_capacity(
-                                this.restored_blocks.len().saturating_add(snapshot.blocks.len()),
+                                this
+                                    .restored_blocks
+                                    .len()
+                                    .saturating_add(snapshot.blocks.len())
+                                    .saturating_add(this.mini_app_blocks.len()),
                             );
                             blocks.extend(this.restored_blocks.iter().cloned());
                             blocks.extend(snapshot.blocks);
+                            blocks.extend(this.mini_app_blocks.iter().cloned());
+                            blocks.sort_by(|left, right| left.created_at.cmp(&right.created_at));
+                            blocks.dedup_by_key(|block| block.id);
                             snapshot.blocks = blocks;
                         }
                         let meaningful_background_activity =
@@ -2963,13 +2987,14 @@ impl PaneView {
             return;
         }
         let draft = self.composer.read(cx).value().to_string();
-        if !draft.starts_with('/') || draft.chars().any(char::is_whitespace) {
+        if !draft.starts_with("/skill ") {
             return;
         }
         let cwd = self.effective_cwd().to_path_buf();
         self.services.skills.refresh_for_workspace(Some(&cwd));
         let request_generation = self.controller.overlay_generation.saturating_add(1);
-        let mut picker = PickerState::new(OverlayKind::Skills, String::new(), 0);
+        let cursor = input_cursor_byte(&self.composer.read(cx));
+        let mut picker = PickerState::new(OverlayKind::Skills, draft.clone(), cursor);
         picker.replace_items(
             self.services
                 .skills
@@ -3041,10 +3066,10 @@ impl PaneView {
                     Ok(Ok(SkillCommandOutcome::Browse)) => {
                         this.mini_app_panel = None;
                         this.composer.update(cx, |input, cx| {
-                            set_input_value(input, "/", window, cx);
+                            set_input_value(input, "/skill ", window, cx);
                             input.focus(window, cx);
                         });
-                        this.last_editor_text = "/".to_owned();
+                        this.last_editor_text = "/skill ".to_owned();
                         this.open_skills_from_composer(window, cx);
                     }
                     Ok(Ok(SkillCommandOutcome::Prepared(prepared))) => {
@@ -3086,9 +3111,148 @@ impl PaneView {
         });
     }
 
-    fn prepare_skill(
+    fn open_skill_gui(
         &mut self,
         summary: SkillSummary,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.overlay.take();
+        self.controller.cancel_all();
+        self.mini_app_launch_args.update(cx, |input, cx| {
+            set_input_value(input, "", window, cx);
+        });
+        self.mini_app_panel = Some(MiniAppPanelState::Launch(MiniAppLaunchState {
+            summary,
+            paths: Vec::new(),
+        }));
+        cx.notify();
+    }
+
+    fn run_skill_gui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(MiniAppPanelState::Launch(launch)) = self.mini_app_panel.take() else {
+            return;
+        };
+        let extra = self.mini_app_launch_args.read(cx).value().to_string();
+        let parsed = parse_skill_cli(&format!("/skill {} {extra}", launch.summary.id));
+        let extra_arguments = match parsed {
+            Ok(Some(nexus_skills::SkillCliCommand::Run { arguments, .. })) => arguments,
+            Ok(_) => Vec::new(),
+            Err(error) => {
+                self.mini_app_panel = Some(MiniAppPanelState::Failed {
+                    name: launch.summary.name,
+                    message: error.to_string(),
+                });
+                cx.notify();
+                return;
+            }
+        };
+        let arguments = match skill_gui_arguments(&launch.summary, &launch.paths, extra_arguments) {
+            Ok(arguments) => arguments,
+            Err(message) => {
+                self.status_message = Some(message);
+                self.mini_app_panel = Some(MiniAppPanelState::Launch(launch));
+                cx.notify();
+                return;
+            }
+        };
+        if arguments.len() < launch.summary.minimum_argument_count {
+            self.status_message = Some(format!(
+                "{} requires at least {} arguments",
+                launch.summary.name, launch.summary.minimum_argument_count
+            ));
+            self.mini_app_panel = Some(MiniAppPanelState::Launch(launch));
+            cx.notify();
+            return;
+        }
+        self.prepare_skill_with_arguments(launch.summary, arguments, window, cx);
+    }
+
+    fn add_paths_to_skill_gui(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        let mut rejected = 0usize;
+        {
+            let Some(MiniAppPanelState::Launch(launch)) = self.mini_app_panel.as_mut() else {
+                return;
+            };
+            for path in paths {
+                let accepted = if path.is_dir() {
+                    launch.summary.ui.accepts_directories
+                } else if path.is_file() {
+                    launch.summary.ui.accepts_files
+                } else {
+                    false
+                };
+                if !accepted {
+                    rejected = rejected.saturating_add(1);
+                    continue;
+                }
+                if !launch.paths.iter().any(|existing| existing == path) {
+                    if !launch.summary.ui.allow_multiple {
+                        launch.paths.clear();
+                    }
+                    launch.paths.push(path.clone());
+                    if !launch.summary.ui.allow_multiple {
+                        break;
+                    }
+                }
+            }
+        }
+        if rejected > 0 {
+            self.status_message = Some(format!(
+                "Ignored {rejected} path(s) that are not accepted by this mini-app form"
+            ));
+        }
+        cx.notify();
+    }
+
+    fn pick_skill_gui_paths(
+        &mut self,
+        directories: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (sender, receiver) = flume::bounded(1);
+        let spawn = std::thread::Builder::new()
+            .name("host-skill-file-picker".to_owned())
+            .spawn(move || {
+                let _ = sender.send(choose_local_skill_paths(directories));
+            });
+        if let Err(error) = spawn {
+            self.status_message = Some(format!("Could not open file picker: {error}"));
+            cx.notify();
+            return;
+        }
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let result = receiver.recv_async().await;
+            let _ = this.update_in(cx, |this, _, cx| match result {
+                Ok(Ok(paths)) => this.add_paths_to_skill_gui(&paths, cx),
+                Ok(Err(error)) => {
+                    this.status_message = Some(error);
+                    cx.notify();
+                }
+                Err(_) => {
+                    this.status_message = Some("File picker stopped unexpectedly".to_owned());
+                    cx.notify();
+                }
+            });
+        });
+        self._tasks.push(task);
+    }
+
+    fn remove_skill_gui_path(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(MiniAppPanelState::Launch(launch)) = self.mini_app_panel.as_mut() else {
+            return;
+        };
+        if index < launch.paths.len() {
+            launch.paths.remove(index);
+            cx.notify();
+        }
+    }
+
+    fn prepare_skill_with_arguments(
+        &mut self,
+        summary: SkillSummary,
+        arguments: Vec<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -3105,7 +3269,9 @@ impl PaneView {
         let spawn = std::thread::Builder::new()
             .name("host-skill-prepare".to_owned())
             .spawn(move || {
-                let result = service.prepare(&id, cwd).map(Arc::new);
+                let result = service
+                    .prepare_with_arguments(&id, cwd, arguments)
+                    .map(Arc::new);
                 let _ = sender.send(result);
             });
         if let Err(error) = spawn {
@@ -3220,6 +3386,9 @@ impl PaneView {
                                 result.package_name,
                                 result.duration.as_millis()
                             ));
+                            if this.config.skills.emit_completion_block {
+                                this.append_mini_app_result_block(result.as_ref());
+                            }
                             this.mini_app_panel = Some(MiniAppPanelState::Completed { result });
                         }
                         MiniAppRuntimeEvent::Failed {
@@ -3242,6 +3411,68 @@ impl PaneView {
         });
         self._tasks.push(task);
         cx.notify();
+    }
+
+    fn append_mini_app_result_block(&mut self, result: &MiniAppRunResult) {
+        let mut command = format!("/skill {}", result.package_id);
+        if !result.arguments.is_empty() {
+            command.push(' ');
+            command.push_str(&result.arguments.join(" "));
+        }
+        let cwd = Some(self.effective_cwd().to_path_buf());
+        let mut block = BlockRecord::submitted(
+            self.session_id,
+            self.snapshot.pane_id,
+            command,
+            CommandSource::Api,
+            cwd.clone(),
+            self.snapshot.visual_epoch,
+        );
+        block.mark_running(true);
+        let mut lines = result
+            .warnings
+            .iter()
+            .map(|line| format!("Warning: {line}"))
+            .chain(result.headings.iter().cloned())
+            .chain(result.markdown.iter().cloned())
+            .chain(result.stdout.iter().cloned())
+            .chain(result.logs.iter().cloned())
+            .take(self.config.blocks.max_materialized_lines_per_block.max(1))
+            .collect::<Vec<_>>();
+        if lines.is_empty() {
+            lines.push(format!(
+                "{} completed without textual output.",
+                result.package_name
+            ));
+        }
+        block.output = lines
+            .iter()
+            .map(|line| StyledLine {
+                runs: vec![StyledRun {
+                    text: line.clone(),
+                    style: TextStyle::default(),
+                    hyperlink: None,
+                }],
+                wrapped: false,
+            })
+            .collect();
+        block.plain_output_cache = Some(lines.join("\n"));
+        let exit_code = if result.processes.iter().all(|process| process.success) {
+            Some(0)
+        } else {
+            Some(1)
+        };
+        block.complete(exit_code, cwd);
+        block.duration_ms = u64::try_from(result.duration.as_millis()).ok();
+        block
+            .diagnostics
+            .push("Synthetic mini-app completion block".to_owned());
+        self.mini_app_blocks.push(block.clone());
+        self.snapshot.blocks.push(block);
+        self.snapshot
+            .blocks
+            .sort_by(|left, right| left.created_at.cmp(&right.created_at));
+        self.pending_scroll_to_tail = true;
     }
 
     fn dismiss_mini_app_panel(&mut self, _: &mut Window, cx: &mut Context<Self>) {
@@ -3784,6 +4015,17 @@ impl PaneView {
     }
 
     fn cancel_overlay(&mut self, _: &CancelOverlay, window: &mut Window, cx: &mut Context<Self>) {
+        // Escape always dismisses the top-most transient surface first. The skills picker can
+        // coexist with a previous mini-app result panel, so closing the panel before the overlay
+        // would make Escape appear broken while selecting a skill.
+        if self.overlay.is_some() {
+            self.close_overlay(true, window, cx);
+            return;
+        }
+        if self.mini_app_panel.is_some() {
+            self.dismiss_mini_app_panel(window, cx);
+            return;
+        }
         if self.open_block_menu.take().is_some() {
             cx.notify();
             return;
@@ -3792,9 +4034,7 @@ impl PaneView {
             cx.notify();
             return;
         }
-        if self.overlay.is_some() {
-            self.close_overlay(true, window, cx);
-        } else if window.is_fullscreen() {
+        if window.is_fullscreen() {
             // Native macOS fullscreen can hide the system titlebar until AppKit reveals it.
             // Escape therefore remains a deterministic, framework-level exit route even when
             // the traffic lights are temporarily unavailable.
@@ -4137,18 +4377,26 @@ impl PaneView {
         }
 
         if let OverlayPayload::Skill(summary) = item.payload.clone() {
-            let original = self
-                .overlay
-                .take()
-                .map(|overlay| overlay.picker.original_draft)
-                .unwrap_or_default();
+            let value = if summary.maximum_argument_count == Some(0) {
+                format!("/skill {}", summary.trigger)
+            } else {
+                format!("/skill {} ", summary.trigger)
+            };
+            self.overlay.take();
             self.controller.cancel_all();
             self.programmatic_history_change = true;
-            self.composer.update(cx, |input, cx| {
-                set_input_value(input, &original, window, cx)
-            });
-            self.last_editor_text = original;
-            self.prepare_skill(summary, window, cx);
+            self.composer
+                .update(cx, |input, cx| set_input_value(input, &value, window, cx));
+            self.last_editor_text = value;
+            self.reset_prompt_history_navigation();
+            self.composer
+                .update(cx, |input, cx| input.focus(window, cx));
+            self.update_editor_snapshot(window, cx);
+            self.status_message = Some(format!(
+                "Selected {} · add arguments or press Enter to run",
+                summary.name
+            ));
+            cx.notify();
             return;
         }
 
@@ -4910,8 +5158,8 @@ impl PaneView {
                     .flex_1()
                     .w_full()
                     .min_h_0()
+                    .overflow_y_scroll()
                     .track_scroll(&self.timeline_scroll)
-                    .overflow_y_scrollbar()
                     .capture_any_mouse_down(cx.listener(
                         |this, event: &MouseDownEvent, _, _| {
                             if event.button == MouseButton::Left {
@@ -6640,6 +6888,258 @@ impl PaneView {
             return div().id("empty-mini-app-panel");
         };
         let body: AnyElement = match state {
+            MiniAppPanelState::Launch(launch) => {
+                let title = launch
+                    .summary
+                    .ui
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| launch.summary.name.clone());
+                let argument_summary = if launch.summary.arguments.is_empty() {
+                    "Generic host launcher · paths and positional arguments are passed through"
+                        .to_owned()
+                } else {
+                    launch
+                        .summary
+                        .arguments
+                        .iter()
+                        .map(|argument| {
+                            let kind = match argument.kind {
+                                SkillArgumentType::String => "string",
+                                SkillArgumentType::Path => "path",
+                                SkillArgumentType::File => "file",
+                                SkillArgumentType::Directory => "directory",
+                                SkillArgumentType::Integer => "integer",
+                                SkillArgumentType::Boolean => "boolean",
+                            };
+                            format!(
+                                "{}: {}{}{}",
+                                argument.name,
+                                kind,
+                                if argument.required { " · required" } else { "" },
+                                if argument.multiple { " · multiple" } else { "" }
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("  ·  ")
+                };
+                let path_count = launch.paths.len();
+                let accepts_files = launch.summary.ui.accepts_files;
+                let accepts_directories = launch.summary.ui.accepts_directories;
+                let allow_multiple = launch.summary.ui.allow_multiple;
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .text_color(Palette::foreground())
+                                            .child(title),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(Palette::muted())
+                                            .child(launch.summary.description.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(9.5))
+                                            .text_color(Palette::accent())
+                                            .child(if launch.summary.ui.enabled {
+                                                "Manifest-defined host UI"
+                                            } else {
+                                                "Standard host file launcher"
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(9.5))
+                                            .text_color(Palette::faint())
+                                            .child(argument_summary),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("mini-app-launch-close")
+                                    .cursor_pointer()
+                                    .rounded_md()
+                                    .px_2()
+                                    .py_1()
+                                    .text_size(px(10.0))
+                                    .text_color(Palette::muted())
+                                    .child("Close")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.dismiss_mini_app_panel(window, cx);
+                                    })),
+                            ),
+                    )
+                    .when(accepts_files || accepts_directories, |this| {
+                        this.child(
+                            div()
+                                .id("mini-app-path-drop-zone")
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .min_h(px(84.0))
+                            .max_h(px(190.0))
+                            .rounded_md()
+                            .border_1()
+                            .border_color(Palette::border())
+                            .bg(Palette::background())
+                            .px_2()
+                            .py_2()
+                            .can_drop(|value, _, _| {
+                                value
+                                    .downcast_ref::<ExternalPaths>()
+                                    .is_some_and(|paths| !paths.paths().is_empty())
+                            })
+                            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                                this.add_paths_to_skill_gui(paths.paths(), cx);
+                            }))
+                            .when(path_count == 0, |this| {
+                                this.child(
+                                    div()
+                                        .flex()
+                                        .flex_1()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(10.5))
+                                        .text_color(Palette::faint())
+                                        .child("Drop files or folders here"),
+                                )
+                            })
+                            .children(launch.paths.iter().enumerate().map(|(index, path)| {
+                                let display = path.display().to_string();
+                                div()
+                                    .id(("mini-app-launch-path", index))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .rounded_md()
+                                    .bg(Palette::surface_muted())
+                                    .px_2()
+                                    .py_1()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .font_family(
+                                                self.config
+                                                    .terminal
+                                                    .resolved_font_family()
+                                                    .to_owned(),
+                                            )
+                                            .text_size(px(10.0))
+                                            .text_color(Palette::foreground())
+                                            .child(display),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("mini-app-launch-remove", index))
+                                            .cursor_pointer()
+                                            .text_size(px(10.0))
+                                            .text_color(Palette::danger())
+                                            .child("Remove")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.remove_skill_gui_path(index, cx);
+                                            })),
+                                    )
+                            }))
+                                .overflow_y_scrollbar(),
+                        )
+                    })
+                    .child(
+                        div()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(Palette::border())
+                            .bg(Palette::background())
+                            .px_2()
+                            .py_1()
+                            .child(Input::new(&self.mini_app_launch_args).appearance(false)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .when(accepts_files, |this| {
+                                        this.child(
+                                            action_button(
+                                                "mini-app-add-files",
+                                                "Add files…",
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.pick_skill_gui_paths(false, window, cx);
+                                                }),
+                                            ),
+                                        )
+                                    })
+                                    .when(accepts_directories, |this| {
+                                        this.child(
+                                            action_button(
+                                                "mini-app-add-folder",
+                                                "Add folder…",
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.pick_skill_gui_paths(true, window, cx);
+                                                }),
+                                            ),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(px(9.5))
+                                            .text_color(Palette::faint())
+                                            .child(if allow_multiple {
+                                                format!("{path_count} paths · multiple allowed")
+                                            } else {
+                                                format!("{path_count} path")
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("mini-app-launch-run")
+                                            .cursor_pointer()
+                                            .rounded_md()
+                                            .bg(Palette::accent())
+                                            .px_3()
+                                            .py_2()
+                                            .text_size(px(10.5))
+                                            .text_color(Palette::background())
+                                            .child("Run")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.run_skill_gui(window, cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .into_any_element()
+            }
             MiniAppPanelState::Preparing { id, name } => div()
                 .flex()
                 .items_center()
@@ -7078,7 +7578,7 @@ impl PaneView {
                 Some(WorkspaceSearchMode::Path) => "Quick open",
                 _ => "Workspace search",
             },
-            OverlayKind::Skills => "Skills and mini-apps",
+            OverlayKind::Skills => "Installed skills and mini-apps",
         };
         let delete_confirmation_active = self
             .pending_history_delete
@@ -7098,7 +7598,7 @@ impl PaneView {
                     overlay.picker.ranked.len()
                 ),
                 Some(position) if overlay.picker.kind == OverlayKind::Skills => format!(
-                    "{position}/{} · Enter reviews permissions and runs · navigation wraps",
+                    "{position}/{} · Enter inserts /skill <name> · GUI opens the host form",
                     overlay.picker.ranked.len()
                 ),
                 Some(position) => format!(
@@ -7160,7 +7660,7 @@ impl PaneView {
                                     "Live local search · Enter opens · Esc or empty Backspace restores shell draft".to_owned()
                                 }
                                 OverlayKind::Skills => {
-                                    "Trusted-local Luau · host.* API · legacy nexus.* alias · Esc restores draft".to_owned()
+                                    "Type after /skill to filter · Esc closes · GUI accepts files and folders".to_owned()
                                 }
                                 OverlayKind::Completion | OverlayKind::Files => {
                                     "↑↓ navigate · Esc restore draft".to_owned()
@@ -7203,6 +7703,14 @@ impl PaneView {
                             OverlayPayload::History(_) | OverlayPayload::ShellHistory(_)
                         );
                         let primary = row.item.primary.clone();
+                        let skill_summary = match &row.item.payload {
+                            OverlayPayload::Skill(summary)
+                                if summary.kind == PackageKind::MiniApp =>
+                            {
+                                Some(summary.clone())
+                            }
+                            _ => None,
+                        };
                         let (badge_background, badge_foreground) =
                             overlay_badge_colors(row.item.badge_tone);
                         div()
@@ -7253,13 +7761,38 @@ impl PaneView {
                             .child(
                                 div()
                                     .ml_3()
-                                    .rounded_md()
-                                    .bg(badge_background)
-                                    .px_2()
-                                    .py_1()
-                                    .text_size(px(9.5))
-                                    .text_color(badge_foreground)
-                                    .child(row.item.badge.clone()),
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .rounded_md()
+                                            .bg(badge_background)
+                                            .px_2()
+                                            .py_1()
+                                            .text_size(px(9.5))
+                                            .text_color(badge_foreground)
+                                            .child(row.item.badge.clone()),
+                                    )
+                                    .when_some(skill_summary, |this, summary| {
+                                        this.child(
+                                            div()
+                                                .id(("skill-gui", index))
+                                                .cursor_pointer()
+                                                .rounded_md()
+                                                .border_1()
+                                                .border_color(Palette::accent())
+                                                .px_2()
+                                                .py_1()
+                                                .text_size(px(9.5))
+                                                .text_color(Palette::accent())
+                                                .child("GUI")
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.open_skill_gui(summary.clone(), window, cx);
+                                                })),
+                                        )
+                                    }),
                             )
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if let Some(overlay) = this.overlay.as_mut() {
@@ -8260,6 +8793,87 @@ fn file_item(candidate: FileCandidate, replacement: ByteRange, token_raw: &str) 
     }
 }
 
+fn choose_local_skill_paths(directories: bool) -> Result<Vec<PathBuf>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let chooser = if directories {
+            "choose folder with prompt \"Select a folder for the mini-app\""
+        } else {
+            "choose file with prompt \"Select files for the mini-app\" with multiple selections allowed"
+        };
+        let normalize = if directories {
+            "set chosenItems to {chosen}"
+        } else {
+            "set chosenItems to chosen"
+        };
+        let script = format!(
+            "set chosen to {chooser}\n{normalize}\nset outputText to \"\"\nrepeat with selectedItem in chosenItems\nset outputText to outputText & POSIX path of selectedItem & linefeed\nend repeat\nreturn outputText"
+        );
+        let output = std::process::Command::new("/usr/bin/osascript")
+            .arg("-e")
+            .arg(script)
+            .output()
+            .map_err(|error| format!("could not launch the macOS file picker: {error}"))?;
+        if !output.status.success() {
+            return Ok(Vec::new());
+        }
+        return Ok(String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(PathBuf::from)
+            .collect());
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut command = std::process::Command::new("zenity");
+        command.arg("--file-selection");
+        if directories {
+            command.arg("--directory");
+        } else {
+            command.arg("--multiple").arg("--separator=\n");
+        }
+        let output = command
+            .output()
+            .map_err(|error| format!("could not launch zenity: {error}"))?;
+        if !output.status.success() {
+            return Ok(Vec::new());
+        }
+        return Ok(String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(PathBuf::from)
+            .collect());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let script = if directories {
+            "Add-Type -AssemblyName System.Windows.Forms; $d=New-Object System.Windows.Forms.FolderBrowserDialog; if($d.ShowDialog() -eq 'OK'){ $d.SelectedPath }"
+        } else {
+            "Add-Type -AssemblyName System.Windows.Forms; $d=New-Object System.Windows.Forms.OpenFileDialog; $d.Multiselect=$true; if($d.ShowDialog() -eq 'OK'){ $d.FileNames -join [Environment]::NewLine }"
+        };
+        let output = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .output()
+            .map_err(|error| format!("could not launch the Windows file picker: {error}"))?;
+        if !output.status.success() {
+            return Ok(Vec::new());
+        }
+        return Ok(String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(PathBuf::from)
+            .collect());
+    }
+
+    #[allow(unreachable_code)]
+    Err("native file picking is not implemented for this platform; drag paths into the form instead".to_owned())
+}
+
 fn workspace_search_item(found: WorkspaceSearchMatch) -> OverlayItem {
     let location = match (found.line, found.column) {
         (Some(line), Some(column)) => format!("{line}:{column}"),
@@ -8286,29 +8900,179 @@ fn workspace_search_item(found: WorkspaceSearchMatch) -> OverlayItem {
     }
 }
 
-fn skill_item(summary: SkillSummary) -> OverlayItem {
-    let badge = if summary.runnable {
-        format!("v{}", summary.version)
-    } else {
-        "invalid".to_owned()
+fn skill_gui_arguments(
+    summary: &SkillSummary,
+    paths: &[PathBuf],
+    scalar_arguments: Vec<String>,
+) -> Result<Vec<String>, String> {
+    if summary.arguments.is_empty() {
+        return Ok(paths
+            .iter()
+            .map(|path| path.display().to_string())
+            .chain(scalar_arguments)
+            .collect());
+    }
+
+    let mut arguments = Vec::new();
+    let mut path_cursor = 0usize;
+    let mut scalar_cursor = 0usize;
+
+    for declaration in summary.arguments.iter() {
+        let path_argument = matches!(
+            declaration.kind,
+            SkillArgumentType::Path | SkillArgumentType::File | SkillArgumentType::Directory
+        );
+        if path_argument {
+            if declaration.multiple {
+                let remaining = &paths[path_cursor..];
+                if remaining.is_empty() {
+                    if let Some(default) = declaration.default.as_ref() {
+                        arguments.push(default.clone());
+                    } else if declaration.required {
+                        return Err(format!(
+                            "{} requires one or more values for {}",
+                            summary.name, declaration.name
+                        ));
+                    }
+                }
+                for path in remaining {
+                    validate_gui_path_argument(summary, declaration, path)?;
+                    arguments.push(path.display().to_string());
+                }
+                path_cursor = paths.len();
+                continue;
+            }
+
+            if let Some(path) = paths.get(path_cursor) {
+                validate_gui_path_argument(summary, declaration, path)?;
+                arguments.push(path.display().to_string());
+                path_cursor += 1;
+            } else if let Some(default) = declaration.default.as_ref() {
+                arguments.push(default.clone());
+            } else if declaration.required {
+                return Err(format!(
+                    "{} requires a value for {}",
+                    summary.name, declaration.name
+                ));
+            } else if scalar_cursor < scalar_arguments.len() {
+                return Err(format!(
+                    "Add a path for optional argument {} before supplying later positional arguments",
+                    declaration.name
+                ));
+            }
+            continue;
+        }
+
+        if declaration.multiple {
+            let remaining = &scalar_arguments[scalar_cursor..];
+            if remaining.is_empty() {
+                if declaration.required {
+                    return Err(format!(
+                        "{} requires one or more values for {}",
+                        summary.name, declaration.name
+                    ));
+                }
+            } else {
+                arguments.extend(remaining.iter().cloned());
+                scalar_cursor = scalar_arguments.len();
+            }
+            continue;
+        }
+
+        if let Some(value) = scalar_arguments.get(scalar_cursor) {
+            arguments.push(value.clone());
+            scalar_cursor += 1;
+        } else if let Some(default) = declaration.default.as_ref() {
+            arguments.push(default.clone());
+        } else if declaration.required {
+            return Err(format!(
+                "{} requires a value for {}",
+                summary.name, declaration.name
+            ));
+        } else if path_cursor < paths.len() {
+            return Err(format!(
+                "Supply optional argument {} before adding later path arguments",
+                declaration.name
+            ));
+        }
+    }
+
+    if path_cursor < paths.len() {
+        return Err(format!(
+            "{} accepts fewer path arguments than the {} selected paths",
+            summary.name,
+            paths.len()
+        ));
+    }
+    if scalar_cursor < scalar_arguments.len() {
+        return Err(format!(
+            "{} accepts fewer non-file arguments than the {} supplied values",
+            summary.name,
+            scalar_arguments.len()
+        ));
+    }
+    Ok(arguments)
+}
+
+fn validate_gui_path_argument(
+    summary: &SkillSummary,
+    declaration: &nexus_skills::SkillArgument,
+    path: &Path,
+) -> Result<(), String> {
+    let matches_kind = match declaration.kind {
+        SkillArgumentType::File => path.is_file(),
+        SkillArgumentType::Directory => path.is_dir(),
+        SkillArgumentType::Path => path.exists(),
+        SkillArgumentType::String | SkillArgumentType::Integer | SkillArgumentType::Boolean => {
+            false
+        }
     };
-    let secondary = if summary.error_count > 0 {
-        format!(
-            "{} · {} validation errors",
-            summary.description, summary.error_count
-        )
-    } else if summary.warning_count > 0 {
-        format!(
-            "{} · {} warnings",
-            summary.description, summary.warning_count
-        )
+    if matches_kind {
+        Ok(())
     } else {
-        format!("{} · {}", summary.trigger, summary.description)
+        Err(format!(
+            "{} argument {} does not accept {}",
+            summary.name,
+            declaration.name,
+            path.display()
+        ))
+    }
+}
+
+fn skill_item(summary: SkillSummary) -> OverlayItem {
+    let badge = match (
+        summary.minimum_argument_count,
+        summary.maximum_argument_count,
+    ) {
+        (0, None) => "0+ args".to_owned(),
+        (minimum, None) => format!("{minimum}+ args"),
+        (1, Some(1)) => "1 arg".to_owned(),
+        (minimum, Some(maximum)) if minimum == maximum => format!("{maximum} args"),
+        (minimum, Some(maximum)) => format!("{minimum}–{maximum} args"),
+    };
+    let validation = if summary.error_count > 0 {
+        format!(" · {} validation errors", summary.error_count)
+    } else if summary.warning_count > 0 {
+        format!(" · {} warnings", summary.warning_count)
+    } else {
+        String::new()
+    };
+    let required = if summary.minimum_argument_count == 0 {
+        String::new()
+    } else {
+        format!(" · {} required", summary.minimum_argument_count)
+    };
+    let package_kind = match summary.kind {
+        PackageKind::MiniApp => "Mini-app",
+        PackageKind::AgentSkill => "AI skill",
     };
     OverlayItem {
         id: summary.id.clone(),
         primary: summary.name.clone(),
-        secondary,
+        secondary: format!(
+            "{package_kind} · v{} · {}{required}{validation}",
+            summary.version, summary.description
+        ),
         badge,
         badge_tone: if summary.runnable {
             OverlayBadgeTone::Bash
@@ -8321,10 +9085,9 @@ fn skill_item(summary: SkillSummary) -> OverlayItem {
 
 fn skill_query(draft: &str) -> String {
     draft
-        .strip_prefix('/')
+        .strip_prefix("/skill")
         .unwrap_or(draft)
-        .trim_start_matches("skill ")
-        .trim()
+        .trim_start()
         .to_owned()
 }
 
@@ -9723,13 +10486,13 @@ mod tests {
         TranscriptBlock, TranscriptLine, TranscriptLineKind, WARP_RUNNING_BLOCK_MIN_HEIGHT,
         bootstrap_phase_for_snapshot, byte_offset_for_terminal_column,
         byte_range_to_input_positions, command_display_name, composer_metrics,
-        composer_vertical_route, ellipsize_middle_text, explicit_editor_rows, floor_char_boundary,
+        composer_vertical_route, explicit_editor_rows, floor_char_boundary,
         foreground_keystroke_bytes, foreground_paste_bytes, git_context_summary,
         git_review_render_rows, history_display_command, history_draft_command,
         inline_suggestion_is_safe, ipv4_segments, is_backspace_key, is_down_key, is_enter_key,
         is_escape_key, is_right_key, is_tab_key, is_up_key, normalize_foreground_paste,
         remove_inserted_newline_before_cursor, running_command_status,
-        selected_timeline_block_ids_for, snapshot_has_meaningful_activity,
+        selected_timeline_block_ids_for, skill_gui_arguments, snapshot_has_meaningful_activity,
         stabilized_bootstrap_phase, timeline_selection_range_for, transcript_line_selection_range,
     };
     use gpui::Keystroke;
@@ -9741,7 +10504,71 @@ mod tests {
     use nexus_ergonomics::{CompletionSource, Suggestion};
     use nexus_git_review::{DiffHunk, DiffLine, DiffLineKind, GitFileDiff, GitFileStatus};
     use nexus_intelligence::{GitContext, GitOperation};
+    use nexus_skills::{MiniAppUi, PackageKind, SkillArgument, SkillArgumentType, SkillSummary};
     use std::{path::PathBuf, sync::Arc};
+
+    fn test_skill_summary(arguments: Vec<SkillArgument>) -> SkillSummary {
+        let minimum_argument_count = arguments
+            .iter()
+            .filter(|argument| argument.required)
+            .count();
+        let maximum_argument_count =
+            if arguments.is_empty() || arguments.iter().any(|argument| argument.multiple) {
+                None
+            } else {
+                Some(arguments.len())
+            };
+        SkillSummary {
+            kind: PackageKind::MiniApp,
+            id: "test-skill".to_owned(),
+            name: "Test Skill".to_owned(),
+            version: "1.0.0".to_owned(),
+            description: "Test".to_owned(),
+            trigger: "test-skill".to_owned(),
+            content_hash: Arc::from("hash"),
+            runnable: true,
+            warning_count: 0,
+            error_count: 0,
+            package_root: Arc::new(PathBuf::from(".")),
+            arguments: arguments.into(),
+            minimum_argument_count,
+            maximum_argument_count,
+            ui: MiniAppUi::default(),
+        }
+    }
+
+    #[test]
+    fn skill_gui_preserves_manifest_argument_order() {
+        let summary = test_skill_summary(vec![
+            SkillArgument {
+                name: "quality".to_owned(),
+                kind: SkillArgumentType::Integer,
+                required: true,
+                ..SkillArgument::default()
+            },
+            SkillArgument {
+                name: "target".to_owned(),
+                kind: SkillArgumentType::Directory,
+                required: true,
+                ..SkillArgument::default()
+            },
+        ]);
+        let arguments = skill_gui_arguments(&summary, &[PathBuf::from(".")], vec!["22".to_owned()])
+            .expect("host form arguments should be valid");
+        assert_eq!(arguments, vec!["22".to_owned(), ".".to_owned()]);
+    }
+
+    #[test]
+    fn generic_skill_gui_passes_paths_before_freeform_arguments() {
+        let summary = test_skill_summary(Vec::new());
+        let arguments = skill_gui_arguments(
+            &summary,
+            &[PathBuf::from(".")],
+            vec!["--verbose".to_owned()],
+        )
+        .expect("generic host form arguments should be valid");
+        assert_eq!(arguments, vec![".".to_owned(), "--verbose".to_owned()]);
+    }
 
     #[test]
     fn session_bootstrap_phase_exposes_only_real_pending_states() {

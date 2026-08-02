@@ -107,6 +107,7 @@ pub struct MiniAppRunResult {
     pub progress: Option<MiniAppProgress>,
     pub processes: Vec<ProcessRunRecord>,
     pub warnings: Vec<String>,
+    pub arguments: Vec<String>,
     pub duration: Duration,
     pub memory_bytes: usize,
 }
@@ -202,6 +203,7 @@ struct RuntimeState {
     permissions: MiniAppPermissions,
     limits: MiniAppLimits,
     guard: WorkspacePathGuard,
+    arguments: Arc<[String]>,
     binaries: BTreeMap<String, ResolvedBinary>,
     host_calls: AtomicU32,
     process_calls: AtomicU32,
@@ -538,6 +540,7 @@ pub(crate) fn execute(
     package: Arc<SkillPackage>,
     binaries: BTreeMap<String, ResolvedBinary>,
     workspace_root: PathBuf,
+    arguments: Vec<String>,
     warnings: Vec<String>,
     broker: PermissionBroker,
 ) -> Result<MiniAppRunResult, MiniAppRuntimeError> {
@@ -567,6 +570,7 @@ pub(crate) fn execute(
         limits: package.manifest.limits.clone(),
         guard: WorkspacePathGuard::new(workspace_root)
             .map_err(|error| MiniAppRuntimeError::PackageInvalid(error.to_string()))?,
+        arguments: arguments.clone().into(),
         binaries,
         host_calls: AtomicU32::new(0),
         process_calls: AtomicU32::new(0),
@@ -631,6 +635,7 @@ pub(crate) fn execute(
         progress: output.progress,
         processes: output.processes,
         warnings,
+        arguments,
         duration: started.elapsed(),
         memory_bytes,
     })
@@ -714,6 +719,12 @@ fn install_safe_environment(lua: &Lua, state: &Arc<RuntimeState>) -> mlua::Resul
     globals.set("os", os_table(lua, state)?)?;
     globals.set("lfs", lfs_table(lua, state)?)?;
     globals.set("json", json_table(lua)?)?;
+    let arg = lua.create_table_with_capacity(state.arguments.len(), 0)?;
+    for (index, value) in state.arguments.iter().enumerate() {
+        arg.set(index + 1, value.as_str())?;
+    }
+    arg.set_readonly(true);
+    globals.set("arg", arg)?;
     Ok(())
 }
 
@@ -737,7 +748,20 @@ fn context_table(lua: &Lua, state: &Arc<RuntimeState>) -> mlua::Result<Table> {
             result.set("api_namespace", "host")?;
             result.set("legacy_namespace", "nexus")?;
             result.set("api_version", "1.0")?;
+            result.set("argument_count", current_state.arguments.len())?;
             Ok(result)
+        })?,
+    )?;
+    let arguments_state = Arc::clone(state);
+    table.set(
+        "arguments",
+        lua.create_function(move |lua, ()| {
+            arguments_state.host_call().map_err(mlua::Error::external)?;
+            let values = lua.create_table_with_capacity(arguments_state.arguments.len(), 0)?;
+            for (index, value) in arguments_state.arguments.iter().enumerate() {
+                values.set(index + 1, value.as_str())?;
+            }
+            Ok(values)
         })?,
     )?;
     Ok(table)
@@ -1716,10 +1740,35 @@ ui = true
             BTreeMap::new(),
             root.path().to_path_buf(),
             Vec::new(),
+            Vec::new(),
             allow_all_broker(),
         )
         .expect("run");
         assert!(result.stdout.iter().any(|line| line.contains("entries")));
+    }
+
+    #[test]
+    fn positional_arguments_are_visible_through_arg_and_host_context() {
+        let root = tempfile::tempdir().expect("root");
+        let package = write_package(
+            root.path(),
+            "local values = host.context.arguments()\nassert(arg[1] == 'first')\nassert(values[2] == 'second')\nprint(#values)",
+            "fs_scope = \"cwd_recursive\"\nmax_level = \"read\"",
+        );
+        let result = execute(
+            package,
+            BTreeMap::new(),
+            root.path().to_path_buf(),
+            vec!["first".to_owned(), "second".to_owned()],
+            Vec::new(),
+            allow_all_broker(),
+        )
+        .expect("run");
+        assert_eq!(
+            result.arguments,
+            vec!["first".to_owned(), "second".to_owned()]
+        );
+        assert!(result.stdout.iter().any(|line| line == "2"));
     }
 
     #[test]
@@ -1734,6 +1783,7 @@ ui = true
             package,
             BTreeMap::new(),
             root.path().to_path_buf(),
+            Vec::new(),
             Vec::new(),
             allow_all_broker(),
         )

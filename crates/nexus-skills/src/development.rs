@@ -42,7 +42,7 @@ pub fn initialize_skill_project(
         "skill directory name is not a valid package id"
     );
     let package_name = display_name_from_id(&package_id);
-    let main_source = r#"-- A Nexus-compatible trusted-local mini-app.
+    let main_source = r#"-- A host-compatible trusted-local mini-app.
 -- Standard Lua/Luau code remains portable; host.* is available only in the terminal runtime.
 local context = host.context.current()
 print("Hello from " .. context.skill_name)
@@ -62,6 +62,22 @@ description = "Describe what this mini-app does."
 runtime = "luau"
 entrypoint = "main.lua"
 min_api_version = "1.0"
+
+# Declare positional arguments shown by `/skill ` and passed through the global
+# `arg` array plus host.context.arguments().
+# [[args]]
+# name = "inputs"
+# type = "path"
+# description = "Files or directories to process."
+# required = false
+# multiple = true
+
+# The host always provides a generic path-list launcher. These fields customize it.
+[ui]
+enabled = false
+accepts_files = true
+accepts_directories = true
+allow_multiple = true
 
 [capabilities]
 context_read = true

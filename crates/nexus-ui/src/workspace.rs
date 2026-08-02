@@ -5859,6 +5859,35 @@ impl WorkspaceView {
                     }),
                 ))
                 .child(toggle_row(
+                    "Skills and mini-apps",
+                    "Enable trusted-local Luau packages and the /skill launcher.",
+                    self.config.skills.enabled,
+                    "general-skills-toggle",
+                    cx.listener(|this, _, window, cx| {
+                        this.config.skills.enabled = !this.config.skills.enabled;
+                        this.settings_notice = Some(
+                            "Skills setting saved; new and reopened terminal tabs use the updated runtime state."
+                                .to_owned(),
+                        );
+                        this.save_config(window, cx);
+                    }),
+                ))
+                .child(toggle_row(
+                    "Add mini-app results to blocks",
+                    "Keep the mini-app panel and also append a completed synthetic block to the active terminal timeline.",
+                    self.config.skills.emit_completion_block,
+                    "general-skill-result-block-toggle",
+                    cx.listener(|this, _, window, cx| {
+                        this.config.skills.emit_completion_block =
+                            !this.config.skills.emit_completion_block;
+                        this.settings_notice = Some(
+                            "Mini-app completion block preference saved; new and reopened tabs use the updated value."
+                                .to_owned(),
+                        );
+                        this.save_config(window, cx);
+                    }),
+                ))
+                .child(toggle_row(
                     "Reopen closed sessions",
                     "Keep bounded session metadata for Cmd+Shift+T; processes are always recreated.",
                     self.config.session_archive.enabled,

@@ -488,6 +488,135 @@ pub struct CommandDeclaration {
     pub profile: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillArgumentType {
+    #[default]
+    String,
+    Path,
+    File,
+    Directory,
+    Integer,
+    Boolean,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SkillArgument {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: SkillArgumentType,
+    pub description: String,
+    pub required: bool,
+    pub multiple: bool,
+    pub default: Option<String>,
+}
+
+impl SkillArgument {
+    pub fn validate(&self) -> Result<(), String> {
+        if !valid_identifier(&self.name) {
+            return Err(format!(
+                "argument name {:?} must contain only ASCII letters, digits, '.', '_' or '-'",
+                self.name
+            ));
+        }
+        if self.description.chars().count() > 240 {
+            return Err(format!(
+                "argument {} description must contain at most 240 characters",
+                self.name
+            ));
+        }
+        if self.multiple
+            && !matches!(
+                self.kind,
+                SkillArgumentType::Path
+                    | SkillArgumentType::File
+                    | SkillArgumentType::Directory
+                    | SkillArgumentType::String
+            )
+        {
+            return Err(format!(
+                "argument {} may be multiple only for string/path/file/directory types",
+                self.name
+            ));
+        }
+        if self.required && self.default.is_some() {
+            return Err(format!(
+                "argument {} cannot be both required and have a default",
+                self.name
+            ));
+        }
+        if self.multiple && self.default.is_some() {
+            return Err(format!(
+                "multiple argument {} cannot declare a scalar default",
+                self.name
+            ));
+        }
+        if let Some(default) = self.default.as_deref() {
+            self.validate_value(default)?;
+        }
+        Ok(())
+    }
+
+    pub fn validate_value(&self, value: &str) -> Result<(), String> {
+        if value.contains('\0') {
+            return Err(format!("argument {} contains NUL", self.name));
+        }
+        match self.kind {
+            SkillArgumentType::Integer => value
+                .parse::<i64>()
+                .map(|_| ())
+                .map_err(|_| format!("argument {} expects an integer, got {value:?}", self.name)),
+            SkillArgumentType::Boolean => {
+                if matches!(
+                    value.to_ascii_lowercase().as_str(),
+                    "true" | "false" | "1" | "0" | "yes" | "no" | "on" | "off"
+                ) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "argument {} expects a boolean, got {value:?}",
+                        self.name
+                    ))
+                }
+            }
+            SkillArgumentType::Path | SkillArgumentType::File | SkillArgumentType::Directory => {
+                if value.trim().is_empty() {
+                    Err(format!("argument {} expects a non-empty path", self.name))
+                } else {
+                    Ok(())
+                }
+            }
+            SkillArgumentType::String => Ok(()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MiniAppUi {
+    /// Enables the host-rendered launch form. Even when false, the picker can
+    /// open the generic path-list launcher so a package remains usable without
+    /// custom GPUI code.
+    pub enabled: bool,
+    pub title: Option<String>,
+    pub accepts_files: bool,
+    pub accepts_directories: bool,
+    pub allow_multiple: bool,
+}
+
+impl Default for MiniAppUi {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            title: None,
+            accepts_files: true,
+            accepts_directories: true,
+            allow_multiple: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PackageIntegrity {
@@ -521,6 +650,8 @@ pub struct SkillManifest {
     pub dependencies: BinaryDependencies,
     pub binaries: Vec<BinaryRequirement>,
     pub commands: Vec<CommandDeclaration>,
+    pub args: Vec<SkillArgument>,
+    pub ui: MiniAppUi,
 }
 
 impl Default for SkillManifest {
@@ -546,6 +677,8 @@ impl Default for SkillManifest {
             dependencies: BinaryDependencies::default(),
             binaries: Vec::new(),
             commands: Vec::new(),
+            args: Vec::new(),
+            ui: MiniAppUi::default(),
         }
     }
 }
@@ -585,6 +718,69 @@ impl SkillManifest {
             .map(|binary| binary.effective_id().to_owned())
     }
 
+    #[must_use]
+    pub fn argument_bounds(&self) -> (usize, Option<usize>) {
+        let minimum = self
+            .args
+            .iter()
+            .filter(|argument| argument.required)
+            .count();
+        let maximum = if self.args.is_empty() || self.args.iter().any(|argument| argument.multiple)
+        {
+            None
+        } else {
+            Some(self.args.len())
+        };
+        (minimum, maximum)
+    }
+
+    pub fn normalize_arguments(&self, supplied: Vec<String>) -> Result<Vec<String>, String> {
+        // Packages created before the argument schema remain compatible: an empty
+        // declaration means an untyped variadic argv surface. New packages should
+        // declare [[args]] so the picker can provide counts, labels and validation.
+        if self.args.is_empty() {
+            return Ok(supplied);
+        }
+
+        let mut normalized = Vec::new();
+        let mut cursor = 0usize;
+        for argument in &self.args {
+            if argument.multiple {
+                let remaining = &supplied[cursor..];
+                if remaining.is_empty() && argument.required {
+                    return Err(format!("missing required argument {}", argument.name));
+                }
+                for value in remaining {
+                    argument.validate_value(value)?;
+                    normalized.push(value.clone());
+                }
+                cursor = supplied.len();
+                continue;
+            }
+
+            if let Some(value) = supplied.get(cursor) {
+                argument.validate_value(value)?;
+                normalized.push(value.clone());
+                cursor += 1;
+            } else if let Some(default) = argument.default.as_deref() {
+                argument.validate_value(default)?;
+                normalized.push(default.to_owned());
+            } else if argument.required {
+                return Err(format!("missing required argument {}", argument.name));
+            }
+        }
+
+        if cursor < supplied.len() {
+            return Err(format!(
+                "{} accepts at most {} positional arguments, but {} were supplied",
+                self.name,
+                self.args.len(),
+                supplied.len()
+            ));
+        }
+        Ok(normalized)
+    }
+
     pub fn validate(&self) -> Result<(), Vec<String>> {
         self.validate_with_integrity(true)
     }
@@ -620,9 +816,14 @@ impl SkillManifest {
             }
         }
         if let Some(trigger) = self.trigger.as_deref()
-            && (!trigger.starts_with('/') || trigger.chars().any(char::is_whitespace))
+            && (trigger.is_empty()
+                || trigger.starts_with('/')
+                || trigger.chars().any(char::is_whitespace))
         {
-            errors.push("trigger must begin with '/' and contain no whitespace".to_owned());
+            errors.push(
+                "trigger must be a bare alias without '/', whitespace, or an empty value"
+                    .to_owned(),
+            );
         }
         if let Err(error) = self.limits.validate() {
             errors.push(error);
@@ -688,6 +889,63 @@ impl SkillManifest {
                     "command {} references undeclared binary {}",
                     command.id, command.binary
                 ));
+            }
+        }
+
+        let mut argument_names = BTreeSet::new();
+        let mut saw_optional = false;
+        for (index, argument) in self.args.iter().enumerate() {
+            if let Err(error) = argument.validate() {
+                errors.push(error);
+            }
+            if !argument_names.insert(argument.name.clone()) {
+                errors.push(format!("duplicate argument name {:?}", argument.name));
+            }
+            if argument.multiple && index + 1 != self.args.len() {
+                errors.push(format!(
+                    "multiple argument {} must be the final positional argument",
+                    argument.name
+                ));
+            }
+            if argument.required {
+                if saw_optional {
+                    errors.push(format!(
+                        "required argument {} cannot follow an optional positional argument",
+                        argument.name
+                    ));
+                }
+            } else {
+                saw_optional = true;
+            }
+        }
+        if self.args.len() > 32 {
+            errors.push("a mini-app may declare at most 32 arguments".to_owned());
+        }
+        if self
+            .ui
+            .title
+            .as_ref()
+            .is_some_and(|title| title.chars().count() > 96)
+        {
+            errors.push("ui.title must contain at most 96 characters".to_owned());
+        }
+        if self.ui.enabled && !self.capabilities.ui {
+            errors.push("ui.enabled requires capabilities.ui = true".to_owned());
+        }
+        if self.ui.enabled && !self.ui.accepts_files && !self.ui.accepts_directories {
+            let has_non_path_argument = self.args.iter().any(|argument| {
+                !matches!(
+                    argument.kind,
+                    SkillArgumentType::Path
+                        | SkillArgumentType::File
+                        | SkillArgumentType::Directory
+                )
+            });
+            if !has_non_path_argument {
+                errors.push(
+                    "ui.enabled must accept files/directories or declare a non-path argument"
+                        .to_owned(),
+                );
             }
         }
 
@@ -857,5 +1115,85 @@ mod tests {
             parse_lenient_version("n6.1.1-static").expect("version"),
             Version::new(6, 1, 1)
         );
+    }
+
+    #[test]
+    fn positional_arguments_apply_defaults_and_validate_types() {
+        let manifest = SkillManifest {
+            name: "Example".to_owned(),
+            args: vec![
+                SkillArgument {
+                    name: "count".to_owned(),
+                    kind: SkillArgumentType::Integer,
+                    required: true,
+                    ..SkillArgument::default()
+                },
+                SkillArgument {
+                    name: "enabled".to_owned(),
+                    kind: SkillArgumentType::Boolean,
+                    default: Some("true".to_owned()),
+                    ..SkillArgument::default()
+                },
+            ],
+            ..SkillManifest::default()
+        };
+        assert_eq!(
+            manifest
+                .normalize_arguments(vec!["3".to_owned()])
+                .expect("arguments"),
+            vec!["3".to_owned(), "true".to_owned()]
+        );
+        assert!(
+            manifest
+                .normalize_arguments(vec!["nope".to_owned()])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn empty_argument_schema_preserves_legacy_variadic_arguments() {
+        let manifest = SkillManifest::default();
+        assert_eq!(manifest.argument_bounds(), (0, None));
+        assert_eq!(
+            manifest
+                .normalize_arguments(vec!["one".to_owned(), "two".to_owned()])
+                .expect("legacy arguments"),
+            vec!["one".to_owned(), "two".to_owned()]
+        );
+    }
+
+    #[test]
+    fn enabled_host_ui_requires_ui_capability() {
+        let manifest = SkillManifest {
+            id: "example-package".to_owned(),
+            name: "Example".to_owned(),
+            version: "1.0.0".to_owned(),
+            description: "Example".to_owned(),
+            ui: MiniAppUi {
+                enabled: true,
+                ..MiniAppUi::default()
+            },
+            integrity: PackageIntegrity {
+                entrypoint_sha256: "0".repeat(64),
+            },
+            ..SkillManifest::default()
+        };
+        assert!(manifest.validate().is_err());
+    }
+
+    #[test]
+    fn trigger_must_be_a_bare_alias() {
+        let manifest = SkillManifest {
+            id: "example-package".to_owned(),
+            name: "Example".to_owned(),
+            version: "1.0.0".to_owned(),
+            description: "Example".to_owned(),
+            trigger: Some("/example".to_owned()),
+            integrity: PackageIntegrity {
+                entrypoint_sha256: "0".repeat(64),
+            },
+            ..SkillManifest::default()
+        };
+        assert!(manifest.validate().is_err());
     }
 }

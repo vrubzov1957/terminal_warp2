@@ -19,8 +19,8 @@ def require(path: str, needle: str, label: str) -> None:
 require("crates/nexus-picker/src/lib.rs", "Skills,", "compile2 overlay variant")
 require(
     "crates/nexus-ui/src/pane.rs",
-    ".track_scroll(&self.timeline_scroll)\n                    .overflow_y_scrollbar()",
-    "compile2 GPUI scroll ordering",
+    ".overflow_y_scroll()\n                    .track_scroll(&self.timeline_scroll)",
+    "single-owner GPUI timeline scroll",
 )
 require("crates/nexus-skills/src/command.rs", '"/skill-dev-init"', "developer command parser")
 for command in (

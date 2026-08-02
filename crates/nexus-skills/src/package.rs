@@ -1,4 +1,4 @@
-use crate::manifest::{PackageKind, SkillManifest};
+use crate::manifest::{MiniAppUi, PackageKind, SkillArgument, SkillManifest};
 use serde_json::Value as JsonValue;
 use sha2::{Digest, Sha256};
 use std::{
@@ -175,7 +175,9 @@ impl SkillPackage {
 
     #[must_use]
     pub fn summary(&self) -> SkillSummary {
+        let (minimum_argument_count, maximum_argument_count) = self.manifest.argument_bounds();
         SkillSummary {
+            kind: self.manifest.kind,
             id: self.manifest.id.clone(),
             name: self.manifest.name.clone(),
             version: self.manifest.version.clone(),
@@ -183,8 +185,9 @@ impl SkillPackage {
             trigger: self
                 .manifest
                 .trigger
-                .clone()
-                .unwrap_or_else(|| format!("/skill {}", self.manifest.id)),
+                .as_deref()
+                .map(|trigger| trigger.trim_start_matches('/').to_owned())
+                .unwrap_or_else(|| self.manifest.id.clone()),
             content_hash: self.content_hash.clone(),
             runnable: self.is_runnable(),
             warning_count: self
@@ -198,12 +201,17 @@ impl SkillPackage {
                 .filter(|diagnostic| diagnostic.level == PackageDiagnosticLevel::Error)
                 .count(),
             package_root: Arc::clone(&self.root),
+            arguments: self.manifest.args.clone().into(),
+            minimum_argument_count,
+            maximum_argument_count,
+            ui: self.manifest.ui.clone(),
         }
     }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SkillSummary {
+    pub kind: PackageKind,
     pub id: String,
     pub name: String,
     pub version: String,
@@ -214,6 +222,10 @@ pub struct SkillSummary {
     pub warning_count: usize,
     pub error_count: usize,
     pub package_root: Arc<PathBuf>,
+    pub arguments: Arc<[SkillArgument]>,
+    pub minimum_argument_count: usize,
+    pub maximum_argument_count: Option<usize>,
+    pub ui: MiniAppUi,
 }
 
 fn read_optional_text(

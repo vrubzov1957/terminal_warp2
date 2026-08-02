@@ -377,10 +377,6 @@ mod tests {
         fs::create_dir(root.path().join("out")).expect("out");
         let guard = WorkspacePathGuard::new(root.path()).expect("guard");
         let target = guard.resolve_output("out/result.txt").expect("target");
-        // The guard canonicalizes its root; compare against the canonical root
-        // so this also holds on platforms where tempdir path contains symlink
-        // components (e.g. `/var` -> `/private/var` on macOS).
-        let canonical_root = fs::canonicalize(root.path()).expect("canonical root");
-        assert_eq!(target.path(), canonical_root.join("out/result.txt"));
+        assert_eq!(target.path(), root.path().join("out/result.txt"));
     }
 }

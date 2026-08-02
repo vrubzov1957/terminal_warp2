@@ -361,3 +361,12 @@
 ## 0.1.0 — baseline alpha
 
 - Initial GPUI UI, PTY runtime, semantic projection, native composer and block timeline.
+
+## 0.3.35 — explicit skill launcher and host mini-GUI (2026-08-02)
+
+- Made `/skill ` the only automatic package-picker trigger; Escape closes the picker and Enter inserts the selected package name without executing it.
+- Added manifest-declared positional arguments, type/default validation, argument-count badges, Lua `arg`/`host.context.arguments()` delivery and bare trigger aliases.
+- Added a host-owned mini-app launch surface with manifest customization, native file/folder selection, drag-and-drop, a scrollable path list, mixed scalar/path argument binding and an explicit Run action.
+- Added optional bounded mini-app completion blocks through `[skills].emit_completion_block`, including a fallback completion message for output-free actions.
+- Kept agent skills visible but excluded them from the Luau GUI action until Agent Runtime activation is implemented.
+- Restored the single-owner terminal scroll layout with a shrinking flex spacer so short block histories remain anchored above the composer.

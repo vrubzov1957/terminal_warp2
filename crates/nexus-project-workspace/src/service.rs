@@ -784,7 +784,7 @@ mod tests {
         let config_path = temp.path().join(CONFIG_RELATIVE_PATH);
         let mut file: WorkspaceFile =
             toml::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
-        file.description = "preserve me".to_owned();
+        file.description = Some("preserve me".to_owned());
         atomic_write_toml(&config_path, &file).unwrap();
 
         let renamed = service.rename(definition.id, "After Rename").unwrap();
@@ -792,7 +792,7 @@ mod tests {
         let persisted: WorkspaceFile =
             toml::from_str(&fs::read_to_string(config_path).unwrap()).unwrap();
         assert_eq!(persisted.name, "After Rename");
-        assert_eq!(persisted.description, "preserve me");
+        assert_eq!(persisted.description.as_deref(), Some("preserve me"));
         assert_eq!(service.list_known().unwrap()[0].name, "After Rename");
     }
 

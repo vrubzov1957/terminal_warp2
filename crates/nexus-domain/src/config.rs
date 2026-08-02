@@ -609,6 +609,9 @@ pub struct SkillsConfig {
     pub catalog_cache_dir: Option<PathBuf>,
     /// Extra trusted-local package roots scanned after bundled and managed roots.
     pub additional_roots: Vec<PathBuf>,
+    /// When enabled, completed mini-app output is also materialized as a synthetic
+    /// timeline block. The mini-app panel remains the immediate interaction surface.
+    pub emit_completion_block: bool,
 }
 
 impl Default for SkillsConfig {
@@ -618,6 +621,7 @@ impl Default for SkillsConfig {
             catalog_url: String::new(),
             catalog_cache_dir: None,
             additional_roots: Vec::new(),
+            emit_completion_block: false,
         }
     }
 }

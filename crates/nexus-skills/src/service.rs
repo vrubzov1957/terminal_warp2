@@ -88,6 +88,7 @@ pub struct PreparedSkillAction {
     pub workspace_root: PathBuf,
     pub binary_checks: Arc<[BinaryCheck]>,
     pub warnings: Arc<[String]>,
+    pub arguments: Arc<[String]>,
     resolved_binaries: BTreeMap<String, ResolvedBinary>,
 }
 
@@ -106,6 +107,7 @@ impl PreparedSkillAction {
         let binaries = self.resolved_binaries.clone();
         let workspace_root = self.workspace_root.clone();
         let warnings = self.warnings.to_vec();
+        let arguments = self.arguments.to_vec();
         let package_name = package.manifest.name.clone();
         let (events, receiver) = flume::bounded(8);
         let worker_events = events.clone();
@@ -113,7 +115,14 @@ impl PreparedSkillAction {
             .name("host-skill-runtime".to_owned())
             .spawn(move || {
                 let broker = PermissionBroker::new(worker_events.clone());
-                let event = match execute(package, binaries, workspace_root, warnings, broker) {
+                let event = match execute(
+                    package,
+                    binaries,
+                    workspace_root,
+                    arguments,
+                    warnings,
+                    broker,
+                ) {
                     Ok(result) => MiniAppRuntimeEvent::Completed(Arc::new(result)),
                     Err(error) => MiniAppRuntimeEvent::Failed {
                         package_name,
@@ -291,27 +300,16 @@ impl SkillService {
             SkillCliCommand::Run {
                 reference,
                 arguments,
-            } => {
-                if !arguments.is_empty() {
-                    tracing::info!(
-                        package = %reference,
-                        arguments = ?arguments,
-                        "mini-app positional arguments are reserved for the next Host API revision"
-                    );
-                }
-                self.prepare_reference(&reference, &workspace_root, PackageLoadMode::Verified)
-            }
+            } => self.prepare_reference(
+                &reference,
+                &workspace_root,
+                PackageLoadMode::Verified,
+                arguments,
+            ),
             SkillCliCommand::DevelopmentRun {
                 directory,
                 arguments,
             } => {
-                if !arguments.is_empty() {
-                    tracing::info!(
-                        package = %directory,
-                        arguments = ?arguments,
-                        "development mini-app positional arguments are reserved for the next Host API revision"
-                    );
-                }
                 let path = resolve_user_path(&workspace_root, &directory);
                 let package = Arc::new(SkillPackage::load_development(path)?);
                 if package.manifest.kind == PackageKind::AgentSkill {
@@ -323,7 +321,7 @@ impl SkillService {
                         ),
                     )));
                 }
-                let prepared = self.prepare_package(package, &workspace_root)?;
+                let prepared = self.prepare_package(package, &workspace_root, arguments)?;
                 Ok(SkillCommandOutcome::Prepared(Arc::new(prepared)))
             }
             SkillCliCommand::DevelopmentInit { directory } => {
@@ -387,6 +385,15 @@ impl SkillService {
         skill_id: &str,
         workspace_root: impl AsRef<Path>,
     ) -> anyhow::Result<PreparedSkillAction> {
+        self.prepare_with_arguments(skill_id, workspace_root, Vec::new())
+    }
+
+    pub fn prepare_with_arguments(
+        &self,
+        skill_id: &str,
+        workspace_root: impl AsRef<Path>,
+        arguments: Vec<String>,
+    ) -> anyhow::Result<PreparedSkillAction> {
         let workspace_root = canonical_working_directory(workspace_root.as_ref())?;
         let id = self
             .installed_id(skill_id)
@@ -398,7 +405,7 @@ impl SkillService {
             .get(&id)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("mini-app {skill_id:?} is not installed"))?;
-        self.prepare_package(package, &workspace_root)
+        self.prepare_package(package, &workspace_root, arguments)
     }
 
     pub fn install_from_folder(&self, source: impl AsRef<Path>) -> anyhow::Result<SkillSummary> {
@@ -465,6 +472,7 @@ impl SkillService {
         reference: &str,
         workspace_root: &Path,
         load_mode: PackageLoadMode,
+        arguments: Vec<String>,
     ) -> anyhow::Result<SkillCommandOutcome> {
         match self.resolve_reference(reference, workspace_root, load_mode)? {
             PackageReferenceResolution::Package(package) => {
@@ -477,7 +485,7 @@ impl SkillService {
                         ),
                     )));
                 }
-                let prepared = self.prepare_package(package, workspace_root)?;
+                let prepared = self.prepare_package(package, workspace_root, arguments)?;
                 Ok(SkillCommandOutcome::Prepared(Arc::new(prepared)))
             }
             PackageReferenceResolution::Catalog(entry) => {
@@ -534,6 +542,7 @@ impl SkillService {
         &self,
         package: Arc<SkillPackage>,
         workspace_root: &Path,
+        arguments: Vec<String>,
     ) -> anyhow::Result<PreparedSkillAction> {
         anyhow::ensure!(
             package.manifest.kind == PackageKind::MiniApp,
@@ -550,6 +559,10 @@ impl SkillService {
             anyhow::bail!("package is invalid: {errors}");
         }
         enforce_host_api_floor(&package)?;
+        let arguments = package
+            .manifest
+            .normalize_arguments(arguments)
+            .map_err(anyhow::Error::msg)?;
 
         let mut checks = Vec::new();
         let mut resolved_binaries = BTreeMap::new();
@@ -617,6 +630,7 @@ impl SkillService {
             workspace_root: workspace_root.to_path_buf(),
             binary_checks: checks.into(),
             warnings: warnings.into(),
+            arguments: arguments.into(),
             resolved_binaries,
         })
     }

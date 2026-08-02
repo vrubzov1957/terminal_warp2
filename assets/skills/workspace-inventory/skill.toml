@@ -5,12 +5,27 @@ name = "Workspace Inventory"
 version = "0.2.0"
 description = "Shows a bounded inventory of the active working directory."
 entrypoint = "main.lua"
-trigger = "/inventory"
+trigger = "workspace-inventory"
 min_api_version = "1.0"
 tested_on_host = "0.3.0"
 
+[[args]]
+name = "target"
+type = "directory"
+description = "Directory to inspect; defaults to the active CWD."
+required = false
+multiple = false
+default = "."
+
+[ui]
+enabled = true
+title = "Workspace Inventory"
+accepts_files = false
+accepts_directories = true
+allow_multiple = false
+
 [integrity]
-entrypoint_sha256 = "d10ff85e554fea9b1a62e0dbb7a7c0f1eced6d239b2594a70e6791afc1f11693"
+entrypoint_sha256 = "055d194af1d585df3eaf244077180fd8e9eaa01c121c7d2968abfea934996aed"
 
 [capabilities]
 context_read = true
