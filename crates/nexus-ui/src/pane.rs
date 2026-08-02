@@ -28,9 +28,9 @@ use nexus_ai::AiContextSnapshot;
 use nexus_context::ActiveContextSnapshot;
 use nexus_domain::{
     AppConfig, BlockId, BlockRecord, BlockStatus, ByteRange, ClipboardRequest, CommandSource,
-    HistoryEntryId, InteractionMode, Osc52Policy, PaneKind, ProjectionSnapshot, RequestId,
-    RunningCommandPresentation, SessionId, SessionStatus, ShellFamily, StyledLine, StyledRun,
-    TabLineageId, TerminalDimensions, TerminalModes, TextStyle,
+    HistoryEntryId, InteractionMode, Osc52Policy, PaneKind, ProjectionSnapshot,
+    RemoteInteractionMode, RequestId, RunningCommandPresentation, SessionId, SessionStatus,
+    ShellFamily, StyledLine, StyledRun, TabLineageId, TerminalDimensions, TerminalModes, TextStyle,
 };
 use nexus_ergonomics::{
     CommandDecoration, CommandValidityState, CompletionBatch, CompletionCandidate,
@@ -487,6 +487,7 @@ pub struct PaneView {
     pending_scroll_to_tail: bool,
     timeline_selection: Option<TimelineSelection>,
     open_block_menu: Option<BlockMenuState>,
+    overlay_right_inset: f32,
     hovered_output_target: Option<OutputTargetKey>,
     clipboard_confirmation: Option<ClipboardRequest>,
     pending_history_delete: Option<(HistoryEntryId, Instant)>,
@@ -821,6 +822,7 @@ impl PaneView {
             pending_scroll_to_tail: true,
             timeline_selection: None,
             open_block_menu: None,
+            overlay_right_inset: 0.0,
             hovered_output_target: None,
             clipboard_confirmation: None,
             pending_history_delete: None,
@@ -1771,6 +1773,27 @@ impl PaneView {
         self.snapshot.blocks.iter().any(BlockRecord::is_running)
     }
 
+    /// Mascot activity represents a real command, not the lifetime of an SSH client.
+    /// Classic SSH has no trustworthy block lifecycle, while Enhanced SSH does.
+    #[must_use]
+    pub fn mascot_active_job(&self) -> bool {
+        match &self.snapshot.pane_kind {
+            PaneKind::LocalShell => self.has_running_job(),
+            PaneKind::Ssh {
+                remote_mode: RemoteInteractionMode::Enhanced,
+                ..
+            } => self.snapshot.shell_integration.detected && self.has_running_job(),
+            PaneKind::Ssh {
+                remote_mode: RemoteInteractionMode::Classic,
+                ..
+            } => false,
+        }
+    }
+
+    pub fn set_overlay_right_inset(&mut self, inset: f32) {
+        self.overlay_right_inset = inset.max(0.0);
+    }
+
     #[must_use]
     pub fn requires_close_confirmation(&self) -> bool {
         self.has_running_job()
@@ -2110,8 +2133,16 @@ impl PaneView {
     }
 
     fn foreground_input_active_for_mode(&self, mode: InteractionMode) -> bool {
+        let native_foreground_supported = matches!(
+            &self.snapshot.pane_kind,
+            PaneKind::LocalShell
+                | PaneKind::Ssh {
+                    remote_mode: RemoteInteractionMode::Enhanced,
+                    ..
+                }
+        );
         if self.inline_capture_expanded
-            || !matches!(&self.snapshot.pane_kind, PaneKind::LocalShell)
+            || !native_foreground_supported
             || matches!(
                 mode,
                 InteractionMode::AlternateScreenCapture | InteractionMode::ClassicTerminalFallback
@@ -2130,6 +2161,39 @@ impl PaneView {
 
     fn foreground_input_active(&self) -> bool {
         self.foreground_input_active_for_mode(self.effective_mode())
+    }
+
+    fn prompt_mode_label(&self) -> String {
+        match &self.snapshot.pane_kind {
+            PaneKind::Ssh {
+                remote_mode: RemoteInteractionMode::Enhanced,
+                ..
+            } if self.snapshot.shell_integration.detected => self
+                .snapshot
+                .shell_integration
+                .remote_platform
+                .as_deref()
+                .map_or_else(
+                    || "Remote prompt".to_owned(),
+                    |platform| format!("{} remote prompt", remote_platform_label(platform)),
+                ),
+            _ => mode_label(self.effective_mode()).to_owned(),
+        }
+    }
+
+    fn startup_card_title(&self) -> String {
+        match &self.snapshot.pane_kind {
+            PaneKind::Ssh { .. } => self
+                .snapshot
+                .shell_integration
+                .remote_platform
+                .as_deref()
+                .map_or_else(
+                    || "Remote server welcome".to_owned(),
+                    |platform| format!("{} server welcome", remote_platform_label(platform)),
+                ),
+            PaneKind::LocalShell => "Shell startup".to_owned(),
+        }
     }
 
     fn warp_running_layout_active(&self) -> bool {
@@ -4898,18 +4962,8 @@ impl PaneView {
             self.overlay.take();
             self.controller.cancel_all();
             clear_input(&self.overlay_query, window, cx);
-            let quoted = quoter_for(self.shell_family())
-                .and_then(|quoter| {
-                    quoter
-                        .quote_path(path.as_os_str(), QuoteContext::default())
-                        .ok()
-                })
-                .unwrap_or_else(|| path.to_string_lossy().into_owned());
-            let command = if self.shell_family() == ShellFamily::PowerShell {
-                format!("Set-Location {quoted}")
-            } else {
-                format!("cd -- {quoted}")
-            };
+            let command =
+                directory_change_command(self.shell_family(), self.effective_cwd(), &path);
             self.composer
                 .update(cx, |input, cx| set_input_value(input, &command, window, cx));
             self.last_editor_text = command;
@@ -5581,6 +5635,7 @@ impl PaneView {
         } else {
             Vec::new()
         };
+        let startup_card_title = self.startup_card_title();
         let restored_context = self.restored_context.clone();
         let font_family: SharedString = self
             .config
@@ -5790,7 +5845,7 @@ impl PaneView {
                                         .mb_2()
                                         .text_size(px(9.5))
                                         .text_color(Palette::faint())
-                                        .child("Shell startup"),
+                                        .child(startup_card_title.clone()),
                                 )
                                 .children(startup_lines.iter().enumerate().map(|(index, line)| {
                                     render_output_line(
@@ -6242,7 +6297,10 @@ impl PaneView {
         // pane-relative. Convert once, then independently choose the horizontal and vertical
         // side with enough space. This keeps the menu adjacent to the click and prevents a
         // long menu from extending below a small display.
-        let pane_width = viewport.width;
+        let pane_width = pixels_max(
+            menu_width + px(16.0),
+            viewport.width - px(self.overlay_right_inset),
+        );
         let pane_height = pixels_max(margin, viewport.height - top_bar_height);
         let has_timeline_selection = self.timeline_selection_range().is_some();
         let output_target = menu.output_target.clone();
@@ -7437,7 +7495,7 @@ impl PaneView {
                         .child(if interactive {
                             self.status_message
                                 .clone()
-                                .unwrap_or_else(|| mode_label(self.effective_mode()).to_owned())
+                                .unwrap_or_else(|| self.prompt_mode_label())
                         } else if persistent_running {
                             "PTY input active".to_owned()
                         } else if warp_running {
@@ -9500,9 +9558,11 @@ impl PaneView {
 impl Render for PaneView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mode = self.effective_mode();
-        let inline_capture_visible = matches!(mode, InteractionMode::InlinePassthrough)
-            && (self.inline_capture_expanded
-                || matches!(&self.snapshot.pane_kind, PaneKind::Ssh { .. }));
+        let inline_capture_visible = inline_capture_visible_for(
+            mode,
+            self.inline_capture_expanded,
+            &self.snapshot.pane_kind,
+        );
         let review_surface_open = self.git_review_open || self.workspace_search_review.is_some();
         // Git Review is a full-pane surface; Search Review follows the same review-surface rule.
         // Do not build the occluded terminal/timeline tree while
@@ -12559,11 +12619,10 @@ fn render_output_line(
 }
 
 fn command_decoration_is_direct(text: &str, decoration: &CommandDecoration) -> bool {
-    let Some(raw) = text.get(decoration.range.start..decoration.range.end) else {
-        return false;
-    };
-    let command = strip_matching_quotes(raw);
-    command.starts_with('~') || command.contains('/')
+    let first_non_whitespace = text.len().saturating_sub(text.trim_start().len());
+    decoration.range.start == first_non_whitespace
+        && decoration.range.end > decoration.range.start
+        && decoration.range.end <= text.len()
 }
 
 fn byte_range_to_input_positions(
@@ -12716,6 +12775,71 @@ fn stabilized_bootstrap_phase(
     }
 }
 
+fn inline_capture_visible_for(mode: InteractionMode, expanded: bool, pane_kind: &PaneKind) -> bool {
+    matches!(mode, InteractionMode::InlinePassthrough)
+        && (expanded
+            || matches!(
+                pane_kind,
+                PaneKind::Ssh {
+                    remote_mode: RemoteInteractionMode::Classic,
+                    ..
+                }
+            ))
+}
+
+fn remote_platform_label(platform: &str) -> String {
+    match platform {
+        "ubuntu" => "Ubuntu".to_owned(),
+        "debian" => "Debian".to_owned(),
+        "fedora" => "Fedora".to_owned(),
+        "rhel" => "RHEL".to_owned(),
+        "centos" => "CentOS".to_owned(),
+        "alpine" => "Alpine".to_owned(),
+        "arch" => "Arch Linux".to_owned(),
+        "darwin" | "macos" => "macOS".to_owned(),
+        "linux" => "Linux".to_owned(),
+        other => {
+            let mut chars = other.chars();
+            let Some(first) = chars.next() else {
+                return "Remote".to_owned();
+            };
+            first.to_uppercase().collect::<String>() + chars.as_str()
+        }
+    }
+}
+
+fn directory_change_command(shell: ShellFamily, current: &Path, target: &Path) -> String {
+    let compact = if current.parent().is_some_and(|parent| parent == target) {
+        PathBuf::from("..")
+    } else if target.parent().is_some_and(|parent| parent == current) {
+        target
+            .file_name()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| target.to_path_buf())
+    } else {
+        target.to_path_buf()
+    };
+
+    if shell == ShellFamily::PowerShell {
+        let quoted = quoter_for(shell)
+            .and_then(|quoter| {
+                quoter
+                    .quote_path(compact.as_os_str(), QuoteContext::default())
+                    .ok()
+            })
+            .unwrap_or_else(|| compact.to_string_lossy().into_owned());
+        return format!("Set-Location {quoted}");
+    }
+
+    let value = compact.to_string_lossy();
+    let quoted = format!("'{}'", value.replace('\'', "'\"'\"'"));
+    if value.starts_with('-') {
+        format!("cd -- {quoted}")
+    } else {
+        format!("cd {quoted}")
+    }
+}
+
 fn mode_label(mode: InteractionMode) -> &'static str {
     match mode {
         InteractionMode::NativePrompt => "native prompt",
@@ -12738,14 +12862,15 @@ mod tests {
         WARP_RUNNING_BLOCK_MIN_HEIGHT, bootstrap_phase_for_snapshot, brief_status,
         build_workspace_search_preview, byte_offset_for_terminal_column,
         byte_range_to_input_positions, command_display_name, composer_metrics,
-        composer_validation_color, composer_vertical_route, ellipsize_middle_text,
-        explicit_editor_rows, floor_char_boundary, foreground_keystroke_bytes,
-        foreground_paste_bytes, git_context_summary, git_review_render_rows,
-        history_display_command, history_draft_command, inline_suggestion_is_safe,
-        internal_command_query, ipv4_segments, is_backspace_key, is_down_key, is_enter_key,
-        is_escape_key, is_internal_command_draft, is_overlay_enter_artifact, is_right_key,
-        is_tab_key, is_up_key, known_internal_command, normalize_foreground_paste,
-        prompt_history_matches, remove_inserted_newline_before_cursor, running_command_status,
+        composer_validation_color, composer_vertical_route, directory_change_command,
+        ellipsize_middle_text, explicit_editor_rows, floor_char_boundary,
+        foreground_keystroke_bytes, foreground_paste_bytes, git_context_summary,
+        git_review_render_rows, history_display_command, history_draft_command,
+        inline_capture_visible_for, inline_suggestion_is_safe, internal_command_query,
+        ipv4_segments, is_backspace_key, is_down_key, is_enter_key, is_escape_key,
+        is_internal_command_draft, is_overlay_enter_artifact, is_right_key, is_tab_key, is_up_key,
+        known_internal_command, normalize_foreground_paste, prompt_history_matches,
+        remove_inserted_newline_before_cursor, running_command_status,
         selected_timeline_block_ids_for, shell_diagnostics_enabled, skill_gui_arguments,
         snapshot_has_meaningful_activity, stabilized_bootstrap_phase, timeline_selection_range_for,
         transcript_line_selection_range, workspace_search_path_key, wrappable_text_chunks,
@@ -12754,7 +12879,7 @@ mod tests {
     use gpui_component::input::Position;
     use nexus_domain::{
         BlockId, BlockStatus, ByteRange, InteractionMode, PaneId, PaneKind, ProjectionSnapshot,
-        SessionStatus, TerminalModes,
+        RemoteInteractionMode, SessionStatus, TerminalModes,
     };
     use nexus_ergonomics::{CommandDecoration, CommandValidityState, CompletionSource, Suggestion};
     use nexus_git_review::{DiffHunk, DiffLine, DiffLineKind, GitFileDiff, GitFileStatus};
@@ -12837,6 +12962,35 @@ mod tests {
     }
 
     #[test]
+    fn enhanced_ssh_keeps_block_timeline_for_non_alternate_commands() {
+        let enhanced = PaneKind::Ssh {
+            host_id: "host".to_owned(),
+            connection_id: "connection".to_owned(),
+            remote_mode: RemoteInteractionMode::Enhanced,
+        };
+        let classic = PaneKind::Ssh {
+            host_id: "host".to_owned(),
+            connection_id: "connection".to_owned(),
+            remote_mode: RemoteInteractionMode::Classic,
+        };
+        assert!(!inline_capture_visible_for(
+            InteractionMode::InlinePassthrough,
+            false,
+            &enhanced
+        ));
+        assert!(inline_capture_visible_for(
+            InteractionMode::InlinePassthrough,
+            false,
+            &classic
+        ));
+        assert!(inline_capture_visible_for(
+            InteractionMode::InlinePassthrough,
+            true,
+            &enhanced
+        ));
+    }
+
+    #[test]
     fn command_validation_colors_known_commands_without_marking_missing_commands_red() {
         let known = CommandDecoration {
             range: ByteRange::new(0, 5),
@@ -12855,6 +13009,35 @@ mod tests {
         assert_eq!(
             composer_validation_color("nope!", &[missing], &[]),
             crate::theme::Palette::foreground()
+        );
+    }
+
+    #[test]
+    fn directory_browser_prefers_readable_relative_quoted_cd_commands() {
+        let current = PathBuf::from("/Users/user/project");
+        assert_eq!(
+            directory_change_command(
+                nexus_domain::ShellFamily::Zsh,
+                &current,
+                &current.join("config")
+            ),
+            "cd 'config'"
+        );
+        assert_eq!(
+            directory_change_command(
+                nexus_domain::ShellFamily::Bash,
+                &current,
+                PathBuf::from("/Users/user").as_path()
+            ),
+            "cd '..'"
+        );
+        assert_eq!(
+            directory_change_command(
+                nexus_domain::ShellFamily::Bash,
+                &current,
+                PathBuf::from("/srv/releases").as_path()
+            ),
+            "cd '/srv/releases'"
         );
     }
 

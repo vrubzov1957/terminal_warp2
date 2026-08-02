@@ -177,6 +177,17 @@ export NEXUS_REMOTE=1
 export TERM_PROGRAM=NexusTerminal
 export NEXUS_SESSION_ID='__NEXUS_REMOTE_SESSION__'
 export NEXUS_INTEGRATION_VERSION=2
+NEXUS_REMOTE_PLATFORM="$(uname -s 2>/dev/null | tr '[:upper:]' '[:lower:]' | tr -cd '[:alnum:]_.-' | cut -c1-64)"
+if [[ -r /etc/os-release ]]; then
+    __NEXUS_OS_ID="$(sed -n 's/^ID=//p' /etc/os-release | head -n 1 | tr -d '"' | tr '[:upper:]' '[:lower:]' | tr -cd '[:alnum:]_.-' | cut -c1-64)"
+    [[ -n "$__NEXUS_OS_ID" ]] && NEXUS_REMOTE_PLATFORM="$__NEXUS_OS_ID"
+fi
+export NEXUS_REMOTE_PLATFORM
+case ":${HISTCONTROL:-}:" in
+    *:ignorespace:*|*:ignoreboth:*) ;;
+    *) HISTCONTROL="${HISTCONTROL:+${HISTCONTROL}:}ignorespace" ;;
+esac
+export HISTCONTROL
 __NEXUS_COMMAND_ACTIVE=0
 __NEXUS_IN_PROMPT=0
 
@@ -187,7 +198,7 @@ __nexus_osc() {
 __nexus_private_event() {
     local event="$1"
     local caps="${2:-osc133,osc7}"
-    __nexus_osc "633;Nexus;session=${NEXUS_SESSION_ID};version=${NEXUS_INTEGRATION_VERSION};shell=bash;event=${event};caps=${caps}"
+    __nexus_osc "633;Nexus;session=${NEXUS_SESSION_ID};version=${NEXUS_INTEGRATION_VERSION};shell=bash;platform=${NEXUS_REMOTE_PLATFORM};event=${event};caps=${caps}"
 }
 
 __nexus_emit_marker() {
@@ -927,7 +938,10 @@ mod tests {
         assert!(launcher.contains("exec bash --noprofile --rcfile <(printf"));
         assert!(launcher.contains("__SESSION__"));
         assert!(launcher.contains("source ~/.bashrc"));
-        assert!(launcher.contains("633;Nexus;session=${NEXUS_SESSION_ID};version=${NEXUS_INTEGRATION_VERSION};shell=bash;event=${event}"));
+        assert!(launcher.contains("633;Nexus;session=${NEXUS_SESSION_ID};version=${NEXUS_INTEGRATION_VERSION};shell=bash;platform=${NEXUS_REMOTE_PLATFORM};event=${event}"));
+        assert!(launcher.contains("HISTCONTROL"));
+        assert!(launcher.contains("ignorespace"));
+        assert!(launcher.contains("/etc/os-release"));
         assert!(launcher.contains("event=bootstrap-prompt-ready"));
         assert!(launcher.contains("event=B"));
         assert!(launcher.contains("133;B"));

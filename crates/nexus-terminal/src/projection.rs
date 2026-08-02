@@ -414,6 +414,7 @@ impl SemanticPerformer {
         let mut session = None;
         let mut version = None;
         let mut shell = None;
+        let mut remote_platform = None;
         let mut event = None;
         let mut capabilities = BTreeSet::new();
         let mut catalog_kind = None;
@@ -426,6 +427,7 @@ impl SemanticPerformer {
                 "session" => session = Some(value),
                 "version" => version = Some(value),
                 "shell" => shell = Some(value),
+                "platform" => remote_platform = sanitize_remote_platform(value),
                 "event" => event = Some(value),
                 "caps" => {
                     capabilities.extend(value.split(',').filter_map(sanitize_catalog_value));
@@ -472,6 +474,9 @@ impl SemanticPerformer {
             self.snapshot.shell_integration.session_matches = true;
             self.snapshot.shell_integration.version = version.map(ToOwned::to_owned);
             self.snapshot.shell_integration.shell = shell.map(ToOwned::to_owned);
+            if remote_platform.is_some() {
+                self.snapshot.shell_integration.remote_platform = remote_platform;
+            }
             self.snapshot.shell_integration.capabilities = capabilities;
             self.snapshot.shell_integration.trust = IntegrationTrust::NexusVerified;
             self.snapshot.status = SessionStatus::Ready;
@@ -906,6 +911,19 @@ fn decode_file_uri(raw: &str) -> Option<(PathBuf, bool)> {
     Some((path, remote))
 }
 
+fn sanitize_remote_platform(value: &str) -> Option<String> {
+    let normalized = value.trim().to_ascii_lowercase();
+    if normalized.is_empty()
+        || normalized.len() > 64
+        || !normalized
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        return None;
+    }
+    Some(normalized)
+}
+
 fn sanitize_catalog_value(value: &str) -> Option<String> {
     let value = value.trim();
     if value.is_empty() || value.len() > 256 {
@@ -981,6 +999,37 @@ mod tests {
         assert_eq!(snapshot.blocks.len(), 1);
         assert_eq!(snapshot.blocks[0].exit_code, Some(0));
         assert_eq!(snapshot.blocks[0].plain_output(), "hello");
+    }
+
+    #[test]
+    fn trusted_remote_marker_records_bounded_platform_identity() {
+        let mut engine = engine();
+        let marker = osc(&format!(
+            "633;Nexus;session={};version=2;shell=bash;platform=ubuntu;event=A;caps=osc133,osc7",
+            engine.performer.session_id
+        ));
+        engine.advance(&marker);
+        engine.advance(&osc("133;A"));
+        assert_eq!(
+            engine
+                .snapshot()
+                .shell_integration
+                .remote_platform
+                .as_deref(),
+            Some("ubuntu")
+        );
+
+        let marker_without_platform = trusted_marker(&engine, "B");
+        engine.advance(&marker_without_platform);
+        engine.advance(&osc("133;B"));
+        assert_eq!(
+            engine
+                .snapshot()
+                .shell_integration
+                .remote_platform
+                .as_deref(),
+            Some("ubuntu")
+        );
     }
 
     #[test]

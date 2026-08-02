@@ -68,6 +68,8 @@ pub struct ShellIntegrationInfo {
     pub trust: IntegrationTrust,
     pub version: Option<String>,
     pub shell: Option<String>,
+    #[serde(default)]
+    pub remote_platform: Option<String>,
     pub session_matches: bool,
     pub capabilities: BTreeSet<String>,
     pub catalog_generation: u64,
@@ -80,6 +82,7 @@ impl Default for ShellIntegrationInfo {
             trust: IntegrationTrust::None,
             version: None,
             shell: None,
+            remote_platform: None,
             session_matches: false,
             capabilities: BTreeSet::new(),
             catalog_generation: 0,

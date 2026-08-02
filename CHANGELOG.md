@@ -1,3 +1,12 @@
+## 0.3.42 — 2026-08-02
+
+- Replaced the overlapping tab scrollbar wrapper with a direct sequential flex row, keeping tabs, Settings, the plus button and the double-click gap independently clickable and reorderable.
+- Kept ordinary Enhanced SSH commands in the native pinned/Warp-style block presentation while reserving full terminal capture for Classic SSH, explicit expansion and alternate-screen programs.
+- Added bounded remote platform reporting, remote prompt labels, a server-welcome startup card and remote Bash `HISTCONTROL=ignorespace` support for private submissions.
+- Made mascot activity follow trusted running command blocks instead of the lifetime of an SSH client process.
+- Corrected SSH host-card actions and status: neutral disconnected state, New versus Open semantics, live-only Files/Disconnect, and a hover/copy diagnostic info control.
+- Clamped block menus to the terminal area when the side panel is open, switched adjacent folder navigation to compact quoted relative `cd` commands, and fixed positive coloring for ordinary known command names.
+
 ## 0.3.41 — 2026-08-02
 
 - Fixed the tab-strip GPUI builder order so tabs, Settings, the plus button and the free gap remain direct horizontal flex children before scrollbar conversion; this removes left-edge stacking and restores `scroll_to_item`.
@@ -51,15 +60,6 @@
 - Added Unified/Split Git Review layout switching, paired deletion/addition rows, changed-span emphasis, no-wrap horizontal scrolling and collapsible file navigation.
 - Added a full-pane Search Review opened from Workspace Search/Quick Open without losing result ordering or selection. It preserves the picker model for return, renders three-line-context hunks with line numbers and blue match emphasis, supports keyboard navigation, and provides Open/Reveal actions.
 - Reused the same review-surface geometry, file-sidebar behavior, action controls and bounded no-wrap content strategy across Git and Search while keeping their domain data models separate.
-
-## 0.3.35 — explicit skill launcher and host mini-GUI (2026-08-02)
-
-- Made `/skill ` the only automatic package-picker trigger; Escape closes the picker and Enter inserts the selected package name without executing it.
-- Added manifest-declared positional arguments, type/default validation, argument-count badges, Lua `arg`/`host.context.arguments()` delivery and bare trigger aliases.
-- Added a host-owned mini-app launch surface with manifest customization, native file/folder selection, drag-and-drop, a scrollable path list, mixed scalar/path argument binding and an explicit Run action.
-- Added optional bounded mini-app completion blocks through `[skills].emit_completion_block`, including a fallback completion message for output-free actions.
-- Kept agent skills visible but excluded them from the Luau GUI action until Agent Runtime activation is implemented.
-- Restored the single-owner terminal scroll layout with a shrinking flex spacer so short block histories remain anchored above the composer.
 
 ## 0.3.34 — indexed skill resolution and local package-manager scaffold (2026-08-02)
 
@@ -424,3 +424,12 @@
 ## 0.1.0 — baseline alpha
 
 - Initial GPUI UI, PTY runtime, semantic projection, native composer and block timeline.
+
+## 0.3.35 — explicit skill launcher and host mini-GUI (2026-08-02)
+
+- Made `/skill ` the only automatic package-picker trigger; Escape closes the picker and Enter inserts the selected package name without executing it.
+- Added manifest-declared positional arguments, type/default validation, argument-count badges, Lua `arg`/`host.context.arguments()` delivery and bare trigger aliases.
+- Added a host-owned mini-app launch surface with manifest customization, native file/folder selection, drag-and-drop, a scrollable path list, mixed scalar/path argument binding and an explicit Run action.
+- Added optional bounded mini-app completion blocks through `[skills].emit_completion_block`, including a fallback completion message for output-free actions.
+- Kept agent skills visible but excluded them from the Luau GUI action until Agent Runtime activation is implemented.
+- Restored the single-owner terminal scroll layout with a shrinking flex spacer so short block histories remain anchored above the composer.

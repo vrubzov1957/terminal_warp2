@@ -54,8 +54,8 @@ require("fn side_panel_icon_button" in workspace and ".child(caption)" in worksp
         "SSH/Workspace side-panel controls are not labeled native themed controls")
 require("Button::new(id)" not in workspace.split("fn side_panel_icon_button", 1)[1].split("fn ", 1)[0],
         "legacy black component button remains in side-panel helper")
-require('return ("disconnected", Palette::warning());' in workspace,
-        "ended SSH session is still presented as connected")
+require('return ("disconnected", Palette::muted());' in workspace,
+        "ended SSH session is not presented as a neutral disconnected state")
 require("this.open_settings(cx);" in workspace,
         "AI settings action does not use the persistent Settings-tab lifecycle")
 
@@ -97,7 +97,7 @@ require("prompt_history_draft.clone()" in pane,
         "Down does not restore the draft that started history navigation")
 require("fn open_cwd_browser" in pane and "DirectoryNavigation(PathBuf)" in pane,
         "current-directory browser is absent")
-require("Set-Location" in pane and "cd --" in pane,
+require("Set-Location" in pane and "directory_change_command" in pane,
         "cwd browser does not submit a visible shell-native directory change")
 require("this.open_cwd_browser(window, cx);" in pane,
         "cwd chip is not connected to the folder browser")

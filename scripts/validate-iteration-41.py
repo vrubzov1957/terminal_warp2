@@ -32,11 +32,14 @@ require(ssh.count("mut stderr: impl Read + Send + 'static") == 1, "duplicate SSH
 tab_strip = workspace[workspace.find('id("workspace-tab-scroll")') : workspace.find('id("toggle-fullscreen-button")')]
 require(tab_strip, "tab-strip source section is missing")
 children_at = tab_strip.find(".children(self.tabs.iter()")
-overflow_at = tab_strip.find(".overflow_x_scrollbar()")
-require(children_at >= 0 and overflow_at > children_at, "tabs are attached after Scrollable conversion and can stack")
-require('id("workspace-tab-scroll-content")' not in tab_strip, "nested tab content breaks direct scroll_to_item indexing")
+require(children_at >= 0, "tab strip does not attach tabs to the direct flex row")
+require(".overflow_x_scrollbar()" not in tab_strip,
+        "tab strip still converts the flex owner into the overlapping scrollbar wrapper")
+require(".track_scroll(&self.tab_scroll)" not in tab_strip,
+        "tab strip still tracks the obsolete scrollbar owner")
+require('id("workspace-tab-scroll-content")' not in tab_strip, "nested tab content breaks tab geometry")
 require(tab_strip.find('id("new-tab-button")') < tab_strip.find('id("workspace-tab-gap")'), "plus is not directly before the free gap")
-gap = tab_strip[tab_strip.find('id("workspace-tab-gap")') : overflow_at]
+gap = tab_strip[tab_strip.find('id("workspace-tab-gap")') :]
 require("window_control_area(WindowControlArea::Drag)" not in gap, "window drag control still consumes tab-gap double clicks")
 require("last_tab_gap_click" in gap and "create_tab" in gap, "double-click new-session fallback is missing")
 
@@ -60,7 +63,8 @@ require('"Blocks on"' in workspace and '"Blocks off"' in workspace, "host-card E
 require("fn set_ssh_host_remote_mode" in workspace, "host mode persistence helper is missing")
 require("RemoteInteractionMode::Enhanced" in workspace and "RemoteInteractionMode::Classic" in workspace,
         "tab reuse is not filtered by actual SSH pane mode")
-require("if !this.open_existing_ssh_tab" in workspace, "Open does not create a new channel after a mode mismatch")
+require("presence.has_live_session()" in workspace and "connect_new_ssh_session" in workspace,
+        "SSH host cards do not separate Open from New channel semantics")
 require("turn Blocks on for this host" in ssh, "Classic-mode diagnostic does not identify the visible activation control")
 
 for path in [
