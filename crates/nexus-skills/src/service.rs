@@ -7,11 +7,13 @@ use crate::{
     command::SkillCliCommand,
     development::{initialize_skill_project, update_skill_entrypoint_hash},
     manifest::{PackageKind, parse_lenient_version},
-    package::{PackageDiagnosticLevel, PackageLoadMode, SkillPackage, SkillSummary},
+    package::{
+        PackageDiagnosticLevel, PackageLoadMode, SkillPackage, SkillSummary, ignored_package_entry,
+    },
     runtime::{MiniAppRuntimeEvent, PermissionBroker, execute},
 };
 use directories::ProjectDirs;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
@@ -23,6 +25,9 @@ use std::{
 };
 
 const HOST_API_VERSION: &str = "1.0.0";
+const MAX_TAPS: usize = 64;
+const MAX_TAP_SOURCE_BYTES: usize = 2_048;
+const MAX_TAP_FILE_BYTES: u64 = 256 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct SkillServiceConfig {
@@ -142,6 +147,7 @@ pub struct SkillService {
     managed_root: Arc<PathBuf>,
     catalog_directory: Arc<PathBuf>,
     catalog_url: Arc<str>,
+    mutations: Arc<Mutex<()>>,
     enabled: bool,
 }
 
@@ -185,6 +191,7 @@ impl SkillService {
             managed_root: Arc::new(managed_root),
             catalog_directory: Arc::new(catalog_directory),
             catalog_url: Arc::from(config.catalog_url.unwrap_or_default()),
+            mutations: Arc::new(Mutex::new(())),
             enabled: config.enabled,
         };
         service.refresh_for_workspace(None);
@@ -205,6 +212,7 @@ impl SkillService {
             managed_root: Arc::new(managed_root),
             catalog_directory: Arc::new(catalog_directory),
             catalog_url: Arc::from(""),
+            mutations: Arc::new(Mutex::new(())),
             enabled: true,
         };
         service.refresh_for_workspace(None);
@@ -359,7 +367,7 @@ impl SkillService {
             }
             SkillCliCommand::Update => Ok(SkillCommandOutcome::Notice(self.update_catalog()?)),
             SkillCliCommand::Upgrade { package } => Ok(SkillCommandOutcome::Notice(
-                self.upgrade(package.as_deref())?,
+                self.upgrade(package.as_deref(), &workspace_root)?,
             )),
             SkillCliCommand::Install { reference } => Ok(SkillCommandOutcome::Notice(
                 self.install_reference(&reference, &workspace_root)?,
@@ -410,56 +418,163 @@ impl SkillService {
 
     pub fn install_from_folder(&self, source: impl AsRef<Path>) -> anyhow::Result<SkillSummary> {
         let package = SkillPackage::load(source.as_ref())?;
+        self.install_loaded_package(package)
+    }
+
+    fn install_catalog_artifact(
+        &self,
+        entry: &SkillCatalogEntry,
+        source: &Path,
+    ) -> anyhow::Result<SkillSummary> {
+        let package = SkillPackage::load(source)?;
+        anyhow::ensure!(
+            package.manifest.id == entry.id,
+            "catalog artifact id mismatch: index declares {}, package declares {}",
+            entry.id,
+            package.manifest.id
+        );
+        anyhow::ensure!(
+            Version::parse(&package.manifest.version)? == Version::parse(&entry.version)?,
+            "catalog artifact version mismatch: index declares {}, package declares {}",
+            entry.version,
+            package.manifest.version
+        );
+        anyhow::ensure!(
+            package.manifest.kind
+                == (if entry.is_agent_skill() {
+                    PackageKind::AgentSkill
+                } else {
+                    PackageKind::MiniApp
+                }),
+            "catalog artifact kind does not match the catalog entry"
+        );
+        self.install_loaded_package(package)
+    }
+
+    fn install_loaded_package(&self, package: SkillPackage) -> anyhow::Result<SkillSummary> {
+        let _mutation = self.mutations.lock();
         anyhow::ensure!(
             package.is_runnable(),
             "package is invalid and was not installed"
         );
         fs::create_dir_all(self.managed_root.as_ref())?;
         let destination = self.managed_root.join(&package.manifest.id);
-        let temporary = self.managed_root.join(format!(
-            ".{}.install-{}",
-            package.manifest.id,
-            uuid::Uuid::new_v4()
-        ));
-        copy_package_tree(package.root.as_ref(), &temporary)?;
-        let verified = SkillPackage::load(&temporary)?;
-        anyhow::ensure!(
-            verified.content_hash == package.content_hash,
-            "managed package copy failed integrity verification"
-        );
-        let backup = self.managed_root.join(format!(
-            ".{}.previous-{}",
-            package.manifest.id,
-            uuid::Uuid::new_v4()
-        ));
-        if destination.exists() {
-            fs::rename(&destination, &backup)?;
+        match fs::symlink_metadata(&destination) {
+            Ok(metadata) => anyhow::ensure!(
+                metadata.is_dir() && !metadata.file_type().is_symlink(),
+                "managed package destination must be a regular directory"
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+
+        // Transaction files live below a non-package directory so a crash cannot
+        // make a half-installed copy discoverable as a normal managed package.
+        let transaction_root = self.managed_root.join(".transactions");
+        fs::create_dir_all(&transaction_root)?;
+        let transaction_id = uuid::Uuid::new_v4();
+        let temporary =
+            transaction_root.join(format!("{}.install-{transaction_id}", package.manifest.id));
+        let backup =
+            transaction_root.join(format!("{}.previous-{transaction_id}", package.manifest.id));
+
+        let prepared_copy = (|| -> anyhow::Result<SkillPackage> {
+            copy_package_tree(package.root.as_ref(), &temporary)?;
+            let verified = SkillPackage::load(&temporary)?;
+            anyhow::ensure!(
+                verified.content_hash == package.content_hash,
+                "managed package copy failed integrity verification"
+            );
+            Ok(verified)
+        })();
+        if let Err(error) = prepared_copy {
+            let _ = fs::remove_dir_all(&temporary);
+            let _ = fs::remove_dir(&transaction_root);
+            return Err(error);
+        }
+
+        let had_previous = destination.exists();
+        if had_previous {
+            if let Err(error) = fs::rename(&destination, &backup) {
+                let _ = fs::remove_dir_all(&temporary);
+                let _ = fs::remove_dir(&transaction_root);
+                return Err(error.into());
+            }
         }
         if let Err(error) = fs::rename(&temporary, &destination) {
-            if backup.exists() {
-                let _ = fs::rename(&backup, &destination);
-            }
+            let rollback = if had_previous {
+                fs::rename(&backup, &destination)
+            } else {
+                Ok(())
+            };
             let _ = fs::remove_dir_all(&temporary);
-            return Err(error.into());
+            let _ = fs::remove_dir(&transaction_root);
+            return match rollback {
+                Ok(()) => Err(error.into()),
+                Err(rollback_error) => Err(anyhow::anyhow!(
+                    "failed to activate managed package: {error}; additionally failed to restore the previous package: {rollback_error}"
+                )),
+            };
         }
-        if backup.exists() {
-            fs::remove_dir_all(backup)?;
+
+        let activated = SkillPackage::load(&destination).and_then(|activated| {
+            anyhow::ensure!(
+                activated.content_hash == package.content_hash,
+                "activated managed package failed integrity verification"
+            );
+            Ok(activated)
+        });
+        let activated = match activated {
+            Ok(activated) => activated,
+            Err(error) => {
+                let remove_result = fs::remove_dir_all(&destination);
+                let rollback_result = if had_previous && remove_result.is_ok() {
+                    fs::rename(&backup, &destination)
+                } else {
+                    Ok(())
+                };
+                let _ = fs::remove_dir(&transaction_root);
+                let mut details = vec![error.to_string()];
+                if let Err(remove_error) = remove_result {
+                    details.push(format!(
+                        "failed to remove invalid activated package: {remove_error}"
+                    ));
+                }
+                if let Err(rollback_error) = rollback_result {
+                    details.push(format!(
+                        "failed to restore previous package: {rollback_error}"
+                    ));
+                }
+                return Err(anyhow::Error::msg(details.join("; ")));
+            }
+        };
+        if had_previous && let Err(error) = fs::remove_dir_all(&backup) {
+            tracing::warn!(
+                backup = %backup.display(),
+                error = %error,
+                "installed package is active but the previous transaction backup could not be removed"
+            );
         }
+        let _ = fs::remove_dir(&transaction_root);
+        let summary = activated.summary();
         let workspace_root = self.state.read().last_workspace_root.clone();
         self.refresh_for_workspace(workspace_root.as_deref());
-        Ok(package.summary())
+        Ok(summary)
     }
 
     pub fn uninstall(&self, skill_id: &str) -> anyhow::Result<()> {
+        let _mutation = self.mutations.lock();
         anyhow::ensure!(valid_package_id(skill_id), "invalid package id");
         let destination = self.managed_root.join(skill_id);
         anyhow::ensure!(
             destination.starts_with(self.managed_root.as_ref()),
             "package path escaped the managed root"
         );
+        let metadata = fs::symlink_metadata(&destination)
+            .map_err(|error| anyhow::anyhow!("mini-app {skill_id:?} is not installed: {error}"))?;
         anyhow::ensure!(
-            destination.exists(),
-            "mini-app {skill_id:?} is not installed"
+            metadata.is_dir() && !metadata.file_type().is_symlink(),
+            "managed package destination must be a regular directory"
         );
         fs::remove_dir_all(destination)?;
         let workspace_root = self.state.read().last_workspace_root.clone();
@@ -716,7 +831,7 @@ impl SkillService {
         if let Some(path) = resolve_catalog_local_path(&self.catalog_directory, &entry)
             && path.join("skill.toml").is_file()
         {
-            let summary = self.install_from_folder(path)?;
+            let summary = self.install_catalog_artifact(&entry, &path)?;
             return Ok(SkillCommandNotice::info(
                 "Mini-app installed",
                 format!(
@@ -769,11 +884,38 @@ impl SkillService {
         for source in sources {
             if let Some(directory) = local_catalog_source(&source) {
                 let index = SkillCatalogIndex::load_from_directory(&directory)?;
+                let canonical_directory = fs::canonicalize(&directory)?;
                 for mut entry in index.packages {
-                    if let Some(local_path) = entry.local_path.as_ref()
-                        && !local_path.is_absolute()
-                    {
-                        entry.local_path = Some(directory.join(local_path));
+                    if let Some(local_path) = entry.local_path.as_ref() {
+                        let candidate = if local_path.is_absolute() {
+                            local_path.clone()
+                        } else {
+                            directory.join(local_path)
+                        };
+                        let canonical_candidate = match fs::canonicalize(&candidate) {
+                            Ok(candidate) if candidate.starts_with(&canonical_directory) => {
+                                candidate
+                            }
+                            Ok(candidate) => {
+                                tracing::warn!(
+                                    package = %entry.id,
+                                    path = %candidate.display(),
+                                    catalog = %canonical_directory.display(),
+                                    "catalog local_path escaped the configured catalog directory"
+                                );
+                                continue;
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    package = %entry.id,
+                                    path = %candidate.display(),
+                                    error = %error,
+                                    "catalog local artifact path is unavailable"
+                                );
+                                continue;
+                            }
+                        };
+                        entry.local_path = Some(canonical_candidate);
                     }
                     merged.entry(entry.id.clone()).or_insert(entry);
                 }
@@ -814,7 +956,11 @@ impl SkillService {
         ))
     }
 
-    fn upgrade(&self, requested: Option<&str>) -> anyhow::Result<SkillCommandNotice> {
+    fn upgrade(
+        &self,
+        requested: Option<&str>,
+        workspace_root: &Path,
+    ) -> anyhow::Result<SkillCommandNotice> {
         let requested_id = requested.and_then(|reference| self.installed_id(reference));
         let state = self.state.read();
         let ids = match requested {
@@ -835,13 +981,14 @@ impl SkillService {
                 ),
             ));
         }
-        let mut local_updates = Vec::new();
+
+        let mut candidates = Vec::new();
         let mut deferred = Vec::new();
         for id in ids {
             let Some(installed) = state.packages.get(&id) else {
                 continue;
             };
-            let Some(entry) = catalog_entry(&state, &id) else {
+            let Some(entry) = catalog_entry(&state, &id).cloned() else {
                 continue;
             };
             let Some(catalog_version) = entry.parsed_version() else {
@@ -853,18 +1000,72 @@ impl SkillService {
             if catalog_version <= installed_version {
                 continue;
             }
-            if let Some(path) = resolve_catalog_local_path(&self.catalog_directory, entry)
-                && path.join("skill.toml").is_file()
-            {
-                local_updates.push((id, path));
-            } else {
-                deferred.push(format!("{} {}", entry.id, entry.version));
+            let Some(path) = resolve_catalog_local_path(&self.catalog_directory, &entry) else {
+                deferred.push(format!("{} {} (remote artifact)", entry.id, entry.version));
+                continue;
+            };
+            if !path.join("skill.toml").is_file() {
+                deferred.push(format!(
+                    "{} {} (artifact unavailable)",
+                    entry.id, entry.version
+                ));
+                continue;
             }
+            let candidate = match SkillPackage::load(&path) {
+                Ok(candidate) => candidate,
+                Err(error) => {
+                    deferred.push(format!("{} {} ({error})", entry.id, entry.version));
+                    continue;
+                }
+            };
+            if candidate.manifest.id != entry.id
+                || Version::parse(&candidate.manifest.version).ok() != Some(catalog_version)
+            {
+                deferred.push(format!(
+                    "{} {} (catalog metadata mismatch)",
+                    entry.id, entry.version
+                ));
+                continue;
+            }
+            if installed.manifest.permissions != candidate.manifest.permissions
+                || installed.manifest.normalized_capabilities()
+                    != candidate.manifest.normalized_capabilities()
+                || installed.manifest.all_binaries() != candidate.manifest.all_binaries()
+            {
+                deferred.push(format!(
+                    "{} {} (permission or binary declarations changed; explicit review required)",
+                    entry.id, entry.version
+                ));
+                continue;
+            }
+            let incompatible =
+                candidate
+                    .manifest
+                    .all_binaries()
+                    .into_iter()
+                    .find_map(|requirement| {
+                        let check = inspect_binary(&requirement, workspace_root);
+                        check.blocks_execution(requirement.required).then(|| {
+                            format!(
+                                "{} {} ({}: {})",
+                                entry.id,
+                                entry.version,
+                                check.program,
+                                binary_state_label(&check.state)
+                            )
+                        })
+                    });
+            if let Some(reason) = incompatible {
+                deferred.push(reason);
+                continue;
+            }
+            candidates.push((entry, path));
         }
         drop(state);
+
         let mut upgraded = Vec::new();
-        for (_, path) in local_updates {
-            let summary = self.install_from_folder(path)?;
+        for (entry, path) in candidates {
+            let summary = self.install_catalog_artifact(&entry, &path)?;
             upgraded.push(format!("{} {}", summary.id, summary.version));
         }
         if upgraded.is_empty() && deferred.is_empty() {
@@ -876,13 +1077,13 @@ impl SkillService {
         if !deferred.is_empty() {
             tracing::info!(
                 packages = ?deferred,
-                "remote mini-app upgrade transport is scaffolded for a later iteration"
+                "some mini-app upgrades require transport, compatibility fixes or explicit review"
             );
         }
         Ok(SkillCommandNotice::info(
             "Mini-app upgrade check complete",
             format!(
-                "Upgraded from local artifacts: {}. Awaiting future remote transport: {}.",
+                "Upgraded: {}. Deferred or blocked: {}.",
                 if upgraded.is_empty() {
                     "none".to_owned()
                 } else {
@@ -900,8 +1101,16 @@ impl SkillService {
     fn add_tap(&self, repository: &str) -> anyhow::Result<SkillCommandNotice> {
         let repository = repository.trim();
         anyhow::ensure!(!repository.is_empty(), "tap repository may not be empty");
+        anyhow::ensure!(
+            repository.len() <= MAX_TAP_SOURCE_BYTES && !repository.chars().any(char::is_control),
+            "tap repository must contain at most 2048 non-control bytes"
+        );
         let mut taps = self.load_taps()?;
         if !taps.taps.iter().any(|value| value == repository) {
+            anyhow::ensure!(
+                taps.taps.len() < MAX_TAPS,
+                "at most {MAX_TAPS} taps are supported"
+            );
             taps.taps.push(repository.to_owned());
             taps.taps.sort();
             taps.taps.dedup();
@@ -925,8 +1134,25 @@ impl SkillService {
 
     fn load_taps(&self) -> anyhow::Result<TapFile> {
         let path = self.catalog_directory.join("taps.toml");
-        match fs::read_to_string(path) {
-            Ok(source) => Ok(toml::from_str(&source)?),
+        match fs::metadata(&path) {
+            Ok(metadata) => {
+                anyhow::ensure!(
+                    metadata.is_file() && metadata.len() <= MAX_TAP_FILE_BYTES,
+                    "taps.toml must be a regular file no larger than 256 KiB"
+                );
+                let source = fs::read_to_string(path)?;
+                let taps: TapFile = toml::from_str(&source)?;
+                anyhow::ensure!(taps.taps.len() <= MAX_TAPS, "too many configured taps");
+                anyhow::ensure!(
+                    taps.taps.iter().all(|value| {
+                        !value.trim().is_empty()
+                            && value.len() <= MAX_TAP_SOURCE_BYTES
+                            && !value.chars().any(char::is_control)
+                    }),
+                    "configured tap source is invalid"
+                );
+                Ok(taps)
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(TapFile::default()),
             Err(error) => Err(error.into()),
         }
@@ -1197,11 +1423,18 @@ fn load_candidate(
         Ok(package) => {
             let id = package.manifest.id.clone();
             if let Some(previous) = packages.insert(id.clone(), Arc::new(package)) {
+                let message = format!(
+                    "duplicate package id {id}: {} was replaced by {} according to configured root precedence",
+                    previous.root.display(),
+                    root.display()
+                );
+                errors.push(message.clone());
                 tracing::warn!(
                     package_id = %id,
                     previous = %previous.root.display(),
                     replacement = %root.display(),
-                    "later mini-app root replaced an earlier package with the same id"
+                    message = %message,
+                    "duplicate mini-app package id"
                 );
             }
         }
@@ -1213,6 +1446,9 @@ fn copy_package_tree(source: &Path, destination: &Path) -> anyhow::Result<()> {
     fs::create_dir_all(destination)?;
     for entry in fs::read_dir(source)? {
         let entry = entry?;
+        if ignored_package_entry(&entry.file_name()) {
+            continue;
+        }
         let metadata = fs::symlink_metadata(entry.path())?;
         anyhow::ensure!(
             !metadata.file_type().is_symlink(),
@@ -1263,10 +1499,16 @@ fn explicit_path(value: &str) -> bool {
 }
 
 fn valid_package_id(value: &str) -> bool {
+    let bytes = value.as_bytes();
     !value.is_empty()
         && value.len() <= 160
-        && value
-            .bytes()
+        && value != "catalog"
+        && value.bytes().all(|byte| !byte.is_ascii_uppercase())
+        && !value.contains("..")
+        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes
+            .iter()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
@@ -1433,5 +1675,58 @@ network = false
             panic!("expected package");
         };
         assert_eq!(package.manifest.id, "local-inventory");
+    }
+    #[test]
+    fn managed_install_excludes_unhashed_runtime_directories() {
+        let source = tempfile::tempdir().expect("source");
+        write_package(source.path(), "inventory", "print('ok')");
+        fs::create_dir(source.path().join("cache")).expect("cache");
+        fs::write(source.path().join("cache/untrusted.lua"), "error('no')").expect("file");
+        let managed = tempfile::tempdir().expect("managed");
+        let service = SkillService::with_roots([managed.path().to_path_buf()]);
+        service
+            .install_from_folder(source.path())
+            .expect("installation");
+        assert!(!managed.path().join("inventory/cache").exists());
+    }
+
+    #[test]
+    fn catalog_artifact_must_match_index_identity_and_version() {
+        let source = tempfile::tempdir().expect("source");
+        write_package(source.path(), "inventory", "print('ok')");
+        let managed = tempfile::tempdir().expect("managed");
+        let service = SkillService::with_roots([managed.path().to_path_buf()]);
+        let entry = SkillCatalogEntry {
+            id: "different-id".to_owned(),
+            name: "Different".to_owned(),
+            version: "0.1.0".to_owned(),
+            ..SkillCatalogEntry::default()
+        };
+        assert!(
+            service
+                .install_catalog_artifact(&entry, source.path())
+                .is_err()
+        );
+        assert!(!managed.path().join("inventory").exists());
+    }
+
+    #[test]
+    fn managed_package_ids_cannot_target_catalog_or_parent_directories() {
+        assert!(!valid_package_id(".."));
+        assert!(!valid_package_id("catalog"));
+        assert!(valid_package_id("media-batch-converter"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uninstall_refuses_managed_symlink_destinations() {
+        use std::os::unix::fs::symlink;
+
+        let managed = tempfile::tempdir().expect("managed");
+        let outside = tempfile::tempdir().expect("outside");
+        symlink(outside.path(), managed.path().join("inventory")).expect("symlink");
+        let service = SkillService::with_roots([managed.path().to_path_buf()]);
+        assert!(service.uninstall("inventory").is_err());
+        assert!(outside.path().is_dir());
     }
 }

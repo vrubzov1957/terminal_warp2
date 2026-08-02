@@ -6,7 +6,7 @@ version = 1
 
 [state.idle]
 label = "Ready"
-frame_hold = 4
+frame_hold = 8
 frames = ["[•‿•]", "[•ᴗ•]", "[•‿•]", "[·ᴗ·]"]
 
 [state.listening]

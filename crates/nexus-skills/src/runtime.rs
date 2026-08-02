@@ -1,21 +1,21 @@
 use crate::{
-    binary::ResolvedBinary,
+    binary::{ResolvedBinary, file_identity},
     manifest::{MiniAppCapabilities, MiniAppLimits, MiniAppPermissions, PermissionLevel},
-    package::{PackageLoadMode, SkillPackage},
+    package::{PackageLoadMode, SkillPackage, ignored_package_entry},
     path_guard::{PathScope, ScopedPath, WorkspacePathGuard},
     process::{
         ProcessRunRecord, detect_network_targets, invoke_declared_binary, parse_command_line,
         path_like_arguments,
     },
 };
-use mlua::{Lua, Table, Value, Variadic, VmState};
+use mlua::{Function, Lua, Table, Value, Variadic, VmState};
 use parking_lot::Mutex;
 use serde_json::Value as JsonValue;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _},
-    path::PathBuf,
+    path::{Component, Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU32, AtomicU64, Ordering},
@@ -474,13 +474,17 @@ impl RuntimeState {
         self.enforce_network(binary, &arguments, &network_targets)?;
 
         for candidate in path_like_arguments(&arguments) {
-            let scoped = self
+            let path = self
                 .guard
                 .resolve_existing(&candidate)
-                .or_else(|_| self.guard.resolve_output(&candidate));
-            if let Ok(path) = scoped
-                && path.is_outside_workspace()
-            {
+                .or_else(|_| self.guard.resolve_output(&candidate))
+                .or_else(|_| self.guard.resolve_create_path(&candidate))
+                .map_err(|error| {
+                    MiniAppRuntimeError::Filesystem(format!(
+                        "could not validate process path argument {candidate:?}: {error}"
+                    ))
+                })?;
+            if path.is_outside_workspace() {
                 if effective_options.may_write {
                     self.enforce_write_path(
                         &path,
@@ -551,6 +555,7 @@ pub(crate) fn execute(
     if reloaded.content_hash != package.content_hash {
         return Err(MiniAppRuntimeError::PackageChanged);
     }
+    let package = Arc::new(reloaded);
     if !package.is_runnable() {
         let errors = package
             .diagnostics
@@ -588,6 +593,16 @@ pub(crate) fn execute(
             .saturating_mul(1024 * 1024),
     )?;
     install_safe_environment(&lua, &state)?;
+    // The entrypoint and every package-local module are now resident in the VM.
+    // Recheck the package once more so a mutation during source loading cannot
+    // silently execute bytes outside the approved content hash.
+    let final_check = match package.load_mode {
+        PackageLoadMode::Verified => SkillPackage::load(package.root.as_ref())?,
+        PackageLoadMode::Development => SkillPackage::load_development(package.root.as_ref())?,
+    };
+    if final_check.content_hash != package.content_hash {
+        return Err(MiniAppRuntimeError::PackageChanged);
+    }
     let interrupt_count = Arc::new(AtomicU64::new(0));
     let interrupt_limit = package.manifest.limits.instruction_budget;
     let wall_limit = Duration::from_millis(package.manifest.limits.wall_time_ms);
@@ -643,6 +658,13 @@ pub(crate) fn execute(
 
 fn install_safe_environment(lua: &Lua, state: &Arc<RuntimeState>) -> mlua::Result<()> {
     let globals = lua.globals();
+    let original_os = globals.get::<Table>("os").ok();
+    let os_date = original_os
+        .as_ref()
+        .and_then(|table| table.get::<Value>("date").ok());
+    let os_difftime = original_os
+        .as_ref()
+        .and_then(|table| table.get::<Value>("difftime").ok());
     for forbidden in [
         "os",
         "io",
@@ -715,12 +737,20 @@ fn install_safe_environment(lua: &Lua, state: &Arc<RuntimeState>) -> mlua::Resul
         })?,
     )?;
     host.set_readonly(true);
+    let io = io_table(lua, state)?;
+    let os = os_table(lua, state, os_date, os_difftime)?;
+    let lfs = lfs_table(lua, state)?;
+    let json = json_table(lua)?;
+    let (package_table, require_function) =
+        package_module_environment(lua, &state.package, &lfs, &json)?;
     globals.set("host", host.clone())?;
     globals.set("nexus", host)?;
-    globals.set("io", io_table(lua, state)?)?;
-    globals.set("os", os_table(lua, state)?)?;
-    globals.set("lfs", lfs_table(lua, state)?)?;
-    globals.set("json", json_table(lua)?)?;
+    globals.set("io", io)?;
+    globals.set("os", os)?;
+    globals.set("package", package_table)?;
+    globals.set("require", require_function)?;
+    globals.set("lfs", lfs)?;
+    globals.set("json", json)?;
     let arg = lua.create_table_with_capacity(state.arguments.len(), 0)?;
     for (index, value) in state.arguments.iter().enumerate() {
         arg.set(index + 1, value.as_str())?;
@@ -728,6 +758,177 @@ fn install_safe_environment(lua: &Lua, state: &Arc<RuntimeState>) -> mlua::Resul
     arg.set_readonly(true);
     globals.set("arg", arg)?;
     Ok(())
+}
+
+fn package_module_environment(
+    lua: &Lua,
+    package: &SkillPackage,
+    lfs: &Table,
+    json: &Table,
+) -> mlua::Result<(Table, Function)> {
+    let mut modules = BTreeMap::new();
+    collect_package_lua_modules(
+        package.root.as_ref(),
+        package.root.as_ref(),
+        Path::new(package.manifest.entrypoint.as_str()),
+        &mut modules,
+    )
+    .map_err(mlua::Error::external)?;
+
+    let preload = lua.create_table()?;
+    let lfs_module = lfs.clone();
+    preload.set(
+        "lfs",
+        lua.create_function(move |_, _: Value| Ok(lfs_module.clone()))?,
+    )?;
+    let json_module = json.clone();
+    preload.set(
+        "json",
+        lua.create_function(move |_, _: Value| Ok(json_module.clone()))?,
+    )?;
+    for (name, path) in modules {
+        let source = fs::read_to_string(&path).map_err(mlua::Error::external)?;
+        let chunk_name = path.to_string_lossy().into_owned();
+        let loader = lua.load(&source).set_name(chunk_name).into_function()?;
+        preload.set(name, loader)?;
+    }
+    preload.set_readonly(true);
+
+    let loaded = lua.create_table()?;
+    let package_table = lua.create_table()?;
+    package_table.set("path", "./?.lua;./?/init.lua")?;
+    package_table.set("cpath", "")?;
+    package_table.set("loaded", loaded.clone())?;
+    package_table.set("preload", preload.clone())?;
+    package_table.set("loadlib", Value::Nil)?;
+    package_table.set_readonly(true);
+
+    let loading = Arc::new(Mutex::new(BTreeSet::<String>::new()));
+    let loaded_for_require = loaded;
+    let preload_for_require = preload;
+    let loading_for_require = Arc::clone(&loading);
+    let require = lua.create_function(move |_, requested_name: String| {
+        let name = normalize_module_name(&requested_name).ok_or_else(|| {
+            mlua::Error::runtime(format!(
+                "invalid package-local module name {requested_name:?}"
+            ))
+        })?;
+        let cached = loaded_for_require.get::<Value>(name.as_str())?;
+        if !matches!(cached, Value::Nil | Value::Boolean(false)) {
+            return Ok(cached);
+        }
+        {
+            let mut loading = loading_for_require.lock();
+            if !loading.insert(name.clone()) {
+                return Err(mlua::Error::runtime(format!(
+                    "cyclic package-local require for {name:?}"
+                )));
+            }
+        }
+        let loader = preload_for_require.get::<Value>(name.as_str())?;
+        let result = match loader {
+            Value::Function(loader) => loader.call::<Value>(name.as_str()),
+            _ => Err(mlua::Error::runtime(format!(
+                "package-local module {name:?} was not found"
+            ))),
+        };
+        loading_for_require.lock().remove(&name);
+        let returned = result?;
+        let already_loaded = loaded_for_require.get::<Value>(name.as_str())?;
+        let value = if !matches!(already_loaded, Value::Nil | Value::Boolean(false)) {
+            already_loaded
+        } else if matches!(returned, Value::Nil) {
+            Value::Boolean(true)
+        } else {
+            returned
+        };
+        loaded_for_require.set(name, value.clone())?;
+        Ok(value)
+    })?;
+    Ok((package_table, require))
+}
+
+fn collect_package_lua_modules(
+    root: &Path,
+    directory: &Path,
+    entrypoint: &Path,
+    modules: &mut BTreeMap<String, PathBuf>,
+) -> Result<(), std::io::Error> {
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let path = entry.path();
+        if ignored_package_entry(&entry.file_name()) {
+            continue;
+        }
+        let metadata = fs::symlink_metadata(&path)?;
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        if metadata.is_dir() {
+            collect_package_lua_modules(root, &path, entrypoint, modules)?;
+            continue;
+        }
+        if !metadata.is_file() || path.extension().and_then(|value| value.to_str()) != Some("lua") {
+            continue;
+        }
+        let relative = path
+            .strip_prefix(root)
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        if relative == entrypoint {
+            continue;
+        }
+        let Some(name) = package_module_name(relative) else {
+            continue;
+        };
+        if modules.insert(name.clone(), path.clone()).is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("duplicate package-local module name {name:?}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn package_module_name(relative: &Path) -> Option<String> {
+    let without_extension = relative.with_extension("");
+    let mut components = without_extension
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(value) => value.to_str().map(ToOwned::to_owned),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if components.last().is_some_and(|value| value == "init") {
+        components.pop();
+    }
+    if components.is_empty() {
+        return None;
+    }
+    let name = components.join(".");
+    valid_module_name(&name).then_some(name)
+}
+
+fn normalize_module_name(name: &str) -> Option<String> {
+    if name.contains('\\') || name.starts_with('/') || name.ends_with('/') {
+        return None;
+    }
+    let normalized = name.replace('/', ".");
+    valid_module_name(&normalized).then_some(normalized)
+}
+
+fn valid_module_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 256
+        && name.split('.').all(|component| {
+            !component.is_empty()
+                && component != "."
+                && component != ".."
+                && component.len() <= 128
+                && component
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        })
 }
 
 fn context_table(lua: &Lua, state: &Arc<RuntimeState>) -> mlua::Result<Table> {
@@ -1082,7 +1283,12 @@ fn log_table(lua: &Lua, state: &Arc<RuntimeState>) -> mlua::Result<Table> {
     Ok(table)
 }
 
-fn os_table(lua: &Lua, state: &Arc<RuntimeState>) -> mlua::Result<Table> {
+fn os_table(
+    lua: &Lua,
+    state: &Arc<RuntimeState>,
+    date: Option<Value>,
+    difftime: Option<Value>,
+) -> mlua::Result<Table> {
     let table = lua.create_table()?;
     let execute_state = Arc::clone(state);
     table.set(
@@ -1148,18 +1354,7 @@ fn os_table(lua: &Lua, state: &Arc<RuntimeState>) -> mlua::Result<Table> {
     table.set(
         "getenv",
         lua.create_function(|_, name: String| {
-            let upper = name.to_ascii_uppercase();
-            if [
-                "TOKEN",
-                "SECRET",
-                "PASSWORD",
-                "PASSWD",
-                "PRIVATE_KEY",
-                "API_KEY",
-            ]
-            .iter()
-            .any(|marker| upper.contains(marker))
-            {
+            if !safe_environment_variable(&name) {
                 return Ok(None::<String>);
             }
             Ok(std::env::var(name).ok())
@@ -1179,8 +1374,34 @@ fn os_table(lua: &Lua, state: &Arc<RuntimeState>) -> mlua::Result<Table> {
         "clock",
         lua.create_function(move |_, ()| Ok(clock_started.elapsed().as_secs_f64()))?,
     )?;
+    if let Some(date) = date {
+        table.set("date", date)?;
+    }
+    if let Some(difftime) = difftime {
+        table.set("difftime", difftime)?;
+    }
     table.set_readonly(true);
     Ok(table)
+}
+
+fn safe_environment_variable(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "PATH"
+            | "HOME"
+            | "USER"
+            | "LOGNAME"
+            | "SHELL"
+            | "TERM"
+            | "COLORTERM"
+            | "LANG"
+            | "PWD"
+            | "OLDPWD"
+            | "TMPDIR"
+            | "TMP"
+            | "TEMP"
+    ) || upper.starts_with("LC_")
 }
 
 fn io_table(lua: &Lua, state: &Arc<RuntimeState>) -> mlua::Result<Table> {
@@ -1188,9 +1409,17 @@ fn io_table(lua: &Lua, state: &Arc<RuntimeState>) -> mlua::Result<Table> {
     let open_state = Arc::clone(state);
     table.set(
         "open",
-        lua.create_function(move |lua, (value, mode): (String, Option<String>)| {
-            open_lua_file(lua, &open_state, &value, mode.as_deref().unwrap_or("r"))
-        })?,
+        lua.create_function(
+            move |lua, (value, mode): (String, Option<String>)| match open_lua_file(
+                lua,
+                &open_state,
+                &value,
+                mode.as_deref().unwrap_or("r"),
+            ) {
+                Ok(file) => Ok((Some(file), None::<String>)),
+                Err(error) => Ok((None, Some(error.to_string()))),
+            },
+        )?,
     )?;
 
     let lines_state = Arc::clone(state);
@@ -1247,12 +1476,13 @@ fn open_lua_file(
 ) -> mlua::Result<Table> {
     state.host_call().map_err(mlua::Error::external)?;
     let normalized_mode = validate_file_mode(mode)?;
-    let write = normalized_mode.contains('w')
-        || normalized_mode.contains('a')
-        || normalized_mode.contains('+');
-    let append = normalized_mode.contains('a');
-    let truncate = normalized_mode.contains('w');
-    let path = if write {
+    let append = normalized_mode.starts_with('a');
+    let truncate = normalized_mode.starts_with('w');
+    let update = normalized_mode.contains('+');
+    let readable = normalized_mode.starts_with('r') || update;
+    let writable = truncate || append || update;
+    let creates = truncate || append;
+    let path = if creates {
         state
             .guard
             .resolve_output(value)
@@ -1263,24 +1493,25 @@ fn open_lua_file(
             .resolve_existing(value)
             .map_err(mlua::Error::external)?
     };
-    if write {
-        state
-            .enforce_write_path(&path, "open file for writing", None, &[])
-            .map_err(mlua::Error::external)?;
-    } else {
+    if readable {
         state
             .enforce_read_path(&path, "open file for reading")
             .map_err(mlua::Error::external)?;
     }
+    if writable {
+        state
+            .enforce_write_path(&path, "open file for writing", None, &[])
+            .map_err(mlua::Error::external)?;
+    }
     let mut options = OpenOptions::new();
-    options.read(!write || normalized_mode.contains('+'));
     options
-        .write(write)
-        .create(write)
+        .read(readable)
+        .write(writable)
+        .create(creates)
         .append(append)
         .truncate(truncate);
     let file = options.open(path.path()).map_err(mlua::Error::external)?;
-    file_table(lua, file, !write || normalized_mode.contains('+'), write)
+    file_table(lua, file, readable, writable)
 }
 
 fn file_table(lua: &Lua, file: File, readable: bool, writable: bool) -> mlua::Result<Table> {
@@ -1329,7 +1560,7 @@ fn file_table(lua: &Lua, file: File, readable: bool, writable: bool) -> mlua::Re
     let write_file = Arc::clone(&file);
     table.set(
         "write",
-        lua.create_function(move |_, (_self, values): (Table, Variadic<Value>)| {
+        lua.create_function(move |_, (file_handle, values): (Table, Variadic<Value>)| {
             if !writable {
                 return Err(mlua::Error::runtime("file is not writable"));
             }
@@ -1341,8 +1572,69 @@ fn file_table(lua: &Lua, file: File, readable: bool, writable: bool) -> mlua::Re
                 file.write_all(lua_value_to_string(&value).as_bytes())
                     .map_err(mlua::Error::external)?;
             }
-            Ok(true)
+            Ok(file_handle)
         })?,
+    )?;
+
+    let seek_file = Arc::clone(&file);
+    table.set(
+        "seek",
+        lua.create_function(
+            move |_, (_self, whence, offset): (Table, Option<String>, Option<i64>)| {
+                let whence = whence.as_deref().unwrap_or("cur");
+                let offset = offset.unwrap_or(0);
+                let position = match whence {
+                    "set" => {
+                        let offset = u64::try_from(offset).map_err(|_| {
+                            mlua::Error::runtime("file:seek('set') requires a non-negative offset")
+                        })?;
+                        SeekFrom::Start(offset)
+                    }
+                    "cur" => SeekFrom::Current(offset),
+                    "end" => SeekFrom::End(offset),
+                    _ => {
+                        return Err(mlua::Error::runtime(
+                            "file:seek whence must be 'set', 'cur' or 'end'",
+                        ));
+                    }
+                };
+                let mut guard = seek_file.lock();
+                let file = guard
+                    .as_mut()
+                    .ok_or_else(|| mlua::Error::runtime("attempt to use a closed file"))?;
+                file.seek(position).map_err(mlua::Error::external)
+            },
+        )?,
+    )?;
+
+    let lines_file = Arc::clone(&file);
+    table.set(
+        "lines",
+        lua.create_function(move |lua, _self: Table| {
+            if !readable {
+                return Err(mlua::Error::runtime("file is not readable"));
+            }
+            let iterator_file = Arc::clone(&lines_file);
+            lua.create_function(move |_, ()| {
+                let mut guard = iterator_file.lock();
+                let file = guard
+                    .as_mut()
+                    .ok_or_else(|| mlua::Error::runtime("attempt to use a closed file"))?;
+                read_line(file)
+            })
+        })?,
+    )?;
+
+    table.set(
+        "setvbuf",
+        lua.create_function(
+            |_, (_self, mode, _size): (Table, String, Option<usize>)| match mode.as_str() {
+                "no" | "full" | "line" => Ok(true),
+                _ => Err(mlua::Error::runtime(
+                    "file:setvbuf mode must be 'no', 'full' or 'line'",
+                )),
+            },
+        )?,
     )?;
 
     let flush_file = Arc::clone(&file);
@@ -1666,18 +1958,10 @@ fn lua_value_to_string(value: &Value) -> String {
 }
 
 fn verify_binary_identity(binary: &ResolvedBinary) -> Result<(), MiniAppRuntimeError> {
-    let metadata = fs::metadata(&binary.path)?;
-    if metadata.len() != binary.identity.size
-        || metadata.modified().ok() != binary.identity.modified
-    {
+    let current = file_identity(&binary.path)
+        .map_err(|_| MiniAppRuntimeError::BinaryUnavailable(binary.id.clone()))?;
+    if current != binary.identity {
         return Err(MiniAppRuntimeError::BinaryUnavailable(binary.id.clone()));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if metadata.dev() != binary.identity.device || metadata.ino() != binary.identity.inode {
-            return Err(MiniAppRuntimeError::BinaryUnavailable(binary.id.clone()));
-        }
     }
     Ok(())
 }
@@ -1820,11 +2104,111 @@ max_host_calls = 1
     }
 
     #[test]
+    fn package_local_require_loads_hashed_lua_modules_only() {
+        let root = tempfile::tempdir().expect("root");
+        fs::write(
+            root.path().join("helper.lua"),
+            "return { value = 'from-module' }",
+        )
+        .expect("module");
+        let package = write_package(
+            root.path(),
+            "local helper = require('helper')\nlocal json = require('json')\nlocal lfs = require('lfs')\nassert(json ~= nil and lfs ~= nil)\nprint(helper.value)",
+            "fs_scope = \"cwd_recursive\"\nmax_level = \"read\"",
+        );
+        let result = execute(
+            package,
+            BTreeMap::new(),
+            root.path().to_path_buf(),
+            Vec::new(),
+            Vec::new(),
+            allow_all_broker(),
+        )
+        .expect("run");
+        assert!(result.stdout.iter().any(|line| line == "from-module"));
+    }
+
+    #[test]
+    fn require_does_not_load_unhashed_cache_or_log_modules() {
+        let root = tempfile::tempdir().expect("root");
+        fs::create_dir(root.path().join("cache")).expect("cache");
+        fs::write(root.path().join("cache/hidden.lua"), "return true").expect("module");
+        let package = write_package(
+            root.path(),
+            "local ok = pcall(require, 'cache.hidden')\nassert(ok == false)",
+            "fs_scope = \"cwd_recursive\"\nmax_level = \"read\"",
+        );
+        execute(
+            package,
+            BTreeMap::new(),
+            root.path().to_path_buf(),
+            Vec::new(),
+            Vec::new(),
+            allow_all_broker(),
+        )
+        .expect("run");
+    }
+
+    #[test]
+    fn getenv_exposes_only_benign_compatibility_variables() {
+        assert!(safe_environment_variable("PATH"));
+        assert!(safe_environment_variable("LC_ALL"));
+        assert!(!safe_environment_variable("AWS_PROFILE"));
+        assert!(!safe_environment_variable("CUSTOM_CREDENTIAL"));
+        assert!(!safe_environment_variable("SSH_AUTH_SOCK"));
+    }
+
+    #[test]
+    fn read_update_mode_does_not_create_a_missing_file() {
+        let root = tempfile::tempdir().expect("root");
+        let package = write_package(
+            root.path(),
+            "local file, err = io.open('missing.txt', 'r+')\nassert(file == nil)\nassert(err ~= nil)",
+            "fs_scope = \"cwd_recursive\"\nmax_level = \"write\"",
+        );
+        execute(
+            package,
+            BTreeMap::new(),
+            root.path().to_path_buf(),
+            Vec::new(),
+            Vec::new(),
+            allow_all_broker(),
+        )
+        .expect("run");
+        assert!(!root.path().join("missing.txt").exists());
+    }
+
+    #[test]
+    fn update_file_handles_support_seek_and_lines_without_new_authority() {
+        let root = tempfile::tempdir().expect("root");
+        let package = write_package(
+            root.path(),
+            r#"local file = assert(io.open('roundtrip.txt', 'w+'))
+file:write('one\ntwo\n')
+assert(file:seek('set', 0) == 0)
+local lines = file:lines()
+assert(lines() == 'one')
+assert(lines() == 'two')
+file:close()"#,
+            "fs_scope = \"cwd_recursive\"\nmax_level = \"write\"",
+        );
+        execute(
+            package,
+            BTreeMap::new(),
+            root.path().to_path_buf(),
+            Vec::new(),
+            Vec::new(),
+            allow_all_broker(),
+        )
+        .expect("run");
+    }
+
+    #[test]
     fn forbidden_real_os_library_is_replaced_by_safe_shim() {
         let root = tempfile::tempdir().expect("root");
         let package = write_package(
             root.path(),
-            "assert(os ~= nil)\nassert(os.execute ~= nil)\nassert(package == nil)",
+            "assert(os ~= nil)\nassert(os.execute ~= nil)\nassert(os.date ~= nil)\nassert(package ~= nil)\nassert(package.loadlib == nil)",
             "fs_scope = \"cwd_recursive\"\nmax_level = \"read\"",
         );
         execute(

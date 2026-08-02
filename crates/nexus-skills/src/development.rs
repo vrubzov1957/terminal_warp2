@@ -26,20 +26,27 @@ pub fn initialize_skill_project(
     requested_directory: &str,
 ) -> anyhow::Result<SkillDevInitResult> {
     let directory = resolve_directory(working_directory, requested_directory);
-    anyhow::ensure!(
-        !directory.join("skill.toml").exists(),
-        "skill.toml already exists in {}",
-        directory.display()
-    );
-    fs::create_dir_all(&directory)?;
+    if let Ok(metadata) = fs::symlink_metadata(&directory) {
+        anyhow::ensure!(
+            !metadata.file_type().is_symlink(),
+            "skill directory may not be a symlink"
+        );
+    }
+    if let Ok(metadata) = fs::symlink_metadata(&directory) {
+        anyhow::ensure!(metadata.is_dir(), "skill destination must be a directory");
+        anyhow::ensure!(
+            fs::read_dir(&directory)?.next().is_none(),
+            "skill destination must be absent or empty"
+        );
+    }
     let folder_name = directory
         .file_name()
         .and_then(|value| value.to_str())
         .ok_or_else(|| anyhow::anyhow!("skill directory must have a UTF-8 name"))?;
     let package_id = package_id_from_folder(folder_name);
     anyhow::ensure!(
-        !package_id.is_empty(),
-        "skill directory name is not a valid package id"
+        !package_id.is_empty() && package_id != "catalog",
+        "skill directory name is not a valid or available package id"
     );
     let package_name = display_name_from_id(&package_id);
     let main_source = r#"-- A host-compatible trusted-local mini-app.
@@ -75,6 +82,10 @@ min_api_version = "1.0"
 # The host always provides a generic path-list launcher. These fields customize it.
 [ui]
 enabled = false
+# title = "Custom launch title"
+# description = "Short instructions shown above the host-rendered form."
+# run_label = "Process"
+# drop_label = "Drop inputs here"
 accepts_files = true
 accepts_directories = true
 allow_multiple = true
@@ -124,10 +135,38 @@ entrypoint_sha256 = "{entrypoint_hash}"
         directory.display()
     );
     let compat = "{\n  \"skill_version\": \"0.1.0\",\n  \"verified\": []\n}\n".to_owned();
-    write_new_file(&directory.join("main.lua"), main_source.as_bytes())?;
-    write_new_file(&directory.join("skill.toml"), manifest.as_bytes())?;
-    write_new_file(&directory.join("README.md"), readme.as_bytes())?;
-    write_new_file(&directory.join("compat.json"), compat.as_bytes())?;
+    let parent = directory
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("skill directory has no parent"))?;
+    fs::create_dir_all(parent)?;
+    let staging = parent.join(format!(
+        ".{}.skill-init-{}",
+        directory
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or("package"),
+        uuid::Uuid::new_v4()
+    ));
+    let prepared = (|| -> anyhow::Result<()> {
+        fs::create_dir(&staging)?;
+        write_new_file(&staging.join("main.lua"), main_source.as_bytes())?;
+        write_new_file(&staging.join("skill.toml"), manifest.as_bytes())?;
+        write_new_file(&staging.join("README.md"), readme.as_bytes())?;
+        write_new_file(&staging.join("compat.json"), compat.as_bytes())?;
+        SkillPackage::load(&staging)?;
+        Ok(())
+    })();
+    if let Err(error) = prepared {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+    if directory.exists() {
+        fs::remove_dir(&directory)?;
+    }
+    if let Err(error) = fs::rename(&staging, &directory) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(error.into());
+    }
 
     SkillPackage::load(&directory)?;
     Ok(SkillDevInitResult {
@@ -141,27 +180,41 @@ pub fn update_skill_entrypoint_hash(
     working_directory: &Path,
     requested_directory: &str,
 ) -> anyhow::Result<SkillDevHashResult> {
-    let directory = fs::canonicalize(resolve_directory(working_directory, requested_directory))?;
-    anyhow::ensure!(directory.is_dir(), "skill path is not a directory");
-    let manifest_path = directory.join("skill.toml");
-    let manifest_source = fs::read_to_string(&manifest_path)?;
-    let manifest_value: toml::Value = toml::from_str(&manifest_source)?;
-    let entrypoint = manifest_value
-        .get("entrypoint")
-        .and_then(toml::Value::as_str)
-        .unwrap_or("main.lua")
-        .to_owned();
+    let requested = resolve_directory(working_directory, requested_directory);
+    let metadata = fs::symlink_metadata(&requested)?;
     anyhow::ensure!(
-        !entrypoint.starts_with('/') && !entrypoint.contains("..") && !entrypoint.contains('\\'),
-        "entrypoint must remain inside the package"
+        metadata.is_dir() && !metadata.file_type().is_symlink(),
+        "skill path must be a regular directory, not a symlink"
     );
-    let entrypoint_path = directory.join(&entrypoint);
-    let metadata = fs::symlink_metadata(&entrypoint_path)?;
+    let directory = fs::canonicalize(requested)?;
+    let manifest_path = directory.join("skill.toml");
+    let manifest_metadata = fs::symlink_metadata(&manifest_path)?;
+    anyhow::ensure!(
+        manifest_metadata.is_file() && !manifest_metadata.file_type().is_symlink(),
+        "skill.toml must be a regular, non-symlink file"
+    );
+    anyhow::ensure!(
+        manifest_metadata.len() <= 1024 * 1024,
+        "skill.toml exceeds the 1 MiB source limit"
+    );
+    let manifest_source = fs::read_to_string(&manifest_path)?;
+    let development_package = SkillPackage::load_development(&directory)?;
+    anyhow::ensure!(
+        development_package.is_runnable(),
+        "package contains validation errors and cannot be rehashed"
+    );
+    let entrypoint = development_package.manifest.entrypoint.clone();
+    let entrypoint_path = development_package.entrypoint.as_ref();
+    let metadata = fs::symlink_metadata(entrypoint_path)?;
     anyhow::ensure!(
         metadata.is_file() && !metadata.file_type().is_symlink(),
         "entrypoint must be a regular non-symlink file"
     );
-    let sha256 = sha256_hex(&fs::read(&entrypoint_path)?);
+    anyhow::ensure!(
+        metadata.len() <= 1024 * 1024,
+        "entrypoint exceeds the 1 MiB source limit"
+    );
+    let sha256 = sha256_hex(&fs::read(entrypoint_path)?);
     let updated = replace_integrity_hash(&manifest_source, &sha256);
     atomic_replace(&manifest_path, updated.as_bytes())?;
 
@@ -277,7 +330,9 @@ fn atomic_replace(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("manifest has no parent directory"))?;
-    let temporary = parent.join(format!(".skill.toml.tmp-{}", uuid::Uuid::new_v4()));
+    let transaction_id = uuid::Uuid::new_v4();
+    let temporary = parent.join(format!(".skill.toml.tmp-{transaction_id}"));
+    let backup = parent.join(format!(".skill.toml.previous-{transaction_id}"));
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -286,13 +341,28 @@ fn atomic_replace(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
         let _ = fs::remove_file(&temporary);
         return Err(error.into());
     }
-    #[cfg(windows)]
-    if path.exists() {
-        fs::remove_file(path)?;
-    }
-    if let Err(error) = fs::rename(&temporary, path) {
+    drop(file);
+
+    if let Err(error) = fs::rename(path, &backup) {
         let _ = fs::remove_file(&temporary);
         return Err(error.into());
+    }
+    if let Err(error) = fs::rename(&temporary, path) {
+        let rollback = fs::rename(&backup, path);
+        let _ = fs::remove_file(&temporary);
+        return match rollback {
+            Ok(()) => Err(error.into()),
+            Err(rollback_error) => Err(anyhow::anyhow!(
+                "failed to activate updated manifest: {error}; failed to restore original manifest: {rollback_error}"
+            )),
+        };
+    }
+    if let Err(error) = fs::remove_file(&backup) {
+        tracing::warn!(
+            backup = %backup.display(),
+            error = %error,
+            "updated manifest is active but its transaction backup could not be removed"
+        );
     }
     Ok(())
 }
@@ -321,5 +391,18 @@ mod tests {
         let result = update_skill_entrypoint_hash(root.path(), "Media Tool").expect("hash");
         assert_eq!(result.entrypoint, "main.lua");
         SkillPackage::load(initialized.directory).expect("verified package");
+    }
+    #[test]
+    fn init_refuses_nonempty_destination_without_partial_writes() {
+        let root = tempfile::tempdir().expect("root");
+        let destination = root.path().join("existing");
+        fs::create_dir(&destination).expect("destination");
+        fs::write(destination.join("keep.txt"), "keep").expect("keep");
+        assert!(initialize_skill_project(root.path(), "existing").is_err());
+        assert_eq!(
+            fs::read_to_string(destination.join("keep.txt")).expect("preserved"),
+            "keep"
+        );
+        assert!(!destination.join("skill.toml").exists());
     }
 }

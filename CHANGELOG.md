@@ -1,3 +1,21 @@
+## 0.3.38 — 2026-08-02
+
+- Repaired iteration-37 Rust/GPUI compiler regressions in composer input clearing, scroll APIs and moved-string diagnostics.
+- Hardened Skills package IDs, staged dev/init/install transactions, catalog artifact verification and upgrade permission-change review.
+- Added bounded package-local `require`, safe Lua file seek/lines support and stricter environment/path handling.
+- Made path-like external-process arguments fail closed, strengthened binary identity with a bounded content fingerprint and made host overwrite/copy/move operations rollback-safe.
+- Expanded declarative Mini-App launcher labels/instructions while retaining host-owned GPUI and action-scoped permissions.
+
+## 0.3.37 — input routing, search deduplication and persistent Settings (2026-08-02)
+
+- Restricted command/path diagnostics to ordinary shell drafts; internal slash commands, skill selection, Ctrl+R, Workspace Search and Quick Open no longer receive false executable errors.
+- Stopped picker-row click propagation and preserved ranked overlay state across GPUI/IME Enter fallback, so `/skill` inserts correctly and Workspace Search Enter opens Search Review instead of refiltering the query.
+- Deduplicated Workspace Search and Search Review by file while retaining every match for preview hunks and restoring the same file selection on return.
+- Added visible vertical scrolling to long Search Review previews without removing horizontal no-wrap navigation.
+- Replaced the always-visible mini-app argument field with an Add argument editor and removable tags, and kept wheel input inside overflowing mini-app path lists.
+- Bounded and ellipsized prompt status text, darkened the private composer surface, and made the archived composer/input click target activate the existing new-process restore path.
+- Made Settings a persistent closable tab inside the shared scroll budget, removed layered tab gradients, reserved fixed title controls, and extended Settings search to concrete right-pane items.
+
 ## 0.3.36 — internal commands, split Git review and search review (2026-08-02)
 
 - Added a dedicated internal-command picker: typing `/` opens the bounded command list, `/skill` is inserted through picker acceptance, and internal commands bypass shell executable validation while remaining subject to their own parser and runtime checks.

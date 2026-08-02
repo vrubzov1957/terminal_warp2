@@ -8,7 +8,7 @@ impl Palette {
     pub const SURFACE_HEX: u32 = 0x30465a;
     pub const SURFACE_RAISED_HEX: u32 = 0x384d60;
     pub const SURFACE_MUTED_HEX: u32 = 0x273b4e;
-    pub const PRIVATE_SURFACE_HEX: u32 = 0x343941;
+    pub const PRIVATE_SURFACE_HEX: u32 = 0x202a35;
     pub const FOREGROUND_HEX: u32 = 0xd7dde4;
     pub const MUTED_HEX: u32 = 0x9aa9b6;
     pub const FAINT_HEX: u32 = 0x708393;

@@ -19,6 +19,9 @@ multiple = true
 [ui]
 enabled = true
 title = "Media Batch Converter"
+description = "Add media inputs, optionally add positional flags, then run the bounded conversion workflow."
+run_label = "Convert"
+drop_label = "Drop media files or folders here"
 accepts_files = true
 accepts_directories = true
 allow_multiple = true

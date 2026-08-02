@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     cmp::Reverse,
     fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 const MAX_CATALOG_BYTES: u64 = 8 * 1024 * 1024;
@@ -113,6 +113,9 @@ pub(crate) fn resolve_catalog_local_path(
     entry: &SkillCatalogEntry,
 ) -> Option<PathBuf> {
     let path = entry.local_path.as_ref()?;
+    if !valid_catalog_local_path(path) {
+        return None;
+    }
     Some(if path.is_absolute() {
         path.clone()
     } else {
@@ -205,13 +208,53 @@ fn ranked_catalog_entries(
 
 fn valid_catalog_entry(entry: &SkillCatalogEntry) -> bool {
     let id = entry.id.trim();
+    let bytes = id.as_bytes();
     !id.is_empty()
         && id.len() <= 160
-        && id
-            .bytes()
+        && id != "catalog"
+        && id.bytes().all(|byte| !byte.is_ascii_uppercase())
+        && !id.contains("..")
+        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes
+            .iter()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
         && !entry.name.trim().is_empty()
+        && entry.name.chars().count() <= 160
+        && entry.description.chars().count() <= 1_024
+        && !entry.name.chars().any(char::is_control)
+        && !entry.description.chars().any(char::is_control)
+        && entry
+            .source
+            .as_deref()
+            .is_none_or(|source| source.len() <= 2_048 && !source.chars().any(char::is_control))
+        && entry
+            .local_path
+            .as_deref()
+            .is_none_or(valid_catalog_local_path)
+        && entry.kind.as_deref().is_none_or(|kind| {
+            matches!(
+                kind,
+                "mini_app" | "mini-app" | "miniapp" | "agent_skill" | "agent-skill" | "agent"
+            )
+        })
+        && entry.aliases.len() <= 64
+        && entry.aliases.iter().all(|alias| {
+            !alias.trim().is_empty()
+                && alias.chars().count() <= 160
+                && !alias.chars().any(|character| character.is_control())
+        })
         && Version::parse(&entry.version).is_ok()
+}
+
+fn valid_catalog_local_path(path: &Path) -> bool {
+    let display = path.to_string_lossy();
+    display.len() <= 4_096
+        && !display.chars().any(char::is_control)
+        && (path.is_absolute()
+            || path
+                .components()
+                .all(|component| matches!(component, Component::Normal(_))))
 }
 
 #[cfg(test)]
@@ -238,5 +281,38 @@ mod tests {
     #[test]
     fn fuzzy_suggestion_matches_subsequence() {
         assert!(fuzzy_score("mbc", "media-batch-converter").is_some());
+    }
+    #[test]
+    fn catalog_filters_path_like_and_reserved_package_ids() {
+        for id in ["..", ".hidden", "a..b", "catalog", "Uppercase"] {
+            let entry = SkillCatalogEntry {
+                id: id.to_owned(),
+                name: "Invalid".to_owned(),
+                version: "1.0.0".to_owned(),
+                ..SkillCatalogEntry::default()
+            };
+            assert!(!valid_catalog_entry(&entry), "{id:?} must be rejected");
+        }
+        let unknown_kind = SkillCatalogEntry {
+            id: "valid-id".to_owned(),
+            name: "Invalid kind".to_owned(),
+            version: "1.0.0".to_owned(),
+            kind: Some("future-runtime".to_owned()),
+            ..SkillCatalogEntry::default()
+        };
+        assert!(!valid_catalog_entry(&unknown_kind));
+    }
+
+    #[test]
+    fn catalog_local_paths_cannot_escape_with_parent_components() {
+        let entry = SkillCatalogEntry {
+            id: "valid-id".to_owned(),
+            name: "Valid".to_owned(),
+            version: "1.0.0".to_owned(),
+            local_path: Some(PathBuf::from("../outside")),
+            ..SkillCatalogEntry::default()
+        };
+        assert!(!valid_catalog_entry(&entry));
+        assert!(resolve_catalog_local_path(Path::new("/cache"), &entry).is_none());
     }
 }

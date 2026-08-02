@@ -6,15 +6,19 @@ use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 use regex::Regex;
 use semver::Version;
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     env, fs,
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const PROBE_OUTPUT_LIMIT: usize = 64 * 1024;
+const BINARY_CHECK_CACHE_LIMIT: usize = 256;
+const BINARY_FINGERPRINT_WINDOW: usize = 64 * 1024;
 
 static BINARY_CHECK_CACHE: Lazy<Mutex<BTreeMap<String, BinaryCheck>>> =
     Lazy::new(|| Mutex::new(BTreeMap::new()));
@@ -23,6 +27,7 @@ static BINARY_CHECK_CACHE: Lazy<Mutex<BTreeMap<String, BinaryCheck>>> =
 pub struct BinaryFileIdentity {
     pub size: u64,
     pub modified: Option<SystemTime>,
+    pub fingerprint: String,
     #[cfg(unix)]
     pub device: u64,
     #[cfg(unix)]
@@ -104,8 +109,8 @@ pub(crate) fn inspect_binary(
             };
         }
     };
-    let metadata = match fs::metadata(&path) {
-        Ok(metadata) => metadata,
+    let identity = match file_identity(&path) {
+        Ok(identity) => identity,
         Err(error) => {
             return BinaryCheck {
                 id,
@@ -119,7 +124,6 @@ pub(crate) fn inspect_binary(
             };
         }
     };
-    let identity = file_identity(&metadata);
     let probe = match requirement.fixed_version_probe() {
         Ok(probe) => probe,
         Err(error) => {
@@ -168,7 +172,7 @@ pub(crate) fn inspect_binary(
                     help: requirement.help.clone(),
                     cache_hit: false,
                 };
-                BINARY_CHECK_CACHE.lock().insert(cache_key, check.clone());
+                cache_binary_check(cache_key, check.clone());
                 return check;
             }
         }
@@ -202,7 +206,7 @@ pub(crate) fn inspect_binary(
         help: requirement.help.clone(),
         cache_hit: false,
     };
-    BINARY_CHECK_CACHE.lock().insert(cache_key, check.clone());
+    cache_binary_check(cache_key, check.clone());
     check
 }
 
@@ -295,11 +299,13 @@ fn binary_cache_key(
     probe: &[String],
 ) -> String {
     format!(
-        "{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+        "{}|{}|{}|{}|{:?}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
         requirement.effective_id(),
         path.display(),
+        binary_identity_key(identity),
         identity.size,
         identity.modified,
+        identity.fingerprint,
         probe,
         requirement.version_regex,
         requirement.min_version,
@@ -310,6 +316,26 @@ fn binary_cache_key(
         requirement.access,
         requirement.network
     )
+}
+
+fn cache_binary_check(key: String, check: BinaryCheck) {
+    let mut cache = BINARY_CHECK_CACHE.lock();
+    if cache.len() >= BINARY_CHECK_CACHE_LIMIT
+        && let Some(oldest_key) = cache.keys().next().cloned()
+    {
+        cache.remove(&oldest_key);
+    }
+    cache.insert(key, check);
+}
+
+#[cfg(unix)]
+fn binary_identity_key(identity: &BinaryFileIdentity) -> String {
+    format!("{}:{}", identity.device, identity.inode)
+}
+
+#[cfg(not(unix))]
+fn binary_identity_key(_: &BinaryFileIdentity) -> String {
+    "platform-metadata".to_owned()
 }
 
 fn resolve_program(program: &str, workspace_root: &Path) -> Result<Option<PathBuf>, String> {
@@ -394,23 +420,41 @@ fn is_executable(_: &fs::Metadata) -> bool {
     true
 }
 
-fn file_identity(metadata: &fs::Metadata) -> BinaryFileIdentity {
+pub(crate) fn file_identity(path: &Path) -> Result<BinaryFileIdentity, std::io::Error> {
+    let mut file = fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    let mut hasher = Sha256::new();
+    hasher.update(metadata.len().to_le_bytes());
+    let mut first = vec![0_u8; BINARY_FINGERPRINT_WINDOW];
+    let first_read = file.read(&mut first)?;
+    hasher.update(&first[..first_read]);
+    if metadata.len() > u64::try_from(BINARY_FINGERPRINT_WINDOW).unwrap_or(u64::MAX) {
+        let offset = i64::try_from(BINARY_FINGERPRINT_WINDOW).unwrap_or(i64::MAX);
+        file.seek(SeekFrom::End(-offset))?;
+        let mut last = vec![0_u8; BINARY_FINGERPRINT_WINDOW];
+        let last_read = file.read(&mut last)?;
+        hasher.update(&last[..last_read]);
+    }
+    let fingerprint = format!("{:x}", hasher.finalize());
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
-        BinaryFileIdentity {
+        Ok(BinaryFileIdentity {
             size: metadata.len(),
             modified: metadata.modified().ok(),
+            fingerprint,
             device: metadata.dev(),
             inode: metadata.ino(),
-        }
+        })
     }
     #[cfg(not(unix))]
     {
-        BinaryFileIdentity {
+        Ok(BinaryFileIdentity {
             size: metadata.len(),
             modified: metadata.modified().ok(),
-        }
+            fingerprint,
+        })
     }
 }
 
@@ -497,5 +541,16 @@ mod tests {
         }
         let path = env::join_paths([bin]).expect("PATH");
         assert!(resolve_program_in_path("fake-tool", workspace.path(), &path).is_err());
+    }
+    #[test]
+    fn binary_fingerprint_changes_for_same_length_content() {
+        let directory = tempfile::tempdir().expect("directory");
+        let executable = directory.path().join("tool");
+        fs::write(&executable, b"first-content").expect("first");
+        let first = file_identity(&executable).expect("first identity");
+        fs::write(&executable, b"other-content").expect("second");
+        let second = file_identity(&executable).expect("second identity");
+        assert_eq!(first.size, second.size);
+        assert_ne!(first.fingerprint, second.fingerprint);
     }
 }

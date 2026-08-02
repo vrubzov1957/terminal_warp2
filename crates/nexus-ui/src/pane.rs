@@ -155,6 +155,8 @@ struct OverlayModel {
 struct MiniAppLaunchState {
     summary: SkillSummary,
     paths: Vec<PathBuf>,
+    arguments: Vec<String>,
+    argument_editor_open: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -227,6 +229,7 @@ struct WorkspaceSearchReviewState {
     root: PathBuf,
     query: String,
     entries: Arc<[WorkspaceSearchMatch]>,
+    all_matches: Arc<[WorkspaceSearchMatch]>,
     selected_index: usize,
     files_visible: bool,
     preview_generation: u64,
@@ -448,6 +451,7 @@ pub struct PaneView {
     restored_blocks: Vec<BlockRecord>,
     workspace_search_draft: String,
     workspace_search_cancellation: Option<CancellationToken>,
+    workspace_search_matches: Vec<WorkspaceSearchMatch>,
     mini_app_panel: Option<MiniAppPanelState>,
     mini_app_launch_args: Entity<InputState>,
     mini_app_blocks: Vec<BlockRecord>,
@@ -779,6 +783,7 @@ impl PaneView {
             restored_blocks: Vec::new(),
             workspace_search_draft: String::new(),
             workspace_search_cancellation: None,
+            workspace_search_matches: Vec::new(),
             mini_app_panel: None,
             mini_app_launch_args: mini_app_launch_args.clone(),
             mini_app_blocks: Vec::new(),
@@ -994,6 +999,14 @@ impl PaneView {
                                     | OverlayKind::Skills
                             )
                         });
+                    if active_composer_overlay.is_some()
+                        && is_overlay_enter_artifact(&previous_text, &new_text)
+                    {
+                        // Some GPUI/IME paths deliver the InputState change before the
+                        // PressEnter event. Keep the existing ranked selection intact;
+                        // PressEnter repairs the transient LF and accepts that selection.
+                        return;
+                    }
                     let programmatic_change = this.programmatic_history_change;
                     if programmatic_change {
                         this.programmatic_history_change = false;
@@ -1069,6 +1082,9 @@ impl PaneView {
                         (input.value().to_string(), input.cursor_position())
                     };
                     let repaired = remove_inserted_newline_before_cursor(&value, cursor);
+                    if this.overlay.is_some() {
+                        this.programmatic_history_change = true;
+                    }
                     state.update(cx, |input, cx| {
                         set_input_value(input, &repaired, window, cx);
                     });
@@ -2221,6 +2237,7 @@ impl PaneView {
             (text, cursor, selection, ime_active)
         });
         let editor_is_empty = text.trim().is_empty();
+        let uses_shell_diagnostics = self.composer_uses_shell_diagnostics(&text);
         let paste_active = self
             .paste_suppressed_until
             .is_some_and(|deadline| Instant::now() < deadline);
@@ -2256,9 +2273,7 @@ impl PaneView {
             self.config.ergonomics.autosuggestions.max_buffer_bytes,
             self.config.ergonomics.autosuggestions.max_suggestion_bytes,
         );
-        if editor_is_empty
-            || is_internal_command_draft(self.controller.editor_snapshot.text.as_ref())
-        {
+        if editor_is_empty || !uses_shell_diagnostics {
             self.path_decorations.clear();
             self.command_decorations.clear();
             self.controller.hide_suggestion();
@@ -2607,7 +2622,7 @@ impl PaneView {
 
     fn apply_editor_diagnostics(&mut self, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).value().to_string();
-        if text.trim().is_empty() {
+        if text.trim().is_empty() || !self.composer_uses_shell_diagnostics(&text) {
             self.path_decorations.clear();
             self.command_decorations.clear();
             self.composer.update(cx, |input, cx| {
@@ -2724,6 +2739,13 @@ impl PaneView {
                 cx.notify();
             }
         });
+    }
+
+    fn composer_uses_shell_diagnostics(&self, text: &str) -> bool {
+        shell_diagnostics_enabled(
+            self.overlay.as_ref().map(|overlay| overlay.picker.kind),
+            text,
+        )
     }
 
     fn reconcile_history(&mut self) {
@@ -3278,6 +3300,8 @@ impl PaneView {
         self.mini_app_panel = Some(MiniAppPanelState::Launch(MiniAppLaunchState {
             summary,
             paths: Vec::new(),
+            arguments: Vec::new(),
+            argument_editor_open: false,
         }));
         cx.notify();
     }
@@ -3286,29 +3310,16 @@ impl PaneView {
         let Some(MiniAppPanelState::Launch(launch)) = self.mini_app_panel.take() else {
             return;
         };
-        let extra = self.mini_app_launch_args.read(cx).value().to_string();
-        let parsed = parse_skill_cli(&format!("/skill {} {extra}", launch.summary.id));
-        let extra_arguments = match parsed {
-            Ok(Some(nexus_skills::SkillCliCommand::Run { arguments, .. })) => arguments,
-            Ok(_) => Vec::new(),
-            Err(error) => {
-                self.mini_app_panel = Some(MiniAppPanelState::Failed {
-                    name: launch.summary.name,
-                    message: error.to_string(),
-                });
-                cx.notify();
-                return;
-            }
-        };
-        let arguments = match skill_gui_arguments(&launch.summary, &launch.paths, extra_arguments) {
-            Ok(arguments) => arguments,
-            Err(message) => {
-                self.status_message = Some(brief_status(&message));
-                self.mini_app_panel = Some(MiniAppPanelState::Launch(launch));
-                cx.notify();
-                return;
-            }
-        };
+        let arguments =
+            match skill_gui_arguments(&launch.summary, &launch.paths, launch.arguments.clone()) {
+                Ok(arguments) => arguments,
+                Err(message) => {
+                    self.status_message = Some(brief_status(&message));
+                    self.mini_app_panel = Some(MiniAppPanelState::Launch(launch));
+                    cx.notify();
+                    return;
+                }
+            };
         if arguments.len() < launch.summary.minimum_argument_count {
             self.status_message = Some(format!(
                 "{} requires at least {} arguments",
@@ -3319,6 +3330,69 @@ impl PaneView {
             return;
         }
         self.prepare_skill_with_arguments(launch.summary, arguments, window, cx);
+    }
+
+    fn toggle_skill_gui_argument_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(MiniAppPanelState::Launch(launch)) = self.mini_app_panel.as_mut() else {
+            return;
+        };
+        launch.argument_editor_open = !launch.argument_editor_open;
+        if launch.argument_editor_open {
+            self.mini_app_launch_args
+                .update(cx, |input, cx| input.focus(window, cx));
+        } else {
+            self.mini_app_launch_args.update(cx, |input, cx| {
+                set_input_value(input, "", window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    fn add_skill_gui_argument(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let value = self.mini_app_launch_args.read(cx).value().trim().to_owned();
+        if value.is_empty() {
+            self.status_message = Some("Enter an argument before adding it".to_owned());
+            cx.notify();
+            return;
+        }
+        let parsed = parse_skill_cli(&format!("/skill placeholder {value}"));
+        let arguments = match parsed {
+            Ok(Some(nexus_skills::SkillCliCommand::Run { arguments, .. }))
+                if !arguments.is_empty() =>
+            {
+                arguments
+            }
+            Ok(_) => {
+                self.status_message = Some("No argument was parsed".to_owned());
+                cx.notify();
+                return;
+            }
+            Err(error) => {
+                self.status_message = Some(brief_status(&error.to_string()));
+                cx.notify();
+                return;
+            }
+        };
+        let Some(MiniAppPanelState::Launch(launch)) = self.mini_app_panel.as_mut() else {
+            return;
+        };
+        launch.arguments.extend(arguments);
+        launch.argument_editor_open = false;
+        self.mini_app_launch_args.update(cx, |input, cx| {
+            set_input_value(input, "", window, cx);
+        });
+        self.status_message = None;
+        cx.notify();
+    }
+
+    fn remove_skill_gui_argument(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(MiniAppPanelState::Launch(launch)) = self.mini_app_panel.as_mut() else {
+            return;
+        };
+        if index < launch.arguments.len() {
+            launch.arguments.remove(index);
+            cx.notify();
+        }
     }
 
     fn add_paths_to_skill_gui(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
@@ -3728,6 +3802,7 @@ impl PaneView {
             return;
         };
         self.workspace_search_draft = query.clone();
+        self.workspace_search_matches.clear();
         if let Some(token) = self.workspace_search_cancellation.take() {
             token.cancel();
         }
@@ -3819,6 +3894,8 @@ impl PaneView {
         {
             return;
         }
+        self.workspace_search_matches
+            .extend(batch.matches.iter().cloned());
         overlay
             .picker
             .append_items(batch.matches.into_iter().map(workspace_search_item));
@@ -3888,6 +3965,7 @@ impl PaneView {
             root,
             query,
             entries: Arc::from(entries),
+            all_matches: Arc::from(self.workspace_search_matches.clone()),
             selected_index,
             files_visible: true,
             preview_generation: 0,
@@ -3928,7 +4006,7 @@ impl PaneView {
         let query = review.query.clone();
         let selected_path = review.entries[review.selected_index].relative_path.clone();
         let matches = review
-            .entries
+            .all_matches
             .iter()
             .filter(|entry| entry.relative_path == selected_path)
             .cloned()
@@ -3996,7 +4074,8 @@ impl PaneView {
             return;
         };
         if let Some(selected) = review.entries.get(review.selected_index) {
-            review.return_overlay.picker.selected_id = Some(selected.stable_key());
+            review.return_overlay.picker.selected_id =
+                Some(workspace_search_path_key(&selected.relative_path));
         }
         self.workspace_search_draft = review.query.clone();
         self.overlay = Some(review.return_overlay);
@@ -6550,6 +6629,20 @@ impl PaneView {
         }
     }
 
+    fn overlay_exit_boundary(&self, cx: &Context<Self>) -> bool {
+        self.overlay.as_ref().is_some_and(|overlay| {
+            let input = self.composer.read(cx);
+            let value = input.value();
+            let cursor = input_cursor_byte(&input);
+            match overlay.picker.kind {
+                OverlayKind::WorkspaceSearch => value.is_empty() || cursor == 0,
+                OverlayKind::Commands => value == "/" || cursor <= 1,
+                OverlayKind::Skills => value == "/skill " || cursor <= "/skill ".len(),
+                OverlayKind::Completion | OverlayKind::History | OverlayKind::Files => false,
+            }
+        })
+    }
+
     fn handle_composer_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -6568,18 +6661,7 @@ impl PaneView {
         // The history/completion overlay intentionally keeps focus in the composer.
         // Route its navigation explicitly before InputState can consume the arrows.
         if self.overlay.is_some() && plain {
-            let overlay_exit_boundary = self.overlay.as_ref().is_some_and(|overlay| {
-                let input = self.composer.read(cx);
-                let value = input.value();
-                let cursor = input_cursor_byte(&input);
-                match overlay.picker.kind {
-                    OverlayKind::WorkspaceSearch => value.is_empty() || cursor == 0,
-                    OverlayKind::Commands => value == "/" || cursor <= 1,
-                    OverlayKind::Skills => value == "/skill " || cursor <= "/skill ".len(),
-                    OverlayKind::Completion | OverlayKind::History | OverlayKind::Files => false,
-                }
-            });
-            if overlay_exit_boundary && is_backspace_key(key) {
+            if self.overlay_exit_boundary(cx) && is_backspace_key(key) {
                 cx.stop_propagation();
                 self.close_overlay(true, window, cx);
                 return;
@@ -6750,17 +6832,7 @@ impl PaneView {
                 WorkspaceSearchMode::Path => "Quick Open",
                 WorkspaceSearchMode::Content | WorkspaceSearchMode::Combined => "Search",
             });
-        let overlay_at_exit_boundary = self.overlay.as_ref().is_some_and(|overlay| {
-            let input = self.composer.read(cx);
-            let value = input.value();
-            let cursor = input_cursor_byte(&input);
-            match overlay.picker.kind {
-                OverlayKind::WorkspaceSearch => value.is_empty() || cursor == 0,
-                OverlayKind::Commands => value == "/" || cursor <= 1,
-                OverlayKind::Skills => value == "/skill " || cursor <= "/skill ".len(),
-                OverlayKind::Completion | OverlayKind::History | OverlayKind::Files => false,
-            }
-        });
+        let overlay_at_exit_boundary = self.overlay_exit_boundary(cx);
         let prompt_context = if !interactive {
             "NexusBusyPrompt"
         } else if overlay_at_exit_boundary {
@@ -6794,7 +6866,7 @@ impl PaneView {
             );
         let startup_label = self.session_bootstrap_phase.label();
         let footer_hint = if dormant {
-            "Archived tab history · select the tab again to start a new process".to_owned()
+            "Archived tab history · click this input or its tab to start a new process".to_owned()
         } else if session_starting {
             "Connecting the PTY and terminal runtime".to_owned()
         } else if classic_fallback_ready {
@@ -7200,18 +7272,35 @@ impl PaneView {
                 .justify_between()
                 .text_size(px(9.5))
                 .text_color(Palette::faint())
-                .child(footer_hint)
-                .child(if interactive {
-                    self.status_message
-                        .clone()
-                        .unwrap_or_else(|| mode_label(self.effective_mode()).to_owned())
-                } else if persistent_running {
-                    "PTY input active".to_owned()
-                } else if warp_running {
-                    "Running block · PTY input active".to_owned()
-                } else {
-                    self.session_bootstrap_phase.label().to_owned()
-                }),
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(footer_hint),
+                )
+                .child(
+                    div()
+                        .ml_3()
+                        .max_w(px(360.0))
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(if interactive {
+                            self.status_message
+                                .clone()
+                                .unwrap_or_else(|| mode_label(self.effective_mode()).to_owned())
+                        } else if persistent_running {
+                            "PTY input active".to_owned()
+                        } else if warp_running {
+                            "Running block · PTY input active".to_owned()
+                        } else {
+                            self.session_bootstrap_phase.label().to_owned()
+                        }),
+                ),
         )
     }
 
@@ -7231,6 +7320,24 @@ impl PaneView {
                     .title
                     .clone()
                     .unwrap_or_else(|| launch.summary.name.clone());
+                let description = launch
+                    .summary
+                    .ui
+                    .description
+                    .clone()
+                    .unwrap_or_else(|| launch.summary.description.clone());
+                let run_label = launch
+                    .summary
+                    .ui
+                    .run_label
+                    .clone()
+                    .unwrap_or_else(|| "Run".to_owned());
+                let drop_label = launch
+                    .summary
+                    .ui
+                    .drop_label
+                    .clone()
+                    .unwrap_or_else(|| "Drop files or folders here".to_owned());
                 let argument_summary = if launch.summary.arguments.is_empty() {
                     "Generic host launcher · paths and positional arguments are passed through"
                         .to_owned()
@@ -7260,6 +7367,7 @@ impl PaneView {
                         .join("  ·  ")
                 };
                 let path_count = launch.paths.len();
+                let argument_count = launch.arguments.len();
                 let accepts_files = launch.summary.ui.accepts_files;
                 let accepts_directories = launch.summary.ui.accepts_directories;
                 let allow_multiple = launch.summary.ui.allow_multiple;
@@ -7286,7 +7394,7 @@ impl PaneView {
                                         div()
                                             .text_size(px(10.0))
                                             .text_color(Palette::muted())
-                                            .child(launch.summary.description.clone()),
+                                            .child(description),
                                     )
                                     .child(
                                         div()
@@ -7324,90 +7432,170 @@ impl PaneView {
                         this.child(
                             div()
                                 .id("mini-app-path-drop-zone")
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .min_h(px(84.0))
-                            .max_h(px(190.0))
-                            .rounded_md()
-                            .border_1()
-                            .border_color(Palette::border())
-                            .bg(Palette::background())
-                            .px_2()
-                            .py_2()
-                            .can_drop(|value, _, _| {
-                                value
-                                    .downcast_ref::<ExternalPaths>()
-                                    .is_some_and(|paths| !paths.paths().is_empty())
-                            })
-                            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                                this.add_paths_to_skill_gui(paths.paths(), cx);
-                            }))
-                            .when(path_count == 0, |this| {
-                                this.child(
-                                    div()
-                                        .flex()
-                                        .flex_1()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(px(10.5))
-                                        .text_color(Palette::faint())
-                                        .child("Drop files or folders here"),
-                                )
-                            })
-                            .children(launch.paths.iter().enumerate().map(|(index, path)| {
-                                let display = path.display().to_string();
-                                div()
-                                    .id(("mini-app-launch-path", index))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .rounded_md()
-                                    .bg(Palette::surface_muted())
-                                    .px_2()
-                                    .py_1()
-                                    .child(
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .min_h(px(84.0))
+                                .max_h(px(190.0))
+                                .rounded_md()
+                                .border_1()
+                                .border_color(Palette::border())
+                                .bg(Palette::background())
+                                .px_2()
+                                .py_2()
+                                .can_drop(|value, _, _| {
+                                    value
+                                        .downcast_ref::<ExternalPaths>()
+                                        .is_some_and(|paths| !paths.paths().is_empty())
+                                })
+                                .on_drop(cx.listener(
+                                    |this, paths: &ExternalPaths, _, cx| {
+                                        this.add_paths_to_skill_gui(paths.paths(), cx);
+                                    },
+                                ))
+                                .when(path_count == 0, |this| {
+                                    this.child(
                                         div()
-                                            .min_w_0()
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_ellipsis()
-                                            .font_family(
-                                                self.config
-                                                    .terminal
-                                                    .resolved_font_family()
-                                                    .to_owned(),
+                                            .flex()
+                                            .flex_1()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(10.5))
+                                            .text_color(Palette::faint())
+                                            .child(drop_label.clone()),
+                                    )
+                                })
+                                .children(launch.paths.iter().enumerate().map(
+                                    |(index, path)| {
+                                        let display = path.display().to_string();
+                                        div()
+                                            .id(("mini-app-launch-path", index))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .rounded_md()
+                                            .bg(Palette::surface_muted())
+                                            .px_2()
+                                            .py_1()
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .text_ellipsis()
+                                                    .font_family(
+                                                        self.config
+                                                            .terminal
+                                                            .resolved_font_family()
+                                                            .to_owned(),
+                                                    )
+                                                    .text_size(px(10.0))
+                                                    .text_color(Palette::foreground())
+                                                    .child(display),
                                             )
-                                            .text_size(px(10.0))
-                                            .text_color(Palette::foreground())
-                                            .child(display),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(("mini-app-launch-remove", index))
-                                            .cursor_pointer()
-                                            .text_size(px(10.0))
-                                            .text_color(Palette::danger())
-                                            .child("Remove")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.remove_skill_gui_path(index, cx);
-                                            })),
-                                    )
-                            }))
-                                .overflow_y_scrollbar(),
+                                            .child(
+                                                div()
+                                                    .id(("mini-app-launch-remove", index))
+                                                    .cursor_pointer()
+                                                    .text_size(px(10.0))
+                                                    .text_color(Palette::danger())
+                                                    .child("Remove")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.remove_skill_gui_path(index, cx);
+                                                        },
+                                                    )),
+                                            )
+                                    },
+                                ))
+                                .overflow_y_scrollbar()
+                                .on_scroll_wheel(cx.listener(|_, _, _, cx| {
+                                    cx.stop_propagation();
+                                })),
                         )
                     })
-                    .child(
-                        div()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(Palette::border())
-                            .bg(Palette::background())
-                            .px_2()
-                            .py_1()
-                            .child(Input::new(&self.mini_app_launch_args).appearance(false)),
-                    )
+                    .when(!launch.arguments.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .id("mini-app-argument-tags")
+                                .flex()
+                                .flex_wrap()
+                                .gap_1()
+                                .children(launch.arguments.iter().enumerate().map(
+                                    |(index, argument)| {
+                                        div()
+                                            .id(("mini-app-argument-tag", index))
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .max_w(px(360.0))
+                                            .rounded_md()
+                                            .border_1()
+                                            .border_color(Palette::accent())
+                                            .bg(Palette::accent_soft())
+                                            .px_2()
+                                            .py_1()
+                                            .text_size(px(10.0))
+                                            .text_color(Palette::foreground())
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .text_ellipsis()
+                                                    .child(argument.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(("mini-app-remove-argument", index))
+                                                    .cursor_pointer()
+                                                    .text_color(Palette::danger())
+                                                    .child("×")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.remove_skill_gui_argument(
+                                                                index, cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                    },
+                                )),
+                        )
+                    })
+                    .when(launch.argument_editor_open, |this| {
+                        this.child(
+                            div()
+                                .id("mini-app-argument-editor")
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .rounded_md()
+                                        .border_1()
+                                        .border_color(Palette::border())
+                                        .bg(Palette::background())
+                                        .px_2()
+                                        .py_1()
+                                        .child(
+                                            Input::new(&self.mini_app_launch_args)
+                                                .appearance(false),
+                                        ),
+                                )
+                                .child(action_button(
+                                    "mini-app-submit-argument",
+                                    "Add",
+                                    cx.listener(|this, _, window, cx| {
+                                        this.add_skill_gui_argument(window, cx);
+                                    }),
+                                )),
+                        )
+                    })
                     .child(
                         div()
                             .flex()
@@ -7440,7 +7628,18 @@ impl PaneView {
                                                 }),
                                             ),
                                         )
-                                    }),
+                                    })
+                                    .child(action_button(
+                                        "mini-app-add-argument",
+                                        if launch.argument_editor_open {
+                                            "Cancel argument"
+                                        } else {
+                                            "Add argument"
+                                        },
+                                        cx.listener(|this, _, window, cx| {
+                                            this.toggle_skill_gui_argument_editor(window, cx);
+                                        }),
+                                    )),
                             )
                             .child(
                                 div()
@@ -7451,10 +7650,14 @@ impl PaneView {
                                         div()
                                             .text_size(px(9.5))
                                             .text_color(Palette::faint())
-                                            .child(if allow_multiple {
-                                                format!("{path_count} paths · multiple allowed")
-                                            } else {
-                                                format!("{path_count} path")
+                                            .child(match (allow_multiple, argument_count) {
+                                                (true, 0) => {
+                                                    format!("{path_count} paths · multiple allowed")
+                                                }
+                                                (false, 0) => format!("{path_count} path"),
+                                                (_, count) => format!(
+                                                    "{path_count} paths · {count} arguments"
+                                                ),
                                             }),
                                     )
                                     .child(
@@ -7467,7 +7670,7 @@ impl PaneView {
                                             .py_2()
                                             .text_size(px(10.5))
                                             .text_color(Palette::background())
-                                            .child("Run")
+                                            .child(run_label.clone())
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.run_skill_gui(window, cx);
                                             })),
@@ -8159,6 +8362,7 @@ impl PaneView {
                                     }),
                             )
                             .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
                                 if let Some(overlay) = this.overlay.as_mut() {
                                     overlay.picker.selected_id = Some(id.clone());
                                 }
@@ -9170,8 +9374,8 @@ fn render_workspace_search_preview(
                 .flex_1()
                 .min_h_0()
                 .min_w(px(900.0))
-                .overflow_y_scroll()
                 .track_scroll(content_scroll)
+                .overflow_y_scrollbar()
                 .when_some(preview.warning.clone(), |this, warning| {
                     this.child(
                         div()
@@ -10148,7 +10352,7 @@ fn workspace_search_item(found: WorkspaceSearchMatch) -> OverlayItem {
     };
     let preview = found.preview.trim().to_owned();
     OverlayItem {
-        id: found.stable_key(),
+        id: workspace_search_path_key(&found.relative_path),
         primary: found.relative_path.display().to_string(),
         secondary: if preview.is_empty() {
             location.clone()
@@ -10159,6 +10363,37 @@ fn workspace_search_item(found: WorkspaceSearchMatch) -> OverlayItem {
         badge_tone: OverlayBadgeTone::Neutral,
         payload: OverlayPayload::WorkspaceSearch(found),
     }
+}
+
+fn workspace_search_path_key(path: &Path) -> String {
+    format!("workspace-search:{}", path.display())
+}
+
+fn is_overlay_enter_artifact(previous: &str, current: &str) -> bool {
+    if current.len() != previous.len().saturating_add(1) {
+        return false;
+    }
+    current
+        .bytes()
+        .enumerate()
+        .filter(|(_, byte)| *byte == b'\n')
+        .any(|(index, _)| {
+            previous.as_bytes().get(..index) == Some(&current.as_bytes()[..index])
+                && previous.as_bytes().get(index..) == Some(&current.as_bytes()[index + 1..])
+        })
+}
+
+fn shell_diagnostics_enabled(overlay_kind: Option<OverlayKind>, text: &str) -> bool {
+    !is_internal_command_draft(text)
+        && !matches!(
+            overlay_kind,
+            Some(
+                OverlayKind::History
+                    | OverlayKind::WorkspaceSearch
+                    | OverlayKind::Commands
+                    | OverlayKind::Skills
+            )
+        )
 }
 
 fn skill_gui_arguments(
@@ -11992,11 +12227,12 @@ mod tests {
         foreground_keystroke_bytes, foreground_paste_bytes, git_context_summary,
         git_review_render_rows, history_display_command, history_draft_command,
         inline_suggestion_is_safe, internal_command_query, ipv4_segments, is_backspace_key,
-        is_down_key, is_enter_key, is_escape_key, is_internal_command_draft, is_right_key,
-        is_tab_key, is_up_key, known_internal_command, normalize_foreground_paste,
-        remove_inserted_newline_before_cursor, running_command_status,
-        selected_timeline_block_ids_for, skill_gui_arguments, snapshot_has_meaningful_activity,
-        stabilized_bootstrap_phase, timeline_selection_range_for, transcript_line_selection_range,
+        is_down_key, is_enter_key, is_escape_key, is_internal_command_draft,
+        is_overlay_enter_artifact, is_right_key, is_tab_key, is_up_key, known_internal_command,
+        normalize_foreground_paste, remove_inserted_newline_before_cursor, running_command_status,
+        selected_timeline_block_ids_for, shell_diagnostics_enabled, skill_gui_arguments,
+        snapshot_has_meaningful_activity, stabilized_bootstrap_phase, timeline_selection_range_for,
+        transcript_line_selection_range, workspace_search_path_key,
     };
     use gpui::Keystroke;
     use gpui_component::input::Position;
@@ -12007,6 +12243,7 @@ mod tests {
     use nexus_ergonomics::{CompletionSource, Suggestion};
     use nexus_git_review::{DiffHunk, DiffLine, DiffLineKind, GitFileDiff, GitFileStatus};
     use nexus_intelligence::{GitContext, GitOperation};
+    use nexus_picker::OverlayKind;
     use nexus_skills::{MiniAppUi, PackageKind, SkillArgument, SkillArgumentType, SkillSummary};
     use nexus_workspace_search::{SearchResultSource, WorkspaceSearchMatch};
     use std::{fs, path::PathBuf, sync::Arc};
@@ -12073,6 +12310,41 @@ mod tests {
         )
         .expect("generic host form arguments should be valid");
         assert_eq!(arguments, vec![".".to_owned(), "--verbose".to_owned()]);
+    }
+
+    #[test]
+    fn overlay_enter_artifact_preserves_ranked_selection_until_accept() {
+        assert!(is_overlay_enter_artifact("needle", "needle\n"));
+        assert!(is_overlay_enter_artifact("needle", "nee\ndle"));
+        assert!(!is_overlay_enter_artifact("needle", "needle x"));
+        assert!(!is_overlay_enter_artifact("needle", "needle\n\n"));
+    }
+
+    #[test]
+    fn internal_and_nested_mode_drafts_skip_shell_diagnostics() {
+        assert!(!shell_diagnostics_enabled(None, "/skill inventory"));
+        assert!(!shell_diagnostics_enabled(
+            Some(OverlayKind::WorkspaceSearch),
+            "needle"
+        ));
+        assert!(!shell_diagnostics_enabled(
+            Some(OverlayKind::History),
+            "cargo test"
+        ));
+        assert!(shell_diagnostics_enabled(None, "cargo test"));
+        assert!(shell_diagnostics_enabled(
+            Some(OverlayKind::Completion),
+            "cargo te"
+        ));
+    }
+
+    #[test]
+    fn workspace_search_identity_is_file_scoped() {
+        let path = PathBuf::from("src/lib.rs");
+        assert_eq!(
+            workspace_search_path_key(&path),
+            "workspace-search:src/lib.rs"
+        );
     }
 
     #[test]

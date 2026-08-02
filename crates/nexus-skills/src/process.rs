@@ -73,18 +73,34 @@ pub(crate) fn parse_command_line(command: &str) -> Result<(String, Vec<String>),
     if command.trim().is_empty() {
         return Err(ProcessError::EmptyCommand);
     }
+    if command.len() > MAX_ARGUMENT_BYTES
+        || command
+            .chars()
+            .any(|character| matches!(character, '\0' | '\n' | '\r'))
+    {
+        return Err(ProcessError::InvalidArgument);
+    }
     let mut fields = Vec::new();
     let mut current = String::new();
     let mut quote = None;
-    let mut escaped = false;
-    for character in command.chars() {
-        if escaped {
-            current.push(character);
-            escaped = false;
-            continue;
-        }
+    let mut field_started = false;
+    let mut characters = command.chars().peekable();
+    while let Some(character) = characters.next() {
         if character == '\\' && quote != Some('\'') {
-            escaped = true;
+            let Some(next) = characters.peek().copied() else {
+                return Err(ProcessError::UnterminatedCommand);
+            };
+            if next.is_whitespace()
+                || matches!(
+                    next,
+                    '\\' | '\'' | '"' | ';' | '|' | '&' | '`' | '<' | '>' | '$'
+                )
+            {
+                current.push(characters.next().expect("peeked character"));
+            } else {
+                current.push('\\');
+            }
+            field_started = true;
             continue;
         }
         if matches!(character, '\'' | '"') {
@@ -95,11 +111,16 @@ pub(crate) fn parse_command_line(command: &str) -> Result<(String, Vec<String>),
             } else {
                 current.push(character);
             }
+            field_started = true;
             continue;
         }
         if quote.is_none() && character.is_whitespace() {
-            if !current.is_empty() {
+            if field_started {
                 fields.push(std::mem::take(&mut current));
+                field_started = false;
+                if fields.len() > MAX_ARGUMENTS.saturating_add(1) {
+                    return Err(ProcessError::ArgumentBudgetExceeded);
+                }
             }
             continue;
         }
@@ -110,16 +131,20 @@ pub(crate) fn parse_command_line(command: &str) -> Result<(String, Vec<String>),
             return Err(ProcessError::ShellSyntaxForbidden);
         }
         current.push(character);
+        field_started = true;
     }
-    if escaped || quote.is_some() {
+    if quote.is_some() {
         return Err(ProcessError::UnterminatedCommand);
     }
-    if !current.is_empty() {
+    if field_started {
         fields.push(current);
     }
     let Some((program, arguments)) = fields.split_first() else {
         return Err(ProcessError::EmptyCommand);
     };
+    if program.is_empty() {
+        return Err(ProcessError::EmptyCommand);
+    }
     validate_arguments(arguments)?;
     Ok((program.clone(), arguments.to_vec()))
 }
@@ -297,6 +322,17 @@ mod tests {
                 "a b.data".to_owned(),
                 "out.data".to_owned()
             ]
+        );
+    }
+
+    #[test]
+    fn command_parser_preserves_empty_arguments_and_windows_paths() {
+        let (program, arguments) =
+            parse_command_line(r#"example-tool "" "C:\Users\Name\file.txt""#).expect("parse");
+        assert_eq!(program, "example-tool");
+        assert_eq!(
+            arguments,
+            vec![String::new(), r"C:\Users\Name\file.txt".to_owned()]
         );
     }
 

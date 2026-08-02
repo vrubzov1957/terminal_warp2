@@ -2,7 +2,7 @@ use crate::{PaneView, RestoredSessionContext, actions::*, services::AppServices,
 use gpui::{
     AnyElement, Context, Entity, ExternalPaths, IntoElement, MouseButton, MouseDownEvent, Pixels,
     Point, Render, ScrollHandle, ScrollWheelEvent, SharedString, Task, Timer, Window,
-    WindowControlArea, div, linear_color_stop, linear_gradient, point, prelude::*, px,
+    WindowControlArea, div, point, prelude::*, px,
 };
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::spinner::Spinner;
@@ -113,6 +113,266 @@ impl SettingsSection {
         }
     }
 }
+
+#[derive(Clone, Copy, Debug)]
+struct SettingsSearchEntry {
+    section: SettingsSection,
+    title: &'static str,
+    keywords: &'static str,
+}
+
+const SETTINGS_SEARCH_ENTRIES: &[SettingsSearchEntry] = &[
+    SettingsSearchEntry {
+        section: SettingsSection::General,
+        title: "Show Nexus mascot",
+        keywords: "assistant title bar icon",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::General,
+        title: "Animate mascot",
+        keywords: "animation idle breathing",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::General,
+        title: "Reduced motion",
+        keywords: "accessibility animation",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::General,
+        title: "Context Omnibox",
+        keywords: "composer shell search ai modes",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::General,
+        title: "Workspace Search",
+        keywords: "quick open ripgrep files content",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::General,
+        title: "Skills and mini-apps",
+        keywords: "luau packages slash command",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::General,
+        title: "Mini-app completion blocks",
+        keywords: "skill output terminal timeline",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::General,
+        title: "Reopen closed sessions",
+        keywords: "archive restore tabs",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::General,
+        title: "Read-only MCP server",
+        keywords: "context protocol integration",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::General,
+        title: "MCP command history",
+        keywords: "history resource",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::General,
+        title: "MCP workspace search",
+        keywords: "search tool",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::General,
+        title: "MCP failure summaries",
+        keywords: "terminal errors context",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::General,
+        title: "MCP absolute paths",
+        keywords: "privacy filesystem paths",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::General,
+        title: "MCP host labels",
+        keywords: "privacy ssh remote",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::General,
+        title: "MCP protocol baseline",
+        keywords: "version compatibility",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::General,
+        title: "Mascot frame asset",
+        keywords: "animation toml",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Terminal,
+        title: "Font family",
+        keywords: "terminal typography monospace",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Terminal,
+        title: "Font size",
+        keywords: "terminal text zoom",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Terminal,
+        title: "TERM",
+        keywords: "environment terminal type",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Terminal,
+        title: "Scrollback",
+        keywords: "history output lines memory",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Terminal,
+        title: "Window close behavior",
+        keywords: "confirm running process",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Terminal,
+        title: "Blink cursor",
+        keywords: "caret animation",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::ShellIntegration,
+        title: "Enable semantic blocks",
+        keywords: "osc shell hooks command boundaries",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::ShellIntegration,
+        title: "Install shell integration",
+        keywords: "zsh bash rc profile",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Appearance,
+        title: "Sync with OS",
+        keywords: "system appearance theme dark light",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Appearance,
+        title: "Private input surface",
+        keywords: "incognito private prompt background",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Ergonomics,
+        title: "Enable ergonomics layer",
+        keywords: "history completion highlighting",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Ergonomics,
+        title: "Inline suggestions",
+        keywords: "autosuggestions ghost text tab arrow",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Ergonomics,
+        title: "Git context",
+        keywords: "branch dirty status",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::GitReviewAi,
+        title: "Git Diff Viewer",
+        keywords: "review unified split changes",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::GitReviewAi,
+        title: "Word-level differences",
+        keywords: "intraline diff highlight",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::GitReviewAi,
+        title: "AI assistance",
+        keywords: "ask analyze assistant",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::GitReviewAi,
+        title: "Provider endpoint",
+        keywords: "openai anthropic compatible url",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::GitReviewAi,
+        title: "Model / agent preset",
+        keywords: "model id agent",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::GitReviewAi,
+        title: "System prompt",
+        keywords: "ai instructions",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::GitReviewAi,
+        title: "API key",
+        keywords: "credential keychain secret",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::HistoryPrivacy,
+        title: "Local command history",
+        keywords: "ctrl r persistence privacy",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::HistoryPrivacy,
+        title: "History database cap",
+        keywords: "sqlite size limit",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::HistoryPrivacy,
+        title: "History status",
+        keywords: "database health",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::HistoryPrivacy,
+        title: "Clear history",
+        keywords: "delete cwd repository all",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::KeyboardShortcuts,
+        title: "New tab",
+        keywords: "command t shortcut",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::KeyboardShortcuts,
+        title: "Close tab / Settings",
+        keywords: "command w shortcut",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::KeyboardShortcuts,
+        title: "Reopen closed tab",
+        keywords: "shift command t archive",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::KeyboardShortcuts,
+        title: "Switch tab",
+        keywords: "control tab navigation",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::KeyboardShortcuts,
+        title: "History search",
+        keywords: "control r",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::KeyboardShortcuts,
+        title: "File search",
+        keywords: "control t command shift f",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::KeyboardShortcuts,
+        title: "Accept suggestion",
+        keywords: "tab right arrow",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::About,
+        title: "Application",
+        keywords: "nexus terminal",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::About,
+        title: "Version",
+        keywords: "release build",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::About,
+        title: "UI runtime",
+        keywords: "rust gpui",
+    },
+];
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum SidePanelSection {
@@ -266,6 +526,7 @@ pub struct WorkspaceView {
     tab_scroll: ScrollHandle,
     tab_menu: Option<TabMenuState>,
     screen: WorkspaceScreen,
+    settings_tab_open: bool,
     menu_open: bool,
     settings_search: Entity<InputState>,
     settings_section: SettingsSection,
@@ -511,6 +772,7 @@ impl WorkspaceView {
             tab_scroll: ScrollHandle::new(),
             tab_menu: None,
             screen: WorkspaceScreen::Terminal,
+            settings_tab_open: false,
             menu_open: false,
             settings_search,
             settings_section: SettingsSection::General,
@@ -1074,6 +1336,7 @@ impl WorkspaceView {
         }
         if !self.config.ai.enabled || self.config.ai.model.trim().is_empty() {
             self.settings_section = SettingsSection::GitReviewAi;
+            self.settings_tab_open = true;
             self.screen = WorkspaceScreen::Settings;
             self.side_panel_open = false;
             self.ai_notice = Some("Configure an agent preset before sending a message".to_owned());
@@ -2665,8 +2928,12 @@ impl WorkspaceView {
         self.create_tab(index, false, window, cx);
     }
 
-    fn close_tab_action(&mut self, _: &CloseTab, _window: &mut Window, cx: &mut Context<Self>) {
-        self.request_close_active(cx);
+    fn close_tab_action(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.screen == WorkspaceScreen::Settings {
+            self.close_settings(window, cx);
+        } else {
+            self.request_close_active(cx);
+        }
     }
 
     fn request_close_active(&mut self, cx: &mut Context<Self>) {
@@ -2898,6 +3165,7 @@ impl WorkspaceView {
     }
 
     fn open_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings_tab_open = true;
         self.screen = WorkspaceScreen::Settings;
         self.menu_open = false;
         self.sync_tab_activity(cx);
@@ -2909,6 +3177,11 @@ impl WorkspaceView {
         self.menu_open = false;
         self.focus_active(window, cx);
         cx.notify();
+    }
+
+    fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_tab_open = false;
+        self.show_terminal(window, cx);
     }
 
     fn install_shell_integration(&mut self, cx: &mut Context<Self>) {
@@ -3287,6 +3560,7 @@ impl WorkspaceView {
                                 configured,
                                 cx.listener(|this, _, _, cx| {
                                     this.settings_section = SettingsSection::GitReviewAi;
+                                    this.settings_tab_open = true;
                                     this.screen = WorkspaceScreen::Settings;
                                     this.side_panel_open = false;
                                     cx.notify();
@@ -4965,13 +5239,8 @@ impl WorkspaceView {
         } else {
             272.0 + mascot_width
         };
-        let available_width = pixels_max(window.viewport_size().width - px(fixed_width), px(96.0));
-        let visible_tab_count = self.tabs.len()
-            + if self.screen == WorkspaceScreen::Settings {
-                1
-            } else {
-                0
-            };
+        let available_width = pixels_max(window.viewport_size().width - px(fixed_width), px(0.0));
+        let visible_tab_count = self.tabs.len() + if self.settings_tab_open { 1 } else { 0 };
         let tab_width = if visible_tab_count == 0 {
             px(0.0)
         } else {
@@ -4981,7 +5250,7 @@ impl WorkspaceView {
                 px(244.0),
             )
         };
-        let tab_strip_width = pixels_min(available_width, tab_width * self.tabs.len() as f32);
+        let tab_strip_width = pixels_min(available_width, tab_width * visible_tab_count as f32);
 
         div()
             .id("workspace-tab-list")
@@ -5009,8 +5278,8 @@ impl WorkspaceView {
                     .max_w(tab_strip_width)
                     .h_full()
                     .flex_shrink_0()
-                    .overflow_x_scroll()
                     .track_scroll(&self.tab_scroll)
+                    .overflow_x_scrollbar()
                     .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
                         let delta = event.delta.pixel_delta(px(24.0));
                         let movement = if delta.x != px(0.0) { delta.x } else { delta.y };
@@ -5043,7 +5312,7 @@ impl WorkspaceView {
                         } else {
                             running_command.unwrap_or_else(|| pane.tab_directory_name())
                         };
-                        let (title, title_trimmed) = tail_tab_title(&title_source, 32);
+                        let (title, _) = tail_tab_title(&title_source, 32);
                         let status = pane.status();
                         let dormant = pane.is_dormant();
                         let draft = pane.has_draft(cx);
@@ -5136,33 +5405,25 @@ impl WorkspaceView {
                                     .inset_0()
                                     .flex()
                                     .items_center()
-                                    .when(title_trimmed, |this| this.justify_end())
-                                    .when(!title_trimmed, |this| this.justify_center())
-                                    .px_1()
-                                    .when(title_trimmed, |this| this.pl(px(0.0)).pr(px(26.0)))
+                                    .justify_center()
+                                    .pl(px(52.0))
+                                    .pr(px(48.0))
                                     .overflow_hidden()
                                     .whitespace_nowrap()
+                                    .text_ellipsis()
                                     .child(title),
                             )
                             .child(
                                 div()
                                     .absolute()
-                                    .left(px(8.0))
+                                    .left(px(0.0))
                                     .top_0()
                                     .bottom_0()
                                     .flex()
                                     .items_center()
                                     .gap_1()
-                                    .w(px(44.0))
+                                    .w(px(52.0))
                                     .px_1()
-                                    .bg(linear_gradient(
-                                        90.0,
-                                        linear_color_stop(tab_color.background(selected), 0.0),
-                                        linear_color_stop(
-                                            rgba_opacity(tab_color.background(selected), 0.0),
-                                            1.0,
-                                        ),
-                                    ))
                                     .when(tab.pinned, |this| this.child("⌖"))
                                     .child(
                                         div()
@@ -5198,14 +5459,6 @@ impl WorkspaceView {
                                     .min_w(px(48.0))
                                     .pl_2()
                                     .pr_1()
-                                    .bg(linear_gradient(
-                                        90.0,
-                                        linear_color_stop(
-                                            rgba_opacity(tab_color.background(selected), 0.0),
-                                            0.0,
-                                        ),
-                                        linear_color_stop(tab_color.background(selected), 1.0),
-                                    ))
                                     .when(running, |this| this.child("◌"))
                                     .when(draft, |this| this.child("✎"))
                                     .when(unread && !selected, |this| {
@@ -5240,55 +5493,71 @@ impl WorkspaceView {
                                             })),
                                     ),
                             )
-                    })),
-            )
-            .when(self.screen == WorkspaceScreen::Settings, |this| {
-                this.child(
-                    div()
-                        .id("settings-tab")
-                        .relative()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .w(tab_width)
-                        .min_w(tab_width)
-                        .max_w(tab_width)
-                        .h_full()
-                        .flex_shrink_0()
-                        .overflow_hidden()
-                        .px_3()
-                        .border_r_1()
-                        .border_color(Palette::border())
-                        .bg(Palette::background())
-                        .text_size(px(11.0))
-                        .text_color(Palette::foreground())
-                        .child("Settings")
-                        .child(
+                    }))
+                    .when(self.settings_tab_open, |this| {
+                        let selected = self.screen == WorkspaceScreen::Settings;
+                        this.child(
                             div()
-                                .id("close-settings-tab")
-                                .absolute()
-                                .right(px(6.0))
-                                .top(px(10.0))
+                                .id("settings-tab")
+                                .relative()
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .size(px(22.0))
-                                .rounded_md()
+                                .w(tab_width)
+                                .min_w(tab_width)
+                                .max_w(tab_width)
+                                .h_full()
+                                .flex_shrink_0()
+                                .overflow_hidden()
                                 .cursor_pointer()
-                                .text_size(px(15.0))
-                                .text_color(Palette::faint())
-                                .hover(|this| {
-                                    this.bg(Palette::surface_raised())
-                                        .text_color(Palette::foreground())
+                                .pl_3()
+                                .pr(px(36.0))
+                                .border_r_1()
+                                .border_color(Palette::border())
+                                .bg(if selected {
+                                    Palette::background()
+                                } else {
+                                    Palette::surface_muted()
                                 })
-                                .child("×")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.show_terminal(window, cx);
-                                })),
-                        ),
-                )
-            })
+                                .text_size(px(11.0))
+                                .text_color(if selected {
+                                    Palette::foreground()
+                                } else {
+                                    Palette::muted()
+                                })
+                                .hover(|this| this.bg(Palette::background()))
+                                .child("Settings")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_settings(cx);
+                                    this.tab_scroll.scroll_to_item(this.tabs.len());
+                                }))
+                                .child(
+                                    div()
+                                        .id("close-settings-tab")
+                                        .absolute()
+                                        .right(px(6.0))
+                                        .top(px(10.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .size(px(22.0))
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .text_size(px(15.0))
+                                        .text_color(Palette::faint())
+                                        .hover(|this| {
+                                            this.bg(Palette::surface_raised())
+                                                .text_color(Palette::foreground())
+                                        })
+                                        .child("×")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.close_settings(window, cx);
+                                        })),
+                                ),
+                        )
+                    }),
+            )
             .child(
                 div()
                     .id("new-tab-button")
@@ -5666,8 +5935,15 @@ impl WorkspaceView {
         let search = self.settings_search.read(cx).value().trim().to_lowercase();
         let sections = SettingsSection::ALL
             .into_iter()
-            .filter(|(_, label)| search.is_empty() || label.to_lowercase().contains(&search))
+            .filter(|(section, label)| {
+                search.is_empty() || settings_section_matches(*section, label, &search)
+            })
             .collect::<Vec<_>>();
+        let content = if search.is_empty() {
+            self.render_settings_content(cx)
+        } else {
+            self.render_settings_search_results(&search, cx)
+        };
 
         div()
             .flex()
@@ -5764,8 +6040,105 @@ impl WorkspaceView {
                     .overflow_y_scroll()
                     .px_10()
                     .py_8()
-                    .child(self.render_settings_content(cx)),
+                    .child(content),
             )
+    }
+
+    fn render_settings_search_results(
+        &mut self,
+        search: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let results = SETTINGS_SEARCH_ENTRIES
+            .iter()
+            .copied()
+            .filter(|entry| settings_entry_matches(*entry, search))
+            .collect::<Vec<_>>();
+        let count = results.len();
+        div()
+            .flex()
+            .flex_col()
+            .child(section_title("Search settings"))
+            .child(
+                div()
+                    .mt_2()
+                    .mb_5()
+                    .text_size(px(10.5))
+                    .text_color(Palette::faint())
+                    .child(format!(
+                        "{count} matching setting{} across all sections",
+                        if count == 1 { "" } else { "s" }
+                    )),
+            )
+            .when(results.is_empty(), |this| {
+                this.child(
+                    div()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(Palette::border())
+                        .bg(Palette::surface())
+                        .p_5()
+                        .text_size(px(11.0))
+                        .text_color(Palette::muted())
+                        .child("No setting name or description matches this query."),
+                )
+            })
+            .children(results.into_iter().enumerate().map(|(index, entry)| {
+                div()
+                    .id(("settings-search-result", index))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .mb_2()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(Palette::accent())
+                    .bg(Palette::accent_soft())
+                    .px_4()
+                    .py_3()
+                    .cursor_pointer()
+                    .hover(|this| this.bg(Palette::surface_raised()))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(Palette::accent())
+                                    .child(entry.title),
+                            )
+                            .child(
+                                div()
+                                    .mt_1()
+                                    .text_size(px(9.5))
+                                    .text_color(Palette::muted())
+                                    .child(entry.keywords),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .rounded_md()
+                            .bg(Palette::surface())
+                            .px_2()
+                            .py_1()
+                            .text_size(px(9.5))
+                            .text_color(Palette::foreground())
+                            .child(entry.section.title()),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.settings_section = entry.section;
+                        this.settings_notice = Some(format!(
+                            "Selected {} · clear the search field to edit it in context.",
+                            entry.title
+                        ));
+                        cx.notify();
+                    }))
+            }))
+            .into_any_element()
     }
 
     fn render_settings_content(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -7213,6 +7586,11 @@ impl Render for WorkspaceView {
                 .update_active_context(tab.pane.read(cx).context_snapshot());
         }
         let active_pane = self.tabs.get(self.active_tab).map(|tab| tab.pane.clone());
+        let active_tab_index = self.active_tab;
+        let active_tab_dormant = self
+            .tabs
+            .get(active_tab_index)
+            .is_some_and(|tab| tab.dormant.is_some());
         let ssh_connection_overlay = self.render_ssh_connection_overlay(cx).into_any_element();
         div()
             .relative()
@@ -7271,6 +7649,30 @@ impl Render for WorkspaceView {
                                     .min_h_0()
                                     .overflow_hidden()
                                     .child(pane)
+                                    .when(active_tab_dormant, |this| {
+                                        this.child(
+                                            div()
+                                                .id(("activate-archived-input", active_tab_index))
+                                                .absolute()
+                                                .left_0()
+                                                .right_0()
+                                                .bottom_0()
+                                                .h(px(120.0))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.activate_persisted_tab(
+                                                            active_tab_index,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                        this.focus_active(window, cx);
+                                                        cx.notify();
+                                                    },
+                                                )),
+                                        )
+                                    })
                                     .child(ssh_connection_overlay),
                             )
                         })
@@ -7458,6 +7860,23 @@ fn settings_section_description(section: SettingsSection) -> &'static str {
             "Build identity and architecture summary for this Nexus installation."
         }
     }
+}
+
+fn settings_section_matches(section: SettingsSection, label: &str, search: &str) -> bool {
+    label.to_lowercase().contains(search)
+        || settings_section_description(section)
+            .to_lowercase()
+            .contains(search)
+        || SETTINGS_SEARCH_ENTRIES
+            .iter()
+            .copied()
+            .any(|entry| entry.section == section && settings_entry_matches(entry, search))
+}
+
+fn settings_entry_matches(entry: SettingsSearchEntry, search: &str) -> bool {
+    entry.title.to_lowercase().contains(search)
+        || entry.keywords.to_lowercase().contains(search)
+        || entry.section.title().to_lowercase().contains(search)
 }
 
 fn shortcut_row(title: &'static str, shortcut: &'static str) -> impl IntoElement {
@@ -8401,8 +8820,8 @@ fn format_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        SshTabPresence, ellipsize_middle, format_bytes, remote_path_display, ssh_presence_status,
-        tail_tab_title,
+        SettingsSection, SshTabPresence, ellipsize_middle, format_bytes, remote_path_display,
+        settings_section_matches, ssh_presence_status, tail_tab_title,
     };
     use nexus_ssh::{ConnectionStatus, RemotePath};
 
@@ -8497,5 +8916,24 @@ mod tests {
         assert_eq!(ended, "session ended");
         assert_eq!(ready, "ready");
         assert_eq!(offline, "offline");
+    }
+
+    #[test]
+    fn settings_search_matches_right_hand_setting_rows() {
+        assert!(settings_section_matches(
+            SettingsSection::General,
+            "General",
+            "completion blocks"
+        ));
+        assert!(settings_section_matches(
+            SettingsSection::GitReviewAi,
+            "Git review & AI",
+            "provider endpoint"
+        ));
+        assert!(!settings_section_matches(
+            SettingsSection::Terminal,
+            "Terminal",
+            "provider endpoint"
+        ));
     }
 }

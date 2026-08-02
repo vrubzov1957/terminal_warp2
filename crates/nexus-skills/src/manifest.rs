@@ -449,8 +449,13 @@ impl BinaryRequirement {
             parse_lenient_version(version).map_err(|error| format!("binary {id}: {error}"))?;
         }
         if let Some(pattern) = self.version_regex.as_deref() {
-            regex::Regex::new(pattern)
+            let regex = regex::Regex::new(pattern)
                 .map_err(|error| format!("binary {id} has invalid version_regex: {error}"))?;
+            if regex.captures_len() < 2 {
+                return Err(format!(
+                    "binary {id} version_regex must contain a capture group for the version"
+                ));
+            }
         }
         let version_probe = self.fixed_version_probe()?;
         let requires_version_probe = self.min_version.is_some()
@@ -463,6 +468,29 @@ impl BinaryRequirement {
             ));
         }
         let _ = self.capability_probe.fixed_arguments(program)?;
+        if self.required_capabilities.len() > 64 {
+            return Err(format!(
+                "binary {id} may declare at most 64 required capabilities"
+            ));
+        }
+        let mut capability_names = BTreeSet::new();
+        for capability in &self.required_capabilities {
+            if capability.trim().is_empty()
+                || capability.chars().count() > 128
+                || capability
+                    .chars()
+                    .any(|character| matches!(character, '\0' | '\n' | '\r'))
+            {
+                return Err(format!(
+                    "binary {id} capability names must contain 1..=128 printable characters"
+                ));
+            }
+            if !capability_names.insert(capability) {
+                return Err(format!(
+                    "binary {id} contains duplicate required capability {capability:?}"
+                ));
+            }
+        }
         if !self.required_capabilities.is_empty() && self.capability_probe.is_empty() {
             return Err(format!(
                 "binary {id} declares required_capabilities without capability_probe arguments"
@@ -562,6 +590,12 @@ impl SkillArgument {
         if value.contains('\0') {
             return Err(format!("argument {} contains NUL", self.name));
         }
+        if value.len() > 64 * 1024 {
+            return Err(format!(
+                "argument {} exceeds the 64 KiB value limit",
+                self.name
+            ));
+        }
         match self.kind {
             SkillArgumentType::Integer => value
                 .parse::<i64>()
@@ -600,6 +634,9 @@ pub struct MiniAppUi {
     /// custom GPUI code.
     pub enabled: bool,
     pub title: Option<String>,
+    pub description: Option<String>,
+    pub run_label: Option<String>,
+    pub drop_label: Option<String>,
     pub accepts_files: bool,
     pub accepts_directories: bool,
     pub allow_multiple: bool,
@@ -610,6 +647,9 @@ impl Default for MiniAppUi {
         Self {
             enabled: false,
             title: None,
+            description: None,
+            run_label: None,
+            drop_label: None,
             accepts_files: true,
             accepts_directories: true,
             allow_multiple: true,
@@ -799,20 +839,45 @@ impl SkillManifest {
         if self.name.trim().is_empty() || self.name.chars().count() > 96 {
             errors.push("name must contain 1..=96 characters".to_owned());
         }
+        if self.description.trim().is_empty() || self.description.chars().count() > 1_024 {
+            errors.push("description must contain 1..=1024 characters".to_owned());
+        }
+        if self
+            .author
+            .as_ref()
+            .is_some_and(|value| value.chars().count() > 160)
+        {
+            errors.push("author must contain at most 160 characters".to_owned());
+        }
+        if self
+            .license
+            .as_ref()
+            .is_some_and(|value| value.chars().count() > 96)
+        {
+            errors.push("license must contain at most 96 characters".to_owned());
+        }
         if Version::parse(&self.version).is_err() {
             errors.push("version must be valid SemVer".to_owned());
+        }
+        if let Some(version) = self.min_api_version.as_deref()
+            && parse_lenient_version(version).is_err()
+        {
+            errors.push("min_api_version must contain a valid version".to_owned());
+        }
+        if let Some(version) = self.tested_on_host.as_deref()
+            && parse_lenient_version(version).is_err()
+        {
+            errors.push("tested_on_host must contain a valid version".to_owned());
         }
         if self.kind == PackageKind::MiniApp {
             if !matches!(self.runtime.as_str(), "luau" | "host-luau" | "nexus-luau") {
                 errors.push(format!("unsupported runtime {:?}", self.runtime));
             }
-            if self.entrypoint.is_empty()
-                || !self.entrypoint.ends_with(".lua")
-                || self.entrypoint.starts_with('/')
-                || self.entrypoint.contains("..")
-                || self.entrypoint.contains('\\')
-            {
-                errors.push("entrypoint must be a package-relative .lua file".to_owned());
+            if !valid_entrypoint_path(&self.entrypoint) {
+                errors.push(
+                    "entrypoint must be a normalized package-relative .lua file outside ignored runtime directories"
+                        .to_owned(),
+                );
             }
         }
         if let Some(trigger) = self.trigger.as_deref()
@@ -925,12 +990,36 @@ impl SkillManifest {
             .ui
             .title
             .as_ref()
-            .is_some_and(|title| title.chars().count() > 96)
+            .is_some_and(|title| title.trim().is_empty() || title.chars().count() > 96)
         {
-            errors.push("ui.title must contain at most 96 characters".to_owned());
+            errors.push("ui.title must contain 1..=96 characters when supplied".to_owned());
+        }
+        if self
+            .ui
+            .description
+            .as_ref()
+            .is_some_and(|value| value.trim().is_empty() || value.chars().count() > 320)
+        {
+            errors.push("ui.description must contain 1..=320 characters when supplied".to_owned());
+        }
+        for (name, value) in [
+            ("ui.run_label", self.ui.run_label.as_ref()),
+            ("ui.drop_label", self.ui.drop_label.as_ref()),
+        ] {
+            if value.is_some_and(|value| value.trim().is_empty() || value.chars().count() > 64) {
+                errors.push(format!(
+                    "{name} must contain 1..=64 characters when supplied"
+                ));
+            }
         }
         if self.ui.enabled && !self.capabilities.ui {
             errors.push("ui.enabled requires capabilities.ui = true".to_owned());
+        }
+        if self.capabilities.storage {
+            errors.push(
+                "capabilities.storage is reserved but not implemented by the current Host API"
+                    .to_owned(),
+            );
         }
         if self.ui.enabled && !self.ui.accepts_files && !self.ui.accepts_directories {
             let has_non_path_argument = self.args.iter().any(|argument| {
@@ -957,11 +1046,34 @@ impl SkillManifest {
     }
 }
 
+fn valid_entrypoint_path(value: &str) -> bool {
+    if value.is_empty()
+        || !value.ends_with(".lua")
+        || value.starts_with('/')
+        || value.contains('\\')
+    {
+        return false;
+    }
+    let mut components = value.split('/');
+    components.all(|component| {
+        !component.is_empty()
+            && component != "."
+            && component != ".."
+            && !matches!(component, ".git" | ".DS_Store" | "cache" | "logs")
+    })
+}
+
 fn valid_package_id(value: &str) -> bool {
+    let bytes = value.as_bytes();
     !value.is_empty()
         && value.len() <= 160
-        && value
-            .bytes()
+        && value != "catalog"
+        && value.bytes().all(|byte| !byte.is_ascii_uppercase())
+        && !value.contains("..")
+        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes
+            .iter()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
@@ -1026,7 +1138,17 @@ fn parse_probe_command(value: &str) -> Result<Vec<String>, String> {
 }
 
 fn validate_fixed_probe(program: &str, arguments: &[String]) -> Result<Vec<String>, String> {
+    if arguments.len() > 64 {
+        return Err(format!(
+            "binary {program} probe may contain at most 64 arguments"
+        ));
+    }
     for argument in arguments {
+        if argument.len() > 4_096 {
+            return Err(format!(
+                "binary {program} probe argument exceeds the 4 KiB limit"
+            ));
+        }
         if argument.contains('\0') || argument.contains('\n') || argument.contains('\r') {
             return Err(format!(
                 "binary {program} probe arguments must not contain control characters"
@@ -1107,6 +1229,34 @@ mod tests {
     fn capability_probe_string_must_name_declared_binary() {
         let probe = ProbeCommand::CommandLine("other-tool --capabilities".to_owned());
         assert!(probe.fixed_arguments("example-tool").is_err());
+    }
+
+    #[test]
+    fn version_regex_requires_a_capture_group() {
+        let requirement = BinaryRequirement {
+            id: "example-tool".to_owned(),
+            program: "example-tool".to_owned(),
+            version_regex: Some(r"version \d+".to_owned()),
+            version_probe: vec!["--version".to_owned()],
+            ..BinaryRequirement::default()
+        };
+        assert!(requirement.validate().is_err());
+    }
+
+    #[test]
+    fn manifest_validates_api_version_metadata() {
+        let manifest = SkillManifest {
+            id: "example-package".to_owned(),
+            name: "Example".to_owned(),
+            version: "1.0.0".to_owned(),
+            description: "Example".to_owned(),
+            min_api_version: Some("not-a-version".to_owned()),
+            integrity: PackageIntegrity {
+                entrypoint_sha256: "0".repeat(64),
+            },
+            ..SkillManifest::default()
+        };
+        assert!(manifest.validate().is_err());
     }
 
     #[test]
@@ -1195,5 +1345,55 @@ mod tests {
             ..SkillManifest::default()
         };
         assert!(manifest.validate().is_err());
+    }
+    #[test]
+    fn unsupported_storage_capability_is_rejected_instead_of_silently_ignored() {
+        let manifest = SkillManifest {
+            id: "example-package".to_owned(),
+            name: "Example".to_owned(),
+            version: "1.0.0".to_owned(),
+            description: "Example".to_owned(),
+            capabilities: MiniAppCapabilities {
+                storage: true,
+                ..MiniAppCapabilities::default()
+            },
+            integrity: PackageIntegrity {
+                entrypoint_sha256: "0".repeat(64),
+            },
+            ..SkillManifest::default()
+        };
+        assert!(manifest.validate().is_err());
+    }
+
+    #[test]
+    fn entrypoint_rejects_ignored_or_non_normalized_paths() {
+        for invalid in [
+            "./main.lua",
+            "cache/main.lua",
+            "logs/main.lua",
+            "a//main.lua",
+        ] {
+            assert!(
+                !valid_entrypoint_path(invalid),
+                "{invalid:?} must be rejected"
+            );
+        }
+        assert!(valid_entrypoint_path("src/main.lua"));
+    }
+
+    #[test]
+    fn package_ids_cannot_escape_or_collide_with_managed_catalog() {
+        for invalid in [
+            ".",
+            "..",
+            ".hidden",
+            "hidden.",
+            "a..b",
+            "catalog",
+            "Uppercase",
+        ] {
+            assert!(!valid_package_id(invalid), "{invalid:?} must be rejected");
+        }
+        assert!(valid_package_id("org.example-media_tool"));
     }
 }

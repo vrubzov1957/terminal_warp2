@@ -1,5 +1,9 @@
 use std::fmt;
 
+const MAX_INTERNAL_COMMAND_BYTES: usize = 256 * 1024;
+const MAX_INTERNAL_FIELDS: usize = 4_096;
+const MAX_INTERNAL_FIELD_BYTES: usize = 64 * 1024;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SkillCliCommand {
     Browse,
@@ -149,6 +153,11 @@ fn ensure_empty(arguments: &[String], usage: &str) -> Result<(), SkillCliParseEr
 }
 
 fn split_command_line(value: &str) -> Result<Vec<String>, SkillCliParseError> {
+    if value.len() > MAX_INTERNAL_COMMAND_BYTES {
+        return Err(SkillCliParseError::new(
+            "internal skill command exceeds the 256 KiB limit",
+        ));
+    }
     if value
         .chars()
         .any(|character| matches!(character, '\0' | '\n' | '\r'))
@@ -160,15 +169,21 @@ fn split_command_line(value: &str) -> Result<Vec<String>, SkillCliParseError> {
     let mut fields = Vec::new();
     let mut current = String::new();
     let mut quote = None;
-    let mut escaped = false;
-    for character in value.chars() {
-        if escaped {
-            current.push(character);
-            escaped = false;
-            continue;
-        }
+    let mut field_started = false;
+    let mut characters = value.chars().peekable();
+    while let Some(character) = characters.next() {
         if character == '\\' && quote != Some('\'') {
-            escaped = true;
+            let Some(next) = characters.peek().copied() else {
+                return Err(SkillCliParseError::new(
+                    "unterminated quote or escape in skill command",
+                ));
+            };
+            if next.is_whitespace() || matches!(next, '\\' | '\'' | '"') {
+                current.push(characters.next().expect("peeked character"));
+            } else {
+                current.push('\\');
+            }
+            field_started = true;
             continue;
         }
         if matches!(character, '\'' | '"') {
@@ -179,25 +194,55 @@ fn split_command_line(value: &str) -> Result<Vec<String>, SkillCliParseError> {
             } else {
                 current.push(character);
             }
+            field_started = true;
             continue;
         }
         if quote.is_none() && character.is_whitespace() {
-            if !current.is_empty() {
+            if field_started {
+                validate_internal_field(&current)?;
                 fields.push(std::mem::take(&mut current));
+                field_started = false;
+                if fields.len() > MAX_INTERNAL_FIELDS {
+                    return Err(SkillCliParseError::new(
+                        "internal skill command contains too many fields",
+                    ));
+                }
             }
             continue;
         }
         current.push(character);
+        field_started = true;
+        if current.len() > MAX_INTERNAL_FIELD_BYTES {
+            return Err(SkillCliParseError::new(
+                "internal skill command field exceeds the 64 KiB limit",
+            ));
+        }
     }
-    if escaped || quote.is_some() {
+    if quote.is_some() {
         return Err(SkillCliParseError::new(
             "unterminated quote or escape in skill command",
         ));
     }
-    if !current.is_empty() {
+    if field_started {
+        validate_internal_field(&current)?;
         fields.push(current);
     }
+    if fields.len() > MAX_INTERNAL_FIELDS {
+        return Err(SkillCliParseError::new(
+            "internal skill command contains too many fields",
+        ));
+    }
     Ok(fields)
+}
+
+fn validate_internal_field(value: &str) -> Result<(), SkillCliParseError> {
+    if value.len() > MAX_INTERNAL_FIELD_BYTES {
+        Err(SkillCliParseError::new(
+            "internal skill command field exceeds the 64 KiB limit",
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -221,6 +266,17 @@ mod tests {
             parse_skill_cli("/skill-dev-init demo").expect("parse"),
             Some(SkillCliCommand::DevelopmentInit {
                 directory: "demo".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn preserves_empty_arguments_and_windows_style_backslashes() {
+        assert_eq!(
+            parse_skill_cli(r#"/skill demo "" "C:\Users\Name\file.txt""#).expect("parse"),
+            Some(SkillCliCommand::Run {
+                reference: "demo".to_owned(),
+                arguments: vec![String::new(), r"C:\Users\Name\file.txt".to_owned()],
             })
         );
     }

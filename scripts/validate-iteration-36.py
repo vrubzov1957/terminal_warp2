@@ -113,7 +113,7 @@ def main() -> int:
     pane = read("crates/nexus-ui/src/pane.rs")
     if pane.count("OverlayKind::Commands") < 8:
         ERRORS.append("internal command overlay is not integrated across input/render paths")
-    if ".overflow_x_scroll()" not in pane or ".whitespace_nowrap()" not in pane:
+    if ".overflow_x_scrollbar()" not in pane or ".whitespace_nowrap()" not in pane:
         ERRORS.append("split/search review must retain no-wrap horizontal scrolling")
     if "rgba_opacity_local(Palette::accent(), 0.30)" not in pane:
         ERRORS.append("search-match word highlighting is missing")

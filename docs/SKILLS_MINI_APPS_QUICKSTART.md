@@ -188,7 +188,7 @@ accepts_directories = true
 allow_multiple = true
 ```
 
-Supported argument types are `string`, `path`, `file`, `directory`, `integer`, and `boolean`. A variadic argument must be last. Packages without `[[args]]` retain an untyped variadic surface. Packages without an enabled UI still use the standard host path-list launcher with native file/folder selection, drag-and-drop, scrolling and an explicit Run button.
+Supported argument types are `string`, `path`, `file`, `directory`, `integer`, and `boolean`. A variadic argument must be last. Packages without `[[args]]` retain an untyped variadic surface. Packages without an enabled UI still use the standard host path-list launcher with native file/folder selection, drag-and-drop, contained scrolling and an explicit Run button. Additional scalar values are added through **Add argument**; the temporary editor converts parsed values into removable tags before Run.
 
 The setting below optionally materializes completed mini-app output as a normal bounded terminal block:
 
@@ -230,3 +230,69 @@ additional_roots = []
 ```
 
 `local_path` is optional and exists for file mirrors/dogfooding. Remote transport will consume immutable source/version/hash metadata in a later package-manager milestone.
+
+## Iteration-38 portability and integrity details
+
+Package IDs are lowercase and path-safe. Use letters, digits, `-`, `_` and `.`; start and end with a letter or digit. `..`, leading/trailing separators, uppercase IDs and the reserved ID `catalog` are rejected consistently by manifests, catalogs and managed install/uninstall paths.
+
+A package may be split into ordinary Lua modules:
+
+```text
+my-mini-app/
+├── skill.toml
+├── main.lua
+├── helpers.lua
+└── format/
+    └── init.lua
+```
+
+```lua
+local helpers = require("helpers")
+local format = require("format")
+local json = require("json")
+local lfs = require("lfs")
+```
+
+`require` is package-local and bounded. It loads only validated UTF-8 `.lua` files already covered by the package hash. `module.lua` and `module/init.lua` are supported. LuaRocks search paths, native modules, `package.loadlib`, outside-package paths, dynamic loading and modules under `.git`, `cache` or `logs` are unavailable.
+
+The compatibility file surface includes `io.open`/`io.lines`, read-only `io.popen`, safe `os.execute`/rename/remove/time/date helpers, `lfs`, JSON and file-handle `read`, `write`, `seek`, `lines`, `flush`, `setvbuf` and `close`. `r+` opens an existing file for update and does not create one. `os.getenv` is intentionally allowlisted and does not expose credential/provider variables or `SSH_AUTH_SOCK`.
+
+Package lifecycle is fail-closed:
+
+1. inspect root and manifest without following symlinks;
+2. validate manifest, API floor, arguments, permissions, binary declarations and budgets;
+3. validate every entrypoint path component and all Lua source limits;
+4. verify entrypoint SHA-256 and deterministic whole-package hash;
+5. resolve/probe exact declared executables;
+6. prepare the action and request permissions only at actual side effects;
+7. reload the package before action and again after module loading;
+8. execute in a fresh bounded VM;
+9. destroy the VM and action-scoped grants.
+
+`/skill-dev-init` and managed install publish through staging directories. Existing manifests/packages are retained as transaction backups until the replacement has been activated and validated. Host write/copy/overwrite-move operations use the same temporary-plus-rollback principle.
+
+### Declarative UI contract
+
+The host owns every interactive widget. A package can customize the common launcher without GPUI access:
+
+```toml
+[ui]
+enabled = true
+title = "Media Processor"
+description = "Add inputs and optional positional flags."
+run_label = "Process"
+drop_label = "Drop media files or folders here"
+accepts_files = true
+accepts_directories = true
+allow_multiple = true
+```
+
+Together with ordered `[[args]]`, this provides a safe basic custom interface: package-specific text, accepted input kinds, multiplicity, positional validation/defaults, removable argument tags and an explicit action label. During execution, `host.ui.heading`, `host.ui.markdown`, `host.progress` and `host.log.*` provide bounded result presentation.
+
+Mini-Apps cannot construct arbitrary GPUI trees, store entity handles/callbacks, keep a background VM, subscribe to global events or bypass the host Run/permission flow. A future richer form/table/event schema must remain declarative and action-scoped.
+
+### Exact security claim
+
+The Luau layer is suitable for trusted-local and curated dogfood packages. It bounds VM memory, instructions, wall time, host calls, process count and output; it rejects package symlinks and path escapes; it invokes only manifest-declared direct executables and rechecks executable identity immediately before spawn.
+
+It is not kernel isolation. An allowed executable can internally spawn helpers or perform behavior not visible in argv, the path adapter is not yet openat/capability-handle based, and timeout currently guarantees cleanup of the direct child rather than every descendant. Do not describe arbitrary public packages as safely sandboxed until those boundaries are replaced by process/Wasm isolation and independent security review.

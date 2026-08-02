@@ -159,20 +159,37 @@ impl WorkspacePathGuard {
         contents: &str,
         overwrite: bool,
     ) -> Result<(), PathGuardError> {
-        if target.path().exists() && !overwrite {
-            return Err(PathGuardError::AlreadyExists(
-                target.path().display().to_string(),
-            ));
+        let target_exists = target.path().exists();
+        if target_exists {
+            let metadata = fs::symlink_metadata(target.path()).map_err(PathGuardError::Io)?;
+            if !metadata.is_file() || metadata.file_type().is_symlink() {
+                return Err(PathGuardError::AlreadyExists(
+                    target.path().display().to_string(),
+                ));
+            }
+            if !overwrite {
+                return Err(PathGuardError::AlreadyExists(
+                    target.path().display().to_string(),
+                ));
+            }
         }
         let parent = target.path().parent().ok_or(PathGuardError::InvalidPath)?;
+        let transaction_id = uuid::Uuid::new_v4();
         let temporary = parent.join(format!(
-            ".{}.host-tmp-{}",
+            ".{}.host-tmp-{transaction_id}",
             target
                 .path()
                 .file_name()
                 .and_then(OsStr::to_str)
-                .unwrap_or("output"),
-            uuid::Uuid::new_v4()
+                .unwrap_or("output")
+        ));
+        let backup = parent.join(format!(
+            ".{}.host-previous-{transaction_id}",
+            target
+                .path()
+                .file_name()
+                .and_then(OsStr::to_str)
+                .unwrap_or("output")
         ));
         let mut file = fs::OpenOptions::new()
             .write(true)
@@ -187,15 +204,8 @@ impl WorkspacePathGuard {
             let _ = fs::remove_file(&temporary);
             return Err(PathGuardError::Io(error));
         }
-        #[cfg(windows)]
-        if overwrite && target.path().exists() {
-            fs::remove_file(target.path()).map_err(PathGuardError::Io)?;
-        }
-        if let Err(error) = fs::rename(&temporary, target.path()) {
-            let _ = fs::remove_file(&temporary);
-            return Err(PathGuardError::Io(error));
-        }
-        Ok(())
+        drop(file);
+        activate_temporary_file(&temporary, target.path(), &backup, target_exists)
     }
 
     pub(crate) fn create_directory(&self, path: &ScopedPath) -> Result<(), PathGuardError> {
@@ -208,12 +218,56 @@ impl WorkspacePathGuard {
         destination: &ScopedPath,
         overwrite: bool,
     ) -> Result<u64, PathGuardError> {
-        if destination.path().exists() && !overwrite {
+        if source.path() == destination.path() {
             return Err(PathGuardError::AlreadyExists(
                 destination.path().display().to_string(),
             ));
         }
-        fs::copy(source.path(), destination.path()).map_err(PathGuardError::Io)
+        let source_metadata = fs::symlink_metadata(source.path()).map_err(PathGuardError::Io)?;
+        if !source_metadata.is_file() || source_metadata.file_type().is_symlink() {
+            return Err(PathGuardError::NotFile(source.path().display().to_string()));
+        }
+        let destination_exists = destination.path().exists();
+        if destination_exists {
+            let metadata = fs::symlink_metadata(destination.path()).map_err(PathGuardError::Io)?;
+            if !metadata.is_file() || metadata.file_type().is_symlink() || !overwrite {
+                return Err(PathGuardError::AlreadyExists(
+                    destination.path().display().to_string(),
+                ));
+            }
+        }
+        let parent = destination
+            .path()
+            .parent()
+            .ok_or(PathGuardError::InvalidPath)?;
+        let transaction_id = uuid::Uuid::new_v4();
+        let temporary = parent.join(format!(
+            ".{}.host-copy-{transaction_id}",
+            destination
+                .path()
+                .file_name()
+                .and_then(OsStr::to_str)
+                .unwrap_or("output")
+        ));
+        let backup = parent.join(format!(
+            ".{}.host-previous-{transaction_id}",
+            destination
+                .path()
+                .file_name()
+                .and_then(OsStr::to_str)
+                .unwrap_or("output")
+        ));
+        let copied = fs::copy(source.path(), &temporary).map_err(PathGuardError::Io)?;
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(&temporary)
+            .map_err(PathGuardError::Io)?;
+        if let Err(error) = file.sync_all() {
+            let _ = fs::remove_file(&temporary);
+            return Err(PathGuardError::Io(error));
+        }
+        activate_temporary_file(&temporary, destination.path(), &backup, destination_exists)?;
+        Ok(copied)
     }
 
     pub(crate) fn move_path(
@@ -222,30 +276,78 @@ impl WorkspacePathGuard {
         destination: &ScopedPath,
         overwrite: bool,
     ) -> Result<(), PathGuardError> {
-        if destination.path().exists() {
-            if !overwrite {
+        if source.path() == destination.path() {
+            return Ok(());
+        }
+
+        let destination_exists = destination.path().exists();
+        if destination_exists && !overwrite {
+            return Err(PathGuardError::AlreadyExists(
+                destination.path().display().to_string(),
+            ));
+        }
+        if destination_exists {
+            let metadata = fs::symlink_metadata(destination.path()).map_err(PathGuardError::Io)?;
+            if metadata.is_dir() || metadata.file_type().is_symlink() {
                 return Err(PathGuardError::AlreadyExists(
                     destination.path().display().to_string(),
                 ));
             }
-            let metadata = fs::symlink_metadata(destination.path()).map_err(PathGuardError::Io)?;
-            if metadata.is_dir() {
-                fs::remove_dir_all(destination.path()).map_err(PathGuardError::Io)?;
-            } else {
-                fs::remove_file(destination.path()).map_err(PathGuardError::Io)?;
-            }
         }
-        match fs::rename(source.path(), destination.path()) {
+
+        let backup = destination.path().with_file_name(format!(
+            ".{}.host-move-backup-{}",
+            destination
+                .path()
+                .file_name()
+                .and_then(OsStr::to_str)
+                .unwrap_or("destination"),
+            uuid::Uuid::new_v4()
+        ));
+        if destination_exists {
+            fs::rename(destination.path(), &backup).map_err(PathGuardError::Io)?;
+        }
+
+        let move_result = match fs::rename(source.path(), destination.path()) {
             Ok(()) => Ok(()),
             Err(error) if error.raw_os_error() == Some(18) => {
                 let metadata = fs::metadata(source.path()).map_err(PathGuardError::Io)?;
                 if metadata.is_dir() {
-                    return Err(PathGuardError::CrossDeviceDirectoryMove);
+                    Err(PathGuardError::CrossDeviceDirectoryMove)
+                } else {
+                    fs::copy(source.path(), destination.path())
+                        .map_err(PathGuardError::Io)
+                        .and_then(|_| fs::remove_file(source.path()).map_err(PathGuardError::Io))
                 }
-                fs::copy(source.path(), destination.path()).map_err(PathGuardError::Io)?;
-                fs::remove_file(source.path()).map_err(PathGuardError::Io)
             }
             Err(error) => Err(PathGuardError::Io(error)),
+        };
+
+        match move_result {
+            Ok(()) => {
+                if destination_exists && let Err(error) = fs::remove_file(&backup) {
+                    tracing::warn!(
+                        backup = %backup.display(),
+                        error = %error,
+                        "move completed but its transaction backup could not be removed"
+                    );
+                }
+                Ok(())
+            }
+            Err(error) => {
+                if destination.path().exists() {
+                    let _ = fs::remove_file(destination.path());
+                }
+                if destination_exists
+                    && let Err(rollback_error) = fs::rename(&backup, destination.path())
+                {
+                    return Err(PathGuardError::TransactionRollback {
+                        operation: error.to_string(),
+                        rollback: rollback_error.to_string(),
+                    });
+                }
+                Err(error)
+            }
         }
     }
 
@@ -307,6 +409,43 @@ impl WorkspacePathGuard {
     }
 }
 
+fn activate_temporary_file(
+    temporary: &Path,
+    destination: &Path,
+    backup: &Path,
+    had_previous: bool,
+) -> Result<(), PathGuardError> {
+    if had_previous {
+        if let Err(error) = fs::rename(destination, backup) {
+            let _ = fs::remove_file(temporary);
+            return Err(PathGuardError::Io(error));
+        }
+    }
+    if let Err(error) = fs::rename(temporary, destination) {
+        let rollback = if had_previous {
+            fs::rename(backup, destination)
+        } else {
+            Ok(())
+        };
+        let _ = fs::remove_file(temporary);
+        return match rollback {
+            Ok(()) => Err(PathGuardError::Io(error)),
+            Err(rollback_error) => Err(PathGuardError::TransactionRollback {
+                operation: error.to_string(),
+                rollback: rollback_error.to_string(),
+            }),
+        };
+    }
+    if had_previous && let Err(error) = fs::remove_file(backup) {
+        tracing::warn!(
+            backup = %backup.display(),
+            error = %error,
+            "file replacement completed but its transaction backup could not be removed"
+        );
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct DirectoryEntry {
     pub name: String,
@@ -336,6 +475,8 @@ pub(crate) enum PathGuardError {
     TooLarge { actual: u64, limit: u64 },
     #[error("cross-device directory move is not supported")]
     CrossDeviceDirectoryMove,
+    #[error("file transaction failed ({operation}); rollback also failed ({rollback})")]
+    TransactionRollback { operation: String, rollback: String },
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
@@ -372,11 +513,97 @@ mod tests {
     }
 
     #[test]
+    fn move_to_same_path_is_a_noop() {
+        let root = tempfile::tempdir().expect("root");
+        fs::write(root.path().join("same.txt"), "preserve").expect("file");
+        let guard = WorkspacePathGuard::new(root.path()).expect("guard");
+        let path = guard.resolve_existing("same.txt").expect("path");
+        guard.move_path(&path, &path, true).expect("no-op move");
+        assert_eq!(
+            fs::read_to_string(root.path().join("same.txt")).expect("preserved"),
+            "preserve"
+        );
+    }
+
+    #[test]
+    fn move_overwrite_never_removes_destination_directory() {
+        let root = tempfile::tempdir().expect("root");
+        let source_path = root.path().join("source.txt");
+        let destination_path = root.path().join("destination");
+        fs::write(&source_path, "source").expect("source");
+        fs::create_dir(&destination_path).expect("destination");
+        fs::write(destination_path.join("keep.txt"), "keep").expect("keep");
+
+        let guard = WorkspacePathGuard::new(root.path()).expect("guard");
+        let source = guard.resolve_existing("source.txt").expect("source path");
+        let destination = guard
+            .resolve_existing("destination")
+            .expect("destination path");
+
+        assert!(matches!(
+            guard.move_path(&source, &destination, true),
+            Err(PathGuardError::AlreadyExists(_))
+        ));
+        assert_eq!(
+            fs::read_to_string(destination_path.join("keep.txt")).expect("preserved"),
+            "keep"
+        );
+        assert!(source_path.exists());
+    }
+
+    #[test]
+    fn write_and_copy_refuse_to_replace_destination_directories() {
+        let root = tempfile::tempdir().expect("root");
+        fs::write(root.path().join("source.txt"), "source").expect("source");
+        fs::create_dir(root.path().join("destination")).expect("destination");
+        let guard = WorkspacePathGuard::new(root.path()).expect("guard");
+        let source = guard.resolve_existing("source.txt").expect("source path");
+        let destination = guard
+            .resolve_existing("destination")
+            .expect("destination path");
+        assert!(guard.write_text(&destination, "replacement", true).is_err());
+        assert!(guard.copy(&source, &destination, true).is_err());
+        assert!(root.path().join("destination").is_dir());
+    }
+
+    #[test]
+    fn overwrite_copy_replaces_regular_file_without_touching_source() {
+        let root = tempfile::tempdir().expect("root");
+        fs::write(root.path().join("source.txt"), "source").expect("source");
+        fs::write(root.path().join("destination.txt"), "old").expect("destination");
+        let guard = WorkspacePathGuard::new(root.path()).expect("guard");
+        let source = guard.resolve_existing("source.txt").expect("source path");
+        let destination = guard
+            .resolve_existing("destination.txt")
+            .expect("destination path");
+        guard.copy(&source, &destination, true).expect("copy");
+        assert_eq!(
+            fs::read_to_string(root.path().join("source.txt")).unwrap(),
+            "source"
+        );
+        assert_eq!(
+            fs::read_to_string(root.path().join("destination.txt")).unwrap(),
+            "source"
+        );
+    }
+
+    #[test]
     fn nonexistent_output_is_validated_through_parent() {
         let root = tempfile::tempdir().expect("root");
         fs::create_dir(root.path().join("out")).expect("out");
         let guard = WorkspacePathGuard::new(root.path()).expect("guard");
         let target = guard.resolve_output("out/result.txt").expect("target");
         assert_eq!(target.path(), root.path().join("out/result.txt"));
+    }
+    #[test]
+    fn nested_nonexistent_parent_path_is_classified_outside_workspace() {
+        let parent = tempfile::tempdir().expect("parent");
+        let root = parent.path().join("workspace");
+        fs::create_dir(&root).expect("workspace");
+        let guard = WorkspacePathGuard::new(&root).expect("guard");
+        let path = guard
+            .resolve_create_path("../future/nested/output.txt")
+            .expect("path");
+        assert!(path.is_outside_workspace());
     }
 }

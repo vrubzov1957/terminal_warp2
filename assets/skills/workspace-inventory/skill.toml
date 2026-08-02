@@ -20,6 +20,9 @@ default = "."
 [ui]
 enabled = true
 title = "Workspace Inventory"
+description = "Choose one directory to inspect with read-only access."
+run_label = "Inspect"
+drop_label = "Drop one directory here"
 accepts_files = false
 accepts_directories = true
 allow_multiple = false

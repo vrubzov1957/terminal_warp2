@@ -2,6 +2,7 @@ use crate::manifest::{MiniAppUi, PackageKind, SkillArgument, SkillManifest};
 use serde_json::Value as JsonValue;
 use sha2::{Digest, Sha256};
 use std::{
+    ffi::OsStr,
     fs,
     path::{Path, PathBuf},
     sync::Arc,
@@ -10,6 +11,10 @@ use std::{
 const MAX_PACKAGE_FILES: usize = 256;
 const MAX_PACKAGE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_SOURCE_BYTES: u64 = 1024 * 1024;
+
+pub(crate) fn ignored_package_entry(name: &OsStr) -> bool {
+    matches!(name.to_str(), Some(".git" | ".DS_Store" | "cache" | "logs"))
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum PackageLoadMode {
@@ -70,8 +75,8 @@ impl SkillPackage {
     }
 
     fn load_with_mode(root: impl AsRef<Path>, load_mode: PackageLoadMode) -> anyhow::Result<Self> {
-        let root = fs::canonicalize(root.as_ref())?;
-        let root_metadata = fs::symlink_metadata(&root)?;
+        let requested_root = root.as_ref();
+        let root_metadata = fs::symlink_metadata(requested_root)?;
         anyhow::ensure!(
             root_metadata.is_dir(),
             "skill package root is not a directory"
@@ -80,13 +85,19 @@ impl SkillPackage {
             !root_metadata.file_type().is_symlink(),
             "skill package root may not be a symlink"
         );
+        let root = fs::canonicalize(requested_root)?;
 
         let manifest_path = root.join("skill.toml");
-        let manifest_source = fs::read_to_string(&manifest_path)?;
+        let manifest_metadata = fs::symlink_metadata(&manifest_path)?;
         anyhow::ensure!(
-            u64::try_from(manifest_source.len()).unwrap_or(u64::MAX) <= MAX_SOURCE_BYTES,
+            manifest_metadata.is_file() && !manifest_metadata.file_type().is_symlink(),
+            "skill.toml must be a regular, non-symlink file"
+        );
+        anyhow::ensure!(
+            manifest_metadata.len() <= MAX_SOURCE_BYTES,
             "skill.toml exceeds the source size limit"
         );
+        let manifest_source = fs::read_to_string(&manifest_path)?;
         let manifest: SkillManifest = toml::from_str(&manifest_source)?;
         let mut diagnostics = Vec::new();
         let require_entrypoint_hash =
@@ -98,44 +109,34 @@ impl SkillPackage {
         let entrypoint = root.join(&manifest.entrypoint);
         let mut integrity_verified = false;
         if manifest.kind == PackageKind::MiniApp {
-            match fs::symlink_metadata(&entrypoint) {
-                Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
-                    if metadata.len() > MAX_SOURCE_BYTES {
-                        diagnostics.push(PackageDiagnostic::error(format!(
-                            "entrypoint {} exceeds the 1 MiB source limit",
-                            manifest.entrypoint
-                        )));
-                    } else {
-                        match fs::read(&entrypoint) {
-                            Ok(source) => {
-                                let actual = hex_lower(&Sha256::digest(&source));
-                                let expected =
-                                    manifest.integrity.entrypoint_sha256.to_ascii_lowercase();
-                                if actual == expected {
-                                    integrity_verified = true;
-                                } else if load_mode == PackageLoadMode::Development {
-                                    diagnostics.push(PackageDiagnostic::warning(format!(
-                                        "development run bypassed entrypoint SHA-256 mismatch: manifest declares {expected}, actual is {actual}"
-                                    )));
-                                } else {
-                                    diagnostics.push(PackageDiagnostic::error(format!(
-                                        "entrypoint SHA-256 mismatch: manifest declares {expected}, actual is {actual}"
-                                    )));
-                                }
-                            }
-                            Err(error) => diagnostics.push(PackageDiagnostic::error(format!(
-                                "entrypoint {} could not be hashed: {error}",
-                                manifest.entrypoint
-                            ))),
+            match validate_package_relative_file(
+                &root,
+                Path::new(&manifest.entrypoint),
+                MAX_SOURCE_BYTES,
+            ) {
+                Ok(()) => match fs::read(&entrypoint) {
+                    Ok(source) => {
+                        let actual = hex_lower(&Sha256::digest(&source));
+                        let expected = manifest.integrity.entrypoint_sha256.to_ascii_lowercase();
+                        if actual == expected {
+                            integrity_verified = true;
+                        } else if load_mode == PackageLoadMode::Development {
+                            diagnostics.push(PackageDiagnostic::warning(format!(
+                                "development run bypassed entrypoint SHA-256 mismatch: manifest declares {expected}, actual is {actual}"
+                            )));
+                        } else {
+                            diagnostics.push(PackageDiagnostic::error(format!(
+                                "entrypoint SHA-256 mismatch: manifest declares {expected}, actual is {actual}"
+                            )));
                         }
                     }
-                }
-                Ok(_) => diagnostics.push(PackageDiagnostic::error(format!(
-                    "entrypoint {} must be a regular, non-symlink file",
-                    manifest.entrypoint
-                ))),
+                    Err(error) => diagnostics.push(PackageDiagnostic::error(format!(
+                        "entrypoint {} could not be hashed: {error}",
+                        manifest.entrypoint
+                    ))),
+                },
                 Err(error) => diagnostics.push(PackageDiagnostic::error(format!(
-                    "entrypoint {} is unavailable: {error}",
+                    "entrypoint {} is invalid: {error}",
                     manifest.entrypoint
                 ))),
             }
@@ -228,6 +229,44 @@ pub struct SkillSummary {
     pub ui: MiniAppUi,
 }
 
+fn validate_package_relative_file(root: &Path, relative: &Path, limit: u64) -> anyhow::Result<()> {
+    let mut current = root.to_path_buf();
+    let components = relative.components().collect::<Vec<_>>();
+    anyhow::ensure!(
+        !components.is_empty(),
+        "package-relative file path is empty"
+    );
+    for (index, component) in components.iter().enumerate() {
+        let std::path::Component::Normal(component) = component else {
+            anyhow::bail!("package-relative file path is not normalized");
+        };
+        current.push(component);
+        let metadata = fs::symlink_metadata(&current)?;
+        anyhow::ensure!(
+            !metadata.file_type().is_symlink(),
+            "symbolic links are not allowed in package file paths"
+        );
+        if index + 1 == components.len() {
+            anyhow::ensure!(metadata.is_file(), "target is not a regular file");
+            anyhow::ensure!(
+                metadata.len() <= limit,
+                "file exceeds the supported size limit"
+            );
+        } else {
+            anyhow::ensure!(
+                metadata.is_dir(),
+                "intermediate package path is not a directory"
+            );
+        }
+    }
+    let resolved = fs::canonicalize(&current)?;
+    anyhow::ensure!(
+        resolved.starts_with(root),
+        "package file resolves outside package root"
+    );
+    Ok(())
+}
+
 fn read_optional_text(
     path: &Path,
     limit: u64,
@@ -298,6 +337,14 @@ fn hash_package(root: &Path, diagnostics: &mut Vec<PackageDiagnostic>) -> anyhow
     for relative in files {
         let full_path = root.join(&relative);
         let bytes = fs::read(&full_path)?;
+        if relative.extension().and_then(|value| value.to_str()) == Some("lua")
+            && std::str::from_utf8(&bytes).is_err()
+        {
+            diagnostics.push(PackageDiagnostic::error(format!(
+                "Lua source must be valid UTF-8: {}",
+                relative.display()
+            )));
+        }
         total = total.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
         anyhow::ensure!(
             total <= MAX_PACKAGE_BYTES,
@@ -326,7 +373,7 @@ fn collect_package_files(
         let metadata = fs::symlink_metadata(entry.path())?;
         let relative = entry.path().strip_prefix(root)?.to_path_buf();
         let name = entry.file_name();
-        if name == ".git" || name == ".DS_Store" || name == "cache" || name == "logs" {
+        if ignored_package_entry(&name) {
             continue;
         }
         if metadata.file_type().is_symlink() {
@@ -339,6 +386,14 @@ fn collect_package_files(
         if metadata.is_dir() {
             collect_package_files(root, &entry.path(), files, diagnostics)?;
         } else if metadata.is_file() {
+            if relative.extension().and_then(|value| value.to_str()) == Some("lua")
+                && metadata.len() > MAX_SOURCE_BYTES
+            {
+                diagnostics.push(PackageDiagnostic::error(format!(
+                    "Lua source exceeds the 1 MiB source limit: {}",
+                    relative.display()
+                )));
+            }
             files.push(relative);
         } else {
             diagnostics.push(PackageDiagnostic::warning(format!(
@@ -403,6 +458,108 @@ entrypoint_sha256 = "{hash}"
         fs::write(directory.path().join("main.lua"), "print('changed')").expect("change");
         let package = SkillPackage::load(directory.path()).expect("package");
         assert!(!package.is_runnable());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifest_symlink_is_rejected_before_reading() {
+        use std::os::unix::fs::symlink;
+
+        let parent = tempfile::tempdir().expect("parent");
+        let package_root = parent.path().join("package");
+        fs::create_dir(&package_root).expect("package directory");
+        fs::write(package_root.join("main.lua"), "print('ok')").expect("entrypoint");
+        let external_manifest = parent.path().join("external.toml");
+        fs::write(&external_manifest, "schema_version = 1").expect("manifest");
+        symlink(&external_manifest, package_root.join("skill.toml")).expect("manifest symlink");
+
+        assert!(SkillPackage::load(package_root).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn package_root_symlink_is_rejected_before_canonicalization() {
+        use std::os::unix::fs::symlink;
+
+        let parent = tempfile::tempdir().expect("parent");
+        let package_root = parent.path().join("package");
+        fs::create_dir(&package_root).expect("package directory");
+        package(&package_root);
+        let package_link = parent.path().join("package-link");
+        symlink(&package_root, &package_link).expect("package symlink");
+
+        assert!(SkillPackage::load(package_link).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn entrypoint_rejects_symlinked_intermediate_directory_before_read() {
+        use std::os::unix::fs::symlink;
+
+        let parent = tempfile::tempdir().expect("parent");
+        let package_root = parent.path().join("package");
+        let external = parent.path().join("external");
+        fs::create_dir(&package_root).expect("package");
+        fs::create_dir(&external).expect("external");
+        let source = "print('external')";
+        fs::write(external.join("main.lua"), source).expect("external entrypoint");
+        symlink(&external, package_root.join("src")).expect("intermediate symlink");
+        let hash = hex_lower(&Sha256::digest(source.as_bytes()));
+        fs::write(
+            package_root.join("skill.toml"),
+            format!(
+                r#"schema_version = 1
+id = "symlink-entrypoint"
+name = "Symlink Entrypoint"
+version = "0.1.0"
+description = "Must be rejected"
+entrypoint = "src/main.lua"
+[integrity]
+entrypoint_sha256 = "{hash}"
+"#
+            ),
+        )
+        .expect("manifest");
+
+        let package = SkillPackage::load(&package_root).expect("diagnosed package");
+        assert!(!package.is_runnable());
+        assert!(package.diagnostics.iter().any(|diagnostic| {
+            diagnostic
+                .message
+                .contains("symbolic links are not allowed")
+        }));
+    }
+
+    #[test]
+    fn oversized_package_local_lua_module_blocks_execution() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        package(directory.path());
+        fs::write(
+            directory.path().join("helper.lua"),
+            vec![b'a'; usize::try_from(MAX_SOURCE_BYTES + 1).expect("size")],
+        )
+        .expect("oversized module");
+        let package = SkillPackage::load(directory.path()).expect("package");
+        assert!(!package.is_runnable());
+        assert!(package.diagnostics.iter().any(|diagnostic| {
+            diagnostic
+                .message
+                .contains("Lua source exceeds the 1 MiB source limit")
+        }));
+    }
+
+    #[test]
+    fn invalid_utf8_package_local_lua_module_blocks_execution() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        package(directory.path());
+        fs::write(directory.path().join("helper.lua"), [0xff, 0xfe]).expect("module");
+        let package = SkillPackage::load(directory.path()).expect("package");
+        assert!(!package.is_runnable());
+        assert!(package.diagnostics.iter().any(|diagnostic| {
+            diagnostic
+                .message
+                .contains("Lua source must be valid UTF-8")
+        }));
     }
 
     #[test]
