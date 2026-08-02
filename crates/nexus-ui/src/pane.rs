@@ -12,7 +12,7 @@ use gpui::{
     TextRun, Timer, UniformListScrollHandle, Window, div, font, point, prelude::*, px,
     uniform_list,
 };
-use gpui_component::scroll::ScrollableElement;
+use gpui_component::scroll::{ScrollableElement, ScrollbarHandle};
 use gpui_component::spinner::Spinner;
 use gpui_component::{
     highlighter::{Diagnostic, DiagnosticSeverity},
@@ -86,6 +86,7 @@ enum OverlayPayload {
         replacement: ByteRange,
         token_raw: String,
     },
+    DirectoryNavigation(PathBuf),
     WorkspaceSearch(WorkspaceSearchMatch),
     InternalCommand(InternalCommandSummary),
     Skill(SkillSummary),
@@ -149,6 +150,7 @@ struct OverlayModel {
     repository_filter: bool,
     workspace_search_mode: Option<WorkspaceSearchMode>,
     workspace_search_root: Option<PathBuf>,
+    directory_navigation_root: Option<PathBuf>,
     opening_target: bool,
 }
 
@@ -233,7 +235,6 @@ struct WorkspaceSearchReviewState {
     all_matches: Arc<[WorkspaceSearchMatch]>,
     selected_index: usize,
     files_visible: bool,
-    sidebar_width: f32,
     preview_generation: u64,
     preview_loading: bool,
     preview: Option<Arc<WorkspaceSearchPreview>>,
@@ -2716,7 +2717,7 @@ impl PaneView {
             .map(|decoration| decoration.range)
             .collect::<HashSet<_>>();
 
-        let mut diagnostics = self
+        let diagnostics = self
             .path_decorations
             .iter()
             .filter(|decoration| !direct_command_ranges.contains(&decoration.range))
@@ -2745,68 +2746,9 @@ impl PaneView {
             })
             .collect::<Vec<_>>();
 
-        diagnostics.extend(self.command_decorations.iter().filter_map(|decoration| {
-            if direct_command_ranges.contains(&decoration.range) {
-                return None;
-            }
-            let (severity, fallback) = match decoration.state {
-                CommandValidityState::Missing => (
-                    DiagnosticSeverity::Error,
-                    "Command not found in the current environment",
-                ),
-                CommandValidityState::NotExecutablePath => (
-                    DiagnosticSeverity::Warning,
-                    "Command path is not executable",
-                ),
-                CommandValidityState::PermissionDenied => (
-                    DiagnosticSeverity::Warning,
-                    "Permission denied while validating command",
-                ),
-                _ => return None,
-            };
-            let range = byte_range_to_input_positions(&text, decoration.range)?;
-            Some(
-                Diagnostic::new(
-                    range,
-                    decoration.detail.as_deref().unwrap_or(fallback).to_owned(),
-                )
-                .with_severity(severity)
-                .with_source("Nexus command validation"),
-            )
-        }));
-
-        diagnostics.extend(self.path_decorations.iter().filter_map(|decoration| {
-            if !direct_command_ranges.contains(&decoration.range) {
-                return None;
-            }
-            let (severity, message) = match decoration.state {
-                PathValidationState::ExistingExecutable => return None,
-                PathValidationState::ExistingFile => (
-                    DiagnosticSeverity::Warning,
-                    "Command path exists but is not executable",
-                ),
-                PathValidationState::ExistingDirectory => (
-                    DiagnosticSeverity::Error,
-                    "Command path resolves to a directory",
-                ),
-                PathValidationState::NotFound | PathValidationState::BrokenSymlink => {
-                    (DiagnosticSeverity::Error, "Command path does not exist")
-                }
-                PathValidationState::PermissionDenied => (
-                    DiagnosticSeverity::Warning,
-                    "Permission denied while validating command path",
-                ),
-                PathValidationState::ExistingSymlink
-                | PathValidationState::TimedOut
-                | PathValidationState::Unknown => return None,
-            };
-            let range = byte_range_to_input_positions(&text, decoration.range)?;
-            Some(
-                Diagnostic::new(range, message)
-                    .with_severity(severity)
-                    .with_source("Nexus command validation"),
-            )
-        }));
+        // Command validity is rendered as a lightweight underline by the composer.
+        // Do not attach command diagnostics to InputState: gpui-component renders
+        // those diagnostics as hover popovers, which is too intrusive while typing.
 
         self.composer.update(cx, |input, cx| {
             if let Some(set) = input.diagnostics_mut() {
@@ -3088,6 +3030,7 @@ impl PaneView {
             repository_filter: false,
             workspace_search_mode: None,
             workspace_search_root: None,
+            directory_navigation_root: None,
             opening_target: false,
         });
         self.controller.transition(ErgonomicsMode::HistoryOpen);
@@ -3131,6 +3074,7 @@ impl PaneView {
             repository_filter: false,
             workspace_search_mode: None,
             workspace_search_root: None,
+            directory_navigation_root: None,
             opening_target: false,
         });
         self.controller.transition(ErgonomicsMode::FilePickerOpen);
@@ -3190,6 +3134,96 @@ impl PaneView {
         cx.notify();
     }
 
+    fn open_cwd_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_open_prompt_overlay() || !self.config.ergonomics.file_picker.enabled {
+            return;
+        }
+        let root = self.effective_cwd().to_path_buf();
+        if !root.is_dir() {
+            self.status_message = Some(format!(
+                "Current directory is unavailable: {}",
+                root.display()
+            ));
+            cx.notify();
+            return;
+        }
+        let draft = self.composer.read(cx).value().to_string();
+        let cursor = input_cursor_byte(&self.composer.read(cx));
+        let request_generation = self.controller.overlay_generation.saturating_add(1);
+        let mut picker = PickerState::new(OverlayKind::Files, draft, cursor);
+        if let Some(parent) = root.parent() {
+            picker.append_items([directory_navigation_item(
+                parent.to_path_buf(),
+                "..",
+                "parent",
+            )]);
+        }
+        self.overlay = Some(OverlayModel {
+            picker,
+            request_generation,
+            cwd_filter: false,
+            repository_filter: false,
+            workspace_search_mode: None,
+            workspace_search_root: None,
+            directory_navigation_root: Some(root.clone()),
+            opening_target: false,
+        });
+        self.controller.transition(ErgonomicsMode::FilePickerOpen);
+        self.overlay_query.update(cx, |input, cx| {
+            set_input_value(input, "", window, cx);
+            input.focus(window, cx);
+        });
+        let cancellation = CancellationToken::new();
+        self.controller
+            .register_cancellation("cwd-browser", cancellation.clone());
+        let request = FileScanRequest {
+            request_id: RequestId::new(),
+            session_id: self.session_id,
+            generation: request_generation,
+            root,
+            replacement: ByteRange::new(cursor, cursor),
+            typed_prefix: String::new(),
+            remote_context: false,
+            options: FileScanOptions {
+                respect_gitignore: false,
+                show_hidden: self.config.ergonomics.file_picker.show_hidden,
+                follow_symlinks: false,
+                max_candidates: 512,
+                max_depth: 1,
+                deadline: Duration::from_millis(750),
+                ..FileScanOptions::default()
+            },
+            cancellation,
+        };
+        match self.services.filesystem.request(request) {
+            Ok(receiver) => {
+                if let Some(overlay) = self.overlay.as_mut() {
+                    overlay.picker.loading = true;
+                }
+                let task = cx.spawn_in(window, async move |this, cx| {
+                    while let Ok(batch) = receiver.recv_async().await {
+                        let finished = batch.complete;
+                        if this
+                            .update_in(cx, |this, _, cx| {
+                                this.apply_file_batch(batch, ByteRange::new(cursor, cursor), "");
+                                cx.notify();
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                        if finished {
+                            break;
+                        }
+                    }
+                });
+                self._tasks.push(task);
+            }
+            Err(error) => self.status_message = Some(error.to_string()),
+        }
+        cx.notify();
+    }
+
     fn open_internal_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.can_open_prompt_overlay() {
             return;
@@ -3215,6 +3249,7 @@ impl PaneView {
             repository_filter: false,
             workspace_search_mode: None,
             workspace_search_root: None,
+            directory_navigation_root: None,
             opening_target: false,
         });
         self.composer
@@ -3262,6 +3297,7 @@ impl PaneView {
             repository_filter: false,
             workspace_search_mode: None,
             workspace_search_root: Some(cwd),
+            directory_navigation_root: None,
             opening_target: false,
         });
         self.controller.transition(ErgonomicsMode::CompletionOpen);
@@ -3845,6 +3881,7 @@ impl PaneView {
             repository_filter: false,
             workspace_search_mode: Some(mode),
             workspace_search_root: Some(workspace_search_root),
+            directory_navigation_root: None,
             opening_target: false,
         });
         self.controller.transition(ErgonomicsMode::FilePickerOpen);
@@ -4044,7 +4081,6 @@ impl PaneView {
             all_matches: Arc::from(self.workspace_search_matches.clone()),
             selected_index,
             files_visible: true,
-            sidebar_width: 164.0,
             preview_generation: 0,
             preview_loading: false,
             preview: None,
@@ -4194,13 +4230,6 @@ impl PaneView {
         }
     }
 
-    fn adjust_workspace_search_review_sidebar(&mut self, delta: f32, cx: &mut Context<Self>) {
-        if let Some(review) = self.workspace_search_review.as_mut() {
-            review.sidebar_width = (review.sidebar_width + delta).clamp(132.0, 320.0);
-            cx.notify();
-        }
-    }
-
     fn open_completion(&mut self, _: &OpenCompletion, window: &mut Window, cx: &mut Context<Self>) {
         self.open_completion_with_trigger(CompletionTrigger::Explicit, window, cx);
     }
@@ -4211,7 +4240,7 @@ impl PaneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.can_open_prompt_overlay() || !self.config.ergonomics.completion.enabled {
+        if !self.can_open_completion_overlay() || !self.config.ergonomics.completion.enabled {
             return;
         }
         self.open_block_menu = None;
@@ -4227,6 +4256,7 @@ impl PaneView {
             repository_filter: false,
             workspace_search_mode: None,
             workspace_search_root: None,
+            directory_navigation_root: None,
             opening_target: false,
         });
         self.controller.transition(ErgonomicsMode::CompletionOpen);
@@ -4265,8 +4295,22 @@ impl PaneView {
                     while let Ok(batch) = receiver.recv_async().await {
                         let complete = batch.complete;
                         if this
-                            .update_in(cx, |this, _, cx| {
-                                this.apply_completion_batch(batch);
+                            .update_in(cx, |this, window, cx| {
+                                let fallback_to_files = this.apply_completion_batch(batch);
+                                if fallback_to_files {
+                                    if this.snapshot.cwd_is_remote {
+                                        this.status_message = Some(
+                                            "No remote completion candidates are available in this context"
+                                                .to_owned(),
+                                        );
+                                        this.close_overlay(true, window, cx);
+                                    } else {
+                                        this.overlay.take();
+                                        this.controller.cancel_all();
+                                        clear_input(&this.overlay_query, window, cx);
+                                        this.open_files(&OpenFiles, window, cx);
+                                    }
+                                }
                                 cx.notify();
                             })
                             .is_err()
@@ -4283,6 +4327,11 @@ impl PaneView {
             Err(error) => self.status_message = Some(error.to_string()),
         }
         cx.notify();
+    }
+
+    fn can_open_completion_overlay(&self) -> bool {
+        matches!(self.effective_mode(), InteractionMode::NativePrompt)
+            && self.config.ergonomics.enabled
     }
 
     fn can_open_prompt_overlay(&self) -> bool {
@@ -4403,10 +4452,24 @@ impl PaneView {
         {
             return;
         }
+        let directory_navigation = overlay.directory_navigation_root.is_some();
         let items = batch
             .candidates
             .into_iter()
-            .map(|candidate| file_item(candidate, replacement, token_raw))
+            .filter(|candidate| !directory_navigation || candidate.is_directory)
+            .map(|candidate| {
+                if directory_navigation {
+                    let label = candidate
+                        .absolute_path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("folder")
+                        .to_owned();
+                    directory_navigation_item(candidate.absolute_path, &label, "folder")
+                } else {
+                    file_item(candidate, replacement, token_raw)
+                }
+            })
             .collect::<Vec<_>>();
         overlay.picker.append_items(items);
         overlay.picker.loading = !batch.complete;
@@ -4417,19 +4480,21 @@ impl PaneView {
         ));
     }
 
-    fn apply_completion_batch(&mut self, batch: CompletionBatch) {
+    fn apply_completion_batch(&mut self, batch: CompletionBatch) -> bool {
         let Some(overlay) = self.overlay.as_mut() else {
-            return;
+            return false;
         };
         if overlay.picker.kind != OverlayKind::Completion
             || batch.generation != overlay.request_generation
         {
-            return;
+            return false;
         }
+        let complete = batch.complete;
         overlay
             .picker
             .append_items(batch.candidates.into_iter().map(completion_item));
-        overlay.picker.loading = !batch.complete;
+        overlay.picker.loading = !complete;
+        complete && overlay.picker.ranked.is_empty()
     }
 
     fn overlay_query_changed(
@@ -4465,17 +4530,7 @@ impl PaneView {
             self.accept_picker(&PickerAccept, window, cx);
             return;
         }
-        let buffer = self.composer.read(cx).value().to_string();
-        if let Some(value) = self
-            .resolved_suggestion()
-            .and_then(|suggestion| suggestion.accept_all(&buffer))
-        {
-            self.composer
-                .update(cx, |input, cx| set_input_value(input, &value, window, cx));
-            self.update_editor_snapshot(window, cx);
-        } else {
-            self.open_completion_with_trigger(CompletionTrigger::Tab, window, cx);
-        }
+        self.open_completion_with_trigger(CompletionTrigger::Tab, window, cx);
     }
 
     fn accept_suggestion_word(
@@ -4645,14 +4700,8 @@ impl PaneView {
             self.picker_previous(&PickerPrevious, window, cx);
             return;
         }
-        let (line, may_browse_history) = {
-            let input = self.composer.read(cx);
-            (
-                input.cursor_position().line as usize,
-                self.prompt_history_index.is_some() || input.value().is_empty(),
-            )
-        };
-        if may_browse_history && line == 0 {
+        let line = self.composer.read(cx).cursor_position().line as usize;
+        if line == 0 {
             self.navigate_prompt_history(true, window, cx);
         } else {
             window.dispatch_action(Box::new(MoveUp), cx);
@@ -4669,7 +4718,7 @@ impl PaneView {
             (
                 input.cursor_position().line as usize,
                 input.value().bytes().filter(|byte| *byte == b'\n').count(),
-                self.prompt_history_index.is_some() || input.value().is_empty(),
+                self.prompt_history_index.is_some(),
             )
         };
         if may_browse_history && line >= last_line {
@@ -4690,25 +4739,16 @@ impl PaneView {
             return;
         }
         let current = self.composer.read(cx).value().to_string();
-        if self.prompt_history_index.is_none() && !current.is_empty() {
-            // Ordinary Up/Down history starts only from an empty native prompt. Once
-            // browsing has started, the inserted history value remains navigable.
-            return;
-        }
         if self.prompt_history_values.is_empty() {
-            let mut seen = HashSet::new();
-            let mut values = Vec::new();
-            for command in self
-                .snapshot
-                .blocks
-                .iter()
-                .rev()
-                .map(|block| history_draft_command(&block.command))
-            {
-                if !command.is_empty() && seen.insert(command.clone()) {
-                    values.push(command);
-                }
-            }
+            let prefix = current.clone();
+            let values = prompt_history_matches(
+                self.snapshot
+                    .blocks
+                    .iter()
+                    .rev()
+                    .map(|block| history_draft_command(&block.command)),
+                &prefix,
+            );
             // Up/Down is intentionally strict to this live session. Wider
             // workspace, host, lineage, and global history remains available
             // only through the explicit Ctrl+R history search surface.
@@ -4854,6 +4894,30 @@ impl PaneView {
             return;
         }
 
+        if let OverlayPayload::DirectoryNavigation(path) = item.payload.clone() {
+            self.overlay.take();
+            self.controller.cancel_all();
+            clear_input(&self.overlay_query, window, cx);
+            let quoted = quoter_for(self.shell_family())
+                .and_then(|quoter| {
+                    quoter
+                        .quote_path(path.as_os_str(), QuoteContext::default())
+                        .ok()
+                })
+                .unwrap_or_else(|| path.to_string_lossy().into_owned());
+            let command = if self.shell_family() == ShellFamily::PowerShell {
+                format!("Set-Location {quoted}")
+            } else {
+                format!("cd -- {quoted}")
+            };
+            self.composer
+                .update(cx, |input, cx| set_input_value(input, &command, window, cx));
+            self.last_editor_text = command;
+            self.update_editor_snapshot(window, cx);
+            self.submit_prompt(&SubmitPrompt, window, cx);
+            return;
+        }
+
         if let OverlayPayload::Skill(summary) = item.payload.clone() {
             let value = if summary.maximum_argument_count == Some(0) {
                 format!("/skill {}", summary.trigger)
@@ -4908,7 +4972,8 @@ impl PaneView {
             }
             OverlayPayload::WorkspaceSearch(_)
             | OverlayPayload::InternalCommand(_)
-            | OverlayPayload::Skill(_) => None,
+            | OverlayPayload::Skill(_)
+            | OverlayPayload::DirectoryNavigation(_) => None,
         };
         let Some(value) = replacement else {
             self.overlay = Some(overlay);
@@ -6487,7 +6552,7 @@ impl PaneView {
             return;
         }
         cx.stop_propagation();
-        self.accept_suggestion(&AcceptSuggestion, window, cx);
+        self.open_completion_with_trigger(CompletionTrigger::Tab, window, cx);
     }
 
     fn capture_input_move_up(&mut self, _: &MoveUp, window: &mut Window, cx: &mut Context<Self>) {
@@ -6499,14 +6564,8 @@ impl PaneView {
             self.picker_previous(&PickerPrevious, window, cx);
             return;
         }
-        let (line, may_browse_history) = {
-            let input = self.composer.read(cx);
-            (
-                input.cursor_position().line as usize,
-                self.prompt_history_index.is_some() || input.value().is_empty(),
-            )
-        };
-        if may_browse_history && line == 0 {
+        let line = self.composer.read(cx).cursor_position().line as usize;
+        if line == 0 {
             cx.stop_propagation();
             self.navigate_prompt_history(true, window, cx);
         }
@@ -6531,7 +6590,7 @@ impl PaneView {
             (
                 input.cursor_position().line as usize,
                 input.value().bytes().filter(|byte| *byte == b'\n').count(),
-                self.prompt_history_index.is_some() || input.value().is_empty(),
+                self.prompt_history_index.is_some(),
             )
         };
         if may_browse_history && line >= last_line {
@@ -6775,10 +6834,11 @@ impl PaneView {
             return;
         }
         if is_tab_key(key) && plain {
-            // Capture before InputState's IndentInline action so a current history ghost or
-            // completion is accepted rather than inserting a literal tab character.
+            // Tab is reserved for the completion popup. Ghost text is committed only
+            // with Right Arrow; if no command candidates exist, completion falls back
+            // to the current-directory file/path picker.
             cx.stop_propagation();
-            self.accept_suggestion(&AcceptSuggestion, window, cx);
+            self.open_completion_with_trigger(CompletionTrigger::Tab, window, cx);
             return;
         }
         if is_right_key(key) && plain {
@@ -6798,8 +6858,9 @@ impl PaneView {
                 let input = self.composer.read(cx);
                 let line = input.cursor_position().line as usize;
                 let last_line = input.value().bytes().filter(|byte| *byte == b'\n').count();
-                let may_browse_history =
-                    self.prompt_history_index.is_some() || input.value().is_empty();
+                let may_browse_history = is_up_key(key)
+                    || self.prompt_history_index.is_some()
+                    || input.value().is_empty();
                 (line, last_line, may_browse_history)
             };
             if !may_browse_history {
@@ -6865,7 +6926,15 @@ impl PaneView {
             self.config.terminal.line_height,
             visual_rows,
         );
-        let input_color = composer_input_color(&editor_text);
+        let input_color = if interactive {
+            composer_validation_color(
+                &editor_text,
+                &self.command_decorations,
+                &self.path_decorations,
+            )
+        } else {
+            Palette::foreground()
+        };
         let input_line_height =
             px(self.config.terminal.font_size * self.config.terminal.line_height);
         let editor_content_height =
@@ -6936,7 +7005,8 @@ impl PaneView {
             );
         let startup_label = self.session_bootstrap_phase.label();
         let footer_hint = if dormant {
-            "Archived tab history · click this input or its tab to start a new process".to_owned()
+            "Restored history · starting a fresh local session when this tab becomes active"
+                .to_owned()
         } else if session_starting {
             "Connecting the PTY and terminal runtime".to_owned()
         } else if classic_fallback_ready {
@@ -6955,7 +7025,7 @@ impl PaneView {
             "Live workspace search · Enter opens · Esc or empty Backspace returns to Shell"
                 .to_owned()
         } else {
-            "⌃R history · ⇧⌘F search · ⌘P quick open · ⌃T insert path".to_owned()
+            "Tab complete · → accept hint · ⌃R history · ⇧⌘F search · ⌃T path".to_owned()
         };
 
         let composer_height = if warp_running {
@@ -7303,7 +7373,12 @@ impl PaneView {
                         .min_w_0()
                         .overflow_hidden()
                         .gap_2()
-                        .child(cwd_chip(cwd_label))
+                        .child(cwd_chip(
+                            cwd_label,
+                            cx.listener(|this, _, window, cx| {
+                                this.open_cwd_browser(window, cx);
+                            }),
+                        ))
                         .child(tinted_chip(
                             "⑂",
                             branch,
@@ -8200,6 +8275,7 @@ impl PaneView {
         let title = match overlay.picker.kind {
             OverlayKind::History => "Command history",
             OverlayKind::Completion => "Completion",
+            OverlayKind::Files if overlay.directory_navigation_root.is_some() => "Change directory",
             OverlayKind::Files => "Files and directories",
             OverlayKind::WorkspaceSearch => match overlay.workspace_search_mode {
                 Some(WorkspaceSearchMode::Path) => "Quick open",
@@ -8231,6 +8307,10 @@ impl PaneView {
                 ),
                 Some(position) if overlay.picker.kind == OverlayKind::Skills => format!(
                     "{position}/{} · Enter inserts /skill <name> · GUI opens the host form",
+                    overlay.picker.ranked.len()
+                ),
+                Some(position) if overlay.directory_navigation_root.is_some() => format!(
+                    "{position}/{} · Enter or click changes the working directory",
                     overlay.picker.ranked.len()
                 ),
                 Some(position) => format!(
@@ -8296,6 +8376,9 @@ impl PaneView {
                                 }
                                 OverlayKind::Skills => {
                                     "Type after /skill to filter · Esc closes · GUI accepts files and folders".to_owned()
+                                }
+                                OverlayKind::Files if overlay.directory_navigation_root.is_some() => {
+                                    "Folders only · .. moves up · selection submits a visible cd command".to_owned()
                                 }
                                 OverlayKind::Completion | OverlayKind::Files => {
                                     "↑↓ navigate · Esc restore draft".to_owned()
@@ -8462,7 +8545,7 @@ impl PaneView {
         let entries = review.entries.clone();
         let selected_index = review.selected_index;
         let files_visible = review.files_visible;
-        let sidebar_width = review.sidebar_width;
+        let sidebar_width = 168.0_f32;
         let file_scroll = &review.file_scroll;
         let content_scroll = &review.content_scroll;
         let preview_loading = review.preview_loading;
@@ -8648,33 +8731,13 @@ impl PaneView {
                                         .text_size(px(10.0))
                                         .text_color(Palette::muted())
                                         .child("Search results")
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_1()
-                                                .child(action_button(
-                                                    "workspace-search-review-narrow-files",
-                                                    "−",
-                                                    cx.listener(|this, _, _, cx| {
-                                                        this.adjust_workspace_search_review_sidebar(-24.0, cx);
-                                                    }),
-                                                ))
-                                                .child(action_button(
-                                                    "workspace-search-review-widen-files",
-                                                    "+",
-                                                    cx.listener(|this, _, _, cx| {
-                                                        this.adjust_workspace_search_review_sidebar(24.0, cx);
-                                                    }),
-                                                ))
-                                                .child(action_button(
-                                                    "workspace-search-review-hide-files",
-                                                    "Hide ◀",
-                                                    cx.listener(|this, _, _, cx| {
-                                                        this.toggle_workspace_search_review_files(cx);
-                                                    }),
-                                                )),
-                                        ),
+                                        .child(action_button(
+                                            "workspace-search-review-hide-files",
+                                            "Hide ◀",
+                                            cx.listener(|this, _, _, cx| {
+                                                this.toggle_workspace_search_review_files(cx);
+                                            }),
+                                        )),
                                 )
                                 .child(
                                     div()
@@ -8944,9 +9007,9 @@ impl PaneView {
                             .on_scroll_wheel(cx.listener(
                                 |this, event: &ScrollWheelEvent, _, cx| {
                                     let delta = event.delta.pixel_delta(px(24.0));
-                                    // A vertical wheel/trackpad gesture belongs to the inner
-                                    // virtual list. Horizontal movement is accepted only for a
-                                    // genuinely horizontal gesture, avoiding diagonal drift.
+                                    // Route the dominant axis to exactly one scroll owner.
+                                    // Vertical wheel movement advances the diff rows; horizontal
+                                    // trackpad movement pans the no-wrap split columns.
                                     if delta.x != px(0.0) && delta.y == px(0.0) {
                                         let offset = this.git_review_horizontal_scroll.offset();
                                         let maximum =
@@ -8958,9 +9021,20 @@ impl PaneView {
                                         );
                                         this.git_review_horizontal_scroll
                                             .set_offset(point(next_x, px(0.0)));
-                                        cx.notify();
+                                    } else if delta.y != px(0.0) {
+                                        let offset = this.git_review_diff_scroll.offset();
+                                        let maximum =
+                                            uniform_list_max_offset(&this.git_review_diff_scroll);
+                                        let next_y = clamp_pixels(
+                                            offset.y + delta.y,
+                                            -maximum.height,
+                                            px(0.0),
+                                        );
+                                        this.git_review_diff_scroll
+                                            .set_offset(point(px(0.0), next_y));
                                     }
                                     cx.stop_propagation();
+                                    cx.notify();
                                 },
                             ))
                             .bg(Palette::background())
@@ -9503,12 +9577,12 @@ fn render_workspace_search_preview(
     font_family: SharedString,
 ) -> impl IntoElement {
     let relative_path = preview.relative_path.display().to_string();
-    let empty_message = if preview.is_directory {
-        format!("{relative_path} is a directory matched by name/path.")
+    let name_match_label = if preview.is_directory {
+        "Directory found by name"
     } else if preview.matched_by_path {
-        format!("{relative_path} matched by name/path. Open the file to inspect its contents.")
+        "File found by name"
     } else {
-        "No readable content hunks were produced for this result.".to_owned()
+        "No readable content matches"
     };
 
     div()
@@ -9538,13 +9612,34 @@ fn render_workspace_search_preview(
             this.child(
                 div()
                     .flex()
+                    .flex_col()
                     .flex_1()
                     .items_center()
                     .justify_center()
+                    .gap_3()
                     .p_8()
-                    .text_size(px(11.0))
-                    .text_color(Palette::muted())
-                    .child(empty_message),
+                    .child(
+                        div()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(rgba_opacity_local(Palette::accent(), 0.62))
+                            .bg(rgba_opacity_local(Palette::accent(), 0.14))
+                            .px_4()
+                            .py_2()
+                            .text_size(px(11.0))
+                            .text_color(Palette::accent())
+                            .child(name_match_label),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(560.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(10.0))
+                            .text_color(Palette::muted())
+                            .child(relative_path),
+                    ),
             )
         })
         .children(preview.hunks.iter().enumerate().map(|(hunk_index, hunk)| {
@@ -9621,44 +9716,68 @@ fn render_workspace_search_line_text(
             continue;
         }
         if cursor < range.start {
-            segments.push(
-                div()
-                    .child(line.text[cursor..range.start].to_owned())
-                    .into_any_element(),
-            );
+            push_wrappable_search_chunks(&mut segments, &line.text[cursor..range.start], false);
         }
-        segments.push(
-            div()
-                .bg(rgba_opacity_local(Palette::accent(), 0.30))
-                .text_color(Palette::foreground())
-                .child(line.text[range.start..range.end].to_owned())
-                .into_any_element(),
-        );
+        push_wrappable_search_chunks(&mut segments, &line.text[range.start..range.end], true);
         cursor = range.end;
     }
     if cursor < line.text.len() {
-        segments.push(
-            div()
-                .child(line.text[cursor..].to_owned())
-                .into_any_element(),
-        );
+        push_wrappable_search_chunks(&mut segments, &line.text[cursor..], false);
     }
     if segments.is_empty() {
-        segments.push(div().child(line.text.clone()).into_any_element());
+        push_wrappable_search_chunks(&mut segments, &line.text, false);
     }
     div()
         .flex()
         .flex_wrap()
-        .items_center()
+        .items_start()
         .flex_1()
         .min_w_0()
-        .pl_2()
-        .pr_3()
+        .px_2()
+        .pt_1()
+        .pb_1()
+        .gap_1()
         .font_family(font_family)
         .text_size(px(10.5))
         .text_color(Palette::foreground())
         .children(segments)
         .into_any_element()
+}
+
+fn push_wrappable_search_chunks(output: &mut Vec<AnyElement>, text: &str, highlighted: bool) {
+    for chunk in wrappable_text_chunks(text, 36) {
+        let element = div()
+            .min_w_0()
+            .when(highlighted, |this| {
+                this.rounded_sm()
+                    .bg(rgba_opacity_local(Palette::accent(), 0.30))
+                    .text_color(Palette::foreground())
+            })
+            .child(chunk)
+            .into_any_element();
+        output.push(element);
+    }
+}
+
+fn wrappable_text_chunks(text: &str, max_chars: usize) -> Vec<String> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    let flush = |chunks: &mut Vec<String>, current: &mut String| {
+        if !current.is_empty() {
+            chunks.push(std::mem::take(current));
+        }
+    };
+    for character in text.chars() {
+        current.push(character);
+        if character.is_whitespace() || current.chars().count() >= max_chars {
+            flush(&mut chunks, &mut current);
+        }
+    }
+    flush(&mut chunks, &mut current);
+    chunks
 }
 
 fn git_review_mode_button(
@@ -10400,6 +10519,10 @@ fn rgba_opacity_local(mut color: gpui::Rgba, opacity: f32) -> gpui::Rgba {
     color
 }
 
+fn uniform_list_max_offset(handle: &UniformListScrollHandle) -> gpui::Size<Pixels> {
+    handle.0.borrow().base_handle.max_offset()
+}
+
 fn clamp_pixels(value: Pixels, minimum: Pixels, maximum: Pixels) -> Pixels {
     if value < minimum {
         minimum
@@ -10416,6 +10539,22 @@ fn pixels_max(left: Pixels, right: Pixels) -> Pixels {
 
 fn pixels_min(left: Pixels, right: Pixels) -> Pixels {
     if left < right { left } else { right }
+}
+
+fn prompt_history_matches(
+    commands_newest_first: impl IntoIterator<Item = String>,
+    prefix: &str,
+) -> Vec<String> {
+    let mut seen = HashSet::new();
+    commands_newest_first
+        .into_iter()
+        .filter(|command| {
+            !command.is_empty()
+                && command != prefix
+                && command.starts_with(prefix)
+                && seen.insert(command.clone())
+        })
+        .collect()
 }
 
 fn history_draft_command(command: &str) -> String {
@@ -10566,6 +10705,17 @@ fn completion_item(candidate: CompletionCandidate) -> OverlayItem {
         badge,
         badge_tone: OverlayBadgeTone::Neutral,
         payload: OverlayPayload::Completion(candidate),
+    }
+}
+
+fn directory_navigation_item(path: PathBuf, label: &str, badge: &str) -> OverlayItem {
+    OverlayItem {
+        id: format!("cwd:{}", path.display()),
+        primary: label.to_owned(),
+        secondary: path.display().to_string(),
+        badge: badge.to_owned(),
+        badge_tone: OverlayBadgeTone::Neutral,
+        payload: OverlayPayload::DirectoryNavigation(path),
     }
 }
 
@@ -11644,6 +11794,42 @@ fn block_exit_failed(status: BlockStatus, exit_code: Option<i32>) -> bool {
     matches!(status, BlockStatus::Completed) && exit_code.is_some_and(|code| code != 0)
 }
 
+fn composer_validation_color(
+    text: &str,
+    commands: &[CommandDecoration],
+    paths: &[PathDecoration],
+) -> gpui::Rgba {
+    if let Some(command) = commands
+        .iter()
+        .find(|decoration| command_decoration_is_direct(text, decoration))
+    {
+        return match command.state {
+            CommandValidityState::KnownExecutable
+            | CommandValidityState::ExistingExecutablePath
+            | CommandValidityState::KnownBuiltin
+            | CommandValidityState::KnownAlias
+            | CommandValidityState::KnownFunction => Palette::success(),
+            CommandValidityState::Missing
+            | CommandValidityState::NotExecutablePath
+            | CommandValidityState::PermissionDenied
+            | CommandValidityState::Unknown
+            | CommandValidityState::Dynamic => Palette::foreground(),
+        };
+    }
+    if paths.iter().any(|decoration| {
+        matches!(
+            decoration.state,
+            PathValidationState::ExistingFile
+                | PathValidationState::ExistingDirectory
+                | PathValidationState::ExistingExecutable
+                | PathValidationState::ExistingSymlink
+        )
+    }) {
+        return Palette::success();
+    }
+    composer_input_color(text)
+}
+
 fn composer_input_color(text: &str) -> gpui::Rgba {
     let trimmed = text.trim_start();
     if trimmed.is_empty() {
@@ -11734,6 +11920,10 @@ fn position_to_byte(value: &str, line: usize, character: usize) -> usize {
         line_start += segment.len();
     }
     value.len()
+}
+
+fn clear_input(input: &Entity<InputState>, window: &mut Window, cx: &mut gpui::App) {
+    input.update(cx, |input, cx| input.set_value(String::new(), window, cx));
 }
 
 fn set_input_value(
@@ -11847,8 +12037,12 @@ fn ellipsize_middle_text(value: &str, max_chars: usize) -> String {
     format!("{prefix}…{suffix}")
 }
 
-fn cwd_chip(value: String) -> impl IntoElement {
+fn cwd_chip(
+    value: String,
+    listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
     div()
+        .id("cwd-browser-chip")
         .flex()
         .items_center()
         .min_w_0()
@@ -11861,8 +12055,10 @@ fn cwd_chip(value: String) -> impl IntoElement {
         .bg(Palette::surface_muted())
         .px_2()
         .py_1()
+        .cursor_pointer()
         .text_size(px(10.0))
         .text_color(Palette::pastel_teal())
+        .hover(|this| this.bg(Palette::surface_raised()))
         .child(div().flex_shrink_0().child("▣"))
         .child(
             div()
@@ -11871,6 +12067,7 @@ fn cwd_chip(value: String) -> impl IntoElement {
                 .whitespace_nowrap()
                 .child(value),
         )
+        .on_click(listener)
 }
 
 fn tinted_chip(
@@ -12541,16 +12738,17 @@ mod tests {
         WARP_RUNNING_BLOCK_MIN_HEIGHT, bootstrap_phase_for_snapshot, brief_status,
         build_workspace_search_preview, byte_offset_for_terminal_column,
         byte_range_to_input_positions, command_display_name, composer_metrics,
-        composer_vertical_route, explicit_editor_rows, floor_char_boundary,
-        foreground_keystroke_bytes, foreground_paste_bytes, git_context_summary,
-        git_review_render_rows, history_display_command, history_draft_command,
-        inline_suggestion_is_safe, internal_command_query, ipv4_segments, is_backspace_key,
-        is_down_key, is_enter_key, is_escape_key, is_internal_command_draft,
-        is_overlay_enter_artifact, is_right_key, is_tab_key, is_up_key, known_internal_command,
-        normalize_foreground_paste, remove_inserted_newline_before_cursor, running_command_status,
+        composer_validation_color, composer_vertical_route, ellipsize_middle_text,
+        explicit_editor_rows, floor_char_boundary, foreground_keystroke_bytes,
+        foreground_paste_bytes, git_context_summary, git_review_render_rows,
+        history_display_command, history_draft_command, inline_suggestion_is_safe,
+        internal_command_query, ipv4_segments, is_backspace_key, is_down_key, is_enter_key,
+        is_escape_key, is_internal_command_draft, is_overlay_enter_artifact, is_right_key,
+        is_tab_key, is_up_key, known_internal_command, normalize_foreground_paste,
+        prompt_history_matches, remove_inserted_newline_before_cursor, running_command_status,
         selected_timeline_block_ids_for, shell_diagnostics_enabled, skill_gui_arguments,
         snapshot_has_meaningful_activity, stabilized_bootstrap_phase, timeline_selection_range_for,
-        transcript_line_selection_range, workspace_search_path_key,
+        transcript_line_selection_range, workspace_search_path_key, wrappable_text_chunks,
     };
     use gpui::Keystroke;
     use gpui_component::input::Position;
@@ -12558,7 +12756,7 @@ mod tests {
         BlockId, BlockStatus, ByteRange, InteractionMode, PaneId, PaneKind, ProjectionSnapshot,
         SessionStatus, TerminalModes,
     };
-    use nexus_ergonomics::{CompletionSource, Suggestion};
+    use nexus_ergonomics::{CommandDecoration, CommandValidityState, CompletionSource, Suggestion};
     use nexus_git_review::{DiffHunk, DiffLine, DiffLineKind, GitFileDiff, GitFileStatus};
     use nexus_intelligence::{GitContext, GitOperation};
     use nexus_picker::OverlayKind;
@@ -12639,6 +12837,28 @@ mod tests {
     }
 
     #[test]
+    fn command_validation_colors_known_commands_without_marking_missing_commands_red() {
+        let known = CommandDecoration {
+            range: ByteRange::new(0, 5),
+            state: CommandValidityState::KnownExecutable,
+            detail: None,
+        };
+        let missing = CommandDecoration {
+            range: ByteRange::new(0, 5),
+            state: CommandValidityState::Missing,
+            detail: None,
+        };
+        assert_eq!(
+            composer_validation_color("cargo", &[known], &[]),
+            crate::theme::Palette::success()
+        );
+        assert_eq!(
+            composer_validation_color("nope!", &[missing], &[]),
+            crate::theme::Palette::foreground()
+        );
+    }
+
+    #[test]
     fn internal_and_nested_mode_drafts_skip_shell_diagnostics() {
         assert!(!shell_diagnostics_enabled(None, "/skill inventory"));
         assert!(!shell_diagnostics_enabled(
@@ -12663,6 +12883,35 @@ mod tests {
             workspace_search_path_key(&path),
             "workspace-search:src/lib.rs"
         );
+    }
+
+    #[test]
+    fn workspace_search_wraps_every_long_context_line() {
+        let chunks = wrappable_text_chunks(
+            "this-context-line-has-no-spaces-and-must-wrap-before-it-overflows-the-review-pane",
+            20,
+        );
+        assert!(chunks.len() > 1);
+        assert!(chunks.iter().all(|chunk| chunk.chars().count() <= 20));
+        assert_eq!(
+            chunks.concat(),
+            "this-context-line-has-no-spaces-and-must-wrap-before-it-overflows-the-review-pane"
+        );
+    }
+
+    #[test]
+    fn prompt_history_filters_by_prefix_and_preserves_newest_order() {
+        let matches = prompt_history_matches(
+            [
+                "uv sync".to_owned(),
+                "cargo test".to_owned(),
+                "uv list".to_owned(),
+                "uv sync".to_owned(),
+                "uv".to_owned(),
+            ],
+            "uv",
+        );
+        assert_eq!(matches, vec!["uv sync", "uv list"]);
     }
 
     #[test]

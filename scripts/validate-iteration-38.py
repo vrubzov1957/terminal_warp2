@@ -50,11 +50,11 @@ for needle, message in [
 
 workspace = read("crates/nexus-ui/src/workspace.rs")
 reject(workspace, ".overflow_x_scroll()", "workspace tabs still use an unsupported GPUI scroll API")
-require(
-    workspace,
-    ".track_scroll(&self.tab_scroll)\n                    .overflow_x_scrollbar()",
-    "workspace tab scrolling does not track the Div before scrollbar conversion",
-)
+tab_scroll = workspace[workspace.find('id("workspace-tab-scroll")') :]
+if not tab_scroll or tab_scroll.find(".track_scroll(&self.tab_scroll)") > tab_scroll.find(
+    ".overflow_x_scrollbar()"
+):
+    ERRORS.append("workspace tab scrolling does not track the Div before scrollbar conversion")
 
 runtime = read("crates/nexus-skills/src/runtime.rs")
 reject(runtime, ".outside_write.outside_write", "duplicate outside-write field access remains")

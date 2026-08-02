@@ -53,36 +53,41 @@ impl MasterConnection {
         ];
         args.extend(control_client_args(&self.socket_path, &self.host));
         args.push(OsString::from(self.host.target()));
-        let (enhanced_requested, integration_detail) =
-            if self.host.remote_mode == RemoteMode::Enhanced {
-                match self.probe_ephemeral_bash() {
-                    Ok(version) => {
-                        let launcher = ephemeral_bash_launcher(
-                            nexus_session::SessionCommand::SESSION_ID_PLACEHOLDER,
-                        );
-                        tracing::info!(
-                            host_id = %self.host.id,
-                            bash_version = %version,
-                            "SSH enhanced Bash integration selected"
-                        );
-                        args.push(OsString::from(launcher));
-                        (
-                            true,
-                            format!("Enhanced Bash integration active (Bash {version})"),
-                        )
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            host_id = %self.host.id,
-                            error = %error,
-                            "SSH enhanced integration unavailable; falling back to classic terminal"
-                        );
-                        (false, format!("Classic SSH fallback: {error}"))
-                    }
+        let (enhanced_requested, integration_detail) = if self.host.remote_mode
+            == RemoteMode::Enhanced
+        {
+            match self.probe_ephemeral_bash() {
+                Ok(version) => {
+                    let launcher = ephemeral_bash_launcher(
+                        nexus_session::SessionCommand::SESSION_ID_PLACEHOLDER,
+                    );
+                    tracing::info!(
+                        host_id = %self.host.id,
+                        bash_version = %version,
+                        "SSH enhanced Bash integration selected"
+                    );
+                    args.push(OsString::from(launcher));
+                    (
+                        true,
+                        format!("Enhanced Bash integration active (Bash {version})"),
+                    )
                 }
-            } else {
-                (false, "Classic SSH mode selected".to_owned())
-            };
+                Err(error) => {
+                    tracing::warn!(
+                        host_id = %self.host.id,
+                        error = %error,
+                        "SSH enhanced integration unavailable; falling back to classic terminal"
+                    );
+                    (false, format!("Classic SSH fallback: {error}"))
+                }
+            }
+        } else {
+            tracing::info!(
+                host_id = %self.host.id,
+                "Classic SSH mode selected; enhanced rcfile integration was not requested"
+            );
+            (false, "Classic SSH mode selected; turn Blocks on for this host to use the native composer".to_owned())
+        };
         SshTerminalSpec {
             host: self.host.clone(),
             connection_id: self.id,
@@ -164,19 +169,98 @@ fn shell_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-fn ephemeral_bash_launcher(session_placeholder: &str) -> String {
-    let rc = format!(
-        r#"source /etc/bash.bashrc 2>/dev/null || true
+const REMOTE_BASH_RCFILE: &str = r#"source /etc/bash.bashrc 2>/dev/null || true
 source ~/.bashrc 2>/dev/null || true
-__nexus_emit_cwd() {{ printf '\033]7;file://%s%s\033\\' "${{HOSTNAME:-remote}}" "$PWD"; }}
-__nexus_prompt() {{ local __nexus_status=$?; printf '\033]133;D;%s\033\\' "$__nexus_status"; __nexus_emit_cwd; printf '\033]133;A\033\\'; return "$__nexus_status"; }}
-if [[ -n "${{PROMPT_COMMAND:-}}" ]]; then PROMPT_COMMAND="__nexus_prompt;${{PROMPT_COMMAND}}"; else PROMPT_COMMAND="__nexus_prompt"; fi
-PS0=$'\033]133;C\033\\'"${{PS0:-}}"
-PS1="${{PS1:-}}"'\[\033]133;B\033\\\]'
-printf '\033]633;NEXUS_REMOTE;1;{}\033\\'
-"#,
-        session_placeholder
-    );
+
+[[ $- == *i* ]] || return 0
+export NEXUS_REMOTE=1
+export TERM_PROGRAM=NexusTerminal
+export NEXUS_SESSION_ID='__NEXUS_REMOTE_SESSION__'
+export NEXUS_INTEGRATION_VERSION=2
+__NEXUS_COMMAND_ACTIVE=0
+__NEXUS_IN_PROMPT=0
+
+__nexus_osc() {
+    printf '\033]%s\033\\' "$1"
+}
+
+__nexus_private_event() {
+    local event="$1"
+    local caps="${2:-osc133,osc7}"
+    __nexus_osc "633;Nexus;session=${NEXUS_SESSION_ID};version=${NEXUS_INTEGRATION_VERSION};shell=bash;event=${event};caps=${caps}"
+}
+
+__nexus_emit_marker() {
+    local event="$1"
+    local extra="${2:-}"
+    __nexus_private_event "$event"
+    if [[ -n "$extra" ]]; then
+        __nexus_osc "133;${event};${extra}"
+    else
+        __nexus_osc "133;${event}"
+    fi
+}
+
+__nexus_uri_escape() {
+    local value="$1"
+    local index character encoded=""
+    local LC_ALL=C
+    for ((index = 0; index < ${#value}; index++)); do
+        character="${value:index:1}"
+        case "$character" in
+            [a-zA-Z0-9.~_/-]) encoded+="$character" ;;
+            *) printf -v character '%%%02X' "'$character"; encoded+="$character" ;;
+        esac
+    done
+    printf '%s' "$encoded"
+}
+
+__nexus_emit_cwd() {
+    local host="${HOSTNAME:-remote}"
+    local escaped
+    escaped="$(__nexus_uri_escape "$PWD")"
+    __nexus_osc "7;file://${host}${escaped}"
+}
+
+__nexus_preexec() {
+    [[ "$__NEXUS_IN_PROMPT" == "1" ]] && return
+    [[ "$BASH_COMMAND" == __nexus_* ]] && return
+    if [[ "$__NEXUS_COMMAND_ACTIVE" != "1" ]]; then
+        __NEXUS_COMMAND_ACTIVE=1
+        __nexus_emit_marker C
+    fi
+}
+
+__nexus_prompt_command() {
+    local status=$?
+    __NEXUS_IN_PROMPT=1
+    if [[ "$__NEXUS_COMMAND_ACTIVE" == "1" ]]; then
+        __nexus_emit_marker D "$status"
+        __NEXUS_COMMAND_ACTIVE=0
+    fi
+    __nexus_emit_cwd
+    __nexus_emit_marker A
+    __NEXUS_IN_PROMPT=0
+    return "$status"
+}
+
+if declare -p PROMPT_COMMAND 2>/dev/null | grep -q '^declare -a '; then
+    PROMPT_COMMAND=(__nexus_prompt_command "${PROMPT_COMMAND[@]}")
+elif [[ -n "${PROMPT_COMMAND:-}" ]]; then
+    PROMPT_COMMAND="__nexus_prompt_command;${PROMPT_COMMAND}"
+else
+    PROMPT_COMMAND="__nexus_prompt_command"
+fi
+
+if [[ -z "$(trap -p DEBUG)" ]]; then
+    trap '__nexus_preexec' DEBUG
+fi
+
+PS1="${PS1:-}"$'\[\033]633;Nexus;session='"${NEXUS_SESSION_ID}"$';version=2;shell=bash;event=bootstrap-prompt-ready;caps=bootstrap\033\\\033]633;Nexus;session='"${NEXUS_SESSION_ID}"$';version=2;shell=bash;event=B;caps=osc133,osc7\033\\\033]133;B\033\\\]'
+"#;
+
+fn ephemeral_bash_launcher(session_placeholder: &str) -> String {
+    let rc = REMOTE_BASH_RCFILE.replace("__NEXUS_REMOTE_SESSION__", session_placeholder);
     let inner = format!(
         "exec bash --noprofile --rcfile <(printf '%s' {}) -i",
         shell_single_quote(&rc)
@@ -245,10 +329,17 @@ impl ConnectionBroker {
 
     pub fn connect(&mut self, host: SshHost) -> anyhow::Result<Arc<MasterConnection>> {
         let key = connection_key(&host);
-        if let Some(connection) = self.connections.get(&key)
-            && self.check(connection)
-        {
-            return Ok(Arc::clone(connection));
+        if let Some(connection) = self.connections.get(&key) {
+            if connection.host.remote_mode == host.remote_mode && self.check(connection) {
+                return Ok(Arc::clone(connection));
+            }
+            tracing::info!(
+                host_id = %host.id,
+                previous_mode = ?connection.host.remote_mode,
+                requested_mode = ?host.remote_mode,
+                "restarting SSH ControlMaster because the effective remote mode changed"
+            );
+            connection.stop();
         }
         self.connections.remove(&key);
         if self.connections.len() >= self.config.max_connections {
@@ -522,7 +613,7 @@ pub(crate) fn terminal_command(spec: &SshTerminalSpec) -> nexus_session::Session
     } else {
         RemoteInteractionMode::Classic
     };
-    nexus_session::SessionCommand::external(
+    let command = nexus_session::SessionCommand::external(
         spec.executable.clone(),
         spec.args.clone(),
         spec.cwd.clone(),
@@ -532,7 +623,12 @@ pub(crate) fn terminal_command(spec: &SshTerminalSpec) -> nexus_session::Session
             remote_mode,
         },
     )
-    .with_environment(spec.environment.clone())
+    .with_environment(spec.environment.clone());
+    if spec.enhanced_requested {
+        command.with_integration_timeout(Duration::from_secs(8))
+    } else {
+        command
+    }
 }
 
 fn discover_openssh(configured: Option<&Path>) -> anyhow::Result<OpenSshCapabilities> {
@@ -821,7 +917,7 @@ mod tests {
     }
 
     #[test]
-    fn ephemeral_launcher_keeps_process_substitution_inside_inner_bash() {
+    fn ephemeral_launcher_emits_session_bound_nexus_protocol() {
         let launcher = ephemeral_bash_launcher("__SESSION__");
         assert!(
             launcher.starts_with(
@@ -831,6 +927,11 @@ mod tests {
         assert!(launcher.contains("exec bash --noprofile --rcfile <(printf"));
         assert!(launcher.contains("__SESSION__"));
         assert!(launcher.contains("source ~/.bashrc"));
+        assert!(launcher.contains("633;Nexus;session=${NEXUS_SESSION_ID};version=${NEXUS_INTEGRATION_VERSION};shell=bash;event=${event}"));
+        assert!(launcher.contains("event=bootstrap-prompt-ready"));
+        assert!(launcher.contains("event=B"));
+        assert!(launcher.contains("133;B"));
+        assert!(!launcher.contains("633;NEXUS_REMOTE;1"));
         assert!(!launcher.contains("$SHELL -l"));
     }
 

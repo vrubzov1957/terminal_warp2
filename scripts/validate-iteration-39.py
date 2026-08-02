@@ -29,9 +29,11 @@ require("Restored history · terminal starts automatically" not in pane,
         "obsolete activation instruction remains")
 
 # Search review and Git review scroll/wrapping contracts.
-require("sidebar_width: 164.0" in pane, "Search Review sidebar default is not narrow")
-require("adjust_workspace_search_review_sidebar" in pane,
-        "Search Review temporary width controls are absent")
+require("let sidebar_width = 168.0_f32;" in pane, "Search Review sidebar default is not narrow")
+require("workspace-search-review-narrow-files" not in pane
+        and "workspace-search-review-widen-files" not in pane
+        and "adjust_workspace_search_review_sidebar" not in pane,
+        "obsolete Search Review plus/minus width controls remain")
 require("review.file_scroll.set_offset" not in pane,
         "selecting a Search Review file still forces the sidebar scroll")
 require("render_workspace_search_line_text" in pane and ".flex_wrap()" in pane,
@@ -54,8 +56,9 @@ require("ssh-enhanced-integration-toggle" in workspace,
         "host-level explicit enhanced integration toggle is absent")
 
 # Completion remains native/static and gains project sources.
+static_specs = ergonomics.split("fn default_specs", 1)[1]
 for command in ["docker", "kubectl", "terraform", "helm", "systemctl"]:
-    require(f'spec("{command}"' in ergonomics, f"static completion missing {command}")
+    require(f'"{command}"' in static_specs, f"static completion missing {command}")
 require("package_script_names" in ergonomics, "package.json script completion is absent")
 require("conservative_just_recipes" in ergonomics, "Just recipe completion is absent")
 require("conservative_make_targets" in ergonomics, "Make target completion is absent")

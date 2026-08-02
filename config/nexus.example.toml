@@ -156,6 +156,8 @@ max_connections = 32
 max_transfers = 4
 max_transfers_per_host = 2
 transfer_chunk_bytes = 65536
+# Existing hosts remain explicit. Set to "enhanced" only to preselect the
+# host-editor toggle for newly created hosts; every saved host stores its own mode.
 default_remote_mode = "classic"
 accept_new_hosts = false
 

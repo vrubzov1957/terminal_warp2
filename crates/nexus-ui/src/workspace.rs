@@ -1,16 +1,12 @@
 use crate::{PaneView, RestoredSessionContext, actions::*, services::AppServices, theme::Palette};
 use gpui::{
-    AnyElement, Context, Entity, ExternalPaths, IntoElement, MouseButton, MouseDownEvent, Pixels,
-    Point, Render, ScrollHandle, ScrollWheelEvent, SharedString, Task, Timer, Window,
-    WindowControlArea, div, point, prelude::*, px,
+    AnyElement, Context, Entity, ExternalPaths, IntoElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle, ScrollWheelEvent,
+    SharedString, Task, Timer, Window, WindowControlArea, div, point, prelude::*, px,
 };
+use gpui_component::input::{Input, InputState};
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::spinner::Spinner;
-use gpui_component::{
-    Selectable,
-    button::Button,
-    input::{Input, InputState},
-};
 use nexus_activity::{PersistedPaneKind, PersistedTabState, PersistedWorkspaceState};
 use nexus_ai::{
     AiActivityState, AiEvent, AiMessage, AiMessageRole, AiMode, AiTurnControl, AiTurnRequest,
@@ -38,7 +34,7 @@ use std::{
     hash::{Hash, Hasher},
     path::PathBuf,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -464,6 +460,12 @@ impl TabColor {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+struct TabDragState {
+    tab_id: TabId,
+    moved: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct TabMenuState {
     tab_id: TabId,
     anchor: Point<Pixels>,
@@ -525,6 +527,9 @@ pub struct WorkspaceView {
     last_topology_signature: u64,
     tab_scroll: ScrollHandle,
     tab_menu: Option<TabMenuState>,
+    tab_drag: Option<TabDragState>,
+    suppress_tab_click: Option<TabId>,
+    last_tab_gap_click: Option<Instant>,
     screen: WorkspaceScreen,
     settings_tab_open: bool,
     menu_open: bool,
@@ -613,6 +618,69 @@ impl std::fmt::Debug for WorkspaceView {
 }
 
 impl WorkspaceView {
+    fn reorder_tab(&mut self, source_id: TabId, target_id: TabId) -> bool {
+        let Some(from) = self.tabs.iter().position(|tab| tab.id == source_id) else {
+            return false;
+        };
+        let Some(to) = self.tabs.iter().position(|tab| tab.id == target_id) else {
+            return false;
+        };
+        if from == to {
+            return false;
+        }
+        let active_id = self.tabs.get(self.active_tab).map(|tab| tab.id);
+        let tab = self.tabs.remove(from);
+        let destination = to.min(self.tabs.len());
+        self.tabs.insert(destination, tab);
+        if let Some(active_id) = active_id
+            && let Some(index) = self.tabs.iter().position(|tab| tab.id == active_id)
+        {
+            self.active_tab = index;
+        }
+        true
+    }
+
+    fn close_other_tabs(&mut self, keep_id: TabId, cx: &mut Context<Self>) {
+        let mut skipped = 0usize;
+        for index in (0..self.tabs.len()).rev() {
+            if self.tabs[index].id == keep_id {
+                continue;
+            }
+            if self.tabs[index].pane.read(cx).requires_close_confirmation() {
+                skipped += 1;
+                continue;
+            }
+            self.close_tab_at(index, cx);
+        }
+        if let Some(index) = self.tabs.iter().position(|tab| tab.id == keep_id) {
+            self.active_tab = index;
+        }
+        if skipped > 0 {
+            self.settings_notice = Some(format!(
+                "Kept {skipped} tab(s) with running or unsaved activity; close them individually to confirm."
+            ));
+        }
+    }
+
+    fn close_tabs_to_right(&mut self, anchor_id: TabId, cx: &mut Context<Self>) {
+        let Some(anchor) = self.tabs.iter().position(|tab| tab.id == anchor_id) else {
+            return;
+        };
+        let mut skipped = 0usize;
+        for index in ((anchor + 1)..self.tabs.len()).rev() {
+            if self.tabs[index].pane.read(cx).requires_close_confirmation() {
+                skipped += 1;
+                continue;
+            }
+            self.close_tab_at(index, cx);
+        }
+        if skipped > 0 {
+            self.settings_notice = Some(format!(
+                "Kept {skipped} tab(s) to the right with running or unsaved activity."
+            ));
+        }
+    }
+
     fn set_tab_color(&mut self, tab_id: TabId, color: TabColor) -> bool {
         let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) else {
             return false;
@@ -772,6 +840,9 @@ impl WorkspaceView {
             last_topology_signature: 0,
             tab_scroll: ScrollHandle::new(),
             tab_menu: None,
+            tab_drag: None,
+            suppress_tab_click: None,
+            last_tab_gap_click: None,
             screen: WorkspaceScreen::Terminal,
             settings_tab_open: false,
             menu_open: false,
@@ -2199,7 +2270,54 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(index) = self.ssh_tab_presence(host_id, cx).preferred_index else {
+        let desired_mode = self
+            .ssh_hosts
+            .iter()
+            .find(|host| host.id == host_id)
+            .map_or(RemoteMode::Classic, |host| host.remote_mode);
+        let preferred = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, tab)| tab.ssh_host_id == Some(host_id))
+            .filter(|(_, tab)| {
+                matches!(
+                    (tab.pane.read(cx).pane_kind(), desired_mode),
+                    (
+                        PaneKind::Ssh {
+                            remote_mode: nexus_domain::RemoteInteractionMode::Enhanced,
+                            ..
+                        },
+                        RemoteMode::Enhanced
+                    ) | (
+                        PaneKind::Ssh {
+                            remote_mode: nexus_domain::RemoteInteractionMode::Classic,
+                            ..
+                        },
+                        RemoteMode::Classic
+                    )
+                )
+            })
+            .map(|(index, tab)| (index, tab.pane.read(cx).status()))
+            .min_by_key(|(index, status)| {
+                let priority = match status {
+                    SessionStatus::Ready | SessionStatus::Starting => 0usize,
+                    SessionStatus::Exited | SessionStatus::Disconnected | SessionStatus::Failed => {
+                        1
+                    }
+                };
+                (
+                    priority,
+                    if *index == self.active_tab {
+                        0usize
+                    } else {
+                        1usize
+                    },
+                    *index,
+                )
+            })
+            .map(|(index, _)| index);
+        let Some(index) = preferred else {
             return false;
         };
         self.active_tab = index;
@@ -2343,7 +2461,11 @@ impl WorkspaceView {
             window,
             cx,
         );
-        self.ssh_enhanced_integration = false;
+        self.ssh_enhanced_integration = self
+            .config
+            .ssh
+            .default_remote_mode
+            .eq_ignore_ascii_case("enhanced");
         self.ssh_label
             .update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
@@ -2361,6 +2483,53 @@ impl WorkspaceView {
         self.ssh_label
             .update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
+    }
+
+    fn set_ssh_host_remote_mode(
+        &mut self,
+        host: SshHost,
+        mode: RemoteMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let host_id = host.id;
+        let mut draft = ssh_host_draft_from_existing(&host);
+        draft.remote_mode = mode;
+        let receiver = match self.services.ssh.save_host(draft) {
+            Ok(receiver) => receiver,
+            Err(error) => {
+                self.settings_notice = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let result = receiver.recv_async().await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                match result {
+                    Ok(Ok(saved)) => {
+                        if let Some(existing) = this.ssh_hosts.iter_mut().find(|item| item.id == host_id) {
+                            *existing = saved;
+                        }
+                        let label = if mode == RemoteMode::Enhanced {
+                            "Enhanced Bash blocks enabled. Open a new SSH session to use the native composer."
+                        } else {
+                            "Classic SSH mode enabled. New sessions will use direct terminal input."
+                        };
+                        this.settings_notice = Some(label.to_owned());
+                        this.push_ssh_log(host_id, label);
+                    }
+                    Ok(Err(error)) => this.settings_notice = Some(error.to_string()),
+                    Err(_) => {
+                        this.settings_notice = Some(
+                            "SSH host mode update stopped before it completed.".to_owned(),
+                        )
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self._tasks.push(task);
     }
 
     fn save_ssh_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3607,10 +3776,9 @@ impl WorkspaceView {
                                 configured,
                                 cx.listener(|this, _, _, cx| {
                                     this.settings_section = SettingsSection::GitReviewAi;
-                                    this.settings_tab_open = true;
-                                    this.screen = WorkspaceScreen::Settings;
                                     this.side_panel_open = false;
-                                    cx.notify();
+                                    this.open_settings(cx);
+                                    this.tab_scroll.scroll_to_item(this.tabs.len());
                                 }),
                             )),
                     )
@@ -3936,7 +4104,7 @@ impl WorkspaceView {
                                 .child(side_panel_icon_button(
                                     "open-ssh-config-folder",
                                     "⌂",
-                                    "Open SSH configuration folder",
+                                    "Config",
                                     false,
                                     cx.listener(|this, _, _, cx| {
                                         this.open_ssh_configuration_folder(cx);
@@ -3945,7 +4113,7 @@ impl WorkspaceView {
                                 .child(side_panel_icon_button(
                                     "toggle-ssh-search",
                                     "⌕",
-                                    "Search SSH hosts",
+                                    "Search",
                                     self.ssh_search_open,
                                     cx.listener(|this, _, window, cx| {
                                         this.ssh_search_open = !this.ssh_search_open;
@@ -3961,7 +4129,7 @@ impl WorkspaceView {
                                 .child(side_panel_icon_button(
                                     "import-ssh-config",
                                     "↧",
-                                    "Import hosts from ~/.ssh/config",
+                                    "Import",
                                     false,
                                     cx.listener(|this, _, window, cx| {
                                         this.import_ssh_config(window, cx);
@@ -4038,7 +4206,7 @@ impl WorkspaceView {
                                                 .text_size(px(9.0))
                                                 .text_color(Palette::muted())
                                                 .child(
-                                                    "Opt-in ephemeral Bash rcfile. No remote dotfiles are changed; unsupported hosts fall back to Classic SSH.",
+                                                    "Opt-in ephemeral Bash rcfile enables the native bottom composer and command blocks. No remote dotfiles are changed; unsupported hosts fall back to Classic SSH.",
                                                 ),
                                         ),
                                 ),
@@ -4554,6 +4722,8 @@ impl WorkspaceView {
                         this.children(hosts.into_iter().enumerate().map(|(index, host)| {
                             let host_id = host.id;
                             let edit_host = host.clone();
+                            let mode_host = host.clone();
+                            let enhanced_mode = host.remote_mode == RemoteMode::Enhanced;
                             let broker_status = self
                                 .ssh_status
                                 .get(&host_id)
@@ -4563,7 +4733,11 @@ impl WorkspaceView {
                             let presence = self.ssh_tab_presence(host_id, cx);
                             let (presence_label, presence_color) =
                                 ssh_presence_status(presence, broker_status, connecting);
-                            let detail = self.ssh_status_detail.get(&host_id).cloned();
+                            let detail = if presence.live_count == 0 && presence.ended_count > 0 {
+                                Some("Interactive SSH session ended; the reusable OpenSSH master may still be available".to_owned())
+                            } else {
+                                self.ssh_status_detail.get(&host_id).cloned()
+                            };
                             div()
                                 .id(("ssh-host", index))
                                 .mx_3()
@@ -4594,13 +4768,45 @@ impl WorkspaceView {
                                                 .min_w_0()
                                                 .child(
                                                     div()
-                                                        .text_size(px(11.0))
-                                                        .text_color(Palette::foreground())
-                                                        .child(host.label.clone()),
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(11.0))
+                                                                .text_color(Palette::foreground())
+                                                                .child(host.label.clone()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .rounded_md()
+                                                                .border_1()
+                                                                .border_color(if host.remote_mode == RemoteMode::Enhanced {
+                                                                    Palette::accent()
+                                                                } else {
+                                                                    Palette::border()
+                                                                })
+                                                                .bg(if host.remote_mode == RemoteMode::Enhanced {
+                                                                    rgba_opacity(Palette::accent(), 0.10)
+                                                                } else {
+                                                                    Palette::surface_muted()
+                                                                })
+                                                                .px_2()
+                                                                .py(px(1.0))
+                                                                .text_size(px(8.0))
+                                                                .text_color(if host.remote_mode == RemoteMode::Enhanced {
+                                                                    Palette::accent()
+                                                                } else {
+                                                                    Palette::faint()
+                                                                })
+                                                                .child(if host.remote_mode == RemoteMode::Enhanced {
+                                                                    "Enhanced"
+                                                                } else {
+                                                                    "Classic"
+                                                                }),
+                                                        ),
                                                 )
-                                                .child(
-                                                    ssh_host_address(&host),
-                                                )
+                                                .child(ssh_host_address(&host))
                                                 .when_some(detail, |this, detail| {
                                                     this.child(
                                                         div()
@@ -4653,15 +4859,35 @@ impl WorkspaceView {
                                         .flex_wrap()
                                         .items_center()
                                         .gap_2()
+                                        .child(sidebar_button(
+                                            ("toggle-ssh-blocks", index),
+                                            if enhanced_mode { "Blocks on" } else { "Blocks off" },
+                                            cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                let mode = if enhanced_mode {
+                                                    RemoteMode::Classic
+                                                } else {
+                                                    RemoteMode::Enhanced
+                                                };
+                                                this.set_ssh_host_remote_mode(
+                                                    mode_host.clone(),
+                                                    mode,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        ))
                                         .when(presence.has_tab(), |this| {
                                             this.child(sidebar_button(
                                                 ("open-ssh-host", index),
                                                 "Open",
                                                 cx.listener(move |this, _, window, cx| {
                                                     cx.stop_propagation();
-                                                    let _ = this.open_existing_ssh_tab(
+                                                    if !this.open_existing_ssh_tab(
                                                         host_id, window, cx,
-                                                    );
+                                                    ) {
+                                                        this.connect_ssh_host(host_id, window, cx);
+                                                    }
                                                 }),
                                             ))
                                             .child(sidebar_button(
@@ -5353,8 +5579,6 @@ impl WorkspaceView {
                 px(244.0),
             )
         };
-        let tab_strip_width = pixels_min(available_width, tab_width * visible_tab_count as f32);
-
         div()
             .id("workspace-tab-list")
             .relative()
@@ -5364,6 +5588,27 @@ impl WorkspaceView {
             .bg(Palette::surface_muted())
             .border_b_1()
             .border_color(Palette::border())
+            .capture_any_mouse_up(cx.listener(|this, event: &MouseUpEvent, _, cx| {
+                if event.button == MouseButton::Left
+                    && let Some(drag) = this.tab_drag.take()
+                {
+                    if drag.moved {
+                        this.suppress_tab_click = Some(drag.tab_id);
+                    }
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if let Some(drag) = this.tab_drag.take() {
+                        if drag.moved {
+                            this.suppress_tab_click = Some(drag.tab_id);
+                        }
+                        cx.notify();
+                    }
+                }),
+            )
             .child(
                 div()
                     .id("window-drag-area")
@@ -5376,26 +5621,10 @@ impl WorkspaceView {
                 div()
                     .id("workspace-tab-scroll")
                     .flex()
-                    .w(tab_strip_width)
-                    .min_w(tab_strip_width)
-                    .max_w(tab_strip_width)
+                    .flex_1()
+                    .min_w_0()
                     .h_full()
-                    .flex_shrink_0()
                     .track_scroll(&self.tab_scroll)
-                    .overflow_x_scrollbar()
-                    .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
-                        let delta = event.delta.pixel_delta(px(24.0));
-                        let movement = if delta.x != px(0.0) { delta.x } else { delta.y };
-                        if movement == px(0.0) {
-                            return;
-                        }
-                        let offset = this.tab_scroll.offset();
-                        let maximum = this.tab_scroll.max_offset();
-                        let next_x = clamp_pixels(offset.x + movement, -maximum.width, px(0.0));
-                        this.tab_scroll.set_offset(point(next_x, px(0.0)));
-                        cx.stop_propagation();
-                        cx.notify();
-                    }))
                     .children(self.tabs.iter().enumerate().map(|(index, tab)| {
                         let selected =
                             self.screen == WorkspaceScreen::Terminal && index == active_tab;
@@ -5479,9 +5708,10 @@ impl WorkspaceView {
                             .border_color(Palette::border())
                             .hover(|this| this.bg(tab_color.background(true)))
                             .capture_any_mouse_down(cx.listener(
-                                move |this, event: &MouseDownEvent, _, cx| {
-                                    if event.button == MouseButton::Right {
+                                move |this, event: &MouseDownEvent, _, cx| match event.button {
+                                    MouseButton::Right => {
                                         cx.stop_propagation();
+                                        this.tab_drag = None;
                                         this.tab_menu = Some(TabMenuState {
                                             tab_id,
                                             anchor: event.position,
@@ -5489,9 +5719,52 @@ impl WorkspaceView {
                                         });
                                         cx.notify();
                                     }
+                                    MouseButton::Left => {
+                                        this.suppress_tab_click = None;
+                                        this.tab_drag = Some(TabDragState {
+                                            tab_id,
+                                            moved: false,
+                                        });
+                                    }
+                                    _ => {}
+                                },
+                            ))
+                            .on_mouse_move(cx.listener(
+                                move |this, event: &MouseMoveEvent, _, cx| {
+                                    if !event.dragging()
+                                        || event.pressed_button != Some(MouseButton::Left)
+                                    {
+                                        return;
+                                    }
+                                    let Some(drag) = this.tab_drag else {
+                                        return;
+                                    };
+                                    if drag.tab_id == tab_id {
+                                        return;
+                                    }
+                                    if this.reorder_tab(drag.tab_id, tab_id) {
+                                        if let Some(state) = this.tab_drag.as_mut() {
+                                            state.moved = true;
+                                        }
+                                        if let Some(active) =
+                                            this.tabs.iter().position(|tab| tab.id == drag.tab_id)
+                                        {
+                                            this.tab_scroll.scroll_to_item(active);
+                                        }
+                                        cx.notify();
+                                    }
                                 },
                             ))
                             .on_click(cx.listener(move |this, _, window, cx| {
+                                if this.suppress_tab_click.take() == Some(tab_id) {
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                    return;
+                                }
+                                let Some(index) = this.tabs.iter().position(|tab| tab.id == tab_id)
+                                else {
+                                    return;
+                                };
                                 this.active_tab = index;
                                 this.screen = WorkspaceScreen::Terminal;
                                 this.menu_open = false;
@@ -5659,31 +5932,69 @@ impl WorkspaceView {
                                         })),
                                 ),
                         )
-                    }),
-            )
-            .child(
-                div()
-                    .id("new-tab-button")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(42.0))
-                    .h_full()
-                    .flex_shrink_0()
-                    .cursor_pointer()
-                    .text_size(px(19.0))
-                    .text_color(Palette::muted())
-                    .hover(|this| {
-                        this.bg(Palette::surface_raised())
-                            .text_color(Palette::foreground())
                     })
-                    .child("+")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.create_tab(this.tabs.len(), false, window, cx);
-                        this.tab_scroll.scroll_to_item(this.active_tab);
+                    .child(
+                        div()
+                            .id("new-tab-button")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(42.0))
+                            .h_full()
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .text_size(px(19.0))
+                            .text_color(Palette::muted())
+                            .hover(|this| {
+                                this.bg(Palette::surface_raised())
+                                    .text_color(Palette::foreground())
+                            })
+                            .child("+")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.create_tab(this.tabs.len(), false, window, cx);
+                                this.tab_scroll.scroll_to_item(this.active_tab);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("workspace-tab-gap")
+                            .flex_1()
+                            .min_w(px(56.0))
+                            .h_full()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    let now = Instant::now();
+                                    let double_click =
+                                        this.last_tab_gap_click.is_some_and(|previous| {
+                                            now.duration_since(previous)
+                                                <= Duration::from_millis(420)
+                                        });
+                                    this.last_tab_gap_click =
+                                        if double_click { None } else { Some(now) };
+                                    if double_click {
+                                        cx.stop_propagation();
+                                        this.create_tab(this.tabs.len(), false, window, cx);
+                                        this.tab_scroll.scroll_to_item(this.active_tab);
+                                    }
+                                }),
+                            ),
+                    )
+                    .overflow_x_scrollbar()
+                    .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
+                        let delta = event.delta.pixel_delta(px(24.0));
+                        let movement = if delta.x != px(0.0) { delta.x } else { delta.y };
+                        if movement == px(0.0) {
+                            return;
+                        }
+                        let offset = this.tab_scroll.offset();
+                        let maximum = this.tab_scroll.max_offset();
+                        let next_x = clamp_pixels(offset.x + movement, -maximum.width, px(0.0));
+                        this.tab_scroll.set_offset(point(next_x, px(0.0)));
+                        cx.stop_propagation();
+                        cx.notify();
                     })),
             )
-            .child(div().flex_1().window_control_area(WindowControlArea::Drag))
             .child(
                 div()
                     .id("toggle-fullscreen-button")
@@ -5788,7 +6099,7 @@ impl WorkspaceView {
     ) -> AnyElement {
         let viewport = window.viewport_size();
         let (left, top, _, _) = tab_menu_positions(menu.anchor, viewport.width, viewport.height);
-        let menu_width = px(184.0);
+        let menu_width = px(212.0);
         let Some(tab_index) = self.tabs.iter().position(|tab| tab.id == menu.tab_id) else {
             self.tab_menu = None;
             return div().into_any_element();
@@ -5815,6 +6126,34 @@ impl WorkspaceView {
             .text_color(Palette::foreground())
             .child(
                 div()
+                    .id("tab-context-new")
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .h(px(32.0))
+                    .px_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|this| this.bg(Palette::surface()))
+                    .child("New session tab")
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(Palette::faint())
+                            .child("⌘T"),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.tab_menu = None;
+                            this.create_tab(tab_index.saturating_add(1), false, window, cx);
+                            this.tab_scroll.scroll_to_item(this.active_tab);
+                        }),
+                    ),
+            )
+            .child(
+                div()
                     .id("tab-context-close")
                     .flex()
                     .items_center()
@@ -5824,7 +6163,7 @@ impl WorkspaceView {
                     .rounded_md()
                     .cursor_pointer()
                     .hover(|this| this.bg(Palette::surface()))
-                    .child("Close")
+                    .child("Close session tab")
                     .child(
                         div()
                             .text_size(px(10.0))
@@ -5836,7 +6175,51 @@ impl WorkspaceView {
                         cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.tab_menu = None;
-                            this.request_close_at(tab_index, cx);
+                            if let Some(index) =
+                                this.tabs.iter().position(|tab| tab.id == menu.tab_id)
+                            {
+                                this.request_close_at(index, cx);
+                            }
+                        }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("tab-context-close-others")
+                    .flex()
+                    .items_center()
+                    .h(px(32.0))
+                    .px_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|this| this.bg(Palette::surface()))
+                    .child("Close other tabs")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.tab_menu = None;
+                            this.close_other_tabs(menu.tab_id, cx);
+                        }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("tab-context-close-right")
+                    .flex()
+                    .items_center()
+                    .h(px(32.0))
+                    .px_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|this| this.bg(Palette::surface()))
+                    .child("Close tabs to the right")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.tab_menu = None;
+                            this.close_tabs_to_right(menu.tab_id, cx);
                         }),
                     ),
             )
@@ -7146,7 +7529,7 @@ impl WorkspaceView {
                                 .child(side_panel_icon_button(
                                     "toggle-project-workspace-search",
                                     "⌕",
-                                    "Search project workspaces",
+                                    "Search",
                                     self.project_workspace_search_open,
                                     cx.listener(|this, _, window, cx| {
                                         this.project_workspace_search_open =
@@ -7169,7 +7552,7 @@ impl WorkspaceView {
                                 .child(side_panel_icon_button(
                                     "refresh-project-workspaces",
                                     "↻",
-                                    "Refresh project workspaces",
+                                    "Refresh",
                                     loading,
                                     cx.listener(|this, _, window, cx| {
                                         this.refresh_project_workspaces(window, cx);
@@ -7840,8 +8223,8 @@ fn tab_menu_positions(
     viewport_width: Pixels,
     viewport_height: Pixels,
 ) -> (Pixels, Pixels, Pixels, Pixels) {
-    let menu_width = px(184.0);
-    let menu_height = px(78.0);
+    let menu_width = px(212.0);
+    let menu_height = px(174.0);
     let submenu_width = px(180.0);
     let submenu_height = px(250.0);
     let left = clamp_pixels(
@@ -7860,7 +8243,7 @@ fn tab_menu_positions(
         pixels_max(px(8.0), left - submenu_width + px(4.0))
     };
     let submenu_top = clamp_pixels(
-        top + px(32.0),
+        top + px(128.0),
         px(42.0),
         pixels_max(px(42.0), viewport_height - submenu_height - px(8.0)),
     );
@@ -7869,10 +8252,6 @@ fn tab_menu_positions(
 
 fn pixels_max(left: Pixels, right: Pixels) -> Pixels {
     if left > right { left } else { right }
-}
-
-fn pixels_min(left: Pixels, right: Pixels) -> Pixels {
-    if left < right { left } else { right }
 }
 
 fn rgba_opacity(mut color: gpui::Rgba, factor: f32) -> gpui::Rgba {
@@ -8565,18 +8944,45 @@ fn sidebar_button(
 
 fn side_panel_icon_button(
     id: &'static str,
-    label: &'static str,
-    tooltip: &'static str,
+    icon: &'static str,
+    caption: &'static str,
     active: bool,
     listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
-    Button::new(id)
-        .compact()
-        .tooltip(tooltip)
-        .selected(active)
-        .label(label)
-        .w(px(28.0))
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap_1()
         .h(px(28.0))
+        .min_w(px(58.0))
+        .px_2()
+        .rounded_md()
+        .border_1()
+        .border_color(if active {
+            Palette::accent()
+        } else {
+            Palette::border()
+        })
+        .bg(if active {
+            rgba_opacity(Palette::accent(), 0.12)
+        } else {
+            Palette::surface()
+        })
+        .cursor_pointer()
+        .text_size(px(9.0))
+        .text_color(if active {
+            Palette::accent()
+        } else {
+            Palette::muted()
+        })
+        .hover(|this| {
+            this.bg(Palette::surface_raised())
+                .text_color(Palette::foreground())
+        })
+        .child(div().text_size(px(11.0)).child(icon))
+        .child(caption)
         .on_click(listener)
 }
 
@@ -8707,20 +9113,20 @@ fn ssh_presence_status(
     if connecting {
         return ("connecting", Palette::warning());
     }
+    if presence.has_live_session() && broker_status == ConnectionStatus::Connected {
+        return ("connected", Palette::success());
+    }
+    if presence.ended_count > 0 {
+        return ("disconnected", Palette::warning());
+    }
+    if presence.dormant_count > 0 {
+        return ("archived", Palette::muted());
+    }
     if broker_status != ConnectionStatus::Connected {
         return (
             connection_status_label(broker_status),
             status_color(broker_status),
         );
-    }
-    if presence.has_live_session() {
-        return ("connected", Palette::success());
-    }
-    if presence.ended_count > 0 {
-        return ("session ended", Palette::warning());
-    }
-    if presence.dormant_count > 0 {
-        return ("archived", Palette::muted());
     }
     ("ready", Palette::accent())
 }
@@ -9011,7 +9417,7 @@ mod tests {
             false,
         );
         assert_eq!(live, "connected");
-        assert_eq!(ended, "session ended");
+        assert_eq!(ended, "disconnected");
         assert_eq!(ready, "ready");
         assert_eq!(offline, "offline");
     }
