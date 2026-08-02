@@ -9723,7 +9723,7 @@ mod tests {
         TranscriptBlock, TranscriptLine, TranscriptLineKind, WARP_RUNNING_BLOCK_MIN_HEIGHT,
         bootstrap_phase_for_snapshot, byte_offset_for_terminal_column,
         byte_range_to_input_positions, command_display_name, composer_metrics,
-        composer_vertical_route, explicit_editor_rows, floor_char_boundary,
+        composer_vertical_route, ellipsize_middle_text, explicit_editor_rows, floor_char_boundary,
         foreground_keystroke_bytes, foreground_paste_bytes, git_context_summary,
         git_review_render_rows, history_display_command, history_draft_command,
         inline_suggestion_is_safe, ipv4_segments, is_backspace_key, is_down_key, is_enter_key,

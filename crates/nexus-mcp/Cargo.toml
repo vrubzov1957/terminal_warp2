@@ -18,6 +18,7 @@ thiserror.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+nexus-history = { path = "../nexus-history" }
 pretty_assertions.workspace = true
 
 [lints]
