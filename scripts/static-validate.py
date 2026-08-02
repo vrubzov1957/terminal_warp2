@@ -669,6 +669,7 @@ def iteration_25_contracts() -> None:
     workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(errors="replace")
     bash = (ROOT / "assets/shell-integration/nexus-bash-integration.bash").read_text(errors="replace")
     zsh = (ROOT / "assets/shell-integration/nexus-zsh-integration.zsh").read_text(errors="replace")
+    profile = (ROOT / "crates/nexus-session/src/profile.rs").read_text(errors="replace")
 
     for marker in (
         "RunningCommandPresentation",
@@ -699,8 +700,11 @@ def iteration_25_contracts() -> None:
 
     if "SHORT_COMMAND_CAPTURE_GRACE" in pane or "LOCAL_BOOTSTRAP_FALLBACK_GRACE" in pane:
         fail("iteration-25 contract: automatic timed terminal handoff returned")
-    if "integration_timeout_ms: 1_000" not in config:
-        fail("iteration-25 contract: local shell timeout is not the one-second authoritative gate")
+    if "integration_timeout_ms: 5_000" not in config:
+        fail("iteration-25 contract: managed shell warm-up default is not five seconds")
+    for marker in ("MIN_MANAGED_INTEGRATION_WARMUP", "Duration::from_secs(5)"):
+        if marker not in profile:
+            fail(f"iteration-25 contract: managed shell warm-up policy lost marker {marker!r}")
     for shell_name, source in (("bash", bash), ("zsh", zsh)):
         if "__nexus_schedule_catalog_once" not in source:
             fail(f"iteration-25 contract: {shell_name} lost deferred shell catalog scheduling")

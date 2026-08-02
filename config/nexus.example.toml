@@ -5,7 +5,7 @@ login = true
 # initial_cwd = "/Users/me/Developer"
 integration_enabled = true
 integration_mode = "session_wrapper"
-integration_timeout_ms = 1000
+integration_timeout_ms = 5000
 
 [terminal]
 font_family = "Menlo"
@@ -132,6 +132,14 @@ connect_timeout_ms = 10000
 request_timeout_ms = 120000
 max_context_bytes = 262144
 max_output_tokens = 4096
+
+[skills]
+enabled = true
+# URL or local path used by `/skill update`. HTTP/Git transport is scaffolded but
+# intentionally not fetched by the MVP; file:// and local mirror paths work now.
+catalog_url = ""
+# catalog_cache_dir = "/Users/me/Library/Application Support/Nexus Terminal/skills/catalog"
+additional_roots = []
 
 [ssh]
 enabled = true

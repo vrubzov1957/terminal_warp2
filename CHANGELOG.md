@@ -1,3 +1,33 @@
+## 0.3.34 — indexed skill resolution and local package-manager scaffold (2026-08-02)
+
+- Fixed all direct `compile2.md` regressions: restored `OverlayKind::Skills`, applied GPUI scroll tracking before the scrollbar wrapper, and removed obsolete compatibility aliases that produced dead-code warnings.
+- Added the canonical `/skill <name-or-directory>` resolver with deterministic precedence: explicit path, same-named CWD folder, indexed installed/bundled/workspace packages, local catalog mirror, then fuzzy suggestions.
+- Added an in-memory B-tree alias/index keyed by manifest ID, folder name, display name and trigger; package roots are rescanned only when the active workspace changes or package/catalog operations mutate state.
+- Added `/skill-dev`, `/skill-dev-init` and `/skill-dev-hash`; initialization creates a complete directory package and hashing updates only the entrypoint digest while preserving the rest of `skill.toml`.
+- Added local-directory install/uninstall, local-mirror update and local-artifact upgrade, persistent tap registration, catalog configuration and explicit structured logging for deferred HTTP/Git transport.
+- Added catalog package kinds and prevented `agent_skill` metadata from being executed as Luau; Agent Runtime activation remains a separate deferred integration.
+- Added file-based `index.json` catalog support, exact indexed lookup, bounded fuzzy suggestions with install commands and local-path artifacts for dogfooding.
+
+## 0.3.33 — generic manifest-driven Luau permissions and binary compatibility (2026-08-02)
+
+- Removed Rust-owned FFmpeg/ImageMagick/ExifTool command profiles and all executable-specific policy from the `nexus-skills` runtime; packages now invoke only binary IDs declared in their own `skill.toml`.
+- Made the manifest the authority for binary program names, read/write effect class, network ceiling, fixed version/capability probes, minimum/tested/optional maximum versions, installation hints and failure help.
+- Added mandatory SHA-256 verification of `main.lua`, package re-hashing before every action, exact PATH resolution, workspace-shadow rejection and executable identity rechecks immediately before spawn.
+- Added Android-style action prompts: read access starts inside the active CWD, the first write asks once, outside paths show the exact target and network access shows the detected endpoint; no prompt can exceed the manifest `fs_scope`, `max_level` or `network` ceiling.
+- Added Lua 5.1-compatible `io`, `os`, `lfs`, `json` shims plus generic `host.process.run`, while retaining `host.*` as the canonical product-neutral namespace and `nexus.*` as a compatibility alias.
+- Added generic minimum-version hard blocking, tested-version soft warnings, optional maximum-version blocking, capability probing, process-lifetime cache invalidation by executable identity and optional `compat.json` guidance.
+- Fixed the iteration-32 picker compile regressions by adding `OverlayKind::Skills`, using the supported GPUI scroll extension and removing the unused process error variant.
+
+## 0.3.32 — trusted-local Luau mini-app foundation and terminal bootstrap diagnostics (2026-08-01)
+
+- Added the `nexus-skills` crate with typed TOML manifests, deterministic package hashing, validation-before-load and trusted-local package discovery.
+- Added a fresh bounded Luau VM per action through `mlua`, memory/instruction/wall-time/output budgets, removed ambient OS/module APIs and a product-neutral `host.*` namespace with a `nexus.*` compatibility alias.
+- Added workspace-confined read/write/move/delete Host API operations, exact binary resolution and identity rechecks, bounded process output and an initial process bridge; iteration 33 replaces its executable-specific profiles with manifest-driven generic binary invocation.
+- Added the `/` mini-app picker, run-once capability review, background preparation/execution and compact result/progress rendering.
+- Added first-party Workspace Inventory and Media Batch Converter dogfood packages (`skill.toml`, `main.lua`, `README.md`, optional `compat.json`).
+- Removed the two direct dead-code warnings from the SFTP workspace surface.
+- Kept managed shell startup out of false classic fallback for five seconds, deferred zsh catalog enumeration until the first native prompt and added private bootstrap-stage logs without treating diagnostics as semantic authorization.
+
 # Changelog
 
 ## 0.3.31 — actionable search, private transport and side-panel polish (2026-08-01)

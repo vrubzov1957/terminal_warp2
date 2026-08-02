@@ -1,0 +1,416 @@
+use crate::manifest::{PackageKind, SkillManifest};
+use serde_json::Value as JsonValue;
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+const MAX_PACKAGE_FILES: usize = 256;
+const MAX_PACKAGE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_SOURCE_BYTES: u64 = 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PackageLoadMode {
+    #[default]
+    Verified,
+    Development,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PackageDiagnosticLevel {
+    Warning,
+    Error,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PackageDiagnostic {
+    pub level: PackageDiagnosticLevel,
+    pub message: String,
+}
+
+impl PackageDiagnostic {
+    fn warning(message: impl Into<String>) -> Self {
+        Self {
+            level: PackageDiagnosticLevel::Warning,
+            message: message.into(),
+        }
+    }
+
+    fn error(message: impl Into<String>) -> Self {
+        Self {
+            level: PackageDiagnosticLevel::Error,
+            message: message.into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SkillPackage {
+    pub root: Arc<PathBuf>,
+    pub manifest_path: Arc<PathBuf>,
+    pub manifest: Arc<SkillManifest>,
+    pub entrypoint: Arc<PathBuf>,
+    pub readme: Option<Arc<String>>,
+    pub compat: Option<Arc<JsonValue>>,
+    pub content_hash: Arc<str>,
+    pub diagnostics: Arc<[PackageDiagnostic]>,
+    pub load_mode: PackageLoadMode,
+    pub integrity_verified: bool,
+}
+
+impl SkillPackage {
+    pub fn load(root: impl AsRef<Path>) -> anyhow::Result<Self> {
+        Self::load_with_mode(root, PackageLoadMode::Verified)
+    }
+
+    pub fn load_development(root: impl AsRef<Path>) -> anyhow::Result<Self> {
+        Self::load_with_mode(root, PackageLoadMode::Development)
+    }
+
+    fn load_with_mode(root: impl AsRef<Path>, load_mode: PackageLoadMode) -> anyhow::Result<Self> {
+        let root = fs::canonicalize(root.as_ref())?;
+        let root_metadata = fs::symlink_metadata(&root)?;
+        anyhow::ensure!(
+            root_metadata.is_dir(),
+            "skill package root is not a directory"
+        );
+        anyhow::ensure!(
+            !root_metadata.file_type().is_symlink(),
+            "skill package root may not be a symlink"
+        );
+
+        let manifest_path = root.join("skill.toml");
+        let manifest_source = fs::read_to_string(&manifest_path)?;
+        anyhow::ensure!(
+            u64::try_from(manifest_source.len()).unwrap_or(u64::MAX) <= MAX_SOURCE_BYTES,
+            "skill.toml exceeds the source size limit"
+        );
+        let manifest: SkillManifest = toml::from_str(&manifest_source)?;
+        let mut diagnostics = Vec::new();
+        let require_entrypoint_hash =
+            load_mode == PackageLoadMode::Verified && manifest.kind == PackageKind::MiniApp;
+        if let Err(errors) = manifest.validate_with_integrity(require_entrypoint_hash) {
+            diagnostics.extend(errors.into_iter().map(PackageDiagnostic::error));
+        }
+
+        let entrypoint = root.join(&manifest.entrypoint);
+        let mut integrity_verified = false;
+        if manifest.kind == PackageKind::MiniApp {
+            match fs::symlink_metadata(&entrypoint) {
+                Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+                    if metadata.len() > MAX_SOURCE_BYTES {
+                        diagnostics.push(PackageDiagnostic::error(format!(
+                            "entrypoint {} exceeds the 1 MiB source limit",
+                            manifest.entrypoint
+                        )));
+                    } else {
+                        match fs::read(&entrypoint) {
+                            Ok(source) => {
+                                let actual = hex_lower(&Sha256::digest(&source));
+                                let expected =
+                                    manifest.integrity.entrypoint_sha256.to_ascii_lowercase();
+                                if actual == expected {
+                                    integrity_verified = true;
+                                } else if load_mode == PackageLoadMode::Development {
+                                    diagnostics.push(PackageDiagnostic::warning(format!(
+                                        "development run bypassed entrypoint SHA-256 mismatch: manifest declares {expected}, actual is {actual}"
+                                    )));
+                                } else {
+                                    diagnostics.push(PackageDiagnostic::error(format!(
+                                        "entrypoint SHA-256 mismatch: manifest declares {expected}, actual is {actual}"
+                                    )));
+                                }
+                            }
+                            Err(error) => diagnostics.push(PackageDiagnostic::error(format!(
+                                "entrypoint {} could not be hashed: {error}",
+                                manifest.entrypoint
+                            ))),
+                        }
+                    }
+                }
+                Ok(_) => diagnostics.push(PackageDiagnostic::error(format!(
+                    "entrypoint {} must be a regular, non-symlink file",
+                    manifest.entrypoint
+                ))),
+                Err(error) => diagnostics.push(PackageDiagnostic::error(format!(
+                    "entrypoint {} is unavailable: {error}",
+                    manifest.entrypoint
+                ))),
+            }
+        }
+
+        let readme =
+            read_optional_text(&root.join("README.md"), MAX_SOURCE_BYTES, &mut diagnostics);
+        if readme.is_none() {
+            diagnostics.push(PackageDiagnostic::warning(
+                "README.md is recommended for package inspection and support",
+            ));
+        }
+        let compat = read_optional_json(&root.join("compat.json"), &mut diagnostics);
+        let content_hash = hash_package(&root, &mut diagnostics)?;
+
+        Ok(Self {
+            root: Arc::new(root),
+            manifest_path: Arc::new(manifest_path),
+            manifest: Arc::new(manifest),
+            entrypoint: Arc::new(entrypoint),
+            readme: readme.map(Arc::new),
+            compat: compat.map(Arc::new),
+            content_hash: Arc::from(content_hash),
+            diagnostics: diagnostics.into(),
+            load_mode,
+            integrity_verified,
+        })
+    }
+
+    #[must_use]
+    pub fn is_runnable(&self) -> bool {
+        !self
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.level == PackageDiagnosticLevel::Error)
+    }
+
+    #[must_use]
+    pub fn summary(&self) -> SkillSummary {
+        SkillSummary {
+            id: self.manifest.id.clone(),
+            name: self.manifest.name.clone(),
+            version: self.manifest.version.clone(),
+            description: self.manifest.description.clone(),
+            trigger: self
+                .manifest
+                .trigger
+                .clone()
+                .unwrap_or_else(|| format!("/skill {}", self.manifest.id)),
+            content_hash: self.content_hash.clone(),
+            runnable: self.is_runnable(),
+            warning_count: self
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.level == PackageDiagnosticLevel::Warning)
+                .count(),
+            error_count: self
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.level == PackageDiagnosticLevel::Error)
+                .count(),
+            package_root: Arc::clone(&self.root),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SkillSummary {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub trigger: String,
+    pub content_hash: Arc<str>,
+    pub runnable: bool,
+    pub warning_count: usize,
+    pub error_count: usize,
+    pub package_root: Arc<PathBuf>,
+}
+
+fn read_optional_text(
+    path: &Path,
+    limit: u64,
+    diagnostics: &mut Vec<PackageDiagnostic>,
+) -> Option<String> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            diagnostics.push(PackageDiagnostic::warning(format!(
+                "could not inspect {}: {error}",
+                path.display()
+            )));
+            return None;
+        }
+    };
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        diagnostics.push(PackageDiagnostic::warning(format!(
+            "{} must be a regular, non-symlink file",
+            path.display()
+        )));
+        return None;
+    }
+    if metadata.len() > limit {
+        diagnostics.push(PackageDiagnostic::warning(format!(
+            "{} exceeds the supported size limit",
+            path.display()
+        )));
+        return None;
+    }
+    match fs::read_to_string(path) {
+        Ok(value) => Some(value),
+        Err(error) => {
+            diagnostics.push(PackageDiagnostic::warning(format!(
+                "could not read {}: {error}",
+                path.display()
+            )));
+            None
+        }
+    }
+}
+
+fn read_optional_json(path: &Path, diagnostics: &mut Vec<PackageDiagnostic>) -> Option<JsonValue> {
+    let source = read_optional_text(path, MAX_SOURCE_BYTES, diagnostics)?;
+    match serde_json::from_str(&source) {
+        Ok(value) => Some(value),
+        Err(error) => {
+            diagnostics.push(PackageDiagnostic::warning(format!(
+                "compat.json is invalid and will be ignored: {error}"
+            )));
+            None
+        }
+    }
+}
+
+fn hash_package(root: &Path, diagnostics: &mut Vec<PackageDiagnostic>) -> anyhow::Result<String> {
+    let mut files = Vec::new();
+    collect_package_files(root, root, &mut files, diagnostics)?;
+    files.sort();
+    anyhow::ensure!(
+        files.len() <= MAX_PACKAGE_FILES,
+        "package contains more than {MAX_PACKAGE_FILES} files"
+    );
+
+    let mut total = 0_u64;
+    let mut package_hasher = Sha256::new();
+    package_hasher.update(b"host-skill-package-v1\0");
+    for relative in files {
+        let full_path = root.join(&relative);
+        let bytes = fs::read(&full_path)?;
+        total = total.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+        anyhow::ensure!(
+            total <= MAX_PACKAGE_BYTES,
+            "package exceeds the 8 MiB content limit"
+        );
+        let file_hash = Sha256::digest(&bytes);
+        let relative = relative
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("package paths must be valid UTF-8"))?;
+        package_hasher.update(relative.as_bytes());
+        package_hasher.update(b"\0");
+        package_hasher.update(u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
+        package_hasher.update(file_hash);
+    }
+    Ok(hex_lower(&package_hasher.finalize()))
+}
+
+fn collect_package_files(
+    root: &Path,
+    directory: &Path,
+    files: &mut Vec<PathBuf>,
+    diagnostics: &mut Vec<PackageDiagnostic>,
+) -> anyhow::Result<()> {
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let metadata = fs::symlink_metadata(entry.path())?;
+        let relative = entry.path().strip_prefix(root)?.to_path_buf();
+        let name = entry.file_name();
+        if name == ".git" || name == ".DS_Store" || name == "cache" || name == "logs" {
+            continue;
+        }
+        if metadata.file_type().is_symlink() {
+            diagnostics.push(PackageDiagnostic::error(format!(
+                "package symlink is not allowed: {}",
+                relative.display()
+            )));
+            continue;
+        }
+        if metadata.is_dir() {
+            collect_package_files(root, &entry.path(), files, diagnostics)?;
+        } else if metadata.is_file() {
+            files.push(relative);
+        } else {
+            diagnostics.push(PackageDiagnostic::warning(format!(
+                "unsupported package entry ignored: {}",
+                relative.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut result = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        result.push(char::from(HEX[usize::from(byte >> 4)]));
+        result.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn package(root: &Path) {
+        let source = "print('ok')";
+        fs::write(root.join("main.lua"), source).expect("entrypoint");
+        let hash = hex_lower(&Sha256::digest(source.as_bytes()));
+        fs::write(
+            root.join("skill.toml"),
+            format!(
+                r#"schema_version = 1
+id = "workspace-inventory"
+name = "Workspace Inventory"
+version = "0.1.0"
+description = "Lists files"
+entrypoint = "main.lua"
+
+[integrity]
+entrypoint_sha256 = "{hash}"
+"#
+            ),
+        )
+        .expect("manifest");
+    }
+
+    #[test]
+    fn content_hash_changes_with_package_content() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        package(directory.path());
+        let first = SkillPackage::load(directory.path()).expect("first package");
+        fs::write(directory.path().join("README.md"), "changed docs").expect("change");
+        let second = SkillPackage::load(directory.path()).expect("second package");
+        assert_ne!(first.content_hash, second.content_hash);
+    }
+
+    #[test]
+    fn entrypoint_hash_mismatch_blocks_execution() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        package(directory.path());
+        fs::write(directory.path().join("main.lua"), "print('changed')").expect("change");
+        let package = SkillPackage::load(directory.path()).expect("package");
+        assert!(!package.is_runnable());
+    }
+
+    #[test]
+    fn agent_skill_metadata_does_not_require_luau_entrypoint() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        fs::write(
+            directory.path().join("skill.toml"),
+            r#"schema_version = 1
+kind = "agent_skill"
+id = "diagnose-build"
+name = "Diagnose Build"
+version = "0.1.0"
+description = "Agent profile scaffold"
+"#,
+        )
+        .expect("manifest");
+        fs::write(directory.path().join("README.md"), "# Diagnose Build").expect("readme");
+        let package = SkillPackage::load(directory.path()).expect("package");
+        assert!(package.is_runnable());
+        assert_eq!(package.manifest.kind, PackageKind::AgentSkill);
+        assert!(!package.integrity_verified);
+    }
+}

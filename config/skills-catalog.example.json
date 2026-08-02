@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-08-02T00:00:00Z",
+  "packages": [
+    {
+      "id": "media-batch-converter",
+      "name": "Media Batch Converter",
+      "kind": "mini_app",
+      "version": "1.0.0",
+      "description": "Example catalog entry for a trusted-local media workflow.",
+      "source": "https://example.invalid/skills/media-batch-converter",
+      "local_path": null,
+      "aliases": ["media-conv"]
+    }
+  ]
+}

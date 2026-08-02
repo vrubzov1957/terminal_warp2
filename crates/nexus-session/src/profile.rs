@@ -1,7 +1,7 @@
 use crate::bootstrap;
 use nexus_domain::{PaneKind, SessionId, ShellConfig};
 use portable_pty::CommandBuilder;
-use std::{env, ffi::OsString, path::PathBuf, sync::Arc, time::Duration};
+use std::{cmp, env, ffi::OsString, path::PathBuf, sync::Arc, time::Duration};
 use tempfile::TempDir;
 
 #[derive(Clone, Debug)]
@@ -109,6 +109,8 @@ pub struct ShellProfile {
 }
 
 impl ShellProfile {
+    const MIN_MANAGED_INTEGRATION_WARMUP: Duration = Duration::from_secs(5);
+
     pub fn resolve(config: &ShellConfig) -> anyhow::Result<Self> {
         let executable = config
             .executable
@@ -153,6 +155,22 @@ impl ShellProfile {
             ));
         }
         environment.extend(bootstrap.environment);
+        let configured_integration_timeout = Duration::from_millis(config.integration_timeout_ms);
+        let integration_timeout = if bootstrap.guard.is_some() {
+            cmp::max(
+                configured_integration_timeout,
+                Self::MIN_MANAGED_INTEGRATION_WARMUP,
+            )
+        } else {
+            configured_integration_timeout
+        };
+        tracing::info!(
+            shell = %executable.display(),
+            managed_wrapper = bootstrap.guard.is_some(),
+            configured_timeout_ms = configured_integration_timeout.as_millis(),
+            effective_timeout_ms = integration_timeout.as_millis(),
+            "prepared shell integration warm-up policy"
+        );
         Ok(Self {
             command: SessionCommand {
                 executable,
@@ -161,7 +179,7 @@ impl ShellProfile {
                 environment,
                 environment_remove: Vec::new(),
                 pane_kind: PaneKind::LocalShell,
-                integration_timeout: Duration::from_millis(config.integration_timeout_ms),
+                integration_timeout,
                 bootstrap_guard: bootstrap.guard,
             },
         })

@@ -31,6 +31,7 @@ The workspace contains:
 - reference-based activity and bounded Context Gateway contracts used by UI, AI, MCP and future platform plugins without exposing PTY or SQLite internals;
 - a disabled-by-default read-only MCP `2025-11-25` server over stdio plus authenticated local IPC, with granular data-class grants, Keychain capability storage and no command/file/Git/SSH mutations;
 - actor-neutral capability policy contracts for user actions, AI agents, MCP integrations and future platform plugins, separating read, write, execute and administrative access;
+- a trusted-local Luau mini-app foundation opened by typing `/`, with validated `skill.toml` packages, mandatory entrypoint SHA-256 verification, fresh bounded VMs, the product-neutral `host.*` API (`nexus.*` compatibility alias), manifest-only binary declarations, generic version/capability probes, action-scoped filesystem/network permission prompts and no Rust-owned utility profiles; `/skill` resolves explicit/CWD packages before an indexed managed catalog, while `/skill-dev-init`, `/skill-dev`, `/skill-dev-hash`, local install/uninstall/update/upgrade and tap registration provide the first directory-based package-manager workflow;
 - tab draft/overlay isolation, pin/reorder/duplicate/reopen metadata, explicit close controls and running/failure/unread indicators;
 - clickable General/settings navigation with persisted mascot, motion, running-command layout and Git Review controls, plus normal macOS close-and-Dock-reopen window behavior;
 - session-local zsh/Bash integration bootstrap, so native prompt and semantic blocks work without modifying the user's rc files;
@@ -42,7 +43,7 @@ The workspace contains:
 - classic/enhanced remote pane metadata, bounded transfer queues and port forwarding;
 - configuration, theme tokens, accessibility roles, CI, packaging, fuzz targets and stress fixtures.
 
-The optional shell-completion sidecar remains disabled. Cloud sync, team vaults, proprietary SSH cryptography, transparent restoration of remote processes, full raw terminal replay/output persistence, FTS5 workspace indexing, MCP client/mutating tools, AI file edits/command execution and autonomous agent loops, split panes, image protocols and plugin runtimes remain outside this iteration's approved scope.
+The optional shell-completion sidecar remains disabled. Cloud sync, team vaults, proprietary SSH cryptography, transparent restoration of remote processes, full raw terminal replay/output persistence, FTS5 workspace indexing, MCP client/mutating tools, AI file edits/command execution and autonomous agent loops, split panes, image protocols and public untrusted plugin runtimes/marketplaces remain outside this iteration's approved scope.
 
 ## Platform and toolchain
 

@@ -1,0 +1,30 @@
+[package]
+name = "nexus-skills"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+sha2.workspace = true
+uuid.workspace = true
+directories.workspace = true
+tracing.workspace = true
+regex.workspace = true
+wait-timeout.workspace = true
+parking_lot.workspace = true
+flume.workspace = true
+once_cell.workspace = true
+mlua.workspace = true
+semver.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

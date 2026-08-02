@@ -10,6 +10,7 @@ use nexus_intelligence::{
 };
 use nexus_mcp::{McpRuntimeHandle, start_local_server};
 use nexus_project_workspace::ProjectWorkspaceService;
+use nexus_skills::{SkillService, SkillServiceConfig};
 use nexus_ssh::SshService;
 use nexus_workspace_search::WorkspaceSearchService;
 
@@ -27,6 +28,7 @@ pub struct AppServices {
     pub completion: CompletionBroker,
     pub ssh: SshService,
     pub project_workspaces: ProjectWorkspaceService,
+    pub skills: SkillService,
     pub mcp_runtime: Option<McpRuntimeHandle>,
     pub session_topology: SessionTopologyStore,
 }
@@ -46,6 +48,13 @@ impl AppServices {
         let completion = CompletionBroker::new(history.clone(), filesystem.clone(), git.clone());
         let ssh = SshService::open(config.ssh.clone());
         let project_workspaces = ProjectWorkspaceService::open_default();
+        let skills = SkillService::open(SkillServiceConfig {
+            enabled: config.skills.enabled,
+            catalog_url: (!config.skills.catalog_url.trim().is_empty())
+                .then(|| config.skills.catalog_url.trim().to_owned()),
+            catalog_cache_dir: config.skills.catalog_cache_dir.clone(),
+            additional_roots: config.skills.additional_roots.clone(),
+        });
         let session_topology = SessionTopologyStore::open_default();
         let mcp_runtime = match start_local_server(config.mcp.server.clone(), context.clone()) {
             Ok(runtime) => runtime,
@@ -67,6 +76,7 @@ impl AppServices {
             completion,
             ssh,
             project_workspaces,
+            skills,
             mcp_runtime,
             session_topology,
         }

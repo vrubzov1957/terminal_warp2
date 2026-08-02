@@ -2475,62 +2475,6 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    fn upload_to_active_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(host_id) = self
-            .tabs
-            .get(self.active_tab)
-            .and_then(|tab| tab.ssh_host_id)
-        else {
-            self.settings_notice = Some("Open an SSH tab before uploading a file.".to_owned());
-            cx.notify();
-            return;
-        };
-        let (sender, receiver) = flume::bounded(1);
-        std::thread::Builder::new()
-            .name("nexus-file-dialog".to_owned())
-            .spawn(move || {
-                let selected = choose_local_file();
-                let _ = sender.send(selected);
-            })
-            .ok();
-        let task = cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Some(local_path)) = receiver.recv_async().await {
-                let _ = this.update_in(cx, |this, _, cx| {
-                    let file_name = local_path
-                        .file_name()
-                        .map(|value| value.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "upload".to_owned());
-                    let destination_directory = if this.remote_browser_host == Some(host_id) {
-                        this.remote_browser_path
-                            .clone()
-                            .unwrap_or_else(RemotePath::home)
-                    } else {
-                        RemotePath::home()
-                    };
-                    let remote_path = destination_directory.join(&file_name);
-                    match remote_path.and_then(|remote_path| {
-                        this.services
-                            .ssh
-                            .start_transfer(TransferRequest::upload(
-                                host_id,
-                                local_path,
-                                remote_path,
-                            ))
-                            .map_err(|error| error.to_string())
-                    }) {
-                        Ok(_) => {
-                            this.settings_notice =
-                                Some(format!("Upload queued for {destination_directory}."));
-                        }
-                        Err(error) => this.settings_notice = Some(error),
-                    }
-                    cx.notify();
-                });
-            }
-        });
-        self._tasks.push(task);
-    }
-
     fn queue_dropped_uploads(
         &mut self,
         host_id: SshHostId,
@@ -8406,28 +8350,6 @@ fn auth_prompt_title(kind: AuthPromptKind) -> &'static str {
         AuthPromptKind::HostKeyConfirmation => "Verify SSH host key",
         AuthPromptKind::SecurityKeyTouch => "Touch security key",
         AuthPromptKind::Other => "SSH authentication",
-    }
-}
-
-fn choose_local_file() -> Option<PathBuf> {
-    #[cfg(target_os = "macos")]
-    {
-        let output = std::process::Command::new("/usr/bin/osascript")
-            .args([
-                "-e",
-                r#"POSIX path of (choose file with prompt "Choose a file to upload")"#,
-            ])
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        (!path.is_empty()).then(|| PathBuf::from(path))
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        None
     }
 }
 

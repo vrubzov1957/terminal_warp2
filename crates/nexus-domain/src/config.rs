@@ -36,6 +36,7 @@ pub struct AppConfig {
     pub workspace_search: WorkspaceSearchConfig,
     pub session_archive: SessionArchiveConfig,
     pub mcp: McpConfig,
+    pub skills: SkillsConfig,
     pub ssh: SshConfig,
 }
 
@@ -60,7 +61,7 @@ impl Default for ShellConfig {
             initial_cwd: None,
             integration_enabled: true,
             integration_mode: ShellIntegrationMode::SessionWrapper,
-            integration_timeout_ms: 1_000,
+            integration_timeout_ms: 5_000,
         }
     }
 }
@@ -597,6 +598,30 @@ impl Default for SessionArchiveConfig {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SkillsConfig {
+    pub enabled: bool,
+    /// Primary catalog source. Network synchronization is intentionally deferred;
+    /// file:// URLs and local paths are usable by the MVP mirror updater.
+    pub catalog_url: String,
+    /// Optional override for the local catalog mirror directory.
+    pub catalog_cache_dir: Option<PathBuf>,
+    /// Extra trusted-local package roots scanned after bundled and managed roots.
+    pub additional_roots: Vec<PathBuf>,
+}
+
+impl Default for SkillsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            catalog_url: String::new(),
+            catalog_cache_dir: None,
+            additional_roots: Vec::new(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct McpConfig {
@@ -842,6 +867,8 @@ impl AppConfig {
         self.session_archive.retention_days = self.session_archive.retention_days.clamp(1, 3650);
         self.session_archive.max_command_refs =
             self.session_archive.max_command_refs.clamp(1, 1_000);
+        self.skills.catalog_url = self.skills.catalog_url.trim().to_owned();
+        self.skills.additional_roots.truncate(32);
         self.mcp.server.profile_id = self.mcp.server.profile_id.trim().to_owned();
         if self.mcp.server.profile_id.is_empty() {
             "default".clone_into(&mut self.mcp.server.profile_id);

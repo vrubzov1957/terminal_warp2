@@ -20,6 +20,7 @@ members = [
   "crates/nexus-workspace-search",
   "crates/nexus-context",
   "crates/nexus-mcp",
+  "crates/nexus-skills",
   "tools/nexus-mcp-stdio",
 ]
 resolver = "2"
@@ -78,6 +79,8 @@ hyper = { version = "1.11.0", features = ["client", "http1"] }
 hyper-util = { version = "0.1.20", features = ["client", "client-legacy", "http1", "tokio"] }
 hyper-rustls = { version = "0.27.9", default-features = false, features = ["http1", "native-tokio", "ring", "tls12"] }
 tokio = { version = "1.53.1", features = ["rt", "time", "net"] }
+mlua = { version = "0.11.6", default-features = false, features = ["luau", "send"] }
+semver = { version = "1.0.28", features = ["serde"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

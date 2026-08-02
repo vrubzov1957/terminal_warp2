@@ -1,0 +1,30 @@
+schema_version = 1
+kind = "mini_app"
+id = "workspace-inventory"
+name = "Workspace Inventory"
+version = "0.2.0"
+description = "Shows a bounded inventory of the active working directory."
+entrypoint = "main.lua"
+trigger = "/inventory"
+min_api_version = "1.0"
+tested_on_host = "0.3.0"
+
+[integrity]
+entrypoint_sha256 = "d10ff85e554fea9b1a62e0dbb7a7c0f1eced6d239b2594a70e6791afc1f11693"
+
+[capabilities]
+context_read = true
+ui = true
+
+[permissions]
+fs_scope = "cwd_recursive"
+max_level = "read"
+network = false
+
+[limits]
+memory_mib = 8
+wall_time_ms = 2000
+instruction_budget = 1000000
+max_host_calls = 20
+max_processes = 0
+max_output_kib = 128

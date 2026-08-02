@@ -1,0 +1,80 @@
+schema_version = 1
+kind = "mini_app"
+id = "media-batch-converter"
+name = "Media Batch Converter"
+version = "0.2.0"
+description = "Converts video and image files into a _processed directory using manifest-declared tools."
+entrypoint = "main.lua"
+trigger = "/media-convert"
+min_api_version = "1.0"
+tested_on_host = "0.3.0"
+
+[integrity]
+entrypoint_sha256 = "a4aece03f4dbbd2f4404b56bd2ec7d3a4d3c71333cd77f34f5723f487d376dc9"
+
+[capabilities]
+context_read = true
+ui = true
+
+[permissions]
+fs_scope = "cwd_recursive"
+max_level = "write"
+network = false
+
+[limits]
+memory_mib = 16
+wall_time_ms = 900000
+instruction_budget = 5000000
+max_host_calls = 500
+max_processes = 32
+max_output_kib = 1024
+
+[[binaries]]
+id = "ffmpeg"
+program = "ffmpeg"
+required = true
+access = "write"
+network = false
+check_cmd = "ffmpeg -version"
+version_regex = 'ffmpeg version (\S+)'
+min_version = "4.4.0"
+tested_version = "7.0.0"
+help = "Install or upgrade FFmpeg, then verify that `ffmpeg -version` works in the same terminal environment."
+[binaries.install]
+macos = "brew install ffmpeg"
+debian = "sudo apt install ffmpeg"
+arch = "sudo pacman -S ffmpeg"
+windows = "winget install Gyan.FFmpeg"
+
+[[binaries]]
+id = "magick"
+program = "magick"
+required = true
+access = "write"
+network = false
+check_cmd = "magick -version"
+version_regex = 'ImageMagick ([0-9]+(?:\.[0-9]+){1,2})'
+min_version = "7.0.0"
+tested_version = "7.1.1"
+help = "This package expects the ImageMagick 7 `magick` command, not the legacy ImageMagick 6 `convert` executable."
+[binaries.install]
+macos = "brew install imagemagick"
+debian = "sudo apt install imagemagick"
+arch = "sudo pacman -S imagemagick"
+windows = "winget install ImageMagick.ImageMagick"
+
+[[binaries]]
+id = "exiftool"
+program = "exiftool"
+required = true
+access = "write"
+network = false
+check_cmd = "exiftool -ver"
+min_version = "12.0.0"
+tested_version = "13.0.0"
+help = "Run `exiftool -ver`; if the command is missing or too old, use the platform installation hint."
+[binaries.install]
+macos = "brew install exiftool"
+debian = "sudo apt install libimage-exiftool-perl"
+arch = "sudo pacman -S perl-image-exiftool"
+windows = "winget install ExifTool.ExifTool"

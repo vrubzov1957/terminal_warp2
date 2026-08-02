@@ -22,6 +22,7 @@ pub enum OverlayKind {
     History,
     Files,
     WorkspaceSearch,
+    Skills,
 }
 
 #[derive(Clone, Debug)]

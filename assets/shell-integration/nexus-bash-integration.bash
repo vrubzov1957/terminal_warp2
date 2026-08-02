@@ -114,7 +114,7 @@ fi
 # B must be emitted after the visible prompt. These static values are safe
 # because each PTY owns one immutable session identifier.
 if [[ "${PS1:-}" != *'633;Nexus;'* ]]; then
-  PS1="${PS1}"$'\[\e]633;Nexus;session='"${NEXUS_SESSION_ID}"$';version=2;shell=bash;event=B;caps=osc133,osc7,catalog\e\\\e]133;B\e\\\]'
+  PS1="${PS1}"$'\[\e]633;Nexus;session='"${NEXUS_SESSION_ID}"$';version=2;shell=bash;event=bootstrap-prompt-ready;caps=bootstrap\e\\\e]633;Nexus;session='"${NEXUS_SESSION_ID}"$';version=2;shell=bash;event=B;caps=osc133,osc7,catalog\e\\\e]133;B\e\\\]'
 fi
 
 # Bash offers no fully composable DEBUG trap API. Install our trap only when

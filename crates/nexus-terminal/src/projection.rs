@@ -455,14 +455,28 @@ impl SemanticPerformer {
             self.bump_generation(false);
             return;
         }
-        self.snapshot.shell_integration.detected = true;
-        self.snapshot.shell_integration.session_matches = true;
-        self.snapshot.shell_integration.version = version.map(ToOwned::to_owned);
-        self.snapshot.shell_integration.shell = shell.map(ToOwned::to_owned);
-        self.snapshot.shell_integration.capabilities = capabilities;
-        self.snapshot.shell_integration.trust = IntegrationTrust::NexusVerified;
-        self.snapshot.status = SessionStatus::Ready;
-        if let Some(event) = event {
+        if let Some(stage) = event.filter(|value| value.starts_with("bootstrap-")) {
+            tracing::info!(
+                %self.session_id,
+                stage,
+                shell = shell.unwrap_or("unknown"),
+                integration_version = version.unwrap_or("unknown"),
+                "shell bootstrap stage reached"
+            );
+            return;
+        }
+
+        let protocol_event = event.filter(|value| matches!(*value, "A" | "B" | "C" | "D"));
+        if protocol_event.is_some() || catalog_kind.is_some() {
+            self.snapshot.shell_integration.detected = true;
+            self.snapshot.shell_integration.session_matches = true;
+            self.snapshot.shell_integration.version = version.map(ToOwned::to_owned);
+            self.snapshot.shell_integration.shell = shell.map(ToOwned::to_owned);
+            self.snapshot.shell_integration.capabilities = capabilities;
+            self.snapshot.shell_integration.trust = IntegrationTrust::NexusVerified;
+            self.snapshot.status = SessionStatus::Ready;
+        }
+        if let Some(event) = protocol_event {
             self.authorized_standard_marker = Some(event.to_owned());
         }
         if let Some(kind) = catalog_kind {
@@ -935,6 +949,20 @@ mod tests {
         let private = trusted_marker(engine, marker);
         engine.advance(&private);
         engine.advance(&osc(&format!("133;{marker}")));
+    }
+
+    #[test]
+    fn bootstrap_diagnostics_do_not_authorize_standard_markers() {
+        let mut engine = engine();
+        let marker = trusted_marker(&engine, "bootstrap-wrapper-start");
+        engine.advance(&marker);
+        engine.advance(&osc("133;B"));
+        let snapshot = engine.snapshot();
+        assert!(!snapshot.shell_integration_detected());
+        assert_eq!(
+            snapshot.interaction_mode,
+            InteractionMode::ClassicTerminalFallback
+        );
     }
 
     #[test]

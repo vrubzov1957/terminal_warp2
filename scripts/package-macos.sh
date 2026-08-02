@@ -22,6 +22,7 @@ cp packaging/macos/Info.plist "$CONTENTS/Info.plist"
 cp assets/icons/NexusTerminal.icns "$CONTENTS/Resources/NexusTerminal.icns"
 cp -R assets/themes "$CONTENTS/Resources/themes"
 cp -R assets/shell-integration "$CONTENTS/Resources/shell-integration"
+cp -R assets/skills "$CONTENTS/Resources/skills"
 
 codesign --force --deep --sign - "$BUNDLE"
 mkdir -p dist

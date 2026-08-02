@@ -94,12 +94,13 @@ __nexus_precmd() {
   typeset -g __NEXUS_COMMAND_ACTIVE=0
   __nexus_emit_marker A
   __nexus_emit_cwd
-  __nexus_schedule_catalog_once
   return "$exit_code"
 }
 
 __nexus_line_init() {
+  __nexus_private_event bootstrap-prompt-ready
   __nexus_emit_marker B
+  __nexus_schedule_catalog_once
 }
 
 add-zsh-hook preexec __nexus_preexec
@@ -109,6 +110,6 @@ if (( $+functions[add-zle-hook-widget] )); then
 else
   # Compatibility fallback for older zsh installations. Both sequences are
   # wrapped as zero-width prompt text.
-  PROMPT="${PROMPT}"$'%{\e]633;Nexus;session='"${NEXUS_SESSION_ID}"$';version=2;shell=zsh;event=B;caps=osc133,osc7,catalog\e\\\e]133;B\e\\%}'
+  PROMPT="${PROMPT}"$'%{\e]633;Nexus;session='"${NEXUS_SESSION_ID}"$';version=2;shell=zsh;event=bootstrap-prompt-ready;caps=bootstrap\e\\\e]633;Nexus;session='"${NEXUS_SESSION_ID}"$';version=2;shell=zsh;event=B;caps=osc133,osc7,catalog\e\\\e]133;B\e\\%}'
 fi
 

@@ -56,6 +56,11 @@ use nexus_project_workspace::{
 use nexus_session::{
     SessionCommand, SessionEvent, SessionHandle, SessionIo, SessionManager, ShellProfile,
 };
+use nexus_skills::{
+    FileAccessKind, MiniAppRunResult, MiniAppRuntimeEvent, PermissionPrompt, PermissionRequestKind,
+    PreparedSkillAction, SkillCommandNotice, SkillCommandOutcome, SkillNoticeLevel, SkillSummary,
+    parse_skill_cli,
+};
 use nexus_workspace_search::{
     SearchCompletionState as WorkspaceSearchCompletionState, WorkspaceSearchMatch,
     WorkspaceSearchMode, WorkspaceSearchRequest,
@@ -80,6 +85,7 @@ enum OverlayPayload {
         token_raw: String,
     },
     WorkspaceSearch(WorkspaceSearchMatch),
+    Skill(SkillSummary),
 }
 
 #[derive(Clone, Debug)]
@@ -128,6 +134,33 @@ struct OverlayModel {
     workspace_search_mode: Option<WorkspaceSearchMode>,
     workspace_search_root: Option<PathBuf>,
     opening_target: bool,
+}
+
+#[derive(Clone, Debug)]
+enum MiniAppPanelState {
+    Preparing {
+        id: String,
+        name: String,
+    },
+    Permission {
+        name: String,
+        prompt: Arc<PermissionPrompt>,
+    },
+    Running {
+        name: String,
+    },
+    Completed {
+        result: Arc<MiniAppRunResult>,
+    },
+    Notice {
+        title: String,
+        message: String,
+        level: SkillNoticeLevel,
+    },
+    Failed {
+        name: String,
+        message: String,
+    },
 }
 
 const MAX_VIRTUALIZED_GIT_DIFF_ROWS: usize = 100_000;
@@ -334,6 +367,7 @@ pub struct PaneView {
     restored_blocks: Vec<BlockRecord>,
     workspace_search_draft: String,
     workspace_search_cancellation: Option<CancellationToken>,
+    mini_app_panel: Option<MiniAppPanelState>,
     target_open_generation: u64,
     last_git_cwd: Option<PathBuf>,
     last_git_refresh_at: Option<Instant>,
@@ -654,6 +688,7 @@ impl PaneView {
             restored_blocks: Vec::new(),
             workspace_search_draft: String::new(),
             workspace_search_cancellation: None,
+            mini_app_panel: None,
             target_open_generation: 0,
             last_git_cwd: None,
             last_git_refresh_at: None,
@@ -846,6 +881,7 @@ impl PaneView {
             |this, state, event, window, cx| match event {
                 InputEvent::Change => {
                     let new_text = state.read(cx).value().to_string();
+                    let previous_text = this.last_editor_text.clone();
                     this.timeline_selection = None;
                     this.focused_block = None;
                     this.open_block_menu = None;
@@ -854,7 +890,12 @@ impl PaneView {
                         .as_ref()
                         .map(|overlay| overlay.picker.kind)
                         .filter(|kind| {
-                            matches!(kind, OverlayKind::History | OverlayKind::WorkspaceSearch)
+                            matches!(
+                                kind,
+                                OverlayKind::History
+                                    | OverlayKind::WorkspaceSearch
+                                    | OverlayKind::Skills
+                            )
                         });
                     let programmatic_change = this.programmatic_history_change;
                     if programmatic_change {
@@ -877,7 +918,21 @@ impl PaneView {
                             Some(OverlayKind::WorkspaceSearch) => {
                                 this.refresh_workspace_search(new_text, window, cx);
                             }
-                            _ => {}
+                            Some(OverlayKind::Skills) => {
+                                if new_text.chars().any(char::is_whitespace) {
+                                    // Once `/skill …` becomes a full internal command, the
+                                    // picker must yield Enter back to command dispatch instead
+                                    // of running whichever row happened to be selected.
+                                    this.close_overlay(false, window, cx);
+                                } else {
+                                    this.refresh_skills(&new_text, cx);
+                                }
+                            }
+                            _ => {
+                                if previous_text.is_empty() && new_text == "/" {
+                                    this.open_skills_from_composer(window, cx);
+                                }
+                            }
                         }
                     }
                     cx.notify();
@@ -2903,6 +2958,300 @@ impl PaneView {
         cx.notify();
     }
 
+    fn open_skills_from_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_open_prompt_overlay() || self.overlay.is_some() {
+            return;
+        }
+        let draft = self.composer.read(cx).value().to_string();
+        if !draft.starts_with('/') || draft.chars().any(char::is_whitespace) {
+            return;
+        }
+        let cwd = self.effective_cwd().to_path_buf();
+        self.services.skills.refresh_for_workspace(Some(&cwd));
+        let request_generation = self.controller.overlay_generation.saturating_add(1);
+        let mut picker = PickerState::new(OverlayKind::Skills, String::new(), 0);
+        picker.replace_items(
+            self.services
+                .skills
+                .summaries()
+                .into_iter()
+                .map(skill_item)
+                .collect(),
+        );
+        picker.set_query(skill_query(&draft));
+        self.overlay = Some(OverlayModel {
+            picker,
+            request_generation,
+            cwd_filter: false,
+            repository_filter: false,
+            workspace_search_mode: None,
+            workspace_search_root: Some(cwd),
+            opening_target: false,
+        });
+        self.controller.transition(ErgonomicsMode::CompletionOpen);
+        self.composer
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    fn refresh_skills(&mut self, draft: &str, cx: &mut Context<Self>) {
+        if let Some(overlay) = self.overlay.as_mut()
+            && overlay.picker.kind == OverlayKind::Skills
+        {
+            overlay.picker.set_query(skill_query(draft));
+            cx.notify();
+        }
+    }
+
+    fn dispatch_skill_command(
+        &mut self,
+        command: nexus_skills::SkillCliCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cwd = self.effective_cwd().to_path_buf();
+        let service = self.services.skills.clone();
+        self.composer
+            .update(cx, |input, cx| set_input_value(input, "", window, cx));
+        self.last_editor_text.clear();
+        self.close_overlay(false, window, cx);
+        self.mini_app_panel = Some(MiniAppPanelState::Preparing {
+            id: "skill-command".to_owned(),
+            name: "Skills".to_owned(),
+        });
+        self.status_message = Some("Processing skill command…".to_owned());
+        let (sender, receiver) = flume::bounded(1);
+        let spawn = std::thread::Builder::new()
+            .name("host-skill-command".to_owned())
+            .spawn(move || {
+                let _ = sender.send(service.execute_cli(command, cwd));
+            });
+        if let Err(error) = spawn {
+            self.mini_app_panel = Some(MiniAppPanelState::Failed {
+                name: "Skills".to_owned(),
+                message: format!("Could not start skill command worker: {error}"),
+            });
+            cx.notify();
+            return;
+        }
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let result = receiver.recv_async().await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(Ok(SkillCommandOutcome::Browse)) => {
+                        this.mini_app_panel = None;
+                        this.composer.update(cx, |input, cx| {
+                            set_input_value(input, "/", window, cx);
+                            input.focus(window, cx);
+                        });
+                        this.last_editor_text = "/".to_owned();
+                        this.open_skills_from_composer(window, cx);
+                    }
+                    Ok(Ok(SkillCommandOutcome::Prepared(prepared))) => {
+                        this.run_prepared_skill(prepared, window, cx);
+                    }
+                    Ok(Ok(SkillCommandOutcome::Notice(notice))) => {
+                        this.show_skill_notice(notice);
+                    }
+                    Ok(Err(error)) => {
+                        this.status_message = Some(error.to_string());
+                        this.mini_app_panel = Some(MiniAppPanelState::Failed {
+                            name: "Skills".to_owned(),
+                            message: error.to_string(),
+                        });
+                    }
+                    Err(_) => {
+                        let message = "Skill command worker stopped unexpectedly".to_owned();
+                        this.status_message = Some(message.clone());
+                        this.mini_app_panel = Some(MiniAppPanelState::Failed {
+                            name: "Skills".to_owned(),
+                            message,
+                        });
+                    }
+                }
+                this.update_editor_snapshot(window, cx);
+                cx.notify();
+            });
+        });
+        self._tasks.push(task);
+        cx.notify();
+    }
+
+    fn show_skill_notice(&mut self, notice: SkillCommandNotice) {
+        self.status_message = Some(notice.message.clone());
+        self.mini_app_panel = Some(MiniAppPanelState::Notice {
+            title: notice.title,
+            message: notice.message,
+            level: notice.level,
+        });
+    }
+
+    fn prepare_skill(
+        &mut self,
+        summary: SkillSummary,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = summary.id.clone();
+        let name = summary.name.clone();
+        let cwd = self.effective_cwd().to_path_buf();
+        self.mini_app_panel = Some(MiniAppPanelState::Preparing {
+            id: id.clone(),
+            name: name.clone(),
+        });
+        self.status_message = Some(format!("Inspecting {name}…"));
+        let service = self.services.skills.clone();
+        let (sender, receiver) = flume::bounded(1);
+        let spawn = std::thread::Builder::new()
+            .name("host-skill-prepare".to_owned())
+            .spawn(move || {
+                let result = service.prepare(&id, cwd).map(Arc::new);
+                let _ = sender.send(result);
+            });
+        if let Err(error) = spawn {
+            self.mini_app_panel = Some(MiniAppPanelState::Failed {
+                name,
+                message: format!("Could not start mini-app validation: {error}"),
+            });
+            cx.notify();
+            return;
+        }
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let result = receiver.recv_async().await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(Ok(prepared)) => this.run_prepared_skill(prepared, window, cx),
+                    Ok(Err(error)) => {
+                        this.status_message = Some(error.to_string());
+                        this.mini_app_panel = Some(MiniAppPanelState::Failed {
+                            name: "Mini-app".to_owned(),
+                            message: error.to_string(),
+                        });
+                    }
+                    Err(_) => {
+                        let message = "Mini-app validation worker stopped unexpectedly".to_owned();
+                        this.status_message = Some(message.clone());
+                        this.mini_app_panel = Some(MiniAppPanelState::Failed {
+                            name: "Mini-app".to_owned(),
+                            message,
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self._tasks.push(task);
+        cx.notify();
+    }
+
+    fn approve_pending_skill(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(MiniAppPanelState::Permission { name, prompt }) = self.mini_app_panel.take()
+        else {
+            return;
+        };
+        if prompt.allow_once() {
+            self.status_message = Some(format!("Continuing {name}…"));
+            self.mini_app_panel = Some(MiniAppPanelState::Running { name });
+        } else {
+            self.status_message = Some("Permission request expired".to_owned());
+            self.mini_app_panel = Some(MiniAppPanelState::Failed {
+                name,
+                message: "Permission request expired before it could be approved".to_owned(),
+            });
+        }
+        cx.notify();
+    }
+
+    fn deny_pending_skill(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(MiniAppPanelState::Permission { name, prompt }) = self.mini_app_panel.take()
+        else {
+            return;
+        };
+        let _ = prompt.deny();
+        self.status_message = Some(format!("Denied permission for {name}"));
+        self.mini_app_panel = Some(MiniAppPanelState::Failed {
+            name,
+            message: "The requested operation was denied. No higher privilege was granted."
+                .to_owned(),
+        });
+        cx.notify();
+    }
+
+    fn run_prepared_skill(
+        &mut self,
+        prepared: Arc<PreparedSkillAction>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = prepared.package.manifest.name.clone();
+        self.mini_app_panel = Some(MiniAppPanelState::Running { name: name.clone() });
+        self.status_message = Some(format!("Running {name}…"));
+        let receiver = match prepared.start() {
+            Ok(receiver) => receiver,
+            Err(error) => {
+                self.mini_app_panel = Some(MiniAppPanelState::Failed {
+                    name,
+                    message: format!("Could not start mini-app runtime: {error}"),
+                });
+                cx.notify();
+                return;
+            }
+        };
+        let task = cx.spawn_in(window, async move |this, cx| {
+            while let Ok(event) = receiver.recv_async().await {
+                let terminal = matches!(
+                    &event,
+                    MiniAppRuntimeEvent::Completed(_) | MiniAppRuntimeEvent::Failed { .. }
+                );
+                let _ = this.update_in(cx, |this, _, cx| {
+                    match event {
+                        MiniAppRuntimeEvent::PermissionRequested(prompt) => {
+                            let name = prompt.request.package_name.clone();
+                            this.status_message = Some(format!(
+                                "{name} is waiting for permission: {}",
+                                prompt.request.operation
+                            ));
+                            this.mini_app_panel =
+                                Some(MiniAppPanelState::Permission { name, prompt });
+                        }
+                        MiniAppRuntimeEvent::Completed(result) => {
+                            this.status_message = Some(format!(
+                                "{} completed in {} ms",
+                                result.package_name,
+                                result.duration.as_millis()
+                            ));
+                            this.mini_app_panel = Some(MiniAppPanelState::Completed { result });
+                        }
+                        MiniAppRuntimeEvent::Failed {
+                            package_name,
+                            message,
+                        } => {
+                            this.status_message = Some(message.clone());
+                            this.mini_app_panel = Some(MiniAppPanelState::Failed {
+                                name: package_name,
+                                message,
+                            });
+                        }
+                    }
+                    cx.notify();
+                });
+                if terminal {
+                    break;
+                }
+            }
+        });
+        self._tasks.push(task);
+        cx.notify();
+    }
+
+    fn dismiss_mini_app_panel(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(MiniAppPanelState::Permission { prompt, .. }) = self.mini_app_panel.as_ref() {
+            let _ = prompt.deny();
+        }
+        self.mini_app_panel = None;
+        cx.notify();
+    }
+
     fn open_workspace_search(
         &mut self,
         _: &OpenWorkspaceSearch,
@@ -3354,6 +3703,7 @@ impl PaneView {
         match kind {
             OverlayKind::History => self.refresh_history(query, window, cx),
             OverlayKind::WorkspaceSearch => self.refresh_workspace_search(query, window, cx),
+            OverlayKind::Skills => self.refresh_skills(&query, cx),
             OverlayKind::Completion | OverlayKind::Files => {
                 if let Some(overlay) = self.overlay.as_mut() {
                     overlay.picker.set_query(query);
@@ -3464,6 +3814,23 @@ impl PaneView {
             return;
         }
         let command = self.composer.read(cx).value().to_string();
+        match parse_skill_cli(&command) {
+            Ok(Some(skill_command)) => {
+                self.dispatch_skill_command(skill_command, window, cx);
+                return;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let message = error.to_string();
+                self.status_message = Some(message.clone());
+                self.mini_app_panel = Some(MiniAppPanelState::Failed {
+                    name: "Skills".to_owned(),
+                    message,
+                });
+                cx.notify();
+                return;
+            }
+        }
         let composer = self.composer.clone();
         self.submit(command, CommandSource::Typed, &composer, window, cx);
     }
@@ -3769,6 +4136,22 @@ impl PaneView {
             return;
         }
 
+        if let OverlayPayload::Skill(summary) = item.payload.clone() {
+            let original = self
+                .overlay
+                .take()
+                .map(|overlay| overlay.picker.original_draft)
+                .unwrap_or_default();
+            self.controller.cancel_all();
+            self.programmatic_history_change = true;
+            self.composer.update(cx, |input, cx| {
+                set_input_value(input, &original, window, cx)
+            });
+            self.last_editor_text = original;
+            self.prepare_skill(summary, window, cx);
+            return;
+        }
+
         let Some(mut overlay) = self.overlay.take() else {
             return;
         };
@@ -3797,7 +4180,7 @@ impl PaneView {
                     })
                     .and_then(|quoted| apply_range(&original, replacement, &quoted))
             }
-            OverlayPayload::WorkspaceSearch(_) => None,
+            OverlayPayload::WorkspaceSearch(_) | OverlayPayload::Skill(_) => None,
         };
         let Some(value) = replacement else {
             self.overlay = Some(overlay);
@@ -3825,7 +4208,7 @@ impl PaneView {
 
     fn active_overlay_query(&self, cx: &Context<Self>) -> String {
         match self.overlay.as_ref().map(|overlay| overlay.picker.kind) {
-            Some(OverlayKind::History | OverlayKind::WorkspaceSearch) => {
+            Some(OverlayKind::History | OverlayKind::WorkspaceSearch | OverlayKind::Skills) => {
                 self.composer.read(cx).value().to_string()
             }
             Some(OverlayKind::Completion | OverlayKind::Files) | None => {
@@ -4527,8 +4910,8 @@ impl PaneView {
                     .flex_1()
                     .w_full()
                     .min_h_0()
-                    .overflow_y_scroll()
                     .track_scroll(&self.timeline_scroll)
+                    .overflow_y_scrollbar()
                     .capture_any_mouse_down(cx.listener(
                         |this, event: &MouseDownEvent, _, _| {
                             if event.button == MouseButton::Left {
@@ -4656,6 +5039,9 @@ impl PaneView {
             })
             .when_some(self.overlay.as_ref(), |this, _| {
                 this.child(self.render_overlay(window, cx))
+            })
+            .when_some(self.mini_app_panel.as_ref(), |this, _| {
+                this.child(self.render_mini_app_panel(window, cx))
             })
     }
 
@@ -5600,15 +5986,17 @@ impl PaneView {
         // The history/completion overlay intentionally keeps focus in the composer.
         // Route its navigation explicitly before InputState can consume the arrows.
         if self.overlay.is_some() && plain {
-            let empty_workspace_search_or_cursor_at_start = self
-                .overlay
-                .as_ref()
-                .is_some_and(|overlay| overlay.picker.kind == OverlayKind::WorkspaceSearch)
-                && {
-                    let input = self.composer.read(cx);
-                    input.value().is_empty() || input_cursor_byte(&input) == 0
-                };
-            if empty_workspace_search_or_cursor_at_start && is_backspace_key(key) {
+            let overlay_exit_boundary = self.overlay.as_ref().is_some_and(|overlay| {
+                let input = self.composer.read(cx);
+                let value = input.value();
+                let cursor = input_cursor_byte(&input);
+                match overlay.picker.kind {
+                    OverlayKind::WorkspaceSearch => value.is_empty() || cursor == 0,
+                    OverlayKind::Skills => value == "/" || cursor <= 1,
+                    OverlayKind::Completion | OverlayKind::History | OverlayKind::Files => false,
+                }
+            });
+            if overlay_exit_boundary && is_backspace_key(key) {
                 cx.stop_propagation();
                 self.close_overlay(true, window, cx);
                 return;
@@ -5779,17 +6167,19 @@ impl PaneView {
                 WorkspaceSearchMode::Path => "Quick Open",
                 WorkspaceSearchMode::Content | WorkspaceSearchMode::Combined => "Search",
             });
-        let workspace_search_at_exit_boundary = self
-            .overlay
-            .as_ref()
-            .is_some_and(|overlay| overlay.picker.kind == OverlayKind::WorkspaceSearch)
-            && {
-                let input = self.composer.read(cx);
-                input.value().is_empty() || input_cursor_byte(&input) == 0
-            };
+        let overlay_at_exit_boundary = self.overlay.as_ref().is_some_and(|overlay| {
+            let input = self.composer.read(cx);
+            let value = input.value();
+            let cursor = input_cursor_byte(&input);
+            match overlay.picker.kind {
+                OverlayKind::WorkspaceSearch => value.is_empty() || cursor == 0,
+                OverlayKind::Skills => value == "/" || cursor <= 1,
+                OverlayKind::Completion | OverlayKind::History | OverlayKind::Files => false,
+            }
+        });
         let prompt_context = if !interactive {
             "NexusBusyPrompt"
-        } else if workspace_search_at_exit_boundary {
+        } else if overlay_at_exit_boundary {
             "NexusWorkspaceSearchBoundary NexusOverlay"
         } else if self.overlay.is_some() {
             "NexusOverlay"
@@ -6241,6 +6631,405 @@ impl PaneView {
         )
     }
 
+    fn render_mini_app_panel(
+        &self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let Some(state) = self.mini_app_panel.clone() else {
+            return div().id("empty-mini-app-panel");
+        };
+        let body: AnyElement = match state {
+            MiniAppPanelState::Preparing { id, name } => div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(Spinner::new())
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(name)
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .text_color(Palette::faint())
+                                .child(format!("Validating manifest, package hash and dependencies · {id}")),
+                        ),
+                )
+                .into_any_element(),
+            MiniAppPanelState::Running { name } => div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(Spinner::new())
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(format!("Running {name}"))
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .text_color(Palette::faint())
+                                .child("Fresh bounded Luau VM · manifest-declared binaries · permissions on first use"),
+                        ),
+                )
+                .into_any_element(),
+            MiniAppPanelState::Permission { name, prompt } => {
+                let request = &prompt.request;
+                let permission_title = match request.kind {
+                    PermissionRequestKind::WorkspaceWrite => "Write in current directory",
+                    PermissionRequestKind::OutsidePath {
+                        access: FileAccessKind::Read,
+                    } => "Read outside current directory",
+                    PermissionRequestKind::OutsidePath {
+                        access: FileAccessKind::Write,
+                    } => "Write outside current directory",
+                    PermissionRequestKind::Network => "Network access",
+                };
+                let arguments = (!request.arguments.is_empty()).then(|| {
+                    let mut value = request.arguments.join(" ");
+                    if value.len() > 240 {
+                        value.truncate(237);
+                        value.push_str("…");
+                    }
+                    value
+                });
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(Palette::foreground())
+                            .child(format!("{name} requests permission")),
+                    )
+                    .child(
+                        div()
+                            .rounded_md()
+                            .bg(Palette::surface_muted())
+                            .px_2()
+                            .py_1()
+                            .text_size(px(10.5))
+                            .text_color(Palette::foreground())
+                            .child(permission_title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(Palette::muted())
+                            .child(request.operation.clone()),
+                    )
+                    .when_some(request.resource.clone(), |this, resource| {
+                        this.child(
+                            div()
+                                .font_family(
+                                    self.config.terminal.resolved_font_family().to_owned(),
+                                )
+                                .text_size(px(9.5))
+                                .text_color(Palette::muted())
+                                .child(format!("Resource: {resource}")),
+                        )
+                    })
+                    .when_some(request.binary.clone(), |this, binary| {
+                        this.child(
+                            div()
+                                .text_size(px(9.5))
+                                .text_color(Palette::muted())
+                                .child(format!("Declared binary: {binary}")),
+                        )
+                    })
+                    .when_some(arguments, |this, arguments| {
+                        this.child(
+                            div()
+                                .font_family(
+                                    self.config.terminal.resolved_font_family().to_owned(),
+                                )
+                                .text_size(px(9.5))
+                                .text_color(Palette::faint())
+                                .child(arguments),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_size(px(9.0))
+                            .text_color(Palette::faint())
+                            .child(format!(
+                                "Package {} · manifest ceiling {:?} · this action only",
+                                request.package_id, request.manifest_max_level
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("mini-app-deny")
+                                    .cursor_pointer()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(Palette::border())
+                                    .bg(Palette::surface_muted())
+                                    .px_3()
+                                    .py_1()
+                                    .text_size(px(10.0))
+                                    .child("Deny")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.deny_pending_skill(window, cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("mini-app-approve")
+                                    .cursor_pointer()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(Palette::accent())
+                                    .bg(Palette::accent_soft())
+                                    .px_3()
+                                    .py_1()
+                                    .text_size(px(10.0))
+                                    .text_color(Palette::foreground())
+                                    .child("Allow once")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.approve_pending_skill(window, cx);
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            MiniAppPanelState::Completed { result } => {
+                let progress = result.progress.as_ref().map(|progress| {
+                    format!(
+                        "{} / {}{}",
+                        progress.current,
+                        progress.total,
+                        if progress.label.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · {}", progress.label)
+                        }
+                    )
+                });
+                let process_rows = result
+                    .processes
+                    .iter()
+                    .take(12)
+                    .map(|process| {
+                        let status = if process.success { "ok" } else { "failed" };
+                        format!(
+                            "{status} · {} · {} ms · exit {:?}",
+                            process.program,
+                            process.duration.as_millis(),
+                            process.exit_code
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let output_rows = result
+                    .warnings
+                    .iter()
+                    .map(|warning| format!("Warning: {warning}"))
+                    .chain(result.headings.iter().cloned())
+                    .chain(result.markdown.iter().cloned())
+                    .chain(result.stdout.iter().cloned())
+                    .chain(result.logs.iter().cloned())
+                    .take(100)
+                    .collect::<Vec<_>>();
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(Palette::foreground())
+                                    .child(format!("{} completed", result.package_name)),
+                            )
+                            .child(
+                                div()
+                                    .id("mini-app-close")
+                                    .cursor_pointer()
+                                    .rounded_md()
+                                    .px_2()
+                                    .py_1()
+                                    .text_size(px(10.0))
+                                    .text_color(Palette::muted())
+                                    .child("Close")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.dismiss_mini_app_panel(window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .text_color(Palette::faint())
+                            .child(format!(
+                                "{} ms · VM peak {} KiB · {} process calls",
+                                result.duration.as_millis(),
+                                result.memory_bytes / 1024,
+                                result.processes.len()
+                            )),
+                    )
+                    .when_some(progress, |this, progress| {
+                        this.child(
+                            div()
+                                .rounded_md()
+                                .bg(Palette::accent_soft())
+                                .px_2()
+                                .py_1()
+                                .text_size(px(10.0))
+                                .child(progress),
+                        )
+                    })
+                    .children(process_rows.into_iter().map(|row| {
+                        div()
+                            .text_size(px(9.5))
+                            .text_color(Palette::muted())
+                            .child(row)
+                    }))
+                    .child(
+                        div()
+                            .max_h(px(220.0))
+                            .overflow_y_scrollbar()
+                            .rounded_md()
+                            .bg(Palette::background())
+                            .px_2()
+                            .py_1()
+                            .children(output_rows.into_iter().map(|row| {
+                                div()
+                                    .font_family(
+                                        self.config
+                                            .terminal
+                                            .resolved_font_family()
+                                            .to_owned(),
+                                    )
+                                    .text_size(px(10.5))
+                                    .text_color(Palette::foreground())
+                                    .child(row)
+                            })),
+                    )
+                    .into_any_element()
+            }
+            MiniAppPanelState::Notice {
+                title,
+                message,
+                level,
+            } => {
+                let tone = match level {
+                    SkillNoticeLevel::Info => Palette::accent(),
+                    SkillNoticeLevel::Warning => Palette::warning(),
+                    SkillNoticeLevel::Error => Palette::danger(),
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(tone)
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .id("mini-app-notice-close")
+                                    .cursor_pointer()
+                                    .rounded_md()
+                                    .px_2()
+                                    .py_1()
+                                    .text_size(px(10.0))
+                                    .text_color(Palette::muted())
+                                    .child("Close")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.dismiss_mini_app_panel(window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .max_h(px(220.0))
+                            .overflow_y_scrollbar()
+                            .rounded_md()
+                            .bg(Palette::background())
+                            .px_2()
+                            .py_1()
+                            .font_family(
+                                self.config.terminal.resolved_font_family().to_owned(),
+                            )
+                            .text_size(px(10.5))
+                            .text_color(Palette::foreground())
+                            .child(message),
+                    )
+                    .into_any_element()
+            }
+            MiniAppPanelState::Failed { name, message } => div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(Palette::danger())
+                                .child(format!("{name} failed")),
+                        )
+                        .child(
+                            div()
+                                .id("mini-app-error-close")
+                                .cursor_pointer()
+                                .rounded_md()
+                                .px_2()
+                                .py_1()
+                                .text_size(px(10.0))
+                                .child("Close")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.dismiss_mini_app_panel(window, cx);
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(Palette::muted())
+                        .child(message),
+                )
+                .into_any_element(),
+        };
+        div()
+            .id("mini-app-panel")
+            .absolute()
+            .left(px(16.0))
+            .right(px(16.0))
+            .bottom(px(self.composer_overlay_bottom()))
+            .max_h(px(430.0))
+            .overflow_hidden()
+            .rounded_lg()
+            .border_1()
+            .border_color(Palette::border())
+            .bg(Palette::surface_raised())
+            .p_3()
+            .child(body)
+    }
+
     fn render_overlay(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(overlay) = self.overlay.as_ref() else {
             return div().id("empty-overlay");
@@ -6257,7 +7046,9 @@ impl PaneView {
         let configured_row_limit = self.config.ergonomics.completion.max_visible_rows;
         let (visible_row_limit, row_height) = match overlay.picker.kind {
             OverlayKind::History => (configured_row_limit.clamp(1, 4), 52.0),
-            OverlayKind::WorkspaceSearch => (configured_row_limit.clamp(1, 6), 48.0),
+            OverlayKind::WorkspaceSearch | OverlayKind::Skills => {
+                (configured_row_limit.clamp(1, 6), 48.0)
+            }
             OverlayKind::Completion | OverlayKind::Files => {
                 (configured_row_limit.clamp(1, 5), 42.0)
             }
@@ -6287,6 +7078,7 @@ impl PaneView {
                 Some(WorkspaceSearchMode::Path) => "Quick open",
                 _ => "Workspace search",
             },
+            OverlayKind::Skills => "Skills and mini-apps",
         };
         let delete_confirmation_active = self
             .pending_history_delete
@@ -6303,6 +7095,10 @@ impl PaneView {
             match selected_position {
                 Some(position) if overlay.picker.kind == OverlayKind::WorkspaceSearch => format!(
                     "{position}/{} · Enter opens target · navigation wraps",
+                    overlay.picker.ranked.len()
+                ),
+                Some(position) if overlay.picker.kind == OverlayKind::Skills => format!(
+                    "{position}/{} · Enter reviews permissions and runs · navigation wraps",
                     overlay.picker.ranked.len()
                 ),
                 Some(position) => format!(
@@ -6363,12 +7159,20 @@ impl PaneView {
                                 OverlayKind::WorkspaceSearch => {
                                     "Live local search · Enter opens · Esc or empty Backspace restores shell draft".to_owned()
                                 }
-                                _ => "↑↓ navigate · Esc restore draft".to_owned(),
+                                OverlayKind::Skills => {
+                                    "Trusted-local Luau · host.* API · legacy nexus.* alias · Esc restores draft".to_owned()
+                                }
+                                OverlayKind::Completion | OverlayKind::Files => {
+                                    "↑↓ navigate · Esc restore draft".to_owned()
+                                }
                             }),
                     ),
             )
             .when(
-                !matches!(overlay.picker.kind, OverlayKind::History | OverlayKind::WorkspaceSearch),
+                !matches!(
+                    overlay.picker.kind,
+                    OverlayKind::History | OverlayKind::WorkspaceSearch | OverlayKind::Skills
+                ),
                 |this| {
 
                 this.child(
@@ -7480,6 +8284,48 @@ fn workspace_search_item(found: WorkspaceSearchMatch) -> OverlayItem {
         badge_tone: OverlayBadgeTone::Neutral,
         payload: OverlayPayload::WorkspaceSearch(found),
     }
+}
+
+fn skill_item(summary: SkillSummary) -> OverlayItem {
+    let badge = if summary.runnable {
+        format!("v{}", summary.version)
+    } else {
+        "invalid".to_owned()
+    };
+    let secondary = if summary.error_count > 0 {
+        format!(
+            "{} · {} validation errors",
+            summary.description, summary.error_count
+        )
+    } else if summary.warning_count > 0 {
+        format!(
+            "{} · {} warnings",
+            summary.description, summary.warning_count
+        )
+    } else {
+        format!("{} · {}", summary.trigger, summary.description)
+    };
+    OverlayItem {
+        id: summary.id.clone(),
+        primary: summary.name.clone(),
+        secondary,
+        badge,
+        badge_tone: if summary.runnable {
+            OverlayBadgeTone::Bash
+        } else {
+            OverlayBadgeTone::Neutral
+        },
+        payload: OverlayPayload::Skill(summary),
+    }
+}
+
+fn skill_query(draft: &str) -> String {
+    draft
+        .strip_prefix('/')
+        .unwrap_or(draft)
+        .trim_start_matches("skill ")
+        .trim()
+        .to_owned()
 }
 
 fn utf16_range_to_byte_range(value: &str, start: usize, end: usize) -> Option<ByteRange> {
