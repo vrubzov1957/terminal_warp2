@@ -21,6 +21,10 @@ const WRITE_QUEUE_CAPACITY: usize = 256;
 const CORE_QUEUE_CAPACITY: usize = 64;
 const EVENT_QUEUE_CAPACITY: usize = 32;
 const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(8);
+const SNAPSHOT_PUBLISH_NORMAL: Duration = Duration::from_millis(16);
+const SNAPSHOT_PUBLISH_MEDIUM: Duration = Duration::from_millis(50);
+const SNAPSHOT_PUBLISH_LARGE: Duration = Duration::from_millis(125);
+const SNAPSHOT_PUBLISH_HUGE: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Debug)]
 pub enum SessionEvent {
@@ -161,6 +165,20 @@ impl SessionHandle {
                     io::ErrorKind::WouldBlock,
                     "command queue is busy; retry after pending terminal work is processed",
                 ),
+                flume::TrySendError::Disconnected(_) => {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "projection worker closed")
+                }
+            })
+    }
+
+    pub fn queue_empty_prompt(&self, source: CommandSource) -> io::Result<()> {
+        self.inner
+            .core_tx
+            .try_send(CoreCommand::EmptyPrompt { source })
+            .map_err(|error| match error {
+                flume::TrySendError::Full(_) => {
+                    io::Error::new(io::ErrorKind::WouldBlock, "command queue is busy")
+                }
                 flume::TrySendError::Disconnected(_) => {
                     io::Error::new(io::ErrorKind::BrokenPipe, "projection worker closed")
                 }
@@ -430,6 +448,9 @@ enum CoreCommand {
         command: PreparedCommand,
         ack: flume::Sender<SubmitAcknowledgement>,
     },
+    EmptyPrompt {
+        source: CommandSource,
+    },
     InterruptRequested,
     ClearVisualHistory,
     RemoveBlock(BlockId),
@@ -559,6 +580,7 @@ fn spawn_projection_worker(
                 let mut snapshot_dirty = false;
                 let mut pending_unconfirmed: Option<(BlockId, Instant)> = None;
                 publish_latest(&snapshot_tx, &snapshot_drain, engine.snapshot());
+                let mut last_snapshot_publish = Instant::now();
 
                 loop {
                     let message = flume::Selector::new()
@@ -576,6 +598,7 @@ fn spawn_projection_worker(
                             snapshot_dirty = true;
                             if engine.take_critical_dirty() {
                                 publish_latest(&snapshot_tx, &snapshot_drain, engine.snapshot());
+                                last_snapshot_publish = Instant::now();
                                 snapshot_dirty = false;
                             }
                         }
@@ -601,8 +624,18 @@ fn spawn_projection_worker(
                                 snapshot_dirty |= changed;
                             }
                             if snapshot_dirty {
-                                publish_latest(&snapshot_tx, &snapshot_drain, engine.snapshot());
-                                snapshot_dirty = false;
+                                let retained_lines = engine.retained_output_lines();
+                                let publish_interval = match retained_lines {
+                                    0..=200 => SNAPSHOT_PUBLISH_NORMAL,
+                                    201..=500 => SNAPSHOT_PUBLISH_MEDIUM,
+                                    501..=5_000 => SNAPSHOT_PUBLISH_LARGE,
+                                    _ => SNAPSHOT_PUBLISH_HUGE,
+                                };
+                                if last_snapshot_publish.elapsed() >= publish_interval {
+                                    publish_latest(&snapshot_tx, &snapshot_drain, engine.snapshot());
+                                    last_snapshot_publish = Instant::now();
+                                    snapshot_dirty = false;
+                                }
                             }
                         }
                         WorkerMessage::SnapshotTick(Err(_)) => break,
@@ -649,6 +682,18 @@ fn spawn_projection_worker(
                                 }
                             }
                             tracing::debug!(%block_id, "queued command for PTY");
+                            publish_latest(&snapshot_tx, &snapshot_drain, engine.snapshot());
+                            snapshot_dirty = false;
+                        }
+                        WorkerMessage::Command(Ok(CoreCommand::EmptyPrompt { source })) => {
+                            engine.record_empty_prompt(source);
+                            pending_unconfirmed = None;
+                            if writer_tx.try_send(vec![b'\r']).is_err() {
+                                let _ = event_tx.try_send(SessionEvent::Warning(
+                                    "Empty prompt could not be written because the PTY queue is busy"
+                                        .to_owned(),
+                                ));
+                            }
                             publish_latest(&snapshot_tx, &snapshot_drain, engine.snapshot());
                             snapshot_dirty = false;
                         }

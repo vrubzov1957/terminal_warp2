@@ -1,9 +1,9 @@
 use crate::{TranscriptBuffer, TranscriptLimits};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use nexus_domain::{
-    BlockId, BlockRecord, BlockStatus, IntegrationTrust, InteractionMode, PaneId, PaneKind,
-    PreparedCommand, ProjectionSnapshot, RemoteCwdConfidence, RemoteInteractionMode, SessionId,
-    SessionStatus,
+    BlockId, BlockRecord, BlockStatus, CommandSource, IntegrationTrust, InteractionMode, PaneId,
+    PaneKind, PreparedCommand, ProjectionSnapshot, RemoteCwdConfidence, RemoteInteractionMode,
+    SessionId, SessionStatus,
 };
 use percent_encoding::percent_decode_str;
 use std::{collections::BTreeSet, path::PathBuf};
@@ -13,6 +13,8 @@ use vte::{Params, Parser, Perform};
 const DEFAULT_OSC_LIMIT: usize = 32 * 1024;
 const MAX_DIAGNOSTICS: usize = 100;
 const MAX_CATALOG_ITEMS: usize = 10_000;
+const MAX_SNAPSHOT_OUTPUT_LINES: usize = 8_000;
+const MAX_SNAPSHOT_LINES_PER_BLOCK: usize = 256;
 
 #[derive(Clone, Debug)]
 pub enum ProjectionEvent {
@@ -158,6 +160,27 @@ impl ProjectionEngine {
         id
     }
 
+    pub fn record_empty_prompt(&mut self, source: CommandSource) -> BlockId {
+        self.performer.flush_active_output();
+        let mut block = BlockRecord::submitted(
+            self.performer.session_id,
+            self.performer.snapshot.pane_id,
+            String::new(),
+            source,
+            self.performer.snapshot.cwd.clone(),
+            self.performer.snapshot.visual_epoch,
+        );
+        block.mark_running(false);
+        block.complete(Some(0), self.performer.snapshot.cwd.clone());
+        let id = block.id;
+        self.performer.snapshot.blocks.push(block);
+        self.performer.snapshot.active_block = None;
+        self.performer.protocol_state = ProtocolState::AwaitingPrompt;
+        self.performer.snapshot.interaction_mode = InteractionMode::NativePrompt;
+        self.performer.bump_generation(true);
+        id
+    }
+
     pub fn fail_submission(&mut self, block_id: BlockId, reason: impl Into<String>) {
         if let Some(block) = self
             .performer
@@ -262,9 +285,30 @@ impl ProjectionEngine {
     }
 
     #[must_use]
+    pub fn retained_output_lines(&self) -> usize {
+        let active = self.performer.snapshot.active_block;
+        self.performer
+            .snapshot
+            .blocks
+            .iter()
+            .filter(|block| Some(block.id) != active)
+            .map(|block| block.output.len())
+            .sum::<usize>()
+            .saturating_add(if active.is_some() {
+                self.performer.active_transcript.line_count()
+            } else {
+                0
+            })
+            .saturating_add(self.performer.startup_transcript.line_count())
+    }
+
+    #[must_use]
     pub fn snapshot(&mut self) -> ProjectionSnapshot {
-        self.performer.flush_active_output();
-        self.performer.snapshot.clone()
+        self.performer
+            .flush_snapshot_output(MAX_SNAPSHOT_LINES_PER_BLOCK);
+        self.performer
+            .snapshot
+            .bounded_clone(MAX_SNAPSHOT_OUTPUT_LINES, MAX_SNAPSHOT_LINES_PER_BLOCK)
     }
 
     pub fn take_replies(&mut self) -> Vec<Vec<u8>> {
@@ -365,6 +409,20 @@ impl SemanticPerformer {
             block.plain_output_cache = None;
         }
         self.snapshot.startup_lines = self.startup_transcript.styled_lines();
+    }
+
+    fn flush_snapshot_output(&mut self, max_lines_per_block: usize) {
+        let output = self
+            .active_transcript
+            .styled_tail_lines(max_lines_per_block);
+        let truncated = self.active_transcript.truncated_before()
+            || self.active_transcript.line_count() > max_lines_per_block;
+        if let Some(block) = self.current_block_mut() {
+            block.output = output;
+            block.flags.output_truncated_before = truncated;
+            block.plain_output_cache = None;
+        }
+        self.snapshot.startup_lines = self.startup_transcript.styled_tail_lines(256);
     }
 
     fn handle_osc(&mut self, params: &[&[u8]]) {
@@ -976,7 +1034,11 @@ mod tests {
         engine.advance(&marker);
         engine.advance(&osc("133;B"));
         let snapshot = engine.snapshot();
-        assert!(!snapshot.shell_integration_detected());
+        assert!(snapshot.shell_integration_detected());
+        assert_eq!(
+            snapshot.shell_integration.trust,
+            IntegrationTrust::ThirdPartyOsc133
+        );
         assert_eq!(
             snapshot.interaction_mode,
             InteractionMode::ClassicTerminalFallback
@@ -1140,6 +1202,38 @@ mod tests {
             Some(Path::new("/Users/dev/project"))
         );
         assert!(!snapshot.cwd_is_remote);
+    }
+
+    #[test]
+    fn published_snapshot_bounds_large_block_output_tail() {
+        let mut engine = ProjectionEngine::new(
+            SessionId::new(),
+            PaneId::new(),
+            10_000,
+            DEFAULT_OSC_LIMIT,
+            true,
+        );
+        engine.submit_command(&command("generate output"));
+        for index in 0..1_000 {
+            engine.advance(format!("line {index}\r\n").as_bytes());
+        }
+        let snapshot = engine.snapshot();
+        assert!(engine.retained_output_lines() >= 1_000);
+        assert_eq!(snapshot.blocks.len(), 1);
+        assert!(snapshot.blocks[0].output.len() <= MAX_SNAPSHOT_LINES_PER_BLOCK);
+        assert!(snapshot.blocks[0].flags.output_truncated_before);
+    }
+
+    #[test]
+    fn empty_prompt_creates_completed_zero_exit_block() {
+        let mut engine = engine();
+        let id = engine.record_empty_prompt(CommandSource::Typed);
+        let snapshot = engine.snapshot();
+        assert_eq!(snapshot.blocks.len(), 1);
+        assert_eq!(snapshot.blocks[0].id, id);
+        assert!(snapshot.blocks[0].command.is_empty());
+        assert_eq!(snapshot.blocks[0].exit_code, Some(0));
+        assert_eq!(snapshot.interaction_mode, InteractionMode::NativePrompt);
     }
 
     #[test]

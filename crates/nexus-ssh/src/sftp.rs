@@ -109,6 +109,39 @@ impl SftpClient {
         Ok(client)
     }
 
+    pub fn read_small_file(
+        &mut self,
+        path: &RemotePath,
+        max_bytes: usize,
+    ) -> anyhow::Result<Vec<u8>> {
+        let max_bytes = max_bytes.clamp(1, 4 * 1024 * 1024);
+        let handle = self.open_file(path, SSH_FXF_READ)?;
+        let result: anyhow::Result<Vec<u8>> = (|| {
+            let mut output = Vec::new();
+            let mut offset = 0_u64;
+            loop {
+                let remaining = max_bytes.saturating_sub(output.len());
+                if remaining == 0 {
+                    anyhow::bail!("remote file exceeds the bounded read limit")
+                }
+                match self.read_at(&handle, offset, remaining.min(64 * 1024))? {
+                    Some(bytes) if !bytes.is_empty() => {
+                        offset = offset.saturating_add(bytes.len() as u64);
+                        output.extend_from_slice(&bytes);
+                    }
+                    _ => break,
+                }
+            }
+            Ok(output)
+        })();
+        let close_result = self.close_handle(&handle);
+        match (result, close_result) {
+            (Ok(output), Ok(())) => Ok(output),
+            (Err(error), _) => Err(error),
+            (Ok(_), Err(error)) => Err(error),
+        }
+    }
+
     pub fn list_directory(&mut self, path: &RemotePath) -> anyhow::Result<Vec<RemoteEntry>> {
         let request_id = self.request_id();
         let mut payload = vec![SSH_FXP_OPENDIR];

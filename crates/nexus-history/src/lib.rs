@@ -96,6 +96,7 @@ pub struct HistorySearchRequest {
     pub cwd: Option<PathBuf>,
     pub git_root: Option<PathBuf>,
     pub project_workspace_id: Option<String>,
+    pub session_template_id: Option<String>,
     pub session_id: Option<SessionId>,
     pub tab_lineage_id: Option<TabLineageId>,
     pub failures_only: bool,
@@ -111,6 +112,7 @@ impl Default for HistorySearchRequest {
             cwd: None,
             git_root: None,
             project_workspace_id: None,
+            session_template_id: None,
             session_id: None,
             tab_lineage_id: None,
             failures_only: false,
@@ -968,6 +970,7 @@ fn search_sqlite(
         .as_ref()
         .map(|value| value.to_string_lossy().into_owned());
     let project_workspace_id = request.project_workspace_id.clone();
+    let session_template_id = request.session_template_id.clone();
     let session_id = request.session_id.map(|value| value.to_string());
     let tab_lineage_id = request.tab_lineage_id.map(|value| value.to_string());
     let failures_only = i64::from(request.failures_only);
@@ -985,17 +988,19 @@ fn search_sqlite(
              WHERE (?1 IS NULL OR cwd = ?1)
                AND (?2 IS NULL OR git_root = ?2)
                AND (?3 IS NULL OR project_workspace_id = ?3)
-               AND (?4 IS NULL OR session_id = ?4)
-               AND (?5 IS NULL OR tab_lineage_id = ?5)
-               AND (?6 = 0 OR (exit_code IS NOT NULL AND exit_code != 0))
-               AND (?7 = 0 OR source = 'typed')
-             ORDER BY last_seen_at_ms DESC LIMIT ?8",
+               AND (?4 IS NULL OR session_template_id = ?4)
+               AND (?5 IS NULL OR session_id = ?5)
+               AND (?6 IS NULL OR tab_lineage_id = ?6)
+               AND (?7 = 0 OR (exit_code IS NOT NULL AND exit_code != 0))
+               AND (?8 = 0 OR source = 'typed')
+             ORDER BY last_seen_at_ms DESC LIMIT ?9",
         )?;
         let rows = statement.query_map(
             params![
                 cwd,
                 git_root,
                 project_workspace_id,
+                session_template_id,
                 session_id,
                 tab_lineage_id,
                 failures_only,
@@ -1020,11 +1025,12 @@ fn search_sqlite(
                AND (?2 IS NULL OR h.cwd = ?2)
                AND (?3 IS NULL OR h.git_root = ?3)
                AND (?4 IS NULL OR h.project_workspace_id = ?4)
-               AND (?5 IS NULL OR h.session_id = ?5)
-               AND (?6 IS NULL OR h.tab_lineage_id = ?6)
-               AND (?7 = 0 OR (h.exit_code IS NOT NULL AND h.exit_code != 0))
-               AND (?8 = 0 OR h.source = 'typed')
-             ORDER BY bm25(history_fts), h.last_seen_at_ms DESC LIMIT ?9",
+               AND (?5 IS NULL OR h.session_template_id = ?5)
+               AND (?6 IS NULL OR h.session_id = ?6)
+               AND (?7 IS NULL OR h.tab_lineage_id = ?7)
+               AND (?8 = 0 OR (h.exit_code IS NOT NULL AND h.exit_code != 0))
+               AND (?9 = 0 OR h.source = 'typed')
+             ORDER BY bm25(history_fts), h.last_seen_at_ms DESC LIMIT ?10",
         )?;
         let rows = statement.query_map(
             params![
@@ -1032,6 +1038,7 @@ fn search_sqlite(
                 cwd,
                 git_root,
                 project_workspace_id,
+                session_template_id,
                 session_id,
                 tab_lineage_id,
                 failures_only,
@@ -1264,6 +1271,12 @@ impl HotCache {
                         .as_ref()
                         .is_none_or(|workspace_id| {
                             entry.project_workspace_id.as_ref() == Some(workspace_id)
+                        })
+                    && request
+                        .session_template_id
+                        .as_ref()
+                        .is_none_or(|template_id| {
+                            entry.session_template_id.as_ref() == Some(template_id)
                         })
                     && request
                         .session_id
@@ -1564,6 +1577,43 @@ mod tests {
             entries[0].project_workspace_id.as_deref(),
             Some("workspace-a")
         );
+    }
+
+    #[test]
+    fn session_template_scope_separates_remote_host_history() {
+        let directory = tempdir().expect("tempdir");
+        let path = directory.path().join("history.sqlite3");
+        prepare_database(&path).expect("prepare");
+        let mut connection = open_writer(&path).expect("writer");
+        let cache = Arc::new(RwLock::new(HotCache::new(1_000, 1_000_000)));
+        let mut first = draft("apt update");
+        first.session_template_id = Some("ssh:host-a".to_owned());
+        let mut second = draft("dnf update");
+        second.session_template_id = Some("ssh:host-b".to_owned());
+        record_entry(
+            Some(&mut connection),
+            &HistoryConfig::default(),
+            &first,
+            &cache,
+        )
+        .expect("first record");
+        record_entry(
+            Some(&mut connection),
+            &HistoryConfig::default(),
+            &second,
+            &cache,
+        )
+        .expect("second record");
+        let entries = search_sqlite(
+            &connection,
+            &HistorySearchRequest {
+                session_template_id: Some("ssh:host-a".to_owned()),
+                ..HistorySearchRequest::default()
+            },
+        )
+        .expect("host-scoped search");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].command, "apt update");
     }
 
     #[test]

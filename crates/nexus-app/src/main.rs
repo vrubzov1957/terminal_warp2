@@ -56,6 +56,12 @@ fn open_main_window(cx: &mut App) -> anyhow::Result<()> {
         },
         move |window, cx| {
             let workspace = cx.new(|cx| WorkspaceView::new(window, cx));
+            let weak_workspace = workspace.downgrade();
+            window.on_window_should_close(cx, move |_window, cx| {
+                weak_workspace
+                    .update(cx, |workspace, cx| workspace.should_close_window(cx))
+                    .unwrap_or(true)
+            });
             cx.new(|cx| Root::new(workspace, window, cx))
         },
     )?;

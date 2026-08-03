@@ -1,16 +1,16 @@
 use crate::{
     actions::*,
-    semantic_output::{IpSemanticColorReader, ipv4_ranges, ipv4_segments},
+    semantic_output::{IpSemanticColorReader, ipv4_ranges},
     services::AppServices,
     theme::{Palette, domain_color, terminal_palette},
 };
 use alacritty_terminal::term::TermMode;
 use gpui::{
     AnyElement, ClipboardItem, Context, Edges, Entity, EntityInputHandler, ExternalPaths,
-    FocusHandle, IntoElement, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, Render, ScrollHandle, ScrollWheelEvent, SharedString, Task,
-    TextRun, Timer, UniformListScrollHandle, Window, div, font, point, prelude::*, px,
-    uniform_list,
+    FocusHandle, FontWeight, IntoElement, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle, ScrollWheelEvent,
+    SharedString, Task, TextRun, Timer, UniformListScrollHandle, Window, div, font, point,
+    prelude::*, px, uniform_list,
 };
 use gpui_component::scroll::{ScrollableElement, ScrollbarHandle};
 use gpui_component::spinner::Spinner;
@@ -55,13 +55,15 @@ use nexus_project_workspace::{
     StartupFailurePolicy, WorkspacePaneContext, WorkspaceSessionPlan, WorkspaceStartupStep,
 };
 use nexus_session::{
-    SessionCommand, SessionEvent, SessionHandle, SessionIo, SessionManager, ShellProfile,
+    ResizeHandle, SessionCommand, SessionEvent, SessionHandle, SessionIo, SessionManager,
+    ShellProfile,
 };
 use nexus_skills::{
     FileAccessKind, MiniAppRunResult, MiniAppRuntimeEvent, PackageKind, PermissionPrompt,
     PermissionRequestKind, PreparedSkillAction, SkillArgumentType, SkillCommandNotice,
     SkillCommandOutcome, SkillNoticeLevel, SkillSummary, parse_skill_cli,
 };
+use nexus_ssh::{RemotePath, SshHostId};
 use nexus_workspace_search::{
     SearchCompletionState as WorkspaceSearchCompletionState, WorkspaceSearchMatch,
     WorkspaceSearchMode, WorkspaceSearchRequest,
@@ -205,6 +207,32 @@ impl GitReviewLayout {
         match self {
             Self::Unified => "Unified",
             Self::Split => "Split",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum BlockSyntaxMode {
+    #[default]
+    Text,
+    Bash,
+    Python,
+}
+
+impl BlockSyntaxMode {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Bash => "bash",
+            Self::Python => "python",
+        }
+    }
+
+    const fn next(self) -> Self {
+        match self {
+            Self::Text => Self::Bash,
+            Self::Bash => Self::Python,
+            Self::Python => Self::Text,
         }
     }
 }
@@ -375,7 +403,8 @@ impl SessionBootstrapPhase {
         match self {
             Self::Dormant => "Archived session",
             Self::Spawning | Self::Attaching => "Connecting to terminal",
-            Self::WaitingForPrompt | Self::ClassicFallbackReady => "Warming up terminal",
+            Self::WaitingForPrompt => "Waiting for prompt",
+            Self::ClassicFallbackReady => "Warming up terminal",
             Self::Ready => "Ready",
             Self::Failed => "Session failed",
         }
@@ -425,6 +454,8 @@ pub struct PaneView {
     session_start_cwd: PathBuf,
     session: Option<SessionHandle>,
     terminal: Option<Entity<TerminalView>>,
+    pty_resize: Option<ResizeHandle>,
+    last_pty_dimensions: Option<TerminalDimensions>,
     composer: Entity<InputState>,
     composer_enhanced: bool,
     composer_focused: bool,
@@ -438,6 +469,7 @@ pub struct PaneView {
     /// Completed blocks are selectable by default. IDs in this set opt back into
     /// the richer styled renderer when exact ANSI colors are preferred.
     styled_blocks: HashSet<BlockId>,
+    block_syntax_modes: HashMap<BlockId, BlockSyntaxMode>,
     history_recorded: HashSet<BlockId>,
     history_completed: HashSet<BlockId>,
     block_search_queries: HashMap<BlockId, String>,
@@ -537,6 +569,25 @@ impl PaneView {
     ) -> Self {
         Self::new_with_command(
             window, cx, config, services, None, None, None, None, None, true,
+        )
+    }
+
+    pub fn new_local_at_cwd(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        config: AppConfig,
+        services: Arc<AppServices>,
+        cwd: PathBuf,
+    ) -> Self {
+        let command = ShellProfile::local_workspace(
+            &config.shell,
+            cwd,
+            std::iter::empty::<(std::ffi::OsString, std::ffi::OsString)>(),
+            std::iter::empty::<std::ffi::OsString>(),
+        )
+        .ok();
+        Self::new_with_command(
+            window, cx, config, services, command, None, None, None, None, true,
         )
     }
 
@@ -762,6 +813,8 @@ impl PaneView {
             services,
             session: None,
             terminal: None,
+            pty_resize: None,
+            last_pty_dimensions: None,
             composer: composer.clone(),
             composer_enhanced: false,
             composer_focused: true,
@@ -773,6 +826,7 @@ impl PaneView {
             collapsed: HashSet::new(),
             hidden_blocks: HashSet::new(),
             styled_blocks: HashSet::new(),
+            block_syntax_modes: HashMap::new(),
             history_recorded: archived_block_ids.clone(),
             history_completed: archived_block_ids,
             block_search_queries: HashMap::new(),
@@ -1154,6 +1208,46 @@ impl PaneView {
         );
     }
 
+    fn sync_pty_dimensions(&mut self, window: &Window) {
+        let Some(resize) = self.pty_resize.as_ref() else {
+            return;
+        };
+        let viewport = window.viewport_size();
+        let horizontal_chrome = px(self.overlay_right_inset + 28.0);
+        let vertical_chrome = px(
+            if matches!(self.effective_mode(), InteractionMode::NativePrompt) {
+                146.0
+            } else {
+                58.0
+            },
+        );
+        let usable_width = if viewport.width > horizontal_chrome {
+            viewport.width - horizontal_chrome
+        } else {
+            px(160.0)
+        };
+        let usable_height = if viewport.height > vertical_chrome {
+            viewport.height - vertical_chrome
+        } else {
+            px(80.0)
+        };
+        let cell_width = px((self.config.terminal.font_size * 0.61).max(5.0));
+        let cell_height =
+            px((self.config.terminal.font_size * self.config.terminal.line_height).max(8.0));
+        let dimensions = TerminalDimensions {
+            cols: ((usable_width / cell_width).floor() as usize).clamp(20, u16::MAX as usize)
+                as u16,
+            rows: ((usable_height / cell_height).floor() as usize).clamp(4, u16::MAX as usize)
+                as u16,
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+        if self.last_pty_dimensions != Some(dimensions) {
+            resize.resize(dimensions);
+            self.last_pty_dimensions = Some(dimensions);
+        }
+    }
+
     fn attach_session_io(&mut self, io: SessionIo, window: &mut Window, cx: &mut Context<Self>) {
         let SessionIo {
             session_id,
@@ -1170,7 +1264,13 @@ impl PaneView {
         self.controller = ErgonomicsController::new(session_id);
         self.snapshot = ProjectionSnapshot::empty(pane_id);
         self.snapshot.interaction_mode = InteractionMode::NativePrompt;
+        if !self.restored_blocks.is_empty() {
+            self.snapshot.blocks = self.restored_blocks.clone();
+            self.snapshot.cwd = Some(self.session_start_cwd.clone());
+        }
         self.session = Some(handle.clone());
+        self.pty_resize = Some(resize.clone());
+        self.last_pty_dimensions = None;
         let attached_at = Instant::now();
         let ui_elapsed = self.session_bootstrap_started_at.elapsed();
         self.session_bootstrap_phase = SessionBootstrapPhase::Attaching;
@@ -1208,6 +1308,7 @@ impl PaneView {
             colors: terminal_palette(),
         };
         let interrupt_session = handle.clone();
+        let terminal_resize = resize.clone();
         let terminal = cx.new(|cx| {
             TerminalView::new(
                 writer,
@@ -1216,7 +1317,7 @@ impl PaneView {
                 cx,
             )
             .with_resize_callback(move |cols, rows| {
-                resize.resize(TerminalDimensions {
+                terminal_resize.resize(TerminalDimensions {
                     cols: cols.min(u16::MAX as usize) as u16,
                     rows: rows.min(u16::MAX as usize) as u16,
                     pixel_width: 0,
@@ -1755,6 +1856,16 @@ impl PaneView {
         cx: &mut Context<Self>,
     ) {
         self.restored_blocks = snapshot.blocks.clone();
+        if self.snapshot.blocks.is_empty() {
+            self.snapshot.blocks = snapshot.blocks.clone();
+            self.snapshot.startup_lines = snapshot.startup_lines.clone();
+            self.snapshot.cwd = snapshot
+                .cwd
+                .clone()
+                .or_else(|| Some(self.session_start_cwd.clone()));
+            self.snapshot.cwd_is_remote = snapshot.cwd_is_remote;
+            self.snapshot.shell_integration = snapshot.shell_integration.clone();
+        }
         self.history_recorded
             .extend(self.restored_blocks.iter().map(|block| block.id));
         self.history_completed
@@ -1861,6 +1972,16 @@ impl PaneView {
             .cwd
             .as_deref()
             .unwrap_or(self.session_start_cwd.as_path())
+    }
+
+    fn history_session_template_id(&self) -> Option<String> {
+        match &self.snapshot.pane_kind {
+            PaneKind::Ssh { host_id, .. } => Some(format!("ssh:{host_id}")),
+            PaneKind::LocalShell => self
+                .workspace_context
+                .as_ref()
+                .map(|context| context.session_template_id.clone()),
+        }
     }
 
     #[must_use]
@@ -2305,6 +2426,21 @@ impl PaneView {
         cx: &mut Context<Self>,
     ) {
         if command.trim().is_empty() {
+            if !matches!(self.session_bootstrap_phase, SessionBootstrapPhase::Ready) {
+                return;
+            }
+            if let Some(session) = &self.session {
+                match session.queue_empty_prompt(source) {
+                    Ok(()) => {
+                        state.update(cx, |input, cx| set_input_value(input, "", window, cx));
+                        self.reset_prompt_history_navigation();
+                        self.status_message = None;
+                        self.pending_scroll_to_tail = true;
+                    }
+                    Err(error) => self.status_message = Some(error.to_string()),
+                }
+                cx.notify();
+            }
             return;
         }
         if !matches!(self.session_bootstrap_phase, SessionBootstrapPhase::Ready) {
@@ -2477,6 +2613,67 @@ impl PaneView {
     }
 
     fn prefetch_shell_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(session_template_id) = self.history_session_template_id()
+            && let PaneKind::Ssh { host_id, .. } = &self.snapshot.pane_kind
+        {
+            let receiver = self.services.history.search(HistorySearchRequest {
+                request_generation: 0,
+                query: String::new(),
+                cwd: None,
+                git_root: None,
+                project_workspace_id: None,
+                session_template_id: Some(session_template_id),
+                session_id: None,
+                tab_lineage_id: None,
+                failures_only: false,
+                user_commands_only: true,
+                limit: 500,
+            });
+            let remote_receivers = uuid::Uuid::parse_str(host_id)
+                .ok()
+                .map(SshHostId)
+                .map(|host_id| {
+                    [".bash_history", ".zsh_history"]
+                        .into_iter()
+                        .filter_map(|path| {
+                            self.services
+                                .ssh
+                                .read_small_file(host_id, RemotePath::new(path).ok()?, 1024 * 1024)
+                                .ok()
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let task = cx.spawn_in(window, async move |this, cx| {
+                let mut commands = Vec::new();
+                if let Ok(Ok(result)) = receiver.recv_async().await {
+                    commands.extend(
+                        result
+                            .entries
+                            .into_iter()
+                            .map(|entry| history_draft_command(&entry.command)),
+                    );
+                }
+                for receiver in remote_receivers {
+                    if let Ok(Ok(bytes)) = receiver.recv_async().await {
+                        commands.extend(parse_remote_shell_history(&bytes));
+                    }
+                }
+                let _ = this.update_in(cx, |this, _, cx| {
+                    let mut seen = HashSet::new();
+                    this.external_prompt_history = commands
+                        .into_iter()
+                        .filter(|command| !command.is_empty())
+                        .filter(|command| seen.insert(command.clone()))
+                        .take(500)
+                        .collect();
+                    cx.notify();
+                });
+            });
+            self._tasks.push(task);
+            return;
+        }
+
         let Ok(receiver) = self.services.shell_history.search(ShellHistoryRequest {
             generation: 0,
             query: String::new(),
@@ -2871,10 +3068,7 @@ impl PaneView {
                         .workspace_context
                         .as_ref()
                         .map(|context| context.workspace_id.to_string()),
-                    session_template_id: self
-                        .workspace_context
-                        .as_ref()
-                        .map(|context| context.session_template_id.clone()),
+                    session_template_id: self.history_session_template_id(),
                     workspace_generation: self
                         .workspace_context
                         .as_ref()
@@ -4348,6 +4542,12 @@ impl PaneView {
             trigger,
             deadline: Instant::now() + Duration::from_millis(250),
             remote_context: self.snapshot.cwd_is_remote,
+            remote_platform: self
+                .snapshot
+                .shell_integration
+                .remote_platform
+                .clone()
+                .map(Arc::from),
             cancellation,
         };
         match self.services.completion.request(request) {
@@ -4425,6 +4625,7 @@ impl PaneView {
                 .workspace_context
                 .as_ref()
                 .map(|context| context.workspace_id.to_string()),
+            session_template_id: self.history_session_template_id(),
             session_id: None,
             tab_lineage_id: None,
             failures_only: false,
@@ -4432,10 +4633,12 @@ impl PaneView {
             limit: 420,
         };
         let native_receiver = self.services.history.search(request);
-        let shell_receiver = self.services.shell_history.search(ShellHistoryRequest {
-            generation,
-            query,
-            limit: 80,
+        let shell_receiver = (!self.snapshot.cwd_is_remote).then(|| {
+            self.services.shell_history.search(ShellHistoryRequest {
+                generation,
+                query,
+                limit: 80,
+            })
         });
         let task = cx.spawn_in(window, async move |this, cx| {
             if let Ok(result) = native_receiver.recv_async().await {
@@ -4462,7 +4665,7 @@ impl PaneView {
             }
 
             match shell_receiver {
-                Ok(receiver) => {
+                Some(Ok(receiver)) => {
                     if let Ok(result) = receiver.recv_async().await {
                         let _ = this.update_in(cx, |this, _, cx| {
                             if let Some(overlay) = this.overlay.as_mut()
@@ -4489,7 +4692,7 @@ impl PaneView {
                         });
                     }
                 }
-                Err(error) => {
+                Some(Err(error)) => {
                     let _ = this.update_in(cx, |this, _, cx| {
                         if let Some(overlay) = this.overlay.as_mut()
                             && overlay.picker.kind == OverlayKind::History
@@ -4498,6 +4701,17 @@ impl PaneView {
                             overlay.picker.loading = false;
                         }
                         this.status_message = Some(error.to_string());
+                        cx.notify();
+                    });
+                }
+                None => {
+                    let _ = this.update_in(cx, |this, _, cx| {
+                        if let Some(overlay) = this.overlay.as_mut()
+                            && overlay.picker.kind == OverlayKind::History
+                            && overlay.request_generation == generation
+                        {
+                            overlay.picker.loading = false;
+                        }
                         cx.notify();
                     });
                 }
@@ -4810,7 +5024,8 @@ impl PaneView {
                     .blocks
                     .iter()
                     .rev()
-                    .map(|block| history_draft_command(&block.command)),
+                    .map(|block| history_draft_command(&block.command))
+                    .chain(self.external_prompt_history.iter().cloned()),
                 &prefix,
             );
             // Up/Down is intentionally strict to this live session. Wider
@@ -5267,7 +5482,7 @@ impl PaneView {
         let blocks = self.selectable_timeline_blocks();
         let omitted = blocks
             .len()
-            .saturating_sub(self.config.blocks.max_materialized_blocks);
+            .saturating_sub(self.effective_materialized_block_limit());
         blocks[omitted..].to_vec()
     }
 
@@ -5286,7 +5501,7 @@ impl PaneView {
 
     fn timeline_block_child_start_index(&self) -> usize {
         let omitted_notice = usize::from(
-            self.selectable_timeline_blocks().len() > self.config.blocks.max_materialized_blocks,
+            self.selectable_timeline_blocks().len() > self.effective_materialized_block_limit(),
         );
         let startup_card = usize::from(self.should_render_startup_lines());
         let restored_marker = usize::from(self.restored_context.is_some());
@@ -5326,7 +5541,7 @@ impl PaneView {
         let visible_start = block
             .output
             .len()
-            .saturating_sub(self.config.blocks.max_materialized_lines_per_block);
+            .saturating_sub(self.effective_materialized_line_limit(&block));
         let visible_lines = transcript_block
             .lines
             .iter()
@@ -5615,21 +5830,24 @@ impl PaneView {
     }
 
     fn render_timeline(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut blocks = self
+        if self.pending_scroll_to_tail {
+            self.timeline_scroll.scroll_to_bottom();
+            self.pending_scroll_to_tail = false;
+        }
+        let visible_indices = self
             .snapshot
             .blocks
             .iter()
-            .filter(|block| {
+            .enumerate()
+            .filter(|(_, block)| {
                 !self.hidden_blocks.contains(&block.id) && !block.flags.removed_from_timeline
             })
-            .cloned()
+            .map(|(index, _)| index)
             .collect::<Vec<_>>();
-        let omitted_blocks = blocks
+        let omitted_blocks = visible_indices
             .len()
-            .saturating_sub(self.config.blocks.max_materialized_blocks);
-        if omitted_blocks > 0 {
-            blocks.drain(..omitted_blocks);
-        }
+            .saturating_sub(self.effective_materialized_block_limit());
+        let visible_indices = &visible_indices[omitted_blocks..];
         let startup_lines = if self.should_render_startup_lines() {
             self.snapshot.startup_lines.clone()
         } else {
@@ -5644,44 +5862,40 @@ impl PaneView {
             .to_owned()
             .into();
         let cwd = self.effective_cwd().display().to_string();
-        let transcript = self.timeline_transcript();
-        let selection_range =
-            timeline_selection_range_for(&transcript.text, self.timeline_selection);
-        let selected_block_ids = selection_range
-            .as_ref()
-            .map_or_else(HashSet::new, |selection| {
-                selected_timeline_block_ids_for(&transcript, selection)
-            });
+        // Building a selectable transcript is O(total retained output). Keep it completely
+        // off the normal render/input path and materialize it only while a text selection exists.
+        let transcript = self
+            .timeline_selection
+            .is_some()
+            .then(|| self.timeline_transcript());
+        let selection_range = transcript.as_ref().and_then(|transcript| {
+            timeline_selection_range_for(&transcript.text, self.timeline_selection)
+        });
+        let selected_block_ids = match (transcript.as_ref(), selection_range.as_ref()) {
+            (Some(transcript), Some(selection)) => {
+                selected_timeline_block_ids_for(transcript, selection)
+            }
+            _ => HashSet::new(),
+        };
         let foreground_input_active = self.foreground_input_active();
         let warp_running = self.warp_running_layout_active();
         let pane_context = if foreground_input_active {
-            // Foreground PTY input intentionally excludes NexusPane selection bindings.
-            // Otherwise Ctrl+A/C are claimed by transcript actions before the running
-            // process can receive them.
             "NexusForegroundProcess NexusBusyPrompt"
         } else if selection_range.is_some() {
-            // GPUI contexts may contain multiple identifiers. Preserve the ordinary
-            // pane scope while adding a selection-specific identifier so both global
-            // pane actions and transcript copy bindings remain active.
             "NexusPane NexusTimelineSelection"
         } else {
             "NexusPane"
         };
-        if self.pending_scroll_to_tail {
-            // The timeline is visually bottom-anchored. Ask the scroll owner for its
-            // actual bottom instead of guessing a child index from a previous frame.
-            self.timeline_scroll.scroll_to_bottom();
-            self.pending_scroll_to_tail = false;
-        }
-        let rendered_blocks: Vec<AnyElement> = blocks
+        let rendered_blocks: Vec<AnyElement> = visible_indices
             .iter()
             .enumerate()
-            .map(|(index, block)| {
+            .map(|(render_index, snapshot_index)| {
+                let block = &self.snapshot.blocks[*snapshot_index];
                 self.render_block(
-                    index,
+                    render_index,
                     block,
                     selected_block_ids.contains(&block.id),
-                    &transcript,
+                    transcript.as_ref(),
                     selection_range.as_ref(),
                     window,
                     cx,
@@ -5896,17 +6110,51 @@ impl PaneView {
             })
     }
 
+    fn effective_materialized_block_limit(&self) -> usize {
+        self.config.blocks.max_materialized_blocks.clamp(10, 24)
+    }
+
+    fn effective_materialized_line_limit(&self, block: &BlockRecord) -> usize {
+        let configured = self.config.blocks.max_materialized_lines_per_block.max(1);
+        let adaptive = if self.composer_focused {
+            64
+        } else if block.is_running() {
+            96
+        } else if self.timeline_selection.is_some()
+            || self.active_search_block == Some(block.id)
+            || self.focused_block == Some(block.id)
+        {
+            192
+        } else {
+            128
+        };
+        configured.min(adaptive)
+    }
+
+    fn terminal_wrap_columns(&self) -> usize {
+        self.last_pty_dimensions
+            .map_or(112, |dimensions| {
+                usize::from(dimensions.cols).saturating_sub(4)
+            })
+            .clamp(32, 240)
+    }
+
     fn render_block(
-        &mut self,
+        &self,
         index: usize,
         block: &BlockRecord,
         range_selected: bool,
-        transcript: &TimelineTranscript,
+        transcript: Option<&TimelineTranscript>,
         selection_range: Option<&std::ops::Range<usize>>,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let id = block.id;
+        let syntax_mode = self
+            .block_syntax_modes
+            .get(&id)
+            .copied()
+            .unwrap_or_default();
         let collapsed = self.collapsed.contains(&id);
         let selectable = !block.is_running() && !self.styled_blocks.contains(&id);
         let command = block.command.clone();
@@ -5950,7 +6198,7 @@ impl PaneView {
             .unwrap_or_else(|| "~".to_owned());
         let output_len = block.output.len();
         let visible_start =
-            output_len.saturating_sub(self.config.blocks.max_materialized_lines_per_block);
+            output_len.saturating_sub(self.effective_materialized_line_limit(block));
         let search_query = self
             .block_search_queries
             .get(&id)
@@ -5964,7 +6212,7 @@ impl PaneView {
             .resolved_font_family()
             .to_owned()
             .into();
-        let transcript_block = transcript.block(id);
+        let transcript_block = transcript.and_then(|transcript| transcript.block(id));
         let warp_running_block = block.is_running()
             && self.warp_running_layout_active()
             && self.snapshot.active_block == Some(id);
@@ -6054,21 +6302,10 @@ impl PaneView {
                             }))
                             .child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(px(10.0))
                                     .text_color(Palette::muted())
                                     .child(format!("{cwd}  ·  {duration}  ·  {status_text}")),
-                            )
-                            .when(!selectable, |this| {
-                                this.child(
-                                    div()
-                                        .w_full()
-                                        .min_w_0()
-                                        .text_size(px(13.5))
-                                        .font_family(font_family.clone())
-                                        .text_color(Palette::success())
-                                        .child(command.clone()),
-                                )
-                            }),
+                            ),
                     )
                     .child(
                         div()
@@ -6077,6 +6314,41 @@ impl PaneView {
                             .flex_shrink_0()
                             .gap_2()
                             .child(div().size(px(6.0)).rounded_full().bg(status_color))
+                            .child(
+                                div()
+                                    .id(("block-syntax-mode", index))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .h(px(24.0))
+                                    .min_w(px(44.0))
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(Palette::border())
+                                    .px_2()
+                                    .cursor_pointer()
+                                    .text_size(px(9.0))
+                                    .text_color(if syntax_mode == BlockSyntaxMode::Text {
+                                        Palette::faint()
+                                    } else {
+                                        Palette::accent()
+                                    })
+                                    .child(syntax_mode.label())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let current = this
+                                            .block_syntax_modes
+                                            .get(&id)
+                                            .copied()
+                                            .unwrap_or_default();
+                                        let next = current.next();
+                                        if next == BlockSyntaxMode::Text {
+                                            this.block_syntax_modes.remove(&id);
+                                        } else {
+                                            this.block_syntax_modes.insert(id, next);
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
                             .child(
                                 div()
                                     .id(("block-menu-toggle", index))
@@ -6114,6 +6386,24 @@ impl PaneView {
                             ),
                     ),
             )
+            .when(!selectable, |this| {
+                this.child(
+                    div()
+                        .mx_4()
+                        .mb_2()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_wrap()
+                        .font_family(font_family.clone())
+                        .text_size(px(self.config.terminal.font_size))
+                        .line_height(px(
+                            self.config.terminal.font_size * self.config.terminal.line_height,
+                        ))
+                        .text_color(Palette::success())
+                        .child(command.clone()),
+                )
+            })
             .when(!block.diagnostics.is_empty(), |this| {
                 this.child(
                     div()
@@ -6142,22 +6432,21 @@ impl PaneView {
                         .child(Input::new(&self.block_search).appearance(false)),
                 )
             })
-            .when(!collapsed && selectable, |this| {
-                let visible_lines = transcript_block
-                    .into_iter()
-                    .flat_map(|block| {
-                        block
-                            .lines
-                            .iter()
-                            .take(block.command_line_count)
-                            .chain(
-                                block
-                                    .lines
-                                    .iter()
-                                    .skip(block.command_line_count + visible_start),
-                            )
-                    })
-                    .collect::<Vec<_>>();
+            .when(!collapsed && selectable && transcript_block.is_some(), |this| {
+                let mut visible_lines = Vec::new();
+                if let Some(transcript_block) = transcript_block {
+                    for line in transcript_block.lines.iter().take(transcript_block.command_line_count) {
+                        visible_lines.push((line, None));
+                    }
+                    for (output_index, line) in transcript_block
+                        .lines
+                        .iter()
+                        .skip(transcript_block.command_line_count + visible_start)
+                        .enumerate()
+                    {
+                        visible_lines.push((line, block.output.get(visible_start + output_index)));
+                    }
+                }
                 this.child(
                     div()
                         .flex()
@@ -6168,43 +6457,67 @@ impl PaneView {
                             this.child(
                                 div()
                                     .pb_1()
-                                    .text_size(px(10.5))
+                                    .text_size(px(10.0))
                                     .text_color(Palette::faint())
                                     .child(format!(
-                                        "{visible_start} older lines virtualized in this block"
+                                        "{visible_start} older lines retained but not materialized"
                                     )),
                             )
                         })
                         .children(visible_lines.into_iter().enumerate().map(
-                            |(line_index, line)| {
+                            |(line_index, (line, styled))| {
                                 self.render_interactive_transcript_line(
                                     ("transcript-line", index * 100_000 + line_index),
                                     block,
                                     line,
+                                    styled,
                                     selection_range,
                                     font_family.clone(),
                                     false,
+                                    !block.flags.output_truncated_before
+                                        && block.output.len() <= 64,
                                     cx,
                                 )
                             },
                         )),
                 )
             })
-            .when(!collapsed && !selectable, |this| {
+            .when(!collapsed && selectable && transcript_block.is_none(), |this| {
+                let semantic_enrichment = !block.flags.output_truncated_before
+                    && block.output.len() <= 64;
                 this.child(
                     div()
                         .flex()
                         .flex_col()
                         .px_4()
                         .pb_4()
+                        .children(block.command.split('\n').enumerate().map(|(line_index, line)| {
+                            div()
+                                .id(("command-line", index * 100_000 + line_index))
+                                .flex()
+                                .w_full()
+                                .min_w_0()
+                                .flex_wrap()
+                                .font_family(font_family.clone())
+                                .text_size(px(self.config.terminal.font_size))
+                                .line_height(px(
+                                    self.config.terminal.font_size * self.config.terminal.line_height,
+                                ))
+                                .text_color(Palette::success())
+                                .child(if line_index == 0 {
+                                    format!("$ {line}")
+                                } else {
+                                    format!("  {line}")
+                                })
+                        }))
                         .when(visible_start > 0, |this| {
                             this.child(
                                 div()
                                     .py_1()
-                                    .text_size(px(10.5))
+                                    .text_size(px(10.0))
                                     .text_color(Palette::faint())
                                     .child(format!(
-                                        "{visible_start} older lines virtualized in this block"
+                                        "{visible_start} older lines retained but not materialized"
                                     )),
                             )
                         })
@@ -6220,6 +6533,46 @@ impl PaneView {
                                         line,
                                         (!search_query.is_empty()).then_some(search_query.as_str()),
                                         font_family.clone(),
+                                        semantic_enrichment,
+                                        cx,
+                                    )
+                                }),
+                        ),
+                )
+            })
+            .when(!collapsed && !selectable, |this| {
+                let semantic_enrichment = !block.flags.output_truncated_before
+                    && block.output.len() <= 64;
+                this.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .px_4()
+                        .pb_4()
+                        .when(visible_start > 0, |this| {
+                            this.child(
+                                div()
+                                    .py_1()
+                                    .text_size(px(10.0))
+                                    .text_color(Palette::faint())
+                                    .child(format!(
+                                        "{visible_start} older lines retained but not materialized"
+                                    )),
+                            )
+                        })
+                        .children(
+                            block.output[visible_start..]
+                                .iter()
+                                .enumerate()
+                                .map(|(line_index, line)| {
+                                    self.render_interactive_output_line(
+                                        ("output-line", index * 100_000 + line_index),
+                                        block,
+                                        visible_start + line_index,
+                                        line,
+                                        (!search_query.is_empty()).then_some(search_query.as_str()),
+                                        font_family.clone(),
+                                        semantic_enrichment,
                                         cx,
                                     )
                                 }),
@@ -6231,7 +6584,7 @@ impl PaneView {
                                 this.child(
                                     div()
                                         .mt_2()
-                                        .text_size(px(10.5))
+                                        .text_size(px(10.0))
                                         .text_color(Palette::warning())
                                         .child(
                                             "Output was truncated by the configured retention limit",
@@ -6247,7 +6600,7 @@ impl PaneView {
                                     .py_1()
                                     .rounded_md()
                                     .bg(Palette::surface_muted())
-                                    .text_size(px(10.5))
+                                    .text_size(px(10.0))
                                     .text_color(Palette::muted())
                                     .child("Interactive alternate-screen session completed"),
                             )
@@ -6283,7 +6636,7 @@ impl PaneView {
         let visible_start = block
             .output
             .len()
-            .saturating_sub(self.config.blocks.max_materialized_lines_per_block);
+            .saturating_sub(self.effective_materialized_line_limit(&block));
         let block_for_copy = block.clone();
         let block_for_command_copy = block.clone();
         let block_for_output_copy = block.clone();
@@ -9557,6 +9910,7 @@ impl PaneView {
 
 impl Render for PaneView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_pty_dimensions(window);
         let mode = self.effective_mode();
         let inline_capture_visible = inline_capture_visible_for(
             mode,
@@ -9707,6 +10061,8 @@ fn render_workspace_search_preview(
                 .id(("workspace-search-preview-hunk", hunk_index))
                 .flex()
                 .flex_col()
+                .w_full()
+                .min_w_0()
                 .child(
                     div()
                         .flex()
@@ -9729,6 +10085,8 @@ fn render_workspace_search_preview(
                         )))
                         .flex()
                         .items_start()
+                        .w_full()
+                        .min_w_0()
                         .min_h(px(GIT_DIFF_ROW_HEIGHT))
                         .py_1()
                         .bg(if matched {
@@ -9762,82 +10120,61 @@ fn render_workspace_search_line_text(
     line: &WorkspaceSearchPreviewLine,
     font_family: SharedString,
 ) -> AnyElement {
-    let mut cursor = 0usize;
-    let mut segments = Vec::<AnyElement>::new();
-    let mut ranges = line.match_ranges.clone();
-    ranges.sort_by_key(|range| (range.start, range.end));
-    for range in ranges {
-        if range.start < cursor
-            || range.start > range.end
-            || range.end > line.text.len()
-            || !line.text.is_char_boundary(range.start)
-            || !line.text.is_char_boundary(range.end)
-        {
-            continue;
-        }
-        if cursor < range.start {
-            push_wrappable_search_chunks(&mut segments, &line.text[cursor..range.start], false);
-        }
-        push_wrappable_search_chunks(&mut segments, &line.text[range.start..range.end], true);
-        cursor = range.end;
-    }
-    if cursor < line.text.len() {
-        push_wrappable_search_chunks(&mut segments, &line.text[cursor..], false);
-    }
-    if segments.is_empty() {
-        push_wrappable_search_chunks(&mut segments, &line.text, false);
-    }
+    let mut match_ranges = line.match_ranges.clone();
+    match_ranges.sort_by_key(|range| (range.start, range.end));
+    let rows = terminal_hard_wrap_ranges(&line.text, 96)
+        .into_iter()
+        .map(|row_range| {
+            let mut boundaries = vec![row_range.start, row_range.end];
+            for range in &match_ranges {
+                let start = range.start.max(row_range.start);
+                let end = range.end.min(row_range.end);
+                if start < end {
+                    boundaries.extend([start, end]);
+                }
+            }
+            boundaries.sort_unstable();
+            boundaries.dedup();
+            let segments = boundaries.windows(2).filter_map(|pair| {
+                let start = pair[0];
+                let end = pair[1];
+                let text = line.text.get(start..end)?.to_owned();
+                let highlighted = match_ranges
+                    .iter()
+                    .any(|range| start < range.end && end > range.start);
+                Some(
+                    div()
+                        .flex_shrink_0()
+                        .when(highlighted, |this| {
+                            this.rounded_sm()
+                                .bg(rgba_opacity_local(Palette::accent(), 0.30))
+                                .text_color(Palette::foreground())
+                        })
+                        .child(text),
+                )
+            });
+            div()
+                .flex()
+                .items_start()
+                .w_full()
+                .min_w_0()
+                .min_h(px(13.0))
+                .children(segments)
+        });
     div()
         .flex()
-        .flex_wrap()
-        .items_start()
+        .flex_col()
         .flex_1()
         .min_w_0()
+        .overflow_hidden()
         .px_2()
-        .pt_1()
-        .pb_1()
-        .gap_1()
+        .py_1()
         .font_family(font_family)
-        .text_size(px(10.5))
+        .text_size(px(9.5))
+        .line_height(px(12.5))
         .text_color(Palette::foreground())
-        .children(segments)
+        .children(rows)
         .into_any_element()
-}
-
-fn push_wrappable_search_chunks(output: &mut Vec<AnyElement>, text: &str, highlighted: bool) {
-    for chunk in wrappable_text_chunks(text, 36) {
-        let element = div()
-            .min_w_0()
-            .when(highlighted, |this| {
-                this.rounded_sm()
-                    .bg(rgba_opacity_local(Palette::accent(), 0.30))
-                    .text_color(Palette::foreground())
-            })
-            .child(chunk)
-            .into_any_element();
-        output.push(element);
-    }
-}
-
-fn wrappable_text_chunks(text: &str, max_chars: usize) -> Vec<String> {
-    if text.is_empty() {
-        return Vec::new();
-    }
-    let mut chunks = Vec::new();
-    let mut current = String::new();
-    let flush = |chunks: &mut Vec<String>, current: &mut String| {
-        if !current.is_empty() {
-            chunks.push(std::mem::take(current));
-        }
-    };
-    for character in text.chars() {
-        current.push(character);
-        if character.is_whitespace() || current.chars().count() >= max_chars {
-            flush(&mut chunks, &mut current);
-        }
-    }
-    flush(&mut chunks, &mut current);
-    chunks
 }
 
 fn git_review_mode_button(
@@ -10614,6 +10951,28 @@ fn prompt_history_matches(
                 && command.starts_with(prefix)
                 && seen.insert(command.clone())
         })
+        .collect()
+}
+
+fn parse_remote_shell_history(bytes: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(bytes);
+    text.lines()
+        .rev()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.is_empty() {
+                return None;
+            }
+            let command = if let Some(rest) = line.strip_prefix(": ") {
+                rest.split_once(';').map_or(rest, |(_, command)| command)
+            } else {
+                line
+            };
+            let command = command.trim();
+            (!command.is_empty() && !command.chars().any(|ch| ch == '\0'))
+                .then(|| command.to_owned())
+        })
+        .take(500)
         .collect()
 }
 
@@ -11453,6 +11812,7 @@ impl PaneView {
         line: &StyledLine,
         search: Option<&str>,
         font_family: SharedString,
+        semantic_enrichment: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let text = line.plain_text();
@@ -11462,7 +11822,7 @@ impl PaneView {
             text,
             start: line_start,
             kind: TranscriptLineKind::Output,
-            styled: Some(line.clone()),
+            styled: None,
         };
         let matched = search.is_some_and(|query| {
             !query.is_empty()
@@ -11475,9 +11835,11 @@ impl PaneView {
             id,
             block,
             &transcript_line,
+            Some(line),
             None,
             font_family,
             matched,
+            semantic_enrichment,
             cx,
         )
     }
@@ -11487,14 +11849,69 @@ impl PaneView {
         id: impl Into<gpui::ElementId>,
         block: &BlockRecord,
         line: &TranscriptLine,
+        styled_override: Option<&StyledLine>,
         selection: Option<&std::ops::Range<usize>>,
         font_family: SharedString,
         matched: bool,
+        semantic_enrichment: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let ranges = terminal_hard_wrap_ranges(&line.text, self.terminal_wrap_columns());
+        let source_styled = styled_override.or(line.styled.as_ref());
+        let mut rows = Vec::with_capacity(ranges.len());
+        for (row_index, range) in ranges.into_iter().enumerate() {
+            let Some(text) = line.text.get(range.clone()) else {
+                continue;
+            };
+            let row_line = TranscriptLine {
+                text: text.to_owned(),
+                start: line.start.saturating_add(range.start),
+                end: line.start.saturating_add(range.end),
+                kind: line.kind,
+                styled: None,
+            };
+            let row_styled =
+                source_styled.and_then(|styled| styled_line_slice(styled, range.clone()));
+            rows.push(self.render_interactive_transcript_row(
+                SharedString::from(format!(
+                    "terminal-row-{}-{}-{row_index}",
+                    block.id, line.start
+                )),
+                block,
+                &row_line,
+                row_styled.as_ref(),
+                selection,
+                font_family.clone(),
+                matched,
+                semantic_enrichment,
+                cx,
+            ));
+        }
+        div()
+            .id(id)
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .children(rows)
+            .into_any_element()
+    }
+
+    fn render_interactive_transcript_row(
+        &self,
+        id: impl Into<gpui::ElementId>,
+        block: &BlockRecord,
+        line: &TranscriptLine,
+        styled_override: Option<&StyledLine>,
+        selection: Option<&std::ops::Range<usize>>,
+        font_family: SharedString,
+        matched: bool,
+        semantic_enrichment: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let selected = selection.and_then(|range| transcript_line_selection_range(line, range));
-        let targets = if line.kind == TranscriptLineKind::Output {
-            output_targets_for_line(line)
+        let targets = if semantic_enrichment && line.kind == TranscriptLineKind::Output {
+            output_targets_for_line(line, styled_override)
         } else {
             Vec::new()
         };
@@ -11505,7 +11922,7 @@ impl PaneView {
         for target in &targets {
             breaks.extend([target.range.start, target.range.end]);
         }
-        let ip_ranges = if line.kind == TranscriptLineKind::Output {
+        let ip_ranges = if semantic_enrichment && line.kind == TranscriptLineKind::Output {
             ipv4_ranges(&line.text)
         } else {
             Vec::new()
@@ -11513,7 +11930,20 @@ impl PaneView {
         for range in &ip_ranges {
             breaks.extend([range.start, range.end]);
         }
-        if let Some(styled) = &line.styled {
+        let syntax_mode = self
+            .block_syntax_modes
+            .get(&block.id)
+            .copied()
+            .unwrap_or_default();
+        let syntax_ranges = if line.kind == TranscriptLineKind::Output {
+            syntax_highlight_ranges(&line.text, syntax_mode)
+        } else {
+            Vec::new()
+        };
+        for range in &syntax_ranges {
+            breaks.extend([range.range.start, range.range.end]);
+        }
+        if let Some(styled) = styled_override.or(line.styled.as_ref()) {
             let mut offset = 0usize;
             for run in &styled.runs {
                 offset = offset.saturating_add(run.text.len());
@@ -11548,10 +11978,38 @@ impl PaneView {
                     && ip_ranges
                         .iter()
                         .any(|range| start >= range.start && end <= range.end);
+                let style = transcript_segment_style(line, styled_override, start);
+                let syntax_tone = syntax_ranges
+                    .iter()
+                    .find(|range| start >= range.range.start && end <= range.range.end)
+                    .map(|range| range.tone);
+                let syntax_color = syntax_tone.map(syntax_tone_color);
+                let segment_bold = style.bold || syntax_tone == Some(SyntaxTone::Keyword);
                 let color = if is_ip_address {
                     Palette::ip_address()
+                } else if style.inverse {
+                    style
+                        .background
+                        .map(domain_color)
+                        .unwrap_or(Palette::background())
+                } else if let Some(syntax_color) = syntax_color {
+                    syntax_color
                 } else {
-                    transcript_segment_color(line, start)
+                    style.foreground.map(domain_color).unwrap_or_else(|| {
+                        if line.kind == TranscriptLineKind::Command {
+                            Palette::success()
+                        } else {
+                            Palette::muted()
+                        }
+                    })
+                };
+                let background = if style.inverse {
+                    style
+                        .foreground
+                        .map(domain_color)
+                        .or(Some(Palette::foreground()))
+                } else {
+                    style.background.map(domain_color)
                 };
                 if let Some(target) = target {
                     let key = OutputTargetKey {
@@ -11575,6 +12033,9 @@ impl PaneView {
                                 block.id, line.start, target.range.start, target.range.end
                             )))
                             .text_color(if hovered { Palette::accent() } else { color })
+                            .when(segment_bold, |this| this.font_weight(FontWeight::BOLD))
+                            .when(style.faint, |this| this.opacity(0.68))
+                            .when_some(background, |this, background| this.bg(background))
                             .when(hovered, |this| {
                                 this.cursor_pointer()
                                     .border_b_1()
@@ -11642,6 +12103,9 @@ impl PaneView {
                     Some(
                         div()
                             .text_color(color)
+                            .when(segment_bold, |this| this.font_weight(FontWeight::BOLD))
+                            .when(style.faint, |this| this.opacity(0.68))
+                            .when_some(background, |this, background| this.bg(background))
                             .child(text)
                             .on_mouse_move(cx.listener(|this, _, _, cx| {
                                 if this.hovered_output_target.take().is_some() {
@@ -11657,13 +12121,17 @@ impl PaneView {
         div()
             .id(id)
             .flex()
-            .items_center()
+            .items_start()
             .w_full()
-            .min_h(px(TIMELINE_TRANSCRIPT_LINE_HEIGHT))
-            .overflow_hidden()
-            .whitespace_nowrap()
+            .min_w_0()
+            .min_h(px(
+                self.config.terminal.font_size * self.config.terminal.line_height
+            ))
             .font_family(font_family)
-            .text_size(px(12.0))
+            .text_size(px(self.config.terminal.font_size))
+            .line_height(px(
+                self.config.terminal.font_size * self.config.terminal.line_height
+            ))
             .when(matched, |this| this.bg(Palette::accent_soft()))
             .children(children)
             .into_any_element()
@@ -11719,9 +12187,12 @@ impl PaneView {
     }
 }
 
-fn output_targets_for_line(line: &TranscriptLine) -> Vec<OutputTargetCandidate> {
+fn output_targets_for_line(
+    line: &TranscriptLine,
+    styled_override: Option<&StyledLine>,
+) -> Vec<OutputTargetCandidate> {
     let mut targets = Vec::new();
-    if let Some(styled) = &line.styled {
+    if let Some(styled) = styled_override.or(line.styled.as_ref()) {
         let mut offset = 0usize;
         for run in &styled.runs {
             if let Some(uri) = run.hyperlink.as_deref()
@@ -11743,25 +12214,195 @@ fn output_targets_for_line(line: &TranscriptLine) -> Vec<OutputTargetCandidate> 
     targets
 }
 
-fn transcript_segment_color(line: &TranscriptLine, offset: usize) -> gpui::Rgba {
-    if line.kind == TranscriptLineKind::Command {
-        return Palette::success();
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SyntaxTone {
+    Keyword,
+    String,
+    Comment,
+    Number,
+}
+
+#[derive(Clone, Debug)]
+struct SyntaxHighlightRange {
+    range: std::ops::Range<usize>,
+    tone: SyntaxTone,
+}
+
+fn syntax_highlight_ranges(text: &str, mode: BlockSyntaxMode) -> Vec<SyntaxHighlightRange> {
+    if mode == BlockSyntaxMode::Text || text.len() > 16 * 1024 {
+        return Vec::new();
     }
-    if let Some(styled) = &line.styled {
+    let keywords: &[&str] = match mode {
+        BlockSyntaxMode::Text => &[],
+        BlockSyntaxMode::Bash => &[
+            "case", "do", "done", "elif", "else", "esac", "export", "fi", "for", "function", "if",
+            "in", "local", "readonly", "then", "until", "while",
+        ],
+        BlockSyntaxMode::Python => &[
+            "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del",
+            "elif", "else", "except", "False", "finally", "for", "from", "global", "if", "import",
+            "in", "is", "lambda", "None", "nonlocal", "not", "or", "pass", "raise", "return",
+            "True", "try", "while", "with", "yield",
+        ],
+    };
+    let bytes = text.as_bytes();
+    let mut ranges = Vec::new();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'#' {
+            ranges.push(SyntaxHighlightRange {
+                range: index..bytes.len(),
+                tone: SyntaxTone::Comment,
+            });
+            break;
+        }
+        if byte == b'\'' || byte == b'"' {
+            let quote = byte;
+            let start = index;
+            index += 1;
+            while index < bytes.len() {
+                if bytes[index] == b'\\' {
+                    index = (index + 2).min(bytes.len());
+                    continue;
+                }
+                let current = bytes[index];
+                index += 1;
+                if current == quote {
+                    break;
+                }
+            }
+            ranges.push(SyntaxHighlightRange {
+                range: start..index,
+                tone: SyntaxTone::String,
+            });
+            continue;
+        }
+        if byte.is_ascii_digit() {
+            let start = index;
+            index += 1;
+            while index < bytes.len()
+                && (bytes[index].is_ascii_digit() || matches!(bytes[index], b'.' | b'_'))
+            {
+                index += 1;
+            }
+            ranges.push(SyntaxHighlightRange {
+                range: start..index,
+                tone: SyntaxTone::Number,
+            });
+            continue;
+        }
+        if byte.is_ascii_alphabetic() || byte == b'_' {
+            let start = index;
+            index += 1;
+            while index < bytes.len()
+                && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+            {
+                index += 1;
+            }
+            if text
+                .get(start..index)
+                .is_some_and(|word| keywords.contains(&word))
+            {
+                ranges.push(SyntaxHighlightRange {
+                    range: start..index,
+                    tone: SyntaxTone::Keyword,
+                });
+            }
+            continue;
+        }
+        index += 1;
+    }
+    ranges
+}
+
+fn syntax_tone_color(tone: SyntaxTone) -> gpui::Rgba {
+    match tone {
+        SyntaxTone::Keyword => Palette::accent(),
+        SyntaxTone::String => Palette::success(),
+        SyntaxTone::Comment => Palette::faint(),
+        SyntaxTone::Number => Palette::warning(),
+    }
+}
+
+fn terminal_hard_wrap_ranges(text: &str, max_columns: usize) -> Vec<std::ops::Range<usize>> {
+    if text.is_empty() {
+        return vec![0..0];
+    }
+    let max_columns = max_columns.max(1);
+    let mut ranges = Vec::new();
+    let mut row_start = 0usize;
+    let mut columns = 0usize;
+    for (offset, character) in text.char_indices() {
+        if character == '\n' {
+            ranges.push(row_start..offset);
+            row_start = offset + character.len_utf8();
+            columns = 0;
+            continue;
+        }
+        let width = if character == '\t' {
+            4 - (columns % 4)
+        } else {
+            UnicodeWidthChar::width(character).unwrap_or(0)
+        };
+        if columns > 0 && columns.saturating_add(width) > max_columns {
+            ranges.push(row_start..offset);
+            row_start = offset;
+            columns = 0;
+        }
+        columns = columns.saturating_add(width);
+    }
+    ranges.push(row_start..text.len());
+    ranges
+}
+
+fn styled_line_slice(line: &StyledLine, range: std::ops::Range<usize>) -> Option<StyledLine> {
+    if range.start > range.end {
+        return None;
+    }
+    let mut output = StyledLine {
+        runs: Vec::new(),
+        wrapped: true,
+    };
+    let mut cursor = 0usize;
+    for run in &line.runs {
+        let run_end = cursor.saturating_add(run.text.len());
+        let start = range.start.max(cursor);
+        let end = range.end.min(run_end);
+        if start < end {
+            let local_start = start - cursor;
+            let local_end = end - cursor;
+            let text = run.text.get(local_start..local_end)?.to_owned();
+            output.runs.push(StyledRun {
+                text,
+                style: run.style,
+                hyperlink: run.hyperlink.clone(),
+            });
+        }
+        cursor = run_end;
+        if cursor >= range.end {
+            break;
+        }
+    }
+    (!output.runs.is_empty() || range.is_empty()).then_some(output)
+}
+
+fn transcript_segment_style(
+    line: &TranscriptLine,
+    styled_override: Option<&StyledLine>,
+    offset: usize,
+) -> TextStyle {
+    if let Some(styled) = styled_override.or(line.styled.as_ref()) {
         let mut cursor = 0usize;
         for run in &styled.runs {
             let end = cursor.saturating_add(run.text.len());
             if cursor <= offset && offset < end {
-                return run
-                    .style
-                    .foreground
-                    .map(domain_color)
-                    .unwrap_or(Palette::muted());
+                return run.style;
             }
             cursor = end;
         }
     }
-    Palette::muted()
+    TextStyle::default()
 }
 
 fn output_target_open_label(target: &OutputTargetCandidate) -> &'static str {
@@ -12262,7 +12903,7 @@ fn build_timeline_transcript<'a>(
                 &mut lines,
                 output_line.plain_text(),
                 TranscriptLineKind::Output,
-                Some(output_line.clone()),
+                None,
             );
         }
         let block_end = transcript.text.len();
@@ -12588,34 +13229,56 @@ fn render_output_line(
     let matched = search.is_some_and(|query| {
         !query.is_empty() && plain.to_lowercase().contains(&query.to_lowercase())
     });
+    let rows = terminal_hard_wrap_ranges(&plain, 112)
+        .into_iter()
+        .filter_map(|range| styled_line_slice(line, range))
+        .map(|row| {
+            div()
+                .flex()
+                .items_start()
+                .w_full()
+                .min_w_0()
+                .min_h(px(12.0))
+                .children(row.runs.into_iter().map(|run| {
+                    let linked = run.hyperlink.is_some();
+                    let foreground = if run.style.inverse {
+                        run.style
+                            .background
+                            .map(domain_color)
+                            .unwrap_or(Palette::background())
+                    } else if linked {
+                        Palette::accent()
+                    } else {
+                        run.style.foreground.map(domain_color).unwrap_or(fallback)
+                    };
+                    let background = if run.style.inverse {
+                        run.style
+                            .foreground
+                            .map(domain_color)
+                            .or(Some(Palette::foreground()))
+                    } else {
+                        run.style.background.map(domain_color)
+                    };
+                    div()
+                        .flex_shrink_0()
+                        .text_color(foreground)
+                        .when(run.style.bold, |this| this.font_weight(FontWeight::BOLD))
+                        .when(run.style.faint, |this| this.opacity(0.68))
+                        .when_some(background, |this, background| this.bg(background))
+                        .child(run.text)
+                }))
+        });
     div()
         .id(id)
         .flex()
-        .min_h(px(19.0))
+        .flex_col()
+        .w_full()
+        .min_w_0()
         .font_family(font_family)
-        .text_size(px(12.0))
+        .text_size(px(9.5))
+        .line_height(px(12.0))
         .when(matched, |this| this.bg(Palette::accent_soft()))
-        .children(line.runs.iter().map(|run| {
-            let linked = run.hyperlink.is_some();
-            let base_color = if linked {
-                Palette::accent()
-            } else {
-                run.style.foreground.map(domain_color).unwrap_or(fallback)
-            };
-            div().children(
-                ipv4_segments(&run.text)
-                    .into_iter()
-                    .map(move |(text, is_address)| {
-                        div()
-                            .text_color(if is_address && !linked {
-                                Palette::ip_address()
-                            } else {
-                                base_color
-                            })
-                            .child(text)
-                    }),
-            )
-        }))
+        .children(rows)
 }
 
 fn command_decoration_is_direct(text: &str, decoration: &CommandDecoration) -> bool {
@@ -12856,25 +13519,27 @@ fn on_off(value: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        COMPOSER_CHROME_HEIGHT, COMPOSER_MAX_ROWS, COMPOSER_MIN_EDITOR_HEIGHT,
+        BlockSyntaxMode, COMPOSER_CHROME_HEIGHT, COMPOSER_MAX_ROWS, COMPOSER_MIN_EDITOR_HEIGHT,
         ComposerVerticalRoute, GitReviewLayout, GitReviewRenderRow, SessionBootstrapPhase,
-        TimelineSelection, TimelineTranscript, TranscriptBlock, TranscriptLine, TranscriptLineKind,
-        WARP_RUNNING_BLOCK_MIN_HEIGHT, bootstrap_phase_for_snapshot, brief_status,
-        build_workspace_search_preview, byte_offset_for_terminal_column,
+        SyntaxTone, TimelineSelection, TimelineTranscript, TranscriptBlock, TranscriptLine,
+        TranscriptLineKind, WARP_RUNNING_BLOCK_MIN_HEIGHT, bootstrap_phase_for_snapshot,
+        brief_status, build_workspace_search_preview, byte_offset_for_terminal_column,
         byte_range_to_input_positions, command_display_name, composer_metrics,
         composer_validation_color, composer_vertical_route, directory_change_command,
         ellipsize_middle_text, explicit_editor_rows, floor_char_boundary,
         foreground_keystroke_bytes, foreground_paste_bytes, git_context_summary,
         git_review_render_rows, history_display_command, history_draft_command,
         inline_capture_visible_for, inline_suggestion_is_safe, internal_command_query,
-        ipv4_segments, is_backspace_key, is_down_key, is_enter_key, is_escape_key,
-        is_internal_command_draft, is_overlay_enter_artifact, is_right_key, is_tab_key, is_up_key,
-        known_internal_command, normalize_foreground_paste, prompt_history_matches,
+        is_backspace_key, is_down_key, is_enter_key, is_escape_key, is_internal_command_draft,
+        is_overlay_enter_artifact, is_right_key, is_tab_key, is_up_key, known_internal_command,
+        normalize_foreground_paste, parse_remote_shell_history, prompt_history_matches,
         remove_inserted_newline_before_cursor, running_command_status,
         selected_timeline_block_ids_for, shell_diagnostics_enabled, skill_gui_arguments,
-        snapshot_has_meaningful_activity, stabilized_bootstrap_phase, timeline_selection_range_for,
-        transcript_line_selection_range, workspace_search_path_key, wrappable_text_chunks,
+        snapshot_has_meaningful_activity, stabilized_bootstrap_phase, syntax_highlight_ranges,
+        terminal_hard_wrap_ranges, timeline_selection_range_for, transcript_line_selection_range,
+        workspace_search_path_key,
     };
+    use crate::semantic_output::ipv4_segments;
     use gpui::Keystroke;
     use gpui_component::input::Position;
     use nexus_domain::{
@@ -13070,15 +13735,21 @@ mod tests {
 
     #[test]
     fn workspace_search_wraps_every_long_context_line() {
-        let chunks = wrappable_text_chunks(
-            "this-context-line-has-no-spaces-and-must-wrap-before-it-overflows-the-review-pane",
-            20,
+        let text =
+            "this-context-line-has-no-spaces-and-must-wrap-before-it-overflows-the-review-pane";
+        let ranges = terminal_hard_wrap_ranges(text, 20);
+        assert!(ranges.len() > 1);
+        assert!(
+            ranges
+                .iter()
+                .all(|range| { text[range.clone()].chars().count() <= 20 })
         );
-        assert!(chunks.len() > 1);
-        assert!(chunks.iter().all(|chunk| chunk.chars().count() <= 20));
         assert_eq!(
-            chunks.concat(),
-            "this-context-line-has-no-spaces-and-must-wrap-before-it-overflows-the-review-pane"
+            ranges
+                .iter()
+                .map(|range| &text[range.clone()])
+                .collect::<String>(),
+            text
         );
     }
 
@@ -13670,5 +14341,28 @@ mod tests {
             remove_inserted_newline_before_cursor("echo one\necho two", Position::new(1, 8)),
             "echo one\necho two"
         );
+    }
+
+    #[test]
+    fn remote_shell_history_parses_bash_and_zsh_records_newest_first() {
+        let values = parse_remote_shell_history(
+            b"git status\n: 1710000000:0;apt update\n: 1710000001:0;systemctl status ssh\n",
+        );
+        assert_eq!(
+            values,
+            vec![
+                "systemctl status ssh".to_owned(),
+                "apt update".to_owned(),
+                "git status".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn per_block_syntax_highlighting_is_bounded_and_language_specific() {
+        let python = syntax_highlight_ranges("def run(value): # comment", BlockSyntaxMode::Python);
+        assert!(python.iter().any(|range| range.tone == SyntaxTone::Keyword));
+        assert!(python.iter().any(|range| range.tone == SyntaxTone::Comment));
+        assert!(syntax_highlight_ranges("plain text", BlockSyntaxMode::Text).is_empty());
     }
 }

@@ -90,7 +90,7 @@ impl Default for ShellIntegrationInfo {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TerminalDimensions {
     pub cols: u16,
     pub rows: u16,
@@ -151,6 +151,42 @@ pub struct ProjectionSnapshot {
 }
 
 impl ProjectionSnapshot {
+    #[must_use]
+    pub fn bounded_clone(&self, max_output_lines: usize, max_lines_per_block: usize) -> Self {
+        let mut remaining = max_output_lines;
+        let mut blocks = Vec::with_capacity(self.blocks.len());
+        for block in self.blocks.iter().rev() {
+            let retain = remaining.min(max_lines_per_block);
+            let cloned = block.clone_with_output_tail(retain);
+            remaining = remaining.saturating_sub(cloned.output.len());
+            blocks.push(cloned);
+        }
+        blocks.reverse();
+        let startup_retain = self.startup_lines.len().min(256);
+        Self {
+            generation: self.generation,
+            pane_id: self.pane_id,
+            pane_kind: self.pane_kind.clone(),
+            status: self.status,
+            interaction_mode: self.interaction_mode,
+            cwd: self.cwd.clone(),
+            cwd_is_remote: self.cwd_is_remote,
+            remote_cwd_confidence: self.remote_cwd_confidence,
+            title: self.title.clone(),
+            active_block: self.active_block,
+            blocks,
+            startup_lines: self.startup_lines
+                [self.startup_lines.len().saturating_sub(startup_retain)..]
+                .to_vec(),
+            modes: self.modes.clone(),
+            shell_integration: self.shell_integration.clone(),
+            shell_catalog: self.shell_catalog.clone(),
+            diagnostics: self.diagnostics.clone(),
+            clipboard_request: self.clipboard_request.clone(),
+            visual_epoch: self.visual_epoch,
+        }
+    }
+
     #[must_use]
     pub fn empty(pane_id: PaneId) -> Self {
         Self {

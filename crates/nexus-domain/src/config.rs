@@ -115,10 +115,10 @@ impl Default for TerminalConfig {
     fn default() -> Self {
         Self {
             font_family: "Menlo".to_owned(),
-            font_size: 14.0,
-            line_height: 1.22,
-            scrollback_lines: 50_000,
-            scrollback_max_estimated_mib: 64,
+            font_size: 10.0,
+            line_height: 1.18,
+            scrollback_lines: 100_000,
+            scrollback_max_estimated_mib: 96,
             cursor_blink: true,
             cursor_style: CursorStyle::Beam,
             running_command_presentation: RunningCommandPresentation::PersistentComposer,
@@ -170,6 +170,12 @@ pub struct AppearanceConfig {
     pub sync_with_os: bool,
     pub window_opacity: f32,
     pub window_blur_radius: f32,
+    /// Proportional font used by tabs, settings and application chrome.
+    pub ui_font_family: String,
+    pub ui_font_size: f32,
+    /// Set after the user changes either typography control. Older configs
+    /// without this field receive the compact iteration-44 defaults once.
+    pub typography_customized: bool,
     pub zoom: f32,
     pub reduced_motion: bool,
 }
@@ -181,8 +187,23 @@ impl Default for AppearanceConfig {
             sync_with_os: false,
             window_opacity: 1.0,
             window_blur_radius: 1.0,
+            ui_font_family: ".SystemUIFont".to_owned(),
+            ui_font_size: 10.5,
+            typography_customized: false,
             zoom: 1.0,
             reduced_motion: false,
+        }
+    }
+}
+
+impl AppearanceConfig {
+    #[must_use]
+    pub fn resolved_ui_font_family(&self) -> &str {
+        let configured = self.ui_font_family.trim();
+        if configured.is_empty() {
+            ".SystemUIFont"
+        } else {
+            configured
         }
     }
 }
@@ -233,9 +254,9 @@ impl Default for BlockUiConfig {
             compact: true,
             show_cwd: true,
             show_duration: true,
-            max_live_lines: 20_000,
-            max_materialized_blocks: 50,
-            max_materialized_lines_per_block: 500,
+            max_live_lines: 100_000,
+            max_materialized_blocks: 24,
+            max_materialized_lines_per_block: 160,
             submit_confirmation_timeout_ms: 2_000,
         }
     }
@@ -798,7 +819,14 @@ impl AppConfig {
         self.terminal.scrollback_lines = self.terminal.scrollback_lines.clamp(1_000, 2_000_000);
         self.terminal.scrollback_max_estimated_mib =
             self.terminal.scrollback_max_estimated_mib.clamp(8, 1_024);
+        if !self.appearance.typography_customized && self.terminal.font_size >= 11.5 {
+            self.terminal.font_size = 10.0;
+        }
         self.appearance.window_opacity = self.appearance.window_opacity.clamp(0.25, 1.0);
+        if self.appearance.ui_font_family.trim().is_empty() {
+            ".SystemUIFont".clone_into(&mut self.appearance.ui_font_family);
+        }
+        self.appearance.ui_font_size = self.appearance.ui_font_size.clamp(8.0, 24.0);
         self.appearance.zoom = self.appearance.zoom.clamp(0.5, 3.0);
         self.security.max_osc_payload_bytes =
             self.security.max_osc_payload_bytes.clamp(1_024, 1_048_576);
@@ -807,7 +835,7 @@ impl AppConfig {
         self.blocks.max_materialized_lines_per_block = self
             .blocks
             .max_materialized_lines_per_block
-            .clamp(100, 5_000);
+            .clamp(64, 2_000);
         self.blocks.submit_confirmation_timeout_ms = self
             .blocks
             .submit_confirmation_timeout_ms
@@ -941,7 +969,7 @@ mod tests {
         let encoded = toml::to_string(&value).expect("serialize");
         let decoded: AppConfig = toml::from_str(&encoded).expect("parse");
         assert_eq!(decoded.terminal.term, "xterm-256color");
-        assert_eq!(decoded.blocks.max_live_lines, 20_000);
+        assert_eq!(decoded.blocks.max_live_lines, 100_000);
         assert_eq!(decoded.ergonomics.history.max_entries, 1_000_000);
         assert!(decoded.git_review.enabled);
         assert!(!decoded.ai.enabled);
@@ -953,6 +981,29 @@ mod tests {
         config.ergonomics.file_picker.max_candidates = usize::MAX;
         let config = config.validated().expect("valid");
         assert_eq!(config.ergonomics.file_picker.max_candidates, 1_000_000);
+    }
+
+    #[test]
+    fn legacy_typography_default_is_compacted_once() {
+        let encoded = r"
+[terminal]
+font_size = 12.0
+";
+        let decoded: AppConfig = toml::from_str(encoded).expect("parse legacy config");
+        let migrated = decoded.validated().expect("validate legacy config");
+        assert_eq!(migrated.terminal.font_size, 10.0);
+
+        let mut customized = migrated;
+        customized.appearance.typography_customized = true;
+        customized.terminal.font_size = 12.0;
+        assert_eq!(
+            customized
+                .validated()
+                .expect("validate custom typography")
+                .terminal
+                .font_size,
+            12.0
+        );
     }
 
     #[test]

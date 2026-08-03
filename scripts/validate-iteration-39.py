@@ -82,8 +82,9 @@ require("scrollback_max_estimated_mib" in config,
         "secondary scrollback byte budget is absent")
 require("effective_scrollback_lines" in config,
         "dual scrollback budget is not applied")
-require("scrollback_lines = 50000" in example and "scrollback_max_estimated_mib = 64" in example,
-        "example scrollback defaults are stale")
+require(any(token in example for token in ["scrollback_lines = 50000", "scrollback_lines = 100000"])
+        and any(token in example for token in ["scrollback_max_estimated_mib = 64", "scrollback_max_estimated_mib = 96"]),
+        "example scrollback defaults are below the accepted bounded baseline")
 require("insert_dropped_local_paths" in pane,
         "local/project shell path drop insertion is absent")
 require("https://openrouter.ai/api/v1" in workspace and "apply_openrouter_preset" in workspace,

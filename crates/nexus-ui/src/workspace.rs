@@ -68,6 +68,23 @@ impl SshTabPresence {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NotificationLevel {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+#[derive(Clone, Debug)]
+struct AppNotification {
+    id: u64,
+    title: String,
+    detail: String,
+    level: NotificationLevel,
+    unread: bool,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum SettingsSection {
     #[default]
@@ -237,6 +254,16 @@ const SETTINGS_SEARCH_ENTRIES: &[SettingsSearchEntry] = &[
         section: SettingsSection::ShellIntegration,
         title: "Install shell integration",
         keywords: "zsh bash rc profile",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Appearance,
+        title: "Interface font",
+        keywords: "ui proportional typography family",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Appearance,
+        title: "Interface font size",
+        keywords: "ui text zoom scale",
     },
     SettingsSearchEntry {
         section: SettingsSection::Appearance,
@@ -539,6 +566,8 @@ pub struct WorkspaceView {
     pending_integration_plan: Option<IntegrationPlan>,
     history_clear_pending: bool,
     close_confirmation: Option<usize>,
+    window_close_pending: bool,
+    allow_window_close_once: bool,
     side_panel_open: bool,
     side_panel_section: SidePanelSection,
     project_workspace_filter: Entity<InputState>,
@@ -572,7 +601,9 @@ pub struct WorkspaceView {
     ssh_hosts: Vec<SshHost>,
     ssh_status: HashMap<SshHostId, ConnectionStatus>,
     ssh_status_detail: HashMap<SshHostId, String>,
-    ssh_connection_log: HashMap<SshHostId, VecDeque<String>>,
+    notifications: VecDeque<AppNotification>,
+    notifications_open: bool,
+    next_notification_id: u64,
     ssh_filter: Entity<InputState>,
     ssh_search_open: bool,
     ssh_form_open: bool,
@@ -852,6 +883,8 @@ impl WorkspaceView {
             pending_integration_plan: None,
             history_clear_pending: false,
             close_confirmation: None,
+            window_close_pending: false,
+            allow_window_close_once: false,
             side_panel_open: false,
             side_panel_section: SidePanelSection::Ssh,
             project_workspace_filter,
@@ -885,7 +918,9 @@ impl WorkspaceView {
             ssh_hosts: Vec::new(),
             ssh_status: HashMap::new(),
             ssh_status_detail: HashMap::new(),
-            ssh_connection_log: HashMap::new(),
+            notifications: VecDeque::new(),
+            notifications_open: false,
+            next_notification_id: 1,
             ssh_filter,
             ssh_search_open: false,
             ssh_form_open: false,
@@ -1210,8 +1245,23 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let pane =
-            cx.new(|cx| PaneView::new(window, cx, self.config.clone(), Arc::clone(&self.services)));
+        let inherited_cwd = self
+            .tabs
+            .get(self.active_tab)
+            .filter(|tab| tab.ssh_host_id.is_none())
+            .map(|tab| tab.pane.read(cx).current_cwd())
+            .or_else(|| self.config.shell.initial_cwd.clone())
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("/"));
+        let pane = cx.new(|cx| {
+            PaneView::new_local_at_cwd(
+                window,
+                cx,
+                self.config.clone(),
+                Arc::clone(&self.services),
+                inherited_cwd,
+            )
+        });
         let index = index.min(self.tabs.len());
         self.tabs.insert(
             index,
@@ -2064,22 +2114,64 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    fn push_ssh_log(&mut self, host_id: SshHostId, message: impl Into<String>) {
-        let log = self.ssh_connection_log.entry(host_id).or_default();
-        let message = message.into();
-        if log.back().is_some_and(|last| last == &message) {
+    fn push_notification(
+        &mut self,
+        title: impl Into<String>,
+        detail: impl Into<String>,
+        level: NotificationLevel,
+    ) {
+        let title = title.into();
+        let detail = detail.into();
+        if self
+            .notifications
+            .front()
+            .is_some_and(|item| item.title == title && item.detail == detail)
+        {
             return;
         }
-        log.push_back(message);
-        while log.len() > 8 {
-            log.pop_front();
-        }
+        let id = self.next_notification_id;
+        self.next_notification_id = self.next_notification_id.wrapping_add(1).max(1);
+        self.notifications.push_front(AppNotification {
+            id,
+            title,
+            detail,
+            level,
+            unread: !self.notifications_open,
+        });
+        self.notifications.truncate(100);
+    }
+
+    fn ssh_notification_title(&self, host_id: SshHostId) -> String {
+        self.ssh_hosts
+            .iter()
+            .find(|host| host.id == host_id)
+            .map(|host| format!("SSH · {}", host.label))
+            .unwrap_or_else(|| "SSH".to_owned())
+    }
+
+    fn push_ssh_log(&mut self, host_id: SshHostId, message: impl Into<String>) {
+        let message = message.into();
+        let level = if message.to_ascii_lowercase().contains("failed")
+            || message.to_ascii_lowercase().contains("error")
+            || message.to_ascii_lowercase().contains("changed")
+        {
+            NotificationLevel::Error
+        } else if message.to_ascii_lowercase().contains("cancel")
+            || message.to_ascii_lowercase().contains("warning")
+        {
+            NotificationLevel::Warning
+        } else if message.to_ascii_lowercase().contains("ready")
+            || message.to_ascii_lowercase().contains("connected")
+        {
+            NotificationLevel::Success
+        } else {
+            NotificationLevel::Info
+        };
+        self.push_notification(self.ssh_notification_title(host_id), message, level);
     }
 
     fn reset_ssh_log(&mut self, host_id: SshHostId, message: impl Into<String>) {
-        let mut log = VecDeque::new();
-        log.push_back(message.into());
-        self.ssh_connection_log.insert(host_id, log);
+        self.push_ssh_log(host_id, message);
     }
 
     fn replace_ssh_tab(
@@ -2370,8 +2462,9 @@ impl WorkspaceView {
             Err(error) => {
                 self.ssh_connecting = None;
                 self.ssh_status.insert(host_id, ConnectionStatus::Failed);
-                self.ssh_status_detail.insert(host_id, error.to_string());
-                self.settings_notice = Some(error.to_string());
+                let detail = error.to_string();
+                self.ssh_status_detail.insert(host_id, detail.clone());
+                self.push_ssh_log(host_id, detail);
                 cx.notify();
                 return;
             }
@@ -2386,7 +2479,7 @@ impl WorkspaceView {
                     this.pending_persisted_activation = None;
                     this.ssh_status.insert(host_id, ConnectionStatus::Failed);
                     this.ssh_status_detail.insert(host_id, detail.clone());
-                    this.settings_notice = Some(detail);
+                    this.push_ssh_log(host_id, detail);
                     cx.notify();
                 }
                 Err(_) => {
@@ -2395,54 +2488,9 @@ impl WorkspaceView {
                     this.pending_persisted_activation = None;
                     this.ssh_status.insert(host_id, ConnectionStatus::Failed);
                     this.ssh_status_detail.insert(host_id, detail.clone());
-                    this.settings_notice = Some(detail);
+                    this.push_ssh_log(host_id, detail);
                     cx.notify();
                 }
-            });
-        });
-        self._tasks.push(task);
-    }
-
-    fn disconnect_ssh_host(
-        &mut self,
-        host_id: SshHostId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.ssh_status.insert(host_id, ConnectionStatus::Closing);
-        self.ssh_status_detail.remove(&host_id);
-        let receiver = match self.services.ssh.disconnect(host_id) {
-            Ok(receiver) => receiver,
-            Err(error) => {
-                self.ssh_status.insert(host_id, ConnectionStatus::Failed);
-                self.ssh_status_detail.insert(host_id, error.to_string());
-                self.settings_notice = Some(error.to_string());
-                cx.notify();
-                return;
-            }
-        };
-        let task = cx.spawn_in(window, async move |this, cx| {
-            let result = receiver.recv_async().await;
-            let _ = this.update_in(cx, |this, _window, cx| {
-                match result {
-                    Ok(Ok(_)) => {
-                        this.ssh_status.insert(host_id, ConnectionStatus::Offline);
-                        this.ssh_status_detail.remove(&host_id);
-                    }
-                    Ok(Err(error)) => {
-                        let detail = error.to_string();
-                        this.ssh_status.insert(host_id, ConnectionStatus::Failed);
-                        this.ssh_status_detail.insert(host_id, detail.clone());
-                        this.settings_notice = Some(detail);
-                    }
-                    Err(_) => {
-                        let detail = "SSH service stopped before disconnect completed".to_owned();
-                        this.ssh_status.insert(host_id, ConnectionStatus::Failed);
-                        this.ssh_status_detail.insert(host_id, detail.clone());
-                        this.settings_notice = Some(detail);
-                    }
-                }
-                cx.notify();
             });
         });
         self._tasks.push(task);
@@ -2483,53 +2531,6 @@ impl WorkspaceView {
         self.ssh_label
             .update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
-    }
-
-    fn set_ssh_host_remote_mode(
-        &mut self,
-        host: SshHost,
-        mode: RemoteMode,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let host_id = host.id;
-        let mut draft = ssh_host_draft_from_existing(&host);
-        draft.remote_mode = mode;
-        let receiver = match self.services.ssh.save_host(draft) {
-            Ok(receiver) => receiver,
-            Err(error) => {
-                self.settings_notice = Some(error.to_string());
-                cx.notify();
-                return;
-            }
-        };
-        let task = cx.spawn_in(window, async move |this, cx| {
-            let result = receiver.recv_async().await;
-            let _ = this.update_in(cx, |this, _, cx| {
-                match result {
-                    Ok(Ok(saved)) => {
-                        if let Some(existing) = this.ssh_hosts.iter_mut().find(|item| item.id == host_id) {
-                            *existing = saved;
-                        }
-                        let label = if mode == RemoteMode::Enhanced {
-                            "Enhanced Bash blocks enabled. Open a new SSH session to use the native composer."
-                        } else {
-                            "Classic SSH mode enabled. New sessions will use direct terminal input."
-                        };
-                        this.settings_notice = Some(label.to_owned());
-                        this.push_ssh_log(host_id, label);
-                    }
-                    Ok(Err(error)) => this.settings_notice = Some(error.to_string()),
-                    Err(_) => {
-                        this.settings_notice = Some(
-                            "SSH host mode update stopped before it completed.".to_owned(),
-                        )
-                    }
-                }
-                cx.notify();
-            });
-        });
-        self._tasks.push(task);
     }
 
     fn save_ssh_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2639,7 +2640,6 @@ impl WorkspaceView {
                         this.ssh_hosts.retain(|host| host.id != host_id);
                         this.ssh_status.remove(&host_id);
                         this.ssh_status_detail.remove(&host_id);
-                        this.ssh_connection_log.remove(&host_id);
                         this.ssh_form_open = false;
                         this.ssh_editing_host = None;
                         clear_input(&this.ssh_label, window, cx);
@@ -2723,17 +2723,6 @@ impl WorkspaceView {
         clear_input(&self.ssh_auth_response, window, cx);
         self.ssh_remember_password = false;
         cx.notify();
-    }
-
-    fn browse_remote_home(
-        &mut self,
-        host_id: SshHostId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.remote_history.clear();
-        self.remote_history_index = None;
-        self.browse_remote_path(host_id, RemotePath::home(), window, cx);
     }
 
     fn browse_remote_path(
@@ -2884,17 +2873,18 @@ impl WorkspaceView {
             .unwrap_or_else(|| PathBuf::from("."))
             .join("Downloads");
         let local_path = downloads.join(file_name);
-        match self.services.ssh.start_transfer(TransferRequest::download(
+        let (detail, level) = match self.services.ssh.start_transfer(TransferRequest::download(
             host_id,
             remote_path,
             local_path.clone(),
         )) {
-            Ok(_) => {
-                self.settings_notice =
-                    Some(format!("Download queued for {}.", local_path.display()));
-            }
-            Err(error) => self.settings_notice = Some(error.to_string()),
-        }
+            Ok(_) => (
+                format!("Download queued for {}.", local_path.display()),
+                NotificationLevel::Info,
+            ),
+            Err(error) => (error.to_string(), NotificationLevel::Error),
+        };
+        self.push_notification("SSH transfer", detail, level);
         cx.notify();
     }
 
@@ -2904,28 +2894,34 @@ impl WorkspaceView {
         remote_path: RemotePath,
         cx: &mut Context<Self>,
     ) {
-        match self
+        let (detail, level) = match self
             .services
             .ssh
             .start_remote_edit(host_id, remote_path.clone())
         {
-            Ok(_) => {
-                self.settings_notice = Some(format!(
-                    "Preparing remote edit for {}.",
-                    remote_path.as_str()
-                ));
-            }
-            Err(error) => self.settings_notice = Some(error.to_string()),
-        }
+            Ok(_) => (
+                format!("Preparing remote edit for {}.", remote_path.as_str()),
+                NotificationLevel::Info,
+            ),
+            Err(error) => (error.to_string(), NotificationLevel::Error),
+        };
+        self.push_notification("SSH remote edit", detail, level);
         cx.notify();
     }
 
     fn cancel_transfer(&mut self, id: TransferId, cx: &mut Context<Self>) {
-        if self.services.ssh.cancel_transfer(id) {
-            self.settings_notice = Some("Transfer cancellation requested".to_owned());
+        let (detail, level) = if self.services.ssh.cancel_transfer(id) {
+            (
+                "Transfer cancellation requested".to_owned(),
+                NotificationLevel::Warning,
+            )
         } else {
-            self.settings_notice = Some("Transfer is no longer active".to_owned());
-        }
+            (
+                "Transfer is no longer active".to_owned(),
+                NotificationLevel::Info,
+            )
+        };
+        self.push_notification("SSH transfer", detail, level);
         cx.notify();
     }
 
@@ -2942,15 +2938,14 @@ impl WorkspaceView {
                 transfer.local_path.clone(),
             ),
         };
-        match self.services.ssh.start_transfer(request) {
-            Ok(_) => {
-                self.settings_notice = Some(format!(
-                    "Retry queued for {}",
-                    transfer_display_name(&transfer)
-                ));
-            }
-            Err(error) => self.settings_notice = Some(error.to_string()),
-        }
+        let (detail, level) = match self.services.ssh.start_transfer(request) {
+            Ok(_) => (
+                format!("Retry queued for {}", transfer_display_name(&transfer)),
+                NotificationLevel::Info,
+            ),
+            Err(error) => (error.to_string(), NotificationLevel::Error),
+        };
+        self.push_notification("SSH transfer", detail, level);
         cx.notify();
     }
 
@@ -3002,7 +2997,7 @@ impl WorkspaceView {
         }
 
         rejected += paths.len().saturating_sub(MAX_DROPPED_FILES);
-        self.settings_notice = Some(match (queued, rejected, first_error) {
+        let detail = match (queued, rejected, first_error) {
             (0, _, Some(error)) => format!("No files were queued: {error}"),
             (0, _, None) => {
                 "Drop regular files into the SFTP area; folders are not uploaded in the MVP."
@@ -3018,7 +3013,13 @@ impl WorkspaceView {
             (queued, rejected, None) => {
                 format!("Queued {queued} file(s); skipped {rejected} non-file or excess item(s).")
             }
-        });
+        };
+        let level = if queued == 0 {
+            NotificationLevel::Warning
+        } else {
+            NotificationLevel::Info
+        };
+        self.push_notification("SSH upload", detail, level);
         cx.notify();
     }
 
@@ -3077,11 +3078,15 @@ impl WorkspaceView {
                     && snapshot.state == TransferState::Completed
                     && self.remote_browser_contains(snapshot.host_id, &snapshot.remote_path);
                 if matches!(snapshot.state, TransferState::Completed) {
-                    self.settings_notice = Some(format!(
-                        "{} completed: {}",
-                        transfer_direction_label(snapshot.direction),
-                        transfer_display_name(&snapshot)
-                    ));
+                    self.push_notification(
+                        "SSH transfer",
+                        format!(
+                            "{} completed: {}",
+                            transfer_direction_label(snapshot.direction),
+                            transfer_display_name(&snapshot)
+                        ),
+                        NotificationLevel::Success,
+                    );
                 }
                 self.transfers.insert(snapshot.id, snapshot);
                 if refresh_remote_directory {
@@ -3091,55 +3096,67 @@ impl WorkspaceView {
             SshEvent::RemoteEditUpdated(snapshot) => match snapshot.state {
                 RemoteEditState::Ready => {
                     if let Some(local_path) = snapshot.local_path.as_deref() {
-                        self.settings_notice = match open_local_target(
+                        let (detail, level) = match open_local_target(
                             local_path,
                             TargetLocation::default(),
                         ) {
-                            Ok(()) => Some(format!(
-                                "Editing {}. Saves are synchronized through SFTP after a remote conflict check.",
-                                snapshot.remote_path.as_str()
-                            )),
-                            Err(error) => Some(error),
+                            Ok(()) => (
+                                format!(
+                                    "Editing {}. Saves are synchronized through SFTP after a remote conflict check.",
+                                    snapshot.remote_path.as_str()
+                                ),
+                                NotificationLevel::Info,
+                            ),
+                            Err(error) => (error, NotificationLevel::Error),
                         };
+                        self.push_notification("SSH remote edit", detail, level);
                     }
                 }
                 RemoteEditState::Saved => {
                     let refresh_remote_directory =
                         self.remote_browser_contains(snapshot.host_id, &snapshot.remote_path);
-                    self.settings_notice = Some(format!(
-                        "Remote edit saved: {}",
-                        snapshot.remote_path.as_str()
-                    ));
+                    self.push_notification(
+                        "SSH remote edit",
+                        format!("Remote edit saved: {}", snapshot.remote_path.as_str()),
+                        NotificationLevel::Success,
+                    );
                     if refresh_remote_directory {
                         self.refresh_remote_browser(window, cx);
                     }
                 }
                 RemoteEditState::Conflict | RemoteEditState::Failed => {
-                    self.settings_notice = snapshot.error.or_else(|| {
-                        Some(format!(
+                    let detail = snapshot.error.unwrap_or_else(|| {
+                        format!(
                             "Remote edit could not continue: {}",
                             snapshot.remote_path.as_str()
-                        ))
+                        )
                     });
+                    self.push_notification("SSH remote edit", detail, NotificationLevel::Error);
                 }
                 RemoteEditState::Closed => {
                     if let Some(error) = snapshot.error {
-                        self.settings_notice = Some(error);
+                        self.push_notification(
+                            "SSH remote edit",
+                            error,
+                            NotificationLevel::Warning,
+                        );
                     }
                 }
                 _ => {}
             },
             SshEvent::ForwardStatus { detail, .. } => {
                 if let Some(detail) = detail {
-                    self.settings_notice = Some(detail);
+                    self.push_notification("SSH forwarding", detail, NotificationLevel::Info);
                 }
             }
-            SshEvent::Warning(message) => self.settings_notice = Some(message),
+            SshEvent::Warning(message) => {
+                self.push_notification("SSH warning", message, NotificationLevel::Warning)
+            }
         }
     }
 
     fn new_tab_action(&mut self, _: &NewTab, window: &mut Window, cx: &mut Context<Self>) {
-        let index = self.tabs.len();
+        let index = self.active_tab.saturating_add(1).min(self.tabs.len());
         self.create_tab(index, false, window, cx);
     }
 
@@ -3153,6 +3170,43 @@ impl WorkspaceView {
 
     fn request_close_active(&mut self, cx: &mut Context<Self>) {
         self.request_close_at(self.active_tab, cx);
+    }
+
+    pub fn should_close_window(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.allow_window_close_once {
+            self.allow_window_close_once = false;
+            return true;
+        }
+        let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.pane.read(cx).requires_close_confirmation())
+        else {
+            return true;
+        };
+        self.window_close_pending = true;
+        self.active_tab = index;
+        self.screen = WorkspaceScreen::Terminal;
+        self.close_confirmation = Some(index);
+        cx.notify();
+        false
+    }
+
+    fn continue_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.pane.read(cx).requires_close_confirmation())
+        else {
+            self.window_close_pending = false;
+            self.allow_window_close_once = true;
+            window.remove_window();
+            return;
+        };
+        self.active_tab = index;
+        self.screen = WorkspaceScreen::Terminal;
+        self.close_confirmation = Some(index);
+        cx.notify();
     }
 
     fn request_close_at(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -3335,6 +3389,39 @@ impl WorkspaceView {
 
     fn open_settings_action(&mut self, _: &OpenSettings, _: &mut Window, cx: &mut Context<Self>) {
         self.open_settings(cx);
+    }
+
+    fn adjust_text_size(&mut self, delta: f32, window: &mut Window, cx: &mut Context<Self>) {
+        self.config.terminal.font_size = (self.config.terminal.font_size + delta).clamp(8.0, 24.0);
+        self.config.appearance.ui_font_size =
+            (self.config.appearance.ui_font_size + delta).clamp(8.0, 24.0);
+        self.config.appearance.typography_customized = true;
+        self.save_config(window, cx);
+    }
+
+    fn increase_text_size(
+        &mut self,
+        _: &IncreaseTextSize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.adjust_text_size(1.0, window, cx);
+    }
+
+    fn decrease_text_size(
+        &mut self,
+        _: &DecreaseTextSize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.adjust_text_size(-1.0, window, cx);
+    }
+
+    fn reset_text_size(&mut self, _: &ResetTextSize, window: &mut Window, cx: &mut Context<Self>) {
+        self.config.terminal.font_size = 10.0;
+        self.config.appearance.ui_font_size = 10.5;
+        self.config.appearance.typography_customized = true;
+        self.save_config(window, cx);
     }
 
     fn clear_visual_history(
@@ -4249,20 +4336,6 @@ impl WorkspaceView {
                         }),
                 )
             })
-            .when_some(self.settings_notice.clone(), |this, notice| {
-                this.child(
-                    div()
-                        .mx_3()
-                        .mb_2()
-                        .rounded_md()
-                        .bg(Palette::surface())
-                        .px_2()
-                        .py_2()
-                        .text_size(px(9.5))
-                        .text_color(Palette::muted())
-                        .child(notice),
-                )
-            })
             .child(
                 div()
                     .flex()
@@ -4721,42 +4794,59 @@ impl WorkspaceView {
                         this.children(hosts.into_iter().enumerate().map(|(index, host)| {
                             let host_id = host.id;
                             let edit_host = host.clone();
-                            let mode_host = host.clone();
-                            let enhanced_mode = host.remote_mode == RemoteMode::Enhanced;
                             let broker_status = self
                                 .ssh_status
                                 .get(&host_id)
                                 .copied()
                                 .unwrap_or(ConnectionStatus::Offline);
-                            let connecting = self.ssh_connecting == Some(host_id);
+                            let connecting = self.ssh_connecting == Some(host_id)
+                                || matches!(
+                                    broker_status,
+                                    ConnectionStatus::Resolving
+                                        | ConnectionStatus::TrustRequired
+                                        | ConnectionStatus::Authenticating
+                                        | ConnectionStatus::Reconnecting
+                                        | ConnectionStatus::Closing
+                                );
                             let presence = self.ssh_tab_presence(host_id, cx);
-                            let (presence_label, presence_color) =
-                                ssh_presence_status(presence, broker_status, connecting);
-                            let detail = if presence.live_count == 0 && presence.ended_count > 0 {
-                                self.ssh_status_detail.get(&host_id).cloned().or_else(|| {
-                                    Some(
-                                        "Interactive SSH session ended; the reusable OpenSSH master may still be available"
-                                            .to_owned(),
-                                    )
-                                })
-                            } else if matches!(
+                            let failed = matches!(
                                 broker_status,
-                                ConnectionStatus::Degraded | ConnectionStatus::Failed
-                            ) {
-                                self.ssh_status_detail.get(&host_id).cloned()
+                                ConnectionStatus::Failed | ConnectionStatus::Degraded
+                            );
+                            let connected = presence.has_live_session()
+                                && broker_status == ConnectionStatus::Connected;
+                            let status_color = if connected {
+                                Palette::success()
+                            } else if failed {
+                                Palette::danger()
+                            } else if connecting {
+                                Palette::accent()
                             } else {
-                                None
+                                Palette::faint()
+                            };
+                            let progress_width = match broker_status {
+                                ConnectionStatus::Resolving => Some(64.0),
+                                ConnectionStatus::TrustRequired => Some(118.0),
+                                ConnectionStatus::Authenticating => Some(184.0),
+                                ConnectionStatus::Reconnecting => Some(228.0),
+                                ConnectionStatus::Connected => Some(320.0),
+                                ConnectionStatus::Closing => Some(260.0),
+                                ConnectionStatus::Offline
+                                | ConnectionStatus::Degraded
+                                | ConnectionStatus::Failed => None,
                             };
                             div()
                                 .id(("ssh-host", index))
-                                .mx_3()
-                                .mb_2()
-                                .rounded_lg()
-                                .border_1()
+                                .relative()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .w_full()
+                                .h(px(46.0))
+                                .border_b_1()
                                 .border_color(Palette::border())
                                 .bg(Palette::background())
                                 .px_3()
-                                .py_3()
                                 .cursor_pointer()
                                 .hover(|this| this.bg(Palette::surface_raised()))
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -4769,218 +4859,56 @@ impl WorkspaceView {
                                 .child(
                                     div()
                                         .flex()
-                                        .items_start()
-                                        .justify_between()
+                                        .items_center()
                                         .gap_2()
+                                        .min_w_0()
                                         .child(
                                             div()
-                                                .flex()
-                                                .flex_col()
-                                                .min_w_0()
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap_2()
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(11.0))
-                                                                .text_color(Palette::foreground())
-                                                                .child(host.label.clone()),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .rounded_md()
-                                                                .border_1()
-                                                                .border_color(if host.remote_mode == RemoteMode::Enhanced {
-                                                                    Palette::accent()
-                                                                } else {
-                                                                    Palette::border()
-                                                                })
-                                                                .bg(if host.remote_mode == RemoteMode::Enhanced {
-                                                                    rgba_opacity(Palette::accent(), 0.10)
-                                                                } else {
-                                                                    Palette::surface_muted()
-                                                                })
-                                                                .px_2()
-                                                                .py(px(1.0))
-                                                                .text_size(px(8.0))
-                                                                .text_color(if host.remote_mode == RemoteMode::Enhanced {
-                                                                    Palette::accent()
-                                                                } else {
-                                                                    Palette::faint()
-                                                                })
-                                                                .child(if host.remote_mode == RemoteMode::Enhanced {
-                                                                    "Enhanced"
-                                                                } else {
-                                                                    "Classic"
-                                                                }),
-                                                        ),
-                                                )
-                                                .child(ssh_host_address(&host)),
+                                                .size(px(7.0))
+                                                .rounded_full()
+                                                .bg(status_color),
                                         )
                                         .child(
                                             div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_2()
-                                                .child(
-                                                    div()
-                                                        .text_size(px(8.5))
-                                                        .text_color(presence_color)
-                                                        .child(presence_label),
-                                                )
-                                                .when_some(detail.clone(), |this, detail| {
-                                                    let tooltip_group: SharedString =
-                                                        format!("ssh-status-detail-{index}").into();
-                                                    let copy_detail = detail.clone();
-                                                    this.child(
-                                                        div()
-                                                            .id(("ssh-status-detail", index))
-                                                            .group(tooltip_group.clone())
-                                                            .relative()
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .size(px(16.0))
-                                                            .rounded_full()
-                                                            .border_1()
-                                                            .border_color(Palette::accent())
-                                                            .cursor_pointer()
-                                                            .text_size(px(9.0))
-                                                            .text_color(Palette::accent())
-                                                            .child("!")
-                                                            .child(
-                                                                div()
-                                                                    .absolute()
-                                                                    .right_0()
-                                                                    .top(px(20.0))
-                                                                    .w(px(244.0))
-                                                                    .rounded_md()
-                                                                    .border_1()
-                                                                    .border_color(Palette::border())
-                                                                    .bg(Palette::surface_raised())
-                                                                    .shadow_lg()
-                                                                    .occlude()
-                                                                    .px_2()
-                                                                    .py_2()
-                                                                    .opacity(0.0)
-                                                                    .group_hover(tooltip_group, |this| {
-                                                                        this.opacity(1.0)
-                                                                    })
-                                                                    .text_size(px(9.0))
-                                                                    .text_color(Palette::foreground())
-                                                                    .child(brief_ssh_detail(&detail)),
-                                                            )
-                                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                                cx.stop_propagation();
-                                                                cx.write_to_clipboard(
-                                                                    ClipboardItem::new_string(copy_detail.clone()),
-                                                                );
-                                                                this.settings_notice = Some(
-                                                                    "SSH disconnect detail copied to the clipboard."
-                                                                        .to_owned(),
-                                                                );
-                                                                cx.notify();
-                                                            })),
-                                                    )
-                                                })
-                                                .child(
-                                                    div()
-                                                        .id(("edit-ssh-host", index))
-                                                        .cursor_pointer()
-                                                        .rounded_md()
-                                                        .px_2()
-                                                        .py_1()
-                                                        .text_size(px(10.0))
-                                                        .text_color(Palette::muted())
-                                                        .hover(|this| this.bg(Palette::surface()))
-                                                        .child("✎")
-                                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                                            cx.stop_propagation();
-                                                            this.begin_edit_ssh_host(
-                                                                edit_host.clone(),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        })),
-                                                ),
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_size(px(10.5))
+                                                .text_color(Palette::foreground())
+                                                .child(host.label.clone()),
                                         ),
                                 )
                                 .child(
                                     div()
-                                        .mt_2()
+                                        .id(("edit-ssh-host", index))
                                         .flex()
-                                        .flex_wrap()
                                         .items_center()
-                                        .gap_2()
-                                        .child(sidebar_button(
-                                            ("toggle-ssh-blocks", index),
-                                            if enhanced_mode { "Blocks on" } else { "Blocks off" },
-                                            cx.listener(move |this, _, window, cx| {
-                                                cx.stop_propagation();
-                                                let mode = if enhanced_mode {
-                                                    RemoteMode::Classic
-                                                } else {
-                                                    RemoteMode::Enhanced
-                                                };
-                                                this.set_ssh_host_remote_mode(
-                                                    mode_host.clone(),
-                                                    mode,
-                                                    window,
-                                                    cx,
-                                                );
-                                            }),
-                                        ))
-                                        .when(presence.has_live_session(), |this| {
-                                            this.child(sidebar_button(
-                                                ("open-ssh-host", index),
-                                                "Open",
-                                                cx.listener(move |this, _, window, cx| {
-                                                    cx.stop_propagation();
-                                                    let _ = this.open_existing_ssh_tab(
-                                                        host_id, window, cx,
-                                                    );
-                                                }),
-                                            ))
+                                        .justify_center()
+                                        .size(px(28.0))
+                                        .cursor_pointer()
+                                        .text_size(px(12.0))
+                                        .text_color(Palette::muted())
+                                        .hover(|this| {
+                                            this.bg(Palette::surface())
+                                                .text_color(Palette::foreground())
                                         })
-                                        .child(sidebar_button(
-                                            ("new-ssh-host-session", index),
-                                            "New",
-                                            cx.listener(move |this, _, window, cx| {
-                                                cx.stop_propagation();
-                                                this.connect_new_ssh_session(
-                                                    host_id, window, cx,
-                                                );
-                                            }),
-                                        ))
-                                        .when(
-                                            presence.has_live_session()
-                                                && broker_status == ConnectionStatus::Connected,
-                                            |this| {
-                                                this.child(sidebar_button(
-                                                    ("browse-ssh-host", index),
-                                                    "Files",
-                                                    cx.listener(move |this, _, window, cx| {
-                                                        cx.stop_propagation();
-                                                        this.browse_remote_home(
-                                                            host_id, window, cx,
-                                                        );
-                                                    }),
-                                                ))
-                                                .child(sidebar_button(
-                                                    ("disconnect-ssh-host", index),
-                                                    "Disconnect",
-                                                    cx.listener(move |this, _, window, cx| {
-                                                        cx.stop_propagation();
-                                                        this.disconnect_ssh_host(
-                                                            host_id, window, cx,
-                                                        );
-                                                    }),
-                                                ))
-                                            },
-                                        ),
+                                        .child("✎")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.begin_edit_ssh_host(edit_host.clone(), window, cx);
+                                        })),
                                 )
+                                .when_some(progress_width, |this, width| {
+                                    this.child(
+                                        div()
+                                            .absolute()
+                                            .bottom_0()
+                                            .left_0()
+                                            .h(px(2.0))
+                                            .w(px(width))
+                                            .bg(status_color),
+                                    )
+                                })
                         }))
                     })
             )
@@ -5367,12 +5295,6 @@ impl WorkspaceView {
                 .cloned()
                 .unwrap_or_else(|| connection_status_stage(connection_status).to_owned())
         };
-        let logs = self
-            .ssh_connection_log
-            .get(&host_id)
-            .cloned()
-            .unwrap_or_default();
-
         div()
             .id("ssh-connection-overlay")
             .absolute()
@@ -5454,17 +5376,7 @@ impl WorkspaceView {
                                         Palette::warning()
                                     })
                                     .child(detail),
-                            )
-                            .children(logs.into_iter().map(|entry| {
-                                div()
-                                    .mt_1()
-                                    .font_family(
-                                        self.config.terminal.resolved_font_family().to_owned(),
-                                    )
-                                    .text_size(px(9.5))
-                                    .text_color(Palette::muted())
-                                    .child(format!("• {entry}"))
-                            })),
+                            ),
                     )
                     .child(
                         div()
@@ -5595,6 +5507,140 @@ impl WorkspaceView {
             }))
     }
 
+    fn render_notifications(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let items = self
+            .notifications
+            .iter()
+            .take(24)
+            .cloned()
+            .collect::<Vec<_>>();
+        div()
+            .id("notification-feed")
+            .absolute()
+            .top(px(42.0))
+            .right(px(52.0))
+            .w(px(390.0))
+            .max_h(px(520.0))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .rounded_lg()
+            .border_1()
+            .border_color(Palette::border())
+            .bg(Palette::surface_raised())
+            .shadow_lg()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(Palette::border())
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(Palette::foreground())
+                            .child("Notifications"),
+                    )
+                    .when(!items.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .id("clear-notifications")
+                                .cursor_pointer()
+                                .rounded_md()
+                                .px_2()
+                                .py_1()
+                                .text_size(px(9.5))
+                                .text_color(Palette::muted())
+                                .hover(|this| this.bg(Palette::surface()))
+                                .child("Clear")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.notifications.clear();
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .max_h(px(474.0))
+                    .overflow_y_scrollbar()
+                    .when(items.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .px_3()
+                                .py_5()
+                                .text_size(px(10.5))
+                                .text_color(Palette::faint())
+                                .child("No notifications yet"),
+                        )
+                    })
+                    .children(items.into_iter().map(|item| {
+                        let copy_detail = item.detail.clone();
+                        let color = match item.level {
+                            NotificationLevel::Info => Palette::accent(),
+                            NotificationLevel::Success => Palette::success(),
+                            NotificationLevel::Warning => Palette::warning(),
+                            NotificationLevel::Error => Palette::danger(),
+                        };
+                        div()
+                            .id(("notification", item.id as usize))
+                            .flex()
+                            .cursor_pointer()
+                            .items_start()
+                            .gap_2()
+                            .px_3()
+                            .py_2()
+                            .border_b_1()
+                            .border_color(Palette::border())
+                            .bg(if item.unread {
+                                rgba_opacity(color, 0.08)
+                            } else {
+                                Palette::surface_raised()
+                            })
+                            .child(div().mt_1().size(px(7.0)).rounded_full().bg(color))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(Palette::foreground())
+                                            .child(item.title),
+                                    )
+                                    .child(
+                                        div()
+                                            .mt_1()
+                                            .w_full()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_wrap()
+                                            .text_size(px(9.5))
+                                            .text_color(Palette::muted())
+                                            .child(item.detail),
+                                    ),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    copy_detail.clone(),
+                                ));
+                                this.push_notification(
+                                    "Copied to clipboard",
+                                    "Notification detail copied",
+                                    NotificationLevel::Info,
+                                );
+                                cx.notify();
+                            }))
+                    })),
+            )
+    }
+
     fn render_top_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active_tab = self.active_tab;
         let fullscreen = window.is_fullscreen();
@@ -5608,7 +5654,7 @@ impl WorkspaceView {
         // current pinned GPUI revision.  Reserve fixed controls, the new-tab button,
         // and a small double-clickable gap, then shrink tabs deterministically.
         let fullscreen_width = if fullscreen { 118.0 } else { 42.0 };
-        let fixed_width = 92.0 + fullscreen_width + mascot_width + 42.0 + 54.0 + 42.0 + 24.0;
+        let fixed_width = 92.0 + fullscreen_width + mascot_width + 42.0 + 42.0 + 54.0 + 42.0 + 24.0;
         let available_width = pixels_max(window.viewport_size().width - px(fixed_width), px(0.0));
         let visible_tab_count = self.tabs.len() + usize::from(self.settings_tab_open);
         let tab_width = if visible_tab_count == 0 {
@@ -5992,7 +6038,12 @@ impl WorkspaceView {
                             })
                             .child("+")
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.create_tab(this.tabs.len(), false, window, cx);
+                                this.create_tab(
+                                    this.active_tab.saturating_add(1),
+                                    false,
+                                    window,
+                                    cx,
+                                );
                                 this.tab_scroll.scroll_to_item(this.active_tab);
                             })),
                     )
@@ -6015,7 +6066,12 @@ impl WorkspaceView {
                                         if double_click { None } else { Some(now) };
                                     if double_click {
                                         cx.stop_propagation();
-                                        this.create_tab(this.tabs.len(), false, window, cx);
+                                        this.create_tab(
+                                            this.active_tab.saturating_add(1),
+                                            false,
+                                            window,
+                                            cx,
+                                        );
                                         this.tab_scroll.scroll_to_item(this.active_tab);
                                     }
                                 }),
@@ -6088,6 +6144,51 @@ impl WorkspaceView {
                         cx.notify();
                     })),
             )
+            .child({
+                let unread = self.notifications.iter().filter(|item| item.unread).count();
+                div()
+                    .id("notification-bell")
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(42.0))
+                    .h_full()
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .text_size(px(15.0))
+                    .text_color(if self.notifications_open {
+                        Palette::accent()
+                    } else {
+                        Palette::muted()
+                    })
+                    .hover(|this| this.bg(Palette::surface_raised()))
+                    .child(notification_bell_icon(self.notifications_open))
+                    .when(unread > 0, |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .top(px(9.0))
+                                .right(px(8.0))
+                                .size(px(6.0))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(Palette::background())
+                                .bg(Palette::accent()),
+                        )
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.notifications_open = !this.notifications_open;
+                        if this.notifications_open {
+                            for item in &mut this.notifications {
+                                item.unread = false;
+                            }
+                        }
+                        this.menu_open = false;
+                        this.tab_menu = None;
+                        cx.notify();
+                    }))
+            })
             .child(
                 div()
                     .id("workspace-menu")
@@ -6112,6 +6213,7 @@ impl WorkspaceView {
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.menu_open = !this.menu_open;
+                        this.notifications_open = false;
                         this.tab_menu = None;
                         cx.notify();
                     })),
@@ -6874,13 +6976,36 @@ impl WorkspaceView {
                     "assets/mascot/nexus-mascot.toml".to_owned(),
                 )),
             SettingsSection::Terminal => header
-                .child(setting_value_row(
-                    "Font family",
+                .child(setting_choice_row(
+                    "Monospace font",
                     self.config.terminal.resolved_font_family().to_owned(),
+                    "terminal-font-family-cycle",
+                    cx.listener(|this, _, window, cx| {
+                        this.config.terminal.font_family = next_font_family(
+                            this.config.terminal.resolved_font_family(),
+                            MONOSPACE_FONT_CHOICES,
+                        );
+                        this.config.appearance.typography_customized = true;
+                        this.save_config(window, cx);
+                    }),
                 ))
-                .child(setting_value_row(
-                    "Font size",
-                    format!("{:.1} pt", self.config.terminal.font_size),
+                .child(setting_stepper_row(
+                    "Terminal font size",
+                    format!("{:.1} px", self.config.terminal.font_size),
+                    "terminal-font-size-minus",
+                    "terminal-font-size-plus",
+                    cx.listener(|this, _, window, cx| {
+                        this.config.terminal.font_size =
+                            (this.config.terminal.font_size - 1.0).clamp(8.0, 24.0);
+                        this.config.appearance.typography_customized = true;
+                        this.save_config(window, cx);
+                    }),
+                    cx.listener(|this, _, window, cx| {
+                        this.config.terminal.font_size =
+                            (this.config.terminal.font_size + 1.0).clamp(8.0, 24.0);
+                        this.config.appearance.typography_customized = true;
+                        this.save_config(window, cx);
+                    }),
                 ))
                 .child(setting_value_row(
                     "TERM",
@@ -6985,6 +7110,37 @@ impl WorkspaceView {
                                 ),
                         ),
                 )
+                .child(setting_choice_row(
+                    "Interface font",
+                    self.config.appearance.resolved_ui_font_family().to_owned(),
+                    "ui-font-family-cycle",
+                    cx.listener(|this, _, window, cx| {
+                        this.config.appearance.ui_font_family = next_font_family(
+                            this.config.appearance.resolved_ui_font_family(),
+                            UI_FONT_CHOICES,
+                        );
+                        this.config.appearance.typography_customized = true;
+                        this.save_config(window, cx);
+                    }),
+                ))
+                .child(setting_stepper_row(
+                    "Interface font size",
+                    format!("{:.1} px", self.config.appearance.ui_font_size),
+                    "ui-font-size-minus",
+                    "ui-font-size-plus",
+                    cx.listener(|this, _, window, cx| {
+                        this.config.appearance.ui_font_size =
+                            (this.config.appearance.ui_font_size - 1.0).clamp(8.0, 24.0);
+                        this.config.appearance.typography_customized = true;
+                        this.save_config(window, cx);
+                    }),
+                    cx.listener(|this, _, window, cx| {
+                        this.config.appearance.ui_font_size =
+                            (this.config.appearance.ui_font_size + 1.0).clamp(8.0, 24.0);
+                        this.config.appearance.typography_customized = true;
+                        this.save_config(window, cx);
+                    }),
+                ))
                 .child(toggle_row(
                     "Sync with OS",
                     "Automatically follow the system appearance setting.",
@@ -8099,6 +8255,7 @@ impl WorkspaceView {
                                 false,
                                 cx.listener(|this, _, _, cx| {
                                     this.close_confirmation = None;
+                                    this.window_close_pending = false;
                                     cx.notify();
                                 }),
                             ))
@@ -8106,8 +8263,11 @@ impl WorkspaceView {
                                 "confirm-close",
                                 "Terminate and close",
                                 true,
-                                cx.listener(move |this, _, _, cx| {
+                                cx.listener(move |this, _, window, cx| {
                                     this.close_tab_at(index, cx);
+                                    if this.window_close_pending {
+                                        this.continue_window_close(window, cx);
+                                    }
                                 }),
                             )),
                     ),
@@ -8160,6 +8320,9 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::open_session_launcher_action))
             .on_action(cx.listener(Self::open_ai_panel_action))
             .on_action(cx.listener(Self::toggle_full_screen))
+            .on_action(cx.listener(Self::increase_text_size))
+            .on_action(cx.listener(Self::decrease_text_size))
+            .on_action(cx.listener(Self::reset_text_size))
             .on_key_down(cx.listener(|this, _, window, cx| {
                 this.reconnect_active_ssh_if_needed(window, cx);
             }))
@@ -8167,6 +8330,8 @@ impl Render for WorkspaceView {
             .flex_col()
             .size_full()
             .bg(Palette::background())
+            .font_family(self.config.appearance.resolved_ui_font_family().to_owned())
+            .text_size(px(self.config.appearance.ui_font_size))
             .text_color(Palette::foreground())
             .child(self.render_top_bar(window, cx))
             .when(self.screen == WorkspaceScreen::Terminal, |this| {
@@ -8232,6 +8397,9 @@ impl Render for WorkspaceView {
                 |this, menu| this.child(self.render_tab_color_submenu_overlay(menu, window, cx)),
             )
             .when(self.menu_open, |this| this.child(self.render_menu(cx)))
+            .when(self.notifications_open, |this| {
+                this.child(self.render_notifications(cx))
+            })
             .when(self.pending_project_workspace.is_some(), |this| {
                 this.child(self.render_project_workspace_review(cx))
             })
@@ -8541,6 +8709,123 @@ fn running_command_layout_option(
         .on_click(listener)
 }
 
+const MONOSPACE_FONT_CHOICES: &[&str] = &["Menlo", "JetBrains Mono", "Monaco", "Fira Code"];
+const UI_FONT_CHOICES: &[&str] = &[".SystemUIFont", "Helvetica Neue", "Inter"];
+
+fn next_font_family(current: &str, choices: &[&str]) -> String {
+    let index = choices
+        .iter()
+        .position(|candidate| candidate.eq_ignore_ascii_case(current))
+        .unwrap_or(0);
+    choices[(index + 1) % choices.len()].to_owned()
+}
+
+fn setting_choice_row(
+    title: &'static str,
+    value: String,
+    id: &'static str,
+    listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .mt_5()
+        .child(
+            div()
+                .text_size(px(11.5))
+                .text_color(Palette::foreground())
+                .child(title),
+        )
+        .child(
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .gap_2()
+                .min_w(px(190.0))
+                .rounded_md()
+                .border_1()
+                .border_color(Palette::border())
+                .bg(Palette::surface())
+                .px_3()
+                .py_2()
+                .cursor_pointer()
+                .text_size(px(10.5))
+                .text_color(Palette::muted())
+                .hover(|this| this.bg(Palette::surface_raised()))
+                .child(div().flex_1().child(value))
+                .child(div().text_color(Palette::accent()).child("↻"))
+                .on_click(listener),
+        )
+}
+
+fn setting_stepper_row(
+    title: &'static str,
+    value: String,
+    minus_id: &'static str,
+    plus_id: &'static str,
+    minus: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    plus: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .mt_5()
+        .child(
+            div()
+                .text_size(px(11.5))
+                .text_color(Palette::foreground())
+                .child(title),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .rounded_md()
+                .border_1()
+                .border_color(Palette::border())
+                .bg(Palette::surface())
+                .child(
+                    div()
+                        .id(minus_id)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(30.0))
+                        .h(px(30.0))
+                        .cursor_pointer()
+                        .text_color(Palette::muted())
+                        .hover(|this| this.bg(Palette::surface_raised()))
+                        .child("−")
+                        .on_click(minus),
+                )
+                .child(
+                    div()
+                        .min_w(px(82.0))
+                        .px_3()
+                        .text_size(px(10.5))
+                        .text_color(Palette::foreground())
+                        .child(value),
+                )
+                .child(
+                    div()
+                        .id(plus_id)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(30.0))
+                        .h(px(30.0))
+                        .cursor_pointer()
+                        .text_color(Palette::muted())
+                        .hover(|this| this.bg(Palette::surface_raised()))
+                        .child("+")
+                        .on_click(plus),
+                ),
+        )
+}
+
 fn toggle_row(
     title: &'static str,
     description: &'static str,
@@ -8728,6 +9013,48 @@ fn remote_nav_button(
                 .hover(|this| this.bg(Palette::surface_raised()))
                 .on_click(listener)
         })
+}
+
+fn notification_bell_icon(active: bool) -> impl IntoElement {
+    let color = if active {
+        Palette::accent()
+    } else {
+        Palette::muted()
+    };
+    div()
+        .relative()
+        .w(px(15.0))
+        .h(px(16.0))
+        .child(
+            div()
+                .absolute()
+                .top(px(2.0))
+                .left(px(3.0))
+                .w(px(9.0))
+                .h(px(10.0))
+                .rounded_lg()
+                .border_1()
+                .border_color(color),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(px(11.0))
+                .left(px(1.0))
+                .w(px(13.0))
+                .h(px(2.0))
+                .rounded_sm()
+                .bg(color),
+        )
+        .child(
+            div()
+                .absolute()
+                .bottom(px(0.0))
+                .left(px(6.0))
+                .size(px(3.0))
+                .rounded_full()
+                .bg(color),
+        )
 }
 
 fn side_panel_toggle_icon(active: bool) -> impl IntoElement {
@@ -8954,30 +9281,6 @@ fn side_panel_tab(
         .on_click(listener)
 }
 
-fn sidebar_button(
-    id: impl Into<gpui::ElementId>,
-    label: &'static str,
-    listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .rounded_md()
-        .border_1()
-        .border_color(Palette::border())
-        .bg(Palette::surface())
-        .px_3()
-        .py_1()
-        .cursor_pointer()
-        .text_size(px(9.5))
-        .text_color(Palette::muted())
-        .hover(|this| {
-            this.bg(Palette::surface_raised())
-                .text_color(Palette::foreground())
-        })
-        .child(label)
-        .on_click(listener)
-}
-
 fn side_panel_icon_button(
     id: &'static str,
     icon: &'static str,
@@ -9020,47 +9323,6 @@ fn side_panel_icon_button(
         .child(div().text_size(px(11.0)).child(icon))
         .child(caption)
         .on_click(listener)
-}
-
-fn ssh_host_address(host: &SshHost) -> AnyElement {
-    let parsed_address = host.hostname.parse::<std::net::IpAddr>().ok();
-    let host_color = if parsed_address.is_some() {
-        Palette::pastel_teal()
-    } else {
-        Palette::faint()
-    };
-    let display_hostname = match parsed_address {
-        Some(std::net::IpAddr::V6(_)) => format!("[{}]", host.hostname),
-        _ => host.hostname.clone(),
-    };
-    div()
-        .mt_1()
-        .flex()
-        .items_center()
-        .min_w_0()
-        .overflow_hidden()
-        .text_size(px(9.0))
-        .when_some(host.ssh_config_alias.clone(), |this, alias| {
-            this.child(div().mr_1().text_color(Palette::muted()).child(alias))
-                .child(div().mr_1().text_color(Palette::faint()).child("·"))
-        })
-        .when(!host.username.is_empty(), |this| {
-            this.child(
-                div()
-                    .text_color(Palette::faint())
-                    .child(host.username.clone()),
-            )
-            .child(div().text_color(Palette::faint()).child("@"))
-        })
-        .child(div().text_color(host_color).child(display_hostname))
-        .when(host.port != 22, |this| {
-            this.child(
-                div()
-                    .text_color(Palette::faint())
-                    .child(format!(":{}", host.port)),
-            )
-        })
-        .into_any_element()
 }
 
 fn form_input(label: &'static str, input: &Entity<InputState>) -> impl IntoElement {
@@ -9127,6 +9389,7 @@ fn clear_input(input: &Entity<InputState>, window: &mut Window, cx: &mut gpui::A
     });
 }
 
+#[cfg(test)]
 fn connection_status_label(status: ConnectionStatus) -> &'static str {
     match status {
         ConnectionStatus::Offline => "offline",
@@ -9141,6 +9404,7 @@ fn connection_status_label(status: ConnectionStatus) -> &'static str {
     }
 }
 
+#[cfg(test)]
 fn ssh_presence_status(
     presence: SshTabPresence,
     broker_status: ConnectionStatus,
@@ -9167,6 +9431,7 @@ fn ssh_presence_status(
     ("ready", Palette::accent())
 }
 
+#[cfg(test)]
 fn status_color(status: ConnectionStatus) -> gpui::Rgba {
     match status {
         ConnectionStatus::Connected => Palette::success(),

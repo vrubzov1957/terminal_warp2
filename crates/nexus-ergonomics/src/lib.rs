@@ -279,6 +279,7 @@ pub struct CompletionRequest {
     pub trigger: CompletionTrigger,
     pub deadline: Instant,
     pub remote_context: bool,
+    pub remote_platform: Option<Arc<str>>,
     pub cancellation: CancellationToken,
 }
 
@@ -750,6 +751,7 @@ fn completion_worker(receiver: &Receiver<CompletionJob>, context: &Arc<ProviderC
         candidates.extend(history_candidates(context, &job.request, &token));
         candidates.extend(executable_candidates(context, &job.request, &token));
         candidates.extend(catalog_candidates(context, &job.request, &token));
+        candidates.extend(static_command_candidates(context, &job.request, &token));
         candidates.extend(environment_candidates(&job.request, &token));
         candidates.extend(static_candidates(context, &job.request, &token));
         candidates.extend(project_task_candidates(&job.request, &token));
@@ -990,6 +992,64 @@ fn environment_candidates(
         .collect()
 }
 
+fn static_command_candidates(
+    context: &ProviderContext,
+    request: &CompletionRequest,
+    token: &TokenContext,
+) -> Vec<CompletionCandidate> {
+    if !request.remote_context || !token.command_position {
+        return Vec::new();
+    }
+    context
+        .specs
+        .iter()
+        .filter(|spec| static_spec_available(spec, request))
+        .filter(|spec| fuzzy_positions(&spec.command, &token.query).is_some())
+        .map(|spec| {
+            make_candidate(
+                token.replacement,
+                &spec.command,
+                Some("command for remote platform"),
+                CompletionKind::Command,
+                CompletionGroup::Commands,
+                CompletionSource::StaticSpec,
+                82.0,
+                true,
+                false,
+                None,
+                &token.query,
+            )
+        })
+        .collect()
+}
+
+fn static_spec_available(spec: &StaticCommandSpec, request: &CompletionRequest) -> bool {
+    if !request.remote_context {
+        return true;
+    }
+    let platform = request
+        .remote_platform
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match spec.command.as_str() {
+        "apt" | "apt-get" | "apt-cache" | "dpkg" => {
+            platform.contains("ubuntu") || platform.contains("debian")
+        }
+        "dnf" | "yum" => {
+            platform.contains("fedora")
+                || platform.contains("rhel")
+                || platform.contains("centos")
+                || platform.contains("rocky")
+                || platform.contains("alma")
+        }
+        "pacman" => platform.contains("arch"),
+        "zypper" => platform.contains("suse"),
+        "systemctl" | "journalctl" => !platform.contains("alpine"),
+        _ => true,
+    }
+}
+
 fn static_candidates(
     context: &ProviderContext,
     request: &CompletionRequest,
@@ -1000,7 +1060,11 @@ fn static_candidates(
         .split_ascii_whitespace()
         .next()
         .unwrap_or_default();
-    let Some(spec) = context.specs.iter().find(|spec| spec.command == command) else {
+    let Some(spec) = context
+        .specs
+        .iter()
+        .find(|spec| spec.command == command && static_spec_available(spec, request))
+    else {
         return Vec::new();
     };
     let mut values = Vec::new();
@@ -1873,6 +1937,75 @@ fn default_specs() -> Vec<StaticCommandSpec> {
             ],
         ),
         spec(
+            "apt",
+            &[
+                "autoremove",
+                "install",
+                "list",
+                "remove",
+                "search",
+                "show",
+                "update",
+                "upgrade",
+            ],
+            &[
+                "--fix-broken",
+                "--no-install-recommends",
+                "--reinstall",
+                "-y",
+            ],
+        ),
+        spec(
+            "apt-get",
+            &[
+                "autoremove",
+                "dist-upgrade",
+                "download",
+                "install",
+                "remove",
+                "source",
+                "update",
+                "upgrade",
+            ],
+            &[
+                "--download-only",
+                "--fix-broken",
+                "--no-install-recommends",
+                "-y",
+            ],
+        ),
+        spec(
+            "apt-cache",
+            &["depends", "madison", "policy", "rdepends", "search", "show"],
+            &["--installed-names", "--names-only"],
+        ),
+        spec(
+            "dpkg",
+            &[],
+            &[
+                "--configure",
+                "--install",
+                "--list",
+                "--purge",
+                "--remove",
+                "--status",
+            ],
+        ),
+        spec(
+            "journalctl",
+            &[],
+            &[
+                "--boot",
+                "--follow",
+                "--no-pager",
+                "--priority",
+                "--since",
+                "--unit",
+                "--until",
+                "--user-unit",
+            ],
+        ),
+        spec(
             "systemctl",
             &[
                 "daemon-reload",
@@ -2055,6 +2188,7 @@ mod tests {
             trigger: CompletionTrigger::Explicit,
             deadline: Instant::now() + Duration::from_secs(1),
             remote_context: false,
+            remote_platform: None,
             cancellation: CancellationToken::new(),
         };
         let token = token_context(&request.buffer, request.cursor_byte);
@@ -2151,5 +2285,34 @@ mod tests {
             assert!(commands.contains(command), "missing {command}");
         }
         assert!(commands.len() >= 25);
+    }
+
+    #[test]
+    fn ubuntu_remote_static_completion_exposes_apt_family() {
+        let request = CompletionRequest {
+            request_id: RequestId::new(),
+            generation: 1,
+            session_id: SessionId::new(),
+            shell_family: ShellFamily::Bash,
+            buffer: Arc::from("ap"),
+            cursor_byte: 2,
+            cwd: Arc::new(PathBuf::from("/")),
+            git_root: None,
+            trigger: CompletionTrigger::Tab,
+            deadline: Instant::now() + Duration::from_millis(100),
+            remote_context: true,
+            remote_platform: Some(Arc::from("ubuntu")),
+            cancellation: CancellationToken::new(),
+        };
+        let apt = default_specs()
+            .into_iter()
+            .find(|spec| spec.command == "apt")
+            .expect("apt static spec");
+        assert!(static_spec_available(&apt, &request));
+        let fedora = CompletionRequest {
+            remote_platform: Some(Arc::from("fedora")),
+            ..request
+        };
+        assert!(!static_spec_available(&apt, &fedora));
     }
 }

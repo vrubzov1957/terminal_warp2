@@ -42,8 +42,10 @@ for obsolete in [
     "adjust_workspace_search_review_sidebar",
 ]:
     require(obsolete not in pane, f"obsolete Search Review width control remains: {obsolete}")
-require("wrappable_text_chunks" in pane and "workspace_search_wraps_every_long_context_line" in pane,
-        "all-line Search Review wrapping contract is absent")
+require("terminal_hard_wrap_ranges" in pane and "workspace_search_wraps_every_long_context_line" in pane,
+        "all-line Search Review terminal wrapping contract is absent")
+require("wrappable_text_chunks" not in pane,
+        "obsolete flex/word chunk wrapping remains in Search Review")
 require("File found by name" in pane and "Directory found by name" in pane,
         "centered path/name result badge is absent")
 require("review.file_scroll.set_offset" not in pane,

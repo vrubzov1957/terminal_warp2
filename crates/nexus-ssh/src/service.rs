@@ -47,6 +47,12 @@ enum ServiceCommand {
         path: RemotePath,
         reply: flume::Sender<anyhow::Result<Vec<RemoteEntry>>>,
     },
+    ReadSmallFile {
+        host_id: SshHostId,
+        path: RemotePath,
+        max_bytes: usize,
+        reply: flume::Sender<anyhow::Result<Vec<u8>>>,
+    },
     StartTransfer(TransferRequest),
     StartRemoteEdit {
         id: RemoteEditId,
@@ -206,6 +212,20 @@ impl SshService {
         self.request(|reply| ServiceCommand::ListDirectory {
             host_id,
             path,
+            reply,
+        })
+    }
+
+    pub fn read_small_file(
+        &self,
+        host_id: SshHostId,
+        path: RemotePath,
+        max_bytes: usize,
+    ) -> anyhow::Result<flume::Receiver<anyhow::Result<Vec<u8>>>> {
+        self.request(|reply| ServiceCommand::ReadSmallFile {
+            host_id,
+            path,
+            max_bytes,
             reply,
         })
     }
@@ -497,6 +517,33 @@ fn run_worker(
                 if let Err(error) = spawn_result {
                     let _ = reply.send(Err(anyhow::anyhow!(
                         "failed to start SFTP directory worker: {error}"
+                    )));
+                }
+            }
+            ServiceCommand::ReadSmallFile {
+                host_id,
+                path,
+                max_bytes,
+                reply,
+            } => {
+                let connection = broker
+                    .as_ref()
+                    .and_then(|broker| broker.connection_for_host(host_id));
+                let reply_for_worker = reply.clone();
+                let spawn_result = thread::Builder::new()
+                    .name(format!("nexus-sftp-read-{host_id}"))
+                    .spawn(move || {
+                        let result = (|| {
+                            let connection = connection
+                                .ok_or_else(|| anyhow::anyhow!("host is not connected"))?;
+                            let mut client = SftpClient::connect(&connection)?;
+                            client.read_small_file(&path, max_bytes)
+                        })();
+                        let _ = reply_for_worker.send(result);
+                    });
+                if let Err(error) = spawn_result {
+                    let _ = reply.send(Err(anyhow::anyhow!(
+                        "failed to start bounded SFTP read worker: {error}"
                     )));
                 }
             }

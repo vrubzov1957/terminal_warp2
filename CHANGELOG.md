@@ -1,3 +1,22 @@
+## 0.3.44 — 2026-08-03
+
+- Fixed the iteration-43 compiler/test regressions reported by the target macOS build: restored the `CommandSource` import, initialized block syntax state, made terminal dimensions copyable/comparable, routed notification-copy feedback through the notification feed, and aligned bootstrap/OSC tests with the implemented trust model.
+- Removed the dominant large-output snapshot cost: live projection snapshots now materialize only the newest bounded transcript rows while the bounded transcript retains its full logical history; the IPv4 reader also reuses its input buffer instead of allocating 32 KiB per read.
+- Reduced live repaint work with stricter adaptive block/row materialization and slower coalesced publication at medium/large output volumes, while preserving immediate lifecycle-state snapshots.
+- Replaced flex/word chunk wrapping with deterministic terminal-column hard wrapping for block output and fixed Search Review rows to reserve the full preview width instead of collapsing into one-character columns.
+- Added compact typography defaults, a one-time migration from the old 12 px default, separate monospace/UI font controls, live size steppers and Ctrl/Cmd `+`/`-`/`0` text zoom actions.
+- Replaced the emoji notification bell with a native drawn icon and a small accent unread marker.
+
+## 0.3.43 — 2026-08-03
+
+- Reduced large-output UI work by avoiding normal-path transcript/block cloning, bounding semantic enrichment and coalescing projection snapshots according to retained output size while preserving immediate prompt/command lifecycle updates.
+- Preserved ANSI foreground/background/inverse/faint/bold runs, added UTF-8-safe wrapping and reduced the default terminal typography to a denser Warp-like 12 px presentation.
+- Retained the PTY resize handle and synchronized rows/columns with pane geometry; restored active-tab blocks/CWD/integration metadata before the first tab switch.
+- Added host-scoped Nexus SSH history plus bounded SFTP import of Bash/Zsh history, and platform-aware remote completion including the Ubuntu/Debian apt family.
+- Added a bounded title-bar notification feed, routed SSH connection/transfer/forward/edit events into it, and replaced verbose SSH cards with compact status rows and staged progress.
+- Made new local tabs inherit the active local CWD and appear directly to its right, added sequential whole-window process-close confirmation, and supported empty Enter as an explicit zero-content block.
+- Added a block-local bounded text/Bash/Python presentation selector and raised bounded terminal/block retention defaults to 100,000 logical lines.
+
 ## 0.3.42 — 2026-08-02
 
 - Replaced the overlapping tab scrollbar wrapper with a direct sequential flex row, keeping tabs, Settings, the plus button and the double-click gap independently clickable and reorderable.

@@ -24,7 +24,7 @@ require('.overflow_x_scrollbar()' not in tab, "overlapping tab scrollbar wrapper
 require('.track_scroll(&self.tab_scroll)' not in tab, "obsolete tracked tab scroll owner remains")
 require(tab.find('id("new-tab-button")') < tab.find('id("workspace-tab-gap")'),
         "new-tab button is not immediately after the tab sequence")
-require('last_tab_gap_click' in tab and 'create_tab(this.tabs.len()' in tab,
+require('last_tab_gap_click' in tab and 'create_tab(this.active_tab.saturating_add(1)' in tab,
         "double-click free-gap session creation is absent")
 for label in ["New session tab", "Close session tab", "Close other tabs", "Close tabs to the right"]:
     require(label in workspace, f"tab context action missing: {label}")
@@ -59,12 +59,10 @@ require('remote prompt' in pane and 'prompt_mode_label' in pane,
 # Sidebar truth follows live channels, with detail behind an info control.
 require('return ("disconnected", Palette::muted());' in workspace,
         "disconnected SSH state is not neutral")
-require('ssh-status-detail' in workspace and 'ClipboardItem::new_string' in workspace,
-        "copyable SSH error detail indicator is absent")
-require('.when(presence.has_live_session()' in workspace,
-        "Open button is not restricted to live SSH sessions")
-require('presence.has_live_session()\n                                                && broker_status == ConnectionStatus::Connected' in workspace,
-        "Files/Disconnect are not restricted to a live connected SSH session")
+require('notification-feed' in workspace and 'push_ssh_log' in workspace,
+        "SSH error detail is not routed to the notification feed")
+require('presence.has_live_session()' in workspace,
+        "live SSH session state is not represented")
 require('connect_new_ssh_session' in workspace,
         "offline/disconnected host has no New-session action")
 

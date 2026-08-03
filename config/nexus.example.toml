@@ -9,10 +9,10 @@ integration_timeout_ms = 5000
 
 [terminal]
 font_family = "Menlo"
-font_size = 14.0
-line_height = 1.22
-scrollback_lines = 50000
-scrollback_max_estimated_mib = 64
+font_size = 10.0
+line_height = 1.18
+scrollback_lines = 100000
+scrollback_max_estimated_mib = 96
 cursor_blink = true
 cursor_style = "beam"
 running_command_presentation = "persistent_composer"
@@ -23,6 +23,9 @@ theme = "nexus-eva-dim"
 sync_with_os = false
 window_opacity = 1.0
 window_blur_radius = 1.0
+ui_font_family = ".SystemUIFont"
+ui_font_size = 10.5
+typography_customized = false
 zoom = 1.0
 reduced_motion = false
 
@@ -30,9 +33,9 @@ reduced_motion = false
 compact = true
 show_cwd = true
 show_duration = true
-max_live_lines = 20000
-max_materialized_blocks = 50
-max_materialized_lines_per_block = 500
+max_live_lines = 100000
+max_materialized_blocks = 24
+max_materialized_lines_per_block = 160
 submit_confirmation_timeout_ms = 2000
 
 [security]
@@ -48,7 +51,7 @@ prompt_context = true
 
 [ergonomics.autosuggestions]
 enabled = true
-accept_key = "Tab"
+accept_key = "Right"
 partial_accept_key = "Alt+Right"
 sources = ["session_history", "cwd_history", "repo_history", "global_history", "completion"]
 max_buffer_bytes = 8192

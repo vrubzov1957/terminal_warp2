@@ -58,9 +58,9 @@ command_diag_section = pane.split("fn apply_editor_diagnostics", 1)[1].split("fn
 require("Nexus command validation" not in command_diag_section, "command hover diagnostic card returned")
 require("command_validation_colors_known_commands" in pane, "command color regression test is missing")
 
-# Enhanced SSH must be reachable from the host card and stale Classic tabs cannot be reused.
-require('"Blocks on"' in workspace and '"Blocks off"' in workspace, "host-card Enhanced toggle is missing")
-require("fn set_ssh_host_remote_mode" in workspace, "host mode persistence helper is missing")
+# Enhanced SSH must be reachable from host editing and stale Classic tabs cannot be reused.
+require("ssh_enhanced_integration" in workspace,
+        "Enhanced SSH mode is not reachable from the host edit flow")
 require("RemoteInteractionMode::Enhanced" in workspace and "RemoteInteractionMode::Classic" in workspace,
         "tab reuse is not filtered by actual SSH pane mode")
 require("presence.has_live_session()" in workspace and "connect_new_ssh_session" in workspace,

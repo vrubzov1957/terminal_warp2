@@ -25,6 +25,7 @@ pub(crate) struct IpSemanticColorReader {
     inner: Box<dyn Read + Send>,
     queued: Vec<u8>,
     queued_offset: usize,
+    raw: Vec<u8>,
     colorizer: AnsiIpv4Colorizer,
     eof: bool,
 }
@@ -33,8 +34,9 @@ impl IpSemanticColorReader {
     pub(crate) fn new(inner: Box<dyn Read + Send>) -> Self {
         Self {
             inner,
-            queued: Vec::new(),
+            queued: Vec::with_capacity(READ_CHUNK + 256),
             queued_offset: 0,
+            raw: vec![0_u8; READ_CHUNK],
             colorizer: AnsiIpv4Colorizer::default(),
             eof: false,
         }
@@ -62,14 +64,13 @@ impl IpSemanticColorReader {
             return Ok(());
         }
         self.compact_queue();
-        let mut raw = vec![0_u8; READ_CHUNK];
-        let read = self.inner.read(&mut raw)?;
+        let read = self.inner.read(&mut self.raw)?;
         if read == 0 {
             self.eof = true;
             self.colorizer.finish(&mut self.queued);
             return Ok(());
         }
-        self.colorizer.feed(&raw[..read], &mut self.queued);
+        self.colorizer.feed(&self.raw[..read], &mut self.queued);
         Ok(())
     }
 }

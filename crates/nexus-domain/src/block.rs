@@ -3,6 +3,9 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use time::OffsetDateTime;
 
+const MAX_PLAIN_OUTPUT_CACHE_BYTES: usize = 1024 * 1024;
+const MAX_PLAIN_OUTPUT_CACHE_LINES: usize = 5_000;
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CommandSource {
@@ -126,7 +129,16 @@ impl BlockRecord {
         self.completed_at = Some(completed);
         let started = self.started_at.unwrap_or(self.created_at);
         self.duration_ms = (completed - started).whole_milliseconds().try_into().ok();
-        self.plain_output_cache = Some(self.plain_output());
+        let estimated_bytes = self
+            .output
+            .iter()
+            .flat_map(|line| line.runs.iter())
+            .map(|run| run.text.len())
+            .sum::<usize>()
+            .saturating_add(self.output.len().saturating_sub(1));
+        self.plain_output_cache = (self.output.len() <= MAX_PLAIN_OUTPUT_CACHE_LINES
+            && estimated_bytes <= MAX_PLAIN_OUTPUT_CACHE_BYTES)
+            .then(|| self.render_plain_output());
     }
 
     pub fn fail_submission(&mut self) {
@@ -144,16 +156,55 @@ impl BlockRecord {
         self.cwd_before.as_ref()
     }
 
-    #[must_use]
-    pub fn plain_output(&self) -> String {
-        if let Some(cached) = &self.plain_output_cache {
-            return cached.clone();
-        }
+    fn render_plain_output(&self) -> String {
         self.output
             .iter()
             .map(StyledLine::plain_text)
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[must_use]
+    pub fn plain_output(&self) -> String {
+        self.plain_output_cache
+            .clone()
+            .unwrap_or_else(|| self.render_plain_output())
+    }
+
+    #[must_use]
+    pub fn clone_with_output_tail(&self, max_lines: usize) -> Self {
+        let retain = self.output.len().min(max_lines);
+        let start = self.output.len().saturating_sub(retain);
+        let mut flags = self.flags.clone();
+        if start > 0 {
+            flags.output_truncated_before = true;
+        }
+        Self {
+            id: self.id,
+            session_id: self.session_id,
+            pane_id: self.pane_id,
+            command: self.command.clone(),
+            source: self.source,
+            cwd_before: self.cwd_before.clone(),
+            cwd_after: self.cwd_after.clone(),
+            status: self.status,
+            created_at: self.created_at,
+            started_at: self.started_at,
+            completed_at: self.completed_at,
+            exit_code: self.exit_code,
+            signal: self.signal,
+            duration_ms: self.duration_ms,
+            output: self.output[start..].to_vec(),
+            plain_output_cache: if start == 0 {
+                self.plain_output_cache.clone()
+            } else {
+                None
+            },
+            flags,
+            collapsed: self.collapsed,
+            visual_epoch: self.visual_epoch,
+            diagnostics: self.diagnostics.clone(),
+        }
     }
 
     #[must_use]

@@ -51,6 +51,9 @@ actions!(
         OpenAiPanel,
         OpenSessionLauncher,
         ToggleFullScreen,
+        IncreaseTextSize,
+        DecreaseTextSize,
+        ResetTextSize,
     ]
 );
 
@@ -163,6 +166,15 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-shift-s", ToggleSidePanel, Some("NexusWorkspace")),
         KeyBinding::new("cmd-shift-a", OpenAiPanel, Some("NexusWorkspace")),
         KeyBinding::new("cmd-shift-n", OpenSessionLauncher, Some("NexusWorkspace")),
+        KeyBinding::new("ctrl-=", IncreaseTextSize, Some("NexusWorkspace")),
+        KeyBinding::new("ctrl--", DecreaseTextSize, Some("NexusWorkspace")),
+        KeyBinding::new("ctrl-0", ResetTextSize, Some("NexusWorkspace")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-=", IncreaseTextSize, Some("NexusWorkspace")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd--", DecreaseTextSize, Some("NexusWorkspace")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-0", ResetTextSize, Some("NexusWorkspace")),
         #[cfg(target_os = "macos")]
         KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, Some("NexusWorkspace")),
         #[cfg(not(target_os = "macos"))]

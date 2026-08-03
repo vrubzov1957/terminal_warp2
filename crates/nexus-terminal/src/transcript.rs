@@ -284,8 +284,27 @@ impl TranscriptBuffer {
 
     #[must_use]
     pub fn styled_lines(&self) -> Vec<StyledLine> {
-        let mut result = Vec::with_capacity(self.lines.len());
-        for cells in &self.lines {
+        self.styled_lines_from(0)
+    }
+
+    /// Materializes only the newest logical lines. The transcript retains its
+    /// full bounded history, but live UI snapshots must not rebuild every old
+    /// styled cell whenever another PTY chunk arrives.
+    #[must_use]
+    pub fn styled_tail_lines(&self, max_lines: usize) -> Vec<StyledLine> {
+        let start = self.lines.len().saturating_sub(max_lines);
+        self.styled_lines_from(start)
+    }
+
+    #[must_use]
+    pub fn line_count(&self) -> usize {
+        self.lines.len()
+    }
+
+    fn styled_lines_from(&self, start: usize) -> Vec<StyledLine> {
+        let start = start.min(self.lines.len());
+        let mut result = Vec::with_capacity(self.lines.len().saturating_sub(start));
+        for cells in &self.lines[start..] {
             let mut runs: Vec<StyledRun> = Vec::new();
             for cell in cells {
                 if let Some(last) = runs.last_mut() {
@@ -386,6 +405,29 @@ mod tests {
             transcript.print(c);
         }
         assert_eq!(transcript.styled_lines()[0].plain_text(), "100%");
+    }
+
+    #[test]
+    fn styled_tail_materializes_only_requested_lines() {
+        let mut transcript = TranscriptBuffer::new(TranscriptLimits {
+            max_lines: 10_000,
+            max_columns: 80,
+        });
+        for index in 0..1_000 {
+            for character in format!("line {index}").chars() {
+                transcript.print(character);
+            }
+            transcript.line_feed();
+            transcript.carriage_return();
+        }
+
+        let tail = transcript.styled_tail_lines(32);
+        assert_eq!(tail.len(), 31);
+        assert_eq!(
+            tail.last().map(StyledLine::plain_text).as_deref(),
+            Some("line 999")
+        );
+        assert!(transcript.line_count() >= 1_000);
     }
 
     #[test]
