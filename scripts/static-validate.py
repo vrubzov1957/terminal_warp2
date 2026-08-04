@@ -544,7 +544,7 @@ def iteration_22_contracts() -> None:
 
     # Iteration 47 deliberately retunes ANSI colors toward the Warp reference while
     # preserving the original pastel teal UI token and grid/projection synchronization.
-    for marker in ("PASTEL_TEAL_HEX", ".blue(0x7b, 0xad, 0x9b)", ".bright_cyan(0x17, 0xe1, 0xdc)"):
+    for marker in ("PASTEL_TEAL_HEX", ".blue(0x17, 0xe1, 0xdc)", ".bright_cyan(0x17, 0xe1, 0xdc)"):
         if marker not in theme:
             fail(f"iteration-22/47 contract: live terminal palette lost marker {marker!r}")
     for marker in ("0x7bad9b", "0x17e1dc", "standard_ansi_colors_match_the_warp_like_terminal_palette"):

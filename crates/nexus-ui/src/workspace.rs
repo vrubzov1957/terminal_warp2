@@ -5722,6 +5722,7 @@ impl WorkspaceView {
                             self.screen == WorkspaceScreen::Terminal && index == active_tab;
                         let pane = tab.pane.read(cx);
                         let running_command = pane.active_command_name();
+                        let command_running = running_command.is_some();
                         let title_source = if let Some(host_id) = tab.ssh_host_id {
                             running_command
                                 .filter(|command| command != "ssh")
@@ -5910,7 +5911,11 @@ impl WorkspaceView {
                                                     .child(if remote { "↗" } else { ">_" })
                                             }),
                                     )
-                                    .child(div().size(px(5.0)).rounded_full().bg(status_color)),
+                                    .when(!command_running && !connection_busy, |this| {
+                                        this.child(
+                                            div().size(px(5.0)).rounded_full().bg(status_color),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()

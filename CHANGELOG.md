@@ -1,3 +1,11 @@
+## 0.3.48 — 2026-08-04
+
+- Reduced small live-output publication from a 16 ms to a 32 ms frame budget (medium output 64 ms), retaining immediate critical lifecycle snapshots and the full ordered PTY/transcript stream.
+- Merged running-output deltas while suppressing redundant pane notifications when the live tail is outside the viewport; added `snapshot_updates`/`snapshot_repaints` telemetry for target-Mac verification.
+- Added a capability-gated fast renderer for large one-row ANSI log lines, bypassing transcript/wrap/semantic breakpoint reconstruction during ordinary scrolling while preserving the rich path for selection, search, links/IPs, syntax modes and real wrapping.
+- Hid the left tab result dot while a foreground command is running, so a previous red/green result is not presented as the current process state.
+- Removed the stale production dead-code helper and aligned normal ANSI blue/cyan with the Warp/Loguru bright-turquoise `#17e1dc` reference in both terminal-grid and semantic-transcript palettes.
+
 ## 0.3.47 — 2026-08-04
 
 - Added an activity-gated, lossless terminal-mirror reader: hidden `TerminalView` input is coalesced into bounded 250 ms/2 MiB batches with a 16 ms activity poll, while visible classic/alternate-screen capture remains immediate. This removes per-PTY-chunk GPUI wakeups without reducing transcript retention or dropping bytes.

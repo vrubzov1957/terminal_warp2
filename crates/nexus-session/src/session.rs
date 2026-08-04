@@ -21,8 +21,12 @@ const WRITE_QUEUE_CAPACITY: usize = 256;
 const CORE_QUEUE_CAPACITY: usize = 64;
 const EVENT_QUEUE_CAPACITY: usize = 32;
 const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(8);
-const SNAPSHOT_PUBLISH_NORMAL: Duration = Duration::from_millis(16);
-const SNAPSHOT_PUBLISH_MEDIUM: Duration = Duration::from_millis(50);
+// Visible semantic output is frame-budgeted independently of PTY ingest.  Publishing at
+// the display refresh rate made ordinary progress animations rebuild the GPUI tree about
+// sixty times per second even though terminal content does not benefit from that cadence.
+// Critical shell/prompt lifecycle changes still publish immediately.
+const SNAPSHOT_PUBLISH_NORMAL: Duration = Duration::from_millis(32);
+const SNAPSHOT_PUBLISH_MEDIUM: Duration = Duration::from_millis(64);
 const SNAPSHOT_PUBLISH_LARGE: Duration = Duration::from_millis(125);
 const SNAPSHOT_PUBLISH_HUGE: Duration = Duration::from_millis(250);
 

@@ -55,7 +55,7 @@ require("this.sync_timeline_virtual_model();" in pane,
         "received deltas are not merged before GPUI paint notifications can coalesce")
 require("engine.bracketed_paste_enabled()" in session,
         "non-publication state reads still consume the output cursor")
-for token in ["Duration::from_millis(16)", "Duration::from_millis(50)",
+for token in ["Duration::from_millis(32)", "Duration::from_millis(64)",
               "Duration::from_millis(125)", "Duration::from_millis(250)"]:
     require(token in session, f"adaptive snapshot cadence missing: {token}")
 

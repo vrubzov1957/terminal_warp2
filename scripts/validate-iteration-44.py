@@ -57,7 +57,7 @@ require(incremental_projection or legacy_tail_projection,
         "live projection snapshots still materialize complete transcripts")
 require("active_transcript.line_count()" in projection,
         "snapshot cadence no longer observes the real retained output size")
-for token in ["Duration::from_millis(50)", "Duration::from_millis(125)", "Duration::from_millis(250)"]:
+for token in ["Duration::from_millis(64)", "Duration::from_millis(125)", "Duration::from_millis(250)"]:
     require(token in session, f"large-output publication cadence missing: {token}")
 require("raw: vec![0_u8; READ_CHUNK]" in semantic,
         "IP semantic reader still allocates a fresh 32 KiB input buffer per read")

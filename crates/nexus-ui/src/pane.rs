@@ -582,6 +582,8 @@ struct PanePerformanceMetrics {
     model_sync_samples: u64,
     model_sync_total: Duration,
     model_sync_max: Duration,
+    snapshot_updates: u64,
+    snapshot_repaints: u64,
     last_item_count: usize,
 }
 
@@ -595,6 +597,8 @@ impl Default for PanePerformanceMetrics {
             model_sync_samples: 0,
             model_sync_total: Duration::ZERO,
             model_sync_max: Duration::ZERO,
+            snapshot_updates: 0,
+            snapshot_repaints: 0,
             last_item_count: 0,
         }
     }
@@ -612,6 +616,13 @@ impl PanePerformanceMetrics {
         self.model_sync_total = self.model_sync_total.saturating_add(elapsed);
         self.model_sync_max = self.model_sync_max.max(elapsed);
         self.last_item_count = item_count;
+    }
+
+    fn record_snapshot_update(&mut self, repaint: bool) {
+        self.snapshot_updates = self.snapshot_updates.saturating_add(1);
+        if repaint {
+            self.snapshot_repaints = self.snapshot_repaints.saturating_add(1);
+        }
     }
 
     fn report_if_due(&mut self, session_id: SessionId, dimensions: Option<TerminalDimensions>) {
@@ -635,6 +646,8 @@ impl PanePerformanceMetrics {
                 model_sync_samples = self.model_sync_samples,
                 model_average_ms,
                 model_max_ms,
+                snapshot_updates = self.snapshot_updates,
+                snapshot_repaints = self.snapshot_repaints,
                 pty_cols = dimensions.map_or(0, |value| value.cols),
                 pty_rows = dimensions.map_or(0, |value| value.rows),
                 "pane performance sample"
@@ -650,6 +663,8 @@ impl PanePerformanceMetrics {
                 model_sync_samples = self.model_sync_samples,
                 model_average_ms,
                 model_max_ms,
+                snapshot_updates = self.snapshot_updates,
+                snapshot_repaints = self.snapshot_repaints,
                 "pane performance sample"
             );
         }
@@ -1833,6 +1848,14 @@ impl PaneView {
                         let old_mode = this.effective_mode();
                         let old_foreground_input_active =
                             this.foreground_input_active_for_mode(old_mode);
+                        let old_session_status = this.snapshot.status;
+                        let old_active_block = this.snapshot.active_block;
+                        let old_block_count = this.snapshot.blocks.len();
+                        let old_last_block_state = this
+                            .snapshot
+                            .blocks
+                            .last()
+                            .map(|block| (block.id, block.status, block.exit_code));
                         let was_near_tail = this.pending_scroll_to_tail || this.timeline_at_tail();
                         let old_tail = this.snapshot.blocks.last().map(|block| {
                             (block.id, block.effective_output_total_lines())
@@ -1950,7 +1973,31 @@ impl PaneView {
                         if mode_changed || foreground_owner_changed {
                             this.route_focus(new_mode, window, cx);
                         }
-                        cx.notify();
+                        let new_last_block_state = this
+                            .snapshot
+                            .blocks
+                            .last()
+                            .map(|block| (block.id, block.status, block.exit_code));
+                        let lifecycle_changed = old_session_status != this.snapshot.status
+                            || old_active_block != this.snapshot.active_block
+                            || old_block_count != this.snapshot.blocks.len()
+                            || old_last_block_state != new_last_block_state
+                            || previous_bootstrap_phase != this.session_bootstrap_phase
+                            || mode_changed
+                            || foreground_owner_changed;
+                        // When the viewport is above the live tail, incoming progress updates are
+                        // merged into the lossless virtual model but do not repaint an occluded
+                        // bottom row. Scrolling itself will render the latest model, while command
+                        // lifecycle changes still wake the pane immediately.
+                        let repaint = was_near_tail
+                            || this.pending_scroll_to_tail
+                            || lifecycle_changed
+                            || this.timeline_selection.is_some()
+                            || this.active_search_block.is_some();
+                        this.performance_metrics.record_snapshot_update(repaint);
+                        if repaint {
+                            cx.notify();
+                        }
                     })
                     .is_err()
                 {
@@ -11431,47 +11478,75 @@ fn render_timeline_virtual_output_line(
 ) -> AnyElement {
     let record = block.record.as_ref();
     let block_id = record.id;
-    let text = line.plain_text();
-    let transcript_line = state
-        .transcript
-        .as_ref()
-        .and_then(|transcript| transcript.block(block_id))
-        .and_then(|transcript_block| {
-            transcript_block.lines.get(
-                transcript_block
-                    .command_line_count
-                    .saturating_add(line_offset),
-            )
-        })
-        .cloned()
-        .unwrap_or_else(|| {
-            let start = absolute_line.saturating_mul(1_000_000);
-            TranscriptLine {
-                end: start.saturating_add(text.len()),
-                text: text.clone(),
-                start,
-                kind: TranscriptLineKind::Output,
-                styled: None,
-            }
-        });
-    let search_query = state.search_queries.get(&block_id).map(String::as_str);
-    let matched = search_query.is_some_and(|query| {
-        !query.is_empty() && text.to_lowercase().contains(&query.to_lowercase())
-    });
+    let search_query = state
+        .search_queries
+        .get(&block_id)
+        .map(String::as_str)
+        .filter(|query| !query.is_empty());
     let semantic_enrichment =
         !record.flags.output_truncated_before && block.output_total_lines <= 64;
-    let pane_for_mouse = state.pane.clone();
-    let rows = render_timeline_virtual_transcript_line(
-        record,
-        &transcript_line,
-        Some(line),
-        state,
-        matched,
-        semantic_enrichment,
-        SharedString::from(format!("virtual-output-{}-{absolute_line}", block_id)),
-        window,
-    );
+    let syntax_mode = state
+        .syntax_modes
+        .get(&block_id)
+        .copied()
+        .unwrap_or_default();
+    let fast_plain_row = state.transcript.is_none()
+        && search_query.is_none()
+        && !semantic_enrichment
+        && syntax_mode == BlockSyntaxMode::Text
+        && state.hovered_output_target.is_none()
+        && styled_line_fits_terminal_row(line, state.wrap_columns);
+    let output_id = SharedString::from(format!("virtual-output-{}-{absolute_line}", block_id));
 
+    // Scrolling large logs used to reconstruct transcript rows, wrap slices, semantic ranges
+    // and selection breakpoints for every visible line on every frame.  Large ordinary output
+    // has none of those features enabled, so render its existing ANSI runs directly.  This
+    // leaves the rich path intact for selection, search, links/IPs and per-block syntax modes.
+    let rows = if fast_plain_row {
+        render_timeline_virtual_fast_styled_row(line, state, output_id)
+    } else {
+        let text = line.plain_text();
+        let transcript_line = state
+            .transcript
+            .as_ref()
+            .and_then(|transcript| transcript.block(block_id))
+            .and_then(|transcript_block| {
+                transcript_block.lines.get(
+                    transcript_block
+                        .command_line_count
+                        .saturating_add(line_offset),
+                )
+            })
+            .cloned()
+            .unwrap_or_else(|| {
+                let start = absolute_line.saturating_mul(1_000_000);
+                TranscriptLine {
+                    end: start.saturating_add(text.len()),
+                    text: text.clone(),
+                    start,
+                    kind: TranscriptLineKind::Output,
+                    styled: None,
+                }
+            });
+        let matched = search_query.is_some_and(|query| {
+            transcript_line
+                .text
+                .to_lowercase()
+                .contains(&query.to_lowercase())
+        });
+        render_timeline_virtual_transcript_line(
+            record,
+            &transcript_line,
+            Some(line),
+            state,
+            matched,
+            semantic_enrichment,
+            output_id,
+            window,
+        )
+    };
+
+    let pane_for_mouse = state.pane.clone();
     div()
         .id(SharedString::from(format!(
             "virtual-output-container-{}-{absolute_line}",
@@ -11508,6 +11583,83 @@ fn render_timeline_virtual_output_line(
             },
         ))
         .child(div().w_full().min_w_0().px_3().child(rows))
+        .into_any_element()
+}
+
+fn styled_line_fits_terminal_row(line: &StyledLine, max_columns: usize) -> bool {
+    let max_columns = max_columns.max(1);
+    let mut columns = 0usize;
+    for run in &line.runs {
+        for character in run.text.chars() {
+            if character == '\n' {
+                return false;
+            }
+            let width = if character == '\t' {
+                4 - (columns % 4)
+            } else {
+                UnicodeWidthChar::width(character).unwrap_or(0)
+            };
+            columns = columns.saturating_add(width);
+            if columns > max_columns {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn render_timeline_virtual_fast_styled_row(
+    line: &StyledLine,
+    state: &TimelineVirtualRenderState,
+    id: SharedString,
+) -> AnyElement {
+    let children = line
+        .runs
+        .iter()
+        .map(|run| {
+            let style = run.style;
+            let foreground = if style.inverse {
+                style
+                    .background
+                    .map(domain_color)
+                    .unwrap_or(Palette::background())
+            } else {
+                style
+                    .foreground
+                    .map(domain_color)
+                    .unwrap_or(Palette::terminal_foreground())
+            };
+            let background = if style.inverse {
+                style
+                    .foreground
+                    .map(domain_color)
+                    .or(Some(Palette::foreground()))
+            } else {
+                style.background.map(domain_color)
+            };
+            div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .text_color(foreground)
+                .when(style.bold, |this| this.font_weight(FontWeight::BOLD))
+                .when(style.faint, |this| this.opacity(0.68))
+                .when_some(background, |this, background| this.bg(background))
+                .child(run.text.clone())
+                .into_any_element()
+        })
+        .collect::<Vec<_>>();
+
+    div()
+        .id(id)
+        .flex()
+        .items_start()
+        .w_full()
+        .min_w_0()
+        .min_h(px(state.font_size * state.line_height))
+        .font_family(state.font_family.clone())
+        .text_size(px(state.font_size))
+        .line_height(px(state.font_size * state.line_height))
+        .children(children)
         .into_any_element()
 }
 
@@ -14551,6 +14703,15 @@ fn snapshot_has_meaningful_activity(
     previous: &ProjectionSnapshot,
     current: &ProjectionSnapshot,
 ) -> bool {
+    let status_needs_attention = |status| {
+        matches!(
+            status,
+            BlockStatus::Completed
+                | BlockStatus::Cancelled
+                | BlockStatus::Interrupted
+                | BlockStatus::FailedToSubmit
+        )
+    };
     let disconnected = previous.status != current.status
         && matches!(
             current.status,
@@ -14562,7 +14723,7 @@ fn snapshot_has_meaningful_activity(
 
     current.blocks.iter().rev().take(16).any(|block| {
         let Some(previous_block) = previous.blocks.iter().find(|item| item.id == block.id) else {
-            return !block.output.is_empty() || block_status_needs_attention(block.status);
+            return !block.output.is_empty() || status_needs_attention(block.status);
         };
         if block.effective_output_total_lines() != previous_block.effective_output_total_lines()
             || block.output_start_line != previous_block.output_start_line
@@ -14574,18 +14735,8 @@ fn snapshot_has_meaningful_activity(
         if previous_tail != current_tail {
             return true;
         }
-        previous_block.status != block.status && block_status_needs_attention(block.status)
+        previous_block.status != block.status && status_needs_attention(block.status)
     })
-}
-
-fn block_status_needs_attention(status: BlockStatus) -> bool {
-    matches!(
-        status,
-        BlockStatus::Completed
-            | BlockStatus::Cancelled
-            | BlockStatus::Interrupted
-            | BlockStatus::FailedToSubmit
-    )
 }
 
 fn input_cursor_byte(input: &InputState) -> usize {
@@ -15518,9 +15669,9 @@ mod tests {
         merge_timeline_output, normalize_foreground_paste, parse_remote_shell_history,
         prompt_history_matches, remove_inserted_newline_before_cursor, running_command_status,
         selected_timeline_block_ids_for, shell_diagnostics_enabled, skill_gui_arguments,
-        snapshot_has_meaningful_activity, stabilized_bootstrap_phase, syntax_highlight_ranges,
-        terminal_hard_wrap_ranges, timeline_selection_range_for, transcript_line_selection_range,
-        workspace_search_path_key,
+        snapshot_has_meaningful_activity, stabilized_bootstrap_phase,
+        styled_line_fits_terminal_row, syntax_highlight_ranges, terminal_hard_wrap_ranges,
+        timeline_selection_range_for, transcript_line_selection_range, workspace_search_path_key,
     };
     use crate::semantic_output::ipv4_segments;
     use gpui::Keystroke;
@@ -15608,6 +15759,24 @@ mod tests {
         assert_eq!(exact, vec![0..6]);
         let wrapped = terminal_hard_wrap_ranges("123456", 5);
         assert_eq!(wrapped, vec![0..5, 5..6]);
+    }
+
+    #[test]
+    fn fast_virtual_row_accepts_only_one_terminal_row() {
+        assert!(styled_line_fits_terminal_row(
+            &test_styled_line("123456"),
+            6
+        ));
+        assert!(!styled_line_fits_terminal_row(
+            &test_styled_line("123456"),
+            5
+        ));
+        assert!(styled_line_fits_terminal_row(&test_styled_line("a\tb"), 5));
+        assert!(!styled_line_fits_terminal_row(&test_styled_line("a\tb"), 4));
+        assert!(!styled_line_fits_terminal_row(
+            &test_styled_line("a\nb"),
+            20
+        ));
     }
 
     #[test]
