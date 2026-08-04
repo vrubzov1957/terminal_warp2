@@ -1,3 +1,27 @@
+## 0.3.52 — 2026-08-04
+
+- Removed the per-session 8 ms snapshot cadence thread; semantic projection now blocks on PTY/control channels and wakes only for real integration, submit-confirmation or dirty-snapshot deadlines.
+- Replaced iteration 50/51's transcript-sized 4,096-row resident cache with a strict 256-item viewport window using 64-item margin and 24-item guard-band hysteresis, plus reduced list overdraw from four rows to two.
+- Restored native Bash composer colors by falling back to the built-in Bash highlighter when no semantic paths exist and by targeting only `word`, `raw_string` and `string` path leaves instead of wildcard Tree-sitter nodes.
+- Fixed the reported moved-`window` and mixed-string compiler errors and gated three test-only helpers to remove production dead-code warnings.
+- Added projection-deadline, bounded-scroll-cache, guard-window and semantic-query regression tests plus iteration-52 dependency-free validation.
+
+## 0.3.51 — 2026-08-04
+
+- Moved prepared-row cache pruning off the render-frame hot path: stable item counts now perform O(1) frame bookkeeping, while shrink and structural invalidation remain event-driven and explicitly measured.
+- Added `viewport_cache_maintenance_passes` telemetry and regression tests proving stable frames do not scan the resident cache.
+- Replaced iteration 50's unconditional aggregate `StyledText` fast row with an adaptive renderer: ordinary foreground/bold/faint log rows stay segmented and avoid rebuilding one shaped payload every scroll frame, while inverse/background/italic/underline/strike rows keep the rich `TextRun` fallback.
+- Removed the indefinite running-command spinner and periodic elapsed-time wakeup; long-running idle commands now use a static status dot and lifecycle-driven updates.
+- Replaced valid-path diagnostics with per-pane Bash Tree-sitter semantic captures, giving asynchronously validated existing paths a muted green foreground without wavy underlines or a duplicate editor layer; pending validation retains the last exact query to avoid parser churn on every keystroke.
+
+## 0.3.50 — 2026-08-04
+
+- Replaced viewport-window pruning with a bounded 4,096-item resident recency cache, eliminating repeated row preparation during warmed back-and-forth scrolling while keeping GPUI element materialization viewport-bounded.
+- Collapsed ordinary one-row ANSI output into a single GPUI `StyledText` with `TextRun` styles instead of one child element per ANSI run, preserving foreground/background/inverse and font decorations.
+- Added per-sample viewport preparation/eviction telemetry for target-Mac diagnosis of the remaining scroll hot path.
+- Added changed-file and added/deleted-line Git statistics; Git chrome is hidden without an actual branch, clean state is faint `±0`, and dirty state uses segmented gray/green/red counts.
+- Brightened normal ANSI green, remapped normal cyan to muted green, removed the path-summary chip and installed an explicit Bash/Zsh Tree-sitter highlight theme over a neutral composer foreground.
+
 ## 0.3.49 — 2026-08-04
 
 - Added a bounded viewport-aware preparation cache over the GPUI variable-height timeline, tracking requested/materialized/visible ranges and invalidating only from the first changed virtual item.

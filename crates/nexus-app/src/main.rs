@@ -2,6 +2,7 @@ use gpui::{App, AppContext, Application, TitlebarOptions, WindowBounds, WindowOp
 use gpui_component::{Root, Theme, highlighter::HighlightTheme};
 use nexus_domain::AppConfig;
 use nexus_ui::WorkspaceView;
+use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
 
 fn main() -> anyhow::Result<()> {
@@ -73,11 +74,68 @@ fn configure_theme(config: &AppConfig, cx: &mut App) {
     theme.mono_font_family = config.terminal.resolved_font_family().to_owned().into();
     theme.mono_font_size = px(config.terminal.font_size);
     // Nexus always renders a dark terminal surface, independently of the macOS
-    // appearance setting. Pin the editor syntax palette to the matching built-in
-    // dark theme so Bash/Zsh Tree-sitter spans do not inherit low-contrast light
-    // editor colors. This does not change command parsing or execution semantics.
-    theme.highlight_theme = HighlightTheme::default_dark();
+    // appearance setting. Start from the built-in dark syntax theme, then apply
+    // Nexus terminal colors so Bash/Zsh Tree-sitter spans stay visible without
+    // changing command parsing or execution semantics.
+    theme.highlight_theme = nexus_shell_highlight_theme();
     theme.muted_foreground = gpui::rgb(0x9aa9b6).into();
+}
+
+fn nexus_shell_highlight_theme() -> Arc<HighlightTheme> {
+    let fallback = HighlightTheme::default_dark();
+    let mut value = match serde_json::to_value(fallback.as_ref()) {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::warn!(%error, "could not serialize default shell highlight theme");
+            return fallback;
+        }
+    };
+    value["name"] = serde_json::Value::String("Nexus Shell".to_owned());
+    let Some(style) = value
+        .get_mut("style")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        tracing::warn!("default shell highlight theme has no style object");
+        return fallback;
+    };
+    style.insert(
+        "editor.foreground".to_owned(),
+        serde_json::Value::String("#d7dde4".to_owned()),
+    );
+    let syntax = style
+        .entry("syntax".to_owned())
+        .or_insert_with(|| serde_json::json!({}));
+    let Some(syntax) = syntax.as_object_mut() else {
+        tracing::warn!("default shell highlight theme has no syntax object");
+        return fallback;
+    };
+    for (name, color) in [
+        ("comment", "#708393"),
+        ("comment.doc", "#708393"),
+        ("keyword", "#cba6f7"),
+        ("operator", "#8fb8c9"),
+        ("preproc", "#cba6f7"),
+        ("function", "#17e1dc"),
+        ("string", "#e7d36f"),
+        ("string.escape", "#5ee561"),
+        ("string.special", "#7bad9b"),
+        ("number", "#e7d36f"),
+        ("boolean", "#e7d36f"),
+        ("constant", "#e7d36f"),
+        ("variable", "#d7dde4"),
+        ("variable.special", "#5ee561"),
+        ("property", "#7bad9b"),
+        ("punctuation.special", "#8fb8c9"),
+    ] {
+        syntax.insert(name.to_owned(), serde_json::json!({ "color": color }));
+    }
+    match serde_json::from_value(value) {
+        Ok(theme) => Arc::new(theme),
+        Err(error) => {
+            tracing::warn!(%error, "could not build Nexus shell highlight theme");
+            fallback
+        }
+    }
 }
 
 fn init_tracing() {
@@ -91,4 +149,24 @@ fn init_tracing() {
         .with_target(true)
         .compact()
         .try_init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_highlight_theme_distinguishes_tokens_from_editor_foreground() {
+        let theme = nexus_shell_highlight_theme();
+        let value = serde_json::to_value(theme.as_ref()).expect("serialize shell theme");
+        assert_eq!(value["name"], "Nexus Shell");
+        assert_ne!(
+            value["style"]["editor.foreground"],
+            value["style"]["syntax"]["string"]["color"]
+        );
+        assert_ne!(
+            value["style"]["syntax"]["function"]["color"],
+            value["style"]["syntax"]["variable.special"]["color"]
+        );
+    }
 }

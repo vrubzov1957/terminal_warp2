@@ -16,6 +16,7 @@ gpui-component.workspace = true
 nexus-domain = { path = "../nexus-domain" }
 nexus-ui = { path = "../nexus-ui" }
 nexus-ssh = { path = "../nexus-ssh" }
+serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 

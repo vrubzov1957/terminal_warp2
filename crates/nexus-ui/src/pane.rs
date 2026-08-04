@@ -9,14 +9,14 @@ use gpui::{
     AnyElement, App, ClipboardItem, Context, Edges, Entity, EntityInputHandler, ExternalPaths,
     FocusHandle, FontWeight, IntoElement, KeyDownEvent, Keystroke, ListAlignment, ListOffset,
     ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render,
-    ScrollHandle, ScrollWheelEvent, SharedString, Subscription, Task, TextRun, Timer,
+    ScrollHandle, ScrollWheelEvent, SharedString, StyledText, Subscription, Task, TextRun, Timer,
     UniformListScrollHandle, Window, deferred, div, font, list, point, prelude::*, px,
     uniform_list,
 };
 use gpui_component::scroll::{ScrollableElement, ScrollbarHandle};
 use gpui_component::spinner::Spinner;
 use gpui_component::{
-    highlighter::{Diagnostic, DiagnosticSeverity},
+    highlighter::LanguageRegistry,
     input::{
         Copy as InputCopy, IndentInline, Input, InputEvent, InputState, MoveDown, MoveRight,
         MoveToNextWord, MoveUp, Position, SelectAll as InputSelectAll,
@@ -33,10 +33,11 @@ use nexus_domain::{
     RemoteInteractionMode, RequestId, RunningCommandPresentation, SessionId, SessionStatus,
     ShellFamily, StyledLine, StyledRun, TabLineageId, TerminalDimensions, TerminalModes, TextStyle,
 };
+#[cfg(test)]
+use nexus_ergonomics::CommandValidityState;
 use nexus_ergonomics::{
-    CommandDecoration, CommandValidityState, CompletionBatch, CompletionCandidate,
-    CompletionRequest, CompletionSource, CompletionTrigger, EditorSnapshot, ErgonomicsController,
-    ErgonomicsMode, Suggestion,
+    CommandDecoration, CompletionBatch, CompletionCandidate, CompletionRequest, CompletionSource,
+    CompletionTrigger, EditorSnapshot, ErgonomicsController, ErgonomicsMode, Suggestion,
 };
 use nexus_git_review::{
     DiffLine, DiffLineKind, GitDiffMode, GitFileDiff, GitFileStatus, GitReviewLimits,
@@ -441,18 +442,26 @@ impl TimelineVirtualModel {
     }
 }
 
-const TIMELINE_VIEWPORT_CACHE_LIMIT: usize = 768;
-const TIMELINE_VIEWPORT_CACHE_MARGIN: usize = 48;
+const TIMELINE_VIEWPORT_CACHE_LIMIT: usize = 256;
+const TIMELINE_VIEWPORT_CACHE_MARGIN: usize = 64;
+const TIMELINE_VIEWPORT_CACHE_GUARD: usize = 24;
 
 #[derive(Debug, Default)]
 struct TimelineViewportPipeline {
     item_cache: HashMap<usize, Arc<TimelineVirtualItem>>,
+    resident_window: Option<std::ops::Range<usize>>,
+    known_item_count: usize,
+    cache_maintenance_passes: u64,
+    reported_cache_maintenance_passes: u64,
     current_requested_start: Option<usize>,
     current_requested_end: usize,
     last_materialized: Option<std::ops::Range<usize>>,
     last_visible: Option<std::ops::Range<usize>>,
     cache_hits: u64,
     cache_misses: u64,
+    cache_evictions: u64,
+    reported_cache_misses: u64,
+    reported_cache_evictions: u64,
 }
 
 impl TimelineViewportPipeline {
@@ -479,7 +488,17 @@ impl TimelineViewportPipeline {
             .map(|range| range.start.min(item_count)..range.end.min(item_count));
         self.current_requested_start = None;
         self.current_requested_end = 0;
-        self.prune_to_materialized_window(item_count);
+
+        if item_count < self.known_item_count {
+            self.retain_valid_items(item_count);
+        }
+        self.known_item_count = item_count;
+
+        if let Some(materialized) = self.last_materialized.clone()
+            && !self.materialized_inside_guard(&materialized, item_count)
+        {
+            self.recenter_resident_window(&materialized, item_count);
+        }
     }
 
     fn item(
@@ -495,18 +514,112 @@ impl TimelineViewportPipeline {
         let item = Arc::new(model.item(index)?);
         self.cache_misses = self.cache_misses.saturating_add(1);
         self.item_cache.insert(index, Arc::clone(&item));
+
+        // A GPUI list normally requests only a few dozen rows between frame boundaries.
+        // Keep a hard safety bound for programmatic jumps or unusual layout passes so a
+        // single frame can never repopulate the complete transcript cache.
         if self.item_cache.len() > TIMELINE_VIEWPORT_CACHE_LIMIT {
-            let half = TIMELINE_VIEWPORT_CACHE_LIMIT / 2;
-            let start = index.saturating_sub(half);
-            let end = index.saturating_add(half).saturating_add(1);
-            self.item_cache
-                .retain(|cached_index, _| *cached_index >= start && *cached_index < end);
+            let requested = self
+                .current_requested_range()
+                .unwrap_or(index..index.saturating_add(1));
+            self.recenter_resident_window(&requested, model.item_count);
         }
         Some(item)
     }
 
+    fn materialized_inside_guard(
+        &self,
+        materialized: &std::ops::Range<usize>,
+        item_count: usize,
+    ) -> bool {
+        let Some(window) = self.resident_window.as_ref() else {
+            return false;
+        };
+        let inner_start = if window.start == 0 {
+            0
+        } else {
+            window.start.saturating_add(TIMELINE_VIEWPORT_CACHE_GUARD)
+        };
+        let inner_end = if window.end >= item_count {
+            item_count
+        } else {
+            window.end.saturating_sub(TIMELINE_VIEWPORT_CACHE_GUARD)
+        };
+        materialized.start >= inner_start && materialized.end <= inner_end
+    }
+
+    fn resident_window_for(
+        materialized: &std::ops::Range<usize>,
+        item_count: usize,
+    ) -> std::ops::Range<usize> {
+        if item_count <= TIMELINE_VIEWPORT_CACHE_LIMIT {
+            return 0..item_count;
+        }
+
+        let desired_start = materialized
+            .start
+            .saturating_sub(TIMELINE_VIEWPORT_CACHE_MARGIN);
+        let desired_end = materialized
+            .end
+            .saturating_add(TIMELINE_VIEWPORT_CACHE_MARGIN)
+            .min(item_count);
+        let desired_len = desired_end.saturating_sub(desired_start);
+        if desired_len >= TIMELINE_VIEWPORT_CACHE_LIMIT {
+            let center = materialized.start.saturating_add(materialized.end) / 2;
+            let mut start = center.saturating_sub(TIMELINE_VIEWPORT_CACHE_LIMIT / 2);
+            start = start.min(item_count.saturating_sub(TIMELINE_VIEWPORT_CACHE_LIMIT));
+            return start..start.saturating_add(TIMELINE_VIEWPORT_CACHE_LIMIT);
+        }
+
+        let spare = TIMELINE_VIEWPORT_CACHE_LIMIT.saturating_sub(desired_len);
+        let mut start = desired_start.saturating_sub(spare / 2);
+        start = start.min(item_count.saturating_sub(TIMELINE_VIEWPORT_CACHE_LIMIT));
+        start..start.saturating_add(TIMELINE_VIEWPORT_CACHE_LIMIT)
+    }
+
+    fn recenter_resident_window(
+        &mut self,
+        materialized: &std::ops::Range<usize>,
+        item_count: usize,
+    ) {
+        let next_window = Self::resident_window_for(materialized, item_count);
+        if self.resident_window.as_ref() == Some(&next_window) {
+            return;
+        }
+        self.cache_maintenance_passes = self.cache_maintenance_passes.saturating_add(1);
+        let before = self.item_cache.len();
+        self.item_cache
+            .retain(|index, _| next_window.contains(index));
+        self.cache_evictions = self.cache_evictions.saturating_add(
+            u64::try_from(before.saturating_sub(self.item_cache.len())).unwrap_or(u64::MAX),
+        );
+        self.resident_window = Some(next_window);
+    }
+
+    fn retain_valid_items(&mut self, item_count: usize) {
+        self.cache_maintenance_passes = self.cache_maintenance_passes.saturating_add(1);
+        let before = self.item_cache.len();
+        self.item_cache.retain(|index, _| *index < item_count);
+        self.cache_evictions = self.cache_evictions.saturating_add(
+            u64::try_from(before.saturating_sub(self.item_cache.len())).unwrap_or(u64::MAX),
+        );
+        self.resident_window = self.resident_window.take().and_then(|window| {
+            let start = window.start.min(item_count);
+            let end = window.end.min(item_count);
+            (start < end).then_some(start..end)
+        });
+    }
+
     fn invalidate_from(&mut self, start: usize) {
+        self.cache_maintenance_passes = self.cache_maintenance_passes.saturating_add(1);
+        let before = self.item_cache.len();
         self.item_cache.retain(|index, _| *index < start);
+        self.cache_evictions = self.cache_evictions.saturating_add(
+            u64::try_from(before.saturating_sub(self.item_cache.len())).unwrap_or(u64::MAX),
+        );
+        self.resident_window = self.resident_window.take().and_then(|window| {
+            (window.start < start).then_some(window.start..window.end.min(start))
+        });
         self.last_materialized = self
             .last_materialized
             .take()
@@ -519,6 +632,8 @@ impl TimelineViewportPipeline {
 
     fn clear(&mut self) {
         self.item_cache.clear();
+        self.resident_window = None;
+        self.known_item_count = 0;
         self.current_requested_start = None;
         self.current_requested_end = 0;
         self.last_materialized = None;
@@ -548,23 +663,6 @@ impl TimelineViewportPipeline {
         self.last_visible = start.map(|start| start..end);
     }
 
-    fn prune_to_materialized_window(&mut self, item_count: usize) {
-        self.item_cache.retain(|index, _| *index < item_count);
-        let Some(range) = self.last_materialized.as_ref() else {
-            if self.item_cache.len() > TIMELINE_VIEWPORT_CACHE_LIMIT {
-                self.item_cache.clear();
-            }
-            return;
-        };
-        let start = range.start.saturating_sub(TIMELINE_VIEWPORT_CACHE_MARGIN);
-        let end = range
-            .end
-            .saturating_add(TIMELINE_VIEWPORT_CACHE_MARGIN)
-            .min(item_count);
-        self.item_cache
-            .retain(|index, _| *index >= start && *index < end);
-    }
-
     fn materialized_item_count(&self) -> usize {
         self.last_materialized
             .as_ref()
@@ -585,6 +683,25 @@ impl TimelineViewportPipeline {
 
     fn cache_misses(&self) -> u64 {
         self.cache_misses
+    }
+
+    #[cfg(test)]
+    fn cache_maintenance_passes(&self) -> u64 {
+        self.cache_maintenance_passes
+    }
+
+    fn take_cache_activity(&mut self) -> (u64, u64, u64) {
+        let preparations = self.cache_misses.saturating_sub(self.reported_cache_misses);
+        let evictions = self
+            .cache_evictions
+            .saturating_sub(self.reported_cache_evictions);
+        let maintenance_passes = self
+            .cache_maintenance_passes
+            .saturating_sub(self.reported_cache_maintenance_passes);
+        self.reported_cache_misses = self.cache_misses;
+        self.reported_cache_evictions = self.cache_evictions;
+        self.reported_cache_maintenance_passes = self.cache_maintenance_passes;
+        (preparations, evictions, maintenance_passes)
     }
 
     fn requested_or_materialized_range(&self) -> Option<std::ops::Range<usize>> {
@@ -675,7 +792,9 @@ impl BackgroundCompletionAttention {
 }
 
 fn timeline_overdraw_pixels(font_size: f32, line_height: f32) -> Pixels {
-    px((font_size * line_height * 4.0).clamp(48.0, 96.0))
+    // Two terminal rows are enough to hide layout latency during wheel/trackpad motion.
+    // Larger fixed overdraw forces GPUI to shape and paint rows the user cannot see.
+    px((font_size * line_height * 2.0).clamp(24.0, 48.0))
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -858,6 +977,9 @@ struct PanePerformanceMetrics {
     viewport_overdraw_px: f32,
     viewport_cache_hits: u64,
     viewport_cache_misses: u64,
+    viewport_cache_preparations: u64,
+    viewport_cache_evictions: u64,
+    viewport_cache_maintenance_passes: u64,
 }
 
 impl Default for PanePerformanceMetrics {
@@ -879,6 +1001,9 @@ impl Default for PanePerformanceMetrics {
             viewport_overdraw_px: 0.0,
             viewport_cache_hits: 0,
             viewport_cache_misses: 0,
+            viewport_cache_preparations: 0,
+            viewport_cache_evictions: 0,
+            viewport_cache_maintenance_passes: 0,
         }
     }
 }
@@ -905,6 +1030,9 @@ impl PanePerformanceMetrics {
         viewport_overdraw_px: f32,
         viewport_cache_hits: u64,
         viewport_cache_misses: u64,
+        viewport_cache_preparations: u64,
+        viewport_cache_evictions: u64,
+        viewport_cache_maintenance_passes: u64,
     ) {
         self.materialized_items = materialized_items;
         self.visible_items = visible_items;
@@ -912,6 +1040,15 @@ impl PanePerformanceMetrics {
         self.viewport_overdraw_px = viewport_overdraw_px;
         self.viewport_cache_hits = viewport_cache_hits;
         self.viewport_cache_misses = viewport_cache_misses;
+        self.viewport_cache_preparations = self
+            .viewport_cache_preparations
+            .saturating_add(viewport_cache_preparations);
+        self.viewport_cache_evictions = self
+            .viewport_cache_evictions
+            .saturating_add(viewport_cache_evictions);
+        self.viewport_cache_maintenance_passes = self
+            .viewport_cache_maintenance_passes
+            .saturating_add(viewport_cache_maintenance_passes);
     }
 
     fn record_snapshot_update(&mut self, repaint: bool) {
@@ -942,6 +1079,9 @@ impl PanePerformanceMetrics {
                 viewport_overdraw_px = self.viewport_overdraw_px,
                 viewport_cache_hits = self.viewport_cache_hits,
                 viewport_cache_misses = self.viewport_cache_misses,
+                viewport_cache_preparations = self.viewport_cache_preparations,
+                viewport_cache_evictions = self.viewport_cache_evictions,
+                viewport_cache_maintenance_passes = self.viewport_cache_maintenance_passes,
                 render_samples = self.render_samples,
                 render_average_ms,
                 render_max_ms,
@@ -965,6 +1105,9 @@ impl PanePerformanceMetrics {
                 viewport_overdraw_px = self.viewport_overdraw_px,
                 viewport_cache_hits = self.viewport_cache_hits,
                 viewport_cache_misses = self.viewport_cache_misses,
+                viewport_cache_preparations = self.viewport_cache_preparations,
+                viewport_cache_evictions = self.viewport_cache_evictions,
+                viewport_cache_maintenance_passes = self.viewport_cache_maintenance_passes,
                 render_samples = self.render_samples,
                 render_average_ms,
                 render_max_ms,
@@ -1227,12 +1370,10 @@ pub struct PaneView {
     block_search_queries: HashMap<BlockId, String>,
     active_search_block: Option<BlockId>,
     path_decorations: Vec<PathDecoration>,
+    semantic_path_tokens: Vec<String>,
     command_decorations: Vec<CommandDecoration>,
     force_classic: bool,
     inline_capture_expanded: bool,
-    running_surface_generation: u64,
-    running_elapsed_seconds: u64,
-    running_status_task: Option<Task<()>>,
     status_message: Option<String>,
     restored_context: Option<RestoredSessionContext>,
     restored_blocks: Vec<BlockRecord>,
@@ -1246,7 +1387,6 @@ pub struct PaneView {
     last_git_cwd: Option<PathBuf>,
     last_git_refresh_at: Option<Instant>,
     git_request_pending: bool,
-    git_refresh_failed: bool,
     git_review_open: bool,
     git_review_loading: bool,
     git_review_generation: u64,
@@ -1597,12 +1737,10 @@ impl PaneView {
             block_search_queries: HashMap::new(),
             active_search_block: None,
             path_decorations: Vec::new(),
+            semantic_path_tokens: Vec::new(),
             command_decorations: Vec::new(),
             force_classic: false,
             inline_capture_expanded: false,
-            running_surface_generation: 0,
-            running_elapsed_seconds: 0,
-            running_status_task: None,
             status_message: None,
             restored_context,
             restored_blocks: Vec::new(),
@@ -1616,7 +1754,6 @@ impl PaneView {
             last_git_cwd: None,
             last_git_refresh_at: None,
             git_request_pending: false,
-            git_refresh_failed: false,
             git_review_open: false,
             git_review_loading: false,
             git_review_generation: 0,
@@ -1965,18 +2102,27 @@ impl PaneView {
             let input = self.composer.read(cx);
             (input.value().to_string(), input.cursor_position())
         };
-        let enhanced = cx.new(|cx| {
-            // Bash's Tree-sitter grammar covers the conservative shell syntax shared
-            // by Bash and Zsh. Highlighting is display-only: InputState remains the
-            // sole draft owner and execution still goes through the configured shell.
-            InputState::new(window, cx)
-                .code_editor("bash")
-                .line_number(false)
-                .searchable(false)
-                .rows(COMPOSER_MAX_ROWS)
-                .soft_wrap(true)
-                .placeholder("Run command")
-        });
+        let shell_language =
+            semantic_shell_highlighter_name(self.session_id, &self.semantic_path_tokens);
+        if !self.semantic_path_tokens.is_empty() {
+            let _ = register_semantic_shell_language(&shell_language, &self.semantic_path_tokens);
+        }
+        let enhanced = {
+            let window = &mut *window;
+            cx.new(move |cx| {
+                // Bash's Tree-sitter grammar covers the conservative shell syntax shared
+                // by Bash and Zsh. A per-pane language config adds exact captures for paths
+                // that the asynchronous path service has confirmed exist. InputState remains
+                // the sole draft owner and execution still goes through the configured shell.
+                InputState::new(window, cx)
+                    .code_editor(shell_language)
+                    .line_number(false)
+                    .searchable(false)
+                    .rows(COMPOSER_MAX_ROWS)
+                    .soft_wrap(true)
+                    .placeholder("Run command")
+            })
+        };
         Self::subscribe_composer(&enhanced, window, cx);
         self.composer = enhanced.clone();
         self.composer_enhanced = true;
@@ -2290,10 +2436,6 @@ impl PaneView {
                                 this.prepare_running_command_surface(window, cx);
                             } else {
                                 this.inline_capture_expanded = false;
-                                this.running_surface_generation =
-                                    this.running_surface_generation.wrapping_add(1);
-                                this.running_elapsed_seconds = 0;
-                                this.running_status_task = None;
                             }
                         }
                         if mode_changed || foreground_owner_changed {
@@ -3255,53 +3397,14 @@ impl PaneView {
         cx.notify();
     }
 
-    fn prepare_running_command_surface(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.running_surface_generation = self.running_surface_generation.wrapping_add(1);
-        let generation = self.running_surface_generation;
-        self.running_elapsed_seconds = 0;
+    fn prepare_running_command_surface(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
         self.inline_capture_expanded = false;
 
-        // Keep the block timeline visible, but move focus to a dedicated pane-level
-        // node. The composer may be disabled or completely absent in Warp mode, so it
-        // cannot be the keyboard owner while the foreground process is running.
+        // The foreground process owns keyboard input. Keep this handoff entirely
+        // event-driven: a long-lived command must not install an animation or a
+        // periodic status timer that wakes the whole pane while output is idle.
         self.composer_focused = false;
         self.foreground_input_focus.focus(window);
-
-        self.running_status_task = None;
-        if !matches!(
-            self.config.terminal.running_command_presentation,
-            RunningCommandPresentation::PersistentComposer
-        ) {
-            return;
-        }
-
-        self.running_status_task = Some(cx.spawn_in(window, async move |this, cx| {
-            loop {
-                Timer::after(Duration::from_secs(1)).await;
-                let keep_ticking = this
-                    .update_in(cx, |this, _, cx| {
-                        let still_running = this.running_surface_generation == generation
-                            && this.foreground_input_active()
-                            && this
-                                .snapshot
-                                .active_block
-                                .and_then(|id| {
-                                    this.snapshot.blocks.iter().find(|block| block.id == id)
-                                })
-                                .is_some_and(BlockRecord::is_running);
-                        if still_running {
-                            this.running_elapsed_seconds =
-                                this.running_elapsed_seconds.saturating_add(1);
-                            cx.notify();
-                        }
-                        still_running
-                    })
-                    .unwrap_or(false);
-                if !keep_ticking {
-                    break;
-                }
-            }
-        }));
     }
 
     fn submit(
@@ -3366,7 +3469,7 @@ impl PaneView {
                     self.command_decorations.clear();
                     self.controller.hide_suggestion();
                     self.update_editor_snapshot(window, cx);
-                    self.apply_editor_diagnostics(cx);
+                    self.refresh_editor_semantics(cx);
                     self.reset_prompt_history_navigation();
                     self.close_overlay(false, window, cx);
                     self.timeline_selection = None;
@@ -3438,7 +3541,7 @@ impl PaneView {
             self.path_decorations.clear();
             self.command_decorations.clear();
             self.controller.hide_suggestion();
-            self.apply_editor_diagnostics(cx);
+            self.refresh_editor_semantics(cx);
             return;
         }
         self.command_decorations = self
@@ -3456,12 +3559,18 @@ impl PaneView {
     fn request_path_validation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.config.ergonomics.path_highlighting.enabled {
             self.path_decorations.clear();
-            self.apply_editor_diagnostics(cx);
+            self.refresh_editor_semantics(cx);
             return;
         }
         let tokens = nexus_ergonomics::likely_path_decorations(&self.controller.editor_snapshot);
         self.path_decorations.clear();
-        self.apply_editor_diagnostics(cx);
+        if tokens.is_empty() {
+            self.refresh_editor_semantics(cx);
+            return;
+        }
+        // Keep the last validated exact query while the asynchronous validation is
+        // pending. If the token changed, the old exact predicate no longer matches;
+        // if it did not change, rebuilding the parser twice per keystroke is wasted.
         let cancellation = CancellationToken::new();
         self.controller
             .register_cancellation("path", cancellation.clone());
@@ -3489,7 +3598,7 @@ impl PaneView {
                         && generation == this.controller.editor_generation
                     {
                         this.path_decorations = batch.decorations;
-                        this.apply_editor_diagnostics(cx);
+                        this.refresh_editor_semantics(cx);
                         cx.notify();
                     }
                 });
@@ -3609,7 +3718,6 @@ impl PaneView {
             self.last_git_completed_block = None;
             self.last_git_refresh_at = None;
             self.git_request_pending = false;
-            self.git_refresh_failed = false;
             return;
         }
         let cwd = self.effective_cwd().to_path_buf();
@@ -3660,7 +3768,6 @@ impl PaneView {
                             this.last_git_cwd = Some(cwd.clone());
                             this.last_git_completed_block = completed_block;
                             this.last_git_refresh_at = Some(Instant::now());
-                            this.git_refresh_failed = false;
                         }
                         Ok(_) => {
                             this.request_git_refresh(window, cx);
@@ -3669,7 +3776,6 @@ impl PaneView {
                             // Keep the successful refresh key unchanged so focus or the next
                             // session snapshot can retry a transient timeout/busy failure.
                             this.last_git_refresh_at = None;
-                            this.git_refresh_failed = true;
                             tracing::debug!(%error, "Git context unavailable");
                         }
                     }
@@ -3679,7 +3785,6 @@ impl PaneView {
                 let _ = this.update_in(cx, |this, _, cx| {
                     this.git_request_pending = false;
                     this.last_git_refresh_at = None;
-                    this.git_refresh_failed = true;
                     cx.notify();
                 });
             }
@@ -3844,66 +3949,42 @@ impl PaneView {
         cx.notify();
     }
 
-    fn apply_editor_diagnostics(&mut self, cx: &mut Context<Self>) {
+    fn refresh_editor_semantics(&mut self, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).value().to_string();
         if text.trim().is_empty() || !self.composer_uses_shell_diagnostics(&text) {
             self.path_decorations.clear();
             self.command_decorations.clear();
-            self.composer.update(cx, |input, cx| {
-                if let Some(set) = input.diagnostics_mut() {
-                    set.clear();
-                    cx.notify();
-                }
-            });
-            return;
         }
-        let direct_command_ranges = self
-            .command_decorations
-            .iter()
-            .filter(|decoration| command_decoration_is_direct(&text, decoration))
-            .map(|decoration| decoration.range)
-            .collect::<HashSet<_>>();
 
-        let diagnostics = self
-            .path_decorations
-            .iter()
-            .filter(|decoration| !direct_command_ranges.contains(&decoration.range))
-            .filter(|decoration| {
-                matches!(
-                    decoration.state,
-                    PathValidationState::ExistingFile
-                        | PathValidationState::ExistingDirectory
-                        | PathValidationState::ExistingExecutable
-                        | PathValidationState::ExistingSymlink
-                )
-            })
-            .filter_map(|decoration| {
-                let range = byte_range_to_input_positions(&text, decoration.range)?;
-                let kind = match decoration.state {
-                    PathValidationState::ExistingDirectory => "directory",
-                    PathValidationState::ExistingExecutable => "executable",
-                    PathValidationState::ExistingSymlink => "symlink",
-                    _ => "file",
-                };
-                Some(
-                    Diagnostic::new(range, format!("Existing {kind}"))
-                        .with_severity(DiagnosticSeverity::Info)
-                        .with_source("Nexus path validation"),
-                )
-            })
-            .collect::<Vec<_>>();
-
-        // Command validity is rendered as a lightweight underline by the composer.
-        // Do not attach command diagnostics to InputState: gpui-component renders
-        // those diagnostics as hover popovers, which is too intrusive while typing.
-
-        self.composer.update(cx, |input, cx| {
+        // Diagnostics are deliberately kept empty. gpui-component renders diagnostics
+        // as wavy underlines, while shell paths are semantic tokens whose foreground
+        // color belongs in the Tree-sitter highlighter.
+        self.composer.update(cx, |input, _| {
             if let Some(set) = input.diagnostics_mut() {
                 set.clear();
-                set.extend(diagnostics);
-                cx.notify();
             }
         });
+        self.refresh_semantic_shell_highlighter(&text, cx);
+    }
+
+    fn refresh_semantic_shell_highlighter(&mut self, text: &str, cx: &mut Context<Self>) {
+        let semantic_paths = semantic_shell_path_tokens(text, &self.path_decorations);
+        if semantic_paths == self.semantic_path_tokens {
+            return;
+        }
+        self.semantic_path_tokens = semantic_paths;
+        if !self.composer_enhanced {
+            return;
+        }
+
+        let language = semantic_shell_highlighter_name(self.session_id, &self.semantic_path_tokens);
+        let ready = self.semantic_path_tokens.is_empty()
+            || register_semantic_shell_language(&language, &self.semantic_path_tokens);
+        if ready {
+            self.composer.update(cx, |input, cx| {
+                input.set_highlighter(language.clone(), cx);
+            });
+        }
     }
 
     fn composer_uses_shell_diagnostics(&self, text: &str) -> bool {
@@ -5842,7 +5923,7 @@ impl PaneView {
         self.last_editor_text.clear();
         self.reset_prompt_history_navigation();
         self.path_decorations.clear();
-        self.apply_editor_diagnostics(cx);
+        self.refresh_editor_semantics(cx);
         self.controller.hide_suggestion();
         self.update_editor_snapshot(window, cx);
         self.status_message = Some("Draft cleared".to_owned());
@@ -7135,6 +7216,8 @@ impl PaneView {
             let mut viewport = self.timeline_viewport_pipeline.borrow_mut();
             viewport.begin_frame(item_count);
             viewport.capture_visible_range(&self.timeline_list);
+            let (cache_preparations, cache_evictions, cache_maintenance_passes) =
+                viewport.take_cache_activity();
             self.performance_metrics.record_viewport(
                 viewport.materialized_item_count(),
                 viewport.visible_item_count(),
@@ -7145,6 +7228,9 @@ impl PaneView {
                 ) / px(1.0),
                 viewport.cache_hits(),
                 viewport.cache_misses(),
+                cache_preparations,
+                cache_evictions,
+                cache_maintenance_passes,
             );
         }
         if self.pending_scroll_to_tail {
@@ -8873,23 +8959,8 @@ impl PaneView {
             .to_owned()
             .into();
         let git = &self.controller.git_context;
-        let branch = if let Some(branch) = git.display_branch() {
-            branch.to_owned()
-        } else if self.git_request_pending {
-            "detecting…".to_owned()
-        } else if self.git_refresh_failed {
-            "git unavailable".to_owned()
-        } else {
-            "no .git".to_owned()
-        };
-        let git_review_available = git.is_repository() && self.config.git_review.enabled;
-        let dirty = if git.is_repository() {
-            git_context_summary(git, self.config.ergonomics.git.show_ahead_behind)
-        } else if self.git_request_pending {
-            "detecting…".to_owned()
-        } else {
-            git_context_summary(git, self.config.ergonomics.git.show_ahead_behind)
-        };
+        let git_review_available =
+            git.branch.is_some() && git.is_repository() && self.config.git_review.enabled;
         let editor_text = if interactive {
             self.composer.read(cx).value().to_string()
         } else {
@@ -8902,15 +8973,9 @@ impl PaneView {
             self.config.terminal.line_height,
             visual_rows,
         );
-        let input_color = if interactive {
-            composer_validation_color(
-                &editor_text,
-                &self.command_decorations,
-                &self.path_decorations,
-            )
-        } else {
-            Palette::foreground()
-        };
+        // Tree-sitter owns token colors. Keeping a neutral base foreground prevents
+        // command/path validity from flattening every uncaptured token to one green tone.
+        let input_color = Palette::terminal_foreground();
         let input_line_height =
             px(self.config.terminal.font_size * self.config.terminal.line_height);
         let editor_content_height =
@@ -8930,11 +8995,6 @@ impl PaneView {
                 window,
             )
         });
-        let path_summary = if interactive {
-            path_decoration_summary(&self.path_decorations)
-        } else {
-            String::new()
-        };
         let workspace_search_active = self
             .overlay
             .as_ref()
@@ -9147,7 +9207,14 @@ impl PaneView {
                         .mr_1()
                         .text_size(px(10.0))
                         .text_color(Palette::muted())
-                        .child(Spinner::new())
+                        .child(
+                            div()
+                                .id("running-status-dot")
+                                .w(px(6.0))
+                                .h(px(6.0))
+                                .rounded_full()
+                                .bg(Palette::success()),
+                        )
                         .child("Running"),
                 )
                 .child(action_button(
@@ -9321,15 +9388,15 @@ impl PaneView {
                             .text_size(px(self.config.terminal.font_size))
                             .text_color(Palette::faint())
                             .child(if dormant {
-                                "Restored history".to_owned()
+                                "Restored history"
                             } else if session_starting {
-                                "Connecting to terminal…".to_owned()
+                                "Connecting to terminal…"
                             } else if classic_fallback_ready {
-                                "Warming up terminal…".to_owned()
+                                "Warming up terminal…"
                             } else if terminal_failed {
-                                "Terminal is unavailable".to_owned()
+                                "Terminal is unavailable"
                             } else {
-                                running_command_status(self.running_elapsed_seconds)
+                                running_command_status()
                             }),
                     )
                     .into_any_element(),
@@ -9355,29 +9422,21 @@ impl PaneView {
                                 this.open_cwd_browser(window, cx);
                             }),
                         ))
-                        .child(tinted_chip(
-                            "⑂",
-                            branch,
-                            if git.is_repository() {
-                                Palette::success()
-                            } else {
-                                Palette::muted()
-                            },
-                        ))
-                        .child(clickable_chip(
-                            "open-git-review",
-                            "+−",
-                            dirty,
-                            git_review_available,
-                            cx.listener(|this, _, window, cx| {
-                                this.open_git_review(window, cx);
-                            }),
-                        ))
+                        .when_some(git.branch.clone(), |this, branch| {
+                            this.child(tinted_chip("⑂", branch, Palette::success()))
+                        })
+                        .when_some(git_changes_badge(git), |this, badge| {
+                            this.child(git_changes_chip(
+                                "open-git-review",
+                                badge,
+                                git_review_available,
+                                cx.listener(|this, _, window, cx| {
+                                    this.open_git_review(window, cx);
+                                }),
+                            ))
+                        })
                         .when(interactive && editor_line_count > 1, |this| {
                             this.child(chip("↵", format!("{editor_line_count} lines")))
-                        })
-                        .when(interactive && !path_summary.is_empty(), |this| {
-                            this.child(path_chip(path_summary))
                         }),
                 )
                 .child(right_controls),
@@ -12078,44 +12137,112 @@ fn terminal_text_fits_row(text: &str, max_columns: usize) -> bool {
     true
 }
 
+fn timeline_fast_row_requires_styled_text(line: &StyledLine) -> bool {
+    line.runs.iter().any(|run| {
+        let style = run.style;
+        style.italic
+            || style.underline
+            || style.strikethrough
+            || style.inverse
+            || style.background.is_some()
+    })
+}
+
+fn timeline_fast_text_runs(
+    line: &StyledLine,
+    state: &TimelineVirtualRenderState,
+) -> (SharedString, Vec<TextRun>) {
+    let mut text = String::new();
+    let mut runs = Vec::with_capacity(line.runs.len());
+    for run in &line.runs {
+        if run.text.is_empty() {
+            continue;
+        }
+        let style = run.style;
+        let foreground = if style.inverse {
+            style
+                .background
+                .map(domain_color)
+                .unwrap_or(Palette::background())
+        } else {
+            style
+                .foreground
+                .map(domain_color)
+                .unwrap_or(Palette::terminal_foreground())
+        };
+        let foreground = if style.faint {
+            rgba_opacity_local(foreground, 0.68)
+        } else {
+            foreground
+        };
+        let background = if style.inverse {
+            style
+                .foreground
+                .map(domain_color)
+                .or(Some(Palette::foreground()))
+        } else {
+            style.background.map(domain_color)
+        };
+        let mut run_font = font(state.font_family.clone());
+        if style.bold {
+            run_font = run_font.bold();
+        }
+        if style.italic {
+            run_font = run_font.italic();
+        }
+        text.push_str(&run.text);
+        runs.push(TextRun {
+            len: run.text.len(),
+            font: run_font,
+            color: foreground.into(),
+            background_color: background.map(Into::into),
+            underline: style.underline.then(Default::default),
+            strikethrough: style.strikethrough.then(Default::default),
+        });
+    }
+    (text.into(), runs)
+}
+
 fn render_timeline_virtual_fast_styled_row(
     line: &StyledLine,
     state: &TimelineVirtualRenderState,
     id: SharedString,
 ) -> AnyElement {
-    let children = line
+    if timeline_fast_row_requires_styled_text(line) {
+        let (text, runs) = timeline_fast_text_runs(line, state);
+        return div()
+            .id(id)
+            .flex_shrink_0()
+            .whitespace_nowrap()
+            .w_full()
+            .min_w_0()
+            .min_h(px(state.font_size * state.line_height))
+            .text_size(px(state.font_size))
+            .line_height(px(state.font_size * state.line_height))
+            .child(StyledText::new(text).with_runs(runs))
+            .into_any_element();
+    }
+
+    // Ordinary terminal logs typically use only foreground, bold, and faint runs.
+    // Keep those runs segmented so GPUI does not rebuild and reshape one aggregate
+    // StyledText payload on every scroll frame. Rich ANSI decorations retain the
+    // StyledText fallback above.
+    let fast_children = line
         .runs
         .iter()
+        .filter(|run| !run.text.is_empty())
         .map(|run| {
-            let style = run.style;
-            let foreground = if style.inverse {
-                style
-                    .background
-                    .map(domain_color)
-                    .unwrap_or(Palette::background())
-            } else {
-                style
-                    .foreground
-                    .map(domain_color)
-                    .unwrap_or(Palette::terminal_foreground())
-            };
-            let background = if style.inverse {
-                style
-                    .foreground
-                    .map(domain_color)
-                    .or(Some(Palette::foreground()))
-            } else {
-                style.background.map(domain_color)
-            };
+            let foreground = run
+                .style
+                .foreground
+                .map(domain_color)
+                .unwrap_or(Palette::terminal_foreground());
             div()
                 .flex_shrink_0()
-                .whitespace_nowrap()
                 .text_color(foreground)
-                .when(style.bold, |this| this.font_weight(FontWeight::BOLD))
-                .when(style.faint, |this| this.opacity(0.68))
-                .when_some(background, |this, background| this.bg(background))
+                .when(run.style.bold, |this| this.font_weight(FontWeight::BOLD))
+                .when(run.style.faint, |this| this.opacity(0.68))
                 .child(run.text.clone())
-                .into_any_element()
         })
         .collect::<Vec<_>>();
 
@@ -12123,13 +12250,15 @@ fn render_timeline_virtual_fast_styled_row(
         .id(id)
         .flex()
         .items_start()
+        .flex_shrink_0()
+        .whitespace_nowrap()
         .w_full()
         .min_w_0()
         .min_h(px(state.font_size * state.line_height))
         .font_family(state.font_family.clone())
         .text_size(px(state.font_size))
         .line_height(px(state.font_size * state.line_height))
-        .children(children)
+        .children(fast_children)
         .into_any_element()
 }
 
@@ -15107,6 +15236,87 @@ fn block_exit_failed(status: BlockStatus, exit_code: Option<i32>) -> bool {
     matches!(status, BlockStatus::Completed) && exit_code.is_some_and(|code| code != 0)
 }
 
+fn semantic_shell_language_name(session_id: SessionId) -> SharedString {
+    format!("nexus-shell-{session_id}").into()
+}
+
+fn semantic_shell_highlighter_name(session_id: SessionId, tokens: &[String]) -> SharedString {
+    if tokens.is_empty() {
+        SharedString::from("bash")
+    } else {
+        semantic_shell_language_name(session_id)
+    }
+}
+
+fn semantic_shell_path_tokens(text: &str, decorations: &[PathDecoration]) -> Vec<String> {
+    let mut paths = decorations
+        .iter()
+        .filter(|decoration| {
+            matches!(
+                decoration.state,
+                PathValidationState::ExistingFile
+                    | PathValidationState::ExistingDirectory
+                    | PathValidationState::ExistingExecutable
+                    | PathValidationState::ExistingSymlink
+            )
+        })
+        .filter_map(|decoration| {
+            text.get(decoration.range.start..decoration.range.end)
+                .map(ToOwned::to_owned)
+        })
+        .filter(|token| !token.chars().any(char::is_control))
+        .collect::<Vec<_>>();
+    paths.sort_unstable();
+    paths.dedup();
+    paths
+}
+
+fn semantic_shell_highlight_query(tokens: &[String]) -> String {
+    let mut query = String::new();
+    for token in tokens {
+        let literal = tree_sitter_query_literal(token);
+        for node in ["word", "raw_string", "string"] {
+            query.push_str("\n((");
+            query.push_str(node);
+            query.push_str(") @string.special\n  (#eq? @string.special ");
+            query.push_str(&literal);
+            query.push_str("))\n");
+        }
+    }
+    query
+}
+
+fn tree_sitter_query_literal(value: &str) -> String {
+    let mut literal = String::with_capacity(value.len().saturating_add(2));
+    literal.push('"');
+    for character in value.chars() {
+        match character {
+            '\\' => literal.push_str("\\\\"),
+            '"' => literal.push_str("\\\""),
+            character => literal.push(character),
+        }
+    }
+    literal.push('"');
+    literal
+}
+
+fn register_semantic_shell_language(language: &SharedString, tokens: &[String]) -> bool {
+    let registry = LanguageRegistry::singleton();
+    let language_name = language.to_string();
+    let Some(mut config) = registry.language("bash") else {
+        tracing::warn!(language = %language_name, "Bash Tree-sitter language is unavailable");
+        return false;
+    };
+    config.name = language.clone();
+    let semantic_query = semantic_shell_highlight_query(tokens);
+    if !semantic_query.is_empty() {
+        config.highlights = format!("{}{}", config.highlights, semantic_query).into();
+    }
+    registry.register(&language_name, &config);
+    true
+}
+
+#[cfg(test)]
 fn composer_validation_color(
     text: &str,
     commands: &[CommandDecoration],
@@ -15143,6 +15353,7 @@ fn composer_validation_color(
     composer_input_color(text)
 }
 
+#[cfg(test)]
 fn composer_input_color(text: &str) -> gpui::Rgba {
     let trimmed = text.trim_start();
     if trimmed.is_empty() {
@@ -15406,14 +15617,36 @@ fn tinted_chip(
         .child(value.into())
 }
 
-fn clickable_chip(
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GitChangesBadge {
+    Clean,
+    Dirty {
+        files: u32,
+        additions: u32,
+        deletions: u32,
+    },
+}
+
+fn git_changes_badge(git: &GitContext) -> Option<GitChangesBadge> {
+    git.branch.as_deref()?;
+    if git.is_clean() {
+        Some(GitChangesBadge::Clean)
+    } else {
+        Some(GitChangesBadge::Dirty {
+            files: git.changed_files,
+            additions: git.added_lines,
+            deletions: git.deleted_lines,
+        })
+    }
+}
+
+fn git_changes_chip(
     id: impl Into<gpui::ElementId>,
-    icon: &'static str,
-    value: impl Into<String>,
+    badge: GitChangesBadge,
     enabled: bool,
     listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> impl IntoElement {
-    div()
+) -> AnyElement {
+    let chip = div()
         .id(id)
         .flex()
         .items_center()
@@ -15429,16 +15662,51 @@ fn clickable_chip(
         .px_2()
         .py_1()
         .text_size(px(10.0))
-        .text_color(if enabled {
-            rgba_opacity_local(Palette::pastel_teal(), 0.78)
-        } else {
-            rgba_opacity_local(Palette::muted(), 0.72)
-        })
-        .child(icon)
-        .child(value.into())
-        .cursor_pointer()
-        .hover(|this| this.bg(Palette::surface_raised()))
-        .on_click(listener)
+        .child(
+            div()
+                .text_color(rgba_opacity_local(Palette::muted(), 0.62))
+                .child("▱"),
+        );
+    let chip = match badge {
+        GitChangesBadge::Clean => chip.child(
+            div()
+                .text_color(rgba_opacity_local(Palette::muted(), 0.62))
+                .child("±0"),
+        ),
+        GitChangesBadge::Dirty {
+            files,
+            additions,
+            deletions,
+        } => chip
+            .child(
+                div()
+                    .text_color(rgba_opacity_local(Palette::muted(), 0.62))
+                    .child(files.to_string()),
+            )
+            .child(
+                div()
+                    .text_color(rgba_opacity_local(Palette::muted(), 0.52))
+                    .child("•"),
+            )
+            .child(
+                div()
+                    .text_color(Palette::success())
+                    .child(format!("+{additions}")),
+            )
+            .child(
+                div()
+                    .text_color(Palette::danger())
+                    .child(format!("-{deletions}")),
+            ),
+    };
+    if enabled {
+        chip.cursor_pointer()
+            .hover(|this| this.bg(Palette::surface_raised()))
+            .on_click(listener)
+            .into_any_element()
+    } else {
+        chip.into_any_element()
+    }
 }
 
 fn command_display_name(command: &str) -> Option<String> {
@@ -15461,23 +15729,6 @@ fn command_display_name(command: &str) -> Option<String> {
         .and_then(|name| name.to_str())
         .filter(|name| !name.is_empty())
         .map(ToOwned::to_owned)
-}
-
-fn path_chip(value: impl Into<String>) -> impl IntoElement {
-    div()
-        .flex()
-        .items_center()
-        .gap_1()
-        .rounded_md()
-        .border_1()
-        .border_color(Palette::success())
-        .bg(Palette::surface_muted())
-        .px_2()
-        .py_1()
-        .text_size(px(10.0))
-        .text_color(Palette::success())
-        .child("✓")
-        .child(value.into())
 }
 
 const TIMELINE_BLOCK_HEADER_HEIGHT: f32 = 38.0;
@@ -15889,6 +16140,7 @@ fn render_output_line(
         .children(rows)
 }
 
+#[cfg(test)]
 fn command_decoration_is_direct(text: &str, decoration: &CommandDecoration) -> bool {
     let first_non_whitespace = text.len().saturating_sub(text.trim_start().len());
     decoration.range.start == first_non_whitespace
@@ -15896,6 +16148,7 @@ fn command_decoration_is_direct(text: &str, decoration: &CommandDecoration) -> b
         && decoration.range.end <= text.len()
 }
 
+#[cfg(test)]
 fn byte_range_to_input_positions(
     text: &str,
     range: ByteRange,
@@ -15961,30 +16214,6 @@ fn git_context_summary(git: &GitContext, include_ahead_behind: bool) -> String {
     }
 }
 
-fn path_decoration_summary(decorations: &[PathDecoration]) -> String {
-    let mut existing = 0usize;
-    let mut denied = 0usize;
-    let mut broken = 0usize;
-    for decoration in decorations {
-        match decoration.state {
-            PathValidationState::ExistingFile
-            | PathValidationState::ExistingDirectory
-            | PathValidationState::ExistingExecutable
-            | PathValidationState::ExistingSymlink => existing += 1,
-            PathValidationState::PermissionDenied => denied += 1,
-            PathValidationState::BrokenSymlink => broken += 1,
-            PathValidationState::NotFound
-            | PathValidationState::TimedOut
-            | PathValidationState::Unknown => {}
-        }
-    }
-    if existing + denied + broken == 0 {
-        String::new()
-    } else {
-        format!("{existing} path · {denied} denied · {broken} broken")
-    }
-}
-
 fn format_duration(milliseconds: u64) -> String {
     if milliseconds < 1_000 {
         format!("{milliseconds} ms")
@@ -15995,13 +16224,8 @@ fn format_duration(milliseconds: u64) -> String {
     }
 }
 
-fn running_command_status(elapsed_seconds: u64) -> String {
-    const BASE: &str = "Command is running… Press Ctrl+C to stop";
-    if elapsed_seconds > 1 {
-        format!("{BASE} ({elapsed_seconds}s)")
-    } else {
-        BASE.to_owned()
-    }
+fn running_command_status() -> &'static str {
+    "Command is running… Press Ctrl+C to stop"
 }
 
 fn bootstrap_phase_for_snapshot(
@@ -16158,7 +16382,7 @@ mod tests {
     };
     use nexus_ergonomics::{CommandDecoration, CommandValidityState, CompletionSource, Suggestion};
     use nexus_git_review::{DiffHunk, DiffLine, DiffLineKind, GitFileDiff, GitFileStatus};
-    use nexus_intelligence::{GitContext, GitOperation};
+    use nexus_intelligence::{GitContext, GitOperation, PathDecoration, PathValidationState};
     use nexus_picker::OverlayKind;
     use nexus_skills::{MiniAppUi, PackageKind, SkillArgument, SkillArgumentType, SkillSummary};
     use nexus_workspace_search::{SearchResultSource, WorkspaceSearchMatch};
@@ -16551,18 +16775,10 @@ mod tests {
     }
 
     #[test]
-    fn running_command_label_adds_a_counter_only_after_one_second() {
+    fn running_command_label_is_static_and_requires_no_timer() {
         assert_eq!(
-            running_command_status(0),
+            running_command_status(),
             "Command is running… Press Ctrl+C to stop"
-        );
-        assert_eq!(
-            running_command_status(1),
-            "Command is running… Press Ctrl+C to stop"
-        );
-        assert_eq!(
-            running_command_status(3),
-            "Command is running… Press Ctrl+C to stop (3s)"
         );
     }
 
@@ -16735,6 +16951,79 @@ mod tests {
             transcript_line_selection_range(&line, &(12..20)),
             Some(2..5)
         );
+    }
+
+    #[test]
+    fn semantic_path_query_colors_only_existing_paths() {
+        let text = "uv run summaries /Users/user/Desktop/Валом/subtitles/ missing/path";
+        let existing_start = text.find("/Users").expect("existing path");
+        let existing_end = existing_start + "/Users/user/Desktop/Валом/subtitles/".len();
+        let missing_start = text.find("missing/path").expect("missing path");
+        let missing_end = missing_start + "missing/path".len();
+        let decorations = vec![
+            PathDecoration {
+                range: ByteRange::new(existing_start, existing_end),
+                state: PathValidationState::ExistingDirectory,
+                resolved: Some(PathBuf::from("/Users/user/Desktop/Валом/subtitles")),
+            },
+            PathDecoration {
+                range: ByteRange::new(missing_start, missing_end),
+                state: PathValidationState::NotFound,
+                resolved: None,
+            },
+        ];
+        let tokens = super::semantic_shell_path_tokens(text, &decorations);
+        assert_eq!(tokens, vec!["/Users/user/Desktop/Валом/subtitles/"]);
+        let query = super::semantic_shell_highlight_query(&tokens);
+        assert!(query.contains("#eq? @string.special"));
+        assert!(query.contains("((word) @string.special"));
+        assert!(query.contains("((raw_string) @string.special"));
+        assert!(query.contains("((string) @string.special"));
+        assert!(!query.contains("((_) @string.special"));
+        assert!(query.contains("/Users/user/Desktop/Валом/subtitles/"));
+        assert!(!query.contains("missing/path"));
+    }
+
+    #[test]
+    fn semantic_path_query_never_uses_wildcard_capture() {
+        let query = super::semantic_shell_highlight_query(&["/tmp/example".to_owned()]);
+        assert!(!query.contains("((_)"));
+        assert_eq!(
+            super::semantic_shell_highlighter_name(SessionId::new(), &[]),
+            SharedString::from("bash")
+        );
+    }
+
+    #[test]
+    fn semantic_path_tokens_ignore_missing_paths() {
+        let text = "cat missing/path";
+        let start = text.find("missing/path").expect("path");
+        let decorations = [PathDecoration {
+            range: ByteRange::new(start, text.len()),
+            state: PathValidationState::NotFound,
+            resolved: None,
+        }];
+        assert!(super::semantic_shell_path_tokens(text, &decorations).is_empty());
+    }
+
+    #[test]
+    fn tree_sitter_query_literal_escapes_shell_token_text() {
+        assert_eq!(
+            super::tree_sitter_query_literal("a\\b\"c"),
+            "\"a\\\\b\\\"c\""
+        );
+    }
+
+    #[test]
+    fn semantic_path_tokens_ignore_control_character_paths() {
+        let text = "cat 'line\nbreak'";
+        let start = text.find('\'').expect("quoted path");
+        let decorations = [PathDecoration {
+            range: ByteRange::new(start, text.len()),
+            state: PathValidationState::ExistingFile,
+            resolved: Some(PathBuf::from("line\nbreak")),
+        }];
+        assert!(super::semantic_shell_path_tokens(text, &decorations).is_empty());
     }
 
     #[test]
@@ -17158,6 +17447,210 @@ mod tests {
         attention.observe(false, Some((second, BlockStatus::Completed, Some(7))));
 
         assert_eq!(attention.failed(), Some(true));
+    }
+
+    #[test]
+    fn ordinary_ansi_rows_use_segmented_fast_path() {
+        let line = StyledLine {
+            runs: vec![
+                StyledRun {
+                    text: "12:34:56".to_owned(),
+                    style: TextStyle {
+                        foreground: Some(nexus_domain::RgbColor::from_hex(0x5ee561)),
+                        faint: true,
+                        ..TextStyle::default()
+                    },
+                    hyperlink: None,
+                },
+                StyledRun {
+                    text: " DEBUG".to_owned(),
+                    style: TextStyle {
+                        foreground: Some(nexus_domain::RgbColor::from_hex(0x00d7d7)),
+                        bold: true,
+                        ..TextStyle::default()
+                    },
+                    hyperlink: None,
+                },
+            ],
+            wrapped: false,
+        };
+
+        assert!(!super::timeline_fast_row_requires_styled_text(&line));
+    }
+
+    #[test]
+    fn decorated_ansi_rows_keep_styled_text_fallback() {
+        for style in [
+            TextStyle {
+                italic: true,
+                ..TextStyle::default()
+            },
+            TextStyle {
+                underline: true,
+                ..TextStyle::default()
+            },
+            TextStyle {
+                strikethrough: true,
+                ..TextStyle::default()
+            },
+            TextStyle {
+                inverse: true,
+                ..TextStyle::default()
+            },
+            TextStyle {
+                background: Some(nexus_domain::RgbColor::from_hex(0x112233)),
+                ..TextStyle::default()
+            },
+        ] {
+            let line = StyledLine {
+                runs: vec![StyledRun {
+                    text: "decorated".to_owned(),
+                    style,
+                    hyperlink: None,
+                }],
+                wrapped: false,
+            };
+            assert!(super::timeline_fast_row_requires_styled_text(&line));
+        }
+    }
+
+    #[test]
+    fn viewport_pipeline_keeps_stable_window_without_maintenance() {
+        let mut model = super::TimelineVirtualModel {
+            startup_title: "stable".to_owned(),
+            startup_lines: Arc::new(vec![StyledLine::default(); 1_502]),
+            wrap_columns: 153,
+            ..super::TimelineVirtualModel::default()
+        };
+        model.recalculate_item_starts();
+        let mut viewport = super::TimelineViewportPipeline::default();
+        for index in 700..732 {
+            assert!(viewport.item(index, &model).is_some());
+        }
+        viewport.begin_frame(model.item_count);
+        let maintenance_after_first_frame = viewport.cache_maintenance_passes();
+        for _ in 0..64 {
+            for index in 704..728 {
+                assert!(viewport.item(index, &model).is_some());
+            }
+            viewport.begin_frame(model.item_count);
+        }
+        assert_eq!(
+            viewport.cache_maintenance_passes(),
+            maintenance_after_first_frame
+        );
+        assert!(viewport.cache_item_count() <= super::TIMELINE_VIEWPORT_CACHE_LIMIT);
+    }
+
+    #[test]
+    fn viewport_pipeline_prunes_when_item_count_shrinks() {
+        let mut model = super::TimelineVirtualModel {
+            startup_title: "shrink".to_owned(),
+            startup_lines: Arc::new(vec![StyledLine::default(); 128]),
+            wrap_columns: 80,
+            ..super::TimelineVirtualModel::default()
+        };
+        model.recalculate_item_starts();
+        let mut viewport = super::TimelineViewportPipeline::default();
+        for index in 80..112 {
+            assert!(viewport.item(index, &model).is_some());
+        }
+        viewport.begin_frame(model.item_count);
+        let before_shrink = viewport.cache_maintenance_passes();
+        viewport.begin_frame(64);
+        assert_eq!(viewport.cache_maintenance_passes(), before_shrink + 1);
+        assert!(viewport.item_cache.keys().all(|index| *index < 64));
+        viewport.begin_frame(64);
+        assert_eq!(viewport.cache_maintenance_passes(), before_shrink + 1);
+    }
+
+    #[test]
+    fn viewport_pipeline_recenters_after_crossing_guard() {
+        let mut model = super::TimelineVirtualModel {
+            startup_title: "guard".to_owned(),
+            startup_lines: Arc::new(vec![StyledLine::default(); 1_502]),
+            wrap_columns: 153,
+            ..super::TimelineVirtualModel::default()
+        };
+        model.recalculate_item_starts();
+        let mut viewport = super::TimelineViewportPipeline::default();
+        for index in 100..132 {
+            assert!(viewport.item(index, &model).is_some());
+        }
+        viewport.begin_frame(model.item_count);
+        let first_window = viewport.resident_window.clone().expect("resident window");
+        let maintenance = viewport.cache_maintenance_passes();
+
+        for index in 116..140 {
+            assert!(viewport.item(index, &model).is_some());
+        }
+        viewport.begin_frame(model.item_count);
+        assert_eq!(viewport.cache_maintenance_passes(), maintenance);
+
+        let near_end = first_window.end.saturating_sub(4);
+        for index in near_end..near_end.saturating_add(24).min(model.item_count) {
+            assert!(viewport.item(index, &model).is_some());
+        }
+        viewport.begin_frame(model.item_count);
+        assert!(viewport.cache_maintenance_passes() > maintenance);
+        assert_ne!(viewport.resident_window, Some(first_window));
+    }
+
+    #[test]
+    fn viewport_pipeline_bounds_cache_while_scrolling() {
+        let mut model = super::TimelineVirtualModel {
+            startup_title: "stress".to_owned(),
+            startup_lines: Arc::new(vec![StyledLine::default(); 1_502]),
+            wrap_columns: 153,
+            ..super::TimelineVirtualModel::default()
+        };
+        model.recalculate_item_starts();
+        let mut viewport = super::TimelineViewportPipeline::default();
+        for start in (0..model.item_count).step_by(24) {
+            for index in start..start.saturating_add(32).min(model.item_count) {
+                assert!(viewport.item(index, &model).is_some());
+            }
+            viewport.begin_frame(model.item_count);
+            assert!(viewport.cache_item_count() <= super::TIMELINE_VIEWPORT_CACHE_LIMIT);
+        }
+        assert!(viewport.cache_item_count() < model.item_count);
+        assert!(viewport.cache_evictions > 0);
+    }
+
+    #[test]
+    fn git_badges_require_branch_and_expose_line_statistics() {
+        assert_eq!(super::git_changes_badge(&GitContext::default()), None);
+        let detached = GitContext {
+            repository_root: Some(PathBuf::from("/tmp/repo")),
+            detached_head: Some("abcdef123456".to_owned()),
+            modified: 1,
+            ..GitContext::default()
+        };
+        assert_eq!(super::git_changes_badge(&detached), None);
+        let clean = GitContext {
+            repository_root: Some(PathBuf::from("/tmp/repo")),
+            branch: Some("main".to_owned()),
+            ..GitContext::default()
+        };
+        assert_eq!(
+            super::git_changes_badge(&clean),
+            Some(super::GitChangesBadge::Clean)
+        );
+        let dirty = GitContext {
+            changed_files: 3,
+            added_lines: 12,
+            deleted_lines: 4,
+            modified: 1,
+            ..clean
+        };
+        assert_eq!(
+            super::git_changes_badge(&dirty),
+            Some(super::GitChangesBadge::Dirty {
+                files: 3,
+                additions: 12,
+                deletions: 4,
+            })
+        );
     }
 
     #[test]

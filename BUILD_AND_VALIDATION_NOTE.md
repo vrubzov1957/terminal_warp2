@@ -1,5 +1,36 @@
 # Build and validation note
 
+## Iteration 52 event-driven projection and bounded viewport note
+
+The 2026-08-04 pass is based on `report51logs.md` and `report51comp.md`. The trace showed that the iteration-50/51 prepared-row cache eventually retained all 1,693 virtual items while GPUI materialized only about 20–35, and source inspection found a separate per-session `nexus-snapshot-tick` thread waking the projection worker every 8 ms even with no output. Iteration 52 removes that cadence in favor of real selector deadlines, bounds prepared rows to a 256-item viewport window with guard-band hysteresis, reduces overdraw to two rows, and repairs Bash/path highlighting by removing wildcard Tree-sitter captures. Compiler diagnostics reported for `pane.rs` are also corrected. Details and target-Mac acceptance steps are in `docs/ITERATION_52_EVENT_DRIVEN_PROJECTION_BOUNDED_VIEWPORT_INPUT_COLORS_2026-08-04.md`.
+
+The packaging environment has no Rust toolchain or macOS GUI runtime. These commands remain mandatory on the target Mac:
+
+```bash
+cargo fmt --all -- --check
+cargo check --workspace --all-targets --all-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
+RUST_LOG=${RUST_LOG:-nexus=info} cargo run -p nexus-app
+```
+
+
+## Iteration 51 event-driven render and semantic path note
+
+The 2026-08-04 pass is based on the iteration-50 runtime trace. It removes three frame-coupled costs: the resident viewport cache is no longer scanned on every stable render, the indefinite running-command surface no longer contains an animated spinner or periodic elapsed-time task, and ordinary ANSI log rows no longer rebuild one aggregate `StyledText`/`TextRun` payload on every scroll frame. Cache maintenance is now caused only by model shrink, structural invalidation, explicit reset or over-limit insertion, with `viewport_cache_maintenance_passes` added to pane telemetry. Rich inverse/background/italic/underline/strike rows retain the `StyledText` fallback.
+
+Existing paths in the native composer are now semantic Tree-sitter captures rather than diagnostics. Each pane clones the built-in Bash language under a session-unique name, appends exact captures only for asynchronously validated paths and resets the highlighter only when that token set changes; pending validation keeps the previous exact query so ordinary edits do not rebuild the parser twice. The result is a muted green foreground with no diagnostic underline while preserving the single `InputState` cursor/selection/IME surface. Details and target-Mac acceptance steps are in `docs/ITERATION_51_EVENT_DRIVEN_RENDER_SEMANTIC_PATHS_2026-08-04.md`.
+
+Dependency-free validation is performed in the packaging environment. The following remain mandatory on the target Mac because this environment has no Rust toolchain or macOS GUI runtime:
+
+```bash
+cargo fmt --all -- --check
+cargo check --workspace --all-targets --all-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
+RUST_LOG=${RUST_LOG:-nexus=info} cargo run -p nexus-app
+```
+
 This project tree was reconstructed from the supplied `tw2_a3.txt` code snapshot and then the complete Stage 3 unified diff was applied.
 
 Applied scope:

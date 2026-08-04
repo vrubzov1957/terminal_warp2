@@ -20,7 +20,6 @@ const BYTE_QUEUE_CAPACITY: usize = 128;
 const WRITE_QUEUE_CAPACITY: usize = 256;
 const CORE_QUEUE_CAPACITY: usize = 64;
 const EVENT_QUEUE_CAPACITY: usize = 32;
-const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(8);
 // Visible semantic output is frame-budgeted independently of PTY ingest.  Publishing at
 // the display refresh rate made ordinary progress animations rebuild the GPUI tree about
 // sixty times per second even though terminal content does not benefit from that cadence.
@@ -573,7 +572,6 @@ enum CoreCommand {
 enum WorkerMessage {
     Bytes(Result<Vec<u8>, flume::RecvError>),
     Command(Result<CoreCommand, flume::RecvError>),
-    SnapshotTick(Result<(), flume::RecvError>),
 }
 
 fn spawn_reader_worker(
@@ -637,21 +635,19 @@ fn spawn_writer_worker(
         .expect("spawn PTY writer thread");
 }
 
-fn spawn_snapshot_tick() -> flume::Receiver<()> {
-    let (sender, receiver) = flume::bounded(1);
-    thread::Builder::new()
-        .name("nexus-snapshot-tick".to_owned())
-        .spawn(move || {
-            loop {
-                thread::sleep(SNAPSHOT_INTERVAL);
-                match sender.try_send(()) {
-                    Ok(()) | Err(flume::TrySendError::Full(())) => {}
-                    Err(flume::TrySendError::Disconnected(())) => break,
-                }
-            }
-        })
-        .expect("spawn snapshot cadence thread");
-    receiver
+fn snapshot_publish_interval(live_lines: usize) -> Duration {
+    match live_lines {
+        0..=200 => SNAPSHOT_PUBLISH_NORMAL,
+        201..=500 => SNAPSHOT_PUBLISH_MEDIUM,
+        501..=5_000 => SNAPSHOT_PUBLISH_LARGE,
+        _ => SNAPSHOT_PUBLISH_HUGE,
+    }
+}
+
+fn next_projection_wake_after<const N: usize>(
+    deadlines: [Option<Duration>; N],
+) -> Option<Duration> {
+    deadlines.into_iter().flatten().min()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -684,7 +680,6 @@ fn spawn_projection_worker(
                 );
                 engine.set_pane_kind(pane_kind);
                 let mut performance_metrics = ProjectionPerformanceMetrics::default();
-                let tick_rx = spawn_snapshot_tick();
                 let started_at = Instant::now();
                 let mut integration_timed_out = false;
                 let mut snapshot_dirty = false;
@@ -697,14 +692,31 @@ fn spawn_projection_worker(
                 let mut last_snapshot_publish = Instant::now();
 
                 loop {
-                    let message = flume::Selector::new()
+                    let integration_deadline = (!integration_timed_out).then(|| {
+                        integration_timeout.saturating_sub(started_at.elapsed())
+                    });
+                    let confirmation_deadline = pending_unconfirmed.map(|(_, submitted_at)| {
+                        submit_confirmation_timeout.saturating_sub(submitted_at.elapsed())
+                    });
+                    let snapshot_deadline = snapshot_dirty.then(|| {
+                        snapshot_publish_interval(engine.live_output_lines())
+                            .saturating_sub(last_snapshot_publish.elapsed())
+                    });
+                    let wait = next_projection_wake_after([
+                        integration_deadline,
+                        confirmation_deadline,
+                        snapshot_deadline,
+                    ]);
+                    let selector = flume::Selector::new()
                         .recv(&bytes_rx, WorkerMessage::Bytes)
-                        .recv(&core_rx, WorkerMessage::Command)
-                        .recv(&tick_rx, WorkerMessage::SnapshotTick)
-                        .wait();
+                        .recv(&core_rx, WorkerMessage::Command);
+                    let message = match wait {
+                        Some(wait) => selector.wait_timeout(wait).ok(),
+                        None => Some(selector.wait()),
+                    };
 
                     match message {
-                        WorkerMessage::Bytes(Ok(bytes)) => {
+                        Some(WorkerMessage::Bytes(Ok(bytes))) => {
                             let advance_started = Instant::now();
                             engine.advance(&bytes);
                             performance_metrics
@@ -724,51 +736,11 @@ fn spawn_projection_worker(
                                 snapshot_dirty = false;
                             }
                         }
-                        WorkerMessage::Bytes(Err(_)) => break,
-                        WorkerMessage::SnapshotTick(Ok(())) => {
-                            if !integration_timed_out
-                                && started_at.elapsed() >= integration_timeout
-                            {
-                                integration_timed_out = true;
-                                tracing::info!(
-                                    %session_id,
-                                    timeout_ms = integration_timeout.as_millis(),
-                                    elapsed_ms = started_at.elapsed().as_millis(),
-                                    "shell integration warm-up reached fallback timeout"
-                                );
-                                snapshot_dirty |= engine.integration_timeout();
-                            }
-                            if let Some((block_id, submitted_at)) = pending_unconfirmed
-                                && submitted_at.elapsed() >= submit_confirmation_timeout
-                            {
-                                let changed = engine.mark_running_unconfirmed(block_id);
-                                pending_unconfirmed = None;
-                                snapshot_dirty |= changed;
-                            }
-                            if snapshot_dirty {
-                                let live_lines = engine.live_output_lines();
-                                let publish_interval = match live_lines {
-                                    0..=200 => SNAPSHOT_PUBLISH_NORMAL,
-                                    201..=500 => SNAPSHOT_PUBLISH_MEDIUM,
-                                    501..=5_000 => SNAPSHOT_PUBLISH_LARGE,
-                                    _ => SNAPSHOT_PUBLISH_HUGE,
-                                };
-                                if last_snapshot_publish.elapsed() >= publish_interval {
-                                    publish_engine_snapshot(
-                                        &snapshot_tx,
-                                        &mut engine,
-                                        &mut performance_metrics,
-                                    );
-                                    last_snapshot_publish = Instant::now();
-                                    snapshot_dirty = false;
-                                }
-                            }
-                        }
-                        WorkerMessage::SnapshotTick(Err(_)) => break,
-                        WorkerMessage::Command(Ok(CoreCommand::QueueSubmit {
+                        Some(WorkerMessage::Bytes(Err(_))) => break,
+                        Some(WorkerMessage::Command(Ok(CoreCommand::QueueSubmit {
                             command,
                             suppress_shell_history,
-                        })) => {
+                        }))) => {
                             let block_id = engine.submit_command(&command);
                             pending_unconfirmed = Some((block_id, Instant::now()));
                             let bracketed_paste = engine.bracketed_paste_enabled();
@@ -815,7 +787,7 @@ fn spawn_projection_worker(
                             );
                             snapshot_dirty = false;
                         }
-                        WorkerMessage::Command(Ok(CoreCommand::EmptyPrompt { source })) => {
+                        Some(WorkerMessage::Command(Ok(CoreCommand::EmptyPrompt { source }))) => {
                             engine.record_empty_prompt(source);
                             pending_unconfirmed = None;
                             if writer_tx.try_send(vec![b'\r']).is_err() {
@@ -831,7 +803,7 @@ fn spawn_projection_worker(
                             );
                             snapshot_dirty = false;
                         }
-                        WorkerMessage::Command(Ok(CoreCommand::Submit { command, ack })) => {
+                        Some(WorkerMessage::Command(Ok(CoreCommand::Submit { command, ack }))) => {
                             let block_id = engine.submit_command(&command);
                             pending_unconfirmed = Some((block_id, Instant::now()));
                             let bracketed_paste = engine.bracketed_paste_enabled();
@@ -846,7 +818,7 @@ fn spawn_projection_worker(
                             );
                             snapshot_dirty = false;
                         }
-                        WorkerMessage::Command(Ok(CoreCommand::InterruptRequested)) => {
+                        Some(WorkerMessage::Command(Ok(CoreCommand::InterruptRequested))) => {
                             pending_unconfirmed = None;
                             engine.note_interrupt_requested();
                             publish_engine_snapshot(
@@ -856,7 +828,7 @@ fn spawn_projection_worker(
                             );
                             snapshot_dirty = false;
                         }
-                        WorkerMessage::Command(Ok(CoreCommand::ClearVisualHistory)) => {
+                        Some(WorkerMessage::Command(Ok(CoreCommand::ClearVisualHistory))) => {
                             engine.clear_visual_history();
                             publish_engine_snapshot(
                                 &snapshot_tx,
@@ -865,7 +837,7 @@ fn spawn_projection_worker(
                             );
                             snapshot_dirty = false;
                         }
-                        WorkerMessage::Command(Ok(CoreCommand::RemoveBlock(block_id))) => {
+                        Some(WorkerMessage::Command(Ok(CoreCommand::RemoveBlock(block_id)))) => {
                             engine.remove_block(block_id);
                             publish_engine_snapshot(
                                 &snapshot_tx,
@@ -874,9 +846,9 @@ fn spawn_projection_worker(
                             );
                             snapshot_dirty = false;
                         }
-                        WorkerMessage::Command(Ok(CoreCommand::AcknowledgeClipboard(
+                        Some(WorkerMessage::Command(Ok(CoreCommand::AcknowledgeClipboard(
                             request_id,
-                        ))) => {
+                        )))) => {
                             engine.acknowledge_clipboard_request(request_id);
                             publish_engine_snapshot(
                                 &snapshot_tx,
@@ -885,7 +857,7 @@ fn spawn_projection_worker(
                             );
                             snapshot_dirty = false;
                         }
-                        WorkerMessage::Command(Ok(CoreCommand::ChildExited(code))) => {
+                        Some(WorkerMessage::Command(Ok(CoreCommand::ChildExited(code)))) => {
                             pending_unconfirmed = None;
                             engine.child_exited(code);
                             publish_engine_snapshot(
@@ -895,7 +867,7 @@ fn spawn_projection_worker(
                             );
                             snapshot_dirty = false;
                         }
-                        WorkerMessage::Command(Ok(CoreCommand::PublishSnapshot)) => {
+                        Some(WorkerMessage::Command(Ok(CoreCommand::PublishSnapshot))) => {
                             publish_engine_snapshot(
                                 &snapshot_tx,
                                 &mut engine,
@@ -903,7 +875,38 @@ fn spawn_projection_worker(
                             );
                             snapshot_dirty = false;
                         }
-                        WorkerMessage::Command(Ok(CoreCommand::Shutdown) | Err(_)) => break,
+                        Some(WorkerMessage::Command(Ok(CoreCommand::Shutdown) | Err(_))) => break,
+                        None => {}
+                    }
+
+                    if !integration_timed_out && started_at.elapsed() >= integration_timeout {
+                        integration_timed_out = true;
+                        tracing::info!(
+                            %session_id,
+                            timeout_ms = integration_timeout.as_millis(),
+                            elapsed_ms = started_at.elapsed().as_millis(),
+                            "shell integration warm-up reached fallback timeout"
+                        );
+                        snapshot_dirty |= engine.integration_timeout();
+                    }
+                    if let Some((block_id, submitted_at)) = pending_unconfirmed
+                        && submitted_at.elapsed() >= submit_confirmation_timeout
+                    {
+                        let changed = engine.mark_running_unconfirmed(block_id);
+                        pending_unconfirmed = None;
+                        snapshot_dirty |= changed;
+                    }
+                    if snapshot_dirty
+                        && last_snapshot_publish.elapsed()
+                            >= snapshot_publish_interval(engine.live_output_lines())
+                    {
+                        publish_engine_snapshot(
+                            &snapshot_tx,
+                            &mut engine,
+                            &mut performance_metrics,
+                        );
+                        last_snapshot_publish = Instant::now();
+                        snapshot_dirty = false;
                     }
                 }
 
@@ -1015,6 +1018,31 @@ fn encode_command(command: &str, bracketed_paste: bool, suppress_shell_history: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projection_worker_blocks_without_deadline() {
+        assert_eq!(next_projection_wake_after([None, None, None]), None);
+    }
+
+    #[test]
+    fn projection_worker_uses_earliest_deadline() {
+        assert_eq!(
+            next_projection_wake_after([
+                Some(Duration::from_secs(5)),
+                Some(Duration::from_millis(250)),
+                Some(Duration::from_millis(32)),
+            ]),
+            Some(Duration::from_millis(32))
+        );
+    }
+
+    #[test]
+    fn snapshot_publish_interval_adapts_to_transcript_size() {
+        assert_eq!(snapshot_publish_interval(0), SNAPSHOT_PUBLISH_NORMAL);
+        assert_eq!(snapshot_publish_interval(500), SNAPSHOT_PUBLISH_MEDIUM);
+        assert_eq!(snapshot_publish_interval(5_000), SNAPSHOT_PUBLISH_LARGE);
+        assert_eq!(snapshot_publish_interval(5_001), SNAPSHOT_PUBLISH_HUGE);
+    }
 
     #[test]
     fn enter_is_carriage_return() {

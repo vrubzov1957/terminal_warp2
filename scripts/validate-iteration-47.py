@@ -117,7 +117,7 @@ require("Palette::terminal_foreground()" in pane,
 for token in [
     "pub const TERMINAL_FOREGROUND_HEX: u32 = 0x9fa3a7",
     ".background(0x2a, 0x3b, 0x4d)",
-    ".green(0x7b, 0xad, 0x9b)",
+    ".green(0x5e, 0xe5, 0x61)",
     ".bright_green(0x5e, 0xe5, 0x61)",
     ".bright_cyan(0x17, 0xe1, 0xdc)",
 ]:

@@ -65,9 +65,9 @@ for token in [
     "Palette::terminal_foreground()",
     ".flex_shrink_0()",
     ".whitespace_nowrap()",
-    ".when(style.bold",
-    ".when(style.faint",
-    ".when_some(background",
+    "StyledText::new(text).with_runs(runs)",
+    "run_font = run_font.bold()",
+    "rgba_opacity_local(foreground, 0.68)",
     "fast_virtual_row_accepts_only_one_terminal_row",
 ]:
     require(token in pane, f"direct ANSI row renderer missing: {token}")
@@ -88,12 +88,12 @@ require("#[allow(dead_code)]" not in pane[output_start:footer_start],
 # Supplied Warp pixels use #17e1dc for Loguru normal blue/cyan fields.
 for token in [
     ".blue(0x17, 0xe1, 0xdc)",
-    ".cyan(0x17, 0xe1, 0xdc)",
+    ".cyan(0x7b, 0xad, 0x9b)",
 ]:
     require(token in theme, f"Warp Loguru live palette marker missing: {token}")
 normal_palette = transcript[transcript.index("const NORMAL:"):transcript.index("const BRIGHT:")]
-require(normal_palette.count("0x17e1dc") >= 2,
-        "semantic transcript normal blue/cyan are not both bright turquoise")
+require("0x17e1dc" in normal_palette and "0x7bad9b" in normal_palette,
+        "semantic transcript normal blue/cyan do not match the tuned palette")
 require("standard_ansi_colors_match_the_warp_like_terminal_palette" in transcript,
         "palette synchronization test is missing")
 

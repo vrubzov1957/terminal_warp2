@@ -522,7 +522,7 @@ def iteration_22_contracts() -> None:
 
     for marker in (
         '.placeholder("Run command")',
-        '"+−"',
+        "GitChangesBadge",
         "open_git_review",
         "Palette::pastel_teal()",
         "Palette::success()",
@@ -684,14 +684,17 @@ def iteration_25_contracts() -> None:
     for marker in (
         "keystroke_to_bytes",
         "TermMode::APP_CURSOR",
-        "running_elapsed_seconds",
         "running_command_status",
+        "running-status-dot",
         "warp_running",
         "persistent_running",
         "PTY input active",
     ):
         if marker not in pane:
             fail(f"iteration-25 contract: PTY/layout flow lost marker {marker!r}")
+    if "running_elapsed_seconds" in pane or "running_status_task" in pane:
+        fail("iteration-25 contract: long-lived running surface must remain event-driven")
+
     for marker in (
         '"Running command layout"',
         '"Pinned command bar"',

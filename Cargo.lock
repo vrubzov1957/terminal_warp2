@@ -3830,6 +3830,7 @@ dependencies = [
  "nexus-domain",
  "nexus-ssh",
  "nexus-ui",
+ "serde_json",
  "tracing",
  "tracing-subscriber",
 ]

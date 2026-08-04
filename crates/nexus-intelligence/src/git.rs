@@ -40,6 +40,9 @@ pub struct GitContext {
     pub modified: u32,
     pub untracked: u32,
     pub conflicted: u32,
+    pub changed_files: u32,
+    pub added_lines: u32,
+    pub deleted_lines: u32,
     pub ahead: Option<u32>,
     pub behind: Option<u32>,
     pub operation: GitOperation,
@@ -351,6 +354,9 @@ fn query_context(
         }
     };
     let mut context = parse_porcelain_v2(&status, include_ahead_behind);
+    if let Ok(numstat) = run_git(cwd, ["diff", "--numstat", "HEAD", "--"], timeout) {
+        (context.added_lines, context.deleted_lines) = parse_numstat(&numstat);
+    }
     context.repository_root = Some(root);
     if let Some(git_dir) = git_dir {
         context.operation = detect_operation(&git_dir);
@@ -428,14 +434,17 @@ fn parse_porcelain_v2(output: &str, include_ahead_behind: bool) -> GitContext {
             }
         }
         if line.starts_with("? ") {
+            context.changed_files = context.changed_files.saturating_add(1);
             context.untracked = context.untracked.saturating_add(1);
             continue;
         }
         if line.starts_with("u ") {
+            context.changed_files = context.changed_files.saturating_add(1);
             context.conflicted = context.conflicted.saturating_add(1);
             continue;
         }
         if line.starts_with("1 ") || line.starts_with("2 ") {
+            context.changed_files = context.changed_files.saturating_add(1);
             let status = line.split_ascii_whitespace().nth(1).unwrap_or("..");
             let mut chars = status.chars();
             let index = chars.next().unwrap_or('.');
@@ -449,6 +458,26 @@ fn parse_porcelain_v2(output: &str, include_ahead_behind: bool) -> GitContext {
         }
     }
     context
+}
+
+fn parse_numstat(output: &str) -> (u32, u32) {
+    output
+        .lines()
+        .fold((0_u32, 0_u32), |(added, deleted), line| {
+            let mut fields = line.splitn(3, '\t');
+            let line_added = fields
+                .next()
+                .and_then(|value| value.parse::<u32>().ok())
+                .unwrap_or(0);
+            let line_deleted = fields
+                .next()
+                .and_then(|value| value.parse::<u32>().ok())
+                .unwrap_or(0);
+            (
+                added.saturating_add(line_added),
+                deleted.saturating_add(line_deleted),
+            )
+        })
 }
 
 fn detect_operation(git_dir: &Path) -> GitOperation {
@@ -614,8 +643,17 @@ mod tests {
         assert_eq!(context.modified, 1);
         assert_eq!(context.untracked, 1);
         assert_eq!(context.conflicted, 1);
+        assert_eq!(context.changed_files, 4);
         assert_eq!(context.ahead, Some(2));
         assert_eq!(context.behind, Some(1));
+    }
+
+    #[test]
+    fn parses_numstat_line_totals() {
+        let (added, deleted) =
+            parse_numstat("10\t2\tsrc/lib.rs\n-\t-\tassets/logo.png\n3\t7\tREADME.md\n");
+        assert_eq!(added, 13);
+        assert_eq!(deleted, 9);
     }
 
     #[test]
