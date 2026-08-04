@@ -222,3 +222,19 @@ Details are in `docs/ITERATION_31_SEARCH_PRIVACY_SIDEBAR_STARTUP_2026-08-01.md`.
 The 2026-08-02 pass introduces application-owned slash-command discovery, corrects Mini-App print-budget accounting, exposes the completion-block preference, adds deterministic side-by-side Git diff rendering and opens Workspace Search/Quick Open results in a state-preserving review surface. Details and target-macOS acceptance steps are in `docs/ITERATION_36_INTERNAL_COMMANDS_GIT_SPLIT_SEARCH_REVIEW_2026-08-02.md`.
 
 Dependency-free validation is available through `scripts/validate-iteration-36.py` and the existing static contracts. The packaging environment still lacks Cargo, rustc, rustfmt, Clippy and a macOS GPUI/AppKit runtime; native build, test, formatting and interactive checks remain mandatory release gates.
+
+## Iteration 53 direct viewport rows and canvas paint
+
+The 2026-08-05 pass removes the redundant prepared-row cache identified by `report52log.md`, uses stable line references and one-time terminal-width metadata, and paints ordinary ANSI rows through a single GPUI canvas. The intended acceptance criterion is equal first-pass/revisit scroll response with no preparation/eviction sawtooth. Details are in `docs/ITERATION_53_DIRECT_VIEWPORT_ROWS_AND_CANVAS_PAINT_2026-08-05.md`.
+
+Dependency-free validation is available through `scripts/validate-iteration-53.py`. The mandatory native gates remain:
+
+```bash
+cargo fmt --all -- --check
+cargo check --workspace --all-targets --all-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
+RUST_LOG=${RUST_LOG:-nexus=info} cargo run -p nexus-app
+```
+
+The packaging environment has no Rust toolchain or macOS GPUI/AppKit/Metal runtime, so Activity Monitor/Instruments comparison, first-pass scroll latency and canvas baseline/color fidelity remain target-Mac checks.

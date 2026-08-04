@@ -10,7 +10,7 @@ use gpui::{
     FocusHandle, FontWeight, IntoElement, KeyDownEvent, Keystroke, ListAlignment, ListOffset,
     ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render,
     ScrollHandle, ScrollWheelEvent, SharedString, StyledText, Subscription, Task, TextRun, Timer,
-    UniformListScrollHandle, Window, deferred, div, font, list, point, prelude::*, px,
+    UniformListScrollHandle, Window, canvas, deferred, div, font, list, point, prelude::*, px,
     uniform_list,
 };
 use gpui_component::scroll::{ScrollableElement, ScrollbarHandle};
@@ -245,31 +245,131 @@ impl BlockSyntaxMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct TimelineLineMetadata {
+    terminal_columns: Option<usize>,
+}
+
+impl TimelineLineMetadata {
+    fn from_line(line: &StyledLine) -> Self {
+        Self {
+            terminal_columns: styled_line_terminal_columns(line),
+        }
+    }
+
+    fn fits_terminal_row(self, max_columns: usize) -> bool {
+        self.terminal_columns
+            .is_some_and(|columns| columns <= max_columns.max(1))
+    }
+}
+
+fn styled_line_terminal_columns(line: &StyledLine) -> Option<usize> {
+    let mut columns = 0usize;
+    for grapheme in line.runs.iter().flat_map(|run| run.text.graphemes(true)) {
+        if grapheme.contains('\n') || grapheme.contains('\r') {
+            return None;
+        }
+        let width = if grapheme == "\t" {
+            4 - (columns % 4)
+        } else {
+            UnicodeWidthStr::width(grapheme)
+        };
+        columns = columns.saturating_add(width);
+    }
+    Some(columns)
+}
+
+#[derive(Clone, Debug)]
+enum TimelineStyledLineRef {
+    Shared {
+        lines: Arc<Vec<StyledLine>>,
+        index: usize,
+    },
+    Live {
+        lines: Arc<VecDeque<StyledLine>>,
+        index: usize,
+    },
+}
+
+impl TimelineStyledLineRef {
+    fn as_line(&self) -> &StyledLine {
+        match self {
+            Self::Shared { lines, index } => &lines[*index],
+            Self::Live { lines, index } => &lines[*index],
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 enum TimelineOutputStorage {
-    Shared(Arc<Vec<StyledLine>>),
-    Live(Arc<VecDeque<StyledLine>>),
+    Shared {
+        lines: Arc<Vec<StyledLine>>,
+        metadata: Arc<Vec<TimelineLineMetadata>>,
+    },
+    Live {
+        lines: Arc<VecDeque<StyledLine>>,
+        metadata: Arc<VecDeque<TimelineLineMetadata>>,
+    },
 }
 
 impl TimelineOutputStorage {
+    fn shared(lines: Arc<Vec<StyledLine>>) -> Self {
+        let metadata = Arc::new(lines.iter().map(TimelineLineMetadata::from_line).collect());
+        Self::Shared { lines, metadata }
+    }
+
+    fn live(lines: impl IntoIterator<Item = StyledLine>) -> Self {
+        let lines = lines.into_iter().collect::<VecDeque<_>>();
+        let metadata = Arc::new(lines.iter().map(TimelineLineMetadata::from_line).collect());
+        Self::Live {
+            lines: Arc::new(lines),
+            metadata,
+        }
+    }
+
     fn len(&self) -> usize {
         match self {
-            Self::Shared(lines) => lines.len(),
-            Self::Live(lines) => lines.len(),
+            Self::Shared { lines, .. } => lines.len(),
+            Self::Live { lines, .. } => lines.len(),
         }
     }
 
     fn get(&self, index: usize) -> Option<&StyledLine> {
         match self {
-            Self::Shared(lines) => lines.get(index),
-            Self::Live(lines) => lines.get(index),
+            Self::Shared { lines, .. } => lines.get(index),
+            Self::Live { lines, .. } => lines.get(index),
+        }
+    }
+
+    fn get_ref(&self, index: usize) -> Option<(TimelineStyledLineRef, TimelineLineMetadata)> {
+        match self {
+            Self::Shared { lines, metadata } => {
+                lines.get(index)?;
+                Some((
+                    TimelineStyledLineRef::Shared {
+                        lines: Arc::clone(lines),
+                        index,
+                    },
+                    *metadata.get(index)?,
+                ))
+            }
+            Self::Live { lines, metadata } => {
+                lines.get(index)?;
+                Some((
+                    TimelineStyledLineRef::Live {
+                        lines: Arc::clone(lines),
+                        index,
+                    },
+                    *metadata.get(index)?,
+                ))
+            }
         }
     }
 
     fn to_arc(&self) -> Arc<Vec<StyledLine>> {
         match self {
-            Self::Shared(lines) => Arc::clone(lines),
-            Self::Live(lines) => Arc::new(lines.iter().cloned().collect()),
+            Self::Shared { lines, .. } => Arc::clone(lines),
+            Self::Live { lines, .. } => Arc::new(lines.iter().cloned().collect()),
         }
     }
 }
@@ -315,10 +415,8 @@ enum TimelineVirtualItem {
         block: TimelineVirtualBlock,
         line_offset: usize,
         absolute_line: usize,
-        line: StyledLine,
-        prepared_text: Arc<str>,
-        prepared_wrap_ranges: Arc<[std::ops::Range<usize>]>,
-        fits_terminal_row: bool,
+        line: TimelineStyledLineRef,
+        metadata: TimelineLineMetadata,
     },
     BlockFooter(TimelineVirtualBlock),
 }
@@ -333,7 +431,6 @@ struct TimelineVirtualModel {
     source_generation: u64,
     structure_signature: u64,
     typography_signature: u64,
-    wrap_columns: usize,
 }
 
 impl TimelineVirtualModel {
@@ -391,21 +488,13 @@ impl TimelineVirtualModel {
         let output_len = block.visible_output_len();
         if local_index <= output_len {
             let line_offset = local_index.saturating_sub(1);
-            let line = block.output.get(line_offset)?.clone();
-            let prepared_text: Arc<str> = Arc::from(line.plain_text());
-            let prepared_wrap_ranges: Arc<[std::ops::Range<usize>]> = Arc::from(
-                terminal_hard_wrap_ranges(prepared_text.as_ref(), self.wrap_columns),
-            );
-            let fits_terminal_row =
-                terminal_text_fits_row(prepared_text.as_ref(), self.wrap_columns);
+            let (line, metadata) = block.output.get_ref(line_offset)?;
             return Some(TimelineVirtualItem::BlockOutput {
                 block: block.clone(),
                 line_offset,
                 absolute_line: block.output_start_line.saturating_add(line_offset),
                 line,
-                prepared_text,
-                prepared_wrap_ranges,
-                fits_terminal_row,
+                metadata,
             });
         }
         (local_index == output_len.saturating_add(1))
@@ -442,26 +531,14 @@ impl TimelineVirtualModel {
     }
 }
 
-const TIMELINE_VIEWPORT_CACHE_LIMIT: usize = 256;
-const TIMELINE_VIEWPORT_CACHE_MARGIN: usize = 64;
-const TIMELINE_VIEWPORT_CACHE_GUARD: usize = 24;
-
 #[derive(Debug, Default)]
 struct TimelineViewportPipeline {
-    item_cache: HashMap<usize, Arc<TimelineVirtualItem>>,
-    resident_window: Option<std::ops::Range<usize>>,
-    known_item_count: usize,
-    cache_maintenance_passes: u64,
-    reported_cache_maintenance_passes: u64,
     current_requested_start: Option<usize>,
     current_requested_end: usize,
     last_materialized: Option<std::ops::Range<usize>>,
     last_visible: Option<std::ops::Range<usize>>,
-    cache_hits: u64,
-    cache_misses: u64,
-    cache_evictions: u64,
-    reported_cache_misses: u64,
-    reported_cache_evictions: u64,
+    direct_item_lookups: u64,
+    reported_direct_item_lookups: u64,
 }
 
 impl TimelineViewportPipeline {
@@ -488,138 +565,15 @@ impl TimelineViewportPipeline {
             .map(|range| range.start.min(item_count)..range.end.min(item_count));
         self.current_requested_start = None;
         self.current_requested_end = 0;
-
-        if item_count < self.known_item_count {
-            self.retain_valid_items(item_count);
-        }
-        self.known_item_count = item_count;
-
-        if let Some(materialized) = self.last_materialized.clone()
-            && !self.materialized_inside_guard(&materialized, item_count)
-        {
-            self.recenter_resident_window(&materialized, item_count);
-        }
     }
 
-    fn item(
-        &mut self,
-        index: usize,
-        model: &TimelineVirtualModel,
-    ) -> Option<Arc<TimelineVirtualItem>> {
+    fn item(&mut self, index: usize, model: &TimelineVirtualModel) -> Option<TimelineVirtualItem> {
         self.record_request(index);
-        if let Some(item) = self.item_cache.get(&index).cloned() {
-            self.cache_hits = self.cache_hits.saturating_add(1);
-            return Some(item);
-        }
-        let item = Arc::new(model.item(index)?);
-        self.cache_misses = self.cache_misses.saturating_add(1);
-        self.item_cache.insert(index, Arc::clone(&item));
-
-        // A GPUI list normally requests only a few dozen rows between frame boundaries.
-        // Keep a hard safety bound for programmatic jumps or unusual layout passes so a
-        // single frame can never repopulate the complete transcript cache.
-        if self.item_cache.len() > TIMELINE_VIEWPORT_CACHE_LIMIT {
-            let requested = self
-                .current_requested_range()
-                .unwrap_or(index..index.saturating_add(1));
-            self.recenter_resident_window(&requested, model.item_count);
-        }
-        Some(item)
-    }
-
-    fn materialized_inside_guard(
-        &self,
-        materialized: &std::ops::Range<usize>,
-        item_count: usize,
-    ) -> bool {
-        let Some(window) = self.resident_window.as_ref() else {
-            return false;
-        };
-        let inner_start = if window.start == 0 {
-            0
-        } else {
-            window.start.saturating_add(TIMELINE_VIEWPORT_CACHE_GUARD)
-        };
-        let inner_end = if window.end >= item_count {
-            item_count
-        } else {
-            window.end.saturating_sub(TIMELINE_VIEWPORT_CACHE_GUARD)
-        };
-        materialized.start >= inner_start && materialized.end <= inner_end
-    }
-
-    fn resident_window_for(
-        materialized: &std::ops::Range<usize>,
-        item_count: usize,
-    ) -> std::ops::Range<usize> {
-        if item_count <= TIMELINE_VIEWPORT_CACHE_LIMIT {
-            return 0..item_count;
-        }
-
-        let desired_start = materialized
-            .start
-            .saturating_sub(TIMELINE_VIEWPORT_CACHE_MARGIN);
-        let desired_end = materialized
-            .end
-            .saturating_add(TIMELINE_VIEWPORT_CACHE_MARGIN)
-            .min(item_count);
-        let desired_len = desired_end.saturating_sub(desired_start);
-        if desired_len >= TIMELINE_VIEWPORT_CACHE_LIMIT {
-            let center = materialized.start.saturating_add(materialized.end) / 2;
-            let mut start = center.saturating_sub(TIMELINE_VIEWPORT_CACHE_LIMIT / 2);
-            start = start.min(item_count.saturating_sub(TIMELINE_VIEWPORT_CACHE_LIMIT));
-            return start..start.saturating_add(TIMELINE_VIEWPORT_CACHE_LIMIT);
-        }
-
-        let spare = TIMELINE_VIEWPORT_CACHE_LIMIT.saturating_sub(desired_len);
-        let mut start = desired_start.saturating_sub(spare / 2);
-        start = start.min(item_count.saturating_sub(TIMELINE_VIEWPORT_CACHE_LIMIT));
-        start..start.saturating_add(TIMELINE_VIEWPORT_CACHE_LIMIT)
-    }
-
-    fn recenter_resident_window(
-        &mut self,
-        materialized: &std::ops::Range<usize>,
-        item_count: usize,
-    ) {
-        let next_window = Self::resident_window_for(materialized, item_count);
-        if self.resident_window.as_ref() == Some(&next_window) {
-            return;
-        }
-        self.cache_maintenance_passes = self.cache_maintenance_passes.saturating_add(1);
-        let before = self.item_cache.len();
-        self.item_cache
-            .retain(|index, _| next_window.contains(index));
-        self.cache_evictions = self.cache_evictions.saturating_add(
-            u64::try_from(before.saturating_sub(self.item_cache.len())).unwrap_or(u64::MAX),
-        );
-        self.resident_window = Some(next_window);
-    }
-
-    fn retain_valid_items(&mut self, item_count: usize) {
-        self.cache_maintenance_passes = self.cache_maintenance_passes.saturating_add(1);
-        let before = self.item_cache.len();
-        self.item_cache.retain(|index, _| *index < item_count);
-        self.cache_evictions = self.cache_evictions.saturating_add(
-            u64::try_from(before.saturating_sub(self.item_cache.len())).unwrap_or(u64::MAX),
-        );
-        self.resident_window = self.resident_window.take().and_then(|window| {
-            let start = window.start.min(item_count);
-            let end = window.end.min(item_count);
-            (start < end).then_some(start..end)
-        });
+        self.direct_item_lookups = self.direct_item_lookups.saturating_add(1);
+        model.item(index)
     }
 
     fn invalidate_from(&mut self, start: usize) {
-        self.cache_maintenance_passes = self.cache_maintenance_passes.saturating_add(1);
-        let before = self.item_cache.len();
-        self.item_cache.retain(|index, _| *index < start);
-        self.cache_evictions = self.cache_evictions.saturating_add(
-            u64::try_from(before.saturating_sub(self.item_cache.len())).unwrap_or(u64::MAX),
-        );
-        self.resident_window = self.resident_window.take().and_then(|window| {
-            (window.start < start).then_some(window.start..window.end.min(start))
-        });
         self.last_materialized = self
             .last_materialized
             .take()
@@ -631,9 +585,6 @@ impl TimelineViewportPipeline {
     }
 
     fn clear(&mut self) {
-        self.item_cache.clear();
-        self.resident_window = None;
-        self.known_item_count = 0;
         self.current_requested_start = None;
         self.current_requested_end = 0;
         self.last_materialized = None;
@@ -673,35 +624,12 @@ impl TimelineViewportPipeline {
         self.last_visible.as_ref().map_or(0, |range| range.len())
     }
 
-    fn cache_item_count(&self) -> usize {
-        self.item_cache.len()
-    }
-
-    fn cache_hits(&self) -> u64 {
-        self.cache_hits
-    }
-
-    fn cache_misses(&self) -> u64 {
-        self.cache_misses
-    }
-
-    #[cfg(test)]
-    fn cache_maintenance_passes(&self) -> u64 {
-        self.cache_maintenance_passes
-    }
-
-    fn take_cache_activity(&mut self) -> (u64, u64, u64) {
-        let preparations = self.cache_misses.saturating_sub(self.reported_cache_misses);
-        let evictions = self
-            .cache_evictions
-            .saturating_sub(self.reported_cache_evictions);
-        let maintenance_passes = self
-            .cache_maintenance_passes
-            .saturating_sub(self.reported_cache_maintenance_passes);
-        self.reported_cache_misses = self.cache_misses;
-        self.reported_cache_evictions = self.cache_evictions;
-        self.reported_cache_maintenance_passes = self.cache_maintenance_passes;
-        (preparations, evictions, maintenance_passes)
+    fn take_direct_item_lookups(&mut self) -> u64 {
+        let lookups = self
+            .direct_item_lookups
+            .saturating_sub(self.reported_direct_item_lookups);
+        self.reported_direct_item_lookups = self.direct_item_lookups;
+        lookups
     }
 
     fn requested_or_materialized_range(&self) -> Option<std::ops::Range<usize>> {
@@ -811,7 +739,7 @@ fn merge_timeline_output(
 ) -> TimelineOutputMerge {
     let old_len = cached.output.len();
     if !snapshot.is_running() {
-        let unchanged = matches!(&cached.output, TimelineOutputStorage::Shared(lines)
+        let unchanged = matches!(&cached.output, TimelineOutputStorage::Shared { lines, .. }
             if Arc::ptr_eq(lines, &snapshot.output))
             && cached.output_start_line == snapshot.output_start_line
             && old_len == snapshot.output.len();
@@ -823,7 +751,7 @@ fn merge_timeline_output(
                 new_len: old_len,
             };
         }
-        cached.output = TimelineOutputStorage::Shared(Arc::clone(&snapshot.output));
+        cached.output = TimelineOutputStorage::shared(Arc::clone(&snapshot.output));
         cached.output_start_line = snapshot.output_start_line;
         cached.live_gap_before = 0;
         return TimelineOutputMerge {
@@ -839,28 +767,33 @@ fn merge_timeline_output(
     let mut changed_from = None;
 
     match &mut cached.output {
-        TimelineOutputStorage::Shared(_) => {
-            cached.output =
-                TimelineOutputStorage::Live(Arc::new(snapshot.output.iter().cloned().collect()));
+        TimelineOutputStorage::Shared { .. } => {
+            cached.output = TimelineOutputStorage::live(snapshot.output.iter().cloned());
             cached.output_start_line = incoming_start;
             cached.live_gap_before = incoming_start;
             changed_from = Some(0);
         }
-        TimelineOutputStorage::Live(lines) => {
+        TimelineOutputStorage::Live { lines, metadata } => {
             let lines = Arc::make_mut(lines);
+            let metadata = Arc::make_mut(metadata);
+            debug_assert_eq!(lines.len(), metadata.len());
             let cached_start = cached.output_start_line;
             let cached_end = cached_start.saturating_add(lines.len());
             if incoming_len == 0 {
                 // Lifecycle-only snapshots must not erase already accumulated live output.
             } else if incoming_start > cached_end || incoming_end < cached_start {
                 lines.clear();
+                metadata.clear();
                 lines.extend(snapshot.output.iter().cloned());
+                metadata.extend(snapshot.output.iter().map(TimelineLineMetadata::from_line));
                 cached.output_start_line = incoming_start;
                 cached.live_gap_before = incoming_start;
                 changed_from = Some(0);
             } else if incoming_start < cached_start {
                 lines.clear();
+                metadata.clear();
                 lines.extend(snapshot.output.iter().cloned());
+                metadata.extend(snapshot.output.iter().map(TimelineLineMetadata::from_line));
                 cached.output_start_line = incoming_start;
                 cached.live_gap_before = incoming_start;
                 changed_from = Some(0);
@@ -872,6 +805,7 @@ fn merge_timeline_output(
                     if lines.get(cached_index) != snapshot.output.get(incoming_index) {
                         if let Some(line) = snapshot.output.get(incoming_index) {
                             lines[cached_index] = line.clone();
+                            metadata[cached_index] = TimelineLineMetadata::from_line(line);
                             changed_from = Some(
                                 changed_from.map_or(cached_index, |value| value.min(cached_index)),
                             );
@@ -882,6 +816,13 @@ fn merge_timeline_output(
                     let append_from = cached_end.saturating_sub(incoming_start).min(incoming_len);
                     let old_live_len = lines.len();
                     lines.extend(snapshot.output.iter().skip(append_from).cloned());
+                    metadata.extend(
+                        snapshot
+                            .output
+                            .iter()
+                            .skip(append_from)
+                            .map(TimelineLineMetadata::from_line),
+                    );
                     changed_from =
                         Some(changed_from.map_or(old_live_len, |value| value.min(old_live_len)));
                 }
@@ -895,6 +836,7 @@ fn merge_timeline_output(
                     .saturating_sub(cached_start)
                     .min(lines.len());
                 lines.truncate(keep);
+                metadata.truncate(keep);
                 if advertised_total <= cached_start {
                     cached.output_start_line = incoming_start.min(advertised_total);
                 }
@@ -905,6 +847,7 @@ fn merge_timeline_output(
                 let remove = lines.len().saturating_sub(max_live_lines);
                 for _ in 0..remove {
                     let _ = lines.pop_front();
+                    let _ = metadata.pop_front();
                 }
                 cached.output_start_line = cached.output_start_line.saturating_add(remove);
                 cached.live_gap_before = cached.output_start_line;
@@ -973,13 +916,8 @@ struct PanePerformanceMetrics {
     last_item_count: usize,
     materialized_items: usize,
     visible_items: usize,
-    viewport_cache_items: usize,
     viewport_overdraw_px: f32,
-    viewport_cache_hits: u64,
-    viewport_cache_misses: u64,
-    viewport_cache_preparations: u64,
-    viewport_cache_evictions: u64,
-    viewport_cache_maintenance_passes: u64,
+    viewport_direct_item_lookups: u64,
 }
 
 impl Default for PanePerformanceMetrics {
@@ -997,13 +935,8 @@ impl Default for PanePerformanceMetrics {
             last_item_count: 0,
             materialized_items: 0,
             visible_items: 0,
-            viewport_cache_items: 0,
             viewport_overdraw_px: 0.0,
-            viewport_cache_hits: 0,
-            viewport_cache_misses: 0,
-            viewport_cache_preparations: 0,
-            viewport_cache_evictions: 0,
-            viewport_cache_maintenance_passes: 0,
+            viewport_direct_item_lookups: 0,
         }
     }
 }
@@ -1026,29 +959,15 @@ impl PanePerformanceMetrics {
         &mut self,
         materialized_items: usize,
         visible_items: usize,
-        viewport_cache_items: usize,
         viewport_overdraw_px: f32,
-        viewport_cache_hits: u64,
-        viewport_cache_misses: u64,
-        viewport_cache_preparations: u64,
-        viewport_cache_evictions: u64,
-        viewport_cache_maintenance_passes: u64,
+        viewport_direct_item_lookups: u64,
     ) {
         self.materialized_items = materialized_items;
         self.visible_items = visible_items;
-        self.viewport_cache_items = viewport_cache_items;
         self.viewport_overdraw_px = viewport_overdraw_px;
-        self.viewport_cache_hits = viewport_cache_hits;
-        self.viewport_cache_misses = viewport_cache_misses;
-        self.viewport_cache_preparations = self
-            .viewport_cache_preparations
-            .saturating_add(viewport_cache_preparations);
-        self.viewport_cache_evictions = self
-            .viewport_cache_evictions
-            .saturating_add(viewport_cache_evictions);
-        self.viewport_cache_maintenance_passes = self
-            .viewport_cache_maintenance_passes
-            .saturating_add(viewport_cache_maintenance_passes);
+        self.viewport_direct_item_lookups = self
+            .viewport_direct_item_lookups
+            .saturating_add(viewport_direct_item_lookups);
     }
 
     fn record_snapshot_update(&mut self, repaint: bool) {
@@ -1075,13 +994,8 @@ impl PanePerformanceMetrics {
                 virtual_items = self.last_item_count,
                 materialized_items = self.materialized_items,
                 visible_items = self.visible_items,
-                viewport_cache_items = self.viewport_cache_items,
                 viewport_overdraw_px = self.viewport_overdraw_px,
-                viewport_cache_hits = self.viewport_cache_hits,
-                viewport_cache_misses = self.viewport_cache_misses,
-                viewport_cache_preparations = self.viewport_cache_preparations,
-                viewport_cache_evictions = self.viewport_cache_evictions,
-                viewport_cache_maintenance_passes = self.viewport_cache_maintenance_passes,
+                viewport_direct_item_lookups = self.viewport_direct_item_lookups,
                 render_samples = self.render_samples,
                 render_average_ms,
                 render_max_ms,
@@ -1101,13 +1015,8 @@ impl PanePerformanceMetrics {
                 virtual_items = self.last_item_count,
                 materialized_items = self.materialized_items,
                 visible_items = self.visible_items,
-                viewport_cache_items = self.viewport_cache_items,
                 viewport_overdraw_px = self.viewport_overdraw_px,
-                viewport_cache_hits = self.viewport_cache_hits,
-                viewport_cache_misses = self.viewport_cache_misses,
-                viewport_cache_preparations = self.viewport_cache_preparations,
-                viewport_cache_evictions = self.viewport_cache_evictions,
-                viewport_cache_maintenance_passes = self.viewport_cache_maintenance_passes,
+                viewport_direct_item_lookups = self.viewport_direct_item_lookups,
                 render_samples = self.render_samples,
                 render_average_ms,
                 render_max_ms,
@@ -6556,10 +6465,7 @@ impl PaneView {
                 Some(line.start + byte_offset_for_terminal_column(&line.text, column))
             }
             TimelineVirtualItem::BlockOutput {
-                block,
-                line_offset,
-                prepared_wrap_ranges,
-                ..
+                block, line_offset, ..
             } => {
                 let transcript_block = transcript.block(block.record.id)?;
                 let transcript_line = transcript_block.lines.get(
@@ -6567,7 +6473,8 @@ impl PaneView {
                         .command_line_count
                         .saturating_add(line_offset),
                 )?;
-                let ranges = prepared_wrap_ranges;
+                let ranges =
+                    terminal_hard_wrap_ranges(&transcript_line.text, self.terminal_wrap_columns());
                 let line_height = px((self.config.terminal.font_size
                     * self.config.terminal.line_height)
                     .max(1.0));
@@ -6902,7 +6809,6 @@ impl PaneView {
         let source_generation = self.snapshot.generation;
         let structure_signature = self.timeline_structure_signature();
         let typography_signature = self.timeline_typography_signature();
-        let wrap_columns = self.terminal_wrap_columns();
         {
             let model = self.timeline_virtual_model.borrow();
             if model.source_generation == source_generation
@@ -6993,7 +6899,6 @@ impl PaneView {
                 })
                 .collect();
             model.typography_signature = typography_signature;
-            model.wrap_columns = wrap_columns;
             model.recalculate_item_starts();
             self.timeline_viewport_pipeline.borrow_mut().clear();
             self.timeline_list.reset(model.item_count);
@@ -7057,7 +6962,6 @@ impl PaneView {
             }
 
             model.typography_signature = typography_signature;
-            model.wrap_columns = wrap_columns;
             model.recalculate_item_starts();
             if typography_changed {
                 self.timeline_viewport_pipeline.borrow_mut().clear();
@@ -7088,9 +6992,9 @@ impl PaneView {
         collapsed: bool,
     ) -> TimelineVirtualBlock {
         let output = if block.is_running() {
-            TimelineOutputStorage::Live(Arc::new(block.output.iter().cloned().collect()))
+            TimelineOutputStorage::live(block.output.iter().cloned())
         } else {
-            TimelineOutputStorage::Shared(Arc::clone(&block.output))
+            TimelineOutputStorage::shared(Arc::clone(&block.output))
         };
         TimelineVirtualBlock {
             record: Arc::new(block.clone()),
@@ -7216,21 +7120,15 @@ impl PaneView {
             let mut viewport = self.timeline_viewport_pipeline.borrow_mut();
             viewport.begin_frame(item_count);
             viewport.capture_visible_range(&self.timeline_list);
-            let (cache_preparations, cache_evictions, cache_maintenance_passes) =
-                viewport.take_cache_activity();
+            let direct_item_lookups = viewport.take_direct_item_lookups();
             self.performance_metrics.record_viewport(
                 viewport.materialized_item_count(),
                 viewport.visible_item_count(),
-                viewport.cache_item_count(),
                 timeline_overdraw_pixels(
                     self.config.terminal.font_size,
                     self.config.terminal.line_height,
                 ) / px(1.0),
-                viewport.cache_hits(),
-                viewport.cache_misses(),
-                cache_preparations,
-                cache_evictions,
-                cache_maintenance_passes,
+                direct_item_lookups,
             );
         }
         if self.pending_scroll_to_tail {
@@ -7316,7 +7214,7 @@ impl PaneView {
             };
             item.map_or_else(
                 || div().h(px(1.0)).w_full().into_any_element(),
-                |item| render_timeline_virtual_item(item.as_ref(), &render_state, window, cx),
+                |item| render_timeline_virtual_item(&item, &render_state, window, cx),
             )
         })
         .flex_1()
@@ -11693,17 +11591,13 @@ fn render_timeline_virtual_item(
             line_offset,
             absolute_line,
             line,
-            prepared_text,
-            prepared_wrap_ranges,
-            fits_terminal_row,
+            metadata,
         } => render_timeline_virtual_output_line(
             block,
             *line_offset,
             *absolute_line,
-            line,
-            prepared_text,
-            prepared_wrap_ranges,
-            *fits_terminal_row,
+            line.as_line(),
+            *metadata,
             state,
             window,
         ),
@@ -11993,9 +11887,7 @@ fn render_timeline_virtual_output_line(
     line_offset: usize,
     absolute_line: usize,
     line: &StyledLine,
-    prepared_text: &Arc<str>,
-    prepared_wrap_ranges: &Arc<[std::ops::Range<usize>]>,
-    fits_terminal_row: bool,
+    metadata: TimelineLineMetadata,
     state: &Arc<TimelineVirtualRenderState>,
     window: &mut Window,
 ) -> AnyElement {
@@ -12013,14 +11905,14 @@ fn render_timeline_virtual_output_line(
         .get(&block_id)
         .copied()
         .unwrap_or_default();
-    // `fits_terminal_row` is prepared once by the viewport cache instead of evaluating
-    // `styled_line_fits_terminal_row(line, state.wrap_columns)` on every scroll frame.
+    // Width metadata is computed once when the line enters the virtual model. The scroll
+    // callback therefore decides the fast path without rebuilding text or wrap ranges.
     let fast_plain_row = state.transcript.is_none()
         && search_query.is_none()
         && !semantic_enrichment
         && syntax_mode == BlockSyntaxMode::Text
         && state.hovered_output_target.is_none()
-        && fits_terminal_row;
+        && metadata.fits_terminal_row(state.wrap_columns);
     let output_id = SharedString::from(format!("virtual-output-{}-{absolute_line}", block_id));
 
     // Scrolling large logs used to reconstruct transcript rows, wrap slices, semantic ranges
@@ -12028,9 +11920,11 @@ fn render_timeline_virtual_output_line(
     // has none of those features enabled, so render its existing ANSI runs directly.  This
     // leaves the rich path intact for selection, search, links/IPs and per-block syntax modes.
     let rows = if fast_plain_row {
-        render_timeline_virtual_fast_styled_row(line, state, output_id)
+        render_timeline_virtual_fast_canvas_row(line, state, output_id)
     } else {
-        let text = prepared_text.as_ref();
+        let prepared_text = line.plain_text();
+        let prepared_wrap_ranges = terminal_hard_wrap_ranges(&prepared_text, state.wrap_columns);
+        let text = prepared_text.as_str();
         let transcript_line = state
             .transcript
             .as_ref()
@@ -12063,7 +11957,7 @@ fn render_timeline_virtual_output_line(
             record,
             &transcript_line,
             Some(line),
-            Some(prepared_wrap_ranges.as_ref()),
+            Some(prepared_wrap_ranges.as_slice()),
             state,
             matched,
             semantic_enrichment,
@@ -12117,6 +12011,7 @@ fn styled_line_fits_terminal_row(line: &StyledLine, max_columns: usize) -> bool 
     terminal_text_fits_row(&line.plain_text(), max_columns)
 }
 
+#[cfg(test)]
 fn terminal_text_fits_row(text: &str, max_columns: usize) -> bool {
     let max_columns = max_columns.max(1);
     let mut columns = 0usize;
@@ -12203,7 +12098,43 @@ fn timeline_fast_text_runs(
     (text.into(), runs)
 }
 
-fn render_timeline_virtual_fast_styled_row(
+fn timeline_fast_canvas_runs(
+    line: &StyledLine,
+    state: &TimelineVirtualRenderState,
+) -> Vec<(SharedString, TextRun)> {
+    line.runs
+        .iter()
+        .filter(|run| !run.text.is_empty())
+        .map(|run| {
+            let foreground = run
+                .style
+                .foreground
+                .map(domain_color)
+                .unwrap_or(Palette::terminal_foreground());
+            let foreground = if run.style.faint {
+                rgba_opacity_local(foreground, 0.68)
+            } else {
+                foreground
+            };
+            let mut run_font = font(state.font_family.clone());
+            if run.style.bold {
+                run_font = run_font.bold();
+            }
+            let text = SharedString::from(run.text.clone());
+            let text_run = TextRun {
+                len: text.len(),
+                font: run_font,
+                color: foreground.into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            (text, text_run)
+        })
+        .collect()
+}
+
+fn render_timeline_virtual_fast_canvas_row(
     line: &StyledLine,
     state: &TimelineVirtualRenderState,
     id: SharedString,
@@ -12223,42 +12154,42 @@ fn render_timeline_virtual_fast_styled_row(
             .into_any_element();
     }
 
-    // Ordinary terminal logs typically use only foreground, bold, and faint runs.
-    // Keep those runs segmented so GPUI does not rebuild and reshape one aggregate
-    // StyledText payload on every scroll frame. Rich ANSI decorations retain the
-    // StyledText fallback above.
-    let fast_children = line
-        .runs
-        .iter()
-        .filter(|run| !run.text.is_empty())
-        .map(|run| {
-            let foreground = run
-                .style
-                .foreground
-                .map(domain_color)
-                .unwrap_or(Palette::terminal_foreground());
-            div()
-                .flex_shrink_0()
-                .text_color(foreground)
-                .when(run.style.bold, |this| this.font_weight(FontWeight::BOLD))
-                .when(run.style.faint, |this| this.opacity(0.68))
-                .child(run.text.clone())
-        })
-        .collect::<Vec<_>>();
+    // GPUI's list already decides which rows exist. Paint ordinary ANSI runs through one
+    // canvas so each visible row contributes one layout node instead of a flex child per run.
+    // Text shaping stays in GPUI's window text system and therefore uses its frame caches.
+    let paint_runs = timeline_fast_canvas_runs(line, state);
+    let font_size = px(state.font_size);
+    let line_height = px(state.font_size * state.line_height);
+    let row = canvas(
+        move |_bounds, window, _cx| {
+            paint_runs
+                .into_iter()
+                .map(|(text, run)| {
+                    window
+                        .text_system()
+                        .shape_line(text, font_size, &[run], None)
+                })
+                .collect::<Vec<_>>()
+        },
+        move |bounds, shaped_runs, window, cx| {
+            let mut x = bounds.origin.x;
+            for shaped in shaped_runs {
+                let origin = point(x, bounds.origin.y);
+                let _ = shaped.paint(origin, line_height, window, cx);
+                x += shaped.width;
+            }
+        },
+    )
+    .w_full()
+    .h(line_height);
 
     div()
         .id(id)
-        .flex()
-        .items_start()
         .flex_shrink_0()
-        .whitespace_nowrap()
         .w_full()
         .min_w_0()
-        .min_h(px(state.font_size * state.line_height))
-        .font_family(state.font_family.clone())
-        .text_size(px(state.font_size))
-        .line_height(px(state.font_size * state.line_height))
-        .children(fast_children)
+        .h(line_height)
+        .child(row)
         .into_any_element()
 }
 
@@ -16493,7 +16424,7 @@ mod tests {
         record.output_total_lines = 2;
         let mut cached = TimelineVirtualBlock {
             record: Arc::new(record.clone()),
-            output: TimelineOutputStorage::Live(Arc::new(record.output.iter().cloned().collect())),
+            output: TimelineOutputStorage::live(record.output.iter().cloned()),
             output_start_line: 0,
             output_total_lines: 2,
             item_start: 0,
@@ -17450,7 +17381,7 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_ansi_rows_use_segmented_fast_path() {
+    fn ordinary_ansi_rows_use_canvas_fast_path() {
         let line = StyledLine {
             runs: vec![
                 StyledRun {
@@ -17515,106 +17446,81 @@ mod tests {
     }
 
     #[test]
-    fn viewport_pipeline_keeps_stable_window_without_maintenance() {
+    fn timeline_line_metadata_handles_tabs_emoji_and_newlines() {
+        let line = StyledLine {
+            runs: vec![
+                StyledRun {
+                    text: "a\t".to_owned(),
+                    style: TextStyle::default(),
+                    hyperlink: None,
+                },
+                StyledRun {
+                    text: "👨‍👩‍👧‍👦z".to_owned(),
+                    style: TextStyle::default(),
+                    hyperlink: None,
+                },
+            ],
+            wrapped: false,
+        };
+        assert_eq!(super::styled_line_terminal_columns(&line), Some(7));
+        let metadata = super::TimelineLineMetadata::from_line(&line);
+        assert!(metadata.fits_terminal_row(7));
+        assert!(!metadata.fits_terminal_row(6));
+
+        let multiline = test_styled_line("left\nright");
+        assert_eq!(super::styled_line_terminal_columns(&multiline), None);
+        assert!(!super::TimelineLineMetadata::from_line(&multiline).fits_terminal_row(80));
+    }
+
+    #[test]
+    fn output_storage_returns_stable_line_reference_and_metadata() {
+        let lines = Arc::new(vec![test_styled_line("hello")]);
+        let storage = super::TimelineOutputStorage::shared(Arc::clone(&lines));
+        let (line_ref, metadata) = storage.get_ref(0).expect("stored line");
+        assert!(std::ptr::eq(line_ref.as_line(), &lines[0]));
+        assert_eq!(metadata.terminal_columns, Some(5));
+    }
+
+    #[test]
+    fn viewport_pipeline_performs_direct_lookup_without_row_retention() {
         let mut model = super::TimelineVirtualModel {
-            startup_title: "stable".to_owned(),
+            startup_title: "direct".to_owned(),
             startup_lines: Arc::new(vec![StyledLine::default(); 1_502]),
-            wrap_columns: 153,
             ..super::TimelineVirtualModel::default()
         };
         model.recalculate_item_starts();
         let mut viewport = super::TimelineViewportPipeline::default();
-        for index in 700..732 {
-            assert!(viewport.item(index, &model).is_some());
-        }
-        viewport.begin_frame(model.item_count);
-        let maintenance_after_first_frame = viewport.cache_maintenance_passes();
-        for _ in 0..64 {
-            for index in 704..728 {
+
+        for _ in 0..2 {
+            for index in 0..model.item_count {
                 assert!(viewport.item(index, &model).is_some());
             }
             viewport.begin_frame(model.item_count);
         }
+
         assert_eq!(
-            viewport.cache_maintenance_passes(),
-            maintenance_after_first_frame
+            viewport.last_materialized_range(),
+            Some(0..model.item_count)
         );
-        assert!(viewport.cache_item_count() <= super::TIMELINE_VIEWPORT_CACHE_LIMIT);
+        assert_eq!(
+            viewport.take_direct_item_lookups(),
+            u64::try_from(model.item_count.saturating_mul(2)).unwrap()
+        );
+        assert_eq!(viewport.take_direct_item_lookups(), 0);
     }
 
     #[test]
-    fn viewport_pipeline_prunes_when_item_count_shrinks() {
-        let mut model = super::TimelineVirtualModel {
-            startup_title: "shrink".to_owned(),
-            startup_lines: Arc::new(vec![StyledLine::default(); 128]),
-            wrap_columns: 80,
-            ..super::TimelineVirtualModel::default()
-        };
-        model.recalculate_item_starts();
+    fn viewport_pipeline_invalidates_only_observed_ranges() {
         let mut viewport = super::TimelineViewportPipeline::default();
-        for index in 80..112 {
-            assert!(viewport.item(index, &model).is_some());
-        }
-        viewport.begin_frame(model.item_count);
-        let before_shrink = viewport.cache_maintenance_passes();
+        viewport.record_request(80);
+        viewport.record_request(112);
+        viewport.begin_frame(128);
+        assert_eq!(viewport.last_materialized_range(), Some(80..113));
+
+        viewport.invalidate_from(96);
+        assert_eq!(viewport.last_materialized_range(), Some(80..96));
         viewport.begin_frame(64);
-        assert_eq!(viewport.cache_maintenance_passes(), before_shrink + 1);
-        assert!(viewport.item_cache.keys().all(|index| *index < 64));
-        viewport.begin_frame(64);
-        assert_eq!(viewport.cache_maintenance_passes(), before_shrink + 1);
-    }
-
-    #[test]
-    fn viewport_pipeline_recenters_after_crossing_guard() {
-        let mut model = super::TimelineVirtualModel {
-            startup_title: "guard".to_owned(),
-            startup_lines: Arc::new(vec![StyledLine::default(); 1_502]),
-            wrap_columns: 153,
-            ..super::TimelineVirtualModel::default()
-        };
-        model.recalculate_item_starts();
-        let mut viewport = super::TimelineViewportPipeline::default();
-        for index in 100..132 {
-            assert!(viewport.item(index, &model).is_some());
-        }
-        viewport.begin_frame(model.item_count);
-        let first_window = viewport.resident_window.clone().expect("resident window");
-        let maintenance = viewport.cache_maintenance_passes();
-
-        for index in 116..140 {
-            assert!(viewport.item(index, &model).is_some());
-        }
-        viewport.begin_frame(model.item_count);
-        assert_eq!(viewport.cache_maintenance_passes(), maintenance);
-
-        let near_end = first_window.end.saturating_sub(4);
-        for index in near_end..near_end.saturating_add(24).min(model.item_count) {
-            assert!(viewport.item(index, &model).is_some());
-        }
-        viewport.begin_frame(model.item_count);
-        assert!(viewport.cache_maintenance_passes() > maintenance);
-        assert_ne!(viewport.resident_window, Some(first_window));
-    }
-
-    #[test]
-    fn viewport_pipeline_bounds_cache_while_scrolling() {
-        let mut model = super::TimelineVirtualModel {
-            startup_title: "stress".to_owned(),
-            startup_lines: Arc::new(vec![StyledLine::default(); 1_502]),
-            wrap_columns: 153,
-            ..super::TimelineVirtualModel::default()
-        };
-        model.recalculate_item_starts();
-        let mut viewport = super::TimelineViewportPipeline::default();
-        for start in (0..model.item_count).step_by(24) {
-            for index in start..start.saturating_add(32).min(model.item_count) {
-                assert!(viewport.item(index, &model).is_some());
-            }
-            viewport.begin_frame(model.item_count);
-            assert!(viewport.cache_item_count() <= super::TIMELINE_VIEWPORT_CACHE_LIMIT);
-        }
-        assert!(viewport.cache_item_count() < model.item_count);
-        assert!(viewport.cache_evictions > 0);
+        assert_eq!(viewport.last_materialized_range(), None);
     }
 
     #[test]

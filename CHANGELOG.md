@@ -1,3 +1,10 @@
+## 0.3.53 — 2026-08-05
+
+- Removed the redundant prepared-row viewport cache that caused thousands of first-pass preparations/evictions while GPUI already virtualized the same 20–30 visible rows.
+- Added stable `Arc` line references plus one-time grapheme-aware terminal-width metadata, so ordinary scroll callbacks do not clone lines, concatenate ANSI runs or compute wrap ranges.
+- Moved ordinary foreground/bold/faint terminal rows to one GPUI canvas node using the window text system and direct shaped-line paint; rich ANSI decorations and transcript features retain their established renderer.
+- Replaced cache hit/miss/eviction telemetry with direct viewport item lookup counts and added cache-free, metadata, live-merge and canvas architecture contracts.
+
 ## 0.3.52 — 2026-08-04
 
 - Removed the per-session 8 ms snapshot cadence thread; semantic projection now blocks on PTY/control channels and wakes only for real integration, submit-confirmation or dirty-snapshot deadlines.

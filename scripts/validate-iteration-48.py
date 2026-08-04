@@ -54,23 +54,37 @@ for token in [
     "!semantic_enrichment",
     "syntax_mode == BlockSyntaxMode::Text",
     "state.hovered_output_target.is_none()",
-    "styled_line_fits_terminal_row(line, state.wrap_columns)",
-    "render_timeline_virtual_fast_styled_row",
     "render_timeline_virtual_transcript_line",
 ]:
     require(token in output, f"large-log fast path missing: {token}")
+require(
+    "styled_line_fits_terminal_row(line, state.wrap_columns)" in output
+    or "metadata.fits_terminal_row(state.wrap_columns)" in output,
+    "large-log one-row capability gate is missing",
+)
+require(
+    "render_timeline_virtual_fast_styled_row" in output
+    or "render_timeline_virtual_fast_canvas_row" in output,
+    "large-log direct row renderer is missing",
+)
 for token in [
-    "fn styled_line_fits_terminal_row(",
-    "fn render_timeline_virtual_fast_styled_row(",
     "Palette::terminal_foreground()",
     ".flex_shrink_0()",
-    ".whitespace_nowrap()",
-    "StyledText::new(text).with_runs(runs)",
     "run_font = run_font.bold()",
     "rgba_opacity_local(foreground, 0.68)",
     "fast_virtual_row_accepts_only_one_terminal_row",
 ]:
     require(token in pane, f"direct ANSI row renderer missing: {token}")
+require(
+    "fn render_timeline_virtual_fast_styled_row(" in pane
+    or "fn render_timeline_virtual_fast_canvas_row(" in pane,
+    "direct ANSI row renderer function is missing",
+)
+require(
+    "StyledText::new(text).with_runs(runs)" in pane
+    or ("canvas(" in pane and ".shape_line(" in pane and ".paint(" in pane),
+    "direct ANSI renderer has neither the established StyledText path nor the superseding canvas path",
+)
 
 # The previous command result dot is not shown as the state of an active command.
 for token in [

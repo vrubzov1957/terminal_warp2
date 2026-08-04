@@ -8,9 +8,18 @@ TRANSCRIPT = (ROOT / "crates/nexus-terminal/src/transcript.rs").read_text(encodi
 
 checks = {
     "viewport pipeline": "struct TimelineViewportPipeline" in PANE,
-    "prepared output rows": "prepared_wrap_ranges" in PANE,
+    "prepared output rows": (
+        "prepared_wrap_ranges" in PANE
+        or all(marker in PANE for marker in (
+            "TimelineLineMetadata",
+            "TimelineStyledLineRef",
+            "let prepared_text = line.plain_text();",
+        ))
+    ),
     "bounded overdraw": "timeline_overdraw_pixels" in PANE and "px(480.0)" not in PANE,
-    "viewport telemetry": "materialized_items" in PANE and "viewport_cache_hits" in PANE,
+    "viewport telemetry": "materialized_items" in PANE and (
+        "viewport_cache_hits" in PANE or "viewport_direct_item_lookups" in PANE
+    ),
     "block bottom action": "scroll_to_timeline_block_bottom" in PANE,
     "block bottom visibility": "timeline_block_needs_scroll_to_bottom" in PANE,
     "background state machine": "enum BackgroundCompletionAttention" in PANE,
