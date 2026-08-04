@@ -542,12 +542,14 @@ def iteration_22_contracts() -> None:
         if marker not in workspace:
             fail(f"iteration-22 contract: workspace UX lost marker {marker!r}")
 
-    for marker in ("PASTEL_TEAL_HEX", "0x8fcfc9", ".blue(0x8f, 0xcf, 0xc9)"):
+    # Iteration 47 deliberately retunes ANSI colors toward the Warp reference while
+    # preserving the original pastel teal UI token and grid/projection synchronization.
+    for marker in ("PASTEL_TEAL_HEX", ".blue(0x7b, 0xad, 0x9b)", ".bright_cyan(0x17, 0xe1, 0xdc)"):
         if marker not in theme:
-            fail(f"iteration-22 contract: live terminal palette lost marker {marker!r}")
-    for marker in ("0x8fcfc9", "0xa6ded8", "standard_blue_uses_nexus_pastel_teal"):
+            fail(f"iteration-22/47 contract: live terminal palette lost marker {marker!r}")
+    for marker in ("0x7bad9b", "0x17e1dc", "standard_ansi_colors_match_the_warp_like_terminal_palette"):
         if marker not in transcript:
-            fail(f"iteration-22 contract: transcript palette lost marker {marker!r}")
+            fail(f"iteration-22/47 contract: transcript palette lost marker {marker!r}")
 
     for marker in ("application.on_reopen", "cx.windows().is_empty()", "cx.activate(true)"):
         if marker not in app:

@@ -8,7 +8,7 @@ use parking_lot::Mutex;
 use portable_pty::{ChildKiller, MasterPty, PtySize, native_pty_system};
 use std::{
     io::{self, Read, Write},
-    sync::Arc,
+    sync::{Arc, atomic::AtomicBool},
     thread,
     time::{Duration, Instant},
 };
@@ -152,6 +152,7 @@ pub struct SessionIo {
     pub pane_id: PaneId,
     pub bootstrap_elapsed: Duration,
     pub reader: Box<dyn Read + Send>,
+    pub terminal_render_active: Arc<AtomicBool>,
     pub writer: Box<dyn Write + Send>,
     pub snapshots: flume::Receiver<ProjectionSnapshot>,
     pub events: flume::Receiver<SessionEvent>,
@@ -463,6 +464,7 @@ impl SessionManager {
             .map_err(SessionSpawnError::TakeWriter)?;
         let master: Arc<Mutex<Box<dyn MasterPty + Send>>> = Arc::new(Mutex::new(pair.master));
 
+        let terminal_render_active = Arc::new(AtomicBool::new(false));
         let (terminal_tx, terminal_rx) = flume::bounded(BYTE_QUEUE_CAPACITY);
         let (projection_tx, projection_rx) = flume::bounded(BYTE_QUEUE_CAPACITY);
         let (writer_tx, writer_rx) = flume::bounded::<Vec<u8>>(WRITE_QUEUE_CAPACITY);
@@ -519,7 +521,11 @@ impl SessionManager {
             session_id,
             pane_id,
             bootstrap_elapsed,
-            reader: Box::new(ChannelReader::new(terminal_rx)),
+            reader: Box::new(ChannelReader::new_with_activity(
+                terminal_rx,
+                Arc::clone(&terminal_render_active),
+            )),
+            terminal_render_active,
             writer: Box::new(ChannelWriter::new(writer_tx)),
             snapshots: snapshot_rx,
             events: event_rx,

@@ -1,3 +1,12 @@
+## 0.3.47 — 2026-08-04
+
+- Added an activity-gated, lossless terminal-mirror reader: hidden `TerminalView` input is coalesced into bounded 250 ms/2 MiB batches with a 16 ms activity poll, while visible classic/alternate-screen capture remains immediate. This removes per-PTY-chunk GPUI wakeups without reducing transcript retention or dropping bytes.
+- Aligned PTY measurement with the virtual block's actual 40 px horizontal inset and removed the extra four-column display deficit, preventing already terminal-formatted `top`/TUI/report lines from wrapping twice.
+- Made ordinary blocks use the session background, removed inter-block margins and retained balanced internal header/footer padding.
+- Normalized the exact one-line completed-output metadata race to the shared materialized extent, removing the false `newer lines` notice while preserving diagnostics for larger gaps and the real final row.
+- Retuned the synchronized terminal-grid/transcript ANSI palette toward the supplied Warp reference and reduced CWD/Git chip border/text emphasis.
+- Made settings rows width-safe and removed both tab unread-output state/dot and the separate running-circle marker.
+
 ## 0.3.46 — 2026-08-04
 
 - Repaired the GPUI 0.2.2 virtual-header compiler failure by giving the clickable focus surface a stable stateful ID, and restricted the test-only IPv4 segment adapter to test builds to remove the production dead-code warning.

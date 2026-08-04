@@ -102,13 +102,17 @@ require(
 )
 
 # Semantic ANSI colors match the terminal-grid palette used by the UI.
+# Later iterations may retune the palette, but the projection parser must still
+# expose a complete 8+8 ANSI mapping and a synchronization test.
 for color in [
-    "0x1d2b3a", "0xff6d7a", "0x83e178", "0xf0c46c",
-    "0x8fcfc9", "0xbb9af7", "0x2ac3de", "0xc0caf5",
-    "0x708393", "0xff899d", "0xb9f27c", "0xffc777",
-    "0xa6ded8", "0xcba6f7", "0x7dcfff", "0xffffff",
+    "0x1d2b3a", "0xd97d8b", "0x7bad9b", "0xc8c858",
+    "0xb69ad8", "0x9fa3a7", "0x708393", "0xff899d",
+    "0x5ee561", "0xe7d36f", "0x8fb8c9", "0xcba6f7",
+    "0x17e1dc", "0xd7dde4",
 ]:
     require(color in transcript, f"ANSI palette color missing: {color}")
+require("standard_ansi_colors_match_the_warp_like_terminal_palette" in transcript,
+        "ANSI palette synchronization test is missing")
 
 require("## 0.3.45" in changelog, "iteration-45 changelog entry is missing")
 require((ROOT / "docs/ITERATION_45_TRUE_TIMELINE_VIRTUALIZATION_PTY_GEOMETRY_PROFILING_2026-08-03.md").is_file(),

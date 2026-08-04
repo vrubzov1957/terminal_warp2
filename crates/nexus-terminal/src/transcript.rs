@@ -460,10 +460,10 @@ impl TranscriptBuffer {
 
 fn ansi_color(index: u16, bright: bool) -> RgbColor {
     const NORMAL: [u32; 8] = [
-        0x1d2b3a, 0xff6d7a, 0x83e178, 0xf0c46c, 0x8fcfc9, 0xbb9af7, 0x2ac3de, 0xc0caf5,
+        0x1d2b3a, 0xd97d8b, 0x7bad9b, 0xc8c858, 0x7bad9b, 0xb69ad8, 0x7bad9b, 0x9fa3a7,
     ];
     const BRIGHT: [u32; 8] = [
-        0x708393, 0xff899d, 0xb9f27c, 0xffc777, 0xa6ded8, 0xcba6f7, 0x7dcfff, 0xffffff,
+        0x708393, 0xff899d, 0x5ee561, 0xe7d36f, 0x8fb8c9, 0xcba6f7, 0x17e1dc, 0xd7dde4,
     ];
     let palette = if bright { &BRIGHT } else { &NORMAL };
     RgbColor::from_hex(palette[index.min(7) as usize])
@@ -493,12 +493,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn standard_blue_uses_nexus_pastel_teal_for_directory_output() {
+    fn standard_ansi_colors_match_the_warp_like_terminal_palette() {
         let normal = [
-            0x1d2b3a, 0xff6d7a, 0x83e178, 0xf0c46c, 0x8fcfc9, 0xbb9af7, 0x2ac3de, 0xc0caf5,
+            0x1d2b3a, 0xd97d8b, 0x7bad9b, 0xc8c858, 0x7bad9b, 0xb69ad8, 0x7bad9b, 0x9fa3a7,
         ];
         let bright = [
-            0x708393, 0xff899d, 0xb9f27c, 0xffc777, 0xa6ded8, 0xcba6f7, 0x7dcfff, 0xffffff,
+            0x708393, 0xff899d, 0x5ee561, 0xe7d36f, 0x8fb8c9, 0xcba6f7, 0x17e1dc, 0xd7dde4,
         ];
         for (index, expected) in normal.into_iter().enumerate() {
             assert_eq!(

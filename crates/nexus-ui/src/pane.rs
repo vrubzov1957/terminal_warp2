@@ -76,7 +76,10 @@ use std::{
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
     rc::Rc,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use unicode_width::UnicodeWidthChar;
@@ -531,6 +534,22 @@ fn merge_timeline_output(
     }
 }
 
+fn virtual_output_total_lines(block: &BlockRecord) -> usize {
+    let advertised = block.effective_output_total_lines();
+    let materialized_end = block.output_end_line();
+    if !block.is_running()
+        && !block.flags.output_truncated_after
+        && advertised == materialized_end.saturating_add(1)
+    {
+        // Some TUI programs finish immediately after rewriting the final row, leaving a
+        // transient advertised total exactly one line ahead of the completed shared output.
+        // Normalize only that known cursor-row race; larger gaps remain visible diagnostics.
+        materialized_end
+    } else {
+        advertised
+    }
+}
+
 #[derive(Clone, Debug)]
 struct TimelineVirtualRenderState {
     pane: Entity<PaneView>,
@@ -863,6 +882,7 @@ pub struct PaneView {
     session_start_cwd: PathBuf,
     session: Option<SessionHandle>,
     terminal: Option<Entity<TerminalView>>,
+    terminal_render_active: Option<Arc<AtomicBool>>,
     pty_resize: Option<ResizeHandle>,
     last_pty_dimensions: Option<TerminalDimensions>,
     composer: Entity<InputState>,
@@ -922,7 +942,6 @@ pub struct PaneView {
     last_catalog_generation: u64,
     last_git_completed_block: Option<BlockId>,
     tab_active: bool,
-    unread_output: bool,
     focused_block: Option<BlockId>,
     timeline_scroll: ScrollHandle,
     timeline_list: ListState,
@@ -967,7 +986,6 @@ impl std::fmt::Debug for PaneView {
             .field("overlay_open", &self.overlay.is_some())
             .field("force_classic", &self.force_classic)
             .field("inline_capture_expanded", &self.inline_capture_expanded)
-            .field("unread_output", &self.unread_output)
             .finish_non_exhaustive()
     }
 }
@@ -1225,6 +1243,7 @@ impl PaneView {
             services,
             session: None,
             terminal: None,
+            terminal_render_active: None,
             pty_resize: None,
             last_pty_dimensions: None,
             composer: composer.clone(),
@@ -1282,7 +1301,6 @@ impl PaneView {
             last_catalog_generation: 0,
             last_git_completed_block: None,
             tab_active: true,
-            unread_output: false,
             focused_block: None,
             timeline_scroll: ScrollHandle::new(),
             timeline_list: ListState::new(0, ListAlignment::Bottom, px(480.0)),
@@ -1555,7 +1573,6 @@ impl PaneView {
                     this.timeline_selection = None;
                     this.focused_block = None;
                     this.open_block_menu = None;
-                    this.unread_output = false;
                     this.request_git_refresh(window, cx);
                     cx.notify();
                 }
@@ -1637,14 +1654,19 @@ impl PaneView {
 
     fn sync_pty_dimensions(&mut self, window: &mut Window) {
         let mode = self.effective_mode();
-        if matches!(
-            mode,
-            InteractionMode::ClassicTerminalFallback | InteractionMode::AlternateScreenCapture
-        ) || inline_capture_visible_for(
-            mode,
-            self.inline_capture_expanded,
-            &self.snapshot.pane_kind,
-        ) {
+        let capture_visible = self.tab_active
+            && (matches!(
+                mode,
+                InteractionMode::ClassicTerminalFallback | InteractionMode::AlternateScreenCapture
+            ) || inline_capture_visible_for(
+                mode,
+                self.inline_capture_expanded,
+                &self.snapshot.pane_kind,
+            ));
+        if let Some(render_active) = self.terminal_render_active.as_ref() {
+            render_active.store(capture_visible, Ordering::Release);
+        }
+        if capture_visible {
             // TerminalView owns the geometry for real grid/capture surfaces. Sending a second,
             // independently estimated resize from the block view causes resize oscillation.
             return;
@@ -1660,7 +1682,8 @@ impl PaneView {
             // would include title/composer/sidebar chrome and create a visible resize oscillation.
             return;
         }
-        let horizontal_inset = px(56.0);
+        // Header/output use px_2 + px_3 on each side: 20 px per edge, 40 px total.
+        let horizontal_inset = px(40.0);
         let vertical_inset = px(8.0);
         let usable_width = if viewport.width > horizontal_inset {
             viewport.width - horizontal_inset
@@ -1718,6 +1741,7 @@ impl PaneView {
             pane_id,
             bootstrap_elapsed,
             reader,
+            terminal_render_active,
             writer,
             snapshots,
             events,
@@ -1733,6 +1757,7 @@ impl PaneView {
             self.snapshot.cwd = Some(self.session_start_cwd.clone());
         }
         self.session = Some(handle.clone());
+        self.terminal_render_active = Some(terminal_render_active);
         self.pty_resize = Some(resize.clone());
         self.last_pty_dimensions = None;
         let attached_at = Instant::now();
@@ -1828,8 +1853,6 @@ impl PaneView {
                             blocks.dedup_by_key(|block| block.id);
                             snapshot.blocks = blocks;
                         }
-                        let meaningful_background_activity =
-                            snapshot_has_meaningful_activity(&this.snapshot, &snapshot);
                         this.snapshot = snapshot;
                         // Running-output snapshots are ordered deltas. Merge each one into the
                         // persistent virtual model here, before GPUI is allowed to coalesce paint
@@ -1926,9 +1949,6 @@ impl PaneView {
                         }
                         if mode_changed || foreground_owner_changed {
                             this.route_focus(new_mode, window, cx);
-                        }
-                        if meaningful_background_activity && !this.tab_active {
-                            this.unread_output = true;
                         }
                         cx.notify();
                     })
@@ -2249,7 +2269,6 @@ impl PaneView {
         self.effective_cwd().hash(&mut hasher);
         self.snapshot.title.hash(&mut hasher);
         std::mem::discriminant(&self.snapshot.status).hash(&mut hasher);
-        self.unread_output.hash(&mut hasher);
         for block in self.snapshot.blocks.iter().rev().take(500) {
             block.id.hash(&mut hasher);
             block.command.hash(&mut hasher);
@@ -2447,11 +2466,6 @@ impl PaneView {
     }
 
     #[must_use]
-    pub fn unread_output(&self) -> bool {
-        self.unread_output
-    }
-
-    #[must_use]
     pub fn git_branch(&self) -> Option<&str> {
         self.controller.git_context.display_branch()
     }
@@ -2523,17 +2537,18 @@ impl PaneView {
 
     pub fn focus_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.tab_active = true;
-        self.unread_output = false;
         self.route_focus(self.effective_mode(), window, cx);
     }
 
     pub fn set_tab_active(&mut self, active: bool, cx: &mut Context<Self>) {
-        if self.tab_active == active && (!active || !self.unread_output) {
+        if self.tab_active == active {
             return;
         }
         self.tab_active = active;
-        if active {
-            self.unread_output = false;
+        if !active {
+            if let Some(render_active) = self.terminal_render_active.as_ref() {
+                render_active.store(false, Ordering::Release);
+            }
         }
         cx.notify();
     }
@@ -3710,9 +3725,6 @@ impl PaneView {
                 }
                 self.snapshot.status = SessionStatus::Exited;
                 self.snapshot.interaction_mode = InteractionMode::ClassicTerminalFallback;
-                if !self.tab_active {
-                    self.unread_output = true;
-                }
                 self.status_message = Some(match code {
                     Some(code) => format!("Shell exited with code {code}"),
                     None => "Shell exited".to_owned(),
@@ -3728,9 +3740,6 @@ impl PaneView {
                 ) {
                     self.snapshot.status = SessionStatus::Disconnected;
                     self.snapshot.interaction_mode = InteractionMode::ClassicTerminalFallback;
-                    if !self.tab_active {
-                        self.unread_output = true;
-                    }
                 }
                 self.status_message = Some("PTY output stream closed".to_owned());
             }
@@ -3742,9 +3751,6 @@ impl PaneView {
                 self.snapshot.interaction_mode = InteractionMode::ClassicTerminalFallback;
                 self.session_bootstrap_phase = SessionBootstrapPhase::Failed;
                 self.force_classic = true;
-                if !self.tab_active {
-                    self.unread_output = true;
-                }
                 self.status_message = Some(message);
             }
         }
@@ -6268,7 +6274,6 @@ impl PaneView {
             .overflow_hidden()
             .bg(Palette::background())
             .on_click(cx.listener(|this, _, window, cx| {
-                this.unread_output = false;
                 this.focus_terminal(window, cx);
             }))
             .when_some(self.terminal.clone(), |this, terminal| this.child(terminal))
@@ -6505,7 +6510,7 @@ impl PaneView {
                         return self.virtual_block_from_snapshot(block, collapsed);
                     };
                     let _ = merge_timeline_output(&mut cached, block, max_live_lines);
-                    cached.output_total_lines = block.effective_output_total_lines();
+                    cached.output_total_lines = virtual_output_total_lines(block);
                     cached.collapsed = collapsed;
                     if cached.presentation_signature != presentation_signature {
                         cached.record = Arc::new((*block).clone());
@@ -6531,7 +6536,7 @@ impl PaneView {
                 let old_item_start = cached.item_start;
                 let old_footer = cached.footer_index();
                 let merge = merge_timeline_output(cached, block, max_live_lines);
-                cached.output_total_lines = block.effective_output_total_lines();
+                cached.output_total_lines = virtual_output_total_lines(block);
                 cached.collapsed = collapsed;
 
                 if cached.presentation_signature != presentation_signature {
@@ -6611,7 +6616,7 @@ impl PaneView {
             record: Arc::new(block.clone()),
             output,
             output_start_line: block.output_start_line,
-            output_total_lines: block.effective_output_total_lines(),
+            output_total_lines: virtual_output_total_lines(block),
             item_start: 0,
             collapsed,
             presentation_signature: self.block_presentation_signature(block, collapsed),
@@ -7196,9 +7201,7 @@ impl PaneView {
 
     fn terminal_wrap_columns(&self) -> usize {
         self.last_pty_dimensions
-            .map_or(112, |dimensions| {
-                usize::from(dimensions.cols).saturating_sub(4)
-            })
+            .map_or(112, |dimensions| usize::from(dimensions.cols))
             .clamp(20, 4_096)
     }
 
@@ -11230,7 +11233,6 @@ fn render_timeline_virtual_block_header(
         .flex_col()
         .w_full()
         .min_w_0()
-        .mt_2()
         .px_2()
         .bg(surface_color)
         .capture_any_mouse_down(window.listener_for(
@@ -11524,7 +11526,7 @@ fn render_timeline_virtual_block_footer(
             format!("{retained_before} older lines were dropped by the transcript retention limit")
         }),
         (retained_after > 0)
-            .then(|| format!("{retained_after} newer lines are outside the retained transcript")),
+            .then(|| format!("{retained_after} retained output lines are not materialized")),
         (block.live_gap_before > 0).then(|| {
             format!(
                 "Live rendering attached after {} earlier lines; retained output remains bounded",
@@ -11554,8 +11556,9 @@ fn render_timeline_virtual_block_footer(
             .min_h(px(if warp_running_block {
                 WARP_RUNNING_BLOCK_MIN_HEIGHT * 0.25
             } else {
-                8.0
+                10.0
             }))
+            .bg(virtual_block_surface_color(record, state))
             .into_any_element();
     }
 
@@ -11565,7 +11568,6 @@ fn render_timeline_virtual_block_footer(
         .w_full()
         .min_w_0()
         .px_2()
-        .mb_2()
         .bg(virtual_block_surface_color(record, state))
         .capture_any_mouse_down(window.listener_for(
             &pane_for_mouse,
@@ -11762,7 +11764,7 @@ fn render_timeline_virtual_transcript_row(
                     if line.kind == TranscriptLineKind::Command {
                         Palette::success()
                     } else {
-                        Palette::muted()
+                        Palette::terminal_foreground()
                     }
                 })
             };
@@ -11932,7 +11934,7 @@ fn virtual_block_surface_color(
     } else if block_exit_failed(block.status, block.exit_code) {
         Palette::danger_soft()
     } else {
-        Palette::surface_muted()
+        Palette::background()
     }
 }
 
@@ -14544,6 +14546,7 @@ fn remove_inserted_newline_before_cursor(value: &str, cursor: Position) -> Strin
     repaired
 }
 
+#[cfg(test)]
 fn snapshot_has_meaningful_activity(
     previous: &ProjectionSnapshot,
     current: &ProjectionSnapshot,
@@ -14698,8 +14701,8 @@ fn chip(icon: &'static str, value: impl Into<String>) -> impl IntoElement {
         .gap_1()
         .rounded_md()
         .border_1()
-        .border_color(Palette::border())
-        .bg(Palette::surface_muted())
+        .border_color(rgba_opacity_local(Palette::border(), 0.20))
+        .bg(rgba_opacity_local(Palette::surface_muted(), 0.55))
         .px_2()
         .py_1()
         .text_size(px(10.0))
@@ -14737,13 +14740,13 @@ fn cwd_chip(
         .gap_1()
         .rounded_md()
         .border_1()
-        .border_color(rgba_opacity_local(Palette::pastel_teal(), 0.42))
-        .bg(Palette::surface_muted())
+        .border_color(rgba_opacity_local(Palette::pastel_teal(), 0.18))
+        .bg(rgba_opacity_local(Palette::surface_muted(), 0.45))
         .px_2()
         .py_1()
         .cursor_pointer()
         .text_size(px(10.0))
-        .text_color(Palette::pastel_teal())
+        .text_color(rgba_opacity_local(Palette::pastel_teal(), 0.72))
         .hover(|this| this.bg(Palette::surface_raised()))
         .child(div().flex_shrink_0().child("▣"))
         .child(
@@ -14767,12 +14770,12 @@ fn tinted_chip(
         .gap_1()
         .rounded_md()
         .border_1()
-        .border_color(rgba_opacity_local(color, 0.42))
-        .bg(Palette::surface_muted())
+        .border_color(rgba_opacity_local(color, 0.18))
+        .bg(rgba_opacity_local(Palette::surface_muted(), 0.45))
         .px_2()
         .py_1()
         .text_size(px(10.0))
-        .text_color(color)
+        .text_color(rgba_opacity_local(color, 0.72))
         .child(icon)
         .child(value.into())
 }
@@ -14792,18 +14795,18 @@ fn clickable_chip(
         .rounded_md()
         .border_1()
         .border_color(if enabled {
-            Palette::accent()
+            rgba_opacity_local(Palette::accent(), 0.24)
         } else {
-            Palette::border()
+            rgba_opacity_local(Palette::border(), 0.18)
         })
-        .bg(Palette::surface_muted())
+        .bg(rgba_opacity_local(Palette::surface_muted(), 0.45))
         .px_2()
         .py_1()
         .text_size(px(10.0))
         .text_color(if enabled {
-            Palette::foreground()
+            rgba_opacity_local(Palette::pastel_teal(), 0.78)
         } else {
-            Palette::muted()
+            rgba_opacity_local(Palette::muted(), 0.72)
         })
         .child(icon)
         .child(value.into())
@@ -15575,6 +15578,36 @@ mod tests {
             }],
             wrapped: false,
         }
+    }
+
+    #[test]
+    fn completed_virtual_output_uses_materialized_extent_as_authoritative_total() {
+        let mut record = BlockRecord::submitted(
+            SessionId::new(),
+            PaneId::new(),
+            "report".to_owned(),
+            CommandSource::Typed,
+            None,
+            0,
+        );
+        record.output = Arc::new(vec![test_styled_line("first"), test_styled_line("last")]);
+        record.output_total_lines = 3;
+        record.complete(Some(0), None);
+        assert_eq!(virtual_output_total_lines(&record), 2);
+
+        record.output_total_lines = 5;
+        assert_eq!(virtual_output_total_lines(&record), 5);
+
+        record.flags.output_truncated_after = true;
+        assert_eq!(virtual_output_total_lines(&record), 5);
+    }
+
+    #[test]
+    fn exact_terminal_width_does_not_create_a_phantom_wrap_row() {
+        let exact = terminal_hard_wrap_ranges("123456", 6);
+        assert_eq!(exact, vec![0..6]);
+        let wrapped = terminal_hard_wrap_ranges("123456", 5);
+        assert_eq!(wrapped, vec![0..5, 5..6]);
     }
 
     #[test]

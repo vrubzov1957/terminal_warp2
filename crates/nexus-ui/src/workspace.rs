@@ -5740,9 +5740,7 @@ impl WorkspaceView {
                         let status = pane.status();
                         let dormant = pane.is_dormant();
                         let draft = pane.has_draft(cx);
-                        let running = pane.has_running_job();
                         let failed = pane.last_exit_failed();
-                        let unread = pane.unread_output();
                         let remote = tab.ssh_host_id.is_some();
                         let connection_status = tab
                             .ssh_host_id
@@ -5927,16 +5925,7 @@ impl WorkspaceView {
                                     .min_w(px(48.0))
                                     .pl_2()
                                     .pr_1()
-                                    .when(running, |this| this.child("◌"))
                                     .when(draft, |this| this.child("✎"))
-                                    .when(unread && !selected, |this| {
-                                        this.child(
-                                            div()
-                                                .size(px(5.0))
-                                                .rounded_full()
-                                                .bg(Palette::accent()),
-                                        )
-                                    })
                                     .child(
                                         div()
                                             .id(("close-tab-button", index))
@@ -8748,10 +8737,14 @@ fn setting_choice_row(
     div()
         .flex()
         .items_center()
-        .justify_between()
+        .w_full()
+        .min_w_0()
+        .gap_4()
         .mt_5()
         .child(
             div()
+                .flex_1()
+                .min_w_0()
                 .text_size(px(11.5))
                 .text_color(Palette::foreground())
                 .child(title),
@@ -8761,8 +8754,10 @@ fn setting_choice_row(
                 .id(id)
                 .flex()
                 .items_center()
+                .flex_shrink_0()
                 .gap_2()
-                .min_w(px(190.0))
+                .w(px(220.0))
+                .max_w(px(220.0))
                 .rounded_md()
                 .border_1()
                 .border_color(Palette::border())
@@ -8773,8 +8768,21 @@ fn setting_choice_row(
                 .text_size(px(10.5))
                 .text_color(Palette::muted())
                 .hover(|this| this.bg(Palette::surface_raised()))
-                .child(div().flex_1().child(value))
-                .child(div().text_color(Palette::accent()).child("↻"))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(value),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(Palette::accent())
+                        .child("↻"),
+                )
                 .on_click(listener),
         )
 }
@@ -8790,10 +8798,14 @@ fn setting_stepper_row(
     div()
         .flex()
         .items_center()
-        .justify_between()
+        .w_full()
+        .min_w_0()
+        .gap_4()
         .mt_5()
         .child(
             div()
+                .flex_1()
+                .min_w_0()
                 .text_size(px(11.5))
                 .text_color(Palette::foreground())
                 .child(title),
@@ -8802,6 +8814,7 @@ fn setting_stepper_row(
             div()
                 .flex()
                 .items_center()
+                .flex_shrink_0()
                 .rounded_md()
                 .border_1()
                 .border_color(Palette::border())
@@ -8855,21 +8868,30 @@ fn toggle_row(
     div()
         .flex()
         .items_center()
-        .justify_between()
+        .w_full()
+        .min_w_0()
+        .gap_4()
         .mt_5()
         .child(
             div()
                 .flex()
                 .flex_col()
+                .flex_1()
+                .min_w_0()
+                .pr_3()
                 .gap_1()
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .text_size(px(11.5))
                         .text_color(Palette::foreground())
                         .child(title),
                 )
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .text_size(px(10.5))
                         .text_color(Palette::muted())
                         .child(description),
@@ -8879,6 +8901,7 @@ fn toggle_row(
             div()
                 .id(id)
                 .relative()
+                .flex_shrink_0()
                 .w(px(42.0))
                 .h(px(22.0))
                 .rounded_full()
@@ -8905,17 +8928,26 @@ fn setting_value_row(title: &'static str, value: String) -> impl IntoElement {
     div()
         .flex()
         .items_center()
-        .justify_between()
+        .w_full()
+        .min_w_0()
+        .gap_4()
         .mt_5()
         .child(
             div()
+                .flex_1()
+                .min_w_0()
                 .text_size(px(11.5))
                 .text_color(Palette::foreground())
                 .child(title),
         )
         .child(
             div()
-                .min_w(px(150.0))
+                .flex_shrink_0()
+                .w(px(290.0))
+                .max_w(px(290.0))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
                 .rounded_md()
                 .border_1()
                 .border_color(Palette::border())
