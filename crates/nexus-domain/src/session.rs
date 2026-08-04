@@ -152,16 +152,12 @@ pub struct ProjectionSnapshot {
 
 impl ProjectionSnapshot {
     #[must_use]
-    pub fn bounded_clone(&self, max_output_lines: usize, max_lines_per_block: usize) -> Self {
-        let mut remaining = max_output_lines;
-        let mut blocks = Vec::with_capacity(self.blocks.len());
-        for block in self.blocks.iter().rev() {
-            let retain = remaining.min(max_lines_per_block);
-            let cloned = block.clone_with_output_tail(retain);
-            remaining = remaining.saturating_sub(cloned.output.len());
-            blocks.push(cloned);
-        }
-        blocks.reverse();
+    pub fn bounded_clone(&self, _max_output_lines: usize, _max_lines_per_block: usize) -> Self {
+        // Completed output is immutable and Arc-backed. Running output is already an
+        // incremental ordered slice produced by ProjectionEngine. Cloning the block list
+        // therefore preserves every published line without rebuilding or truncating the
+        // transcript on the publication path.
+        let blocks = self.blocks.clone();
         let startup_retain = self.startup_lines.len().min(256);
         Self {
             generation: self.generation,

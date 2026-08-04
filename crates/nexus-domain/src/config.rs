@@ -242,6 +242,9 @@ pub struct BlockUiConfig {
     pub compact: bool,
     pub show_cwd: bool,
     pub show_duration: bool,
+    /// Show the optional per-block text/Bash/Python presentation selector.
+    /// Disabled by default to keep the hot timeline header compact and allocation-free.
+    pub show_syntax_selector: bool,
     pub max_live_lines: usize,
     pub max_materialized_blocks: usize,
     pub max_materialized_lines_per_block: usize,
@@ -254,6 +257,7 @@ impl Default for BlockUiConfig {
             compact: true,
             show_cwd: true,
             show_duration: true,
+            show_syntax_selector: false,
             max_live_lines: 100_000,
             max_materialized_blocks: 24,
             max_materialized_lines_per_block: 160,
@@ -970,6 +974,7 @@ mod tests {
         let decoded: AppConfig = toml::from_str(&encoded).expect("parse");
         assert_eq!(decoded.terminal.term, "xterm-256color");
         assert_eq!(decoded.blocks.max_live_lines, 100_000);
+        assert!(!decoded.blocks.show_syntax_selector);
         assert_eq!(decoded.ergonomics.history.max_entries, 1_000_000);
         assert!(decoded.git_review.enabled);
         assert!(!decoded.ai.enabled);

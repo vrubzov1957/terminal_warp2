@@ -432,6 +432,7 @@ pub(crate) fn ipv4_ranges(text: &str) -> Vec<Range<usize>> {
     ranges
 }
 
+#[cfg(test)]
 pub(crate) fn ipv4_segments(text: &str) -> Vec<(String, bool)> {
     let ranges = ipv4_ranges(text);
     if ranges.is_empty() {

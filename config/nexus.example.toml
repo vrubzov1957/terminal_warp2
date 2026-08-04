@@ -33,6 +33,7 @@ reduced_motion = false
 compact = true
 show_cwd = true
 show_duration = true
+show_syntax_selector = false
 max_live_lines = 100000
 max_materialized_blocks = 24
 max_materialized_lines_per_block = 160

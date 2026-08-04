@@ -246,6 +246,11 @@ const SETTINGS_SEARCH_ENTRIES: &[SettingsSearchEntry] = &[
         keywords: "caret animation",
     },
     SettingsSearchEntry {
+        section: SettingsSection::Terminal,
+        title: "Block syntax selector",
+        keywords: "text bash python presentation header control",
+    },
+    SettingsSearchEntry {
         section: SettingsSection::ShellIntegration,
         title: "Enable semantic blocks",
         keywords: "osc shell hooks command boundaries",
@@ -7028,6 +7033,17 @@ impl WorkspaceView {
                         this.config.terminal.cursor_blink = !this.config.terminal.cursor_blink;
                         this.save_config(window, cx);
                     }),
+                ))
+                .child(toggle_row(
+                    "Block syntax selector",
+                    "Show the optional text/Bash/Python presentation selector in block headers. Disabled keeps the virtualized hot path compact.",
+                    self.config.blocks.show_syntax_selector,
+                    "terminal-block-syntax-selector-toggle",
+                    cx.listener(|this, _, window, cx| {
+                        this.config.blocks.show_syntax_selector =
+                            !this.config.blocks.show_syntax_selector;
+                        this.save_config(window, cx);
+                    }),
                 )),
             SettingsSection::ShellIntegration => {
                 let integration_pending = self.pending_integration_plan.is_some();
@@ -8282,15 +8298,6 @@ impl Render for WorkspaceView {
                 .context
                 .update_active_context(tab.pane.read(cx).context_snapshot());
         }
-        let overlay_inset = if self.side_panel_open && self.screen == WorkspaceScreen::Terminal {
-            320.0
-        } else {
-            0.0
-        };
-        for tab in &self.tabs {
-            tab.pane
-                .update(cx, |pane, _| pane.set_overlay_right_inset(overlay_inset));
-        }
         let active_pane = self.tabs.get(self.active_tab).map(|tab| tab.pane.clone());
         let ssh_connection_overlay = self.render_ssh_connection_overlay(cx).into_any_element();
         div()
@@ -8337,6 +8344,7 @@ impl Render for WorkspaceView {
             .when(self.screen == WorkspaceScreen::Terminal, |this| {
                 this.child(
                     div()
+                        .relative()
                         .flex()
                         .flex_1()
                         .w_full()
@@ -8359,7 +8367,18 @@ impl Render for WorkspaceView {
                             )
                         })
                         .when(self.side_panel_open, |this| {
-                            this.child(self.render_side_panel(cx))
+                            // The panel overlays the terminal instead of participating in flex
+                            // sizing, so PTY columns and virtual block wrapping stay stable.
+                            this.child(
+                                div()
+                                    .absolute()
+                                    .top(px(0.0))
+                                    .right(px(0.0))
+                                    .bottom(px(0.0))
+                                    .w(px(320.0))
+                                    .occlude()
+                                    .child(self.render_side_panel(cx)),
+                            )
                         }),
                 )
             })

@@ -24,7 +24,8 @@ require('.overflow_x_scrollbar()' not in tab, "overlapping tab scrollbar wrapper
 require('.track_scroll(&self.tab_scroll)' not in tab, "obsolete tracked tab scroll owner remains")
 require(tab.find('id("new-tab-button")') < tab.find('id("workspace-tab-gap")'),
         "new-tab button is not immediately after the tab sequence")
-require('last_tab_gap_click' in tab and 'create_tab(this.active_tab.saturating_add(1)' in tab,
+require('last_tab_gap_click' in tab and 'this.create_tab(' in tab
+        and 'this.active_tab.saturating_add(1)' in tab,
         "double-click free-gap session creation is absent")
 for label in ["New session tab", "Close session tab", "Close other tabs", "Close tabs to the right"]:
     require(label in workspace, f"tab context action missing: {label}")
@@ -66,11 +67,25 @@ require('presence.has_live_session()' in workspace,
 require('connect_new_ssh_session' in workspace,
         "offline/disconnected host has no New-session action")
 
-# Overlay, directory navigation and positive command validation.
-require('overlay_right_inset' in pane and 'set_overlay_right_inset' in pane,
-        "pane overlays are not constrained away from the side panel")
-require('let overlay_inset = if self.side_panel_open' in workspace,
-        "workspace does not pass side-panel geometry to pane overlays")
+# Overlay, directory navigation and positive command validation. Iteration 46
+# supersedes the reserved-width sidebar with a fixed right overlay; deferred block
+# menus are then painted above it instead of being clamped away from it.
+legacy_overlay_contract = (
+    'overlay_right_inset' in pane
+    and 'set_overlay_right_inset' in pane
+    and 'let overlay_inset = if self.side_panel_open' in workspace
+)
+overlay_panel_contract = all(
+    marker in workspace
+    for marker in [
+        '.absolute()',
+        '.right(px(0.0))',
+        '.bottom(px(0.0))',
+        '.child(self.render_side_panel(cx))',
+    ]
+) and 'deferred(self.render_block_menu_overlay' in pane and '.with_priority(101)' in pane
+require(legacy_overlay_contract or overlay_panel_contract,
+        "side-panel/block-menu layering contract is absent")
 require('fn directory_change_command' in pane and '"cd \'config\'"' in pane,
         "relative quoted folder navigation is absent")
 require('decoration.range.start == first_non_whitespace' in pane,

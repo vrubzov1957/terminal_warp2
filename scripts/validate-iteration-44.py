@@ -37,30 +37,47 @@ require("IntegrationTrust::ThirdPartyOsc133" in projection,
 require("WaitingForPrompt => \"Waiting for prompt\"" in pane,
         "bootstrap phase label/test mismatch remains")
 
-# The critical large-output fix: retain the full bounded transcript, but materialize
-# only a small tail for live UI snapshots.
+# The critical large-output fix: retain the bounded transcript without rebuilding its
+# complete styled history for every publication. Iteration 45 supersedes the 256-line
+# live tail with ordered incremental slices, while retaining the iteration-44 fallback.
 for token in ["styled_tail_lines", "styled_lines_from", "line_count"]:
     require(token in transcript, f"bounded transcript materialization missing: {token}")
-require("flush_snapshot_output(MAX_SNAPSHOT_LINES_PER_BLOCK)" in projection,
+incremental_projection = (
+    "snapshot_output_cursor" in projection
+    and "flush_snapshot_output_from" in projection
+    and "styled_lines_from_absolute" in transcript
+    and "flume::unbounded()" in session
+)
+legacy_tail_projection = (
+    "flush_snapshot_output(MAX_SNAPSHOT_LINES_PER_BLOCK)" in projection
+    and "MAX_SNAPSHOT_OUTPUT_LINES: usize = 8_000" in projection
+    and "MAX_SNAPSHOT_LINES_PER_BLOCK: usize = 256" in projection
+)
+require(incremental_projection or legacy_tail_projection,
         "live projection snapshots still materialize complete transcripts")
 require("active_transcript.line_count()" in projection,
         "snapshot cadence no longer observes the real retained output size")
-require("MAX_SNAPSHOT_OUTPUT_LINES: usize = 8_000" in projection,
-        "snapshot-wide output cap is stale")
-require("MAX_SNAPSHOT_LINES_PER_BLOCK: usize = 256" in projection,
-        "per-block live snapshot cap is stale")
 for token in ["Duration::from_millis(50)", "Duration::from_millis(125)", "Duration::from_millis(250)"]:
     require(token in session, f"large-output publication cadence missing: {token}")
 require("raw: vec![0_u8; READ_CHUNK]" in semantic,
         "IP semantic reader still allocates a fresh 32 KiB input buffer per read")
 
-# Rendering is bounded, uses terminal-column hard wrapping, and Search Review rows
-# reserve real width instead of collapsing to one-character columns.
-for token in ["effective_materialized_block_limit", "effective_materialized_line_limit",
-              "terminal_hard_wrap_ranges", "styled_line_slice"]:
+# Rendering uses terminal-column hard wrapping. Iteration 45 replaces the bounded
+# materialized tail with a GPUI variable-height list while preserving a diagnostic legacy path.
+for token in ["terminal_hard_wrap_ranges", "styled_line_slice"]:
     require(token in pane, f"render-bound/wrapping primitive missing: {token}")
-require("configured.min(adaptive)" in pane and "self.composer_focused" in pane,
-        "materialized rows are not reduced while the editor is active")
+virtual_timeline = all(token in pane for token in [
+    "TimelineVirtualModel", "ListState", "render_timeline_virtual_item",
+    "NEXUS_LEGACY_TIMELINE",
+])
+legacy_materialization = (
+    "effective_materialized_block_limit" in pane
+    and "effective_materialized_line_limit" in pane
+    and "configured.min(adaptive)" in pane
+    and "self.composer_focused" in pane
+)
+require(virtual_timeline or legacy_materialization,
+        "timeline output is neither virtualized nor bounded")
 require("wrappable_text_chunks" not in pane and "extend_wrap_breaks" not in pane,
         "obsolete word/flex wrapping remains")
 require("workspace-search-preview-hunk" in pane and ".w_full()" in pane and ".min_w_0()" in pane,

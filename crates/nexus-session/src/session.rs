@@ -26,6 +26,104 @@ const SNAPSHOT_PUBLISH_MEDIUM: Duration = Duration::from_millis(50);
 const SNAPSHOT_PUBLISH_LARGE: Duration = Duration::from_millis(125);
 const SNAPSHOT_PUBLISH_HUGE: Duration = Duration::from_millis(250);
 
+#[derive(Debug)]
+struct ProjectionPerformanceMetrics {
+    interval_started: Instant,
+    input_chunks: u64,
+    input_bytes: u64,
+    advance_total: Duration,
+    advance_max: Duration,
+    snapshot_samples: u64,
+    snapshot_total: Duration,
+    snapshot_max: Duration,
+}
+
+impl Default for ProjectionPerformanceMetrics {
+    fn default() -> Self {
+        Self {
+            interval_started: Instant::now(),
+            input_chunks: 0,
+            input_bytes: 0,
+            advance_total: Duration::ZERO,
+            advance_max: Duration::ZERO,
+            snapshot_samples: 0,
+            snapshot_total: Duration::ZERO,
+            snapshot_max: Duration::ZERO,
+        }
+    }
+}
+
+impl ProjectionPerformanceMetrics {
+    fn record_advance(&mut self, bytes: usize, elapsed: Duration) {
+        self.input_chunks = self.input_chunks.saturating_add(1);
+        self.input_bytes = self
+            .input_bytes
+            .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
+        self.advance_total = self.advance_total.saturating_add(elapsed);
+        self.advance_max = self.advance_max.max(elapsed);
+    }
+
+    fn record_snapshot(&mut self, elapsed: Duration) {
+        self.snapshot_samples = self.snapshot_samples.saturating_add(1);
+        self.snapshot_total = self.snapshot_total.saturating_add(elapsed);
+        self.snapshot_max = self.snapshot_max.max(elapsed);
+    }
+
+    fn report_if_due(&mut self, engine: &ProjectionEngine) {
+        let interval = self.interval_started.elapsed();
+        if interval < Duration::from_secs(5) {
+            return;
+        }
+        let advance_average_ms = duration_average_ms(self.advance_total, self.input_chunks);
+        let snapshot_average_ms = duration_average_ms(self.snapshot_total, self.snapshot_samples);
+        let advance_max_ms = self.advance_max.as_secs_f64() * 1_000.0;
+        let snapshot_max_ms = self.snapshot_max.as_secs_f64() * 1_000.0;
+        let live_lines = engine.live_output_lines();
+        let retained_lines = engine.retained_output_lines();
+        let slow = advance_max_ms >= 8.0 || snapshot_max_ms >= 8.0;
+        if slow || live_lines >= 1_000 {
+            tracing::info!(
+                session_id = %engine.session_id(),
+                interval_ms = interval.as_millis(),
+                input_chunks = self.input_chunks,
+                input_bytes = self.input_bytes,
+                advance_average_ms,
+                advance_max_ms,
+                snapshot_samples = self.snapshot_samples,
+                snapshot_average_ms,
+                snapshot_max_ms,
+                live_lines,
+                retained_lines,
+                "projection performance sample"
+            );
+        } else {
+            tracing::debug!(
+                session_id = %engine.session_id(),
+                interval_ms = interval.as_millis(),
+                input_chunks = self.input_chunks,
+                input_bytes = self.input_bytes,
+                advance_average_ms,
+                advance_max_ms,
+                snapshot_samples = self.snapshot_samples,
+                snapshot_average_ms,
+                snapshot_max_ms,
+                live_lines,
+                retained_lines,
+                "projection performance sample"
+            );
+        }
+        *self = Self::default();
+    }
+}
+
+fn duration_average_ms(total: Duration, samples: u64) -> f64 {
+    if samples == 0 {
+        0.0
+    } else {
+        total.as_secs_f64() * 1_000.0 / samples as f64
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum SessionEvent {
     ChildExited(Option<i32>),
@@ -369,8 +467,11 @@ impl SessionManager {
         let (projection_tx, projection_rx) = flume::bounded(BYTE_QUEUE_CAPACITY);
         let (writer_tx, writer_rx) = flume::bounded::<Vec<u8>>(WRITE_QUEUE_CAPACITY);
         let (core_tx, core_rx) = flume::bounded(CORE_QUEUE_CAPACITY);
-        let (snapshot_tx, snapshot_rx) = flume::bounded(1);
-        let snapshot_drain = snapshot_rx.clone();
+        // Projection snapshots carry ordered output deltas while a command is running.
+        // They must not use latest-wins coalescing: dropping an intermediate delta would
+        // create a permanent hole in the virtual timeline. Publication cadence remains
+        // bounded by the projection worker, and transcript payloads are incremental/Arc-backed.
+        let (snapshot_tx, snapshot_rx) = flume::unbounded();
         let (event_tx, event_rx) = flume::bounded(EVENT_QUEUE_CAPACITY);
         let (resize_tx, resize_rx) = flume::bounded::<PtySize>(2);
         let resize_drain = resize_rx.clone();
@@ -395,7 +496,6 @@ impl SessionManager {
             projection_rx,
             core_rx,
             snapshot_tx,
-            snapshot_drain,
             writer_tx.clone(),
             event_tx.clone(),
         );
@@ -557,7 +657,6 @@ fn spawn_projection_worker(
     bytes_rx: flume::Receiver<Vec<u8>>,
     core_rx: flume::Receiver<CoreCommand>,
     snapshot_tx: flume::Sender<ProjectionSnapshot>,
-    snapshot_drain: flume::Receiver<ProjectionSnapshot>,
     writer_tx: flume::Sender<Vec<u8>>,
     event_tx: flume::Sender<SessionEvent>,
 ) {
@@ -574,12 +673,17 @@ fn spawn_projection_worker(
                     allow_file_links,
                 );
                 engine.set_pane_kind(pane_kind);
+                let mut performance_metrics = ProjectionPerformanceMetrics::default();
                 let tick_rx = spawn_snapshot_tick();
                 let started_at = Instant::now();
                 let mut integration_timed_out = false;
                 let mut snapshot_dirty = false;
                 let mut pending_unconfirmed: Option<(BlockId, Instant)> = None;
-                publish_latest(&snapshot_tx, &snapshot_drain, engine.snapshot());
+                publish_engine_snapshot(
+                    &snapshot_tx,
+                    &mut engine,
+                    &mut performance_metrics,
+                );
                 let mut last_snapshot_publish = Instant::now();
 
                 loop {
@@ -591,13 +695,21 @@ fn spawn_projection_worker(
 
                     match message {
                         WorkerMessage::Bytes(Ok(bytes)) => {
+                            let advance_started = Instant::now();
                             engine.advance(&bytes);
+                            performance_metrics
+                                .record_advance(bytes.len(), advance_started.elapsed());
+                            performance_metrics.report_if_due(&engine);
                             for reply in engine.take_replies() {
                                 let _ = writer_tx.try_send(reply);
                             }
                             snapshot_dirty = true;
                             if engine.take_critical_dirty() {
-                                publish_latest(&snapshot_tx, &snapshot_drain, engine.snapshot());
+                                publish_engine_snapshot(
+                                    &snapshot_tx,
+                                    &mut engine,
+                                    &mut performance_metrics,
+                                );
                                 last_snapshot_publish = Instant::now();
                                 snapshot_dirty = false;
                             }
@@ -624,15 +736,19 @@ fn spawn_projection_worker(
                                 snapshot_dirty |= changed;
                             }
                             if snapshot_dirty {
-                                let retained_lines = engine.retained_output_lines();
-                                let publish_interval = match retained_lines {
+                                let live_lines = engine.live_output_lines();
+                                let publish_interval = match live_lines {
                                     0..=200 => SNAPSHOT_PUBLISH_NORMAL,
                                     201..=500 => SNAPSHOT_PUBLISH_MEDIUM,
                                     501..=5_000 => SNAPSHOT_PUBLISH_LARGE,
                                     _ => SNAPSHOT_PUBLISH_HUGE,
                                 };
                                 if last_snapshot_publish.elapsed() >= publish_interval {
-                                    publish_latest(&snapshot_tx, &snapshot_drain, engine.snapshot());
+                                    publish_engine_snapshot(
+                                        &snapshot_tx,
+                                        &mut engine,
+                                        &mut performance_metrics,
+                                    );
                                     last_snapshot_publish = Instant::now();
                                     snapshot_dirty = false;
                                 }
@@ -645,7 +761,7 @@ fn spawn_projection_worker(
                         })) => {
                             let block_id = engine.submit_command(&command);
                             pending_unconfirmed = Some((block_id, Instant::now()));
-                            let bracketed_paste = engine.snapshot().modes.bracketed_paste;
+                            let bracketed_paste = engine.bracketed_paste_enabled();
                             match writer_tx
                                 .try_send(encode_command(
                                     command.text(),
@@ -682,7 +798,11 @@ fn spawn_projection_worker(
                                 }
                             }
                             tracing::debug!(%block_id, "queued command for PTY");
-                            publish_latest(&snapshot_tx, &snapshot_drain, engine.snapshot());
+                            publish_engine_snapshot(
+                                &snapshot_tx,
+                                &mut engine,
+                                &mut performance_metrics,
+                            );
                             snapshot_dirty = false;
                         }
                         WorkerMessage::Command(Ok(CoreCommand::EmptyPrompt { source })) => {
@@ -694,51 +814,83 @@ fn spawn_projection_worker(
                                         .to_owned(),
                                 ));
                             }
-                            publish_latest(&snapshot_tx, &snapshot_drain, engine.snapshot());
+                            publish_engine_snapshot(
+                                &snapshot_tx,
+                                &mut engine,
+                                &mut performance_metrics,
+                            );
                             snapshot_dirty = false;
                         }
                         WorkerMessage::Command(Ok(CoreCommand::Submit { command, ack })) => {
                             let block_id = engine.submit_command(&command);
                             pending_unconfirmed = Some((block_id, Instant::now()));
-                            let bracketed_paste = engine.snapshot().modes.bracketed_paste;
+                            let bracketed_paste = engine.bracketed_paste_enabled();
                             let _ = ack.send(SubmitAcknowledgement {
                                 block_id,
                                 bracketed_paste,
                             });
-                            publish_latest(&snapshot_tx, &snapshot_drain, engine.snapshot());
+                            publish_engine_snapshot(
+                                &snapshot_tx,
+                                &mut engine,
+                                &mut performance_metrics,
+                            );
                             snapshot_dirty = false;
                         }
                         WorkerMessage::Command(Ok(CoreCommand::InterruptRequested)) => {
                             pending_unconfirmed = None;
                             engine.note_interrupt_requested();
-                            publish_latest(&snapshot_tx, &snapshot_drain, engine.snapshot());
+                            publish_engine_snapshot(
+                                &snapshot_tx,
+                                &mut engine,
+                                &mut performance_metrics,
+                            );
                             snapshot_dirty = false;
                         }
                         WorkerMessage::Command(Ok(CoreCommand::ClearVisualHistory)) => {
                             engine.clear_visual_history();
-                            publish_latest(&snapshot_tx, &snapshot_drain, engine.snapshot());
+                            publish_engine_snapshot(
+                                &snapshot_tx,
+                                &mut engine,
+                                &mut performance_metrics,
+                            );
                             snapshot_dirty = false;
                         }
                         WorkerMessage::Command(Ok(CoreCommand::RemoveBlock(block_id))) => {
                             engine.remove_block(block_id);
-                            publish_latest(&snapshot_tx, &snapshot_drain, engine.snapshot());
+                            publish_engine_snapshot(
+                                &snapshot_tx,
+                                &mut engine,
+                                &mut performance_metrics,
+                            );
                             snapshot_dirty = false;
                         }
                         WorkerMessage::Command(Ok(CoreCommand::AcknowledgeClipboard(
                             request_id,
                         ))) => {
                             engine.acknowledge_clipboard_request(request_id);
-                            publish_latest(&snapshot_tx, &snapshot_drain, engine.snapshot());
+                            publish_engine_snapshot(
+                                &snapshot_tx,
+                                &mut engine,
+                                &mut performance_metrics,
+                            );
                             snapshot_dirty = false;
                         }
                         WorkerMessage::Command(Ok(CoreCommand::ChildExited(code))) => {
                             pending_unconfirmed = None;
                             engine.child_exited(code);
-                            publish_latest(&snapshot_tx, &snapshot_drain, engine.snapshot());
+                            publish_engine_snapshot(
+                                &snapshot_tx,
+                                &mut engine,
+                                &mut performance_metrics,
+                            );
                             snapshot_dirty = false;
                         }
                         WorkerMessage::Command(Ok(CoreCommand::PublishSnapshot)) => {
-                            publish_latest(&snapshot_tx, &snapshot_drain, engine.snapshot());
+                            publish_engine_snapshot(
+                                &snapshot_tx,
+                                &mut engine,
+                                &mut performance_metrics,
+                            );
                             snapshot_dirty = false;
                         }
                         WorkerMessage::Command(Ok(CoreCommand::Shutdown) | Err(_)) => break,
@@ -804,18 +956,22 @@ fn spawn_wait_worker(
         .expect("spawn child wait thread");
 }
 
-fn publish_latest(
+fn publish_engine_snapshot(
     sender: &flume::Sender<ProjectionSnapshot>,
-    drain: &flume::Receiver<ProjectionSnapshot>,
-    snapshot: ProjectionSnapshot,
+    engine: &mut ProjectionEngine,
+    performance_metrics: &mut ProjectionPerformanceMetrics,
 ) {
-    match sender.try_send(snapshot) {
-        Ok(()) | Err(flume::TrySendError::Disconnected(_)) => {}
-        Err(flume::TrySendError::Full(snapshot)) => {
-            let _ = drain.try_recv();
-            let _ = sender.try_send(snapshot);
-        }
-    }
+    let snapshot_started = Instant::now();
+    let snapshot = engine.snapshot();
+    performance_metrics.record_snapshot(snapshot_started.elapsed());
+    publish_snapshot(sender, snapshot);
+    performance_metrics.report_if_due(engine);
+}
+
+fn publish_snapshot(sender: &flume::Sender<ProjectionSnapshot>, snapshot: ProjectionSnapshot) {
+    // The channel is unbounded and publication is cadence-limited. Preserve ordering so
+    // incremental running-output slices can be merged losslessly by the GPUI timeline.
+    let _ = sender.send(snapshot);
 }
 
 fn prepare_command(command: &str, source: CommandSource) -> io::Result<PreparedCommand> {

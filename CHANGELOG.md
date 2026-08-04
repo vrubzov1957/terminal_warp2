@@ -1,3 +1,21 @@
+## 0.3.46 — 2026-08-04
+
+- Repaired the GPUI 0.2.2 virtual-header compiler failure by giving the clickable focus surface a stable stateful ID, and restricted the test-only IPv4 segment adapter to test builds to remove the production dead-code warning.
+- Reworked virtual block chrome into one aligned borderless command/output surface and removed the empty outlined footer strip; focus, selection and failure states now use restrained surface tints.
+- Removed the inline collapse chevron that could reorder a command relative to its output; collapse/expand remains in the block context menu.
+- Added a persisted Settings → Terminal switch for the per-block text/Bash/Python selector, disabled by default; the disabled virtual path does not clone syntax state or construct selector listeners.
+- Converted the 320 px right panel from flex-reserved geometry to a fixed right overlay, preserving block/PTY width and keeping the panel on the right when no session is open.
+- Deferred block context-menu layers with explicit priorities so menus can paint above the right panel, while retaining the iteration-45 virtualized high-throughput render path unchanged.
+
+## 0.3.45 — 2026-08-03
+
+- Replaced the capped materialized block tail with a GPUI variable-height timeline list, so normal rendering creates elements only for viewport rows while retaining all output allowed by the configured transcript budget.
+- Added lossless ordered running-output deltas with absolute dirty ranges for appended rows, carriage-return/cursor-up rewrites and screen erases; completed transcripts are materialized once and shared through `Arc` across later snapshots.
+- Removed latest-wins snapshot dropping for incremental output while preserving adaptive 16–250 ms publication cadence and bounded transcript retention.
+- Derived native/block PTY rows, columns and pixel dimensions from the measured timeline viewport and shaped monospace cell advance, including a post-layout window-resize observer for idle panes, while leaving classic/alternate-screen geometry exclusively to `TerminalView`.
+- Unified semantic ANSI base colors with the terminal-grid palette and added five-second projection plus pane telemetry for parser/snapshot/render/model timing, retained rows, virtual item count and PTY geometry.
+- Retained the previous materialized timeline only behind `NEXUS_LEGACY_TIMELINE` for controlled performance A/B diagnosis.
+
 ## 0.3.44 — 2026-08-03
 
 - Fixed the iteration-43 compiler/test regressions reported by the target macOS build: restored the `CommandSource` import, initialized block syntax state, made terminal dimensions copyable/comparable, routed notification-copy feedback through the notification feed, and aligned bootstrap/OSC tests with the implemented trust model.

@@ -6,11 +6,12 @@ use crate::{
 };
 use alacritty_terminal::term::TermMode;
 use gpui::{
-    AnyElement, ClipboardItem, Context, Edges, Entity, EntityInputHandler, ExternalPaths,
-    FocusHandle, FontWeight, IntoElement, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle, ScrollWheelEvent,
-    SharedString, Task, TextRun, Timer, UniformListScrollHandle, Window, div, font, point,
-    prelude::*, px, uniform_list,
+    AnyElement, App, ClipboardItem, Context, Edges, Entity, EntityInputHandler, ExternalPaths,
+    FocusHandle, FontWeight, IntoElement, KeyDownEvent, Keystroke, ListAlignment, ListOffset,
+    ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render,
+    ScrollHandle, ScrollWheelEvent, SharedString, Subscription, Task, TextRun, Timer,
+    UniformListScrollHandle, Window, deferred, div, font, list, point, prelude::*, px,
+    uniform_list,
 };
 use gpui_component::scroll::{ScrollableElement, ScrollbarHandle};
 use gpui_component::spinner::Spinner;
@@ -69,10 +70,12 @@ use nexus_workspace_search::{
     WorkspaceSearchMode, WorkspaceSearchRequest,
 };
 use std::{
-    collections::{HashMap, HashSet, hash_map::DefaultHasher},
+    cell::RefCell,
+    collections::{HashMap, HashSet, VecDeque, hash_map::DefaultHasher},
     fs,
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -234,6 +237,412 @@ impl BlockSyntaxMode {
             Self::Bash => Self::Python,
             Self::Python => Self::Text,
         }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum TimelineOutputStorage {
+    Shared(Arc<Vec<StyledLine>>),
+    Live(Arc<VecDeque<StyledLine>>),
+}
+
+impl TimelineOutputStorage {
+    fn len(&self) -> usize {
+        match self {
+            Self::Shared(lines) => lines.len(),
+            Self::Live(lines) => lines.len(),
+        }
+    }
+
+    fn get(&self, index: usize) -> Option<&StyledLine> {
+        match self {
+            Self::Shared(lines) => lines.get(index),
+            Self::Live(lines) => lines.get(index),
+        }
+    }
+
+    fn to_arc(&self) -> Arc<Vec<StyledLine>> {
+        match self {
+            Self::Shared(lines) => Arc::clone(lines),
+            Self::Live(lines) => Arc::new(lines.iter().cloned().collect()),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct TimelineVirtualBlock {
+    record: Arc<BlockRecord>,
+    output: TimelineOutputStorage,
+    output_start_line: usize,
+    output_total_lines: usize,
+    item_start: usize,
+    collapsed: bool,
+    presentation_signature: u64,
+    live_gap_before: usize,
+}
+
+impl TimelineVirtualBlock {
+    fn visible_output_len(&self) -> usize {
+        if self.collapsed { 0 } else { self.output.len() }
+    }
+
+    fn item_count(&self) -> usize {
+        self.visible_output_len().saturating_add(2)
+    }
+
+    fn footer_index(&self) -> usize {
+        self.item_start
+            .saturating_add(1)
+            .saturating_add(self.visible_output_len())
+    }
+}
+
+#[derive(Clone, Debug)]
+enum TimelineVirtualItem {
+    Restored(RestoredSessionContext),
+    StartupHeader(String),
+    StartupLine {
+        index: usize,
+        line: StyledLine,
+    },
+    BlockHeader(TimelineVirtualBlock),
+    BlockOutput {
+        block: TimelineVirtualBlock,
+        line_offset: usize,
+        absolute_line: usize,
+        line: StyledLine,
+    },
+    BlockFooter(TimelineVirtualBlock),
+}
+
+#[derive(Clone, Debug, Default)]
+struct TimelineVirtualModel {
+    restored_context: Option<RestoredSessionContext>,
+    startup_title: String,
+    startup_lines: Arc<Vec<StyledLine>>,
+    blocks: Vec<TimelineVirtualBlock>,
+    item_count: usize,
+    source_generation: u64,
+    structure_signature: u64,
+    typography_signature: u64,
+}
+
+impl TimelineVirtualModel {
+    fn prefix_item_count(&self) -> usize {
+        usize::from(self.restored_context.is_some())
+            .saturating_add(usize::from(!self.startup_lines.is_empty()))
+            .saturating_add(self.startup_lines.len())
+    }
+
+    fn recalculate_item_starts(&mut self) {
+        let mut item_start = self.prefix_item_count();
+        for block in &mut self.blocks {
+            block.item_start = item_start;
+            item_start = item_start.saturating_add(block.item_count());
+        }
+        self.item_count = item_start;
+    }
+
+    fn item(&self, index: usize) -> Option<TimelineVirtualItem> {
+        let mut prefix_index = 0usize;
+        if let Some(restored) = self.restored_context.as_ref() {
+            if index == prefix_index {
+                return Some(TimelineVirtualItem::Restored(restored.clone()));
+            }
+            prefix_index = prefix_index.saturating_add(1);
+        }
+        if !self.startup_lines.is_empty() {
+            if index == prefix_index {
+                return Some(TimelineVirtualItem::StartupHeader(
+                    self.startup_title.clone(),
+                ));
+            }
+            prefix_index = prefix_index.saturating_add(1);
+            let startup_end = prefix_index.saturating_add(self.startup_lines.len());
+            if index < startup_end {
+                let line_index = index.saturating_sub(prefix_index);
+                return self.startup_lines.get(line_index).cloned().map(|line| {
+                    TimelineVirtualItem::StartupLine {
+                        index: line_index,
+                        line,
+                    }
+                });
+            }
+        }
+
+        let block_index = self
+            .blocks
+            .partition_point(|block| block.item_start <= index)
+            .checked_sub(1)?;
+        let block = self.blocks.get(block_index)?;
+        let local_index = index.checked_sub(block.item_start)?;
+        if local_index == 0 {
+            return Some(TimelineVirtualItem::BlockHeader(block.clone()));
+        }
+        let output_len = block.visible_output_len();
+        if local_index <= output_len {
+            let line_offset = local_index.saturating_sub(1);
+            let line = block.output.get(line_offset)?.clone();
+            return Some(TimelineVirtualItem::BlockOutput {
+                block: block.clone(),
+                line_offset,
+                absolute_line: block.output_start_line.saturating_add(line_offset),
+                line,
+            });
+        }
+        (local_index == output_len.saturating_add(1))
+            .then(|| TimelineVirtualItem::BlockFooter(block.clone()))
+    }
+
+    fn transcript_blocks(&self) -> Vec<BlockRecord> {
+        self.blocks
+            .iter()
+            .map(|block| {
+                let mut record = block.record.as_ref().clone();
+                record.output = block.output.to_arc();
+                record.output_start_line = block.output_start_line;
+                record.output_total_lines = block.output_total_lines;
+                record
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct TimelineOutputMerge {
+    changed_from: Option<usize>,
+    old_len: usize,
+    new_len: usize,
+}
+
+fn merge_timeline_output(
+    cached: &mut TimelineVirtualBlock,
+    snapshot: &BlockRecord,
+    max_live_lines: usize,
+) -> TimelineOutputMerge {
+    let old_len = cached.output.len();
+    if !snapshot.is_running() {
+        let unchanged = matches!(&cached.output, TimelineOutputStorage::Shared(lines)
+            if Arc::ptr_eq(lines, &snapshot.output))
+            && cached.output_start_line == snapshot.output_start_line
+            && old_len == snapshot.output.len();
+        if unchanged {
+            cached.live_gap_before = 0;
+            return TimelineOutputMerge {
+                changed_from: None,
+                old_len,
+                new_len: old_len,
+            };
+        }
+        cached.output = TimelineOutputStorage::Shared(Arc::clone(&snapshot.output));
+        cached.output_start_line = snapshot.output_start_line;
+        cached.live_gap_before = 0;
+        return TimelineOutputMerge {
+            changed_from: Some(0),
+            old_len,
+            new_len: snapshot.output.len(),
+        };
+    }
+
+    let incoming_start = snapshot.output_start_line;
+    let incoming_len = snapshot.output.len();
+    let incoming_end = incoming_start.saturating_add(incoming_len);
+    let mut changed_from = None;
+
+    match &mut cached.output {
+        TimelineOutputStorage::Shared(_) => {
+            cached.output =
+                TimelineOutputStorage::Live(Arc::new(snapshot.output.iter().cloned().collect()));
+            cached.output_start_line = incoming_start;
+            cached.live_gap_before = incoming_start;
+            changed_from = Some(0);
+        }
+        TimelineOutputStorage::Live(lines) => {
+            let lines = Arc::make_mut(lines);
+            let cached_start = cached.output_start_line;
+            let cached_end = cached_start.saturating_add(lines.len());
+            if incoming_len == 0 {
+                // Lifecycle-only snapshots must not erase already accumulated live output.
+            } else if incoming_start > cached_end || incoming_end < cached_start {
+                lines.clear();
+                lines.extend(snapshot.output.iter().cloned());
+                cached.output_start_line = incoming_start;
+                cached.live_gap_before = incoming_start;
+                changed_from = Some(0);
+            } else if incoming_start < cached_start {
+                lines.clear();
+                lines.extend(snapshot.output.iter().cloned());
+                cached.output_start_line = incoming_start;
+                cached.live_gap_before = incoming_start;
+                changed_from = Some(0);
+            } else {
+                let cached_offset = incoming_start.saturating_sub(cached_start);
+                let overlap = incoming_len.min(lines.len().saturating_sub(cached_offset));
+                for incoming_index in 0..overlap {
+                    let cached_index = cached_offset.saturating_add(incoming_index);
+                    if lines.get(cached_index) != snapshot.output.get(incoming_index) {
+                        if let Some(line) = snapshot.output.get(incoming_index) {
+                            lines[cached_index] = line.clone();
+                            changed_from = Some(
+                                changed_from.map_or(cached_index, |value| value.min(cached_index)),
+                            );
+                        }
+                    }
+                }
+                if incoming_end > cached_end {
+                    let append_from = cached_end.saturating_sub(incoming_start).min(incoming_len);
+                    let old_live_len = lines.len();
+                    lines.extend(snapshot.output.iter().skip(append_from).cloned());
+                    changed_from =
+                        Some(changed_from.map_or(old_live_len, |value| value.min(old_live_len)));
+                }
+            }
+
+            let advertised_total = snapshot.effective_output_total_lines();
+            let cached_start = cached.output_start_line;
+            let cached_end = cached_start.saturating_add(lines.len());
+            if advertised_total < cached_end {
+                let keep = advertised_total
+                    .saturating_sub(cached_start)
+                    .min(lines.len());
+                lines.truncate(keep);
+                if advertised_total <= cached_start {
+                    cached.output_start_line = incoming_start.min(advertised_total);
+                }
+                changed_from = Some(changed_from.map_or(keep, |value| value.min(keep)));
+            }
+
+            if lines.len() > max_live_lines {
+                let remove = lines.len().saturating_sub(max_live_lines);
+                for _ in 0..remove {
+                    let _ = lines.pop_front();
+                }
+                cached.output_start_line = cached.output_start_line.saturating_add(remove);
+                cached.live_gap_before = cached.output_start_line;
+                changed_from = Some(0);
+            }
+        }
+    }
+
+    TimelineOutputMerge {
+        changed_from,
+        old_len,
+        new_len: cached.output.len(),
+    }
+}
+
+#[derive(Clone, Debug)]
+struct TimelineVirtualRenderState {
+    pane: Entity<PaneView>,
+    font_family: SharedString,
+    font_size: f32,
+    line_height: f32,
+    wrap_columns: usize,
+    search_queries: HashMap<BlockId, String>,
+    active_search_block: Option<BlockId>,
+    show_syntax_selector: bool,
+    syntax_modes: HashMap<BlockId, BlockSyntaxMode>,
+    focused_block: Option<BlockId>,
+    selected_block_ids: HashSet<BlockId>,
+    selection_range: Option<std::ops::Range<usize>>,
+    transcript: Option<Arc<TimelineTranscript>>,
+    active_block: Option<BlockId>,
+    warp_running: bool,
+    hovered_output_target: Option<OutputTargetKey>,
+    pane_kind: PaneKind,
+    block_search: Entity<InputState>,
+    startup_line_count: usize,
+}
+
+#[derive(Clone, Debug)]
+struct PanePerformanceMetrics {
+    interval_started: Instant,
+    render_samples: u64,
+    render_total: Duration,
+    render_max: Duration,
+    model_sync_samples: u64,
+    model_sync_total: Duration,
+    model_sync_max: Duration,
+    last_item_count: usize,
+}
+
+impl Default for PanePerformanceMetrics {
+    fn default() -> Self {
+        Self {
+            interval_started: Instant::now(),
+            render_samples: 0,
+            render_total: Duration::ZERO,
+            render_max: Duration::ZERO,
+            model_sync_samples: 0,
+            model_sync_total: Duration::ZERO,
+            model_sync_max: Duration::ZERO,
+            last_item_count: 0,
+        }
+    }
+}
+
+impl PanePerformanceMetrics {
+    fn record_render(&mut self, elapsed: Duration) {
+        self.render_samples = self.render_samples.saturating_add(1);
+        self.render_total = self.render_total.saturating_add(elapsed);
+        self.render_max = self.render_max.max(elapsed);
+    }
+
+    fn record_model_sync(&mut self, elapsed: Duration, item_count: usize) {
+        self.model_sync_samples = self.model_sync_samples.saturating_add(1);
+        self.model_sync_total = self.model_sync_total.saturating_add(elapsed);
+        self.model_sync_max = self.model_sync_max.max(elapsed);
+        self.last_item_count = item_count;
+    }
+
+    fn report_if_due(&mut self, session_id: SessionId, dimensions: Option<TerminalDimensions>) {
+        let interval = self.interval_started.elapsed();
+        if interval < Duration::from_secs(5) {
+            return;
+        }
+        let render_average_ms = duration_average_ms(self.render_total, self.render_samples);
+        let model_average_ms = duration_average_ms(self.model_sync_total, self.model_sync_samples);
+        let render_max_ms = self.render_max.as_secs_f64() * 1_000.0;
+        let model_max_ms = self.model_sync_max.as_secs_f64() * 1_000.0;
+        let slow = render_average_ms >= 8.0 || render_max_ms >= 16.0 || model_max_ms >= 8.0;
+        if slow || self.last_item_count >= 1_000 {
+            tracing::info!(
+                %session_id,
+                interval_ms = interval.as_millis(),
+                virtual_items = self.last_item_count,
+                render_samples = self.render_samples,
+                render_average_ms,
+                render_max_ms,
+                model_sync_samples = self.model_sync_samples,
+                model_average_ms,
+                model_max_ms,
+                pty_cols = dimensions.map_or(0, |value| value.cols),
+                pty_rows = dimensions.map_or(0, |value| value.rows),
+                "pane performance sample"
+            );
+        } else {
+            tracing::debug!(
+                %session_id,
+                interval_ms = interval.as_millis(),
+                virtual_items = self.last_item_count,
+                render_samples = self.render_samples,
+                render_average_ms,
+                render_max_ms,
+                model_sync_samples = self.model_sync_samples,
+                model_average_ms,
+                model_max_ms,
+                "pane performance sample"
+            );
+        }
+        *self = Self::default();
+    }
+}
+
+fn duration_average_ms(total: Duration, samples: u64) -> f64 {
+    if samples == 0 {
+        0.0
+    } else {
+        total.as_secs_f64() * 1_000.0 / samples as f64
     }
 }
 
@@ -516,10 +925,12 @@ pub struct PaneView {
     unread_output: bool,
     focused_block: Option<BlockId>,
     timeline_scroll: ScrollHandle,
+    timeline_list: ListState,
+    timeline_virtual_model: Rc<RefCell<TimelineVirtualModel>>,
+    performance_metrics: PanePerformanceMetrics,
     pending_scroll_to_tail: bool,
     timeline_selection: Option<TimelineSelection>,
     open_block_menu: Option<BlockMenuState>,
-    overlay_right_inset: f32,
     hovered_output_target: Option<OutputTargetKey>,
     clipboard_confirmation: Option<ClipboardRequest>,
     pending_history_delete: Option<(HistoryEntryId, Instant)>,
@@ -539,6 +950,7 @@ pub struct PaneView {
     user_command_submitted: bool,
     workspace_context: Option<WorkspacePaneContext>,
     workspace_bootstrap: Option<WorkspaceBootstrapRuntime>,
+    _subscriptions: Vec<Subscription>,
     _tasks: Vec<Task<()>>,
 }
 
@@ -873,10 +1285,12 @@ impl PaneView {
             unread_output: false,
             focused_block: None,
             timeline_scroll: ScrollHandle::new(),
+            timeline_list: ListState::new(0, ListAlignment::Bottom, px(480.0)),
+            timeline_virtual_model: Rc::new(RefCell::new(TimelineVirtualModel::default())),
+            performance_metrics: PanePerformanceMetrics::default(),
             pending_scroll_to_tail: true,
             timeline_selection: None,
             open_block_menu: None,
-            overlay_right_inset: 0.0,
             hovered_output_target: None,
             clipboard_confirmation: None,
             pending_history_delete: None,
@@ -900,8 +1314,21 @@ impl PaneView {
             user_command_submitted: false,
             workspace_context,
             workspace_bootstrap,
+            _subscriptions: Vec::new(),
             _tasks: Vec::new(),
         };
+
+        let resize_subscription = cx.observe_window_bounds(window, |_this, window, cx| {
+            // The list viewport is finalized during layout, after the platform bounds event.
+            // Wait through one complete frame before reading it so an idle shell receives the
+            // same stable geometry as a busy shell without falling back to whole-window width.
+            cx.on_next_frame(window, |_this, window, cx| {
+                cx.on_next_frame(window, |this, window, _cx| {
+                    this.sync_pty_dimensions(window);
+                });
+            });
+        });
+        view._subscriptions.push(resize_subscription);
 
         if !archived_draft.is_empty() {
             composer.update(cx, |input, cx| {
@@ -1208,30 +1635,58 @@ impl PaneView {
         );
     }
 
-    fn sync_pty_dimensions(&mut self, window: &Window) {
+    fn sync_pty_dimensions(&mut self, window: &mut Window) {
+        let mode = self.effective_mode();
+        if matches!(
+            mode,
+            InteractionMode::ClassicTerminalFallback | InteractionMode::AlternateScreenCapture
+        ) || inline_capture_visible_for(
+            mode,
+            self.inline_capture_expanded,
+            &self.snapshot.pane_kind,
+        ) {
+            // TerminalView owns the geometry for real grid/capture surfaces. Sending a second,
+            // independently estimated resize from the block view causes resize oscillation.
+            return;
+        }
         let Some(resize) = self.pty_resize.as_ref() else {
             return;
         };
-        let viewport = window.viewport_size();
-        let horizontal_chrome = px(self.overlay_right_inset + 28.0);
-        let vertical_chrome = px(
-            if matches!(self.effective_mode(), InteractionMode::NativePrompt) {
-                146.0
-            } else {
-                58.0
-            },
-        );
-        let usable_width = if viewport.width > horizontal_chrome {
-            viewport.width - horizontal_chrome
+
+        let viewport = self.timeline_list.viewport_bounds().size;
+        if viewport.width <= px(1.0) || viewport.height <= px(1.0) {
+            // Wait for GPUI to measure the actual timeline viewport. The session's startup
+            // dimensions remain in force for this first frame; using the whole window here
+            // would include title/composer/sidebar chrome and create a visible resize oscillation.
+            return;
+        }
+        let horizontal_inset = px(56.0);
+        let vertical_inset = px(8.0);
+        let usable_width = if viewport.width > horizontal_inset {
+            viewport.width - horizontal_inset
         } else {
             px(160.0)
         };
-        let usable_height = if viewport.height > vertical_chrome {
-            viewport.height - vertical_chrome
+        let usable_height = if viewport.height > vertical_inset {
+            viewport.height - vertical_inset
         } else {
             px(80.0)
         };
-        let cell_width = px((self.config.terminal.font_size * 0.61).max(5.0));
+        let measured_cell_width = single_line_text_width(
+            "M",
+            self.config
+                .terminal
+                .resolved_font_family()
+                .to_owned()
+                .into(),
+            self.config.terminal.font_size,
+            window,
+        );
+        let cell_width = if measured_cell_width > px(1.0) {
+            measured_cell_width
+        } else {
+            px((self.config.terminal.font_size * 0.60).max(5.0))
+        };
         let cell_height =
             px((self.config.terminal.font_size * self.config.terminal.line_height).max(8.0));
         let dimensions = TerminalDimensions {
@@ -1239,10 +1694,19 @@ impl PaneView {
                 as u16,
             rows: ((usable_height / cell_height).floor() as usize).clamp(4, u16::MAX as usize)
                 as u16,
-            pixel_width: 0,
-            pixel_height: 0,
+            pixel_width: ((usable_width / px(1.0)).round() as usize).clamp(1, u16::MAX as usize)
+                as u16,
+            pixel_height: ((usable_height / px(1.0)).round() as usize).clamp(1, u16::MAX as usize)
+                as u16,
         };
         if self.last_pty_dimensions != Some(dimensions) {
+            tracing::debug!(
+                cols = dimensions.cols,
+                rows = dimensions.rows,
+                pixel_width = dimensions.pixel_width,
+                pixel_height = dimensions.pixel_height,
+                "resizing PTY from measured timeline viewport"
+            );
             resize.resize(dimensions);
             self.last_pty_dimensions = Some(dimensions);
         }
@@ -1344,13 +1808,10 @@ impl PaneView {
                         let old_mode = this.effective_mode();
                         let old_foreground_input_active =
                             this.foreground_input_active_for_mode(old_mode);
-                        let was_near_tail = this.pending_scroll_to_tail
-                            || timeline_scroll_is_near_bottom(&this.timeline_scroll);
-                        let old_tail = this
-                            .snapshot
-                            .blocks
-                            .last()
-                            .map(|block| (block.id, block.output.len()));
+                        let was_near_tail = this.pending_scroll_to_tail || this.timeline_at_tail();
+                        let old_tail = this.snapshot.blocks.last().map(|block| {
+                            (block.id, block.effective_output_total_lines())
+                        });
                         let mut snapshot = snapshot;
                         if !this.restored_blocks.is_empty() || !this.mini_app_blocks.is_empty() {
                             let mut blocks = Vec::with_capacity(
@@ -1370,6 +1831,11 @@ impl PaneView {
                         let meaningful_background_activity =
                             snapshot_has_meaningful_activity(&this.snapshot, &snapshot);
                         this.snapshot = snapshot;
+                        // Running-output snapshots are ordered deltas. Merge each one into the
+                        // persistent virtual model here, before GPUI is allowed to coalesce paint
+                        // notifications; otherwise an intermediate delta could be overwritten by
+                        // the next snapshot before render_timeline observes it.
+                        this.sync_timeline_virtual_model();
                         if this.first_snapshot_received_at.is_none() {
                             this.first_snapshot_received_at = Some(Instant::now());
                             tracing::info!(
@@ -1412,11 +1878,9 @@ impl PaneView {
                             // Add syntax highlighting only after the trusted prompt is ready.
                             this.enhance_composer(window, cx);
                         }
-                        let new_tail = this
-                            .snapshot
-                            .blocks
-                            .last()
-                            .map(|block| (block.id, block.output.len()));
+                        let new_tail = this.snapshot.blocks.last().map(|block| {
+                            (block.id, block.effective_output_total_lines())
+                        });
                         if this.pending_scroll_to_tail || (was_near_tail && old_tail != new_tail) {
                             // The concrete final-child request is issued from render_timeline,
                             // after the materialized child list for this snapshot is known.
@@ -1815,6 +2279,34 @@ impl PaneView {
         max_output_bytes: usize,
     ) -> ProjectionSnapshot {
         let mut snapshot = self.snapshot.clone();
+        if snapshot.active_block.is_some() {
+            let model = self.timeline_virtual_model.borrow();
+            let accumulated = model
+                .blocks
+                .iter()
+                .map(|block| {
+                    (
+                        block.record.id,
+                        (
+                            block.output.to_arc(),
+                            block.output_start_line,
+                            block.output_total_lines,
+                        ),
+                    )
+                })
+                .collect::<HashMap<_, _>>();
+            drop(model);
+            for block in &mut snapshot.blocks {
+                if let Some((output, output_start_line, output_total_lines)) =
+                    accumulated.get(&block.id)
+                {
+                    block.output = Arc::clone(output);
+                    block.output_start_line = *output_start_line;
+                    block.output_total_lines = *output_total_lines;
+                    block.plain_output_cache = None;
+                }
+            }
+        }
         snapshot.active_block = None;
         snapshot.status = SessionStatus::Exited;
         snapshot.interaction_mode = InteractionMode::NativePrompt;
@@ -1839,7 +2331,8 @@ impl PaneView {
             if bytes <= remaining {
                 remaining = remaining.saturating_sub(bytes);
             } else {
-                block.output.clear();
+                block.output = Arc::new(Vec::new());
+                block.output_start_line = block.output_total_lines;
                 block.plain_output_cache = None;
                 block.flags.output_truncated_before = true;
                 remaining = 0;
@@ -1899,10 +2392,6 @@ impl PaneView {
                 ..
             } => false,
         }
-    }
-
-    pub fn set_overlay_right_inset(&mut self, inset: f32) {
-        self.overlay_right_inset = inset.max(0.0);
     }
 
     #[must_use]
@@ -2339,7 +2828,6 @@ impl PaneView {
     fn collapse_inline_capture(&mut self, cx: &mut Context<Self>) {
         self.inline_capture_expanded = false;
         self.pending_scroll_to_tail = true;
-        self.timeline_scroll.scroll_to_bottom();
         cx.notify();
     }
 
@@ -2485,7 +2973,6 @@ impl PaneView {
                     self.timeline_selection = None;
                     self.inline_capture_expanded = false;
                     self.pending_scroll_to_tail = true;
-                    self.timeline_scroll.scroll_to_bottom();
                     self.status_message = None;
                 }
                 Err(error) => self.status_message = Some(error.to_string()),
@@ -4043,17 +4530,21 @@ impl PaneView {
                 result.package_name
             ));
         }
-        block.output = lines
-            .iter()
-            .map(|line| StyledLine {
-                runs: vec![StyledRun {
-                    text: line.clone(),
-                    style: TextStyle::default(),
-                    hyperlink: None,
-                }],
-                wrapped: false,
-            })
-            .collect();
+        block.output = Arc::new(
+            lines
+                .iter()
+                .map(|line| StyledLine {
+                    runs: vec![StyledRun {
+                        text: line.clone(),
+                        style: TextStyle::default(),
+                        hyperlink: None,
+                    }],
+                    wrapped: false,
+                })
+                .collect(),
+        );
+        block.output_start_line = 0;
+        block.output_total_lines = block.output.len();
         block.plain_output_cache = Some(lines.join("\n"));
         let exit_code = if result.processes.iter().all(|process| process.success) {
             Some(0)
@@ -5370,6 +5861,11 @@ impl PaneView {
     }
 
     fn timeline_transcript(&self) -> TimelineTranscript {
+        let model = self.timeline_virtual_model.borrow();
+        if model.item_count > 0 {
+            let blocks = model.transcript_blocks();
+            return build_timeline_transcript(blocks.iter());
+        }
         build_timeline_transcript(self.selectable_timeline_blocks().into_iter())
     }
 
@@ -5525,6 +6021,101 @@ impl PaneView {
     }
 
     fn timeline_text_offset_at_position(&self, position: Point<Pixels>) -> Option<usize> {
+        if std::env::var_os("NEXUS_LEGACY_TIMELINE").is_some() {
+            return self.legacy_timeline_text_offset_at_position(position);
+        }
+
+        let model = self.timeline_virtual_model.borrow();
+        if model.item_count == 0 {
+            return None;
+        }
+        let scroll_top = self.timeline_list.logical_scroll_top();
+        let search_start = scroll_top.item_ix.saturating_sub(4);
+        let search_end = search_start.saturating_add(512).min(model.item_count);
+        let (item_index, bounds) = (search_start..search_end).find_map(|index| {
+            self.timeline_list
+                .bounds_for_item(index)
+                .filter(|bounds| bounds.contains(&position))
+                .map(|bounds| (index, bounds))
+        })?;
+        let item = model.item(item_index)?;
+        let blocks = model.transcript_blocks();
+        let transcript = build_timeline_transcript(blocks.iter());
+        let dragging = self
+            .timeline_selection
+            .is_some_and(|selection| selection.dragging);
+
+        match item {
+            TimelineVirtualItem::Restored(_)
+            | TimelineVirtualItem::StartupHeader(_)
+            | TimelineVirtualItem::StartupLine { .. } => None,
+            TimelineVirtualItem::BlockHeader(block) => {
+                let transcript_block = transcript.block(block.record.id)?;
+                let command_lines = transcript_block
+                    .lines
+                    .iter()
+                    .take(transcript_block.command_line_count)
+                    .collect::<Vec<_>>();
+                if command_lines.is_empty() {
+                    return Some(transcript_block.start);
+                }
+                let line_height = px((self.config.terminal.font_size
+                    * self.config.terminal.line_height)
+                    .max(1.0));
+                let command_top = bounds.origin.y + px(TIMELINE_BLOCK_HEADER_HEIGHT + 18.0);
+                if position.y < command_top {
+                    return dragging.then_some(command_lines[0].start);
+                }
+                let visual_index =
+                    ((position.y - command_top) / line_height).floor().max(0.0) as usize;
+                let line =
+                    command_lines.get(visual_index.min(command_lines.len().saturating_sub(1)))?;
+                let body_left = bounds.origin.x + px(TIMELINE_BLOCK_TEXT_INSET);
+                let cell_width = px((self.config.terminal.font_size * 0.60).max(1.0));
+                let raw_column = ((position.x - body_left) / cell_width).floor();
+                let column = raw_column.max(0.0) as usize;
+                Some(line.start + byte_offset_for_terminal_column(&line.text, column))
+            }
+            TimelineVirtualItem::BlockOutput {
+                block,
+                line_offset,
+                line,
+                ..
+            } => {
+                let transcript_block = transcript.block(block.record.id)?;
+                let transcript_line = transcript_block.lines.get(
+                    transcript_block
+                        .command_line_count
+                        .saturating_add(line_offset),
+                )?;
+                let ranges =
+                    terminal_hard_wrap_ranges(&line.plain_text(), self.terminal_wrap_columns());
+                let line_height = px((self.config.terminal.font_size
+                    * self.config.terminal.line_height)
+                    .max(1.0));
+                let raw_row = ((position.y - bounds.origin.y) / line_height)
+                    .floor()
+                    .max(0.0) as usize;
+                let range = ranges.get(raw_row.min(ranges.len().saturating_sub(1)))?;
+                let row_text = transcript_line.text.get(range.clone())?;
+                let body_left = bounds.origin.x + px(TIMELINE_BLOCK_TEXT_INSET);
+                let cell_width = px((self.config.terminal.font_size * 0.60).max(1.0));
+                let raw_column = ((position.x - body_left) / cell_width).floor();
+                let column = raw_column.max(0.0) as usize;
+                Some(
+                    transcript_line.start
+                        + range.start
+                        + byte_offset_for_terminal_column(row_text, column),
+                )
+            }
+            TimelineVirtualItem::BlockFooter(block) => {
+                let transcript_block = transcript.block(block.record.id)?;
+                Some(transcript_block.end)
+            }
+        }
+    }
+
+    fn legacy_timeline_text_offset_at_position(&self, position: Point<Pixels>) -> Option<usize> {
         let (block_id, bounds) = self.timeline_block_at_position(position)?;
         let block = self
             .materialized_timeline_blocks()
@@ -5829,7 +6420,472 @@ impl PaneView {
             .child(self.render_capture(cx))
     }
 
-    fn render_timeline(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn sync_timeline_virtual_model(&mut self) {
+        let started = Instant::now();
+        let source_generation = self.snapshot.generation;
+        let structure_signature = self.timeline_structure_signature();
+        let typography_signature = self.timeline_typography_signature();
+        {
+            let model = self.timeline_virtual_model.borrow();
+            if model.source_generation == source_generation
+                && model.structure_signature == structure_signature
+                && model.typography_signature == typography_signature
+            {
+                let item_count = model.item_count;
+                drop(model);
+                self.performance_metrics
+                    .record_model_sync(started.elapsed(), item_count);
+                return;
+            }
+        }
+
+        let restored_context = self.restored_context.clone();
+        let startup_lines = if self.should_render_startup_lines() {
+            Arc::new(self.snapshot.startup_lines.clone())
+        } else {
+            Arc::new(Vec::new())
+        };
+        let startup_title = self.startup_card_title();
+        let visible_blocks = self
+            .snapshot
+            .blocks
+            .iter()
+            .filter(|block| {
+                !self.hidden_blocks.contains(&block.id) && !block.flags.removed_from_timeline
+            })
+            .collect::<Vec<_>>();
+        let desired_order = visible_blocks
+            .iter()
+            .map(|block| block.id)
+            .collect::<Vec<_>>();
+        let max_live_lines = self.config.blocks.max_live_lines.max(1_000);
+
+        let mut model = self.timeline_virtual_model.borrow_mut();
+        let old_item_count = model.item_count;
+        let old_order = model
+            .blocks
+            .iter()
+            .map(|block| block.record.id)
+            .collect::<Vec<_>>();
+        let prefix_changed = model.restored_context.as_ref().map(|value| {
+            (
+                &value.title,
+                value.previous_cwd.as_ref(),
+                value.command_count,
+            )
+        }) != restored_context.as_ref().map(|value| {
+            (
+                &value.title,
+                value.previous_cwd.as_ref(),
+                value.command_count,
+            )
+        }) || model.startup_title != startup_title
+            || model.startup_lines.as_ref() != startup_lines.as_ref();
+        let typography_changed = model.typography_signature != typography_signature;
+        let same_order = old_order == desired_order;
+        let append_only = !prefix_changed
+            && desired_order.len() >= old_order.len()
+            && desired_order.get(..old_order.len()) == Some(old_order.as_slice());
+
+        if prefix_changed || (!same_order && !append_only) {
+            model.restored_context = restored_context;
+            model.startup_title = startup_title;
+            model.startup_lines = startup_lines;
+            let mut cached_by_id = std::mem::take(&mut model.blocks)
+                .into_iter()
+                .map(|block| (block.record.id, block))
+                .collect::<HashMap<_, _>>();
+            model.blocks = visible_blocks
+                .into_iter()
+                .map(|block| {
+                    let collapsed = self.collapsed.contains(&block.id);
+                    let presentation_signature =
+                        self.block_presentation_signature(block, collapsed);
+                    let Some(mut cached) = cached_by_id.remove(&block.id) else {
+                        return self.virtual_block_from_snapshot(block, collapsed);
+                    };
+                    let _ = merge_timeline_output(&mut cached, block, max_live_lines);
+                    cached.output_total_lines = block.effective_output_total_lines();
+                    cached.collapsed = collapsed;
+                    if cached.presentation_signature != presentation_signature {
+                        cached.record = Arc::new((*block).clone());
+                        cached.presentation_signature = presentation_signature;
+                    }
+                    cached
+                })
+                .collect();
+            model.typography_signature = typography_signature;
+            model.recalculate_item_starts();
+            self.timeline_list.reset(model.item_count);
+        } else {
+            model.restored_context = restored_context;
+            model.startup_title = startup_title;
+            model.startup_lines = startup_lines;
+            let mut changed_from = None::<usize>;
+
+            for (index, block) in visible_blocks.iter().take(old_order.len()).enumerate() {
+                let collapsed = self.collapsed.contains(&block.id);
+                let presentation_signature = self.block_presentation_signature(block, collapsed);
+                let cached = &mut model.blocks[index];
+                let old_visible_len = cached.visible_output_len();
+                let old_item_start = cached.item_start;
+                let old_footer = cached.footer_index();
+                let merge = merge_timeline_output(cached, block, max_live_lines);
+                cached.output_total_lines = block.effective_output_total_lines();
+                cached.collapsed = collapsed;
+
+                if cached.presentation_signature != presentation_signature {
+                    cached.record = Arc::new((**block).clone());
+                    cached.presentation_signature = presentation_signature;
+                    changed_from = Some(
+                        changed_from.map_or(old_item_start, |value| value.min(old_item_start)),
+                    );
+                }
+
+                let new_visible_len = cached.visible_output_len();
+                if old_visible_len != new_visible_len {
+                    let output_change = if old_visible_len == 0 || new_visible_len == 0 {
+                        old_item_start.saturating_add(1)
+                    } else if merge.changed_from == Some(merge.old_len)
+                        && merge.new_len >= merge.old_len
+                    {
+                        old_footer
+                    } else {
+                        old_item_start
+                            .saturating_add(1)
+                            .saturating_add(merge.changed_from.unwrap_or(0).min(old_visible_len))
+                    };
+                    changed_from =
+                        Some(changed_from.map_or(output_change, |value| value.min(output_change)));
+                } else if let Some(offset) = merge.changed_from {
+                    let output_change = old_item_start
+                        .saturating_add(1)
+                        .saturating_add(offset.min(old_visible_len));
+                    changed_from =
+                        Some(changed_from.map_or(output_change, |value| value.min(output_change)));
+                }
+            }
+
+            if append_only && desired_order.len() > old_order.len() {
+                changed_from =
+                    Some(changed_from.map_or(old_item_count, |value| value.min(old_item_count)));
+                for block in visible_blocks.iter().skip(old_order.len()) {
+                    model.blocks.push(
+                        self.virtual_block_from_snapshot(block, self.collapsed.contains(&block.id)),
+                    );
+                }
+            }
+
+            model.typography_signature = typography_signature;
+            model.recalculate_item_starts();
+            if typography_changed {
+                self.timeline_list.reset(model.item_count);
+            } else if let Some(start) = changed_from {
+                let start = start.min(old_item_count).min(model.item_count);
+                self.timeline_list.splice(
+                    start..old_item_count,
+                    model.item_count.saturating_sub(start),
+                );
+            }
+        }
+
+        model.source_generation = source_generation;
+        model.structure_signature = structure_signature;
+        let item_count = model.item_count;
+        drop(model);
+        self.performance_metrics
+            .record_model_sync(started.elapsed(), item_count);
+    }
+
+    fn virtual_block_from_snapshot(
+        &self,
+        block: &BlockRecord,
+        collapsed: bool,
+    ) -> TimelineVirtualBlock {
+        let output = if block.is_running() {
+            TimelineOutputStorage::Live(Arc::new(block.output.iter().cloned().collect()))
+        } else {
+            TimelineOutputStorage::Shared(Arc::clone(&block.output))
+        };
+        TimelineVirtualBlock {
+            record: Arc::new(block.clone()),
+            output,
+            output_start_line: block.output_start_line,
+            output_total_lines: block.effective_output_total_lines(),
+            item_start: 0,
+            collapsed,
+            presentation_signature: self.block_presentation_signature(block, collapsed),
+            live_gap_before: if block.is_running() {
+                block.output_start_line
+            } else {
+                0
+            },
+        }
+    }
+
+    fn timeline_structure_signature(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        self.snapshot.blocks.len().hash(&mut hasher);
+        std::mem::discriminant(&self.session_bootstrap_phase).hash(&mut hasher);
+        self.should_render_startup_lines().hash(&mut hasher);
+        self.active_search_block.hash(&mut hasher);
+        if let Some(restored) = self.restored_context.as_ref() {
+            restored.title.hash(&mut hasher);
+            restored.previous_cwd.hash(&mut hasher);
+            restored.command_count.hash(&mut hasher);
+        }
+        for id in &self.hidden_blocks {
+            id.hash(&mut hasher);
+        }
+        for id in &self.collapsed {
+            id.hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
+    fn timeline_typography_signature(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        self.config
+            .terminal
+            .resolved_font_family()
+            .hash(&mut hasher);
+        self.config.terminal.font_size.to_bits().hash(&mut hasher);
+        self.config.terminal.line_height.to_bits().hash(&mut hasher);
+        self.terminal_wrap_columns().hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn block_presentation_signature(&self, block: &BlockRecord, collapsed: bool) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        block.id.hash(&mut hasher);
+        block.command.hash(&mut hasher);
+        block.status.hash(&mut hasher);
+        block.exit_code.hash(&mut hasher);
+        block.duration_ms.hash(&mut hasher);
+        block.cwd_before.hash(&mut hasher);
+        block.diagnostics.hash(&mut hasher);
+        block.flags.metadata_unreliable.hash(&mut hasher);
+        block.flags.output_truncated_before.hash(&mut hasher);
+        block.flags.output_truncated_after.hash(&mut hasher);
+        block.flags.used_alternate_screen.hash(&mut hasher);
+        block.flags.desynchronized.hash(&mut hasher);
+        collapsed.hash(&mut hasher);
+        (self.active_search_block == Some(block.id)).hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn timeline_at_tail(&self) -> bool {
+        let offset = self.timeline_list.logical_scroll_top();
+        offset.item_ix >= self.timeline_list.item_count()
+    }
+
+    fn render_timeline(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if std::env::var_os("NEXUS_LEGACY_TIMELINE").is_some() {
+            return self.render_legacy_timeline(window, cx).into_any_element();
+        }
+        self.sync_timeline_virtual_model();
+        let item_count = self.timeline_virtual_model.borrow().item_count;
+        if self.pending_scroll_to_tail {
+            self.timeline_list.scroll_to(ListOffset {
+                item_ix: item_count,
+                offset_in_item: px(0.0),
+            });
+            self.pending_scroll_to_tail = false;
+        }
+
+        let foreground_input_active = self.foreground_input_active();
+        let warp_running = self.warp_running_layout_active();
+        let cwd = self.effective_cwd().display().to_string();
+        let transcript = self
+            .timeline_selection
+            .is_some()
+            .then(|| Arc::new(self.timeline_transcript()));
+        let selection_range = transcript.as_ref().and_then(|transcript| {
+            timeline_selection_range_for(&transcript.text, self.timeline_selection)
+        });
+        let selected_block_ids = match (transcript.as_ref(), selection_range.as_ref()) {
+            (Some(transcript), Some(selection)) => {
+                selected_timeline_block_ids_for(transcript, selection)
+            }
+            _ => HashSet::new(),
+        };
+        let pane_context = if foreground_input_active {
+            "NexusForegroundProcess NexusBusyPrompt"
+        } else if selection_range.is_some() {
+            "NexusPane NexusTimelineSelection"
+        } else {
+            "NexusPane"
+        };
+        let composer_interactive = matches!(self.effective_mode(), InteractionMode::NativePrompt)
+            && !foreground_input_active
+            && matches!(self.session_bootstrap_phase, SessionBootstrapPhase::Ready)
+            && self.session.is_some();
+        let footer: Option<AnyElement> = if warp_running {
+            None
+        } else {
+            Some(
+                self.render_composer(cwd, composer_interactive, window, cx)
+                    .into_any_element(),
+            )
+        };
+        let render_state = Arc::new(TimelineVirtualRenderState {
+            pane: cx.entity(),
+            font_family: self
+                .config
+                .terminal
+                .resolved_font_family()
+                .to_owned()
+                .into(),
+            font_size: self.config.terminal.font_size,
+            line_height: self.config.terminal.line_height,
+            wrap_columns: self.terminal_wrap_columns(),
+            search_queries: self.block_search_queries.clone(),
+            active_search_block: self.active_search_block,
+            show_syntax_selector: self.config.blocks.show_syntax_selector,
+            syntax_modes: if self.config.blocks.show_syntax_selector {
+                self.block_syntax_modes.clone()
+            } else {
+                HashMap::new()
+            },
+            focused_block: self.focused_block,
+            selected_block_ids,
+            selection_range: selection_range.clone(),
+            transcript,
+            active_block: self.snapshot.active_block,
+            warp_running,
+            hovered_output_target: self.hovered_output_target.clone(),
+            pane_kind: self.snapshot.pane_kind.clone(),
+            block_search: self.block_search.clone(),
+            startup_line_count: self.timeline_virtual_model.borrow().startup_lines.len(),
+        });
+        let model = Rc::clone(&self.timeline_virtual_model);
+        let list_state = self.timeline_list.clone();
+        let virtual_list = list(list_state, move |index, window, cx: &mut App| {
+            let item = model.borrow().item(index);
+            item.map_or_else(
+                || div().h(px(1.0)).w_full().into_any_element(),
+                |item| render_timeline_virtual_item(item, &render_state, window, cx),
+            )
+        })
+        .flex_1()
+        .w_full()
+        .min_h_0();
+
+        div()
+            .key_context(pane_context)
+            .track_focus(&self.foreground_input_focus)
+            .when(!foreground_input_active, |this| {
+                this.capture_action(cx.listener(Self::capture_input_select_all))
+                    .capture_action(cx.listener(Self::capture_input_copy))
+                    .capture_key_down(cx.listener(Self::handle_timeline_key_down))
+            })
+            .when(foreground_input_active, |this| {
+                this.capture_key_down(cx.listener(Self::handle_busy_composer_key_down))
+                    .on_action(cx.listener(Self::interrupt_running_command))
+                    .on_action(cx.listener(Self::paste_foreground_input))
+            })
+            .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                if event.button == MouseButton::Left && this.foreground_input_active() {
+                    this.foreground_input_focus.focus(window);
+                }
+                if event.button == MouseButton::Left {
+                    this.composer_focused = false;
+                    if this.focused_block.take().is_some() || this.open_block_menu.take().is_some()
+                    {
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_action(cx.listener(Self::cancel_overlay))
+            .on_action(cx.listener(Self::select_all_terminal_text))
+            .on_action(cx.listener(Self::copy_terminal_selection))
+            .capture_any_mouse_up(cx.listener(|this, event: &MouseUpEvent, _, cx| {
+                if event.button == MouseButton::Left && this.finish_timeline_selection() {
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.finish_timeline_selection() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_h_0()
+            .overflow_hidden()
+            .bg(Palette::background())
+            .child(
+                div()
+                    .id("block-timeline-virtualized")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .w_full()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                        if event.dragging()
+                            && event.pressed_button == Some(MouseButton::Left)
+                            && let Some(offset) =
+                                this.timeline_text_offset_at_position(event.position)
+                            && this.extend_timeline_selection(offset)
+                        {
+                            cx.notify();
+                        }
+                    }))
+                    .child(virtual_list),
+            )
+            .when_some(footer, |this, footer| this.child(footer))
+            .when(self.open_block_menu.is_some(), |this| {
+                // Deferred paint keeps pane-local menus above the absolute right panel.
+                this.child(
+                    deferred(
+                        div()
+                            .id("block-menu-dismiss-layer")
+                            .absolute()
+                            .inset_0()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.open_block_menu = None;
+                                    cx.notify();
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_block_menu = None;
+                                    cx.notify();
+                                }),
+                            ),
+                    )
+                    .with_priority(100),
+                )
+            })
+            .when_some(self.open_block_menu.clone(), |this, menu| {
+                this.child(
+                    deferred(self.render_block_menu_overlay(menu, window, cx)).with_priority(101),
+                )
+            })
+            .when_some(self.overlay.as_ref(), |this, _| {
+                this.child(self.render_overlay(window, cx))
+            })
+            .when_some(self.mini_app_panel.as_ref(), |this, _| {
+                this.child(self.render_mini_app_panel(window, cx))
+            })
+            .into_any_element()
+    }
+
+    fn render_legacy_timeline(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         if self.pending_scroll_to_tail {
             self.timeline_scroll.scroll_to_bottom();
             self.pending_scroll_to_tail = false;
@@ -6083,24 +7139,31 @@ impl PaneView {
             )
             .when_some(footer, |this, footer| this.child(footer))
             .when(self.open_block_menu.is_some(), |this| {
+                // Deferred paint keeps pane-local menus above the absolute right panel.
                 this.child(
-                    div()
-                        .id("block-menu-dismiss-layer")
-                        .absolute()
-                        .inset_0()
-                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                            this.open_block_menu = None;
-                            cx.notify();
-                        }))
-                        .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.open_block_menu = None;
-                            cx.notify();
-                        })),
+                    deferred(
+                        div()
+                            .id("block-menu-dismiss-layer")
+                            .absolute()
+                            .inset_0()
+                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                this.open_block_menu = None;
+                                cx.notify();
+                            }))
+                            .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.open_block_menu = None;
+                                cx.notify();
+                            })),
+                    )
+                    .with_priority(100),
                 )
             })
             .when_some(self.open_block_menu.clone(), |this, menu| {
-                this.child(self.render_block_menu_overlay(menu, window, cx))
+                this.child(
+                    deferred(self.render_block_menu_overlay(menu, window, cx))
+                        .with_priority(101),
+                )
             })
             .when_some(self.overlay.as_ref(), |this, _| {
                 this.child(self.render_overlay(window, cx))
@@ -6136,7 +7199,7 @@ impl PaneView {
             .map_or(112, |dimensions| {
                 usize::from(dimensions.cols).saturating_sub(4)
             })
-            .clamp(32, 240)
+            .clamp(20, 4_096)
     }
 
     fn render_block(
@@ -6314,41 +7377,42 @@ impl PaneView {
                             .flex_shrink_0()
                             .gap_2()
                             .child(div().size(px(6.0)).rounded_full().bg(status_color))
-                            .child(
-                                div()
-                                    .id(("block-syntax-mode", index))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .h(px(24.0))
-                                    .min_w(px(44.0))
-                                    .rounded_md()
-                                    .border_1()
-                                    .border_color(Palette::border())
-                                    .px_2()
-                                    .cursor_pointer()
-                                    .text_size(px(9.0))
-                                    .text_color(if syntax_mode == BlockSyntaxMode::Text {
-                                        Palette::faint()
-                                    } else {
-                                        Palette::accent()
-                                    })
-                                    .child(syntax_mode.label())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let current = this
-                                            .block_syntax_modes
-                                            .get(&id)
-                                            .copied()
-                                            .unwrap_or_default();
-                                        let next = current.next();
-                                        if next == BlockSyntaxMode::Text {
-                                            this.block_syntax_modes.remove(&id);
+                            .when(self.config.blocks.show_syntax_selector, |this| {
+                                this.child(
+                                    div()
+                                        .id(("block-syntax-mode", index))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .h(px(24.0))
+                                        .min_w(px(44.0))
+                                        .rounded_md()
+                                        .px_2()
+                                        .cursor_pointer()
+                                        .text_size(px(9.0))
+                                        .text_color(if syntax_mode == BlockSyntaxMode::Text {
+                                            Palette::faint()
                                         } else {
-                                            this.block_syntax_modes.insert(id, next);
-                                        }
-                                        cx.notify();
-                                    })),
-                            )
+                                            Palette::accent()
+                                        })
+                                        .hover(|this| this.bg(Palette::surface_raised()))
+                                        .child(syntax_mode.label())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let current = this
+                                                .block_syntax_modes
+                                                .get(&id)
+                                                .copied()
+                                                .unwrap_or_default();
+                                            let next = current.next();
+                                            if next == BlockSyntaxMode::Text {
+                                                this.block_syntax_modes.remove(&id);
+                                            } else {
+                                                this.block_syntax_modes.insert(id, next);
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                            })
                             .child(
                                 div()
                                     .id(("block-menu-toggle", index))
@@ -6650,10 +7714,7 @@ impl PaneView {
         // pane-relative. Convert once, then independently choose the horizontal and vertical
         // side with enough space. This keeps the menu adjacent to the click and prevents a
         // long menu from extending below a small display.
-        let pane_width = pixels_max(
-            menu_width + px(16.0),
-            viewport.width - px(self.overlay_right_inset),
-        );
+        let pane_width = pixels_max(menu_width + px(16.0), viewport.width);
         let pane_height = pixels_max(margin, viewport.height - top_bar_height);
         let has_timeline_selection = self.timeline_selection_range().is_some();
         let output_target = menu.output_target.clone();
@@ -9910,6 +10971,7 @@ impl PaneView {
 
 impl Render for PaneView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let render_started = Instant::now();
         self.sync_pty_dimensions(window);
         let mode = self.effective_mode();
         let inline_capture_visible = inline_capture_visible_for(
@@ -9921,7 +10983,7 @@ impl Render for PaneView {
         // Git Review is a full-pane surface; Search Review follows the same review-surface rule.
         // Do not build the occluded terminal/timeline tree while
         // either one is open; unrelated workspace repaints should not pay for both views.
-        div()
+        let element = div()
             .relative()
             .flex()
             .flex_col()
@@ -9981,7 +11043,928 @@ impl Render for PaneView {
             })
             .when(self.workspace_search_review.is_some(), |this| {
                 this.child(self.render_workspace_search_review(window, cx))
+            });
+        self.performance_metrics
+            .record_render(render_started.elapsed());
+        self.performance_metrics
+            .report_if_due(self.session_id, self.last_pty_dimensions);
+        element
+    }
+}
+
+fn render_timeline_virtual_item(
+    item: TimelineVirtualItem,
+    state: &Arc<TimelineVirtualRenderState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    match item {
+        TimelineVirtualItem::Restored(restored) => {
+            let previous_cwd = restored
+                .previous_cwd
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "not available".to_owned());
+            div()
+                .mx_3()
+                .mt_3()
+                .rounded_lg()
+                .border_1()
+                .border_color(Palette::border())
+                .bg(Palette::surface_muted())
+                .px_3()
+                .py_2()
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(Palette::foreground())
+                        .child(format!("Reopened {} as a new session", restored.title)),
+                )
+                .child(
+                    div()
+                        .mt_1()
+                        .text_size(px(9.5))
+                        .text_color(Palette::faint())
+                        .child(format!(
+                            "Previous CWD: {previous_cwd} · {} commands · previous process not restored",
+                            restored.command_count
+                        )),
+                )
+                .into_any_element()
+        }
+        TimelineVirtualItem::StartupHeader(title) => div()
+            .mx_3()
+            .mt_3()
+            .rounded_lg()
+            .border_1()
+            .border_color(Palette::border())
+            .bg(Palette::surface_muted())
+            .px_3()
+            .pt_2()
+            .pb_1()
+            .text_size(px(9.5))
+            .text_color(Palette::faint())
+            .child(title)
+            .into_any_element(),
+        TimelineVirtualItem::StartupLine { index, line } => {
+            let is_last = index.saturating_add(1) == state.startup_line_count;
+            div()
+                .mx_3()
+                .bg(Palette::surface_muted())
+                .px_3()
+                .when(is_last, |this| this.pb_3())
+                .child(render_output_line(
+                    ("startup-virtual-line", index),
+                    &line,
+                    Palette::muted(),
+                    None,
+                    state.font_family.clone(),
+                ))
+                .into_any_element()
+        }
+        TimelineVirtualItem::BlockHeader(block) => {
+            render_timeline_virtual_block_header(&block, state, window, cx)
+        }
+        TimelineVirtualItem::BlockOutput {
+            block,
+            line_offset,
+            absolute_line,
+            line,
+        } => render_timeline_virtual_output_line(
+            &block,
+            line_offset,
+            absolute_line,
+            &line,
+            state,
+            window,
+        ),
+        TimelineVirtualItem::BlockFooter(block) => {
+            render_timeline_virtual_block_footer(&block, state, window)
+        }
+    }
+}
+
+fn render_timeline_virtual_block_header(
+    block: &TimelineVirtualBlock,
+    state: &Arc<TimelineVirtualRenderState>,
+    window: &mut Window,
+    _cx: &mut App,
+) -> AnyElement {
+    let record = block.record.as_ref();
+    let id = record.id;
+    let syntax_mode = if state.show_syntax_selector {
+        state.syntax_modes.get(&id).copied().unwrap_or_default()
+    } else {
+        BlockSyntaxMode::Text
+    };
+    let surface_color = virtual_block_surface_color(record, state);
+    let status_color = virtual_block_status_color(record);
+    let status_text = virtual_block_status_text(record);
+    let duration = record
+        .duration_ms
+        .map(format_duration)
+        .unwrap_or_else(|| "running".to_owned());
+    let cwd = record
+        .cwd_before
+        .as_ref()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "~".to_owned());
+    let search_open = state.active_search_block == Some(id);
+    let pane_for_focus = state.pane.clone();
+    let pane_for_syntax = state.show_syntax_selector.then(|| state.pane.clone());
+    let pane_for_menu = state.pane.clone();
+    let pane_for_mouse = state.pane.clone();
+
+    let command_lines = if let Some(transcript) = state.transcript.as_ref()
+        && let Some(transcript_block) = transcript.block(id)
+    {
+        transcript_block
+            .lines
+            .iter()
+            .take(transcript_block.command_line_count)
+            .enumerate()
+            .map(|(line_index, line)| {
+                render_timeline_virtual_transcript_line(
+                    record,
+                    line,
+                    None,
+                    state,
+                    false,
+                    false,
+                    SharedString::from(format!("virtual-command-{}-{line_index}", id)),
+                    window,
+                )
             })
+            .collect::<Vec<_>>()
+    } else {
+        record
+            .command
+            .split('\n')
+            .enumerate()
+            .map(|(line_index, line)| {
+                div()
+                    .id(SharedString::from(format!(
+                        "virtual-command-{}-{line_index}",
+                        id
+                    )))
+                    .w_full()
+                    .min_w_0()
+                    .font_family(state.font_family.clone())
+                    .text_size(px(state.font_size))
+                    .line_height(px(state.font_size * state.line_height))
+                    .text_color(Palette::success())
+                    .child(if line_index == 0 {
+                        format!("$ {line}")
+                    } else {
+                        format!("  {line}")
+                    })
+                    .into_any_element()
+            })
+            .collect::<Vec<_>>()
+    };
+
+    div()
+        .id(SharedString::from(format!("virtual-block-header-{id}")))
+        .relative()
+        .flex()
+        .flex_col()
+        .w_full()
+        .min_w_0()
+        .mt_2()
+        .px_2()
+        .bg(surface_color)
+        .capture_any_mouse_down(window.listener_for(
+            &pane_for_mouse,
+            move |this, event: &MouseDownEvent, _, cx| match event.button {
+                MouseButton::Left => {
+                    if event.modifiers.platform {
+                        return;
+                    }
+                    if let Some(offset) = this.timeline_text_offset_at_position(event.position) {
+                        this.begin_timeline_selection(offset);
+                        this.open_block_menu = None;
+                        cx.notify();
+                    }
+                }
+                MouseButton::Right => {
+                    cx.stop_propagation();
+                    this.focused_block = Some(id);
+                    this.open_block_menu = Some(BlockMenuState {
+                        block_id: id,
+                        anchor: event.position,
+                        output_target: None,
+                    });
+                    cx.notify();
+                }
+                _ => {}
+            },
+        ))
+        .child(
+            div()
+                .flex()
+                .items_start()
+                .justify_between()
+                .w_full()
+                .min_w_0()
+                .px_3()
+                .pt_2()
+                .pb_1()
+                .child(
+                    div()
+                        .id(SharedString::from(format!("virtual-block-focus-{id}")))
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .cursor_pointer()
+                        .on_click(window.listener_for(&pane_for_focus, move |this, _, _, cx| {
+                            this.focused_block = Some(id);
+                            this.open_block_menu = None;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(9.5))
+                                .text_color(Palette::muted())
+                                .child(format!("{cwd}  ·  {duration}  ·  {status_text}")),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_shrink_0()
+                        .gap_2()
+                        .child(div().size(px(6.0)).rounded_full().bg(status_color))
+                        .when_some(pane_for_syntax, |this, pane_for_syntax| {
+                            this.child(
+                                div()
+                                    .id(SharedString::from(format!("virtual-block-syntax-{id}")))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .h(px(24.0))
+                                    .min_w(px(44.0))
+                                    .rounded_md()
+                                    .px_2()
+                                    .cursor_pointer()
+                                    .text_size(px(9.0))
+                                    .text_color(if syntax_mode == BlockSyntaxMode::Text {
+                                        Palette::faint()
+                                    } else {
+                                        Palette::accent()
+                                    })
+                                    .hover(|this| this.bg(Palette::surface_raised()))
+                                    .child(syntax_mode.label())
+                                    .on_click(window.listener_for(
+                                        &pane_for_syntax,
+                                        move |this, _, _, cx| {
+                                            let current = this
+                                                .block_syntax_modes
+                                                .get(&id)
+                                                .copied()
+                                                .unwrap_or_default();
+                                            let next = current.next();
+                                            if next == BlockSyntaxMode::Text {
+                                                this.block_syntax_modes.remove(&id);
+                                            } else {
+                                                this.block_syntax_modes.insert(id, next);
+                                            }
+                                            cx.notify();
+                                        },
+                                    )),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("virtual-block-menu-{id}")))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(28.0))
+                                .rounded_md()
+                                .cursor_pointer()
+                                .text_size(px(17.0))
+                                .text_color(Palette::muted())
+                                .hover(|this| {
+                                    this.bg(Palette::surface_raised())
+                                        .text_color(Palette::foreground())
+                                })
+                                .child("⋮")
+                                .on_click(window.listener_for(
+                                    &pane_for_menu,
+                                    move |this, _, window, cx| {
+                                        this.focused_block = Some(id);
+                                        let menu = BlockMenuState {
+                                            block_id: id,
+                                            anchor: window.mouse_position(),
+                                            output_target: None,
+                                        };
+                                        this.open_block_menu = if this
+                                            .open_block_menu
+                                            .as_ref()
+                                            .is_some_and(|open| open.block_id == id)
+                                        {
+                                            None
+                                        } else {
+                                            Some(menu)
+                                        };
+                                        cx.notify();
+                                    },
+                                )),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .min_w_0()
+                .px_3()
+                .pb_2()
+                .children(command_lines),
+        )
+        .when(!record.diagnostics.is_empty(), |this| {
+            this.child(
+                div()
+                    .mx_3()
+                    .mb_2()
+                    .rounded_md()
+                    .bg(Palette::surface())
+                    .px_2()
+                    .py_1()
+                    .text_size(px(9.5))
+                    .text_color(Palette::warning())
+                    .child(record.diagnostics.join(" · ")),
+            )
+        })
+        .when(search_open, |this| {
+            this.child(
+                div()
+                    .mx_3()
+                    .mb_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(Palette::border())
+                    .bg(Palette::surface_muted())
+                    .px_2()
+                    .py_1()
+                    .child(Input::new(&state.block_search).appearance(false)),
+            )
+        })
+        .into_any_element()
+}
+
+fn render_timeline_virtual_output_line(
+    block: &TimelineVirtualBlock,
+    line_offset: usize,
+    absolute_line: usize,
+    line: &StyledLine,
+    state: &Arc<TimelineVirtualRenderState>,
+    window: &mut Window,
+) -> AnyElement {
+    let record = block.record.as_ref();
+    let block_id = record.id;
+    let text = line.plain_text();
+    let transcript_line = state
+        .transcript
+        .as_ref()
+        .and_then(|transcript| transcript.block(block_id))
+        .and_then(|transcript_block| {
+            transcript_block.lines.get(
+                transcript_block
+                    .command_line_count
+                    .saturating_add(line_offset),
+            )
+        })
+        .cloned()
+        .unwrap_or_else(|| {
+            let start = absolute_line.saturating_mul(1_000_000);
+            TranscriptLine {
+                end: start.saturating_add(text.len()),
+                text: text.clone(),
+                start,
+                kind: TranscriptLineKind::Output,
+                styled: None,
+            }
+        });
+    let search_query = state.search_queries.get(&block_id).map(String::as_str);
+    let matched = search_query.is_some_and(|query| {
+        !query.is_empty() && text.to_lowercase().contains(&query.to_lowercase())
+    });
+    let semantic_enrichment =
+        !record.flags.output_truncated_before && block.output_total_lines <= 64;
+    let pane_for_mouse = state.pane.clone();
+    let rows = render_timeline_virtual_transcript_line(
+        record,
+        &transcript_line,
+        Some(line),
+        state,
+        matched,
+        semantic_enrichment,
+        SharedString::from(format!("virtual-output-{}-{absolute_line}", block_id)),
+        window,
+    );
+
+    div()
+        .id(SharedString::from(format!(
+            "virtual-output-container-{}-{absolute_line}",
+            block_id
+        )))
+        .w_full()
+        .min_w_0()
+        .px_2()
+        .bg(virtual_block_surface_color(record, state))
+        .capture_any_mouse_down(window.listener_for(
+            &pane_for_mouse,
+            move |this, event: &MouseDownEvent, _, cx| match event.button {
+                MouseButton::Left => {
+                    if event.modifiers.platform {
+                        return;
+                    }
+                    if let Some(offset) = this.timeline_text_offset_at_position(event.position) {
+                        this.begin_timeline_selection(offset);
+                        this.open_block_menu = None;
+                        cx.notify();
+                    }
+                }
+                MouseButton::Right => {
+                    cx.stop_propagation();
+                    this.focused_block = Some(block_id);
+                    this.open_block_menu = Some(BlockMenuState {
+                        block_id,
+                        anchor: event.position,
+                        output_target: None,
+                    });
+                    cx.notify();
+                }
+                _ => {}
+            },
+        ))
+        .child(div().w_full().min_w_0().px_3().child(rows))
+        .into_any_element()
+}
+
+fn render_timeline_virtual_block_footer(
+    block: &TimelineVirtualBlock,
+    state: &Arc<TimelineVirtualRenderState>,
+    window: &mut Window,
+) -> AnyElement {
+    let record = block.record.as_ref();
+    let id = record.id;
+    let retained_before = block.output_start_line;
+    let retained_end = block.output_start_line.saturating_add(block.output.len());
+    let retained_after = block.output_total_lines.saturating_sub(retained_end);
+    let notices = [
+        (retained_before > 0).then(|| {
+            format!("{retained_before} older lines were dropped by the transcript retention limit")
+        }),
+        (retained_after > 0)
+            .then(|| format!("{retained_after} newer lines are outside the retained transcript")),
+        (block.live_gap_before > 0).then(|| {
+            format!(
+                "Live rendering attached after {} earlier lines; retained output remains bounded",
+                block.live_gap_before
+            )
+        }),
+        (record.flags.output_truncated_after)
+            .then(|| "Output ended beyond the configured retention limit".to_owned()),
+        record
+            .flags
+            .used_alternate_screen
+            .then(|| "Interactive alternate-screen session completed".to_owned()),
+        block
+            .collapsed
+            .then(|| format!("{} output lines collapsed", block.output.len())),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>();
+    let warp_running_block =
+        record.is_running() && state.warp_running && state.active_block == Some(id);
+
+    if notices.is_empty() {
+        return div()
+            .id(SharedString::from(format!("virtual-block-footer-{id}")))
+            .w_full()
+            .min_h(px(if warp_running_block {
+                WARP_RUNNING_BLOCK_MIN_HEIGHT * 0.25
+            } else {
+                8.0
+            }))
+            .into_any_element();
+    }
+
+    let pane_for_mouse = state.pane.clone();
+    div()
+        .id(SharedString::from(format!("virtual-block-footer-{id}")))
+        .w_full()
+        .min_w_0()
+        .px_2()
+        .mb_2()
+        .bg(virtual_block_surface_color(record, state))
+        .capture_any_mouse_down(window.listener_for(
+            &pane_for_mouse,
+            move |this, event: &MouseDownEvent, _, cx| match event.button {
+                MouseButton::Left => {
+                    if event.modifiers.platform {
+                        return;
+                    }
+                    if let Some(offset) = this.timeline_text_offset_at_position(event.position) {
+                        this.begin_timeline_selection(offset);
+                        cx.notify();
+                    }
+                }
+                MouseButton::Right => {
+                    cx.stop_propagation();
+                    this.focused_block = Some(id);
+                    this.open_block_menu = Some(BlockMenuState {
+                        block_id: id,
+                        anchor: event.position,
+                        output_target: None,
+                    });
+                    cx.notify();
+                }
+                _ => {}
+            },
+        ))
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .px_3()
+                .pb_2()
+                .children(notices.into_iter().map(|notice| {
+                    div()
+                        .pt_1()
+                        .text_size(px(9.5))
+                        .text_color(Palette::warning())
+                        .child(notice)
+                })),
+        )
+        .into_any_element()
+}
+
+fn render_timeline_virtual_transcript_line(
+    block: &BlockRecord,
+    line: &TranscriptLine,
+    styled_override: Option<&StyledLine>,
+    state: &Arc<TimelineVirtualRenderState>,
+    matched: bool,
+    semantic_enrichment: bool,
+    id: SharedString,
+    window: &mut Window,
+) -> AnyElement {
+    let ranges = terminal_hard_wrap_ranges(&line.text, state.wrap_columns);
+    let source_styled = styled_override.or(line.styled.as_ref());
+    let rows = ranges
+        .into_iter()
+        .enumerate()
+        .filter_map(|(row_index, range)| {
+            let text = line.text.get(range.clone())?;
+            let row_line = TranscriptLine {
+                text: text.to_owned(),
+                start: line.start.saturating_add(range.start),
+                end: line.start.saturating_add(range.end),
+                kind: line.kind,
+                styled: None,
+            };
+            let row_styled =
+                source_styled.and_then(|styled| styled_line_slice(styled, range.clone()));
+            Some(render_timeline_virtual_transcript_row(
+                block,
+                &row_line,
+                row_styled.as_ref(),
+                state,
+                matched,
+                semantic_enrichment,
+                SharedString::from(format!("{id}-{row_index}")),
+                window,
+            ))
+        })
+        .collect::<Vec<_>>();
+
+    div()
+        .id(id)
+        .flex()
+        .flex_col()
+        .w_full()
+        .min_w_0()
+        .children(rows)
+        .into_any_element()
+}
+
+fn render_timeline_virtual_transcript_row(
+    block: &BlockRecord,
+    line: &TranscriptLine,
+    styled_override: Option<&StyledLine>,
+    state: &Arc<TimelineVirtualRenderState>,
+    matched: bool,
+    semantic_enrichment: bool,
+    id: SharedString,
+    window: &mut Window,
+) -> AnyElement {
+    let block_id = block.id;
+    let selected = state
+        .selection_range
+        .as_ref()
+        .and_then(|range| transcript_line_selection_range(line, range));
+    let targets = if semantic_enrichment && line.kind == TranscriptLineKind::Output {
+        output_targets_for_line(line, styled_override)
+    } else {
+        Vec::new()
+    };
+    let mut breaks = vec![0, line.text.len()];
+    if let Some(selected) = &selected {
+        breaks.extend([selected.start, selected.end]);
+    }
+    for target in &targets {
+        breaks.extend([target.range.start, target.range.end]);
+    }
+    let ip_ranges = if semantic_enrichment && line.kind == TranscriptLineKind::Output {
+        ipv4_ranges(&line.text)
+    } else {
+        Vec::new()
+    };
+    for range in &ip_ranges {
+        breaks.extend([range.start, range.end]);
+    }
+    let syntax_mode = state
+        .syntax_modes
+        .get(&block_id)
+        .copied()
+        .unwrap_or_default();
+    let syntax_ranges = if line.kind == TranscriptLineKind::Output {
+        syntax_highlight_ranges(&line.text, syntax_mode)
+    } else {
+        Vec::new()
+    };
+    for range in &syntax_ranges {
+        breaks.extend([range.range.start, range.range.end]);
+    }
+    if let Some(styled) = styled_override.or(line.styled.as_ref()) {
+        let mut offset = 0usize;
+        for run in &styled.runs {
+            offset = offset.saturating_add(run.text.len());
+            breaks.push(offset.min(line.text.len()));
+        }
+    }
+    breaks.sort_unstable();
+    breaks.dedup();
+
+    let activation_context = virtual_output_activation_context(&state.pane_kind, block);
+    let children = breaks
+        .windows(2)
+        .filter_map(|pair| {
+            let start = pair[0];
+            let end = pair[1];
+            if start >= end {
+                return None;
+            }
+            let text = line.text.get(start..end)?.to_owned();
+            let is_selected = selected
+                .as_ref()
+                .is_some_and(|range| start < range.end && end > range.start);
+            let target = (!is_selected)
+                .then(|| {
+                    targets
+                        .iter()
+                        .find(|target| start >= target.range.start && end <= target.range.end)
+                })
+                .flatten()
+                .cloned();
+            let is_ip_address = line.kind == TranscriptLineKind::Output
+                && ip_ranges
+                    .iter()
+                    .any(|range| start >= range.start && end <= range.end);
+            let style = transcript_segment_style(line, styled_override, start);
+            let syntax_tone = syntax_ranges
+                .iter()
+                .find(|range| start >= range.range.start && end <= range.range.end)
+                .map(|range| range.tone);
+            let syntax_color = syntax_tone.map(syntax_tone_color);
+            let segment_bold = style.bold || syntax_tone == Some(SyntaxTone::Keyword);
+            let color = if is_ip_address {
+                Palette::ip_address()
+            } else if style.inverse {
+                style
+                    .background
+                    .map(domain_color)
+                    .unwrap_or(Palette::background())
+            } else if let Some(syntax_color) = syntax_color {
+                syntax_color
+            } else {
+                style.foreground.map(domain_color).unwrap_or_else(|| {
+                    if line.kind == TranscriptLineKind::Command {
+                        Palette::success()
+                    } else {
+                        Palette::muted()
+                    }
+                })
+            };
+            let background = if style.inverse {
+                style
+                    .foreground
+                    .map(domain_color)
+                    .or(Some(Palette::foreground()))
+            } else {
+                style.background.map(domain_color)
+            };
+
+            if let Some(target) = target {
+                let key = OutputTargetKey {
+                    block_id,
+                    line_start: line.start,
+                    target_start: target.range.start,
+                    target_end: target.range.end,
+                };
+                let hovered = state.hovered_output_target.as_ref() == Some(&key);
+                let hover_key = key.clone();
+                let hover_target = target.clone();
+                let click_target = target.clone();
+                let click_context = activation_context.clone();
+                let menu_target = target.clone();
+                let menu_context = activation_context.clone();
+                let pane_for_hover = state.pane.clone();
+                let pane_for_click = state.pane.clone();
+                let pane_for_menu = state.pane.clone();
+                Some(
+                    div()
+                        .id(SharedString::from(format!(
+                            "virtual-output-target-{}-{}-{}-{}",
+                            block_id, line.start, target.range.start, target.range.end
+                        )))
+                        .text_color(if hovered { Palette::accent() } else { color })
+                        .when(segment_bold, |this| this.font_weight(FontWeight::BOLD))
+                        .when(style.faint, |this| this.opacity(0.68))
+                        .when_some(background, |this, background| this.bg(background))
+                        .when(hovered, |this| {
+                            this.cursor_pointer()
+                                .border_b_1()
+                                .border_color(Palette::accent())
+                        })
+                        .child(text)
+                        .on_mouse_move(window.listener_for(
+                            &pane_for_hover,
+                            move |this, event: &MouseMoveEvent, _, cx| {
+                                if event.modifiers.platform && !event.dragging() {
+                                    if this.hovered_output_target.as_ref() != Some(&hover_key) {
+                                        this.hovered_output_target = Some(hover_key.clone());
+                                        this.status_message =
+                                            Some(output_target_hint(&hover_target));
+                                        cx.notify();
+                                    }
+                                } else if this.hovered_output_target.as_ref() == Some(&hover_key) {
+                                    this.hovered_output_target = None;
+                                    cx.notify();
+                                }
+                            },
+                        ))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            window.listener_for(
+                                &pane_for_click,
+                                move |this, event: &MouseDownEvent, _, cx| {
+                                    if event.modifiers.platform && this.timeline_selection.is_none()
+                                    {
+                                        cx.stop_propagation();
+                                        this.activate_output_target(
+                                            click_target.clone(),
+                                            click_context.clone(),
+                                            cx,
+                                        );
+                                    }
+                                },
+                            ),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            window.listener_for(
+                                &pane_for_menu,
+                                move |this, event: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.focused_block = Some(block_id);
+                                    this.open_block_menu = Some(BlockMenuState {
+                                        block_id,
+                                        anchor: event.position,
+                                        output_target: Some(OutputTargetMenu {
+                                            candidate: menu_target.clone(),
+                                            context: menu_context.clone(),
+                                        }),
+                                    });
+                                    cx.notify();
+                                },
+                            ),
+                        )
+                        .into_any_element(),
+                )
+            } else if is_selected {
+                Some(
+                    div()
+                        .bg(Palette::accent())
+                        .text_color(Palette::background())
+                        .child(text)
+                        .into_any_element(),
+                )
+            } else {
+                let pane_for_clear = state.pane.clone();
+                Some(
+                    div()
+                        .text_color(color)
+                        .when(segment_bold, |this| this.font_weight(FontWeight::BOLD))
+                        .when(style.faint, |this| this.opacity(0.68))
+                        .when_some(background, |this, background| this.bg(background))
+                        .child(text)
+                        .on_mouse_move(window.listener_for(&pane_for_clear, |this, _, _, cx| {
+                            if this.hovered_output_target.take().is_some() {
+                                cx.notify();
+                            }
+                        }))
+                        .into_any_element(),
+                )
+            }
+        })
+        .collect::<Vec<_>>();
+
+    div()
+        .id(id)
+        .flex()
+        .items_start()
+        .w_full()
+        .min_w_0()
+        .min_h(px(state.font_size * state.line_height))
+        .font_family(state.font_family.clone())
+        .text_size(px(state.font_size))
+        .line_height(px(state.font_size * state.line_height))
+        .when(matched, |this| this.bg(Palette::accent_soft()))
+        .children(children)
+        .into_any_element()
+}
+
+fn virtual_output_activation_context(
+    pane_kind: &PaneKind,
+    block: &BlockRecord,
+) -> OutputActivationContext {
+    let remote_host = match pane_kind {
+        PaneKind::Ssh { host_id, .. } => uuid::Uuid::parse_str(host_id)
+            .ok()
+            .map(nexus_ssh::SshHostId),
+        PaneKind::LocalShell => None,
+    };
+    OutputActivationContext {
+        cwd: block.cwd_before.clone(),
+        remote_host,
+    }
+}
+
+fn virtual_block_surface_color(
+    block: &BlockRecord,
+    state: &TimelineVirtualRenderState,
+) -> gpui::Rgba {
+    if state.focused_block == Some(block.id) {
+        Palette::block_tint()
+    } else if state.selected_block_ids.contains(&block.id) {
+        Palette::accent_soft()
+    } else if block_exit_failed(block.status, block.exit_code) {
+        Palette::danger_soft()
+    } else {
+        Palette::surface_muted()
+    }
+}
+
+fn virtual_block_status_color(block: &BlockRecord) -> gpui::Rgba {
+    match block.status {
+        BlockStatus::Completed if block.exit_code.unwrap_or_default() == 0 => Palette::success(),
+        BlockStatus::Completed => Palette::danger(),
+        BlockStatus::Running | BlockStatus::RunningUnconfirmed | BlockStatus::Submitted => {
+            Palette::accent()
+        }
+        BlockStatus::Cancelled | BlockStatus::Interrupted | BlockStatus::FailedToSubmit => {
+            Palette::warning()
+        }
+    }
+}
+
+fn virtual_block_status_text(block: &BlockRecord) -> String {
+    let status = match block.status {
+        BlockStatus::Completed => block
+            .exit_code
+            .map_or_else(|| "done".to_owned(), |code| format!("exit {code}")),
+        BlockStatus::Running => "running".to_owned(),
+        BlockStatus::RunningUnconfirmed => "running · metadata unconfirmed".to_owned(),
+        BlockStatus::Submitted => "submitted".to_owned(),
+        BlockStatus::Cancelled => "cancelled".to_owned(),
+        BlockStatus::Interrupted => "interrupted".to_owned(),
+        BlockStatus::FailedToSubmit => "submit failed".to_owned(),
+    };
+    if block.flags.desynchronized {
+        format!("{status} · integration desynchronized")
+    } else {
+        status
     }
 }
 
@@ -12578,7 +14561,9 @@ fn snapshot_has_meaningful_activity(
         let Some(previous_block) = previous.blocks.iter().find(|item| item.id == block.id) else {
             return !block.output.is_empty() || block_status_needs_attention(block.status);
         };
-        if block.output.len() != previous_block.output.len() {
+        if block.effective_output_total_lines() != previous_block.effective_output_total_lines()
+            || block.output_start_line != previous_block.output_start_line
+        {
             return true;
         }
         let previous_tail = previous_block.output.last().map(StyledLine::plain_text);
@@ -12897,7 +14882,7 @@ fn build_timeline_transcript<'a>(
             );
         }
         let command_line_count = lines.len();
-        for output_line in &block.output {
+        for output_line in block.output.iter() {
             append_transcript_line(
                 &mut transcript.text,
                 &mut lines,
@@ -13009,12 +14994,6 @@ fn transcript_line_selection_range(
     let local_start = floor_char_boundary(&line.text, local_start);
     let local_end = floor_char_boundary(&line.text, local_end);
     (local_start < local_end).then(|| local_start..local_end)
-}
-
-fn timeline_scroll_is_near_bottom(handle: &ScrollHandle) -> bool {
-    let offset = handle.offset();
-    let maximum = handle.max_offset();
-    maximum.height + offset.y <= px(24.0)
 }
 
 const COMPOSER_MAX_ROWS: usize = 3;
@@ -13521,9 +15500,10 @@ mod tests {
     use super::{
         BlockSyntaxMode, COMPOSER_CHROME_HEIGHT, COMPOSER_MAX_ROWS, COMPOSER_MIN_EDITOR_HEIGHT,
         ComposerVerticalRoute, GitReviewLayout, GitReviewRenderRow, SessionBootstrapPhase,
-        SyntaxTone, TimelineSelection, TimelineTranscript, TranscriptBlock, TranscriptLine,
-        TranscriptLineKind, WARP_RUNNING_BLOCK_MIN_HEIGHT, bootstrap_phase_for_snapshot,
-        brief_status, build_workspace_search_preview, byte_offset_for_terminal_column,
+        SyntaxTone, TimelineOutputStorage, TimelineSelection, TimelineTranscript,
+        TimelineVirtualBlock, TranscriptBlock, TranscriptLine, TranscriptLineKind,
+        WARP_RUNNING_BLOCK_MIN_HEIGHT, bootstrap_phase_for_snapshot, brief_status,
+        build_workspace_search_preview, byte_offset_for_terminal_column,
         byte_range_to_input_positions, command_display_name, composer_metrics,
         composer_validation_color, composer_vertical_route, directory_change_command,
         ellipsize_middle_text, explicit_editor_rows, floor_char_boundary,
@@ -13532,8 +15512,8 @@ mod tests {
         inline_capture_visible_for, inline_suggestion_is_safe, internal_command_query,
         is_backspace_key, is_down_key, is_enter_key, is_escape_key, is_internal_command_draft,
         is_overlay_enter_artifact, is_right_key, is_tab_key, is_up_key, known_internal_command,
-        normalize_foreground_paste, parse_remote_shell_history, prompt_history_matches,
-        remove_inserted_newline_before_cursor, running_command_status,
+        merge_timeline_output, normalize_foreground_paste, parse_remote_shell_history,
+        prompt_history_matches, remove_inserted_newline_before_cursor, running_command_status,
         selected_timeline_block_ids_for, shell_diagnostics_enabled, skill_gui_arguments,
         snapshot_has_meaningful_activity, stabilized_bootstrap_phase, syntax_highlight_ranges,
         terminal_hard_wrap_ranges, timeline_selection_range_for, transcript_line_selection_range,
@@ -13543,8 +15523,9 @@ mod tests {
     use gpui::Keystroke;
     use gpui_component::input::Position;
     use nexus_domain::{
-        BlockId, BlockStatus, ByteRange, InteractionMode, PaneId, PaneKind, ProjectionSnapshot,
-        RemoteInteractionMode, SessionStatus, TerminalModes,
+        BlockId, BlockRecord, BlockStatus, ByteRange, CommandSource, InteractionMode, PaneId,
+        PaneKind, ProjectionSnapshot, RemoteInteractionMode, SessionId, SessionStatus, StyledLine,
+        StyledRun, TerminalModes, TextStyle,
     };
     use nexus_ergonomics::{CommandDecoration, CommandValidityState, CompletionSource, Suggestion};
     use nexus_git_review::{DiffHunk, DiffLine, DiffLineKind, GitFileDiff, GitFileStatus};
@@ -13583,6 +15564,88 @@ mod tests {
             maximum_argument_count,
             ui: MiniAppUi::default(),
         }
+    }
+
+    fn test_styled_line(text: &str) -> StyledLine {
+        StyledLine {
+            runs: vec![StyledRun {
+                text: text.to_owned(),
+                style: TextStyle::default(),
+                hyperlink: None,
+            }],
+            wrapped: false,
+        }
+    }
+
+    #[test]
+    fn live_virtual_output_merges_rewrites_and_appends_without_rebuilding_history() {
+        let mut record = BlockRecord::submitted(
+            SessionId::new(),
+            PaneId::new(),
+            "progress".to_owned(),
+            CommandSource::Typed,
+            None,
+            0,
+        );
+        record.mark_running(true);
+        record.output = Arc::new(vec![test_styled_line("start"), test_styled_line("10%")]);
+        record.output_total_lines = 2;
+        let mut cached = TimelineVirtualBlock {
+            record: Arc::new(record.clone()),
+            output: TimelineOutputStorage::Live(Arc::new(record.output.iter().cloned().collect())),
+            output_start_line: 0,
+            output_total_lines: 2,
+            item_start: 0,
+            collapsed: false,
+            presentation_signature: 0,
+            live_gap_before: 0,
+        };
+
+        record.output = Arc::new(vec![test_styled_line("20%"), test_styled_line("done")]);
+        record.output_start_line = 1;
+        record.output_total_lines = 3;
+        let merge = merge_timeline_output(&mut cached, &record, 1_000);
+
+        assert_eq!(merge.changed_from, Some(1));
+        assert_eq!(cached.output.len(), 3);
+        assert_eq!(
+            cached.output.get(0).map(StyledLine::plain_text).as_deref(),
+            Some("start")
+        );
+        assert_eq!(
+            cached.output.get(1).map(StyledLine::plain_text).as_deref(),
+            Some("20%")
+        );
+        assert_eq!(
+            cached.output.get(2).map(StyledLine::plain_text).as_deref(),
+            Some("done")
+        );
+
+        record.output = Arc::new(vec![StyledLine {
+            runs: Vec::new(),
+            wrapped: false,
+        }]);
+        record.output_start_line = 1;
+        record.output_total_lines = 3;
+        let erased = merge_timeline_output(&mut cached, &record, 1_000);
+        assert_eq!(erased.changed_from, Some(1));
+        assert!(
+            cached
+                .output
+                .get(1)
+                .is_some_and(|line| line.runs.is_empty())
+        );
+
+        record.output = Arc::new(Vec::new());
+        record.output_start_line = 1;
+        record.output_total_lines = 1;
+        let truncated = merge_timeline_output(&mut cached, &record, 1_000);
+        assert_eq!(truncated.changed_from, Some(1));
+        assert_eq!(cached.output.len(), 1);
+        assert_eq!(
+            cached.output.get(0).map(StyledLine::plain_text).as_deref(),
+            Some("start")
+        );
     }
 
     #[test]

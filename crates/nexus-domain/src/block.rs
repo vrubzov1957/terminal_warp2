@@ -1,6 +1,6 @@
 use crate::{BlockId, PaneId, SessionId, StyledLine};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 use time::OffsetDateTime;
 
 const MAX_PLAIN_OUTPUT_CACHE_BYTES: usize = 1024 * 1024;
@@ -21,7 +21,7 @@ pub enum CommandSource {
     Api,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BlockStatus {
     Submitted,
@@ -64,7 +64,11 @@ pub struct BlockRecord {
     pub exit_code: Option<i32>,
     pub signal: Option<i32>,
     pub duration_ms: Option<u64>,
-    pub output: Vec<StyledLine>,
+    pub output: Arc<Vec<StyledLine>>,
+    #[serde(default)]
+    pub output_start_line: usize,
+    #[serde(default)]
+    pub output_total_lines: usize,
     pub plain_output_cache: Option<String>,
     pub flags: BlockFlags,
     pub collapsed: bool,
@@ -98,7 +102,9 @@ impl BlockRecord {
             exit_code: None,
             signal: None,
             duration_ms: None,
-            output: Vec::new(),
+            output: Arc::new(Vec::new()),
+            output_start_line: 0,
+            output_total_lines: 0,
             plain_output_cache: None,
             flags: BlockFlags::default(),
             collapsed: false,
@@ -194,7 +200,15 @@ impl BlockRecord {
             exit_code: self.exit_code,
             signal: self.signal,
             duration_ms: self.duration_ms,
-            output: self.output[start..].to_vec(),
+            output: if start == 0 {
+                Arc::clone(&self.output)
+            } else {
+                Arc::new(self.output[start..].to_vec())
+            },
+            output_start_line: self.output_start_line.saturating_add(start),
+            output_total_lines: self
+                .output_total_lines
+                .max(self.output_start_line.saturating_add(self.output.len())),
             plain_output_cache: if start == 0 {
                 self.plain_output_cache.clone()
             } else {
@@ -205,6 +219,16 @@ impl BlockRecord {
             visual_epoch: self.visual_epoch,
             diagnostics: self.diagnostics.clone(),
         }
+    }
+
+    #[must_use]
+    pub fn output_end_line(&self) -> usize {
+        self.output_start_line.saturating_add(self.output.len())
+    }
+
+    #[must_use]
+    pub fn effective_output_total_lines(&self) -> usize {
+        self.output_total_lines.max(self.output_end_line())
     }
 
     #[must_use]

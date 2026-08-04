@@ -6,15 +6,14 @@ use nexus_domain::{
     SessionId, SessionStatus,
 };
 use percent_encoding::percent_decode_str;
-use std::{collections::BTreeSet, path::PathBuf};
+use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
 use url::Url;
 use vte::{Params, Parser, Perform};
 
 const DEFAULT_OSC_LIMIT: usize = 32 * 1024;
 const MAX_DIAGNOSTICS: usize = 100;
 const MAX_CATALOG_ITEMS: usize = 10_000;
-const MAX_SNAPSHOT_OUTPUT_LINES: usize = 8_000;
-const MAX_SNAPSHOT_LINES_PER_BLOCK: usize = 256;
+const MAX_STARTUP_SNAPSHOT_LINES: usize = 256;
 
 #[derive(Clone, Debug)]
 pub enum ProjectionEvent {
@@ -29,6 +28,8 @@ pub enum ProjectionEvent {
 pub struct ProjectionEngine {
     parser: Parser,
     performer: SemanticPerformer,
+    snapshot_active_block: Option<BlockId>,
+    snapshot_output_cursor: usize,
 }
 
 impl std::fmt::Debug for ProjectionEngine {
@@ -63,6 +64,8 @@ impl ProjectionEngine {
                 max_osc_payload_bytes.clamp(1_024, 1_048_576),
                 allow_file_links,
             ),
+            snapshot_active_block: None,
+            snapshot_output_cursor: 0,
         }
     }
 
@@ -302,13 +305,45 @@ impl ProjectionEngine {
             .saturating_add(self.performer.startup_transcript.line_count())
     }
 
+    /// Number of logical rows currently changing on the live publication path.
+    /// Completed history is Arc-backed and virtualized, so it must not permanently force
+    /// later short commands onto the slowest snapshot cadence.
+    #[must_use]
+    pub fn live_output_lines(&self) -> usize {
+        if self.performer.snapshot.active_block.is_some() {
+            self.performer.active_transcript.line_count()
+        } else {
+            self.performer.startup_transcript.line_count()
+        }
+    }
+
     #[must_use]
     pub fn snapshot(&mut self) -> ProjectionSnapshot {
-        self.performer
-            .flush_snapshot_output(MAX_SNAPSHOT_LINES_PER_BLOCK);
+        let active_block = self.performer.snapshot.active_block;
+        if active_block != self.snapshot_active_block {
+            self.snapshot_active_block = active_block;
+            self.snapshot_output_cursor = self.performer.active_transcript.first_retained_line();
+        }
+
+        if active_block.is_some() {
+            self.snapshot_output_cursor = self
+                .performer
+                .flush_snapshot_output_from(self.snapshot_output_cursor);
+        } else {
+            self.snapshot_output_cursor = 0;
+            self.performer.flush_startup_snapshot();
+        }
+
+        // Running output is already an ordered incremental slice and completed output is
+        // shared through Arc. The clone therefore duplicates metadata, not transcript data.
         self.performer
             .snapshot
-            .bounded_clone(MAX_SNAPSHOT_OUTPUT_LINES, MAX_SNAPSHOT_LINES_PER_BLOCK)
+            .bounded_clone(usize::MAX, usize::MAX)
+    }
+
+    #[must_use]
+    pub fn bracketed_paste_enabled(&self) -> bool {
+        self.performer.snapshot.modes.bracketed_paste
     }
 
     pub fn take_replies(&mut self) -> Vec<Vec<u8>> {
@@ -402,27 +437,62 @@ impl SemanticPerformer {
 
     fn flush_active_output(&mut self) {
         let output = self.active_transcript.styled_lines();
+        let output_start_line = self.active_transcript.first_retained_line();
+        let output_total_lines = self.active_transcript.total_line_count();
         let truncated = self.active_transcript.truncated_before();
         if let Some(block) = self.current_block_mut() {
-            block.output = output;
+            block.output = Arc::new(output);
+            block.output_start_line = output_start_line;
+            block.output_total_lines = output_total_lines;
             block.flags.output_truncated_before = truncated;
             block.plain_output_cache = None;
         }
         self.snapshot.startup_lines = self.startup_transcript.styled_lines();
     }
 
-    fn flush_snapshot_output(&mut self, max_lines_per_block: usize) {
+    fn flush_snapshot_output_from(&mut self, cursor: usize) -> usize {
+        let first_retained = self.active_transcript.first_retained_line();
+        let output_total_lines = self.active_transcript.total_line_count();
+        let dirty = self.active_transcript.dirty_absolute_range();
+        let (output_start_line, output_end_line) = match dirty {
+            Some(range) => {
+                let start = cursor
+                    .min(range.start)
+                    .max(first_retained)
+                    .min(output_total_lines);
+                let end = if cursor < output_total_lines {
+                    output_total_lines
+                } else {
+                    range.end.min(output_total_lines)
+                };
+                (start, end.max(start))
+            }
+            None if cursor < output_total_lines => (
+                cursor.max(first_retained).min(output_total_lines),
+                output_total_lines,
+            ),
+            None => (output_total_lines, output_total_lines),
+        };
         let output = self
             .active_transcript
-            .styled_tail_lines(max_lines_per_block);
-        let truncated = self.active_transcript.truncated_before()
-            || self.active_transcript.line_count() > max_lines_per_block;
+            .styled_lines_absolute_range(output_start_line, output_end_line);
+        self.active_transcript.mark_snapshot_clean();
+        let truncated = self.active_transcript.truncated_before();
         if let Some(block) = self.current_block_mut() {
-            block.output = output;
+            block.output = Arc::new(output);
+            block.output_start_line = output_start_line;
+            block.output_total_lines = output_total_lines;
             block.flags.output_truncated_before = truncated;
             block.plain_output_cache = None;
         }
-        self.snapshot.startup_lines = self.startup_transcript.styled_tail_lines(256);
+        self.flush_startup_snapshot();
+        output_total_lines
+    }
+
+    fn flush_startup_snapshot(&mut self) {
+        self.snapshot.startup_lines = self
+            .startup_transcript
+            .styled_tail_lines(MAX_STARTUP_SNAPSHOT_LINES);
     }
 
     fn handle_osc(&mut self, params: &[&[u8]]) {
@@ -1205,7 +1275,7 @@ mod tests {
     }
 
     #[test]
-    fn published_snapshot_bounds_large_block_output_tail() {
+    fn published_snapshot_materializes_only_incremental_running_output() {
         let mut engine = ProjectionEngine::new(
             SessionId::new(),
             PaneId::new(),
@@ -1214,14 +1284,88 @@ mod tests {
             true,
         );
         engine.submit_command(&command("generate output"));
+        let initial = engine.snapshot();
+        assert!(initial.blocks[0].output.is_empty());
+
+        for index in 0..100 {
+            engine.advance(format!("line {index}\r\n").as_bytes());
+        }
+        let first = engine.snapshot();
+        assert_eq!(first.blocks[0].output_start_line, 0);
+        assert_eq!(first.blocks[0].output_total_lines, 100);
+        assert_eq!(first.blocks[0].output.len(), 100);
+        assert!(!first.blocks[0].flags.output_truncated_before);
+
+        for index in 100..150 {
+            engine.advance(format!("line {index}\r\n").as_bytes());
+        }
+        let second = engine.snapshot();
+        assert_eq!(second.blocks[0].output_start_line, 100);
+        assert_eq!(second.blocks[0].output_total_lines, 150);
+        assert_eq!(second.blocks[0].output.len(), 50);
+        assert_eq!(second.blocks[0].output[0].plain_text(), "line 100");
+        assert_eq!(second.blocks[0].output[49].plain_text(), "line 149");
+        assert!(engine.retained_output_lines() >= 150);
+
+        engine.advance(b"\x1b[3A\r\x1b[2Krewritten 147");
+        let multi_line_rewrite = engine.snapshot();
+        assert_eq!(multi_line_rewrite.blocks[0].output_start_line, 147);
+        assert_eq!(multi_line_rewrite.blocks[0].output_total_lines, 150);
+        assert_eq!(multi_line_rewrite.blocks[0].output.len(), 1);
+        assert_eq!(
+            multi_line_rewrite.blocks[0].output[0].plain_text(),
+            "rewritten 147"
+        );
+
+        engine.advance(b"\x1b[149;1H\x1b[2K");
+        let erased_middle_row = engine.snapshot();
+        assert_eq!(erased_middle_row.blocks[0].output_start_line, 148);
+        assert_eq!(erased_middle_row.blocks[0].output_total_lines, 150);
+        assert_eq!(erased_middle_row.blocks[0].output.len(), 1);
+        assert!(erased_middle_row.blocks[0].output[0].runs.is_empty());
+
+        engine.advance(b"\x1b[151;1Hprogress 0%");
+        let progress = engine.snapshot();
+        assert_eq!(progress.blocks[0].output_start_line, 150);
+        assert_eq!(progress.blocks[0].output_total_lines, 151);
+        assert_eq!(progress.blocks[0].output.len(), 1);
+        engine.advance(b"\rprogress 100%");
+        let rewritten = engine.snapshot();
+        assert_eq!(rewritten.blocks[0].output_start_line, 150);
+        assert_eq!(rewritten.blocks[0].output_total_lines, 151);
+        assert_eq!(rewritten.blocks[0].output.len(), 1);
+        assert_eq!(rewritten.blocks[0].output[0].plain_text(), "progress 100%");
+    }
+
+    #[test]
+    fn completed_snapshot_reuses_full_retained_output() {
+        let mut engine = ProjectionEngine::new(
+            SessionId::new(),
+            PaneId::new(),
+            10_000,
+            DEFAULT_OSC_LIMIT,
+            true,
+        );
+        advance_trusted_marker(&mut engine, "A");
+        advance_trusted_marker(&mut engine, "B");
+        engine.submit_command(&command("generate output"));
+        advance_trusted_marker(&mut engine, "C");
         for index in 0..1_000 {
             engine.advance(format!("line {index}\r\n").as_bytes());
         }
-        let snapshot = engine.snapshot();
-        assert!(engine.retained_output_lines() >= 1_000);
-        assert_eq!(snapshot.blocks.len(), 1);
-        assert!(snapshot.blocks[0].output.len() <= MAX_SNAPSHOT_LINES_PER_BLOCK);
-        assert!(snapshot.blocks[0].flags.output_truncated_before);
+        let private_done = trusted_marker(&engine, "D");
+        engine.advance(&private_done);
+        engine.advance(&osc("133;D;0"));
+
+        let first = engine.snapshot();
+        let second = engine.snapshot();
+        assert_eq!(first.blocks[0].output.len(), 1_000);
+        assert_eq!(first.blocks[0].output_start_line, 0);
+        assert_eq!(first.blocks[0].output_total_lines, 1_000);
+        assert!(Arc::ptr_eq(
+            &first.blocks[0].output,
+            &second.blocks[0].output
+        ));
     }
 
     #[test]

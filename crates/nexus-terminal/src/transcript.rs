@@ -32,6 +32,8 @@ pub struct TranscriptBuffer {
     hyperlink: Option<String>,
     limits: TranscriptLimits,
     truncated_before: bool,
+    dropped_lines: usize,
+    dirty_range: Option<std::ops::Range<usize>>,
     suppress_output: bool,
 }
 
@@ -54,6 +56,8 @@ impl TranscriptBuffer {
             hyperlink: None,
             limits,
             truncated_before: false,
+            dropped_lines: 0,
+            dirty_range: None,
             suppress_output: false,
         }
     }
@@ -65,6 +69,8 @@ impl TranscriptBuffer {
         self.cursor_col = 0;
         self.saved_cursor = None;
         self.truncated_before = false;
+        self.dropped_lines = 0;
+        self.dirty_range = None;
     }
 
     pub fn set_suppressed(&mut self, suppressed: bool) {
@@ -100,6 +106,7 @@ impl TranscriptBuffer {
         } else {
             line.push(cell);
         }
+        self.mark_dirty_relative_row(self.cursor_row);
         self.cursor_col = (self.cursor_col + width).min(self.limits.max_columns);
         if self.cursor_col >= self.limits.max_columns {
             self.line_feed();
@@ -166,6 +173,7 @@ impl TranscriptBuffer {
             return;
         }
         self.ensure_cursor_line();
+        self.mark_dirty_relative_row(self.cursor_row);
         let line = &mut self.lines[self.cursor_row];
         match mode {
             0 => line.truncate(self.cursor_col),
@@ -188,18 +196,34 @@ impl TranscriptBuffer {
         if self.suppress_output {
             return;
         }
+        let previous_total = self.total_line_count();
         match mode {
             0 => {
+                self.mark_dirty_absolute_range(
+                    self.dropped_lines.saturating_add(self.cursor_row)..previous_total,
+                );
                 self.erase_in_line(0);
                 self.lines.truncate(self.cursor_row.saturating_add(1));
             }
             1 => {
+                self.mark_dirty_absolute_range(
+                    self.dropped_lines
+                        ..self
+                            .dropped_lines
+                            .saturating_add(self.cursor_row)
+                            .saturating_add(1),
+                );
                 for line in self.lines.iter_mut().take(self.cursor_row) {
                     line.clear();
                 }
                 self.erase_in_line(1);
             }
-            2 | 3 => self.clear(),
+            2 | 3 => {
+                self.clear();
+                if previous_total > 0 {
+                    self.dirty_range = Some(0..previous_total);
+                }
+            }
             _ => {}
         }
     }
@@ -292,7 +316,7 @@ impl TranscriptBuffer {
     /// styled cell whenever another PTY chunk arrives.
     #[must_use]
     pub fn styled_tail_lines(&self, max_lines: usize) -> Vec<StyledLine> {
-        let start = self.lines.len().saturating_sub(max_lines);
+        let start = self.styled_extent().saturating_sub(max_lines);
         self.styled_lines_from(start)
     }
 
@@ -301,10 +325,80 @@ impl TranscriptBuffer {
         self.lines.len()
     }
 
+    #[must_use]
+    pub fn first_retained_line(&self) -> usize {
+        self.dropped_lines
+    }
+
+    #[must_use]
+    pub fn total_line_count(&self) -> usize {
+        self.dropped_lines.saturating_add(self.styled_extent())
+    }
+
+    /// Materializes retained lines starting at an absolute transcript line index.
+    /// The returned vector is bounded by output produced since the caller's cursor,
+    /// rather than by the entire retained history.
+    #[must_use]
+    pub fn styled_lines_from_absolute(&self, absolute_start: usize) -> Vec<StyledLine> {
+        self.styled_lines_absolute_range(absolute_start, self.total_line_count())
+    }
+
+    #[must_use]
+    pub fn styled_lines_absolute_range(
+        &self,
+        absolute_start: usize,
+        absolute_end: usize,
+    ) -> Vec<StyledLine> {
+        let retained_start = self.first_retained_line();
+        let total = self.total_line_count();
+        let absolute_start = absolute_start.max(retained_start).min(total);
+        let absolute_end = absolute_end.max(absolute_start).min(total);
+        self.styled_lines_range_exact(
+            absolute_start.saturating_sub(retained_start),
+            absolute_end.saturating_sub(retained_start),
+        )
+    }
+
+    /// Absolute logical range changed since the preceding published snapshot.
+    /// The range may be empty after a screen erase; the total-line metadata then
+    /// tells the consumer to truncate already published rows.
+    #[must_use]
+    pub fn dirty_absolute_range(&self) -> Option<std::ops::Range<usize>> {
+        let retained_start = self.first_retained_line();
+        let total = self.total_line_count();
+        self.dirty_range.as_ref().map(|range| {
+            range.start.max(retained_start).min(total)..range.end.max(retained_start).min(total)
+        })
+    }
+
+    pub fn mark_snapshot_clean(&mut self) {
+        self.dirty_range = None;
+    }
+
+    fn styled_extent(&self) -> usize {
+        self.lines
+            .iter()
+            .rposition(|line| !line.is_empty())
+            .map_or(0, |index| index.saturating_add(1))
+    }
+
     fn styled_lines_from(&self, start: usize) -> Vec<StyledLine> {
+        self.styled_lines_range(start, self.lines.len())
+    }
+
+    fn styled_lines_range(&self, start: usize, end: usize) -> Vec<StyledLine> {
+        let mut result = self.styled_lines_range_exact(start, end);
+        while result.last().is_some_and(|line| line.runs.is_empty()) {
+            result.pop();
+        }
+        result
+    }
+
+    fn styled_lines_range_exact(&self, start: usize, end: usize) -> Vec<StyledLine> {
         let start = start.min(self.lines.len());
-        let mut result = Vec::with_capacity(self.lines.len().saturating_sub(start));
-        for cells in &self.lines[start..] {
+        let end = end.max(start).min(self.lines.len());
+        let mut result = Vec::with_capacity(end.saturating_sub(start));
+        for cells in &self.lines[start..end] {
             let mut runs: Vec<StyledRun> = Vec::new();
             for cell in cells {
                 if let Some(last) = runs.last_mut() {
@@ -330,10 +424,20 @@ impl TranscriptBuffer {
                 wrapped: false,
             });
         }
-        while result.last().is_some_and(|line| line.runs.is_empty()) {
-            result.pop();
-        }
         result
+    }
+
+    fn mark_dirty_relative_row(&mut self, row: usize) {
+        let start = self.dropped_lines.saturating_add(row);
+        self.mark_dirty_absolute_range(start..start.saturating_add(1));
+    }
+
+    fn mark_dirty_absolute_range(&mut self, range: std::ops::Range<usize>) {
+        let range = range.start.min(range.end)..range.start.max(range.end);
+        self.dirty_range = Some(match self.dirty_range.take() {
+            Some(existing) => existing.start.min(range.start)..existing.end.max(range.end),
+            None => range,
+        });
     }
 
     fn ensure_cursor_line(&mut self) {
@@ -348,6 +452,7 @@ impl TranscriptBuffer {
         }
         let overflow = self.lines.len() - self.limits.max_lines;
         self.lines.drain(0..overflow);
+        self.dropped_lines = self.dropped_lines.saturating_add(overflow);
         self.cursor_row = self.cursor_row.saturating_sub(overflow);
         self.truncated_before = true;
     }
@@ -355,10 +460,10 @@ impl TranscriptBuffer {
 
 fn ansi_color(index: u16, bright: bool) -> RgbColor {
     const NORMAL: [u32; 8] = [
-        0x1d2430, 0xf7768e, 0x9ece6a, 0xe0af68, 0x8fcfc9, 0xbb9af7, 0x2ac3de, 0xc0caf5,
+        0x1d2b3a, 0xff6d7a, 0x83e178, 0xf0c46c, 0x8fcfc9, 0xbb9af7, 0x2ac3de, 0xc0caf5,
     ];
     const BRIGHT: [u32; 8] = [
-        0x414868, 0xff899d, 0xb9f27c, 0xffc777, 0xa6ded8, 0xcba6f7, 0x7dcfff, 0xffffff,
+        0x708393, 0xff899d, 0xb9f27c, 0xffc777, 0xa6ded8, 0xcba6f7, 0x7dcfff, 0xffffff,
     ];
     let palette = if bright { &BRIGHT } else { &NORMAL };
     RgbColor::from_hex(palette[index.min(7) as usize])
@@ -389,8 +494,21 @@ mod tests {
 
     #[test]
     fn standard_blue_uses_nexus_pastel_teal_for_directory_output() {
-        assert_eq!(ansi_color(4, false), RgbColor::from_hex(0x8fcfc9));
-        assert_eq!(ansi_color(4, true), RgbColor::from_hex(0xa6ded8));
+        let normal = [
+            0x1d2b3a, 0xff6d7a, 0x83e178, 0xf0c46c, 0x8fcfc9, 0xbb9af7, 0x2ac3de, 0xc0caf5,
+        ];
+        let bright = [
+            0x708393, 0xff899d, 0xb9f27c, 0xffc777, 0xa6ded8, 0xcba6f7, 0x7dcfff, 0xffffff,
+        ];
+        for (index, expected) in normal.into_iter().enumerate() {
+            assert_eq!(
+                ansi_color(index as u16, false),
+                RgbColor::from_hex(expected)
+            );
+        }
+        for (index, expected) in bright.into_iter().enumerate() {
+            assert_eq!(ansi_color(index as u16, true), RgbColor::from_hex(expected));
+        }
     }
 
     #[test]
@@ -422,12 +540,49 @@ mod tests {
         }
 
         let tail = transcript.styled_tail_lines(32);
-        assert_eq!(tail.len(), 31);
+        assert_eq!(tail.len(), 32);
         assert_eq!(
             tail.last().map(StyledLine::plain_text).as_deref(),
             Some("line 999")
         );
         assert!(transcript.line_count() >= 1_000);
+    }
+
+    #[test]
+    fn dirty_range_tracks_multiline_rewrites_and_screen_erases() {
+        let mut transcript = TranscriptBuffer::new(TranscriptLimits::default());
+        for value in ["one", "two", "three"] {
+            for character in value.chars() {
+                transcript.print(character);
+            }
+            transcript.line_feed();
+            transcript.carriage_return();
+        }
+        transcript.mark_snapshot_clean();
+
+        transcript.cursor_position(2, 1);
+        transcript.erase_in_line(2);
+        for character in "rewritten".chars() {
+            transcript.print(character);
+        }
+        assert_eq!(transcript.dirty_absolute_range(), Some(1..2));
+        assert_eq!(
+            transcript.styled_lines_absolute_range(1, 2)[0].plain_text(),
+            "rewritten"
+        );
+
+        transcript.mark_snapshot_clean();
+        transcript.cursor_position(2, 1);
+        transcript.erase_in_line(2);
+        let erased = transcript.styled_lines_absolute_range(1, 2);
+        assert_eq!(transcript.dirty_absolute_range(), Some(1..2));
+        assert_eq!(erased.len(), 1);
+        assert!(erased[0].runs.is_empty());
+
+        transcript.mark_snapshot_clean();
+        transcript.erase_in_display(2);
+        assert_eq!(transcript.total_line_count(), 0);
+        assert_eq!(transcript.dirty_absolute_range(), Some(0..0));
     }
 
     #[test]
@@ -445,5 +600,10 @@ mod tests {
         }
         assert!(transcript.truncated_before());
         assert!(transcript.styled_lines().len() <= 2);
+        assert!(transcript.first_retained_line() > 0);
+        assert_eq!(
+            transcript.total_line_count(),
+            transcript.first_retained_line() + transcript.styled_lines().len()
+        );
     }
 }

@@ -31,17 +31,30 @@ for token in [
     "retained_output_lines",
 ]:
     require(token in session or token in projection, f"adaptive projection token missing: {token}")
-require("self.timeline_selection.is_some().then(|| self.timeline_transcript())" in pane,
+require("self.timeline_selection" in pane and ".then(|| Arc::new(self.timeline_transcript()))" in pane,
         "full selectable transcript is still built on every render")
 require("let block = &self.snapshot.blocks[*snapshot_index];" in pane,
         "timeline render still clones every materialized block")
 require("block.output.len() <= 64" in pane and "output_truncated_before" in pane,
         "semantic output enrichment is not bounded for large blocks")
-require("bounded_clone" in projection and "MAX_SNAPSHOT_OUTPUT_LINES" in projection,
-        "projection snapshots still clone unbounded output histories")
+incremental_projection = (
+    "snapshot_output_cursor" in projection
+    and (
+        "styled_lines_from_absolute" in projection
+        or "styled_lines_absolute_range" in projection
+    )
+    and "flume::unbounded()" in session
+    and "publish_snapshot" in session
+)
+legacy_bounded_projection = (
+    "MAX_SNAPSHOT_OUTPUT_LINES" in projection
+    and "clone_with_output_tail" in read("crates/nexus-domain/src/block.rs")
+)
+require("bounded_clone" in projection and (incremental_projection or legacy_bounded_projection),
+        "projection snapshots neither bound full-history cloning nor publish ordered deltas")
 block_domain = read("crates/nexus-domain/src/block.rs")
-require("clone_with_output_tail" in block_domain,
-        "block snapshot tails are not cloned through a bounded path")
+require("Arc<Vec<StyledLine>>" in block_domain,
+        "block output is not shared across projection publications")
 require("MAX_PLAIN_OUTPUT_CACHE_BYTES" in block_domain and "MAX_PLAIN_OUTPUT_CACHE_LINES" in block_domain,
         "command completion still builds an unbounded plain-output cache")
 require("terminal_hard_wrap_ranges" in pane and "extend_wrap_breaks" not in pane,
