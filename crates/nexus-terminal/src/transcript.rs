@@ -1,5 +1,7 @@
 use nexus_domain::{RgbColor, StyledLine, StyledRun, TextStyle};
-use unicode_width::UnicodeWidthChar;
+use smallvec::SmallVec;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Copy, Debug)]
 pub struct TranscriptLimits {
@@ -38,10 +40,44 @@ pub struct TranscriptBuffer {
 }
 
 #[derive(Clone, Debug)]
-struct Cell {
-    ch: char,
-    style: TextStyle,
-    hyperlink: Option<String>,
+enum Cell {
+    Blank,
+    Grapheme {
+        text: SmallVec<[u8; 8]>,
+        style: TextStyle,
+        hyperlink: Option<String>,
+    },
+    Continuation,
+}
+
+impl Cell {
+    fn blank() -> Self {
+        Self::Blank
+    }
+
+    fn is_default_blank(&self) -> bool {
+        matches!(self, Self::Blank)
+            || matches!(
+                self,
+                Self::Grapheme {
+                    text,
+                    style,
+                    hyperlink: None,
+                } if text.as_slice() == b" " && *style == TextStyle::default()
+            )
+    }
+
+    fn materialized_parts(&self) -> Option<(&str, TextStyle, Option<&str>)> {
+        match self {
+            Self::Blank => Some((" ", TextStyle::default(), None)),
+            Self::Grapheme {
+                text,
+                style,
+                hyperlink,
+            } => Some((grapheme_text(text), *style, hyperlink.as_deref())),
+            Self::Continuation => None,
+        }
+    }
 }
 
 impl TranscriptBuffer {
@@ -87,31 +123,95 @@ impl TranscriptBuffer {
             return;
         }
         self.ensure_cursor_line();
-        let width = ch.width().unwrap_or(0).max(1);
-        let line = &mut self.lines[self.cursor_row];
-        while line.len() < self.cursor_col {
-            line.push(Cell {
-                ch: ' ',
-                style: TextStyle::default(),
-                hyperlink: None,
-            });
+        if self.append_to_previous_grapheme(ch) {
+            self.mark_dirty_relative_row(self.cursor_row);
+            return;
         }
-        let cell = Cell {
-            ch,
-            style: self.style,
-            hyperlink: self.hyperlink.clone(),
+
+        let text = grapheme_bytes(ch);
+        let width = UnicodeWidthStr::width(grapheme_text(&text)).max(1);
+        let start = self.cursor_col.min(self.limits.max_columns);
+        let end = start.saturating_add(width).min(self.limits.max_columns);
+        if start >= end {
+            self.line_feed();
+            self.carriage_return();
+            return;
+        }
+
+        let style = self.style;
+        let hyperlink = self.hyperlink.clone();
+        let line = &mut self.lines[self.cursor_row];
+        ensure_line_columns(line, end);
+        for column in start..end {
+            clear_grapheme_at(line, column);
+        }
+        line[start] = Cell::Grapheme {
+            text,
+            style,
+            hyperlink,
         };
-        if self.cursor_col < line.len() {
-            line[self.cursor_col] = cell;
-        } else {
-            line.push(cell);
+        for cell in line.iter_mut().take(end).skip(start.saturating_add(1)) {
+            *cell = Cell::Continuation;
         }
         self.mark_dirty_relative_row(self.cursor_row);
-        self.cursor_col = (self.cursor_col + width).min(self.limits.max_columns);
+        self.cursor_col = end;
         if self.cursor_col >= self.limits.max_columns {
             self.line_feed();
             self.carriage_return();
         }
+    }
+
+    fn append_to_previous_grapheme(&mut self, ch: char) -> bool {
+        if self.cursor_col == 0 {
+            return false;
+        }
+        let line = &mut self.lines[self.cursor_row];
+        let Some(start) = grapheme_start_before(line, self.cursor_col) else {
+            return false;
+        };
+        let (previous, style, hyperlink) = match &line[start] {
+            Cell::Grapheme {
+                text,
+                style,
+                hyperlink,
+            } => (text.clone(), *style, hyperlink.clone()),
+            Cell::Blank | Cell::Continuation => return false,
+        };
+        let mut candidate = previous;
+        let mut encoded = [0_u8; 4];
+        candidate.extend_from_slice(ch.encode_utf8(&mut encoded).as_bytes());
+        let candidate_text = grapheme_text(&candidate);
+        if candidate_text.graphemes(true).count() != 1 {
+            return false;
+        }
+
+        let old_width = grapheme_cell_width(line, start);
+        let new_width = UnicodeWidthStr::width(candidate_text).max(1);
+        let end = start.saturating_add(new_width).min(self.limits.max_columns);
+        if end <= start {
+            return false;
+        }
+        clear_grapheme_at(line, start);
+        ensure_line_columns(line, end);
+        for column in start..end {
+            clear_grapheme_at(line, column);
+        }
+        line[start] = Cell::Grapheme {
+            text: candidate,
+            style,
+            hyperlink,
+        };
+        for cell in line.iter_mut().take(end).skip(start.saturating_add(1)) {
+            *cell = Cell::Continuation;
+        }
+        let previous_end = start.saturating_add(old_width);
+        if previous_end > end {
+            for cell in line.iter_mut().take(previous_end).skip(end) {
+                *cell = Cell::blank();
+            }
+        }
+        self.cursor_col = end;
+        true
     }
 
     pub fn line_feed(&mut self) {
@@ -130,9 +230,13 @@ impl TranscriptBuffer {
     }
 
     pub fn backspace(&mut self) {
-        if !self.suppress_output {
-            self.cursor_col = self.cursor_col.saturating_sub(1);
+        if self.suppress_output || self.cursor_col == 0 {
+            return;
         }
+        self.ensure_cursor_line();
+        let line = &self.lines[self.cursor_row];
+        self.cursor_col = grapheme_start_before(line, self.cursor_col)
+            .unwrap_or_else(|| self.cursor_col.saturating_sub(1));
     }
 
     pub fn tab(&mut self) {
@@ -160,12 +264,14 @@ impl TranscriptBuffer {
 
     pub fn cursor_back(&mut self, amount: usize) {
         self.cursor_col = self.cursor_col.saturating_sub(amount);
+        self.normalize_cursor_to_grapheme_start();
     }
 
     pub fn cursor_position(&mut self, row_one_based: usize, col_one_based: usize) {
         self.cursor_row = row_one_based.saturating_sub(1);
         self.cursor_col = col_one_based.saturating_sub(1).min(self.limits.max_columns);
         self.ensure_cursor_line();
+        self.normalize_cursor_to_grapheme_start();
     }
 
     pub fn erase_in_line(&mut self, mode: u16) {
@@ -176,15 +282,21 @@ impl TranscriptBuffer {
         self.mark_dirty_relative_row(self.cursor_row);
         let line = &mut self.lines[self.cursor_row];
         match mode {
-            0 => line.truncate(self.cursor_col),
+            0 => {
+                let truncate_at = grapheme_start_at(line, self.cursor_col)
+                    .unwrap_or(self.cursor_col)
+                    .min(line.len());
+                line.truncate(truncate_at);
+            }
             1 => {
-                let end = self.cursor_col.min(line.len().saturating_sub(1));
-                for cell in line.iter_mut().take(end.saturating_add(1)) {
-                    *cell = Cell {
-                        ch: ' ',
-                        style: TextStyle::default(),
-                        hyperlink: None,
-                    };
+                if !line.is_empty() {
+                    let end = self.cursor_col.min(line.len().saturating_sub(1));
+                    for column in 0..=end {
+                        clear_grapheme_at(line, column);
+                        if column < line.len() {
+                            line[column] = Cell::blank();
+                        }
+                    }
                 }
             }
             2 => line.clear(),
@@ -237,6 +349,16 @@ impl TranscriptBuffer {
             self.cursor_row = row;
             self.cursor_col = col;
             self.ensure_cursor_line();
+            self.normalize_cursor_to_grapheme_start();
+        }
+    }
+
+    fn normalize_cursor_to_grapheme_start(&mut self) {
+        let Some(line) = self.lines.get(self.cursor_row) else {
+            return;
+        };
+        if let Some(start) = grapheme_start_at(line, self.cursor_col) {
+            self.cursor_col = start;
         }
     }
 
@@ -400,17 +522,24 @@ impl TranscriptBuffer {
         let mut result = Vec::with_capacity(end.saturating_sub(start));
         for cells in &self.lines[start..end] {
             let mut runs: Vec<StyledRun> = Vec::new();
-            for cell in cells {
+            let extent = cells
+                .iter()
+                .rposition(|cell| !cell.is_default_blank())
+                .map_or(0, |index| index.saturating_add(1));
+            for cell in &cells[..extent] {
+                let Some((text, style, hyperlink)) = cell.materialized_parts() else {
+                    continue;
+                };
                 if let Some(last) = runs.last_mut() {
-                    if last.style == cell.style && last.hyperlink == cell.hyperlink {
-                        last.text.push(cell.ch);
+                    if last.style == style && last.hyperlink.as_deref() == hyperlink {
+                        last.text.push_str(text);
                         continue;
                     }
                 }
                 runs.push(StyledRun {
-                    text: cell.ch.to_string(),
-                    style: cell.style,
-                    hyperlink: cell.hyperlink.clone(),
+                    text: text.to_owned(),
+                    style,
+                    hyperlink: hyperlink.map(ToOwned::to_owned),
                 });
             }
             while runs
@@ -455,6 +584,68 @@ impl TranscriptBuffer {
         self.dropped_lines = self.dropped_lines.saturating_add(overflow);
         self.cursor_row = self.cursor_row.saturating_sub(overflow);
         self.truncated_before = true;
+    }
+}
+
+fn grapheme_bytes(ch: char) -> SmallVec<[u8; 8]> {
+    let mut encoded = [0_u8; 4];
+    SmallVec::from_slice(ch.encode_utf8(&mut encoded).as_bytes())
+}
+
+fn grapheme_text(bytes: &[u8]) -> &str {
+    std::str::from_utf8(bytes).expect("grapheme cells contain valid UTF-8")
+}
+
+fn ensure_line_columns(line: &mut Vec<Cell>, columns: usize) {
+    while line.len() < columns {
+        line.push(Cell::blank());
+    }
+}
+
+fn grapheme_start_before(line: &[Cell], cursor_col: usize) -> Option<usize> {
+    if line.is_empty() || cursor_col == 0 {
+        return None;
+    }
+    grapheme_start_at(
+        line,
+        cursor_col
+            .saturating_sub(1)
+            .min(line.len().saturating_sub(1)),
+    )
+}
+
+fn grapheme_start_at(line: &[Cell], column: usize) -> Option<usize> {
+    if column >= line.len() {
+        return None;
+    }
+    let mut current = column;
+    loop {
+        match line.get(current)? {
+            Cell::Blank | Cell::Grapheme { .. } => return Some(current),
+            Cell::Continuation if current > 0 => current -= 1,
+            Cell::Continuation => return None,
+        }
+    }
+}
+
+fn grapheme_cell_width(line: &[Cell], start: usize) -> usize {
+    if !matches!(line.get(start), Some(Cell::Blank | Cell::Grapheme { .. })) {
+        return 0;
+    }
+    1 + line
+        .iter()
+        .skip(start.saturating_add(1))
+        .take_while(|cell| matches!(cell, Cell::Continuation))
+        .count()
+}
+
+fn clear_grapheme_at(line: &mut [Cell], column: usize) {
+    let Some(start) = grapheme_start_at(line, column) else {
+        return;
+    };
+    let width = grapheme_cell_width(line, start);
+    for cell in line.iter_mut().skip(start).take(width.max(1)) {
+        *cell = Cell::blank();
     }
 }
 
@@ -583,6 +774,56 @@ mod tests {
         transcript.erase_in_display(2);
         assert_eq!(transcript.total_line_count(), 0);
         assert_eq!(transcript.dirty_absolute_range(), Some(0..0));
+    }
+
+    #[test]
+    fn wide_emoji_occupies_two_terminal_cells_without_padding_text() {
+        let mut transcript = TranscriptBuffer::new(TranscriptLimits::default());
+        for character in "A💩B".chars() {
+            transcript.print(character);
+        }
+
+        assert_eq!(transcript.cursor_col, 4);
+        assert_eq!(transcript.styled_lines()[0].plain_text(), "A💩B");
+    }
+
+    #[test]
+    fn zwj_emoji_stays_one_grapheme_during_overwrite() {
+        let mut transcript = TranscriptBuffer::new(TranscriptLimits::default());
+        for character in "👨‍👩‍👧‍👦!".chars() {
+            transcript.print(character);
+        }
+        assert_eq!(transcript.cursor_col, 3);
+        assert_eq!(transcript.styled_lines()[0].plain_text(), "👨‍👩‍👧‍👦!");
+
+        transcript.carriage_return();
+        for character in "ok".chars() {
+            transcript.print(character);
+        }
+        assert_eq!(transcript.styled_lines()[0].plain_text(), "ok!");
+    }
+
+    #[test]
+    fn backspace_crosses_a_wide_grapheme_as_one_cell_unit() {
+        let mut transcript = TranscriptBuffer::new(TranscriptLimits::default());
+        for character in "A👍🏽".chars() {
+            transcript.print(character);
+        }
+        transcript.backspace();
+        transcript.print('B');
+
+        assert_eq!(transcript.styled_lines()[0].plain_text(), "AB");
+    }
+
+    #[test]
+    fn combining_mark_and_flag_keep_terminal_column_width() {
+        let mut transcript = TranscriptBuffer::new(TranscriptLimits::default());
+        for character in "e\u{301}🇷🇺".chars() {
+            transcript.print(character);
+        }
+
+        assert_eq!(transcript.cursor_col, 3);
+        assert_eq!(transcript.styled_lines()[0].plain_text(), "e\u{301}🇷🇺");
     }
 
     #[test]

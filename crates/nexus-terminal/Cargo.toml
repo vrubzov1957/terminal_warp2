@@ -9,6 +9,7 @@ license.workspace = true
 nexus-domain = { path = "../nexus-domain" }
 vte.workspace = true
 unicode-width.workspace = true
+unicode-segmentation.workspace = true
 smallvec.workspace = true
 tracing.workspace = true
 time.workspace = true

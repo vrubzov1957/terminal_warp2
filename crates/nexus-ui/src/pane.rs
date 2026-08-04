@@ -82,7 +82,8 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use unicode_width::UnicodeWidthChar;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Debug)]
 enum OverlayPayload {
@@ -314,6 +315,9 @@ enum TimelineVirtualItem {
         line_offset: usize,
         absolute_line: usize,
         line: StyledLine,
+        prepared_text: Arc<str>,
+        prepared_wrap_ranges: Arc<[std::ops::Range<usize>]>,
+        fits_terminal_row: bool,
     },
     BlockFooter(TimelineVirtualBlock),
 }
@@ -328,6 +332,7 @@ struct TimelineVirtualModel {
     source_generation: u64,
     structure_signature: u64,
     typography_signature: u64,
+    wrap_columns: usize,
 }
 
 impl TimelineVirtualModel {
@@ -386,15 +391,40 @@ impl TimelineVirtualModel {
         if local_index <= output_len {
             let line_offset = local_index.saturating_sub(1);
             let line = block.output.get(line_offset)?.clone();
+            let prepared_text: Arc<str> = Arc::from(line.plain_text());
+            let prepared_wrap_ranges: Arc<[std::ops::Range<usize>]> = Arc::from(
+                terminal_hard_wrap_ranges(prepared_text.as_ref(), self.wrap_columns),
+            );
+            let fits_terminal_row =
+                terminal_text_fits_row(prepared_text.as_ref(), self.wrap_columns);
             return Some(TimelineVirtualItem::BlockOutput {
                 block: block.clone(),
                 line_offset,
                 absolute_line: block.output_start_line.saturating_add(line_offset),
                 line,
+                prepared_text,
+                prepared_wrap_ranges,
+                fits_terminal_row,
             });
         }
         (local_index == output_len.saturating_add(1))
             .then(|| TimelineVirtualItem::BlockFooter(block.clone()))
+    }
+
+    fn block_id_for_item(&self, index: usize) -> Option<BlockId> {
+        let block_index = self
+            .blocks
+            .partition_point(|block| block.item_start <= index)
+            .checked_sub(1)?;
+        let block = self.blocks.get(block_index)?;
+        (index <= block.footer_index()).then_some(block.record.id)
+    }
+
+    fn footer_index_for_block(&self, block_id: BlockId) -> Option<usize> {
+        self.blocks
+            .iter()
+            .find(|block| block.record.id == block_id)
+            .map(TimelineVirtualBlock::footer_index)
     }
 
     fn transcript_blocks(&self) -> Vec<BlockRecord> {
@@ -409,6 +439,243 @@ impl TimelineVirtualModel {
             })
             .collect()
     }
+}
+
+const TIMELINE_VIEWPORT_CACHE_LIMIT: usize = 768;
+const TIMELINE_VIEWPORT_CACHE_MARGIN: usize = 48;
+
+#[derive(Debug, Default)]
+struct TimelineViewportPipeline {
+    item_cache: HashMap<usize, Arc<TimelineVirtualItem>>,
+    current_requested_start: Option<usize>,
+    current_requested_end: usize,
+    last_materialized: Option<std::ops::Range<usize>>,
+    last_visible: Option<std::ops::Range<usize>>,
+    cache_hits: u64,
+    cache_misses: u64,
+}
+
+impl TimelineViewportPipeline {
+    fn record_request(&mut self, index: usize) {
+        self.current_requested_start = Some(
+            self.current_requested_start
+                .map_or(index, |start| start.min(index)),
+        );
+        self.current_requested_end = self.current_requested_end.max(index.saturating_add(1));
+    }
+
+    fn current_requested_range(&self) -> Option<std::ops::Range<usize>> {
+        self.current_requested_start
+            .map(|start| start..self.current_requested_end.max(start))
+    }
+
+    fn last_materialized_range(&self) -> Option<std::ops::Range<usize>> {
+        self.last_materialized.clone()
+    }
+
+    fn begin_frame(&mut self, item_count: usize) {
+        self.last_materialized = self
+            .current_requested_range()
+            .map(|range| range.start.min(item_count)..range.end.min(item_count));
+        self.current_requested_start = None;
+        self.current_requested_end = 0;
+        self.prune_to_materialized_window(item_count);
+    }
+
+    fn item(
+        &mut self,
+        index: usize,
+        model: &TimelineVirtualModel,
+    ) -> Option<Arc<TimelineVirtualItem>> {
+        self.record_request(index);
+        if let Some(item) = self.item_cache.get(&index).cloned() {
+            self.cache_hits = self.cache_hits.saturating_add(1);
+            return Some(item);
+        }
+        let item = Arc::new(model.item(index)?);
+        self.cache_misses = self.cache_misses.saturating_add(1);
+        self.item_cache.insert(index, Arc::clone(&item));
+        if self.item_cache.len() > TIMELINE_VIEWPORT_CACHE_LIMIT {
+            let half = TIMELINE_VIEWPORT_CACHE_LIMIT / 2;
+            let start = index.saturating_sub(half);
+            let end = index.saturating_add(half).saturating_add(1);
+            self.item_cache
+                .retain(|cached_index, _| *cached_index >= start && *cached_index < end);
+        }
+        Some(item)
+    }
+
+    fn invalidate_from(&mut self, start: usize) {
+        self.item_cache.retain(|index, _| *index < start);
+        self.last_materialized = self
+            .last_materialized
+            .take()
+            .and_then(|range| (range.start < start).then_some(range.start..range.end.min(start)));
+        self.last_visible = self
+            .last_visible
+            .take()
+            .and_then(|range| (range.start < start).then_some(range.start..range.end.min(start)));
+    }
+
+    fn clear(&mut self) {
+        self.item_cache.clear();
+        self.current_requested_start = None;
+        self.current_requested_end = 0;
+        self.last_materialized = None;
+        self.last_visible = None;
+    }
+
+    fn capture_visible_range(&mut self, list: &ListState) {
+        let Some(materialized) = self.last_materialized.clone() else {
+            self.last_visible = None;
+            return;
+        };
+        let viewport = list.viewport_bounds();
+        let viewport_top = viewport.origin.y;
+        let viewport_bottom = viewport.origin.y + viewport.size.height;
+        let mut start = None;
+        let mut end = 0usize;
+        for index in materialized {
+            let Some(bounds) = list.bounds_for_item(index) else {
+                continue;
+            };
+            let item_bottom = bounds.origin.y + bounds.size.height;
+            if bounds.origin.y < viewport_bottom && item_bottom > viewport_top {
+                start = Some(start.map_or(index, |value: usize| value.min(index)));
+                end = end.max(index.saturating_add(1));
+            }
+        }
+        self.last_visible = start.map(|start| start..end);
+    }
+
+    fn prune_to_materialized_window(&mut self, item_count: usize) {
+        self.item_cache.retain(|index, _| *index < item_count);
+        let Some(range) = self.last_materialized.as_ref() else {
+            if self.item_cache.len() > TIMELINE_VIEWPORT_CACHE_LIMIT {
+                self.item_cache.clear();
+            }
+            return;
+        };
+        let start = range.start.saturating_sub(TIMELINE_VIEWPORT_CACHE_MARGIN);
+        let end = range
+            .end
+            .saturating_add(TIMELINE_VIEWPORT_CACHE_MARGIN)
+            .min(item_count);
+        self.item_cache
+            .retain(|index, _| *index >= start && *index < end);
+    }
+
+    fn materialized_item_count(&self) -> usize {
+        self.last_materialized
+            .as_ref()
+            .map_or(0, |range| range.len())
+    }
+
+    fn visible_item_count(&self) -> usize {
+        self.last_visible.as_ref().map_or(0, |range| range.len())
+    }
+
+    fn cache_item_count(&self) -> usize {
+        self.item_cache.len()
+    }
+
+    fn cache_hits(&self) -> u64 {
+        self.cache_hits
+    }
+
+    fn cache_misses(&self) -> u64 {
+        self.cache_misses
+    }
+
+    fn requested_or_materialized_range(&self) -> Option<std::ops::Range<usize>> {
+        self.current_requested_range()
+            .or_else(|| self.last_materialized_range())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum BackgroundCompletionAttention {
+    #[default]
+    Idle,
+    Running(BlockId),
+    Unread {
+        block_id: BlockId,
+        failed: bool,
+    },
+    Acknowledged(BlockId),
+}
+
+impl BackgroundCompletionAttention {
+    fn observe(
+        &mut self,
+        tab_active: bool,
+        lifecycle: Option<(BlockId, BlockStatus, Option<i32>)>,
+    ) {
+        let Some((block_id, status, exit_code)) = lifecycle else {
+            return;
+        };
+        let running = matches!(
+            status,
+            BlockStatus::Submitted | BlockStatus::Running | BlockStatus::RunningUnconfirmed
+        );
+        let completed = matches!(
+            status,
+            BlockStatus::Completed
+                | BlockStatus::Cancelled
+                | BlockStatus::Interrupted
+                | BlockStatus::FailedToSubmit
+        );
+        if running {
+            *self = Self::Running(block_id);
+            return;
+        }
+        if !completed {
+            return;
+        }
+        let failed = match status {
+            BlockStatus::Completed => exit_code.is_some_and(|code| code != 0),
+            BlockStatus::Cancelled | BlockStatus::Interrupted | BlockStatus::FailedToSubmit => true,
+            BlockStatus::Submitted | BlockStatus::Running | BlockStatus::RunningUnconfirmed => {
+                false
+            }
+        };
+        if tab_active {
+            *self = Self::Acknowledged(block_id);
+            return;
+        }
+        match *self {
+            Self::Unread {
+                block_id: unread_id,
+                ..
+            } if unread_id == block_id => {
+                *self = Self::Unread { block_id, failed };
+            }
+            Self::Acknowledged(acknowledged_id) if acknowledged_id == block_id => {}
+            Self::Running(running_id) if running_id == block_id => {
+                *self = Self::Unread { block_id, failed };
+            }
+            Self::Idle | Self::Running(_) | Self::Acknowledged(_) | Self::Unread { .. } => {
+                *self = Self::Unread { block_id, failed };
+            }
+        }
+    }
+
+    fn acknowledge(&mut self) {
+        if let Self::Unread { block_id, .. } = *self {
+            *self = Self::Acknowledged(block_id);
+        }
+    }
+
+    fn failed(self) -> Option<bool> {
+        match self {
+            Self::Unread { failed, .. } => Some(failed),
+            Self::Idle | Self::Running(_) | Self::Acknowledged(_) => None,
+        }
+    }
+}
+
+fn timeline_overdraw_pixels(font_size: f32, line_height: f32) -> Pixels {
+    px((font_size * line_height * 4.0).clamp(48.0, 96.0))
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -585,6 +852,12 @@ struct PanePerformanceMetrics {
     snapshot_updates: u64,
     snapshot_repaints: u64,
     last_item_count: usize,
+    materialized_items: usize,
+    visible_items: usize,
+    viewport_cache_items: usize,
+    viewport_overdraw_px: f32,
+    viewport_cache_hits: u64,
+    viewport_cache_misses: u64,
 }
 
 impl Default for PanePerformanceMetrics {
@@ -600,6 +873,12 @@ impl Default for PanePerformanceMetrics {
             snapshot_updates: 0,
             snapshot_repaints: 0,
             last_item_count: 0,
+            materialized_items: 0,
+            visible_items: 0,
+            viewport_cache_items: 0,
+            viewport_overdraw_px: 0.0,
+            viewport_cache_hits: 0,
+            viewport_cache_misses: 0,
         }
     }
 }
@@ -616,6 +895,23 @@ impl PanePerformanceMetrics {
         self.model_sync_total = self.model_sync_total.saturating_add(elapsed);
         self.model_sync_max = self.model_sync_max.max(elapsed);
         self.last_item_count = item_count;
+    }
+
+    fn record_viewport(
+        &mut self,
+        materialized_items: usize,
+        visible_items: usize,
+        viewport_cache_items: usize,
+        viewport_overdraw_px: f32,
+        viewport_cache_hits: u64,
+        viewport_cache_misses: u64,
+    ) {
+        self.materialized_items = materialized_items;
+        self.visible_items = visible_items;
+        self.viewport_cache_items = viewport_cache_items;
+        self.viewport_overdraw_px = viewport_overdraw_px;
+        self.viewport_cache_hits = viewport_cache_hits;
+        self.viewport_cache_misses = viewport_cache_misses;
     }
 
     fn record_snapshot_update(&mut self, repaint: bool) {
@@ -640,6 +936,12 @@ impl PanePerformanceMetrics {
                 %session_id,
                 interval_ms = interval.as_millis(),
                 virtual_items = self.last_item_count,
+                materialized_items = self.materialized_items,
+                visible_items = self.visible_items,
+                viewport_cache_items = self.viewport_cache_items,
+                viewport_overdraw_px = self.viewport_overdraw_px,
+                viewport_cache_hits = self.viewport_cache_hits,
+                viewport_cache_misses = self.viewport_cache_misses,
                 render_samples = self.render_samples,
                 render_average_ms,
                 render_max_ms,
@@ -657,6 +959,12 @@ impl PanePerformanceMetrics {
                 %session_id,
                 interval_ms = interval.as_millis(),
                 virtual_items = self.last_item_count,
+                materialized_items = self.materialized_items,
+                visible_items = self.visible_items,
+                viewport_cache_items = self.viewport_cache_items,
+                viewport_overdraw_px = self.viewport_overdraw_px,
+                viewport_cache_hits = self.viewport_cache_hits,
+                viewport_cache_misses = self.viewport_cache_misses,
                 render_samples = self.render_samples,
                 render_average_ms,
                 render_max_ms,
@@ -961,8 +1269,11 @@ pub struct PaneView {
     timeline_scroll: ScrollHandle,
     timeline_list: ListState,
     timeline_virtual_model: Rc<RefCell<TimelineVirtualModel>>,
+    timeline_viewport_pipeline: Rc<RefCell<TimelineViewportPipeline>>,
     performance_metrics: PanePerformanceMetrics,
     pending_scroll_to_tail: bool,
+    hovered_timeline_block: Option<BlockId>,
+    background_completion_attention: BackgroundCompletionAttention,
     timeline_selection: Option<TimelineSelection>,
     open_block_menu: Option<BlockMenuState>,
     hovered_output_target: Option<OutputTargetKey>,
@@ -1249,6 +1560,14 @@ impl PaneView {
             .iter()
             .map(|block| block.id)
             .collect::<HashSet<_>>();
+        let mut background_completion_attention = BackgroundCompletionAttention::default();
+        background_completion_attention.observe(
+            true,
+            initial_snapshot
+                .blocks
+                .last()
+                .map(|block| (block.id, block.status, block.exit_code)),
+        );
         let mut view = Self {
             snapshot: initial_snapshot,
             session_id: initial_session,
@@ -1318,10 +1637,17 @@ impl PaneView {
             tab_active: true,
             focused_block: None,
             timeline_scroll: ScrollHandle::new(),
-            timeline_list: ListState::new(0, ListAlignment::Bottom, px(480.0)),
+            timeline_list: ListState::new(
+                0,
+                ListAlignment::Bottom,
+                timeline_overdraw_pixels(config.terminal.font_size, config.terminal.line_height),
+            ),
             timeline_virtual_model: Rc::new(RefCell::new(TimelineVirtualModel::default())),
+            timeline_viewport_pipeline: Rc::new(RefCell::new(TimelineViewportPipeline::default())),
             performance_metrics: PanePerformanceMetrics::default(),
             pending_scroll_to_tail: true,
+            hovered_timeline_block: None,
+            background_completion_attention,
             timeline_selection: None,
             open_block_menu: None,
             hovered_output_target: None,
@@ -1978,6 +2304,8 @@ impl PaneView {
                             .blocks
                             .last()
                             .map(|block| (block.id, block.status, block.exit_code));
+                        this.background_completion_attention
+                            .observe(this.tab_active, new_last_block_state);
                         let lifecycle_changed = old_session_status != this.snapshot.status
                             || old_active_block != this.snapshot.active_block
                             || old_block_count != this.snapshot.blocks.len()
@@ -2584,10 +2912,14 @@ impl PaneView {
 
     pub fn focus_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.tab_active = true;
+        self.background_completion_attention.acknowledge();
         self.route_focus(self.effective_mode(), window, cx);
     }
 
     pub fn set_tab_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if active {
+            self.background_completion_attention.acknowledge();
+        }
         if self.tab_active == active {
             return;
         }
@@ -2598,6 +2930,11 @@ impl PaneView {
             }
         }
         cx.notify();
+    }
+
+    #[must_use]
+    pub fn background_completion_failed(&self) -> Option<bool> {
+        self.background_completion_attention.failed()
     }
 
     /// Clear the transient whole-block focus highlight when the user moves on to
@@ -6082,9 +6419,17 @@ impl PaneView {
         if model.item_count == 0 {
             return None;
         }
-        let scroll_top = self.timeline_list.logical_scroll_top();
-        let search_start = scroll_top.item_ix.saturating_sub(4);
-        let search_end = search_start.saturating_add(512).min(model.item_count);
+        let materialized = self
+            .timeline_viewport_pipeline
+            .borrow()
+            .requested_or_materialized_range()
+            .unwrap_or_else(|| {
+                let scroll_top = self.timeline_list.logical_scroll_top();
+                scroll_top.item_ix.saturating_sub(4)
+                    ..scroll_top.item_ix.saturating_add(64).min(model.item_count)
+            });
+        let search_start = materialized.start.min(model.item_count);
+        let search_end = materialized.end.max(search_start).min(model.item_count);
         let (item_index, bounds) = (search_start..search_end).find_map(|index| {
             self.timeline_list
                 .bounds_for_item(index)
@@ -6132,7 +6477,7 @@ impl PaneView {
             TimelineVirtualItem::BlockOutput {
                 block,
                 line_offset,
-                line,
+                prepared_wrap_ranges,
                 ..
             } => {
                 let transcript_block = transcript.block(block.record.id)?;
@@ -6141,8 +6486,7 @@ impl PaneView {
                         .command_line_count
                         .saturating_add(line_offset),
                 )?;
-                let ranges =
-                    terminal_hard_wrap_ranges(&line.plain_text(), self.terminal_wrap_columns());
+                let ranges = prepared_wrap_ranges;
                 let line_height = px((self.config.terminal.font_size
                     * self.config.terminal.line_height)
                     .max(1.0));
@@ -6477,6 +6821,7 @@ impl PaneView {
         let source_generation = self.snapshot.generation;
         let structure_signature = self.timeline_structure_signature();
         let typography_signature = self.timeline_typography_signature();
+        let wrap_columns = self.terminal_wrap_columns();
         {
             let model = self.timeline_virtual_model.borrow();
             if model.source_generation == source_generation
@@ -6567,7 +6912,9 @@ impl PaneView {
                 })
                 .collect();
             model.typography_signature = typography_signature;
+            model.wrap_columns = wrap_columns;
             model.recalculate_item_starts();
+            self.timeline_viewport_pipeline.borrow_mut().clear();
             self.timeline_list.reset(model.item_count);
         } else {
             model.restored_context = restored_context;
@@ -6629,11 +6976,16 @@ impl PaneView {
             }
 
             model.typography_signature = typography_signature;
+            model.wrap_columns = wrap_columns;
             model.recalculate_item_starts();
             if typography_changed {
+                self.timeline_viewport_pipeline.borrow_mut().clear();
                 self.timeline_list.reset(model.item_count);
             } else if let Some(start) = changed_from {
                 let start = start.min(old_item_count).min(model.item_count);
+                self.timeline_viewport_pipeline
+                    .borrow_mut()
+                    .invalidate_from(start);
                 self.timeline_list.splice(
                     start..old_item_count,
                     model.item_count.saturating_sub(start),
@@ -6726,6 +7078,48 @@ impl PaneView {
         hasher.finish()
     }
 
+    fn timeline_block_at_virtual_position(&self, position: Point<Pixels>) -> Option<BlockId> {
+        let mut range = self
+            .timeline_viewport_pipeline
+            .borrow()
+            .requested_or_materialized_range()?;
+        let model = self.timeline_virtual_model.borrow();
+        range.find_map(|index| {
+            self.timeline_list
+                .bounds_for_item(index)
+                .filter(|bounds| bounds.contains(&position))
+                .and_then(|_| model.block_id_for_item(index))
+        })
+    }
+
+    fn timeline_block_needs_scroll_to_bottom(&self, block_id: BlockId) -> bool {
+        let model = self.timeline_virtual_model.borrow();
+        let Some(footer_index) = model.footer_index_for_block(block_id) else {
+            return false;
+        };
+        let viewport = self.timeline_list.viewport_bounds();
+        if let Some(bounds) = self.timeline_list.bounds_for_item(footer_index) {
+            return bounds.origin.y + bounds.size.height
+                > viewport.origin.y + viewport.size.height + px(1.0);
+        }
+        self.timeline_viewport_pipeline
+            .borrow()
+            .requested_or_materialized_range()
+            .is_some_and(|range| footer_index >= range.end)
+    }
+
+    fn scroll_to_timeline_block_bottom(&mut self, block_id: BlockId, cx: &mut Context<Self>) {
+        let footer_index = self
+            .timeline_virtual_model
+            .borrow()
+            .footer_index_for_block(block_id);
+        if let Some(footer_index) = footer_index {
+            self.pending_scroll_to_tail = false;
+            self.timeline_list.scroll_to_reveal_item(footer_index);
+            cx.notify();
+        }
+    }
+
     fn timeline_at_tail(&self) -> bool {
         let offset = self.timeline_list.logical_scroll_top();
         offset.item_ix >= self.timeline_list.item_count()
@@ -6737,6 +7131,22 @@ impl PaneView {
         }
         self.sync_timeline_virtual_model();
         let item_count = self.timeline_virtual_model.borrow().item_count;
+        {
+            let mut viewport = self.timeline_viewport_pipeline.borrow_mut();
+            viewport.begin_frame(item_count);
+            viewport.capture_visible_range(&self.timeline_list);
+            self.performance_metrics.record_viewport(
+                viewport.materialized_item_count(),
+                viewport.visible_item_count(),
+                viewport.cache_item_count(),
+                timeline_overdraw_pixels(
+                    self.config.terminal.font_size,
+                    self.config.terminal.line_height,
+                ) / px(1.0),
+                viewport.cache_hits(),
+                viewport.cache_misses(),
+            );
+        }
         if self.pending_scroll_to_tail {
             self.timeline_list.scroll_to(ListOffset {
                 item_ix: item_count,
@@ -6811,17 +7221,24 @@ impl PaneView {
             startup_line_count: self.timeline_virtual_model.borrow().startup_lines.len(),
         });
         let model = Rc::clone(&self.timeline_virtual_model);
+        let viewport_pipeline = Rc::clone(&self.timeline_viewport_pipeline);
         let list_state = self.timeline_list.clone();
         let virtual_list = list(list_state, move |index, window, cx: &mut App| {
-            let item = model.borrow().item(index);
+            let item = {
+                let model = model.borrow();
+                viewport_pipeline.borrow_mut().item(index, &model)
+            };
             item.map_or_else(
                 || div().h(px(1.0)).w_full().into_any_element(),
-                |item| render_timeline_virtual_item(item, &render_state, window, cx),
+                |item| render_timeline_virtual_item(item.as_ref(), &render_state, window, cx),
             )
         })
         .flex_1()
         .w_full()
         .min_h_0();
+        let scroll_block_to_bottom = self
+            .hovered_timeline_block
+            .filter(|block_id| self.timeline_block_needs_scroll_to_bottom(*block_id));
 
         div()
             .key_context(pane_context)
@@ -6873,6 +7290,7 @@ impl PaneView {
             .child(
                 div()
                     .id("block-timeline-virtualized")
+                    .relative()
                     .flex()
                     .flex_col()
                     .flex_1()
@@ -6880,16 +7298,52 @@ impl PaneView {
                     .min_h_0()
                     .overflow_hidden()
                     .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                        if event.dragging()
+                        let hovered = this.timeline_block_at_virtual_position(event.position);
+                        let hover_changed = this.hovered_timeline_block != hovered;
+                        this.hovered_timeline_block = hovered;
+                        let selection_changed = event.dragging()
                             && event.pressed_button == Some(MouseButton::Left)
-                            && let Some(offset) =
-                                this.timeline_text_offset_at_position(event.position)
-                            && this.extend_timeline_selection(offset)
-                        {
+                            && this
+                                .timeline_text_offset_at_position(event.position)
+                                .is_some_and(|offset| this.extend_timeline_selection(offset));
+                        if hover_changed || selection_changed {
                             cx.notify();
                         }
                     }))
-                    .child(virtual_list),
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        if !*hovered && this.hovered_timeline_block.take().is_some() {
+                            cx.notify();
+                        }
+                    }))
+                    .child(virtual_list)
+                    .when_some(scroll_block_to_bottom, |this, block_id| {
+                        this.child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "scroll-block-to-bottom-{block_id}"
+                                )))
+                                .absolute()
+                                .right(px(14.0))
+                                .bottom(px(12.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(30.0))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(Palette::border())
+                                .bg(Palette::surface_raised())
+                                .text_size(px(18.0))
+                                .text_color(Palette::foreground())
+                                .cursor_pointer()
+                                .hover(|this| this.bg(Palette::surface_muted()))
+                                .child("↓")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.scroll_to_timeline_block_bottom(block_id, cx);
+                                })),
+                        )
+                    }),
             )
             .when_some(footer, |this, footer| this.child(footer))
             .when(self.open_block_menu.is_some(), |this| {
@@ -11103,7 +11557,7 @@ impl Render for PaneView {
 }
 
 fn render_timeline_virtual_item(
-    item: TimelineVirtualItem,
+    item: &TimelineVirtualItem,
     state: &Arc<TimelineVirtualRenderState>,
     window: &mut Window,
     cx: &mut App,
@@ -11154,7 +11608,7 @@ fn render_timeline_virtual_item(
             .pb_1()
             .text_size(px(9.5))
             .text_color(Palette::faint())
-            .child(title)
+            .child(title.clone())
             .into_any_element(),
         TimelineVirtualItem::StartupLine { index, line } => {
             let is_last = index.saturating_add(1) == state.startup_line_count;
@@ -11164,8 +11618,8 @@ fn render_timeline_virtual_item(
                 .px_3()
                 .when(is_last, |this| this.pb_3())
                 .child(render_output_line(
-                    ("startup-virtual-line", index),
-                    &line,
+                    ("startup-virtual-line", *index),
+                    line,
                     Palette::muted(),
                     None,
                     state.font_family.clone(),
@@ -11173,23 +11627,29 @@ fn render_timeline_virtual_item(
                 .into_any_element()
         }
         TimelineVirtualItem::BlockHeader(block) => {
-            render_timeline_virtual_block_header(&block, state, window, cx)
+            render_timeline_virtual_block_header(block, state, window, cx)
         }
         TimelineVirtualItem::BlockOutput {
             block,
             line_offset,
             absolute_line,
             line,
+            prepared_text,
+            prepared_wrap_ranges,
+            fits_terminal_row,
         } => render_timeline_virtual_output_line(
-            &block,
-            line_offset,
-            absolute_line,
-            &line,
+            block,
+            *line_offset,
+            *absolute_line,
+            line,
+            prepared_text,
+            prepared_wrap_ranges,
+            *fits_terminal_row,
             state,
             window,
         ),
         TimelineVirtualItem::BlockFooter(block) => {
-            render_timeline_virtual_block_footer(&block, state, window)
+            render_timeline_virtual_block_footer(block, state, window)
         }
     }
 }
@@ -11237,6 +11697,7 @@ fn render_timeline_virtual_block_header(
                 render_timeline_virtual_transcript_line(
                     record,
                     line,
+                    None,
                     None,
                     state,
                     false,
@@ -11473,6 +11934,9 @@ fn render_timeline_virtual_output_line(
     line_offset: usize,
     absolute_line: usize,
     line: &StyledLine,
+    prepared_text: &Arc<str>,
+    prepared_wrap_ranges: &Arc<[std::ops::Range<usize>]>,
+    fits_terminal_row: bool,
     state: &Arc<TimelineVirtualRenderState>,
     window: &mut Window,
 ) -> AnyElement {
@@ -11490,12 +11954,14 @@ fn render_timeline_virtual_output_line(
         .get(&block_id)
         .copied()
         .unwrap_or_default();
+    // `fits_terminal_row` is prepared once by the viewport cache instead of evaluating
+    // `styled_line_fits_terminal_row(line, state.wrap_columns)` on every scroll frame.
     let fast_plain_row = state.transcript.is_none()
         && search_query.is_none()
         && !semantic_enrichment
         && syntax_mode == BlockSyntaxMode::Text
         && state.hovered_output_target.is_none()
-        && styled_line_fits_terminal_row(line, state.wrap_columns);
+        && fits_terminal_row;
     let output_id = SharedString::from(format!("virtual-output-{}-{absolute_line}", block_id));
 
     // Scrolling large logs used to reconstruct transcript rows, wrap slices, semantic ranges
@@ -11505,7 +11971,7 @@ fn render_timeline_virtual_output_line(
     let rows = if fast_plain_row {
         render_timeline_virtual_fast_styled_row(line, state, output_id)
     } else {
-        let text = line.plain_text();
+        let text = prepared_text.as_ref();
         let transcript_line = state
             .transcript
             .as_ref()
@@ -11522,7 +11988,7 @@ fn render_timeline_virtual_output_line(
                 let start = absolute_line.saturating_mul(1_000_000);
                 TranscriptLine {
                     end: start.saturating_add(text.len()),
-                    text: text.clone(),
+                    text: text.to_owned(),
                     start,
                     kind: TranscriptLineKind::Output,
                     styled: None,
@@ -11538,6 +12004,7 @@ fn render_timeline_virtual_output_line(
             record,
             &transcript_line,
             Some(line),
+            Some(prepared_wrap_ranges.as_ref()),
             state,
             matched,
             semantic_enrichment,
@@ -11586,23 +12053,26 @@ fn render_timeline_virtual_output_line(
         .into_any_element()
 }
 
+#[cfg(test)]
 fn styled_line_fits_terminal_row(line: &StyledLine, max_columns: usize) -> bool {
+    terminal_text_fits_row(&line.plain_text(), max_columns)
+}
+
+fn terminal_text_fits_row(text: &str, max_columns: usize) -> bool {
     let max_columns = max_columns.max(1);
     let mut columns = 0usize;
-    for run in &line.runs {
-        for character in run.text.chars() {
-            if character == '\n' {
-                return false;
-            }
-            let width = if character == '\t' {
-                4 - (columns % 4)
-            } else {
-                UnicodeWidthChar::width(character).unwrap_or(0)
-            };
-            columns = columns.saturating_add(width);
-            if columns > max_columns {
-                return false;
-            }
+    for grapheme in text.graphemes(true) {
+        if grapheme.contains('\n') {
+            return false;
+        }
+        let width = if grapheme == "\t" {
+            4 - (columns % 4)
+        } else {
+            UnicodeWidthStr::width(grapheme)
+        };
+        columns = columns.saturating_add(width);
+        if columns > max_columns {
+            return false;
         }
     }
     true
@@ -11767,16 +12237,21 @@ fn render_timeline_virtual_transcript_line(
     block: &BlockRecord,
     line: &TranscriptLine,
     styled_override: Option<&StyledLine>,
+    prepared_wrap_ranges: Option<&[std::ops::Range<usize>]>,
     state: &Arc<TimelineVirtualRenderState>,
     matched: bool,
     semantic_enrichment: bool,
     id: SharedString,
     window: &mut Window,
 ) -> AnyElement {
-    let ranges = terminal_hard_wrap_ranges(&line.text, state.wrap_columns);
+    let ranges = prepared_wrap_ranges.map_or_else(
+        || std::borrow::Cow::Owned(terminal_hard_wrap_ranges(&line.text, state.wrap_columns)),
+        std::borrow::Cow::Borrowed,
+    );
     let source_styled = styled_override.or(line.styled.as_ref());
     let rows = ranges
-        .into_iter()
+        .iter()
+        .cloned()
         .enumerate()
         .filter_map(|(row_index, range)| {
             let text = line.text.get(range.clone())?;
@@ -14470,17 +14945,17 @@ fn terminal_hard_wrap_ranges(text: &str, max_columns: usize) -> Vec<std::ops::Ra
     let mut ranges = Vec::new();
     let mut row_start = 0usize;
     let mut columns = 0usize;
-    for (offset, character) in text.char_indices() {
-        if character == '\n' {
+    for (offset, grapheme) in text.grapheme_indices(true) {
+        if grapheme.contains('\n') {
             ranges.push(row_start..offset);
-            row_start = offset + character.len_utf8();
+            row_start = offset.saturating_add(grapheme.len());
             columns = 0;
             continue;
         }
-        let width = if character == '\t' {
+        let width = if grapheme == "\t" {
             4 - (columns % 4)
         } else {
-            UnicodeWidthChar::width(character).unwrap_or(0)
+            UnicodeWidthStr::width(grapheme)
         };
         if columns > 0 && columns.saturating_add(width) > max_columns {
             ranges.push(row_start..offset);
@@ -15081,16 +15556,16 @@ fn append_transcript_line(
 
 fn byte_offset_for_terminal_column(text: &str, target_column: usize) -> usize {
     let mut column = 0usize;
-    for (byte_offset, character) in text.char_indices() {
-        let width = if character == '\t' {
+    for (byte_offset, grapheme) in text.grapheme_indices(true) {
+        let width = if grapheme == "\t" {
             4 - (column % 4)
         } else {
-            UnicodeWidthChar::width(character).unwrap_or(0)
+            UnicodeWidthStr::width(grapheme)
         };
-        if column + width > target_column {
+        if column.saturating_add(width) > target_column {
             return byte_offset;
         }
-        column += width;
+        column = column.saturating_add(width);
     }
     text.len()
 }
@@ -16621,6 +17096,80 @@ mod tests {
                 "git status".to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn terminal_wrap_keeps_emoji_clusters_intact() {
+        let text = "ab👨‍👩‍👧‍👦cd";
+        let ranges = terminal_hard_wrap_ranges(text, 4);
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(&text[ranges[0].clone()], "ab👨‍👩‍👧‍👦");
+        assert_eq!(&text[ranges[1].clone()], "cd");
+    }
+
+    #[test]
+    fn terminal_column_hit_testing_never_splits_emoji_cluster() {
+        let text = "A👍🏽B";
+        let emoji_start = text.find('👍').expect("emoji start");
+        assert_eq!(byte_offset_for_terminal_column(text, 1), emoji_start);
+        assert_eq!(byte_offset_for_terminal_column(text, 2), emoji_start);
+        assert_eq!(
+            byte_offset_for_terminal_column(text, 3),
+            text.find('B').expect("B")
+        );
+    }
+
+    #[test]
+    fn background_completion_is_acknowledged_once() {
+        let block_id = BlockId::new();
+        let mut attention = super::BackgroundCompletionAttention::default();
+        attention.observe(false, Some((block_id, BlockStatus::Running, None)));
+        assert_eq!(attention.failed(), None);
+        attention.observe(false, Some((block_id, BlockStatus::Completed, Some(0))));
+        assert_eq!(attention.failed(), Some(false));
+
+        attention.acknowledge();
+        assert_eq!(attention.failed(), None);
+        attention.observe(false, Some((block_id, BlockStatus::Completed, Some(0))));
+        assert_eq!(attention.failed(), None);
+    }
+
+    #[test]
+    fn unread_completion_updates_when_exit_code_arrives_late() {
+        let block_id = BlockId::new();
+        let mut attention = super::BackgroundCompletionAttention::default();
+        attention.observe(false, Some((block_id, BlockStatus::Completed, None)));
+        assert_eq!(attention.failed(), Some(false));
+
+        attention.observe(false, Some((block_id, BlockStatus::Completed, Some(2))));
+        assert_eq!(attention.failed(), Some(true));
+    }
+
+    #[test]
+    fn acknowledged_completion_can_be_replaced_by_a_new_background_result() {
+        let first = BlockId::new();
+        let second = BlockId::new();
+        let mut attention = super::BackgroundCompletionAttention::default();
+        attention.observe(false, Some((first, BlockStatus::Running, None)));
+        attention.observe(false, Some((first, BlockStatus::Completed, Some(0))));
+        attention.acknowledge();
+
+        attention.observe(false, Some((second, BlockStatus::Running, None)));
+        attention.observe(false, Some((second, BlockStatus::Completed, Some(7))));
+
+        assert_eq!(attention.failed(), Some(true));
+    }
+
+    #[test]
+    fn viewport_pipeline_tracks_only_requested_indices() {
+        let mut viewport = super::TimelineViewportPipeline::default();
+        viewport.record_request(12);
+        viewport.record_request(9);
+        viewport.record_request(15);
+        assert_eq!(viewport.current_requested_range(), Some(9..16));
+        viewport.begin_frame(1_000);
+        assert_eq!(viewport.last_materialized_range(), Some(9..16));
+        assert_eq!(viewport.current_requested_range(), None);
     }
 
     #[test]

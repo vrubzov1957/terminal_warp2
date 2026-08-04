@@ -1,3 +1,11 @@
+## 0.3.49 — 2026-08-04
+
+- Added a bounded viewport-aware preparation cache over the GPUI variable-height timeline, tracking requested/materialized/visible ranges and invalidating only from the first changed virtual item.
+- Replaced the fixed 480 px list overdraw with a typography-derived 48–96 px budget and added materialized/visible/cache hit-miss telemetry for target-Mac CPU diagnosis.
+- Added a hover-only block-local down-arrow that reveals the hovered block footer at the bottom of the timeline without enabling global tail follow.
+- Replaced the persistent last-exit tab dot with a one-shot background-completion state machine that is acknowledged on first opening and can only reappear for a later command.
+- Made transcript cells, wrapping and terminal-column hit testing extended-grapheme-aware, including wide emoji, modifiers, ZWJ sequences, flags and combining marks.
+
 ## 0.3.48 — 2026-08-04
 
 - Reduced small live-output publication from a 16 ms to a 32 ms frame budget (medium output 64 ms), retaining immediate critical lifecycle snapshots and the full ordered PTY/transcript stream.

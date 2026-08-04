@@ -5741,7 +5741,7 @@ impl WorkspaceView {
                         let status = pane.status();
                         let dormant = pane.is_dormant();
                         let draft = pane.has_draft(cx);
-                        let failed = pane.last_exit_failed();
+                        let background_completion_failed = pane.background_completion_failed();
                         let remote = tab.ssh_host_id.is_some();
                         let connection_status = tab
                             .ssh_host_id
@@ -5759,18 +5759,6 @@ impl WorkspaceView {
                                                 | ConnectionStatus::Reconnecting
                                         )
                                 }));
-                        let status_color = if dormant {
-                            Palette::muted()
-                        } else {
-                            match status {
-                                SessionStatus::Ready if failed => Palette::danger(),
-                                SessionStatus::Ready => Palette::success(),
-                                SessionStatus::Starting => Palette::warning(),
-                                SessionStatus::Exited
-                                | SessionStatus::Disconnected
-                                | SessionStatus::Failed => Palette::danger(),
-                            }
-                        };
                         let tab_group: SharedString = format!("tab-hover-{index}").into();
                         let tab_color = tab.color;
                         let tab_id = tab.id;
@@ -5912,8 +5900,17 @@ impl WorkspaceView {
                                             }),
                                     )
                                     .when(!command_running && !connection_busy, |this| {
-                                        this.child(
-                                            div().size(px(5.0)).rounded_full().bg(status_color),
+                                        this.when_some(
+                                            background_completion_failed,
+                                            |this, failed| {
+                                                this.child(div().size(px(6.0)).rounded_full().bg(
+                                                    if failed {
+                                                        Palette::danger()
+                                                    } else {
+                                                        Palette::success()
+                                                    },
+                                                ))
+                                            },
                                         )
                                     }),
                             )
