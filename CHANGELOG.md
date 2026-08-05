@@ -1,3 +1,20 @@
+## 0.3.59 — 2026-08-05
+
+- Corrected the iteration-58 `Rgba`/`Hsla` boundary that caused both reported `E0308` compiler errors: palette and opacity work remain RGBA, with one conversion when constructing direct-paint color tables.
+- Increased GPUI variable-list overdraw from two terminal rows to one complete 24-row output chunk, premeasuring the next chunk before fast trackpad motion reaches it.
+- Made fixed font variants lazy per visible chunk: normal establishes cell geometry, while bold/italic combinations are shaped only when referenced.
+- Added iteration-59 source contracts covering color types, paint-boundary conversion, chunk-aware overdraw and lazy glyph preparation.
+- Re-audited the renderer against GPUI 0.2.2 documentation and the supplied Warp source; retained variable-height `ListState`, viewport clipping and direct scene paint, and deferred a custom sum-tree element until target profiling proves it necessary.
+
+## 0.3.58 — 2026-08-05
+
+- Replaced the iteration-57 ASCII-oriented source compiler with a universal viewport-lazy terminal scene supporting hard wrapping, tabs, printable Unicode, backgrounds, inverse, underline and strikethrough.
+- Removed one GPUI paint layer per output chunk; direct cells, merged background spans and decorations now paint into the current scene while clipping to visible rows.
+- Added a bounded typography-scoped dynamic glyph cache alongside the four fixed ASCII font variants.
+- Added typed source rejection telemetry and independent source-build, fallback-build, rich-build and direct-paint timing/work counters plus direct-frame ratio.
+- Preserved block-scoped rich semantics for selection, search, syntax/styled mode and Command-hover.
+- Added adaptive workspace topology polling (500 ms after changes, 2 s while stable) and ten-second topology/mascot cost telemetry to expose idle CPU sources.
+
 ## 0.3.57 — 2026-08-05
 
 - Replaced iteration 56's effectively dead chunk fast path with a display-first three-mode timeline: direct cell canvas, visual-only ANSI fallback and interaction-scoped rich semantics.

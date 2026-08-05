@@ -31,3 +31,24 @@
 - Source and paint caches share the 256-item resident window. Increasing this bound is not an accepted remedy for cold scrolling.
 - Direct paint colors are resolved once per prepared paint chunk because the current palette is static. A future runtime-variable theme must add an explicit paint-style signature and invalidation.
 - The supplied Warp source remains architecture reference only. No AGPL source is copied into Nexus.
+
+## Iteration 58 — universal terminal scene renderer
+
+- `report57log.md` proves the ASCII-oriented source compiler, not GPUI list virtualization, kept the real workload on `DisplayFallback`; direct-path activation is now a release gate.
+- Visual terminal properties are not semantic dependencies. Wrapping, tabs, printable Unicode, backgrounds, inverse and text decorations belong to the default terminal scene.
+- Rich GPUI trees remain limited to explicit block interaction. Hyperlinks and semantic discovery do not own the normal scrolling frame.
+- Direct output paints into the current scene; a separate `paint_layer` per chunk is prohibited.
+- Dynamic glyph shaping is bounded by typography and grapheme identity, not transcript depth.
+- Performance telemetry must distinguish source compilation, fallback/rich tree construction and direct scene paint. The old top-level render timer is not evidence about GPUI layout/prepaint/paint cost.
+- Workspace topology persistence polling uses a 500 ms recovery cadence only after a change and a 2 s stable cadence; topology and mascot work publish independent cost counters for idle-CPU diagnosis.
+- If target data shows >95% direct activation but CPU is still high, the next architectural step is one custom timeline `Element` and one viewport scene submission with cumulative-height seek. More cache tuning is explicitly rejected.
+
+## Iteration 59 — compile repair and render-path audit
+
+- Terminal palette resolution remains `Rgba`; conversion to `Hsla` occurs only at the GPUI paint-cache boundary. Opacity is always applied before that conversion.
+- The timeline remains on GPUI `ListState`: its items have heterogeneous heights, so `uniform_list` is not semantically valid. A custom cumulative-height element is deferred until Instruments attributes material CPU to list layout/prepaint.
+- List overdraw covers one complete 24-row output chunk on each side. This uses GPUI's documented premeasurement mechanism instead of synchronous first-entry preparation during fast scroll.
+- Font variants are shaped lazily. Normal typography establishes cell geometry; bold/italic/bold-italic variants are prepared only when a visible chunk actually references them.
+- Already-shaped glyphs continue through `canvas`/`Window::paint_glyph`; normal scrolling does not rebuild semantic text elements.
+- Warp remains an architectural reference for visible-range seek, direct scene emission, glyph reuse and summarized heights. No Warp implementation code or AGPL source is copied.
+- Increasing caches or replacing GPUI list virtualization without target profiling is rejected. The next structural step, if proven necessary, is one custom viewport element with summarized heights and a single scene submission.

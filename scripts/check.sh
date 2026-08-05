@@ -2,7 +2,8 @@
 set -euo pipefail
 
 python3 scripts/static-validate.py
-python3 scripts/validate-iteration-57.py
+python3 scripts/validate-iteration-58.py
+python3 scripts/validate-iteration-59.py
 cargo fmt --all -- --check
 cargo check --workspace --all-targets --all-features
 cargo test --workspace --all-features

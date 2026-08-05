@@ -88,9 +88,9 @@
 | `cargo clippy --workspace --all-targets --all-features -- -D warnings` | failed | `bash: cargo: command not found`, exit 127. |
 | `cargo test --workspace --all-features` | failed | `bash: cargo: command not found`, exit 127. |
 | `RUST_LOG=${RUST_LOG:-nexus=info} cargo run -p nexus-app` | failed | `bash: cargo: command not found`, exit 127. |
-| Проверка `MANIFEST.sha256` | release gate | Выполняется после freeze дерева и фиксируется во внешнем отчёте артефакта. |
-| `unzip -t nexus-terminal-iteration-51-result.zip` | release gate | Выполняется после упаковки и фиксируется во внешнем отчёте артефакта. |
-| Сверка ZIP с деревом по SHA-256 | release gate | Выполняется после упаковки и фиксируется во внешнем отчёте артефакта. |
+| Проверка `MANIFEST.sha256` | passed | Проверены SHA-256 для 338 файлов репозитория; manifest по принятому формату не хеширует себя. |
+| `unzip -t nexus-terminal-iteration-51-result.zip` | passed | Ошибок сжатых данных не обнаружено. |
+| Сверка ZIP с деревом по SHA-256 | passed | 339 файлов совпали по путям и SHA-256; build/cache/.git/.llm/log-артефакты отсутствуют. |
 
 ## Как собрать / запустить / проверить вручную
 
@@ -147,3 +147,7 @@ RUST_LOG=nexus_ui::pane=info,nexus_terminal::projection=info cargo run -p nexus-
 - Если idle server всё ещё держит 60 Hz, снять Instruments signpost/Core Animation trace и найти оставшийся animation owner вне pane running surface.
 - Если preparations/maintenance равны нулю, но scrolling CPU остаётся выше Warp, следующий profiler focus — GPUI layout/paint и text shaping materialized rows; не возвращаться к PTY cadence или FPS throttling без доказательств.
 - Не увеличивать resident limit и не создавать full-history paint cache без измерения memory/latency.
+
+## Контрольные суммы артефактов
+
+- `nexus-terminal-iteration-51-result.zip`: `1d83689efff0a7b2726061c2bf2bc2fbc7404805538a2ebc64c5dd2b4d2eff14` (SHA-256).

@@ -8,9 +8,9 @@
     "alacritty_terminal"
   ],
   "current_path": "/workspace/projects/nexus-terminal/current",
-  "candidate_path": "/workspace/projects/nexus-terminal/iteration-57-work",
-  "source": "iteration-56 candidate; /mnt/data/report56log.md target runtime evidence; /workspace/references/warp-v1-big architecture reference",
-  "iteration": 57,
+  "candidate_path": "/workspace/projects/nexus-terminal/iteration-59-work",
+  "source": "iteration-58 candidate; /mnt/data/report58comp.md compiler diagnostics; official GPUI 0.2.2 documentation; supplied full Warp source architecture reference",
+  "iteration": 59,
   "build_commands": [
     "cargo build -p nexus-app --release",
     "RUST_LOG=nexus=info cargo run -p nexus-app"
@@ -21,13 +21,15 @@
     "cargo clippy --workspace --all-targets --all-features -- -D warnings",
     "cargo test --workspace --all-features",
     "python3 scripts/static-validate.py",
-    "python3 scripts/validate-iteration-57.py"
+    "python3 scripts/validate-iteration-58.py",
+    "python3 scripts/validate-iteration-59.py"
   ],
   "known_limitations": [
     "Packaging environment has no cargo, rustc or rustfmt",
     "Packaging environment is Linux and cannot run the macOS GPUI/Metal target",
     "Warp source is architecture reference only; no AGPL implementation code is copied",
-    "Direct cell painting currently covers printable ASCII without background/inverse/underline/strike; unsupported visual content uses the visual-only fallback",
-    "Iteration 57 is not promoted to current until native Rust and target-Mac performance gates pass"
+    "The two reported E0308 sites are source-corrected, but native compilation must reveal any later errors hidden behind them",
+    "Target-Mac validation must measure direct-path activation, list/layout/prepaint/paint cost and CPU/FPS with Instruments",
+    "Iteration 59 is not promoted to current until native Rust and target-Mac gates pass"
   ]
 }

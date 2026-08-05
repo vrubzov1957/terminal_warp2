@@ -38,11 +38,91 @@ use std::{
 };
 
 const WORKSPACE_TOPOLOGY_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const WORKSPACE_TOPOLOGY_IDLE_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const MASCOT_EFFECTIVE_MAX_FPS: u8 = 2;
 
 fn mascot_frame_delay(configured_max_fps: u8) -> Duration {
     let effective_fps = configured_max_fps.clamp(1, MASCOT_EFFECTIVE_MAX_FPS);
     Duration::from_millis(1_000_u64 / u64::from(effective_fps))
+}
+
+#[derive(Clone, Debug)]
+struct WorkspaceBackgroundMetrics {
+    interval_started: Instant,
+    topology_polls: u64,
+    topology_total: Duration,
+    topology_max: Duration,
+    topology_changes: u64,
+    mascot_polls: u64,
+    mascot_total: Duration,
+    mascot_max: Duration,
+    mascot_notifies: u64,
+}
+
+impl Default for WorkspaceBackgroundMetrics {
+    fn default() -> Self {
+        Self {
+            interval_started: Instant::now(),
+            topology_polls: 0,
+            topology_total: Duration::ZERO,
+            topology_max: Duration::ZERO,
+            topology_changes: 0,
+            mascot_polls: 0,
+            mascot_total: Duration::ZERO,
+            mascot_max: Duration::ZERO,
+            mascot_notifies: 0,
+        }
+    }
+}
+
+impl WorkspaceBackgroundMetrics {
+    fn record_topology(&mut self, elapsed: Duration, changed: bool) {
+        self.topology_polls = self.topology_polls.saturating_add(1);
+        self.topology_total = self.topology_total.saturating_add(elapsed);
+        self.topology_max = self.topology_max.max(elapsed);
+        if changed {
+            self.topology_changes = self.topology_changes.saturating_add(1);
+        }
+        self.report_if_due();
+    }
+
+    fn record_mascot(&mut self, elapsed: Duration, notified: bool) {
+        self.mascot_polls = self.mascot_polls.saturating_add(1);
+        self.mascot_total = self.mascot_total.saturating_add(elapsed);
+        self.mascot_max = self.mascot_max.max(elapsed);
+        if notified {
+            self.mascot_notifies = self.mascot_notifies.saturating_add(1);
+        }
+        self.report_if_due();
+    }
+
+    fn report_if_due(&mut self) {
+        let interval = self.interval_started.elapsed();
+        if interval < Duration::from_secs(10) {
+            return;
+        }
+        tracing::info!(
+            interval_ms = interval.as_millis(),
+            topology_polls = self.topology_polls,
+            topology_average_ms = duration_average_ms(self.topology_total, self.topology_polls),
+            topology_max_ms = self.topology_max.as_secs_f64() * 1_000.0,
+            topology_changes = self.topology_changes,
+            mascot_polls = self.mascot_polls,
+            mascot_average_ms = duration_average_ms(self.mascot_total, self.mascot_polls),
+            mascot_max_ms = self.mascot_max.as_secs_f64() * 1_000.0,
+            mascot_notifies = self.mascot_notifies,
+            "workspace background performance sample"
+        );
+        *self = Self::default();
+    }
+}
+
+fn duration_average_ms(total: Duration, samples: u64) -> f64 {
+    if samples == 0 {
+        0.0
+    } else {
+        total.as_secs_f64() * 1_000.0 / samples as f64
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -565,6 +645,7 @@ pub struct WorkspaceView {
     pending_persisted_activation: Option<PendingPersistedActivation>,
     topology_clock_running: bool,
     last_topology_signature: u64,
+    background_metrics: WorkspaceBackgroundMetrics,
     tab_scroll: ScrollHandle,
     tab_menu: Option<TabMenuState>,
     tab_drag: Option<TabDragState>,
@@ -882,6 +963,7 @@ impl WorkspaceView {
             pending_persisted_activation: None,
             topology_clock_running: false,
             last_topology_signature: 0,
+            background_metrics: WorkspaceBackgroundMetrics::default(),
             tab_scroll: ScrollHandle::new(),
             tab_menu: None,
             tab_drag: None,
@@ -1034,26 +1116,35 @@ impl WorkspaceView {
             loop {
                 Timer::after(frame_delay).await;
                 let keep_running = this.update_in(cx, |this, _, cx| {
+                    let started = Instant::now();
                     if !this.config.mascot.enabled
                         || !this.config.mascot.animation
                         || this.config.appearance.reduced_motion
                     {
                         this.mascot_clock_running = false;
+                        this.background_metrics
+                            .record_mascot(started.elapsed(), false);
                         return false;
                     }
                     let state = project_mascot_state(this.mascot_summary(cx));
-                    if state != this.mascot_last_state {
+                    let notified = if state != this.mascot_last_state {
                         this.mascot_last_state = state;
                         this.mascot_tick = 0;
                         cx.notify();
-                        return true;
-                    }
-                    let current = frame_for(state, this.mascot_tick, false);
-                    this.mascot_tick = this.mascot_tick.wrapping_add(1);
-                    let next = frame_for(state, this.mascot_tick, false);
-                    if current.face != next.face {
-                        cx.notify();
-                    }
+                        true
+                    } else {
+                        let current = frame_for(state, this.mascot_tick, false);
+                        this.mascot_tick = this.mascot_tick.wrapping_add(1);
+                        let next = frame_for(state, this.mascot_tick, false);
+                        if current.face != next.face {
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    this.background_metrics
+                        .record_mascot(started.elapsed(), notified);
                     true
                 });
                 if !matches!(keep_running, Ok(true)) {
@@ -1070,33 +1161,40 @@ impl WorkspaceView {
         }
         self.topology_clock_running = true;
         let task = cx.spawn_in(window, async move |this, cx| {
+            let mut poll_interval = WORKSPACE_TOPOLOGY_POLL_INTERVAL;
             loop {
-                Timer::after(WORKSPACE_TOPOLOGY_POLL_INTERVAL).await;
-                let keep_running = this.update_in(cx, |this, _, cx| {
+                Timer::after(poll_interval).await;
+                let next_interval = this.update_in(cx, |this, _, cx| {
+                    let started = Instant::now();
                     let signature = this.topology_signature(cx);
-                    if signature == this.last_topology_signature {
-                        return true;
+                    let changed = signature != this.last_topology_signature;
+                    if changed {
+                        this.last_topology_signature = signature;
+                        // Child status remains visible through normal entity notifications. This
+                        // clock is a persistence safety net, so unchanged topology backs off to a
+                        // low idle cadence instead of waking the UI thread twice per second forever.
+                        cx.notify();
+                        let state = this.persisted_workspace_state(cx);
+                        let store = this.services.session_topology.clone();
+                        let _ = std::thread::Builder::new()
+                            .name("nexus-session-topology-save".to_owned())
+                            .spawn(move || {
+                                if let Err(error) = store.save(&state) {
+                                    tracing::warn!(%error, "open-session topology could not be saved");
+                                }
+                            });
                     }
-                    this.last_topology_signature = signature;
-                    // Pane status/unread state belongs to child entities.  The top bar and
-                    // SSH presence cards are rendered by the workspace, so notify the parent
-                    // whenever their persisted signature changes. The lower 2 Hz budget keeps
-                    // exited SSH channels and background indicators current without a 5 Hz scan.
-                    cx.notify();
-                    let state = this.persisted_workspace_state(cx);
-                    let store = this.services.session_topology.clone();
-                    let _ = std::thread::Builder::new()
-                        .name("nexus-session-topology-save".to_owned())
-                        .spawn(move || {
-                            if let Err(error) = store.save(&state) {
-                                tracing::warn!(%error, "open-session topology could not be saved");
-                            }
-                        });
-                    true
+                    this.background_metrics.record_topology(started.elapsed(), changed);
+                    if changed {
+                        WORKSPACE_TOPOLOGY_POLL_INTERVAL
+                    } else {
+                        WORKSPACE_TOPOLOGY_IDLE_POLL_INTERVAL
+                    }
                 });
-                if !matches!(keep_running, Ok(true)) {
+                let Ok(next_interval) = next_interval else {
                     break;
-                }
+                };
+                poll_interval = next_interval;
             }
         });
         self._tasks.push(task);
@@ -9689,8 +9787,9 @@ fn format_bytes(bytes: u64) -> String {
 mod tests {
     use super::{
         MASCOT_EFFECTIVE_MAX_FPS, SettingsSection, SshTabPresence,
-        WORKSPACE_TOPOLOGY_POLL_INTERVAL, ellipsize_middle, format_bytes, mascot_frame_delay,
-        remote_path_display, settings_section_matches, ssh_presence_status, tail_tab_title,
+        WORKSPACE_TOPOLOGY_IDLE_POLL_INTERVAL, WORKSPACE_TOPOLOGY_POLL_INTERVAL, ellipsize_middle,
+        format_bytes, mascot_frame_delay, remote_path_display, settings_section_matches,
+        ssh_presence_status, tail_tab_title,
     };
     use nexus_ssh::{ConnectionStatus, RemotePath};
 
@@ -9706,6 +9805,10 @@ mod tests {
         assert_eq!(
             WORKSPACE_TOPOLOGY_POLL_INTERVAL,
             std::time::Duration::from_millis(500)
+        );
+        assert_eq!(
+            WORKSPACE_TOPOLOGY_IDLE_POLL_INTERVAL,
+            std::time::Duration::from_secs(2)
         );
     }
 
