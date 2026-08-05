@@ -1,0 +1,33 @@
+{
+  "project_id": "nexus-terminal",
+  "stack": [
+    "Rust",
+    "GPUI 0.2.2",
+    "gpui-component 0.5.1",
+    "Tokio",
+    "alacritty_terminal"
+  ],
+  "current_path": "/workspace/projects/nexus-terminal/current",
+  "candidate_path": "/workspace/projects/nexus-terminal/iteration-57-work",
+  "source": "iteration-56 candidate; /mnt/data/report56log.md target runtime evidence; /workspace/references/warp-v1-big architecture reference",
+  "iteration": 57,
+  "build_commands": [
+    "cargo build -p nexus-app --release",
+    "RUST_LOG=nexus=info cargo run -p nexus-app"
+  ],
+  "test_commands": [
+    "cargo fmt --all -- --check",
+    "cargo check --workspace --all-targets --all-features",
+    "cargo clippy --workspace --all-targets --all-features -- -D warnings",
+    "cargo test --workspace --all-features",
+    "python3 scripts/static-validate.py",
+    "python3 scripts/validate-iteration-57.py"
+  ],
+  "known_limitations": [
+    "Packaging environment has no cargo, rustc or rustfmt",
+    "Packaging environment is Linux and cannot run the macOS GPUI/Metal target",
+    "Warp source is architecture reference only; no AGPL implementation code is copied",
+    "Direct cell painting currently covers printable ASCII without background/inverse/underline/strike; unsupported visual content uses the visual-only fallback",
+    "Iteration 57 is not promoted to current until native Rust and target-Mac performance gates pass"
+  ]
+}

@@ -24,39 +24,26 @@ checks = {
             "projection_worker_uses_earliest_deadline",
         )
     ),
-    "viewport prepared cache is strictly bounded": (
-        all(
-            marker in PANE
-            for marker in (
-                "TIMELINE_VIEWPORT_CACHE_LIMIT",
-                "TIMELINE_VIEWPORT_CACHE_MARGIN",
-                "TIMELINE_VIEWPORT_CACHE_GUARD",
-                "resident_window",
-                "recenter_resident_window",
-                "viewport_pipeline_bounds_cache_while_scrolling",
-            )
-        )
-        or all(
-            marker in PANE
-            for marker in (
-                "TimelineStyledLineRef",
-                "direct_item_lookups",
-                "viewport_pipeline_performs_direct_lookup_without_row_retention",
-            )
+    "viewport prepared cache is strictly bounded": all(
+        marker in PANE
+        for marker in (
+            "TIMELINE_VIEWPORT_CACHE_LIMIT",
+            "TIMELINE_VIEWPORT_CACHE_MARGIN",
+            "TIMELINE_VIEWPORT_CACHE_GUARD",
+            "resident_window",
+            "recenter_resident_window",
+            "viewport_pipeline_bounds_cache_while_scrolling",
         )
     )
     and "TIMELINE_VIEWPORT_RESIDENT_LIMIT" not in PANE
     and "cache_queue" not in PANE
     and "cache_recency" not in PANE,
-    "stable viewport avoids repeated cache maintenance": (
-        all(
-            marker in PANE
-            for marker in (
-                "viewport_pipeline_keeps_stable_window_without_maintenance",
-                "viewport_pipeline_recenters_after_crossing_guard",
-            )
+    "stable viewport avoids repeated cache maintenance": all(
+        marker in PANE
+        for marker in (
+            "viewport_pipeline_keeps_stable_window_without_maintenance",
+            "viewport_pipeline_recenters_after_crossing_guard",
         )
-        or "viewport_pipeline_performs_direct_lookup_without_row_retention" in PANE
     ),
     "semantic path query preserves bash captures": all(
         marker in PANE
@@ -79,26 +66,18 @@ checks = {
         PANE,
         re.S,
     )),
-    "test-only helpers are gated": (
-        (
-            re.search(r"#\[cfg\(test\)\]\s+fn cache_maintenance_passes", PANE)
-            or (
-                "fn cache_maintenance_passes" not in PANE
-                and "viewport_pipeline_performs_direct_lookup_without_row_retention" in PANE
-            )
-        )
-        and all(
-            re.search(rf"#\[cfg\(test\)\]\s+fn {name}", PANE)
-            for name in (
-                "command_decoration_is_direct",
-                "byte_range_to_input_positions",
-            )
+    "test-only helpers are gated": all(
+        re.search(rf"#\[cfg\(test\)\]\s+fn {name}", PANE)
+        for name in (
+            "cache_maintenance_passes",
+            "command_decoration_is_direct",
+            "byte_range_to_input_positions",
         )
     ),
     "iteration documentation": (
         ROOT / "docs/ITERATION_52_EVENT_DRIVEN_PROJECTION_BOUNDED_VIEWPORT_INPUT_COLORS_2026-08-04.md"
     ).exists(),
-    "iteration changelog": "## 0.3.52 — 2026-08-04" in CHANGELOG,
+    "iteration changelog": CHANGELOG.startswith("## 0.3.52 — 2026-08-04"),
 }
 
 failed = [name for name, ok in checks.items() if not ok]

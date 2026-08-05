@@ -37,6 +37,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+const WORKSPACE_TOPOLOGY_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const MASCOT_EFFECTIVE_MAX_FPS: u8 = 2;
+
+fn mascot_frame_delay(configured_max_fps: u8) -> Duration {
+    let effective_fps = configured_max_fps.clamp(1, MASCOT_EFFECTIVE_MAX_FPS);
+    Duration::from_millis(1_000_u64 / u64::from(effective_fps))
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum WorkspaceScreen {
     Terminal,
@@ -1018,8 +1026,10 @@ impl WorkspaceView {
             return;
         }
         self.mascot_clock_running = true;
-        let frame_delay =
-            Duration::from_millis(1_000_u64 / u64::from(self.config.mascot.max_fps.max(1)));
+        // ASCII status animation is deliberately capped below the configured ceiling.
+        // Re-rendering the complete workspace at 8–10 Hz for a four-character decoration
+        // consumed a measurable share of idle and foreground-command CPU.
+        let frame_delay = mascot_frame_delay(self.config.mascot.max_fps);
         let mascot_task = cx.spawn_in(window, async move |this, cx| {
             loop {
                 Timer::after(frame_delay).await;
@@ -1061,7 +1071,7 @@ impl WorkspaceView {
         self.topology_clock_running = true;
         let task = cx.spawn_in(window, async move |this, cx| {
             loop {
-                Timer::after(Duration::from_millis(200)).await;
+                Timer::after(WORKSPACE_TOPOLOGY_POLL_INTERVAL).await;
                 let keep_running = this.update_in(cx, |this, _, cx| {
                     let signature = this.topology_signature(cx);
                     if signature == this.last_topology_signature {
@@ -1070,8 +1080,8 @@ impl WorkspaceView {
                     this.last_topology_signature = signature;
                     // Pane status/unread state belongs to child entities.  The top bar and
                     // SSH presence cards are rendered by the workspace, so notify the parent
-                    // whenever their persisted signature changes.  This keeps exited SSH
-                    // channels and background activity indicators current without a hot poll.
+                    // whenever their persisted signature changes. The lower 2 Hz budget keeps
+                    // exited SSH channels and background indicators current without a 5 Hz scan.
                     cx.notify();
                     let state = this.persisted_workspace_state(cx);
                     let store = this.services.session_topology.clone();
@@ -6778,7 +6788,7 @@ impl WorkspaceView {
                 ))
                 .child(toggle_row(
                     "Animate mascot",
-                    "Use the bounded TOML frame sequence, including subtle idle breathing.",
+                    "Use the bounded TOML frame sequence with a low refresh budget.",
                     self.config.mascot.animation,
                     "general-mascot-animation-toggle",
                     cx.listener(|this, _, window, cx| {
@@ -9678,10 +9688,26 @@ fn format_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        SettingsSection, SshTabPresence, ellipsize_middle, format_bytes, remote_path_display,
-        settings_section_matches, ssh_presence_status, tail_tab_title,
+        MASCOT_EFFECTIVE_MAX_FPS, SettingsSection, SshTabPresence,
+        WORKSPACE_TOPOLOGY_POLL_INTERVAL, ellipsize_middle, format_bytes, mascot_frame_delay,
+        remote_path_display, settings_section_matches, ssh_presence_status, tail_tab_title,
     };
     use nexus_ssh::{ConnectionStatus, RemotePath};
+
+    #[test]
+    fn workspace_periodic_work_uses_a_bounded_refresh_budget() {
+        assert_eq!(MASCOT_EFFECTIVE_MAX_FPS, 2);
+        assert_eq!(mascot_frame_delay(0), std::time::Duration::from_secs(1));
+        assert_eq!(mascot_frame_delay(2), std::time::Duration::from_millis(500));
+        assert_eq!(
+            mascot_frame_delay(10),
+            std::time::Duration::from_millis(500)
+        );
+        assert_eq!(
+            WORKSPACE_TOPOLOGY_POLL_INTERVAL,
+            std::time::Duration::from_millis(500)
+        );
+    }
 
     #[test]
     fn middle_ellipsis_preserves_both_path_ends() {

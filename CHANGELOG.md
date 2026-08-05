@@ -1,9 +1,41 @@
+## 0.3.57 — 2026-08-05
+
+- Replaced iteration 56's effectively dead chunk fast path with a display-first three-mode timeline: direct cell canvas, visual-only ANSI fallback and interaction-scoped rich semantics.
+- Removed eager whole-history ASCII source compilation; source and paint chunks are prepared only for GPUI-requested viewport items and share the bounded 256-item resident window.
+- Stopped hyperlink metadata and small-block semantic enrichment from ejecting normal output into the rich renderer; Command-hover opts only the hovered block into URL/path semantics.
+- Added a visual-only Unicode/decorated-output fallback that preserves terminal styling without URL/path/IP/syntax/selection segmentation during ordinary scrolling.
+- Cached resolved direct-paint colors with each paint chunk, removing a per-chunk vector allocation from every frame, and added path-specific direct/interaction/source/display telemetry.
+- Removed the unused `TimelineOutputMerge::old_len` and `new_len` fields reported by the iteration-56 build.
+
+## 0.3.56 — 2026-08-05
+
+- Fixed the six iteration-55 typography-field compiler errors by separating model layout signatures from render-state glyph-atlas signatures and added a source contract covering every ownership/use site.
+- Replaced one-output-row-per-list-item rendering with 24-line virtual output chunks, reducing large plain histories to roughly one twenty-fourth as many GPUI list items, canvases and paint layers.
+- Adapted architecture-level findings from the supplied full Warp source: viewport-only block iteration, visible-row clipping, direct scene cell rendering, compact glyph caching and dependency-driven invalidation; no Warp code was copied.
+- Flattened eligible ASCII chunks into compact direct-index paint buffers, fixed 128-slot glyph tables and four font-variant slots, eliminating per-cell hash lookup and per-row paint-plan allocations.
+- Added bounded chunk-cache/fallback/layer telemetry, preserved rich rendering for interactive/complex content and retained the existing 32/64 ms terminal publication cadence.
+
+## 0.3.55 — 2026-08-05
+
+- Replaced the ineffective viewport-scoped complete-line `ShapedLine` cache with a typography-scoped four-variant printable-ASCII glyph atlas, making eligible scroll shaping independent of transcript length.
+- Added bounded fixed-cell row paint plans and direct GPUI `paint_layer`/`paint_glyph` rendering while preserving the rich renderer for Unicode, wrapping, selection, search, links and decorated output.
+- Kept the 32 ms terminal publication budget and gated history, workspace bootstrap, shell catalog, Git and clipboard services off pure running-output snapshots.
+- Added glyph-atlas, terminal-cell and semantic-vs-output snapshot telemetry; removed the unused `terminal_text_fits_row` warning.
+
+## 0.3.54 — 2026-08-05
+
+- Replaced the ordinary one-row ANSI timeline path with a bounded GPUI `ShapedLine` cache and direct canvas paint, avoiding repeated per-run text element layout during warmed scrolling.
+- Consolidated hard-wrap range generation and one-row eligibility into one grapheme/width pass, preserving tabs, newlines, exact-width rows and extended emoji clusters.
+- Coupled shaped-row pruning to the existing 256-item viewport window for recenter, shrink, structural invalidation and typography reset, including same-window programmatic outliers.
+- Added shaping cache occupancy/hit/miss/eviction and average/max shaping latency to pane performance samples for post-render hot-path diagnosis.
+- Cut non-terminal periodic workspace work by capping decorative mascot refresh to 2 FPS and relaxing the full topology/persistence scan from 5 Hz to 2 Hz.
+- Added cold-scroll architecture contracts, Unicode/cache regression tests, target-macOS acceptance metrics and profiling instructions.
+
 ## 0.3.53 — 2026-08-05
 
 - Removed the redundant prepared-row viewport cache that caused thousands of first-pass preparations/evictions while GPUI already virtualized the same 20–30 visible rows.
 - Added stable `Arc` line references plus one-time grapheme-aware terminal-width metadata, so ordinary scroll callbacks do not clone lines, concatenate ANSI runs or compute wrap ranges.
 - Moved ordinary foreground/bold/faint terminal rows to one GPUI canvas node using the window text system and direct shaped-line paint; rich ANSI decorations and transcript features retain their established renderer.
-- Replaced cache hit/miss/eviction telemetry with direct viewport item lookup counts and added cache-free, metadata, live-merge and canvas architecture contracts.
 
 ## 0.3.52 — 2026-08-04
 

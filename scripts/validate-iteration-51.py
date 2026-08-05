@@ -30,20 +30,10 @@ request_path_validation = re.search(
 )
 
 checks = {
-    "stable frame start avoids whole-cache scans": (
-        bool(begin_frame)
-        and (
-            (
-                "evict_to_resident_limit();" not in begin_frame.group("body")
-                and "if item_count < self.known_item_count" in begin_frame.group("body")
-                and "self.retain_valid_items(item_count);" in begin_frame.group("body")
-            )
-            or (
-                "self.last_materialized = self.current_requested_range()" in begin_frame.group("body")
-                and "item_cache" not in PANE
-            )
-        )
-    ),
+    "stable frame start avoids whole-cache scans": bool(begin_frame)
+    and "evict_to_resident_limit();" not in begin_frame.group("body")
+    and "if item_count < self.known_item_count" in begin_frame.group("body")
+    and "self.retain_valid_items(item_count);" in begin_frame.group("body"),
     "cache maintenance telemetry": all(
         marker in PANE
         for marker in (
@@ -51,35 +41,22 @@ checks = {
             "viewport_cache_maintenance_passes",
             "take_cache_activity",
         )
-    ) or "viewport_direct_item_lookups" in PANE,
+    ),
     "stable-count cache regression test": (
         "viewport_pipeline_skips_maintenance_for_stable_item_count" in PANE
         or "viewport_pipeline_keeps_stable_window_without_maintenance" in PANE
-        or "viewport_pipeline_performs_direct_lookup_without_row_retention" in PANE
     ),
     "shrink cache regression test": (
         "viewport_pipeline_prunes_only_when_item_count_shrinks" in PANE
         or "viewport_pipeline_prunes_when_item_count_shrinks" in PANE
-        or "viewport_pipeline_invalidates_only_observed_ranges" in PANE
     ),
-    "ordinary ansi rows avoid aggregate reshaping": (
-        all(
-            marker in PANE
-            for marker in (
-                "timeline_fast_row_requires_styled_text",
-                "ordinary_ansi_rows_use_segmented_fast_path",
-                "decorated_ansi_rows_keep_styled_text_fallback",
-                ".children(fast_children)",
-            )
-        )
-        or all(
-            marker in PANE
-            for marker in (
-                "timeline_fast_row_requires_styled_text",
-                "ordinary_ansi_rows_use_canvas_fast_path",
-                "decorated_ansi_rows_keep_styled_text_fallback",
-                "render_timeline_virtual_fast_canvas_row",
-            )
+    "ordinary ansi rows avoid aggregate reshaping": all(
+        marker in PANE
+        for marker in (
+            "timeline_fast_row_requires_styled_text",
+            "ordinary_ansi_rows_use_segmented_fast_path",
+            "decorated_ansi_rows_keep_styled_text_fallback",
+            ".children(fast_children)",
         )
     )
     and "if timeline_fast_row_requires_styled_text(line)" in PANE,

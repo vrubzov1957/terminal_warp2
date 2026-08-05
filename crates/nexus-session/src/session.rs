@@ -20,10 +20,9 @@ const BYTE_QUEUE_CAPACITY: usize = 128;
 const WRITE_QUEUE_CAPACITY: usize = 256;
 const CORE_QUEUE_CAPACITY: usize = 64;
 const EVENT_QUEUE_CAPACITY: usize = 32;
-// Visible semantic output is frame-budgeted independently of PTY ingest.  Publishing at
-// the display refresh rate made ordinary progress animations rebuild the GPUI tree about
-// sixty times per second even though terminal content does not benefit from that cadence.
-// Critical shell/prompt lifecycle changes still publish immediately.
+// Visible semantic output is frame-budgeted independently of PTY ingest. Keep the existing
+// latency budget here; high-frequency output snapshots are made cheap in the UI by gating
+// unrelated semantic services rather than by reducing terminal update cadence.
 const SNAPSHOT_PUBLISH_NORMAL: Duration = Duration::from_millis(32);
 const SNAPSHOT_PUBLISH_MEDIUM: Duration = Duration::from_millis(64);
 const SNAPSHOT_PUBLISH_LARGE: Duration = Duration::from_millis(125);
@@ -1034,6 +1033,13 @@ mod tests {
             ]),
             Some(Duration::from_millis(32))
         );
+    }
+
+    #[test]
+    fn snapshot_publication_preserves_interactive_latency_budget() {
+        assert_eq!(SNAPSHOT_PUBLISH_NORMAL, Duration::from_millis(32));
+        assert!(SNAPSHOT_PUBLISH_NORMAL < Duration::from_millis(33));
+        assert_eq!(SNAPSHOT_PUBLISH_MEDIUM, Duration::from_millis(64));
     }
 
     #[test]

@@ -19,25 +19,22 @@ checks = {
             "evict_to_resident_limit",
         ))
         or all(marker in PANE for marker in (
-            "TimelineStyledLineRef",
-            "direct_item_lookups",
-            "viewport_pipeline_performs_direct_lookup_without_row_retention",
+            "TIMELINE_VIEWPORT_CACHE_LIMIT",
+            "resident_window",
+            "cache_evictions",
+            "recenter_resident_window",
         ))
     ),
     "cache revisit regression": (
         "viewport_pipeline_keeps_revisited_rows_resident" in PANE
         or "viewport_pipeline_bounds_cache_while_scrolling" in PANE
-        or "viewport_pipeline_performs_direct_lookup_without_row_retention" in PANE
     ),
     "cache hit queue remains cold": (
         "viewport_cache_hits_do_not_enqueue_below_resident_limit" in PANE
         or "viewport_pipeline_keeps_stable_window_without_maintenance" in PANE
-        or "viewport_pipeline_performs_direct_lookup_without_row_retention" in PANE
     ),
     "single styled text row": "StyledText::new" in PANE and "timeline_fast_text_runs" in PANE,
-    "viewport eviction telemetry": (
-        "viewport_cache_evictions" in PANE and "viewport_cache_preparations" in PANE
-    ) or "viewport_direct_item_lookups" in PANE,
+    "viewport eviction telemetry": "viewport_cache_evictions" in PANE and "viewport_cache_preparations" in PANE,
     "git changed file and line stats": all(marker in GIT for marker in (
         "changed_files",
         "added_lines",
