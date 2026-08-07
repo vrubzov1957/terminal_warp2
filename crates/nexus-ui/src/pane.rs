@@ -8,10 +8,10 @@ use alacritty_terminal::term::TermMode;
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Edges, Entity, EntityInputHandler, ExternalPaths,
     FocusHandle, FontId, FontWeight, GlyphId, Hsla, IntoElement, KeyDownEvent, Keystroke,
-    ListAlignment, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Point, Render, ScrollHandle, ScrollWheelEvent, SharedString, Subscription, Task, TextRun,
-    Timer, UniformListScrollHandle, Window, bounds, canvas, deferred, div, fill, font, list, point,
-    prelude::*, px, size, uniform_list,
+    ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, Render, ScrollHandle, ScrollWheelEvent, SharedString,
+    Subscription, Task, TextRun, Timer, UniformListScrollHandle, Window, bounds, canvas, deferred,
+    div, fill, font, list, point, prelude::*, px, size, uniform_list,
 };
 use gpui_component::scroll::{ScrollableElement, Scrollbar, ScrollbarHandle, ScrollbarShow};
 use gpui_component::spinner::Spinner;
@@ -277,6 +277,12 @@ impl TimelineOutputStorage {
 }
 
 #[derive(Clone, Debug)]
+struct PendingLiveLineRewrite {
+    absolute_line: usize,
+    line: StyledLine,
+}
+
+#[derive(Clone, Debug)]
 struct TimelineVirtualBlock {
     record: Arc<BlockRecord>,
     output: TimelineOutputStorage,
@@ -288,6 +294,10 @@ struct TimelineVirtualBlock {
     live_gap_before: usize,
     filter_query: Option<Arc<str>>,
     filter_source_lines: usize,
+    // Running TUI/progress renderers often publish `erase line` and its redraw in separate PTY
+    // reads. Quarantine a shrink-only rewrite for one subsequent non-empty output snapshot so
+    // the presentation never paints that transport boundary as a one-frame width flash.
+    pending_live_rewrites: Vec<PendingLiveLineRewrite>,
 }
 
 impl TimelineVirtualBlock {
@@ -1566,6 +1576,10 @@ impl TimelineViewportPipeline {
                 .is_some_and(|range| range.end >= item_count)
     }
 
+    fn last_visible_range(&self) -> Option<std::ops::Range<usize>> {
+        self.last_visible.clone()
+    }
+
     fn materialized_item_count(&self) -> usize {
         self.last_materialized
             .as_ref()
@@ -1755,6 +1769,18 @@ struct TimelineOutputMerge {
     changed_from: Option<usize>,
 }
 
+fn styled_line_display_width(line: &StyledLine) -> usize {
+    line.runs
+        .iter()
+        .map(|run| UnicodeWidthStr::width(run.text.as_str()))
+        .sum()
+}
+
+fn live_line_rewrite_is_destructive(previous: &StyledLine, next: &StyledLine) -> bool {
+    let previous_width = styled_line_display_width(previous);
+    previous_width > 0 && styled_line_display_width(next) < previous_width
+}
+
 fn merge_timeline_output(
     cached: &mut TimelineVirtualBlock,
     snapshot: &BlockRecord,
@@ -1762,6 +1788,7 @@ fn merge_timeline_output(
 ) -> TimelineOutputMerge {
     let old_len = cached.output.len();
     if !snapshot.is_running() {
+        cached.pending_live_rewrites.clear();
         let unchanged = matches!(&cached.output, TimelineOutputStorage::Shared(lines)
             if Arc::ptr_eq(lines, &snapshot.output))
             && cached.output_start_line == snapshot.output_start_line
@@ -1782,6 +1809,7 @@ fn merge_timeline_output(
     let incoming_len = snapshot.output.len();
     let incoming_end = incoming_start.saturating_add(incoming_len);
     let mut changed_from = None;
+    let mut pending_live_rewrites = std::mem::take(&mut cached.pending_live_rewrites);
 
     match &mut cached.output {
         TimelineOutputStorage::Shared(_) => {
@@ -1789,6 +1817,7 @@ fn merge_timeline_output(
                 TimelineOutputStorage::Live(Arc::new(snapshot.output.iter().cloned().collect()));
             cached.output_start_line = incoming_start;
             cached.live_gap_before = incoming_start;
+            pending_live_rewrites.clear();
             changed_from = Some(0);
         }
         TimelineOutputStorage::Live(lines) => {
@@ -1796,32 +1825,106 @@ fn merge_timeline_output(
             let cached_start = cached.output_start_line;
             let cached_end = cached_start.saturating_add(lines.len());
             if incoming_len == 0 {
-                // Lifecycle-only snapshots must not erase already accumulated live output.
+                // Lifecycle-only snapshots must not erase already accumulated live output and do
+                // not age a quarantined destructive rewrite. The next output-bearing snapshot or
+                // completion is the meaningful presentation boundary.
             } else if incoming_start > cached_end || incoming_end < cached_start {
                 lines.clear();
                 lines.extend(snapshot.output.iter().cloned());
                 cached.output_start_line = incoming_start;
                 cached.live_gap_before = incoming_start;
+                pending_live_rewrites.clear();
                 changed_from = Some(0);
             } else if incoming_start < cached_start {
                 lines.clear();
                 lines.extend(snapshot.output.iter().cloned());
                 cached.output_start_line = incoming_start;
                 cached.live_gap_before = incoming_start;
+                pending_live_rewrites.clear();
                 changed_from = Some(0);
             } else {
+                // If a shrink-only rewrite survived one later output-bearing snapshot without a
+                // redraw of the same row, treat it as stable and publish it now. This gives
+                // clear+redraw pairs one snapshot to coalesce while still allowing a genuinely
+                // shorter live line to become visible with bounded latency.
+                let mut retained_pending = Vec::with_capacity(pending_live_rewrites.len());
+                for pending in pending_live_rewrites.drain(..) {
+                    if pending.absolute_line >= incoming_start
+                        && pending.absolute_line < incoming_end
+                    {
+                        retained_pending.push(pending);
+                        continue;
+                    }
+                    if let Some(cached_index) = pending
+                        .absolute_line
+                        .checked_sub(cached_start)
+                        .filter(|index| *index < lines.len())
+                        && lines.get(cached_index) != Some(&pending.line)
+                    {
+                        lines[cached_index] = pending.line;
+                        changed_from = Some(
+                            changed_from.map_or(cached_index, |value| value.min(cached_index)),
+                        );
+                    }
+                }
+                pending_live_rewrites = retained_pending;
+
                 let cached_offset = incoming_start.saturating_sub(cached_start);
                 let overlap = incoming_len.min(lines.len().saturating_sub(cached_offset));
                 for incoming_index in 0..overlap {
                     let cached_index = cached_offset.saturating_add(incoming_index);
-                    if lines.get(cached_index) != snapshot.output.get(incoming_index) {
-                        if let Some(line) = snapshot.output.get(incoming_index) {
-                            lines[cached_index] = line.clone();
+                    let absolute_line = incoming_start.saturating_add(incoming_index);
+                    let Some(incoming_line) = snapshot.output.get(incoming_index) else {
+                        continue;
+                    };
+
+                    if let Some(pending_index) = pending_live_rewrites
+                        .iter()
+                        .position(|pending| pending.absolute_line == absolute_line)
+                    {
+                        let pending_matches =
+                            pending_live_rewrites[pending_index].line.eq(incoming_line);
+                        let still_shrinking = lines.get(cached_index).is_some_and(|displayed| {
+                            live_line_rewrite_is_destructive(displayed, incoming_line)
+                        });
+                        if still_shrinking && !pending_matches {
+                            // Clear/redraw can span more than two PTY publications. Keep replacing
+                            // the quarantined intermediate with the newest still-shorter version
+                            // instead of briefly painting a partial redraw at another width.
+                            pending_live_rewrites[pending_index].line = incoming_line.clone();
+                            continue;
+                        }
+
+                        // Repeating the same shorter row makes it stable; a non-shrinking row is
+                        // the redraw barrier. Either case ends quarantine and publishes the newest
+                        // content directly, never the earlier erase/partial rewrite.
+                        pending_live_rewrites.swap_remove(pending_index);
+                        if lines.get(cached_index) != Some(incoming_line) {
+                            lines[cached_index] = incoming_line.clone();
                             changed_from = Some(
                                 changed_from.map_or(cached_index, |value| value.min(cached_index)),
                             );
                         }
+                        continue;
                     }
+
+                    let Some(previous_line) = lines.get(cached_index) else {
+                        continue;
+                    };
+                    if previous_line == incoming_line {
+                        continue;
+                    }
+                    if live_line_rewrite_is_destructive(previous_line, incoming_line) {
+                        pending_live_rewrites.push(PendingLiveLineRewrite {
+                            absolute_line,
+                            line: incoming_line.clone(),
+                        });
+                        continue;
+                    }
+
+                    lines[cached_index] = incoming_line.clone();
+                    changed_from =
+                        Some(changed_from.map_or(cached_index, |value| value.min(cached_index)));
                 }
                 if incoming_end > cached_end {
                     let append_from = cached_end.saturating_sub(incoming_start).min(incoming_len);
@@ -1840,8 +1943,9 @@ fn merge_timeline_output(
             // but it does not delete scrollback merely because the live region is temporarily
             // blank. Preserve the high-water row geometry until the block completes; the final
             // non-running snapshot above replaces this live cache with the exact retained output.
-            // Incoming blank rows are still merged in-place, so actual cell erases remain visible
-            // without shrinking the block between animation ticks.
+            // Shrink-only line rewrites are additionally quarantined for one output-bearing
+            // snapshot above, preventing erase/redraw transport boundaries from flashing a row at
+            // two widths on alternating frames.
 
             if lines.len() > max_live_lines {
                 let remove = lines.len().saturating_sub(max_live_lines);
@@ -1850,11 +1954,17 @@ fn merge_timeline_output(
                 }
                 cached.output_start_line = cached.output_start_line.saturating_add(remove);
                 cached.live_gap_before = cached.output_start_line;
+                pending_live_rewrites.retain(|pending| {
+                    pending.absolute_line >= cached.output_start_line
+                        && pending.absolute_line
+                            < cached.output_start_line.saturating_add(lines.len())
+                });
                 changed_from = Some(0);
             }
         }
     }
 
+    cached.pending_live_rewrites = pending_live_rewrites;
     TimelineOutputMerge { changed_from }
 }
 
@@ -2768,7 +2878,10 @@ pub struct PaneView {
     performance_metrics: PanePerformanceMetrics,
     render_phase_telemetry: Arc<TimelineRenderPhaseTelemetry>,
     pending_scroll_to_tail: bool,
+    pending_block_footer_reveal: Option<BlockId>,
+    pending_block_footer_reveal_passes: u8,
     hovered_timeline_block: Option<BlockId>,
+    hovered_scroll_to_bottom_block: Option<BlockId>,
     rich_output_block: Option<BlockId>,
     background_completion_attention: BackgroundCompletionAttention,
     timeline_selection: Option<TimelineSelection>,
@@ -3143,7 +3256,10 @@ impl PaneView {
             performance_metrics: PanePerformanceMetrics::default(),
             render_phase_telemetry: Arc::new(TimelineRenderPhaseTelemetry::default()),
             pending_scroll_to_tail: true,
+            pending_block_footer_reveal: None,
+            pending_block_footer_reveal_passes: 0,
             hovered_timeline_block: None,
+            hovered_scroll_to_bottom_block: None,
             rich_output_block: None,
             background_completion_attention,
             timeline_selection: None,
@@ -8854,6 +8970,7 @@ impl PaneView {
                 cached.output_total_lines = virtual_output_total_lines(block);
                 cached.live_gap_before = 0;
                 cached.filter_query = Some(Arc::from(query));
+                cached.pending_live_rewrites.clear();
                 return TimelineOutputMerge {
                     changed_from: Some(0),
                 };
@@ -8874,6 +8991,7 @@ impl PaneView {
             } else {
                 0
             };
+            cached.pending_live_rewrites.clear();
             return TimelineOutputMerge {
                 changed_from: Some(0),
             };
@@ -8917,6 +9035,7 @@ impl PaneView {
             },
             filter_query: None,
             filter_source_lines: block.output.len(),
+            pending_live_rewrites: Vec::new(),
         };
         self.refresh_virtual_block_output(
             &mut virtual_block,
@@ -9019,10 +9138,24 @@ impl PaneView {
             return bounds.origin.y + bounds.size.height
                 > viewport.origin.y + viewport.size.height + px(1.0);
         }
-        self.timeline_viewport_pipeline
+
+        // Materialization includes GPUI overdraw and is not a visibility signal. Using the
+        // requested/materialized range here made the floating control disappear as soon as the
+        // footer was merely prefetched below the viewport, producing the hover flicker reported
+        // on iteration 67. At GPUI's native exact-bottom sentinel the previous visible range is
+        // intentionally stale, so reject that sentinel first; otherwise use measured visibility.
+        let logical_top = self.timeline_list.logical_scroll_top().item_ix;
+        if logical_top >= self.timeline_list.item_count() {
+            return false;
+        }
+        if let Some(visible) = self
+            .timeline_viewport_pipeline
             .borrow()
-            .requested_or_materialized_range()
-            .is_some_and(|range| footer_index >= range.end)
+            .last_visible_range()
+        {
+            return footer_index >= visible.end;
+        }
+        logical_top < footer_index
     }
 
     fn scroll_to_timeline_block_bottom(&mut self, block_id: BlockId, cx: &mut Context<Self>) {
@@ -9030,11 +9163,73 @@ impl PaneView {
             .timeline_virtual_model
             .borrow()
             .footer_index_for_block(block_id);
-        if let Some(footer_index) = footer_index {
-            self.pending_scroll_to_tail = false;
+        let Some(footer_index) = footer_index else {
+            self.pending_block_footer_reveal = None;
+            self.pending_block_footer_reveal_passes = 0;
+            self.hovered_scroll_to_bottom_block = None;
+            return;
+        };
+
+        self.pending_scroll_to_tail = false;
+        self.hovered_scroll_to_bottom_block = None;
+        self.pending_block_click = None;
+        self.pending_timeline_pointer_origin = None;
+
+        if self.timeline_list.bounds_for_item(footer_index).is_some() {
+            self.pending_block_footer_reveal = None;
+            self.pending_block_footer_reveal_passes = 0;
             self.timeline_list.scroll_to_reveal_item(footer_index);
-            cx.notify();
+        } else {
+            // `ListState::scroll_to_reveal_item` depends on variable-height measurements. A
+            // footer beyond the current materialized window may therefore have no useful height
+            // context yet. Stage only the final output chunk by logical index, then finish the
+            // reveal over a bounded number of frames after GPUI prepaint has measured it.
+            let staging_index = footer_index.saturating_sub(1);
+            self.timeline_list.scroll_to(ListOffset {
+                item_ix: staging_index,
+                offset_in_item: px(0.0),
+            });
+            self.pending_block_footer_reveal = Some(block_id);
+            self.pending_block_footer_reveal_passes = 0;
         }
+        cx.notify();
+    }
+
+    fn finish_pending_block_footer_reveal(&mut self, cx: &mut Context<Self>) {
+        let Some(block_id) = self.pending_block_footer_reveal else {
+            return;
+        };
+        let footer_index = self
+            .timeline_virtual_model
+            .borrow()
+            .footer_index_for_block(block_id);
+        let Some(footer_index) = footer_index else {
+            self.pending_block_footer_reveal = None;
+            self.pending_block_footer_reveal_passes = 0;
+            return;
+        };
+
+        // `scroll_to` staging is applied during the list's layout/prepaint, after this view render.
+        // Keep one explicit repaint between staging and reveal so the final variable-height chunk
+        // contributes its measured height. This remains bounded and never calls `measure_all`.
+        if self.pending_block_footer_reveal_passes == 0 {
+            self.pending_block_footer_reveal_passes = 1;
+            cx.notify();
+            return;
+        }
+
+        let footer_measured = self.timeline_list.bounds_for_item(footer_index).is_some();
+        self.timeline_list.scroll_to_reveal_item(footer_index);
+        if footer_measured || self.pending_block_footer_reveal_passes >= 2 {
+            self.pending_block_footer_reveal = None;
+            self.pending_block_footer_reveal_passes = 0;
+        } else {
+            // A very tall final 24-row chunk can leave the footer just outside the first staged
+            // prepaint. One further reveal pass consumes the newly measured chunk height without
+            // globally measuring the list or introducing another scroll model.
+            self.pending_block_footer_reveal_passes += 1;
+        }
+        cx.notify();
     }
 
     fn timeline_at_tail(&self) -> bool {
@@ -9092,6 +9287,7 @@ impl PaneView {
                 glyph_activity,
             );
         }
+        self.finish_pending_block_footer_reveal(cx);
         if self.pending_scroll_to_tail {
             if item_count > 0 && !self.timeline_at_tail() {
                 // An explicit jump from older history may reveal the last item. If the list is
@@ -9217,9 +9413,20 @@ impl PaneView {
         .flex_1()
         .w_full()
         .min_h_0();
-        let scroll_block_to_bottom = self
-            .hovered_timeline_block
-            .filter(|block_id| self.timeline_block_needs_scroll_to_bottom(*block_id));
+        if self
+            .hovered_scroll_to_bottom_block
+            .is_some_and(|block_id| !self.timeline_block_needs_scroll_to_bottom(block_id))
+        {
+            // A control can disappear because its target became fully visible (for example after
+            // wheel/keyboard scrolling rather than an `on_hover(false)` event). Drop that stale
+            // lock explicitly so it cannot resurrect a button for a block the pointer no longer
+            // owns on a later frame.
+            self.hovered_scroll_to_bottom_block = None;
+        }
+        let scroll_block_to_bottom = self.hovered_scroll_to_bottom_block.or_else(|| {
+            self.hovered_timeline_block
+                .filter(|block_id| self.timeline_block_needs_scroll_to_bottom(*block_id))
+        });
 
         div()
             .key_context(pane_context)
@@ -9347,6 +9554,11 @@ impl PaneView {
                                 );
                             }
                             let target_changed = this.hovered_output_target.take().is_some();
+                            // Do not clear `hovered_scroll_to_bottom_block` here. GPUI may report
+                            // the parent timeline as not hovered while the pointer is over its
+                            // absolute/occluding scroll control. The control owns that lock and
+                            // clears it from its own `on_hover(false)` path, which prevents the
+                            // button from destroying the very hover state that keeps it visible.
                             if hover_changed || rich_changed || target_changed {
                                 cx.notify();
                             }
@@ -9381,13 +9593,34 @@ impl PaneView {
                                 .cursor_pointer()
                                 .hover(|this| this.bg(Palette::surface_muted()))
                                 .child("↓")
+                                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                    let next = hovered.then_some(block_id);
+                                    if this.hovered_scroll_to_bottom_block != next {
+                                        this.hovered_scroll_to_bottom_block = next;
+                                        cx.notify();
+                                    }
+                                }))
+                                .on_mouse_move(cx.listener(|_, _, _, cx| {
+                                    // The floating control owns pointer motion while hovered. If
+                                    // this bubbles into the timeline, hit-testing sees whichever
+                                    // block happens to be underneath the absolute button and can
+                                    // remove/recreate the control on every move event.
+                                    cx.stop_propagation();
+                                }))
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(|_, _, _, cx| {
+                                    cx.listener(|this, _, _, cx| {
+                                        // Cancel any deferred block-click before the global
+                                        // mouse-up handler can interpret this control click as a
+                                        // selection of the block painted underneath it.
+                                        this.pending_block_click = None;
+                                        this.pending_timeline_pointer_origin = None;
                                         cx.stop_propagation();
                                     }),
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.pending_block_click = None;
+                                    this.pending_timeline_pointer_origin = None;
                                     cx.stop_propagation();
                                     this.scroll_to_timeline_block_bottom(block_id, cx);
                                 })),
@@ -19852,6 +20085,7 @@ mod tests {
             live_gap_before: 0,
             filter_query: None,
             filter_source_lines: 49,
+            pending_live_rewrites: Vec::new(),
         };
 
         assert_eq!(TIMELINE_OUTPUT_CHUNK_LINES, 24);
@@ -20063,6 +20297,7 @@ mod tests {
             live_gap_before: 0,
             filter_query: None,
             filter_source_lines: 2,
+            pending_live_rewrites: Vec::new(),
         };
 
         record.output = Arc::new(vec![test_styled_line("20%"), test_styled_line("done")]);
@@ -20092,12 +20327,11 @@ mod tests {
         record.output_start_line = 1;
         record.output_total_lines = 3;
         let erased = merge_timeline_output(&mut cached, &record, 1_000);
-        assert_eq!(erased.changed_from, Some(1));
-        assert!(
-            cached
-                .output
-                .get(1)
-                .is_some_and(|line| line.runs.is_empty())
+        assert_eq!(erased.changed_from, None);
+        assert_eq!(cached.pending_live_rewrites.len(), 1);
+        assert_eq!(
+            cached.output.get(1).map(StyledLine::plain_text).as_deref(),
+            Some("20%")
         );
 
         record.output = Arc::new(Vec::new());
@@ -20105,24 +20339,38 @@ mod tests {
         record.output_total_lines = 1;
         let transient_erase = merge_timeline_output(&mut cached, &record, 1_000);
         assert_eq!(transient_erase.changed_from, None);
+        assert_eq!(cached.pending_live_rewrites.len(), 1);
         assert_eq!(cached.output.len(), 3);
         assert_eq!(
             cached.output.get(0).map(StyledLine::plain_text).as_deref(),
             Some("start")
         );
-        assert!(
-            cached
-                .output
-                .get(1)
-                .is_some_and(|line| line.runs.is_empty())
+        assert_eq!(
+            cached.output.get(1).map(StyledLine::plain_text).as_deref(),
+            Some("20%")
         );
         assert_eq!(
             cached.output.get(2).map(StyledLine::plain_text).as_deref(),
             Some("done")
         );
 
-        // A following redraw patches the stable live geometry in-place rather than growing the
-        // block again from a transiently collapsed state.
+        // A partial redraw that is still narrower than the displayed row remains quarantined;
+        // multi-read clear/redraw sequences must not leak a second intermediate width.
+        record.output = Arc::new(vec![test_styled_line("2")]);
+        record.output_start_line = 1;
+        record.output_total_lines = 3;
+        let partial_redraw = merge_timeline_output(&mut cached, &record, 1_000);
+        assert_eq!(partial_redraw.changed_from, None);
+        assert_eq!(cached.pending_live_rewrites.len(), 1);
+        assert_eq!(cached.pending_live_rewrites[0].line.plain_text(), "2");
+        assert_eq!(
+            cached.output.get(1).map(StyledLine::plain_text).as_deref(),
+            Some("20%")
+        );
+
+        // A following redraw for the same absolute row is the coalescing barrier. The cached
+        // presentation jumps directly from the old content to the redraw and never publishes the
+        // transport-boundary erase as a one-frame, shorter line.
         record.output = Arc::new(vec![
             test_styled_line("30%"),
             test_styled_line("done again"),
@@ -20131,6 +20379,7 @@ mod tests {
         record.output_total_lines = 3;
         let redraw = merge_timeline_output(&mut cached, &record, 1_000);
         assert_eq!(redraw.changed_from, Some(1));
+        assert!(cached.pending_live_rewrites.is_empty());
         assert_eq!(cached.output.len(), 3);
         assert_eq!(
             cached.output.get(1).map(StyledLine::plain_text).as_deref(),
@@ -20139,6 +20388,28 @@ mod tests {
         assert_eq!(
             cached.output.get(2).map(StyledLine::plain_text).as_deref(),
             Some("done again")
+        );
+
+        // A genuinely shorter live line is still allowed. It is quarantined once, then becomes
+        // authoritative if the next output-bearing snapshot repeats the same shorter row instead
+        // of redrawing it to a wider value.
+        record.output = Arc::new(vec![test_styled_line("3%")]);
+        record.output_start_line = 1;
+        record.output_total_lines = 3;
+        let first_short = merge_timeline_output(&mut cached, &record, 1_000);
+        assert_eq!(first_short.changed_from, None);
+        assert_eq!(cached.pending_live_rewrites.len(), 1);
+        assert_eq!(
+            cached.output.get(1).map(StyledLine::plain_text).as_deref(),
+            Some("30%")
+        );
+
+        let stable_short = merge_timeline_output(&mut cached, &record, 1_000);
+        assert_eq!(stable_short.changed_from, Some(1));
+        assert!(cached.pending_live_rewrites.is_empty());
+        assert_eq!(
+            cached.output.get(1).map(StyledLine::plain_text).as_deref(),
+            Some("3%")
         );
 
         // Completion is the synchronization barrier: the non-running snapshot is authoritative

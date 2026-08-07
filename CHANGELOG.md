@@ -1,3 +1,11 @@
+## 0.3.68 — 2026-08-07
+
+- Coalesced shrink-only live-row rewrites across erase/partial-redraw transport boundaries until a stable shorter row repeats or a non-shrinking redraw arrives, preventing individual Python/Rich rows from flashing between widths while preserving exact completion output.
+- Made the per-block scroll-to-bottom control own its hover state, consume pointer motion/down events and use measured visible-range fallback rather than overdraw/materialization for visibility.
+- Added bounded variable-height footer navigation: stage the final output chunk with `ListOffset`, then reveal the footer after GPUI prepaint measurement without `measure_all` or a second scroll model.
+- Explicitly cancel deferred block-click state from the floating control so clicking it cannot select the block underneath.
+- Preserved the iteration-59 24-line chunking, 256-item viewport cache and display-first direct renderer and added iteration-68 regression/source contracts.
+
 ## 0.3.67 — 2026-08-07
 
 - Fixed the target-macOS `E0277` in composer-copy selection by slicing `str` with the explicit `ByteRange.start..ByteRange.end` standard range after UTF-16 conversion.

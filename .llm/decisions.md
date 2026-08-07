@@ -130,3 +130,11 @@
 - The authoritative VT/grid remains `alacritty_terminal`. GPUI does not reimplement or special-case ANSI cursor/erase sequences to solve live animation flicker; the fix belongs at the semantic projection/presentation boundary.
 - `ByteRange` remains a domain wrapper and is not made a string slice index. Call sites convert it to `start..end` after boundary validation.
 - Iteration-59 performance constraints remain mandatory: 24-line chunks, 256-item bounded viewport cache, incremental live merging and display-first direct rendering. A stability fix may remove list splices but may not materialize whole history to hide flicker.
+
+## Iteration 68 — coalesce transient live-row shrink and give floating scroll controls pointer ownership
+
+- A running semantic block may quarantine shrink-only rewrites of an already-materialized row across a bounded erase/partial-redraw sequence. Different still-shorter intermediates replace the pending presentation; an identical repeated shorter row or a non-shrinking redraw ends quarantine. This is a presentation rule for PTY chunk boundaries, not a change to the authoritative terminal grid; completion always restores the exact final transcript.
+- Pending live-row rewrites are bounded by the same live-output retention window. They may not create an unbounded animation-history cache or a timer/background task.
+- A floating timeline control owns its own hover/pointer state. Parent hover exit must not clear child-owned hover while the pointer is on an absolute/occluding child, and the control must cancel deferred block-click state before mouse-up selection logic runs.
+- GPUI overdraw/materialization is not proof that an item is visible. UI affordance visibility must prefer measured visible range or real bounds; overdraw remains a rendering optimization only.
+- Programmatic reveal of an unmeasured variable-height footer may stage the final output chunk with `ListOffset` and use a bounded number of repaint/reveal passes. Calling `measure_all` or constructing a parallel scroll-position model is rejected because it would undermine iteration-59 virtualization.

@@ -2,8 +2,8 @@
 6122208373ba7dbc38f7b6041da295f51a783e1499357fa5036780defa76830d  ./.github/workflows/ci.yml
 ac31b96482cf48f21459bdde1d4f52d894eab98c407bbfab5d53dd85771bd828  ./.github/workflows/release.yml
 e565d691726d52116594b5ed43d43992b6a6371d2da1ade0775ea96e9aa9f767  ./.gitignore
-92987f8fa0f9b5d91540ba048708e59a6416e1b632d878163c2b8deda4ca005f  ./.llm/decisions.md
-ed71f82228f11ee82991714f27dc0c7d949106fe518760a5122ad7b4c49862f3  ./.llm/project.json
+12141f2ba8f2e6c317358dd614a7127c2b0ef1934b8e3aa1570af420102b2ea9  ./.llm/decisions.md
+9e5ea4104f71a00893bc6ac508e3017153091d613e9c2454fa03423c39a82112  ./.llm/project.json
 1559d3c0e0fdc5d8abd1840ba64412188499d27a0705a121417e5cd0853e1dab  ./.llm/reports/nexus-terminal-iteration-55-report.md
 e75cd8e67c35871f2ead447a6b4103027de8871c1fb6aa5ca8f9b67da6c81d1d  ./.llm/reports/nexus-terminal-iteration-56-report.md
 ee67858fa3b7b295c13cf54fe35b4b80d3f92601f65f4bf9ba51c19c292e5e3b  ./.llm/reports/nexus-terminal-iteration-57-report.md
@@ -15,8 +15,9 @@ c4c7824f17c7da14d5e3ff454bc1eace6262704334723c1974ca60ade3450519  ./.llm/reports
 33245cfc2ac9b4d8ee3d154d807b40401c0b71e0f75911568366426b64fcc495  ./.llm/reports/nexus-terminal-iteration-65-report.md
 bebd1addc06530b50dec8457769943e726c06ba33ff9f8f6fde4e0e822477ee1  ./.llm/reports/nexus-terminal-iteration-66-report.md
 fb311c911583b47864761a75bb81fbf1de681a70e1fa51de8029bc196cd2d060  ./.llm/reports/nexus-terminal-iteration-67-report.md
-a9d605200b376c2fdb40847cee70ab1540c0949aff2cfea45c7c651493c2e5d9  ./BUILD_AND_VALIDATION_NOTE.md
-a89d6d3fdca88ba016ef88bc1ebe3ea856a7d94d08b94b38c73724e45f61c43f  ./CHANGELOG.md
+9df48e970f923cffe4653272b3a371b0b9ea2051b2f4ee9e90e6b9f552e08d01  ./.llm/reports/nexus-terminal-iteration-68-report.md
+6310232ed287becf56fc4b86fa49f7b5f4d09e9a803024f889dbf3e7afb63c54  ./BUILD_AND_VALIDATION_NOTE.md
+c06553801b105d2259eed3340237e20676071e449a13c7c3d98cc08edfcd13d7  ./CHANGELOG.md
 6aee35e8c8cada720d2ad0167e8c4228257073cc129b9071ba9b548433ec09b3  ./CONTRIBUTING.md
 d14698ad30fedc6d04e09b05640370752ee37abfbbebcf066e73efdd89b534b7  ./Cargo.lock
 71d84d77ca9f787b2fa3d946ba30d56f123ea2a867d46cd87a00e7c0b8d7f7ac  ./Cargo.toml
@@ -145,7 +146,7 @@ c82b4208a2bb977798db9e1efc4dd072d9d0b69089b0defafd552f4fe05d64ae  ./crates/nexus
 c03e8cf8bb5d047356147e9a4f69ef597972434b181a36d7dd1691999b7f60f2  ./crates/nexus-ui/Cargo.toml
 b5a4c90a82bed7c27acb7885d4812245c194d95051ab40c3e415d63e89471734  ./crates/nexus-ui/src/actions.rs
 05e19c953e710087c28aa8cc40dc4ea30cb862584b6276be8e056b17754c376b  ./crates/nexus-ui/src/lib.rs
-f71698ecc9fc75a122b7956295e6d8ed7c9394649843a5b50634aa8ee7403f61  ./crates/nexus-ui/src/pane.rs
+104c84bf7d51bb00f7d697c7ea4aba01f6705fbf088f56b702ece347a404cede  ./crates/nexus-ui/src/pane.rs
 5d39a3f5bfa188fcdfe94e1aa2b0db78494f6f57fa947fc22719636c1cf7da82  ./crates/nexus-ui/src/semantic_output.rs
 38375a56d279bd99e88ca230f22778bd45dd3d15ccd97719690fa844d90a98b2  ./crates/nexus-ui/src/services.rs
 9ebb3d122ee8c713356595ffd2d89e708f341fb71d2bd6149b9ce53fcc0e7a76  ./crates/nexus-ui/src/theme.rs
@@ -220,6 +221,7 @@ b64d4c3c9ea9ab2b484a26b7da59b557f562194c677802747b1f379050783df0  ./docs/ITERATI
 3f01caec7f39b9536ae51bb2ba1c696f63d43e31eda6cdcf71093879659f5698  ./docs/ITERATION_65_COMPILE_AND_EXACT_TAIL_PREPAINT_2026-08-07.md
 2b367a06237a4a698d04603fc38d60fb21744bfa0177a6aa4718ff4a5eb3e034  ./docs/ITERATION_66_BLOCK_INTERACTION_COPY_SSH_PERFORMANCE_2026-08-07.md
 ffeba94cae794da57e90231b538492cc8cc7d02966a1f6332dfa9a2da6f389a8  ./docs/ITERATION_67_COMPILE_AND_LIVE_OUTPUT_STABILITY_2026-08-07.md
+929a0eb77a7c6d3f3f4be134cf5f83c428c56b3d1c40957a636164f6a482ee6c  ./docs/ITERATION_68_LIVE_ROW_AND_SCROLL_CONTROL_STABILITY_2026-08-07.md
 27b7d53021ce7ef7dba24a0dda08a2908138507a14573c44a4d1aa96db8e3df3  ./docs/ITERATION_6_INPUT_HISTORY_MOUSE_GIT_2026-07-30.md
 d606db026093a3cece4a902d756b9dd00d58c123f985b75b1ad9cd14120ab2d3  ./docs/ITERATION_7_WINDOW_COMPOSER_HISTORY_MENU_GIT_2026-07-30.md
 68db532ac3a414f396ccf159425297b6f83783fb56ef81469a644ef74db74943  ./docs/ITERATION_8_COMPOSER_HISTORY_MENU_FULLSCREEN_2026-07-30.md
@@ -355,7 +357,7 @@ ac20aa0e11b39337079266908602da14eecd97ddee03b9da6c00df76878762fb  ./fuzz/fuzz_ta
 fce473be24a3e76affc6b24820890e3b319d7233cf8bbd3b13055dee76f26378  ./packaging/macos/Info.plist
 1029fcfc7c2538da8fc84fcc61438fc125ac2412df4f541a5cc106f68fc03e4e  ./rust-toolchain.toml
 79cf092f095661410a160587002978ef6a4f2add10089f559b128545f96a0cd8  ./scripts/bootstrap-macos.sh
-21bedd744bea1cb3ca08a782ac7a4df92c01d386f4e07ae385ef879fb5455024  ./scripts/check.sh
+7ea9ed1232aa8372125615e6552dd36c6b040bc1e253d43df53d8d2988d9f5e2  ./scripts/check.sh
 d0a19e45c8e68d052cb1586af8709e434ea1a2b5d2bcc736873e35056e32c4fa  ./scripts/dev-macos.sh
 02e438cc60c6395c99b6d22b03303adfd5e69d754f5e30f86a2dcddc3764c4c7  ./scripts/generate-icons.py
 a5b4a9f73880f56aa014981ecec57268cf771e1c94ad1319f39fad3eb7164a04  ./scripts/git-review-stress-fixture.py
@@ -402,7 +404,8 @@ db76bcff796f039535e9a80d8c2c7914563baba21e05e7c63b62dbab0d435f7b  ./scripts/vali
 9a560e5004d302af0e0baf47f98485a6d4e110abfaf87553592504a938b53c78  ./scripts/validate-iteration-64.py
 5684f0335b7363796236ac61bcc5001c2f050a3f969d480dbc73d4e45303abff  ./scripts/validate-iteration-65.py
 82873ed364015d1783352fe02f0a246378e61b018f30d68bc4285b858abbef12  ./scripts/validate-iteration-66.py
-b46da5193416d913db067bcd7617640c50903365be798a99e4aafc66c3186053  ./scripts/validate-iteration-67.py
+611c571da4b8183ed48724869b23f539d3f48b856c257e593b86fa0bdcc8650d  ./scripts/validate-iteration-67.py
+e5ef50c6ad66563a18da4be7a1a529f59d094deb513449f32a2ede2b4f9f3cb0  ./scripts/validate-iteration-68.py
 dab6416c8015af39ac4f43e72732f738a9accbd98ca5143ed8a20e8e1c306b4d  ./tests/e2e/README.md
 4c89d869e9bdda75d20488e7c61d69cbf4fbaf8a7d04d783045bc35d1be83f60  ./tests/fixtures/README.md
 165cfdc6f7719bde63667e0b2631bd46b80dcb78f9dfbaaeaa8b9be0e0ad07c2  ./tools/nexus-mcp-stdio/Cargo.toml

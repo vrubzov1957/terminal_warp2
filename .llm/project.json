@@ -8,9 +8,9 @@
     "alacritty_terminal"
   ],
   "current_path": "/workspace/projects/nexus-terminal/current",
-  "candidate_path": "/workspace/projects/nexus-terminal/iteration-67-work",
-  "source": "nexus-terminal-iteration-66-result.zip (primary source, exact shipped candidate); target macOS compiler E0277 at pane.rs composer selection; upll.mov runtime capture showing live Rich/tqdm-style erase/redraw flicker and Warp-style bottom-anchor jumps",
-  "iteration": 67,
+  "candidate_path": "/workspace/projects/nexus-terminal/iteration-68-work",
+  "source": "nexus-terminal-iteration-67-result.zip (primary source, exact shipped candidate); target runtime acceptance reports stable live block height but one Rich/Python live row still flashes between widths on animation ticks; floating per-block scroll-to-bottom control flickers/disappears on hover and can fail to reveal an unmaterialized variable-height footer",
+  "iteration": 68,
   "build_commands": [
     "cargo build -p nexus-app --release",
     "RUST_LOG=nexus=info cargo run -p nexus-app"
@@ -30,14 +30,15 @@
     "python3 scripts/validate-iteration-64.py",
     "python3 scripts/validate-iteration-65.py",
     "python3 scripts/validate-iteration-66.py",
-    "python3 scripts/validate-iteration-67.py"
+    "python3 scripts/validate-iteration-67.py",
+    "python3 scripts/validate-iteration-68.py"
   ],
   "known_limitations": [
     "Packaging environment has no cargo, rustc, rustfmt, clippy-driver or zsh",
     "Packaging environment is Linux and cannot run the macOS GPUI/Metal target",
-    "The reported E0277 ByteRange compiler failure is source-repaired, but native Rust compilation may reveal a later diagnostic that cannot be observed on this host",
-    "Live-output stabilization was derived from the supplied upll.mov erase/redraw behavior and source architecture; it requires target-Mac acceptance with the same Python/Rich progress workload",
-    "Iteration-59 24-line chunking, 256-item viewport cache and direct renderer are statically preserved, but target profiling/soak remains the performance authority",
-    "Iteration 67 is not promoted to current until native Rust and target-Mac gates pass"
+    "Live row-width coalescing is source-tested against incremental erase/redraw merge contracts but requires the exact target-Mac Python/Rich workload for visual acceptance",
+    "The per-block scroll-to-bottom control now uses visible-range ownership plus bounded ListState staging/reveal; GPUI pointer and variable-height layout behavior still requires target-Mac runtime acceptance",
+    "Iteration-59 24-line chunking, 256-item viewport cache and direct renderer are statically preserved; target profiling remains the performance authority",
+    "Iteration 68 is not promoted to current until native Rust and target-Mac gates pass"
   ]
 }
