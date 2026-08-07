@@ -8,9 +8,9 @@
     "alacritty_terminal"
   ],
   "current_path": "/workspace/projects/nexus-terminal/current",
-  "candidate_path": "/workspace/projects/nexus-terminal/iteration-68-work",
-  "source": "nexus-terminal-iteration-67-result.zip (primary source, exact shipped candidate); target runtime acceptance reports stable live block height but one Rich/Python live row still flashes between widths on animation ticks; floating per-block scroll-to-bottom control flickers/disappears on hover and can fail to reveal an unmaterialized variable-height footer",
-  "iteration": 68,
+  "candidate_path": "/workspace/projects/nexus-terminal/iteration-70-work",
+  "source": "nexus-terminal-iteration-69-result.zip (primary source, exact shipped candidate); target runtime reports iteration 69 behavior stable; supplied warp_v1_big.zip remains architecture-only reference for terminal grapheme/cell-width principles, not a code source to copy",
+  "iteration": 70,
   "build_commands": [
     "cargo build -p nexus-app --release",
     "RUST_LOG=nexus=info cargo run -p nexus-app"
@@ -31,14 +31,18 @@
     "python3 scripts/validate-iteration-65.py",
     "python3 scripts/validate-iteration-66.py",
     "python3 scripts/validate-iteration-67.py",
-    "python3 scripts/validate-iteration-68.py"
+    "python3 scripts/validate-iteration-68.py",
+    "python3 scripts/validate-iteration-69.py",
+    "python3 scripts/validate-iteration-70.py"
   ],
   "known_limitations": [
     "Packaging environment has no cargo, rustc, rustfmt, clippy-driver or zsh",
     "Packaging environment is Linux and cannot run the macOS GPUI/Metal target",
-    "Live row-width coalescing is source-tested against incremental erase/redraw merge contracts but requires the exact target-Mac Python/Rich workload for visual acceptance",
-    "The per-block scroll-to-bottom control now uses visible-range ownership plus bounded ListState staging/reveal; GPUI pointer and variable-height layout behavior still requires target-Mac runtime acceptance",
-    "Iteration-59 24-line chunking, 256-item viewport cache and direct renderer are statically preserved; target profiling remains the performance authority",
-    "Iteration 68 is not promoted to current until native Rust and target-Mac gates pass"
+    "Iteration 70 uses GPUI ListState item_count as the exact-bottom sentinel only for explicit native-composer submission; target-Mac runtime remains the authority for framework behavior",
+    "Grapheme layout is intentionally terminal-grid based (1 or 2 cells) rather than proportional font advance; actual glyph shaping remains cached paint work",
+    "Iteration-59 24-line chunking, 256-item viewport cache, direct renderer and ListState virtualization remain unchanged",
+    "Iteration-69 repaint coalescing and snapshot publication cadence remain unchanged",
+    "warp_v1_big.zip is used only to confirm transferable grapheme/cell-width architecture; no Warp implementation code is copied",
+    "Iteration 70 is not promoted to current until native Rust and target-Mac gates pass"
   ]
 }

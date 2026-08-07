@@ -1,3 +1,18 @@
+## 0.3.70 — 2026-08-08
+
+- Made native-composer Enter perform a one-shot O(1) jump to GPUI's exact bottom sentinel, so submitting a new command always returns the history timeline to the newest tail without measuring the full variable-height list.
+- Kept ordinary live-tail reveal behavior separate, preserving existing bottom-follow and iteration-59 virtualization semantics.
+- Normalized terminal width around grapheme clusters rather than Unicode scalar count: complex emoji/modifier/ZWJ sequences are capped to the terminal-grid invariant of two cells in transcript projection, wrapping, direct-scene placement and pointer column mapping.
+- Added complex-emoji regression coverage while keeping 24-row chunks, 256-item bounded caches, direct rendering and iteration-69 repaint coalescing unchanged.
+
+## 0.3.69 — 2026-08-08
+
+- Reduced redundant GPUI work for animated Rich/tqdm-style output by merging every ordered projection delta but skipping pane repaint when iteration-68 live-row coalescing leaves the visible presentation unchanged.
+- Made `sync_timeline_virtual_model` return a presentation-change signal and skip variable-list item-start recalculation on true no-op publications.
+- Preserved immediate repaint for lifecycle/semantic changes, explicit tail navigation, selection and active block search; the existing adaptive snapshot cadence is unchanged, so meaningful animation FPS is not capped lower.
+- Added `snapshot_unchanged_presentation_updates` telemetry for target-Mac CPU attribution.
+- Audited the supplied Warp source for the transferable lossless-model/coalesced-wakeup principle while preserving Nexus iteration-59 24-row chunks, 256-item bounded caches, GPUI `ListState` and direct renderer.
+
 ## 0.3.68 — 2026-08-07
 
 - Coalesced shrink-only live-row rewrites across erase/partial-redraw transport boundaries until a stable shorter row repeats or a non-shrinking redraw arrives, preventing individual Python/Rich rows from flashing between widths while preserving exact completion output.

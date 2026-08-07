@@ -1674,6 +1674,23 @@ fn snapshot_semantic_refreshes(
     }
 }
 
+fn snapshot_repaint_required(
+    was_near_tail: bool,
+    pending_scroll_to_tail: bool,
+    lifecycle_changed: bool,
+    semantic_refresh: bool,
+    presentation_changed: bool,
+    selection_active: bool,
+    search_active: bool,
+) -> bool {
+    lifecycle_changed
+        || semantic_refresh
+        || pending_scroll_to_tail
+        || selection_active
+        || search_active
+        || (was_near_tail && presentation_changed)
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum BackgroundCompletionAttention {
     #[default]
@@ -1755,6 +1772,15 @@ impl BackgroundCompletionAttention {
     }
 }
 
+fn exact_timeline_tail_offset(item_count: usize) -> Option<ListOffset> {
+    (item_count > 0).then_some(ListOffset {
+        // For a bottom-aligned GPUI ListState, item_count is the framework's native exact-tail
+        // sentinel. It is intentionally not clamped to the final real item index.
+        item_ix: item_count,
+        offset_in_item: px(0.0),
+    })
+}
+
 fn timeline_overdraw_pixels(font_size: f32, line_height: f32) -> Pixels {
     // GPUI uses overdraw to materialize items before they enter the viewport. Output is
     // virtualized in 24-row chunks, so a two-row overdraw starts source preparation too late
@@ -1769,11 +1795,26 @@ struct TimelineOutputMerge {
     changed_from: Option<usize>,
 }
 
+fn terminal_grapheme_cell_width(grapheme: &str) -> usize {
+    // A terminal grapheme occupies at most two grid cells even when its UTF-8 representation
+    // contains several Unicode scalars (emoji modifiers, variation selectors, ZWJ sequences,
+    // flags, and so on). Keep width independent from scalar/byte count; this mirrors the
+    // authoritative terminal-grid invariant and is deliberately cheaper than font shaping.
+    UnicodeWidthStr::width(grapheme).clamp(1, 2)
+}
+
 fn styled_line_display_width(line: &StyledLine) -> usize {
-    line.runs
-        .iter()
-        .map(|run| UnicodeWidthStr::width(run.text.as_str()))
-        .sum()
+    let mut column = 0usize;
+    for run in &line.runs {
+        for grapheme in run.text.graphemes(true) {
+            if grapheme == "\t" {
+                column = column.saturating_add(4 - (column % 4));
+            } else {
+                column = column.saturating_add(terminal_grapheme_cell_width(grapheme));
+            }
+        }
+    }
+    column
 }
 
 fn live_line_rewrite_is_destructive(previous: &StyledLine, next: &StyledLine) -> bool {
@@ -2024,6 +2065,7 @@ struct PanePerformanceMetrics {
     model_sync_max: Duration,
     snapshot_updates: u64,
     snapshot_repaints: u64,
+    snapshot_unchanged_presentation_updates: u64,
     snapshot_semantic_refreshes: u64,
     snapshot_output_only_updates: u64,
     last_item_count: usize,
@@ -2098,6 +2140,7 @@ impl Default for PanePerformanceMetrics {
             model_sync_max: Duration::ZERO,
             snapshot_updates: 0,
             snapshot_repaints: 0,
+            snapshot_unchanged_presentation_updates: 0,
             snapshot_semantic_refreshes: 0,
             snapshot_output_only_updates: 0,
             last_item_count: 0,
@@ -2205,10 +2248,19 @@ impl PanePerformanceMetrics {
             .saturating_add(viewport_cache_maintenance_passes);
     }
 
-    fn record_snapshot_update(&mut self, repaint: bool, semantic_refresh: bool) {
+    fn record_snapshot_update(
+        &mut self,
+        repaint: bool,
+        semantic_refresh: bool,
+        presentation_changed: bool,
+    ) {
         self.snapshot_updates = self.snapshot_updates.saturating_add(1);
         if repaint {
             self.snapshot_repaints = self.snapshot_repaints.saturating_add(1);
+        } else if !presentation_changed && !semantic_refresh {
+            self.snapshot_unchanged_presentation_updates = self
+                .snapshot_unchanged_presentation_updates
+                .saturating_add(1);
         }
         if semantic_refresh {
             self.snapshot_semantic_refreshes = self.snapshot_semantic_refreshes.saturating_add(1);
@@ -2483,6 +2535,7 @@ impl PanePerformanceMetrics {
                 model_max_ms,
                 snapshot_updates = self.snapshot_updates,
                 snapshot_repaints = self.snapshot_repaints,
+                snapshot_unchanged_presentation_updates = self.snapshot_unchanged_presentation_updates,
                 snapshot_semantic_refreshes = self.snapshot_semantic_refreshes,
                 snapshot_output_only_updates = self.snapshot_output_only_updates,
                 pty_cols = dimensions.map_or(0, |value| value.cols),
@@ -2561,6 +2614,7 @@ impl PanePerformanceMetrics {
                 model_max_ms,
                 snapshot_updates = self.snapshot_updates,
                 snapshot_repaints = self.snapshot_repaints,
+                snapshot_unchanged_presentation_updates = self.snapshot_unchanged_presentation_updates,
                 snapshot_semantic_refreshes = self.snapshot_semantic_refreshes,
                 snapshot_output_only_updates = self.snapshot_output_only_updates,
                 "pane performance sample"
@@ -2878,6 +2932,7 @@ pub struct PaneView {
     performance_metrics: PanePerformanceMetrics,
     render_phase_telemetry: Arc<TimelineRenderPhaseTelemetry>,
     pending_scroll_to_tail: bool,
+    pending_submission_scroll_to_tail: bool,
     pending_block_footer_reveal: Option<BlockId>,
     pending_block_footer_reveal_passes: u8,
     hovered_timeline_block: Option<BlockId>,
@@ -3256,6 +3311,7 @@ impl PaneView {
             performance_metrics: PanePerformanceMetrics::default(),
             render_phase_telemetry: Arc::new(TimelineRenderPhaseTelemetry::default()),
             pending_scroll_to_tail: true,
+            pending_submission_scroll_to_tail: false,
             pending_block_footer_reveal: None,
             pending_block_footer_reveal_passes: 0,
             hovered_timeline_block: None,
@@ -3859,11 +3915,13 @@ impl PaneView {
                             snapshot.blocks = blocks;
                         }
                         this.snapshot = snapshot;
-                        // Running-output snapshots are ordered deltas. Merge each one into the
-                        // persistent virtual model here, before GPUI is allowed to coalesce paint
-                        // notifications; otherwise an intermediate delta could be overwritten by
-                        // the next snapshot before render_timeline observes it.
-                        this.sync_timeline_virtual_model();
+                        // Running-output snapshots are ordered deltas. Merge every publication
+                        // into the persistent virtual model before deciding whether GPUI needs a
+                        // frame. This is the same lossless/coalesced split used by mature terminal
+                        // renderers: transport updates are never dropped, but an erase/partial
+                        // redraw that iteration 68 deliberately quarantines must not repaint an
+                        // unchanged presentation.
+                        let presentation_changed = this.sync_timeline_virtual_model();
                         if this.first_snapshot_received_at.is_none() {
                             this.first_snapshot_received_at = Some(Instant::now());
                             tracing::info!(
@@ -3999,13 +4057,20 @@ impl PaneView {
                         // merged into the lossless virtual model but do not repaint an occluded
                         // bottom row. Scrolling itself will render the latest model, while command
                         // lifecycle changes still wake the pane immediately.
-                        let repaint = was_near_tail
-                            || this.pending_scroll_to_tail
-                            || lifecycle_changed
-                            || this.timeline_selection.is_some()
-                            || this.active_search_block.is_some();
-                        this.performance_metrics
-                            .record_snapshot_update(repaint, semantic_refresh.any());
+                        let repaint = snapshot_repaint_required(
+                            was_near_tail,
+                            this.pending_scroll_to_tail,
+                            lifecycle_changed,
+                            semantic_refresh.any(),
+                            presentation_changed,
+                            this.timeline_selection.is_some(),
+                            this.active_search_block.is_some(),
+                        );
+                        this.performance_metrics.record_snapshot_update(
+                            repaint,
+                            semantic_refresh.any(),
+                            presentation_changed,
+                        );
                         if repaint {
                             cx.notify();
                         }
@@ -4973,6 +5038,7 @@ impl PaneView {
                         self.reset_prompt_history_navigation();
                         self.status_message = None;
                         self.pending_scroll_to_tail = true;
+                        self.pending_submission_scroll_to_tail = true;
                     }
                     Err(error) => self.status_message = Some(error.to_string()),
                 }
@@ -5022,6 +5088,7 @@ impl PaneView {
                     self.timeline_selection = None;
                     self.inline_capture_expanded = false;
                     self.pending_scroll_to_tail = true;
+                    self.pending_submission_scroll_to_tail = true;
                     self.status_message = None;
                 }
                 Err(error) => self.status_message = Some(error.to_string()),
@@ -8760,7 +8827,7 @@ impl PaneView {
             .child(self.render_capture(cx))
     }
 
-    fn sync_timeline_virtual_model(&mut self) {
+    fn sync_timeline_virtual_model(&mut self) -> bool {
         let started = Instant::now();
         let source_generation = self.snapshot.generation;
         let structure_signature = self.timeline_structure_signature();
@@ -8776,7 +8843,7 @@ impl PaneView {
                 drop(model);
                 self.performance_metrics
                     .record_model_sync(started.elapsed(), item_count);
-                return;
+                return false;
             }
         }
 
@@ -8827,8 +8894,10 @@ impl PaneView {
         let append_only = !prefix_changed
             && desired_order.len() >= old_order.len()
             && desired_order.get(..old_order.len()) == Some(old_order.as_slice());
+        let presentation_changed;
 
         if prefix_changed || (!same_order && !append_only) {
+            presentation_changed = true;
             model.restored_context = restored_context;
             model.startup_title = startup_title;
             model.startup_lines = startup_lines;
@@ -8917,7 +8986,10 @@ impl PaneView {
 
             model.typography_signature = typography_signature;
             model.wrap_columns = wrap_columns;
-            model.recalculate_item_starts();
+            presentation_changed = typography_changed || changed_from.is_some();
+            if presentation_changed {
+                model.recalculate_item_starts();
+            }
             if typography_changed {
                 self.timeline_viewport_pipeline.borrow_mut().clear();
                 self.timeline_list.reset(model.item_count);
@@ -8939,6 +9011,7 @@ impl PaneView {
         drop(model);
         self.performance_metrics
             .record_model_sync(started.elapsed(), item_count);
+        presentation_changed
     }
 
     fn refresh_virtual_block_output(
@@ -9288,6 +9361,17 @@ impl PaneView {
             );
         }
         self.finish_pending_block_footer_reveal(cx);
+        if self.pending_submission_scroll_to_tail
+            && let Some(offset) = exact_timeline_tail_offset(item_count)
+        {
+            // Enter in the native composer is an explicit user navigation action. Jump to
+            // GPUI's native exact-bottom sentinel, not merely to a visible portion of the
+            // last variable-height item. This is O(1), preserves ListState as the sole scroll
+            // model, and lets subsequently appended running output inherit bottom-follow.
+            self.timeline_list.scroll_to(offset);
+            self.pending_submission_scroll_to_tail = false;
+            self.pending_scroll_to_tail = false;
+        }
         if self.pending_scroll_to_tail {
             if item_count > 0 && !self.timeline_at_tail() {
                 // An explicit jump from older history may reveal the last item. If the list is
@@ -9674,7 +9758,11 @@ impl PaneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        if self.pending_scroll_to_tail {
+        if self.pending_submission_scroll_to_tail {
+            self.timeline_scroll.scroll_to_bottom();
+            self.pending_submission_scroll_to_tail = false;
+            self.pending_scroll_to_tail = false;
+        } else if self.pending_scroll_to_tail {
             self.timeline_scroll.scroll_to_bottom();
             self.pending_scroll_to_tail = false;
         }
@@ -14987,7 +15075,7 @@ fn terminal_row_geometry(text: &str, max_columns: usize) -> TerminalRowGeometry 
         let width = if grapheme == "\t" {
             4 - (columns % 4)
         } else {
-            UnicodeWidthStr::width(grapheme)
+            terminal_grapheme_cell_width(grapheme)
         };
         if columns > 0 && columns.saturating_add(width) > max_columns {
             ranges.push(row_start..offset);
@@ -15256,7 +15344,7 @@ fn terminal_scene_source(
                     return Err(TerminalSceneRejectReason::UnsupportedControl);
                 }
 
-                let width = UnicodeWidthStr::width(grapheme).max(1);
+                let width = terminal_grapheme_cell_width(grapheme);
                 if width > wrap_columns {
                     return Err(TerminalSceneRejectReason::Capacity);
                 }
@@ -19300,7 +19388,7 @@ fn byte_offset_for_terminal_column(text: &str, target_column: usize) -> usize {
         let width = if grapheme == "\t" {
             4 - (column % 4)
         } else {
-            UnicodeWidthStr::width(grapheme)
+            terminal_grapheme_cell_width(grapheme)
         };
         if column.saturating_add(width) > target_column {
             return byte_offset;
@@ -19870,12 +19958,12 @@ mod tests {
         output_line_offset_to_item_index, parse_remote_shell_history, prompt_history_matches,
         remove_inserted_newline_before_cursor, running_command_status,
         selected_timeline_block_ids_for, shell_diagnostics_enabled, skill_gui_arguments,
-        snapshot_has_meaningful_activity, snapshot_semantic_refreshes, stabilized_bootstrap_phase,
-        styled_line_fits_terminal_row, syntax_highlight_ranges, terminal_ascii_repertoire,
-        terminal_ascii_row_source, terminal_hard_wrap_ranges, terminal_row_geometry,
-        terminal_scene_source, timeline_fallback_item_range, timeline_overdraw_pixels,
-        timeline_selection_range_for, timeline_text_drag_exceeded, transcript_line_selection_range,
-        workspace_search_path_key,
+        snapshot_has_meaningful_activity, snapshot_repaint_required, snapshot_semantic_refreshes,
+        stabilized_bootstrap_phase, styled_line_fits_terminal_row, syntax_highlight_ranges,
+        terminal_ascii_repertoire, terminal_ascii_row_source, terminal_hard_wrap_ranges,
+        terminal_row_geometry, terminal_scene_source, timeline_fallback_item_range,
+        timeline_overdraw_pixels, timeline_selection_range_for, timeline_text_drag_exceeded,
+        transcript_line_selection_range, workspace_search_path_key,
     };
     use crate::semantic_output::ipv4_segments;
     use gpui::{Keystroke, bounds, point, px, size};
@@ -20202,6 +20290,35 @@ mod tests {
     }
 
     #[test]
+    fn exact_tail_offset_uses_gpui_bottom_sentinel() {
+        assert!(exact_timeline_tail_offset(0).is_none());
+        let offset = exact_timeline_tail_offset(17).expect("non-empty timeline has a tail");
+        assert_eq!(offset.item_ix, 17);
+        assert_eq!(offset.offset_in_item, px(0.0));
+    }
+
+    #[test]
+    fn complex_emoji_sequences_use_terminal_cell_width_not_scalar_count() {
+        let text = "🧑🏿‍🦰👩‍🦲🧔🏿‍♂️";
+        let line = test_styled_line(text);
+        assert_eq!(styled_line_display_width(&line), 6);
+
+        let output = TimelineOutputStorage::Shared(Arc::new(vec![line]));
+        let source = terminal_scene_source(&output, 0, 1, 6)
+            .expect("complex emoji must stay on the direct terminal scene path");
+        assert_eq!(source.visual_row_count, 1);
+        assert_eq!(source.cells.len(), 3);
+        assert_eq!(
+            source
+                .cells
+                .iter()
+                .map(|cell| cell.column)
+                .collect::<Vec<_>>(),
+            vec![0, 2, 4]
+        );
+    }
+
+    #[test]
     fn terminal_scene_accepts_unicode_graphemes() {
         let output = TimelineOutputStorage::Shared(Arc::new(vec![test_styled_line("λ🙂界")]));
         let source = terminal_scene_source(&output, 0, 1, 20)
@@ -20263,6 +20380,10 @@ mod tests {
         let emoji = terminal_row_geometry("a👩🏽‍💻b", 4);
         assert_eq!(emoji.wrap_ranges.as_ref(), [0.."a👩🏽‍💻b".len()]);
         assert!(emoji.fits_terminal_row);
+
+        let complex_emoji = terminal_row_geometry("🧑🏿‍🦰👩‍🦲🧔🏿‍♂️", 6);
+        assert_eq!(complex_emoji.wrap_ranges.as_ref(), [0.."🧑🏿‍🦰👩‍🦲🧔🏿‍♂️".len()]);
+        assert!(complex_emoji.fits_terminal_row);
 
         let multiline = terminal_row_geometry("a\nb", 20);
         assert_eq!(multiline.wrap_ranges.as_ref(), [0..1, 2..3]);
@@ -21371,6 +21492,35 @@ mod tests {
             snapshot_semantic_refreshes(false, false, false, false, false),
             SnapshotSemanticRefresh::default()
         );
+    }
+
+    #[test]
+    fn unchanged_live_presentation_does_not_repaint_at_tail() {
+        assert!(!snapshot_repaint_required(
+            true, false, false, false, false, false, false
+        ));
+        assert!(snapshot_repaint_required(
+            true, false, false, false, true, false, false
+        ));
+    }
+
+    #[test]
+    fn semantic_or_interaction_changes_still_force_repaint() {
+        assert!(snapshot_repaint_required(
+            false, false, true, false, false, false, false
+        ));
+        assert!(snapshot_repaint_required(
+            false, false, false, true, false, false, false
+        ));
+        assert!(snapshot_repaint_required(
+            false, true, false, false, false, false, false
+        ));
+        assert!(snapshot_repaint_required(
+            false, false, false, false, false, true, false
+        ));
+        assert!(snapshot_repaint_required(
+            false, false, false, false, false, false, true
+        ));
     }
 
     #[test]

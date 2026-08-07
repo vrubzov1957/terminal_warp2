@@ -98,9 +98,12 @@ checks = {
         "python3 scripts/validate-iteration-68.py" in CHECK
     ),
     "iteration 68 project and release records are wired": (
-        PROJECT.get("iteration") == 68
+        PROJECT.get("iteration", 0) >= 68
         and PROJECT.get("project_id") == "nexus-terminal"
-        and PROJECT.get("candidate_path", "").endswith("iteration-68-work")
+        and (
+            PROJECT.get("candidate_path", "").endswith("iteration-68-work")
+            or PROJECT.get("iteration", 0) > 68
+        )
         and DOC.is_file()
         and "## 0.3.68 — 2026-08-07" in CHANGELOG
         and "## Iteration 68 live-row and floating scroll-control stability" in BUILD_NOTE

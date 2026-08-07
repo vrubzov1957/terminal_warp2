@@ -138,3 +138,24 @@
 - A floating timeline control owns its own hover/pointer state. Parent hover exit must not clear child-owned hover while the pointer is on an absolute/occluding child, and the control must cancel deferred block-click state before mouse-up selection logic runs.
 - GPUI overdraw/materialization is not proof that an item is visible. UI affordance visibility must prefer measured visible range or real bounds; overdraw remains a rendering optimization only.
 - Programmatic reveal of an unmeasured variable-height footer may stage the final output chunk with `ListOffset` and use a bounded number of repaint/reveal passes. Calling `measure_all` or constructing a parallel scroll-position model is rejected because it would undermine iteration-59 virtualization.
+
+## Iteration 69 — merge every PTY delta, repaint only changed presentation
+
+- Ordered running-output snapshots remain lossless model input. Repaint coalescing is allowed only after each snapshot has been merged into the persistent virtual timeline.
+- `sync_timeline_virtual_model` reports whether GPUI-visible presentation changed. A live erase/partial-redraw publication quarantined by iteration 68 is a model update but not a frame request.
+- Near-tail position alone is no longer sufficient to repaint an output-only snapshot. Near-tail plus `presentation_changed` is required unless lifecycle, semantic service work, explicit tail navigation, text selection or active search independently needs a frame.
+- No-op model syncs do not recalculate variable-list item starts. Geometry is recomputed only when typography or virtual items actually change.
+- This optimization must not reduce the meaningful snapshot cadence. The existing 32/64/125/250 ms adaptive publication intervals remain unchanged.
+- Performance samples expose `snapshot_unchanged_presentation_updates` so target profiling can distinguish transport/model publications from real GPUI frame requests.
+- The supplied Warp source is architecture reference only. Nexus adopts the lossless-model/coalesced-wakeup principle without copying Warp code or replacing the iteration-59 GPUI `ListState`/24-row/256-cache/direct-render architecture.
+
+
+## Iteration 70 — exact submit-tail and terminal grapheme width
+
+- Native composer submission is an explicit navigation action and may jump directly to GPUI's exact-bottom `ListState` sentinel. This is separate from ordinary `pending_scroll_to_tail` reveal behavior.
+- The exact-submit jump must remain O(1): no `measure_all`, full-history scan, parallel scroll offset or whole-transcript materialization.
+- UTF-8 byte length and Unicode scalar count are never terminal display width. Printable terminal layout is measured by extended grapheme clusters with a grid width of 1 or 2 cells; tabs remain column-relative.
+- The semantic transcript and UI direct renderer must share the same 1..=2 grapheme-cell invariant so projection, wrapping, painting and hit mapping cannot drift.
+- Font shaping is not used to decide terminal grid width on the hot path. It remains a cached paint concern only.
+- Warp source remains architecture-only reference: the transferable principle is storing/using grapheme cell width independently from grapheme byte length, not copying Warp code.
+- Iteration-59 24-row chunks, 256-item cache bounds and direct renderer, plus iteration-69 repaint coalescing, remain release invariants.

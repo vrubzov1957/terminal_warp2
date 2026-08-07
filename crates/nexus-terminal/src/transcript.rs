@@ -129,7 +129,7 @@ impl TranscriptBuffer {
         }
 
         let text = grapheme_bytes(ch);
-        let width = UnicodeWidthStr::width(grapheme_text(&text)).max(1);
+        let width = terminal_grapheme_cell_width(grapheme_text(&text));
         let start = self.cursor_col.min(self.limits.max_columns);
         let end = start.saturating_add(width).min(self.limits.max_columns);
         if start >= end {
@@ -186,7 +186,7 @@ impl TranscriptBuffer {
         }
 
         let old_width = grapheme_cell_width(line, start);
-        let new_width = UnicodeWidthStr::width(candidate_text).max(1);
+        let new_width = terminal_grapheme_cell_width(candidate_text);
         let end = start.saturating_add(new_width).min(self.limits.max_columns);
         if end <= start {
             return false;
@@ -598,6 +598,12 @@ fn grapheme_text(bytes: &[u8]) -> &str {
     std::str::from_utf8(bytes).expect("grapheme cells contain valid UTF-8")
 }
 
+fn terminal_grapheme_cell_width(grapheme: &str) -> usize {
+    // UTF-8/scalar length is not terminal width. Emoji modifiers, variation selectors and ZWJ
+    // sequences form one grapheme and the terminal grid reserves at most two cells for it.
+    UnicodeWidthStr::width(grapheme).clamp(1, 2)
+}
+
 fn ensure_line_columns(line: &mut Vec<Cell>, columns: usize) {
     while line.len() < columns {
         line.push(Cell::blank());
@@ -787,6 +793,18 @@ mod tests {
 
         assert_eq!(transcript.cursor_col, 4);
         assert_eq!(transcript.styled_lines()[0].plain_text(), "A💩B");
+    }
+
+    #[test]
+    fn complex_emoji_sequences_never_expand_beyond_two_cells_per_grapheme() {
+        let mut transcript = TranscriptBuffer::new(TranscriptLimits::default());
+        let text = "🧑🏿‍🦰👩‍🦲🧔🏿‍♂️";
+        for character in text.chars() {
+            transcript.print(character);
+        }
+
+        assert_eq!(transcript.cursor_col, 6);
+        assert_eq!(transcript.styled_lines()[0].plain_text(), text);
     }
 
     #[test]

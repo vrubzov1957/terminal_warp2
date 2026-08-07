@@ -587,3 +587,21 @@ RUST_LOG=${RUST_LOG:-nexus=info} cargo run -p nexus-app
 ```
 
 Target acceptance must repeat the animated Python workload, verify the live row no longer flashes in width, hold the pointer motionless over the floating down control, click it against an unmaterialized long-block footer, confirm no click-through block selection, and re-run the iteration-59 large-output performance fixture before promotion to `current`.
+
+## Iteration 69 live-presentation repaint coalescing
+
+Iteration 69 continues from the visually accepted iteration-68 candidate and targets only the remaining CPU gap during animated Python/Rich progress output. The supplied Warp source confirms a mature terminal pattern of coalescing high-frequency wakeups while keeping terminal state lossless. Nexus applies that principle at its existing semantic presentation boundary rather than lowering the projection frame cadence or replacing the renderer.
+
+Every ordered snapshot is still merged immediately. `sync_timeline_virtual_model` now reports whether that merge changed GPUI-visible presentation. Intermediate erase/partial-redraw publications quarantined by iteration 68 therefore update pending live state without scheduling a redundant pane frame; the stable redraw still paints immediately. No-op syncs also skip variable-list item-start recomputation. Lifecycle/semantic changes, tail navigation, selection and active search retain their existing repaint authority.
+
+The adaptive `SNAPSHOT_PUBLISH_*` intervals remain 32/64/125/250 ms, and iteration-59 invariants remain unchanged: 24-row output chunks, 256-item bounded viewport/source/paint caches, GPUI `ListState` and the display-first direct renderer. Performance logs now expose `snapshot_unchanged_presentation_updates` for target measurement.
+
+Dependency-free validation is provided by `scripts/validate-iteration-69.py` plus historical iteration 58-68 contracts. Native Rust and macOS GPUI/Metal gates remain mandatory on the target Mac.
+
+## Iteration 70 exact-submit tail and grapheme-cell width
+
+Iteration 70 continues from the tested iteration-69 candidate with two isolated behavior fixes. Successful native composer submission now schedules a one-shot jump to GPUI's native exact-bottom `ListState` sentinel (`item_ix == item_count`) rather than only revealing part of the final variable-height item. This keeps command submission O(1), preserves the existing single scroll model and allows subsequent running output to inherit normal bottom-follow.
+
+Terminal width estimation now uses grapheme-cell semantics consistently in semantic transcript projection and the direct UI renderer. Multi-scalar emoji/ZWJ/modifier sequences are treated as one grapheme and capped to the terminal-grid maximum of two cells, matching the architectural principle observed in the supplied Warp reference without copying its implementation. No shaping call, new worker, timer or dependency was added to the hot width path.
+
+Iteration-59 and iteration-69 performance invariants remain unchanged: 24-line chunks, 256-item bounded viewport caches, display-first direct rendering, GPUI `ListState`, and repaint coalescing. Dependency-free validation is provided by `scripts/validate-iteration-70.py`; native Rust/macOS gates remain mandatory on the target Mac.

@@ -13,6 +13,8 @@ python3 scripts/validate-iteration-65.py
 python3 scripts/validate-iteration-66.py
 python3 scripts/validate-iteration-67.py
 python3 scripts/validate-iteration-68.py
+python3 scripts/validate-iteration-69.py
+python3 scripts/validate-iteration-70.py
 cargo fmt --all -- --check
 cargo check --workspace --all-targets --all-features
 cargo clippy --workspace --all-targets --all-features -- -D warnings
