@@ -35,6 +35,7 @@ parking_lot.workspace = true
 uuid.workspace = true
 unicode-width.workspace = true
 unicode-segmentation.workspace = true
+regex.workspace = true
 
 [lints]
 workspace = true

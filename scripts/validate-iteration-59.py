@@ -90,9 +90,9 @@ checks = {
         "python3 scripts/validate-iteration-58.py" in CHECK
         and "python3 scripts/validate-iteration-59.py" in CHECK
     ),
-    "iteration metadata and architecture note are current": (
-        PROJECT.get("iteration") == 59
-        and PROJECT.get("candidate_path", "").endswith("iteration-59-work")
+    "iteration 59 metadata and architecture note remain registered": (
+        PROJECT.get("iteration", 0) >= 59
+        and PROJECT.get("project_id") == "nexus-terminal"
         and (ROOT / "docs/ITERATION_59_COMPILE_FIX_RENDER_AUDIT_2026-08-05.md").is_file()
     ),
 }

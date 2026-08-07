@@ -740,7 +740,10 @@ fn spawn_projection_worker(
                             command,
                             suppress_shell_history,
                         }))) => {
-                            let block_id = engine.submit_command(&command);
+                            let block_id = engine.submit_command_with_history_policy(
+                                &command,
+                                suppress_shell_history,
+                            );
                             pending_unconfirmed = Some((block_id, Instant::now()));
                             let bracketed_paste = engine.bracketed_paste_enabled();
                             match writer_tx

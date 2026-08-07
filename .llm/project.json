@@ -8,9 +8,9 @@
     "alacritty_terminal"
   ],
   "current_path": "/workspace/projects/nexus-terminal/current",
-  "candidate_path": "/workspace/projects/nexus-terminal/iteration-59-work",
-  "source": "iteration-58 candidate; /mnt/data/report58comp.md compiler diagnostics; official GPUI 0.2.2 documentation; supplied full Warp source architecture reference",
-  "iteration": 59,
+  "candidate_path": "/workspace/projects/nexus-terminal/iteration-67-work",
+  "source": "nexus-terminal-iteration-66-result.zip (primary source, exact shipped candidate); target macOS compiler E0277 at pane.rs composer selection; upll.mov runtime capture showing live Rich/tqdm-style erase/redraw flicker and Warp-style bottom-anchor jumps",
+  "iteration": 67,
   "build_commands": [
     "cargo build -p nexus-app --release",
     "RUST_LOG=nexus=info cargo run -p nexus-app"
@@ -22,14 +22,22 @@
     "cargo test --workspace --all-features",
     "python3 scripts/static-validate.py",
     "python3 scripts/validate-iteration-58.py",
-    "python3 scripts/validate-iteration-59.py"
+    "python3 scripts/validate-iteration-59.py",
+    "python3 scripts/validate-iteration-60.py",
+    "python3 scripts/validate-iteration-61.py",
+    "python3 scripts/validate-iteration-62.py",
+    "python3 scripts/validate-iteration-63.py",
+    "python3 scripts/validate-iteration-64.py",
+    "python3 scripts/validate-iteration-65.py",
+    "python3 scripts/validate-iteration-66.py",
+    "python3 scripts/validate-iteration-67.py"
   ],
   "known_limitations": [
-    "Packaging environment has no cargo, rustc or rustfmt",
+    "Packaging environment has no cargo, rustc, rustfmt, clippy-driver or zsh",
     "Packaging environment is Linux and cannot run the macOS GPUI/Metal target",
-    "Warp source is architecture reference only; no AGPL implementation code is copied",
-    "The two reported E0308 sites are source-corrected, but native compilation must reveal any later errors hidden behind them",
-    "Target-Mac validation must measure direct-path activation, list/layout/prepaint/paint cost and CPU/FPS with Instruments",
-    "Iteration 59 is not promoted to current until native Rust and target-Mac gates pass"
+    "The reported E0277 ByteRange compiler failure is source-repaired, but native Rust compilation may reveal a later diagnostic that cannot be observed on this host",
+    "Live-output stabilization was derived from the supplied upll.mov erase/redraw behavior and source architecture; it requires target-Mac acceptance with the same Python/Rich progress workload",
+    "Iteration-59 24-line chunking, 256-item viewport cache and direct renderer are statically preserved, but target profiling/soak remains the performance authority",
+    "Iteration 67 is not promoted to current until native Rust and target-Mac gates pass"
   ]
 }

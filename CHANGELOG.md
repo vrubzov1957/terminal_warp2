@@ -1,3 +1,71 @@
+## 0.3.67 — 2026-08-07
+
+- Fixed the target-macOS `E0277` in composer-copy selection by slicing `str` with the explicit `ByteRange.start..ByteRange.end` standard range after UTF-16 conversion.
+- Analyzed the supplied animated Python-output capture and traced the visible jump to transient erase/redraw snapshots shrinking the running block's virtual row set between PTY chunks, rather than to the authoritative terminal core losing scrollback.
+- Made live virtual output keep a bounded materialized high-water row extent while a block is running, so intermediate clear frames patch cells without structurally collapsing the `ListState`; completion still replaces the cache with the exact final retained output.
+- Preserved iteration-59 24-line chunking, 256-item viewport caching and display-first direct rendering, and extended regression/source contracts for erase/redraw stability.
+
+## 0.3.66 — 2026-08-07
+
+- Made whole-block click selection cover metadata, command text, output and footer while deferring transcript text selection until a real pointer drag.
+- Prevented filter/syntax/menu and scroll-to-bottom chrome from clicking through into block selection.
+- Unified keyboard copy priority as composer selection → transcript selection → selected blocks, with PC foreground `Ctrl+C` copying an explicit selection before interrupting.
+- Made bulk tab-close actions include SSH session tabs while retaining local running/unsaved safety.
+- Removed the post-59 mouse-down rich-render regression and added reasoned logs for actual semantic/rich-mode transitions without changing the 24-line/256-item virtual-render architecture.
+
+## 0.3.65 — 2026-08-07
+
+- Fixed the four target-macOS `nexus-ui` compiler errors in `TimelineScrollbarHandle` by matching `ScrollbarHandle`'s `Point<Pixels>` signatures and using `Size<Pixels>::width/height`.
+- Re-audited the iteration-64 exact-tail approach and removed render-time rewriting of GPUI's native bottom sentinel; an already tail-pinned `ListState` now keeps its own follow-tail semantics.
+- Replaced stale cached `bounds_for_item` fallback geometry with frame-local bounds captured from each materialized timeline item's actual GPUI prepaint pass, keeping selection/hover/menu hit testing available when `bounds_for_item` is unavailable at the exact tail.
+- Kept the position scrollbar derived from the same `ListState` and clamped only its exposed pixel offset to the measured maximum.
+- Preserved iteration-64 independent text/block selection, multi-select, simplified copy and block-filter behavior, and rechecked the Private palette usage so no dead-code workaround is required.
+- Amended the iteration-62/64 dependency-free contracts to validate the corrected mechanism and added iteration-65 compile/architecture contracts.
+
+## 0.3.64 — 2026-08-07
+
+- Repaired the shared GPUI exact-tail failure by normalizing the item-count `ListState` sentinel back to the final real item, retaining layout-proven hit-test bounds across the transition, and clamping the existing ListState-backed scrollbar offset so the position thumb cannot disappear past the measured range.
+- Separated transcript text selection from whole-block selection: plain click selects one block, Command toggles blocks, Shift selects ranges and Command+Shift adds ranges without text drags tinting whole blocks.
+- Preserved multi-block selection when right-clicking or opening the three-dot menu on a selected block, and isolated three-dot mouse-down from timeline root dismissal.
+- Simplified block copy actions to `Copy` and `Copy commands`; `Copy` prioritizes an explicit text selection, otherwise selected blocks are serialized in timeline order.
+- Reduced block-filter geometry again, kept valid applied filters accent-filled independent of popup visibility, and removed the retained-filter footer sentence entirely.
+- Added iteration-64 source contracts for exact-tail scroll/hit-test invariants, block-selection semantics, simplified copy and filter polish.
+
+## 0.3.63 — 2026-08-07
+
+- Repaired all three target-macOS `E0599` failures caused by `String::trim` in block-filter query normalization, preserving borrowed `str` semantics with closure-based trimming.
+- Reduced block-filter popover geometry to compact terminal-scale controls, shortened the placeholder, and explicitly sized filter input text.
+- Made the funnel a durable filter-state indicator: valid non-empty filters keep the button filled with the theme accent even after the popup is dismissed.
+- Added outside-click dismissal without clearing per-block in-memory filter state or stealing focus from another explicit text input.
+- Added per-block `.*` regex filtering using the repository's existing workspace `regex` dependency, with case sensitivity, invalid-regex warning state, and non-destructive fallback to unfiltered output.
+- Added iteration-63 regression/source contracts for compile repair, compact filter geometry, dismissal ownership, persistent RAM-only state and regex semantics.
+
+## 0.3.62 — 2026-08-07
+
+- Made Private mode a submission-time policy: private blocks remain visible in the tab but are excluded from Nexus history, session-local Up/Down and fallback history suggestions, while PTY transport receives a leading-space history suppression marker without mutating semantic command text.
+- Activated the dedicated Private surface color on the Private control, eliminating the reported dead-code warning and making the enabled state explicit.
+- Restored native composer focus after ordinary timeline interaction without destroying transcript selection or stealing focus from explicit popup/mini-app text owners.
+- Hardened exact-tail transcript hit-testing with layout-proven visible-item bounds for GPUI's item-count tail sentinel.
+- Tightened composer left inset and running-block bottom reserve so the Warp-style input-to-running transition keeps a substantially stable command baseline.
+- Added a Warp-style funnel filter per block with an absolute popup, live line filtering, match counts, case sensitivity, clear action, filtered selection/copy and modal wheel isolation.
+- Added iteration-62 regression/source contracts covering privacy propagation, shell-history suppression, focus ownership, tail hit-testing, running geometry and block filtering.
+
+## 0.3.61 — 2026-08-07
+
+- Fixed target-macOS `E0599` by importing `gpui_component::scroll::ScrollbarHandle`, enabling `UniformListScrollHandle::offset`/`set_offset` used by split Git Review vertical routing.
+- Isolated popup wheel input from the terminal timeline: native pickers consume wheel gestures and move their selected window, while mini-app panels, block menus, Search Review and Git Review stop bubbled wheel events.
+- Added clamped wheel navigation that respects the newest-at-bottom History layout without cyclic edge jumps, plus regression/source contracts for modal scroll ownership.
+
+## 0.3.60 — 2026-08-07
+
+- Reworked terminal chrome toward the supplied Warp reference: inactive tabs are darker than selected tabs, custom tab colors follow the same contrast rule, restored-session context is centered and cardless, and the composer input no longer owns a rounded bordered surface.
+- Restored an always-visible `ListState`-backed timeline position scrollbar and added logical-tail hit-test fallback so selection/hover remain available at the exact bottom of long block histories.
+- Preserved bounded SSH tab history, draft and lineage across remote reconnect while still creating an honest new session instance.
+- Preserved terminal underline decoration in rich semantic output so Command-hover/open behavior does not erase `eza`/OSC-style visual state.
+- Integrated shell `clear` through PTY full-display erase signals (`CSI 2J`/`3J`) outside alternate screen, clearing live and restored semantic history without command-string parsing.
+- Disabled local workspace file search in SSH panes until a true remote search implementation exists, preventing misleading local results.
+- Added iteration-60 projection/hit-test regression tests and dependency-free source contracts for the complete UX/session-continuity scope.
+
 ## 0.3.59 — 2026-08-05
 
 - Corrected the iteration-58 `Rgba`/`Hsla` boundary that caused both reported `E0308` compiler errors: palette and opacity work remain RGBA, with one conversion when constructing direct-paint color tables.

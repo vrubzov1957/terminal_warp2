@@ -137,6 +137,14 @@ impl ProjectionEngine {
     }
 
     pub fn submit_command(&mut self, command: &PreparedCommand) -> BlockId {
+        self.submit_command_with_history_policy(command, false)
+    }
+
+    pub fn submit_command_with_history_policy(
+        &mut self,
+        command: &PreparedCommand,
+        private_submission: bool,
+    ) -> BlockId {
         self.performer.flush_active_output();
         let mut block = BlockRecord::submitted(
             self.performer.session_id,
@@ -146,6 +154,7 @@ impl ProjectionEngine {
             self.performer.snapshot.cwd.clone(),
             self.performer.snapshot.visual_epoch,
         );
+        block.flags.private_submission = private_submission;
         block.diagnostics.extend(
             command
                 .warnings()
@@ -267,11 +276,7 @@ impl ProjectionEngine {
     }
 
     pub fn clear_visual_history(&mut self) {
-        for block in &mut self.performer.snapshot.blocks {
-            block.flags.removed_from_timeline = true;
-        }
-        self.performer.snapshot.visual_epoch = self.performer.snapshot.visual_epoch.wrapping_add(1);
-        self.performer.bump_generation(true);
+        self.performer.clear_visual_history();
     }
 
     pub fn remove_block(&mut self, block_id: BlockId) {
@@ -903,6 +908,14 @@ impl SemanticPerformer {
         self.bump_generation(true);
     }
 
+    fn clear_visual_history(&mut self) {
+        for block in &mut self.snapshot.blocks {
+            block.flags.removed_from_timeline = true;
+        }
+        self.snapshot.visual_epoch = self.snapshot.visual_epoch.wrapping_add(1);
+        self.bump_generation(true);
+    }
+
     fn ensure_unconfirmed_running_for_output(&mut self) {
         if matches!(self.protocol_state, ProtocolState::Submitted) {
             if let Some(block) = self.current_block_mut() {
@@ -984,8 +997,11 @@ impl Perform for SemanticPerformer {
             'J' => {
                 let mode = values.first().copied().unwrap_or(0);
                 self.output_buffer().erase_in_display(mode);
-                if mode == 3 {
-                    self.snapshot.visual_epoch = self.snapshot.visual_epoch.wrapping_add(1);
+                if matches!(mode, 2 | 3) && !self.snapshot.modes.alternate_screen {
+                    // Treat the terminal's own full-display erase sequence as the authoritative
+                    // visual-history clear signal. This covers `clear` without parsing command
+                    // text and leaves alternate-screen applications isolated from block history.
+                    self.clear_visual_history();
                 }
             }
             'K' => self
@@ -1134,6 +1150,20 @@ mod tests {
     }
 
     #[test]
+    fn private_submission_policy_is_attached_to_the_semantic_block() {
+        let mut engine = engine();
+        let block_id = engine.submit_command_with_history_policy(&command("echo secret"), true);
+        let snapshot = engine.snapshot();
+        let block = snapshot
+            .blocks
+            .iter()
+            .find(|block| block.id == block_id)
+            .expect("private block");
+        assert!(block.flags.private_submission);
+        assert_eq!(block.command, "echo secret");
+    }
+
+    #[test]
     fn trusted_remote_marker_records_bounded_platform_identity() {
         let mut engine = engine();
         let marker = osc(&format!(
@@ -1202,6 +1232,48 @@ mod tests {
         assert_eq!(
             snapshot.interaction_mode,
             InteractionMode::InlinePassthrough
+        );
+    }
+
+    #[test]
+    fn full_display_erase_clears_semantic_block_history_from_pty_signal() {
+        let mut engine = engine();
+        advance_trusted_marker(&mut engine, "A");
+        advance_trusted_marker(&mut engine, "B");
+        engine.submit_command(&command("echo before-clear"));
+        advance_trusted_marker(&mut engine, "C");
+        engine.advance(b"before-clear\r\n");
+        advance_trusted_marker(&mut engine, "D");
+        advance_trusted_marker(&mut engine, "A");
+        advance_trusted_marker(&mut engine, "B");
+        engine.submit_command(&command("clear"));
+        advance_trusted_marker(&mut engine, "C");
+
+        engine.advance(b"\x1b[H\x1b[2J");
+
+        let snapshot = engine.snapshot();
+        assert_eq!(snapshot.visual_epoch, 1);
+        assert!(
+            snapshot
+                .blocks
+                .iter()
+                .all(|block| block.flags.removed_from_timeline)
+        );
+    }
+
+    #[test]
+    fn alternate_screen_erase_does_not_clear_semantic_history() {
+        let mut engine = engine();
+        engine.submit_command(&command("htop"));
+        engine.advance(b"\x1b[?1049h");
+        engine.advance(b"\x1b[2J");
+
+        let snapshot = engine.snapshot();
+        assert_eq!(snapshot.visual_epoch, 0);
+        assert!(!snapshot.blocks[0].flags.removed_from_timeline);
+        assert_eq!(
+            snapshot.interaction_mode,
+            InteractionMode::AlternateScreenCapture
         );
     }
 

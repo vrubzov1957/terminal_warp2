@@ -46,6 +46,9 @@ pub struct BlockFlags {
     pub remote_context: bool,
     pub removed_from_timeline: bool,
     pub desynchronized: bool,
+    /// Submission-time privacy policy. Private blocks remain visible in the current
+    /// transcript but are never persisted to Nexus history or reused by prompt history.
+    pub private_submission: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

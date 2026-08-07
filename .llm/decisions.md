@@ -52,3 +52,81 @@
 - Already-shaped glyphs continue through `canvas`/`Window::paint_glyph`; normal scrolling does not rebuild semantic text elements.
 - Warp remains an architectural reference for visible-range seek, direct scene emission, glyph reuse and summarized heights. No Warp implementation code or AGPL source is copied.
 - Increasing caches or replacing GPUI list virtualization without target profiling is rejected. The next structural step, if proven necessary, is one custom viewport element with summarized heights and a single scene submission.
+
+## Iteration 60 — terminal UX and session continuity
+
+- Standard dormant tabs use the application background and selected tabs use the lighter surface. Custom colors preserve the same selected-versus-dormant contrast by dimming only dormant swatches.
+- Restored-session history is presented as centered inline context, not a bordered status card. The composer input is part of the shared composer surface and does not own a second rounded background/border.
+- The virtual timeline scrollbar is bound directly to GPUI `ListState` and remains visible as the authoritative position indicator; no parallel scroll-position model is introduced.
+- Virtual timeline pointer hit testing cannot depend only on a potentially stale render-pipeline requested range. A bounded fallback around the logical list position, including the complete tail window, protects selection and hover at exact-bottom scroll.
+- Reconnecting an SSH tab preserves `TabLineageId`, a bounded persisted block snapshot and the draft, but creates a new session instance. A dead remote process is never represented as restored.
+- Full-display erase sequences (`CSI 2J`/`3J`) from the PTY are the semantic `clear` signal outside alternate screen. Command strings are not parsed to detect `clear`, and alternate-screen erases never delete shell block history.
+- A visual-epoch clear applies to pane-owned restored and mini-app blocks as well as live projection blocks so synthetic history cannot survive a terminal clear by accident.
+- Rich semantic output must preserve terminal text decoration supported by the direct renderer. Command-hover may add semantic target affordances but must not erase underline state.
+- Local workspace file search is prohibited in SSH panes until a genuine remote search service exists. Returning local filesystem results under an SSH context is considered incorrect, not graceful degradation.
+## Iteration 61 — compile repair and modal wheel isolation
+
+- `UniformListScrollHandle::offset` and `set_offset` are trait methods from `gpui_component::scroll::ScrollbarHandle`; iteration 60's split-diff scroll model stays intact and the missing trait is imported explicitly.
+- Wheel ownership follows the visible popup surface. Native picker overlays translate vertical wheel motion into their existing selection/visible-window state and always stop propagation before the terminal timeline.
+- History wheel navigation accounts for newest-at-bottom painting and is clamped at edges; keyboard picker navigation keeps its existing cyclic behavior.
+- Mini-app panels and other popup/review surfaces stop bubbled wheel events after nested GPUI scrollables handle them, preventing a single gesture from moving both popup content and terminal blocks.
+- No second global/modal scroll offset is introduced. Existing GPUI `ListState`, picker state, and child `ScrollHandle`s remain authoritative for their own surfaces.
+
+
+## Iteration 62 — private history, focus, tail selection, Warp transition and block filters
+
+- Privacy is attached to the semantic block at submission time. Later UI toggle changes cannot retroactively decide whether a command belongs in application history.
+- Private commands remain visible in the current transcript but never enter Nexus history, Up/Down live-session history, or history-backed fallback suggestions. PTY transport, not semantic command text, receives one leading space; shell integrations own the corresponding ignore-space policy.
+- NativePrompt remains the default keyboard focus owner after ordinary terminal timeline interaction. Explicit text-owning surfaces such as picker/filter inputs, mini-app UI and foreground terminal programs are exceptions.
+- GPUI exact-tail hit-testing may not rely solely on the logical item index because the list uses an item-count sentinel. A bounded cache of layout-proven visible bounds is an accepted fallback and is invalidated with the virtual item cache.
+- Block filtering reuses the existing per-block search state and filters the displayed output model rather than adding a second transcript model. The popup is overlay geometry and must not change virtual-list height.
+- The Warp-style composer-to-running transition is treated as one visual baseline: prompt-column inset and running-block footer reserve are coupled UX constants and have regression contracts.
+## Iteration 63 — compile repair and compact regex block filter
+
+- Per-block filter visibility (`active_search_block`) is transient UI state; query text, case mode and regex mode remain pane-owned RAM state keyed by `BlockId`. Dismissing the popover must not clear an applied filter.
+- Outside-click dismissal must not unconditionally restore composer focus because the click may target another explicit text owner. Ordinary timeline mouse-up retains responsibility for returning focus to NativePrompt.
+- A valid non-empty filter is visible in block chrome even when its popover is closed. The funnel button uses the theme accent as the applied-state surface, not merely an accent-colored glyph.
+- Regex mode is an orthogonal per-block filter option, off by default. It reuses the workspace-pinned Rust `regex` crate rather than shell execution or ad-hoc pattern parsing.
+- Regex compilation occurs once per filtering pass, not per output line. Case sensitivity applies consistently to literal and regex modes.
+- Invalid regex input is non-destructive: original output remains visible, the UI reports an invalid-regex warning, and the filter is not represented as successfully applied.
+- Filter popover geometry is explicitly bounded so terminal chrome cannot inherit oversized default input dimensions.
+## Iteration 64 — exact-tail selection and block actions
+
+- GPUI's item-count `ListState` sentinel is treated as a transient framework representation, not an application interaction state. Nexus normalizes exact-tail scroll to the final real item and preserves a bounded layout-proven hit-test cache across the transition.
+- The timeline position scrollbar must remain derived from the same `ListState`. A presentation adapter may clamp impossible reported offsets to measured maximums, but a parallel scroll-position model is prohibited.
+- Transcript character selection and block selection are independent pane-local states. Text drag never implies whole-block selection; plain click, Command and Shift own block-selection semantics.
+- Context-menu activation on a selected block preserves the current selected block set. Three-dot controls stop mouse-down propagation before opening the menu so root timeline dismissal cannot race the control.
+- Block copy UX has one precedence rule: explicit text selection first for `Copy`; otherwise selected blocks in timeline order. `Copy commands` always serializes commands only. Redundant copy variants are removed rather than kept as aliases.
+- Per-block filtering remains RAM-only and output-model based. Applied state is represented by the accent funnel; verbose retained-line filter notices are not part of terminal chrome.
+
+
+## Iteration 65 — compile repair and native exact-tail sentinel
+
+- `ScrollbarHandle` implementations use the dependency's exact typed geometry contract: `Point<Pixels>` for offsets and `Size<Pixels>::width/height` for maxima. Unparameterized geometry types are not accepted at GPUI boundaries.
+- Iteration 64's render-time normalization of `logical_scroll_top.item_ix == item_count` is superseded. In a bottom-aligned GPUI `ListState`, that value is the native tail-pinned representation and must not be rewritten merely to make hit testing convenient.
+- Exact-tail pointer interaction is derived from bounds recorded during each materialized item's real GPUI prepaint pass. These bounds are frame-local, cleared before the next frame and never become an independent scroll-position model.
+- The timeline scrollbar remains a thin adapter over the same `ListState`; only its exposed pixel offset is clamped to the measured maximum so the thumb cannot leave the track at the tail sentinel.
+- `scroll_to_reveal_item(last)` is reserved for an explicit jump from older history. If the list is already tail-pinned, Nexus preserves GPUI's native bottom-follow semantics.
+- Historical dependency-free contracts may be amended when they encode a disproven implementation mechanism. Their user-visible behavior remains mandatory; validators 62/64 now assert prepaint-backed exact-tail interaction instead of the superseded stale-bounds/sentinel-normalization mechanism.
+- Private surface palette members remain live through the active Private button; no dead-code suppression is added. New iteration-65 helpers are private, used in production code and `Debug`-covered where structurally required.
+
+## Iteration 66 — block interaction and display-first click invariant
+
+- A plain timeline mouse-down is not a transcript text selection. It records only a pending block/pointer origin and must stay on the iteration-59 display-first render path.
+- Transcript text selection becomes active only after an actual pointer drag crosses the small selection threshold; only then may full-transcript/rich-selection work be paid.
+- Whole-block selection remains separate state. Plain click selects one block across header, command, output and footer; Command/Shift variants alter the block set without changing the renderer.
+- Block chrome owns its pointer events. Filter, syntax, menu and floating scroll controls must not click through into block selection.
+- Clipboard priority is one state machine: selected composer text, then selected transcript text, then selected whole blocks. Whole-block keyboard copy uses the same command/output formatter as the context menu.
+- Foreground PC `Ctrl+C` may copy an explicit Nexus selection, but it still sends the terminal interrupt. macOS `Cmd+C` copies without interrupting.
+- Explicit bulk tab close includes SSH session tabs. Local running/unsaved safety remains; SSH transfer/forward lifecycle stays broker-owned and is not reimplemented in the tab UI.
+- The iteration-59 virtual timeline remains authoritative: 24-line output chunks, 256-item bounded viewport caches and the direct renderer are unchanged. Selected-block and pending-click state must never invalidate direct chunks.
+- Rich semantic hover remains scoped to the platform modifier and one hovered block. Actual render-mode transitions are logged with previous/next state and reason; ordinary mouse movement is not logged.
+
+## Iteration 67 — live output keeps stable geometry across erase/redraw
+
+- A running block's semantic snapshot may expose an intermediate erase between two PTY read chunks. That transient state is not allowed to structurally delete already-materialized virtual rows and make the Warp-style bottom anchor jump.
+- Live `TimelineOutputStorage::Live` therefore keeps a bounded materialized high-water extent. Rewritten and blank rows are patched in place; lower advertised totals are presentation hints while the block remains live, not immediate `ListState` shrink commands.
+- Block completion is the synchronization barrier. The first non-running snapshot replaces live storage with the exact retained `Arc<Vec<StyledLine>>`, so high-water stabilization never changes the final transcript.
+- The authoritative VT/grid remains `alacritty_terminal`. GPUI does not reimplement or special-case ANSI cursor/erase sequences to solve live animation flicker; the fix belongs at the semantic projection/presentation boundary.
+- `ByteRange` remains a domain wrapper and is not made a string slice index. Call sites convert it to `start..end` after boundary validation.
+- Iteration-59 performance constraints remain mandatory: 24-line chunks, 256-item bounded viewport cache, incremental live merging and display-first direct rendering. A stability fix may remove list splices but may not materialize whole history to hide flicker.

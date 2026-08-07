@@ -40,6 +40,8 @@ use std::{
 const WORKSPACE_TOPOLOGY_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const WORKSPACE_TOPOLOGY_IDLE_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const MASCOT_EFFECTIVE_MAX_FPS: u8 = 2;
+const MAX_PERSISTED_BLOCKS_PER_TAB: usize = 500;
+const MAX_PERSISTED_OUTPUT_PER_TAB: usize = 4 * 1024 * 1024;
 
 fn mascot_frame_delay(configured_max_fps: u8) -> Duration {
     let effective_fps = configured_max_fps.clamp(1, MASCOT_EFFECTIVE_MAX_FPS);
@@ -571,10 +573,10 @@ impl TabColor {
 
     fn background(self, selected: bool) -> gpui::Rgba {
         match (self, selected) {
-            (Self::Standard, true) => Palette::background(),
-            (Self::Standard, false) => Palette::surface(),
+            (Self::Standard, true) => Palette::surface(),
+            (Self::Standard, false) => Palette::background(),
             (custom, true) => custom.swatch(),
-            (custom, false) => rgba_opacity(custom.swatch(), 0.78),
+            (custom, false) => rgba_opacity(custom.swatch(), 0.72),
         }
     }
 }
@@ -771,7 +773,14 @@ impl WorkspaceView {
             if self.tabs[index].id == keep_id {
                 continue;
             }
-            if self.tabs[index].pane.read(cx).requires_close_confirmation() {
+            // "Close other tabs" is already an explicit bulk-close intent. A connected SSH
+            // client used to be skipped solely because connected remote panes ask for
+            // confirmation when closed individually, which made the command appear broken.
+            // Keep the safety skip for local running/interactive work, but terminate remote
+            // session tabs as requested; SSH transfers/forwarding are broker-owned separately.
+            if self.tabs[index].ssh_host_id.is_none()
+                && self.tabs[index].pane.read(cx).requires_close_confirmation()
+            {
                 skipped += 1;
                 continue;
             }
@@ -793,7 +802,9 @@ impl WorkspaceView {
         };
         let mut skipped = 0usize;
         for index in ((anchor + 1)..self.tabs.len()).rev() {
-            if self.tabs[index].pane.read(cx).requires_close_confirmation() {
+            if self.tabs[index].ssh_host_id.is_none()
+                && self.tabs[index].pane.read(cx).requires_close_confirmation()
+            {
                 skipped += 1;
                 continue;
             }
@@ -1226,12 +1237,11 @@ impl WorkspaceView {
     fn persisted_workspace_state(&self, cx: &gpui::App) -> PersistedWorkspaceState {
         const MAX_PERSISTED_TABS: usize = 500;
         const GLOBAL_OUTPUT_BUDGET: usize = 32 * 1024 * 1024;
-        const MAX_OUTPUT_PER_TAB: usize = 4 * 1024 * 1024;
         const MIN_OUTPUT_PER_TAB: usize = 256 * 1024;
 
         let persisted_tab_count = self.tabs.len().clamp(1, MAX_PERSISTED_TABS);
         let output_budget = (GLOBAL_OUTPUT_BUDGET / persisted_tab_count)
-            .clamp(MIN_OUTPUT_PER_TAB, MAX_OUTPUT_PER_TAB);
+            .clamp(MIN_OUTPUT_PER_TAB, MAX_PERSISTED_OUTPUT_PER_TAB);
         let tabs = self
             .tabs
             .iter()
@@ -1242,7 +1252,10 @@ impl WorkspaceView {
                     state.tab_id = tab.id;
                     state.pinned = tab.pinned;
                     state.color = tab.color.storage_name().to_owned();
-                    state.snapshot = tab.pane.read(cx).persisted_snapshot(500, output_budget);
+                    state.snapshot = tab
+                        .pane
+                        .read(cx)
+                        .persisted_snapshot(MAX_PERSISTED_BLOCKS_PER_TAB, output_budget);
                     return state;
                 }
                 let pane = tab.pane.read(cx);
@@ -1270,7 +1283,7 @@ impl WorkspaceView {
                     color: tab.color.storage_name().to_owned(),
                     pane_kind,
                     draft: pane.draft_text(cx),
-                    snapshot: pane.persisted_snapshot(500, output_budget),
+                    snapshot: pane.persisted_snapshot(MAX_PERSISTED_BLOCKS_PER_TAB, output_budget),
                 }
             })
             .collect();
@@ -2295,16 +2308,42 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(existing_tab) = self.tabs.get(index) else {
+            return;
+        };
+        let (restored_snapshot, restored_draft, tab_lineage_id, previous_title) = {
+            let existing_pane = existing_tab.pane.read(cx);
+            (
+                existing_pane
+                    .persisted_snapshot(MAX_PERSISTED_BLOCKS_PER_TAB, MAX_PERSISTED_OUTPUT_PER_TAB),
+                existing_pane.draft_text(cx),
+                existing_pane.tab_lineage_id(),
+                existing_tab
+                    .ssh_title
+                    .clone()
+                    .unwrap_or_else(|| existing_pane.title()),
+            )
+        };
+        let restored_context = RestoredSessionContext {
+            title: previous_title,
+            previous_cwd: restored_snapshot.cwd.clone(),
+            command_count: restored_snapshot.blocks.len(),
+        };
         let ssh_title = ssh_host_tab_title(&spec.host);
         let command = session_command(&spec);
         let pane = cx.new(|cx| {
-            PaneView::new_ssh(
+            PaneView::new_restored_ssh(
                 window,
                 cx,
                 self.config.clone(),
                 Arc::clone(&self.services),
                 command,
+                tab_lineage_id,
+                restored_context,
             )
+        });
+        pane.update(cx, |pane, cx| {
+            pane.seed_restored_snapshot(restored_snapshot, restored_draft, window, cx);
         });
         let Some(tab) = self.tabs.get_mut(index) else {
             return;
@@ -2318,7 +2357,10 @@ impl WorkspaceView {
         self.ssh_connecting = None;
         self.ssh_status.insert(host_id, ConnectionStatus::Connected);
         self.ssh_status_detail.remove(&host_id);
-        self.push_ssh_log(host_id, "New interactive terminal channel is ready");
+        self.push_ssh_log(
+            host_id,
+            "New interactive terminal channel is ready; prior tab history was retained",
+        );
         self.focus_active(window, cx);
         cx.notify();
     }

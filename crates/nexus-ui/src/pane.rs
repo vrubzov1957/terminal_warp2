@@ -8,12 +8,12 @@ use alacritty_terminal::term::TermMode;
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Edges, Entity, EntityInputHandler, ExternalPaths,
     FocusHandle, FontId, FontWeight, GlyphId, Hsla, IntoElement, KeyDownEvent, Keystroke,
-    ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, Render, ScrollHandle, ScrollWheelEvent, SharedString,
-    Subscription, Task, TextRun, Timer, UniformListScrollHandle, Window, bounds, canvas, deferred,
-    div, fill, font, list, point, prelude::*, px, size, uniform_list,
+    ListAlignment, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    Point, Render, ScrollHandle, ScrollWheelEvent, SharedString, Subscription, Task, TextRun,
+    Timer, UniformListScrollHandle, Window, bounds, canvas, deferred, div, fill, font, list, point,
+    prelude::*, px, size, uniform_list,
 };
-use gpui_component::scroll::{ScrollableElement, ScrollbarHandle};
+use gpui_component::scroll::{ScrollableElement, Scrollbar, ScrollbarHandle, ScrollbarShow};
 use gpui_component::spinner::Spinner;
 use gpui_component::{
     highlighter::LanguageRegistry,
@@ -71,6 +71,7 @@ use nexus_workspace_search::{
     SearchCompletionState as WorkspaceSearchCompletionState, WorkspaceSearchMatch,
     WorkspaceSearchMode, WorkspaceSearchRequest,
 };
+use regex::{Regex, RegexBuilder};
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet, VecDeque, hash_map::DefaultHasher},
@@ -285,6 +286,8 @@ struct TimelineVirtualBlock {
     collapsed: bool,
     presentation_signature: u64,
     live_gap_before: usize,
+    filter_query: Option<Arc<str>>,
+    filter_source_lines: usize,
 }
 
 impl TimelineVirtualBlock {
@@ -1125,6 +1128,44 @@ impl TerminalGlyphAtlas {
     }
 }
 
+#[derive(Clone, Debug)]
+struct TimelineScrollbarHandle {
+    list: ListState,
+}
+
+impl TimelineScrollbarHandle {
+    fn new(list: &ListState) -> Self {
+        Self { list: list.clone() }
+    }
+}
+
+impl ScrollbarHandle for TimelineScrollbarHandle {
+    fn offset(&self) -> Point<Pixels> {
+        let offset = self.list.scroll_px_offset_for_scrollbar();
+        let max_offset = self.list.max_offset_for_scrollbar();
+        point(
+            clamp_pixels(offset.x, -max_offset.width, px(0.0)),
+            clamp_pixels(offset.y, -max_offset.height, px(0.0)),
+        )
+    }
+
+    fn set_offset(&self, offset: Point<Pixels>) {
+        self.list.set_offset_from_scrollbar(offset);
+    }
+
+    fn content_size(&self) -> gpui::Size<Pixels> {
+        self.list.viewport_bounds().size + self.list.max_offset_for_scrollbar()
+    }
+
+    fn start_drag(&self) {
+        self.list.scrollbar_drag_started();
+    }
+
+    fn end_drag(&self) {
+        self.list.scrollbar_drag_ended();
+    }
+}
+
 #[derive(Debug, Default)]
 struct TimelineViewportPipeline {
     item_cache: HashMap<usize, Arc<TimelineVirtualItem>>,
@@ -1139,6 +1180,11 @@ struct TimelineViewportPipeline {
     current_requested_end: usize,
     last_materialized: Option<std::ops::Range<usize>>,
     last_visible: Option<std::ops::Range<usize>>,
+    // `ListState::bounds_for_item` intentionally returns no real item bounds while a
+    // bottom-aligned list is represented by GPUI's item-count sentinel. Record the actual
+    // bounds emitted by each materialized list item during prepaint instead. This is a
+    // frame-local interaction surface, not a second scroll-position model.
+    painted_item_bounds: Vec<(usize, gpui::Bounds<Pixels>)>,
     cache_hits: u64,
     cache_misses: u64,
     cache_evictions: u64,
@@ -1170,6 +1216,9 @@ impl TimelineViewportPipeline {
             .map(|range| range.start.min(item_count)..range.end.min(item_count));
         self.current_requested_start = None;
         self.current_requested_end = 0;
+        // Prepaint repopulates this with the actual bounds for the new frame. Clearing here
+        // prevents stale offscreen geometry from winning hit tests after a scroll or resize.
+        self.painted_item_bounds.clear();
 
         if item_count < self.known_item_count {
             self.retain_valid_items(item_count);
@@ -1439,6 +1488,7 @@ impl TimelineViewportPipeline {
             .last_visible
             .take()
             .and_then(|range| (range.start < start).then_some(range.start..range.end.min(start)));
+        self.painted_item_bounds.retain(|(index, _)| *index < start);
     }
 
     fn clear(&mut self) {
@@ -1453,11 +1503,11 @@ impl TimelineViewportPipeline {
         self.current_requested_end = 0;
         self.last_materialized = None;
         self.last_visible = None;
+        self.painted_item_bounds.clear();
     }
 
     fn capture_visible_range(&mut self, list: &ListState) {
         let Some(materialized) = self.last_materialized.clone() else {
-            self.last_visible = None;
             return;
         };
         let viewport = list.viewport_bounds();
@@ -1475,7 +1525,45 @@ impl TimelineViewportPipeline {
                 end = end.max(index.saturating_add(1));
             }
         }
-        self.last_visible = start.map(|start| start..end);
+        // At GPUI's native exact-bottom sentinel `bounds_for_item` is unavailable by design.
+        // Keep the previous visibility metric in that one representation; pointer interaction
+        // never relies on this metric and instead uses `painted_item_bounds` below.
+        if let Some(start) = start {
+            self.last_visible = Some(start..end);
+        }
+    }
+
+    fn record_painted_item_bounds(&mut self, index: usize, bounds: gpui::Bounds<Pixels>) {
+        if index >= self.known_item_count {
+            return;
+        }
+        if let Some((_, cached)) = self
+            .painted_item_bounds
+            .iter_mut()
+            .find(|(cached_index, _)| *cached_index == index)
+        {
+            *cached = bounds;
+        } else {
+            self.painted_item_bounds.push((index, bounds));
+        }
+    }
+
+    fn visible_item_at_position(
+        &self,
+        position: Point<Pixels>,
+    ) -> Option<(usize, gpui::Bounds<Pixels>)> {
+        self.painted_item_bounds
+            .iter()
+            .find(|(_, bounds)| bounds.contains(&position))
+            .copied()
+    }
+
+    fn visible_reaches_tail(&self, item_count: usize) -> bool {
+        item_count == 0
+            || self
+                .last_visible
+                .as_ref()
+                .is_some_and(|range| range.end >= item_count)
     }
 
     fn materialized_item_count(&self) -> usize {
@@ -1744,19 +1832,16 @@ fn merge_timeline_output(
                 }
             }
 
-            let advertised_total = snapshot.effective_output_total_lines();
-            let cached_start = cached.output_start_line;
-            let cached_end = cached_start.saturating_add(lines.len());
-            if advertised_total < cached_end {
-                let keep = advertised_total
-                    .saturating_sub(cached_start)
-                    .min(lines.len());
-                lines.truncate(keep);
-                if advertised_total <= cached_start {
-                    cached.output_start_line = incoming_start.min(advertised_total);
-                }
-                changed_from = Some(changed_from.map_or(keep, |value| value.min(keep)));
-            }
+            // Keep the materialized row extent monotonic while a block is live. Rich/tqdm-style
+            // renderers commonly clear their live region and redraw it in a following PTY chunk.
+            // Publishing the intermediate erase as a shorter transcript used to splice rows out
+            // of the virtual list, which made Warp-style bottom anchoring visibly jump between
+            // the cleared and redrawn frames. The authoritative terminal grid may clear cells,
+            // but it does not delete scrollback merely because the live region is temporarily
+            // blank. Preserve the high-water row geometry until the block completes; the final
+            // non-running snapshot above replaces this live cache with the exact retained output.
+            // Incoming blank rows are still merged in-place, so actual cell erases remain visible
+            // without shrinking the block between animation ticks.
 
             if lines.len() > max_live_lines {
                 let remove = lines.len().saturating_sub(max_live_lines);
@@ -1798,6 +1883,8 @@ struct TimelineVirtualRenderState {
     glyph_typography_signature: u64,
     wrap_columns: usize,
     search_queries: HashMap<BlockId, String>,
+    filter_case_sensitive: HashSet<BlockId>,
+    filter_regex: HashSet<BlockId>,
     active_search_block: Option<BlockId>,
     show_syntax_selector: bool,
     syntax_modes: HashMap<BlockId, BlockSyntaxMode>,
@@ -2630,6 +2717,8 @@ pub struct PaneView {
     history_recorded: HashSet<BlockId>,
     history_completed: HashSet<BlockId>,
     block_search_queries: HashMap<BlockId, String>,
+    block_filter_case_sensitive: HashSet<BlockId>,
+    block_filter_regex: HashSet<BlockId>,
     active_search_block: Option<BlockId>,
     path_decorations: Vec<PathDecoration>,
     semantic_path_tokens: Vec<String>,
@@ -2668,6 +2757,10 @@ pub struct PaneView {
     last_git_completed_block: Option<BlockId>,
     tab_active: bool,
     focused_block: Option<BlockId>,
+    selected_blocks: HashSet<BlockId>,
+    block_selection_anchor: Option<BlockId>,
+    pending_block_click: Option<BlockId>,
+    pending_timeline_pointer_origin: Option<Point<Pixels>>,
     timeline_scroll: ScrollHandle,
     timeline_list: ListState,
     timeline_virtual_model: Rc<RefCell<TimelineVirtualModel>>,
@@ -2937,11 +3030,7 @@ impl PaneView {
         });
         let foreground_input_focus = cx.focus_handle();
         let overlay_query = cx.new(|cx| InputState::new(window, cx).placeholder("Filter results"));
-        let block_search = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Search in block")
-                .clean_on_escape()
-        });
+        let block_search = cx.new(|cx| InputState::new(window, cx).placeholder("Filter output"));
         let mini_app_launch_args = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Additional arguments (quotes supported)")
@@ -2999,6 +3088,8 @@ impl PaneView {
             history_recorded: archived_block_ids.clone(),
             history_completed: archived_block_ids,
             block_search_queries: HashMap::new(),
+            block_filter_case_sensitive: HashSet::new(),
+            block_filter_regex: HashSet::new(),
             active_search_block: None,
             path_decorations: Vec::new(),
             semantic_path_tokens: Vec::new(),
@@ -3037,6 +3128,10 @@ impl PaneView {
             last_git_completed_block: None,
             tab_active: true,
             focused_block: None,
+            selected_blocks: HashSet::new(),
+            block_selection_anchor: None,
+            pending_block_click: None,
+            pending_timeline_pointer_origin: None,
             timeline_scroll: ScrollHandle::new(),
             timeline_list: ListState::new(
                 0,
@@ -3187,15 +3282,32 @@ impl PaneView {
         )
         .detach();
 
-        cx.subscribe_in(&block_search, window, |this, state, event, _window, cx| {
-            if matches!(event, InputEvent::Change) {
-                if let Some(block_id) = this.active_search_block {
-                    this.block_search_queries
-                        .insert(block_id, state.read(cx).value().to_string());
+        cx.subscribe_in(
+            &block_search,
+            window,
+            |this, state, event, window, cx| match event {
+                InputEvent::Change => {
+                    if let Some(block_id) = this.active_search_block {
+                        let query = state.read(cx).value().to_string();
+                        if query.trim().is_empty() {
+                            this.block_search_queries.remove(&block_id);
+                        } else {
+                            this.block_search_queries.insert(block_id, query);
+                        }
+                        this.timeline_selection = None;
+                        cx.notify();
+                    }
+                }
+                InputEvent::PressEnter { secondary: false } => {
+                    this.active_search_block = None;
+                    this.restore_prompt_focus_after_timeline_interaction(window, cx);
                     cx.notify();
                 }
-            }
-        })
+                InputEvent::Blur
+                | InputEvent::Focus
+                | InputEvent::PressEnter { secondary: true } => {}
+            },
+        )
         .detach();
 
         if view.workspace_bootstrap.is_some() {
@@ -3314,7 +3426,9 @@ impl PaneView {
                 }
                 InputEvent::Focus => {
                     this.composer_focused = true;
-                    this.timeline_selection = None;
+                    // Programmatic focus restoration after interacting with terminal output must
+                    // not destroy an active transcript selection. Clicking the composer surface
+                    // itself still clears selection explicitly.
                     this.focused_block = None;
                     this.open_block_menu = None;
                     this.request_git_refresh(window, cx);
@@ -3605,6 +3719,14 @@ impl PaneView {
                             (block.id, block.effective_output_total_lines())
                         });
                         let mut snapshot = snapshot;
+                        if snapshot.visual_epoch != this.snapshot.visual_epoch {
+                            for block in &mut this.restored_blocks {
+                                block.flags.removed_from_timeline = true;
+                            }
+                            for block in &mut this.mini_app_blocks {
+                                block.flags.removed_from_timeline = true;
+                            }
+                        }
                         if !this.restored_blocks.is_empty() || !this.mini_app_blocks.is_empty() {
                             let mut blocks = Vec::with_capacity(
                                 this
@@ -4398,6 +4520,12 @@ impl PaneView {
             }
         }
         self.hidden_blocks.clear();
+        self.selected_blocks.clear();
+        self.block_selection_anchor = None;
+        self.focused_block = None;
+        self.pending_block_click = None;
+        self.pending_timeline_pointer_origin = None;
+        self.timeline_selection = None;
         cx.notify();
     }
 
@@ -5311,6 +5439,13 @@ impl PaneView {
                 self.history_completed.insert(block.id);
                 continue;
             }
+            if block.flags.private_submission {
+                // Privacy is attached at submission time, not read from the current toggle.
+                // Never call HistoryService::record/complete for a private block.
+                self.history_recorded.insert(block.id);
+                self.history_completed.insert(block.id);
+                continue;
+            }
             if self
                 .workspace_context
                 .as_ref()
@@ -5344,7 +5479,7 @@ impl PaneView {
                         .as_ref()
                         .map(|context| context.workspace_generation),
                     started_at: block.started_at.unwrap_or(block.created_at),
-                    incognito: self.history_incognito,
+                    incognito: false,
                 };
                 let _ = self.services.history.record(draft);
             }
@@ -6371,6 +6506,14 @@ impl PaneView {
         {
             return;
         }
+        if matches!(self.snapshot.pane_kind, PaneKind::Ssh { .. }) || self.snapshot.cwd_is_remote {
+            self.status_message = Some(
+                "Workspace file search is disabled in SSH sessions until remote search is available."
+                    .to_owned(),
+            );
+            cx.notify();
+            return;
+        }
         if self.overlay.as_ref().is_some_and(|overlay| {
             overlay.picker.kind == OverlayKind::WorkspaceSearch
                 && overlay.workspace_search_mode == Some(mode)
@@ -7131,6 +7274,11 @@ impl PaneView {
             self.close_overlay(true, window, cx);
             return;
         }
+        if self.active_search_block.take().is_some() {
+            self.restore_prompt_focus_after_timeline_interaction(window, cx);
+            cx.notify();
+            return;
+        }
         if self.mini_app_panel.is_some() {
             self.dismiss_mini_app_panel(window, cx);
             return;
@@ -7214,7 +7362,10 @@ impl PaneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.timeline_selection.is_some() && self.copy_timeline_selection(cx) {
+        // Ctrl+C doubles as the conventional prompt-clear shortcut only when there is nothing
+        // explicit to copy. This keeps PC keyboards consistent with Cmd+C semantics while
+        // preserving the existing empty-selection shell UX.
+        if self.copy_preferred_content(window, cx) {
             return;
         }
         if self.overlay.is_some() {
@@ -7289,6 +7440,7 @@ impl PaneView {
                     .blocks
                     .iter()
                     .rev()
+                    .filter(|block| !block.flags.private_submission)
                     .map(|block| history_draft_command(&block.command))
                     .chain(self.external_prompt_history.iter().cloned()),
                 &prefix,
@@ -7624,6 +7776,23 @@ impl PaneView {
         }
     }
 
+    fn restore_prompt_focus_after_timeline_interaction(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.effective_mode(), InteractionMode::NativePrompt)
+            || self.overlay.is_some()
+            || self.active_search_block.is_some()
+            || self.mini_app_panel.is_some()
+        {
+            return;
+        }
+        self.composer_focused = true;
+        self.composer
+            .update(cx, |input, cx| input.focus(window, cx));
+    }
+
     fn selectable_timeline_blocks(&self) -> Vec<&BlockRecord> {
         self.snapshot
             .blocks
@@ -7643,39 +7812,169 @@ impl PaneView {
         build_timeline_transcript(self.selectable_timeline_blocks().into_iter())
     }
 
-    fn begin_timeline_selection(&mut self, offset: usize) {
+    fn begin_timeline_pointer_interaction(&mut self, block_id: BlockId, position: Point<Pixels>) {
+        // A plain click must stay on the display-first path. Before iteration 66 we created a
+        // TimelineSelection immediately on mouse-down, which forced the entire transcript into
+        // the rich renderer until mouse-up. Besides being O(total retained output), that caused
+        // the exact visual "pressed" jump the user observed (semantic IP decoration appearing,
+        // chrome spacing changing, then disappearing again). Defer text-selection activation
+        // until the pointer actually moves far enough to be a drag.
+        if self.timeline_selection.take().is_some() {
+            tracing::info!(
+                from = "rich-selection",
+                to = "display-first",
+                reason = "new plain pointer interaction",
+                "timeline visual render mode changed"
+            );
+        }
+        self.pending_block_click = Some(block_id);
+        self.pending_timeline_pointer_origin = Some(position);
+    }
+
+    fn extend_timeline_selection_from_pointer(&mut self, position: Point<Pixels>) -> bool {
+        if let Some((dragging, current_focus)) = self
+            .timeline_selection
+            .as_ref()
+            .map(|selection| (selection.dragging, selection.focus))
+        {
+            if !dragging {
+                return false;
+            }
+            let Some(offset) = self.timeline_text_offset_at_position(position) else {
+                return false;
+            };
+            if current_focus == offset {
+                return false;
+            }
+            if let Some(selection) = self.timeline_selection.as_mut() {
+                selection.focus = offset;
+                selection.select_all = false;
+            }
+            return true;
+        }
+
+        let (Some(block_id), Some(origin)) = (
+            self.pending_block_click,
+            self.pending_timeline_pointer_origin,
+        ) else {
+            return false;
+        };
+
+        // Do not pay transcript construction cost for a click or tiny pointer jitter. A short
+        // threshold also makes block selection predictable on high-DPI trackpads.
+        if !timeline_text_drag_exceeded(origin, position) {
+            return false;
+        }
+
+        let Some(anchor) = self.timeline_text_offset_at_position(origin) else {
+            return false;
+        };
+        let Some(focus) = self.timeline_text_offset_at_position(position) else {
+            return false;
+        };
+        if anchor == focus {
+            return false;
+        }
+
         self.timeline_selection = Some(TimelineSelection {
-            anchor: offset,
-            focus: offset,
+            anchor,
+            focus,
             dragging: true,
             select_all: false,
         });
-    }
-
-    fn extend_timeline_selection(&mut self, offset: usize) -> bool {
-        let Some(selection) = self.timeline_selection.as_mut() else {
-            return false;
-        };
-        if !selection.dragging || selection.focus == offset {
-            return false;
-        }
-        selection.focus = offset;
-        selection.select_all = false;
+        self.pending_block_click = None;
+        self.pending_timeline_pointer_origin = None;
+        self.selected_blocks.clear();
+        self.block_selection_anchor = None;
+        self.focused_block = None;
+        tracing::info!(
+            %block_id,
+            from = "display-first",
+            to = "rich-selection",
+            reason = "pointer drag exceeded selection threshold",
+            "timeline visual render mode changed"
+        );
         true
     }
 
     fn finish_timeline_selection(&mut self) -> bool {
-        let clear_selection = {
-            let Some(selection) = self.timeline_selection.as_mut() else {
-                return false;
-            };
+        self.pending_timeline_pointer_origin = None;
+        if let Some(selection) = self.timeline_selection.as_mut() {
             selection.dragging = false;
-            selection.anchor == selection.focus && !selection.select_all
-        };
-        if clear_selection {
-            self.timeline_selection = None;
+            self.pending_block_click = None;
+            return true;
         }
+
+        let Some(block_id) = self.pending_block_click.take() else {
+            return false;
+        };
+        self.timeline_selection = None;
+        self.select_single_block(block_id);
         true
+    }
+
+    fn visible_timeline_block_ids(&self) -> Vec<BlockId> {
+        self.snapshot
+            .blocks
+            .iter()
+            .filter(|block| {
+                !block.flags.removed_from_timeline && !self.hidden_blocks.contains(&block.id)
+            })
+            .map(|block| block.id)
+            .collect()
+    }
+
+    fn select_single_block(&mut self, block_id: BlockId) {
+        self.selected_blocks.clear();
+        self.selected_blocks.insert(block_id);
+        self.block_selection_anchor = Some(block_id);
+        self.focused_block = Some(block_id);
+    }
+
+    fn select_block_with_modifiers(&mut self, block_id: BlockId, platform: bool, shift: bool) {
+        self.timeline_selection = None;
+        self.pending_block_click = None;
+        self.pending_timeline_pointer_origin = None;
+
+        if shift {
+            let blocks = self.visible_timeline_block_ids();
+            let anchor = self
+                .block_selection_anchor
+                .filter(|anchor| blocks.contains(anchor))
+                .unwrap_or(block_id);
+            let anchor_index = blocks.iter().position(|id| *id == anchor);
+            let block_index = blocks.iter().position(|id| *id == block_id);
+            if let (Some(anchor_index), Some(block_index)) = (anchor_index, block_index) {
+                let start = anchor_index.min(block_index);
+                let end = anchor_index.max(block_index);
+                if !platform {
+                    self.selected_blocks.clear();
+                }
+                self.selected_blocks
+                    .extend(blocks[start..=end].iter().copied());
+                self.block_selection_anchor = Some(anchor);
+                self.focused_block = Some(block_id);
+                return;
+            }
+        }
+
+        if platform {
+            if !self.selected_blocks.remove(&block_id) {
+                self.selected_blocks.insert(block_id);
+            }
+            self.block_selection_anchor = Some(block_id);
+            self.focused_block = self.selected_blocks.contains(&block_id).then_some(block_id);
+        } else {
+            self.select_single_block(block_id);
+        }
+    }
+
+    fn prepare_block_context_selection(&mut self, block_id: BlockId) {
+        if !self.selected_blocks.contains(&block_id) {
+            self.select_single_block(block_id);
+        } else {
+            self.focused_block = Some(block_id);
+        }
     }
 
     fn timeline_selection_range(&self) -> Option<std::ops::Range<usize>> {
@@ -7688,6 +7987,11 @@ impl PaneView {
         if transcript.text.is_empty() {
             return false;
         }
+        self.selected_blocks.clear();
+        self.block_selection_anchor = None;
+        self.focused_block = None;
+        self.pending_block_click = None;
+        self.pending_timeline_pointer_origin = None;
         self.timeline_selection = Some(TimelineSelection {
             anchor: 0,
             focus: transcript.text.len(),
@@ -7724,6 +8028,53 @@ impl PaneView {
         true
     }
 
+    fn composer_selected_text(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        self.composer.update(cx, |input, cx| {
+            let text = input.value().to_string();
+            let range =
+                <InputState as EntityInputHandler>::selected_text_range(input, false, window, cx)
+                    .and_then(|selection| {
+                        utf16_range_to_byte_range(&text, selection.range.start, selection.range.end)
+                    })
+                    .filter(|range| !range.is_empty())?;
+            text.get(range.start..range.end).map(ToOwned::to_owned)
+        })
+    }
+
+    fn copy_selected_blocks(&mut self, commands_only: bool, cx: &mut Context<Self>) -> bool {
+        let Some(context_block_id) = self
+            .snapshot
+            .blocks
+            .iter()
+            .find(|block| self.selected_blocks.contains(&block.id))
+            .map(|block| block.id)
+        else {
+            return false;
+        };
+        self.copy_block_actions(context_block_id, commands_only, cx)
+    }
+
+    /// Keyboard copy priority mirrors the visible ownership model:
+    /// focused input selection > explicit transcript text selection > selected blocks.
+    /// Keeping this in one helper prevents Cmd/Ctrl+C behavior from diverging between the
+    /// native composer, the timeline key context and foreground-process mode.
+    fn copy_preferred_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(text) = self.composer_selected_text(window, cx) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.status_message = Some("Copied input selection".to_owned());
+            cx.notify();
+            return true;
+        }
+        if self.timeline_selection.is_some() && self.copy_timeline_selection(cx) {
+            return true;
+        }
+        self.copy_selected_blocks(false, cx)
+    }
+
     fn select_all_terminal_text(
         &mut self,
         _: &SelectAllTerminalText,
@@ -7739,13 +8090,10 @@ impl PaneView {
     fn copy_terminal_selection(
         &mut self,
         _: &CopyTerminalSelection,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.composer_focused {
-            return;
-        }
-        self.copy_timeline_selection(cx);
+        self.copy_preferred_content(window, cx);
     }
 
     fn materialized_timeline_blocks(&self) -> Vec<&BlockRecord> {
@@ -7794,6 +8142,47 @@ impl PaneView {
             })
     }
 
+    fn timeline_virtual_item_at_position(
+        &self,
+        position: Point<Pixels>,
+    ) -> Option<(usize, gpui::Bounds<Pixels>)> {
+        let item_count = self.timeline_virtual_model.borrow().item_count;
+        if item_count == 0 {
+            return None;
+        }
+        let find_in_range = |range: std::ops::Range<usize>| {
+            let start = range.start.min(item_count);
+            let end = range.end.max(start).min(item_count);
+            (start..end).find_map(|index| {
+                self.timeline_list
+                    .bounds_for_item(index)
+                    .filter(|bounds| bounds.contains(&position))
+                    .map(|bounds| (index, bounds))
+            })
+        };
+
+        if let Some(range) = self
+            .timeline_viewport_pipeline
+            .borrow()
+            .requested_or_materialized_range()
+            && let Some(found) = find_in_range(range)
+        {
+            return Some(found);
+        }
+
+        let logical_item = self.timeline_list.logical_scroll_top().item_ix;
+        if let Some(found) = find_in_range(timeline_fallback_item_range(item_count, logical_item)) {
+            return Some(found);
+        }
+
+        // At the exact bottom GPUI represents the logical top as the item-count sentinel and
+        // `bounds_for_item` no longer exposes any real row. The list still materializes those
+        // rows, so use the bounds recorded from their actual prepaint pass for interaction.
+        self.timeline_viewport_pipeline
+            .borrow()
+            .visible_item_at_position(position)
+    }
+
     fn timeline_text_offset_at_position(&self, position: Point<Pixels>) -> Option<usize> {
         if std::env::var_os("NEXUS_LEGACY_TIMELINE").is_some() {
             return self.legacy_timeline_text_offset_at_position(position);
@@ -7803,23 +8192,7 @@ impl PaneView {
         if model.item_count == 0 {
             return None;
         }
-        let materialized = self
-            .timeline_viewport_pipeline
-            .borrow()
-            .requested_or_materialized_range()
-            .unwrap_or_else(|| {
-                let scroll_top = self.timeline_list.logical_scroll_top();
-                scroll_top.item_ix.saturating_sub(4)
-                    ..scroll_top.item_ix.saturating_add(64).min(model.item_count)
-            });
-        let search_start = materialized.start.min(model.item_count);
-        let search_end = materialized.end.max(search_start).min(model.item_count);
-        let (item_index, bounds) = (search_start..search_end).find_map(|index| {
-            self.timeline_list
-                .bounds_for_item(index)
-                .filter(|bounds| bounds.contains(&position))
-                .map(|bounds| (index, bounds))
-        })?;
+        let (item_index, bounds) = self.timeline_virtual_item_at_position(position)?;
         let item = model.item(item_index)?;
         let blocks = model.transcript_blocks();
         let transcript = build_timeline_transcript(blocks.iter());
@@ -7931,6 +8304,15 @@ impl PaneView {
             .output
             .len()
             .saturating_sub(self.effective_materialized_line_limit(&block));
+        let filter_query = self
+            .block_search_queries
+            .get(&block_id)
+            .map(|query| query.trim())
+            .filter(|query| !query.is_empty());
+        let filter_case_sensitive = self.block_filter_case_sensitive.contains(&block_id);
+        let filter_regex = self.block_filter_regex.contains(&block_id);
+        let filter_matcher = filter_query
+            .map(|query| BlockFilterMatcher::new(query, filter_case_sensitive, filter_regex));
         let visible_lines = transcript_block
             .lines
             .iter()
@@ -7939,7 +8321,12 @@ impl PaneView {
                 transcript_block
                     .lines
                     .iter()
-                    .skip(transcript_block.command_line_count + visible_start),
+                    .skip(transcript_block.command_line_count + visible_start)
+                    .filter(|line| {
+                        filter_matcher
+                            .as_ref()
+                            .is_none_or(|matcher| matcher.matches(&line.text))
+                    }),
             )
             .collect::<Vec<_>>();
         if visible_lines.is_empty() {
@@ -7951,17 +8338,9 @@ impl PaneView {
         } else {
             28.0
         };
-        let search_height = if self.active_search_block == Some(block_id) {
-            42.0
-        } else {
-            0.0
-        };
         let virtualized_notice_height = if visible_start > 0 { 22.0 } else { 0.0 };
         let body_top = bounds.origin.y
-            + px(TIMELINE_BLOCK_HEADER_HEIGHT
-                + diagnostics_height
-                + search_height
-                + virtualized_notice_height);
+            + px(TIMELINE_BLOCK_HEADER_HEIGHT + diagnostics_height + virtualized_notice_height);
         if position.y < body_top {
             return dragging.then_some(visible_lines[0].start);
         }
@@ -7980,38 +8359,86 @@ impl PaneView {
         Some(line.start + local)
     }
 
-    fn copy_block(&self, block: &BlockRecord, include_command: bool, cx: &mut Context<Self>) {
-        let mut text = String::new();
-        if include_command {
-            text.push_str("$ ");
-            text.push_str(&block.command);
-            text.push('\n');
-        }
-        text.push_str(&block.plain_output());
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
-    }
-
-    fn copy_command(&self, block: &BlockRecord, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem::new_string(block.command.clone()));
-    }
-
-    fn copy_visible_output(
-        &self,
-        block: &BlockRecord,
-        visible_start: usize,
-        cx: &mut Context<Self>,
-    ) {
-        let text = block.output[visible_start..]
+    fn block_action_ids(&self, context_block_id: BlockId) -> Vec<BlockId> {
+        let use_selection =
+            self.selected_blocks.contains(&context_block_id) && !self.selected_blocks.is_empty();
+        self.snapshot
+            .blocks
             .iter()
-            .map(StyledLine::plain_text)
-            .collect::<Vec<_>>()
-            .join("\n");
+            .filter(|block| {
+                !block.flags.removed_from_timeline
+                    && !self.hidden_blocks.contains(&block.id)
+                    && if use_selection {
+                        self.selected_blocks.contains(&block.id)
+                    } else {
+                        block.id == context_block_id
+                    }
+            })
+            .map(|block| block.id)
+            .collect()
+    }
+
+    fn copy_block_actions(
+        &mut self,
+        context_block_id: BlockId,
+        commands_only: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !commands_only && self.timeline_selection_range().is_some() {
+            return self.copy_timeline_selection(cx);
+        }
+
+        let ids = self.block_action_ids(context_block_id);
+        if ids.is_empty() {
+            return false;
+        }
+        let selected = ids.iter().copied().collect::<HashSet<_>>();
+        let blocks = self
+            .snapshot
+            .blocks
+            .iter()
+            .filter(|block| selected.contains(&block.id))
+            .collect::<Vec<_>>();
+        let text = if commands_only {
+            blocks
+                .iter()
+                .map(|block| block.command.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            blocks
+                .iter()
+                .map(|block| {
+                    let output = block.plain_output();
+                    if output.is_empty() {
+                        format!("$ {}", block.command)
+                    } else {
+                        format!("$ {}\n{output}", block.command)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        };
+        let block_count = blocks.len();
+        drop(blocks);
         cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.status_message = Some(if commands_only {
+            format!("Copied commands from {block_count} block(s)")
+        } else {
+            format!("Copied {block_count} block(s)")
+        });
+        cx.notify();
+        true
     }
 
     fn rerun(&mut self, command: String, cx: &mut Context<Self>) {
         if let Some(session) = &self.session {
-            if let Err(error) = session.queue_submit_with_source(command, CommandSource::Rerun) {
+            let result = if self.history_incognito {
+                session.queue_submit_private_with_source(command, CommandSource::Rerun)
+            } else {
+                session.queue_submit_with_source(command, CommandSource::Rerun)
+            };
+            if let Err(error) = result {
                 self.status_message = Some(error.to_string());
             }
         }
@@ -8302,8 +8729,7 @@ impl PaneView {
                     let Some(mut cached) = cached_by_id.remove(&block.id) else {
                         return self.virtual_block_from_snapshot(block, collapsed);
                     };
-                    merge_timeline_output(&mut cached, block, max_live_lines);
-                    cached.output_total_lines = virtual_output_total_lines(block);
+                    self.refresh_virtual_block_output(&mut cached, block, max_live_lines);
                     cached.collapsed = collapsed;
                     if cached.presentation_signature != presentation_signature {
                         cached.record = Arc::new((*block).clone());
@@ -8329,8 +8755,7 @@ impl PaneView {
                 let cached = &mut model.blocks[index];
                 let old_visible_len = cached.visible_output_len();
                 let old_item_start = cached.item_start;
-                let merge = merge_timeline_output(cached, block, max_live_lines);
-                cached.output_total_lines = virtual_output_total_lines(block);
+                let merge = self.refresh_virtual_block_output(cached, block, max_live_lines);
                 cached.collapsed = collapsed;
 
                 if cached.presentation_signature != presentation_signature {
@@ -8400,6 +8825,73 @@ impl PaneView {
             .record_model_sync(started.elapsed(), item_count);
     }
 
+    fn refresh_virtual_block_output(
+        &self,
+        cached: &mut TimelineVirtualBlock,
+        block: &BlockRecord,
+        max_live_lines: usize,
+    ) -> TimelineOutputMerge {
+        let query = self
+            .block_search_queries
+            .get(&block.id)
+            .map(|query| query.trim())
+            .filter(|query| !query.is_empty());
+        let case_sensitive = self.block_filter_case_sensitive.contains(&block.id);
+        let regex_enabled = self.block_filter_regex.contains(&block.id);
+        cached.filter_source_lines = block.output.len();
+
+        if let Some(query) = query {
+            let matcher = BlockFilterMatcher::new(query, case_sensitive, regex_enabled);
+            if matcher.is_valid() {
+                let filtered = block
+                    .output
+                    .iter()
+                    .filter(|line| matcher.matches(&line.plain_text()))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                cached.output = TimelineOutputStorage::Shared(Arc::new(filtered));
+                cached.output_start_line = 0;
+                cached.output_total_lines = virtual_output_total_lines(block);
+                cached.live_gap_before = 0;
+                cached.filter_query = Some(Arc::from(query));
+                return TimelineOutputMerge {
+                    changed_from: Some(0),
+                };
+            }
+        }
+
+        let was_filtered = cached.filter_query.take().is_some();
+        if was_filtered {
+            cached.output = if block.is_running() {
+                TimelineOutputStorage::Live(Arc::new(block.output.iter().cloned().collect()))
+            } else {
+                TimelineOutputStorage::Shared(Arc::clone(&block.output))
+            };
+            cached.output_start_line = block.output_start_line;
+            cached.output_total_lines = virtual_output_total_lines(block);
+            cached.live_gap_before = if block.is_running() {
+                block.output_start_line
+            } else {
+                0
+            };
+            return TimelineOutputMerge {
+                changed_from: Some(0),
+            };
+        }
+
+        let merge = merge_timeline_output(cached, block, max_live_lines);
+        let snapshot_total = virtual_output_total_lines(block);
+        cached.output_total_lines = if block.is_running() {
+            cached
+                .output_total_lines
+                .max(snapshot_total)
+                .max(cached.output_start_line.saturating_add(cached.output.len()))
+        } else {
+            snapshot_total
+        };
+        merge
+    }
+
     fn virtual_block_from_snapshot(
         &self,
         block: &BlockRecord,
@@ -8410,7 +8902,7 @@ impl PaneView {
         } else {
             TimelineOutputStorage::Shared(Arc::clone(&block.output))
         };
-        TimelineVirtualBlock {
+        let mut virtual_block = TimelineVirtualBlock {
             record: Arc::new(block.clone()),
             output,
             output_start_line: block.output_start_line,
@@ -8423,7 +8915,15 @@ impl PaneView {
             } else {
                 0
             },
-        }
+            filter_query: None,
+            filter_source_lines: block.output.len(),
+        };
+        self.refresh_virtual_block_output(
+            &mut virtual_block,
+            block,
+            self.config.blocks.max_live_lines.max(1_000),
+        );
+        virtual_block
     }
 
     fn timeline_structure_signature(&self) -> u64 {
@@ -8431,7 +8931,23 @@ impl PaneView {
         self.snapshot.blocks.len().hash(&mut hasher);
         std::mem::discriminant(&self.session_bootstrap_phase).hash(&mut hasher);
         self.should_render_startup_lines().hash(&mut hasher);
-        self.active_search_block.hash(&mut hasher);
+        for block in &self.snapshot.blocks {
+            if let Some(query) = self
+                .block_search_queries
+                .get(&block.id)
+                .map(|query| query.trim())
+                .filter(|query| !query.is_empty())
+            {
+                block.id.hash(&mut hasher);
+                query.hash(&mut hasher);
+                self.block_filter_case_sensitive
+                    .contains(&block.id)
+                    .hash(&mut hasher);
+                self.block_filter_regex
+                    .contains(&block.id)
+                    .hash(&mut hasher);
+            }
+        }
         if let Some(restored) = self.restored_context.as_ref() {
             restored.title.hash(&mut hasher);
             restored.previous_cwd.hash(&mut hasher);
@@ -8483,22 +8999,14 @@ impl PaneView {
         block.flags.used_alternate_screen.hash(&mut hasher);
         block.flags.desynchronized.hash(&mut hasher);
         collapsed.hash(&mut hasher);
-        (self.active_search_block == Some(block.id)).hash(&mut hasher);
         hasher.finish()
     }
 
     fn timeline_block_at_virtual_position(&self, position: Point<Pixels>) -> Option<BlockId> {
-        let mut range = self
-            .timeline_viewport_pipeline
+        let (index, _) = self.timeline_virtual_item_at_position(position)?;
+        self.timeline_virtual_model
             .borrow()
-            .requested_or_materialized_range()?;
-        let model = self.timeline_virtual_model.borrow();
-        range.find_map(|index| {
-            self.timeline_list
-                .bounds_for_item(index)
-                .filter(|bounds| bounds.contains(&position))
-                .and_then(|_| model.block_id_for_item(index))
-        })
+            .block_id_for_item(index)
     }
 
     fn timeline_block_needs_scroll_to_bottom(&self, block_id: BlockId) -> bool {
@@ -8530,8 +9038,24 @@ impl PaneView {
     }
 
     fn timeline_at_tail(&self) -> bool {
-        let offset = self.timeline_list.logical_scroll_top();
-        offset.item_ix >= self.timeline_list.item_count()
+        let item_count = self.timeline_list.item_count();
+        if item_count == 0 {
+            return true;
+        }
+        let last_index = item_count.saturating_sub(1);
+        let viewport = self.timeline_list.viewport_bounds();
+        if let Some(bounds) = self.timeline_list.bounds_for_item(last_index) {
+            return bounds.origin.y + bounds.size.height
+                <= viewport.origin.y + viewport.size.height + px(1.0);
+        }
+        if self
+            .timeline_viewport_pipeline
+            .borrow()
+            .visible_reaches_tail(item_count)
+        {
+            return true;
+        }
+        self.timeline_list.logical_scroll_top().item_ix >= item_count
     }
 
     fn render_timeline(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -8569,10 +9093,12 @@ impl PaneView {
             );
         }
         if self.pending_scroll_to_tail {
-            self.timeline_list.scroll_to(ListOffset {
-                item_ix: item_count,
-                offset_in_item: px(0.0),
-            });
+            if item_count > 0 && !self.timeline_at_tail() {
+                // An explicit jump from older history may reveal the last item. If the list is
+                // already bottom-pinned, preserve GPUI's native Bottom sentinel so appended
+                // output continues following the tail instead of fighting ListState internals.
+                self.timeline_list.scroll_to_reveal_item(item_count - 1);
+            }
             self.pending_scroll_to_tail = false;
         }
 
@@ -8586,12 +9112,7 @@ impl PaneView {
         let selection_range = transcript.as_ref().and_then(|transcript| {
             timeline_selection_range_for(&transcript.text, self.timeline_selection)
         });
-        let selected_block_ids = match (transcript.as_ref(), selection_range.as_ref()) {
-            (Some(transcript), Some(selection)) => {
-                selected_timeline_block_ids_for(transcript, selection)
-            }
-            _ => HashSet::new(),
-        };
+        let selected_block_ids = self.selected_blocks.clone();
         let pane_context = if foreground_input_active {
             "NexusForegroundProcess NexusBusyPrompt"
         } else if selection_range.is_some() {
@@ -8624,6 +9145,8 @@ impl PaneView {
             glyph_typography_signature: self.terminal_glyph_typography_signature(),
             wrap_columns: self.terminal_wrap_columns(),
             search_queries: self.block_search_queries.clone(),
+            filter_case_sensitive: self.block_filter_case_sensitive.clone(),
+            filter_regex: self.block_filter_regex.clone(),
             active_search_block: self.active_search_block,
             show_syntax_selector: self.config.blocks.show_syntax_selector,
             syntax_modes: if self.config.blocks.show_syntax_selector {
@@ -8648,6 +9171,7 @@ impl PaneView {
         let model = Rc::clone(&self.timeline_virtual_model);
         let viewport_pipeline = Rc::clone(&self.timeline_viewport_pipeline);
         let list_state = self.timeline_list.clone();
+        let timeline_scrollbar_handle = TimelineScrollbarHandle::new(&self.timeline_list);
         let virtual_list = list(list_state, move |index, window, cx: &mut App| {
             let (item, output_presentation) = {
                 let model = model.borrow();
@@ -8661,13 +9185,32 @@ impl PaneView {
             item.map_or_else(
                 || div().h(px(1.0)).w_full().into_any_element(),
                 |item| {
-                    render_timeline_virtual_item(
+                    let painted_bounds_pipeline = Rc::clone(&viewport_pipeline);
+                    let content = render_timeline_virtual_item(
                         item.as_ref(),
                         output_presentation,
                         &render_state,
                         window,
                         cx,
-                    )
+                    );
+                    div()
+                        .relative()
+                        .w_full()
+                        .min_w_0()
+                        .child(content)
+                        .child(
+                            canvas(
+                                move |bounds, _, _| {
+                                    painted_bounds_pipeline
+                                        .borrow_mut()
+                                        .record_painted_item_bounds(index, bounds);
+                                },
+                                |_, (), _, _| {},
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                        .into_any_element()
                 },
             )
         })
@@ -8696,25 +9239,51 @@ impl PaneView {
                     this.foreground_input_focus.focus(window);
                 }
                 if event.button == MouseButton::Left {
-                    this.composer_focused = false;
-                    if this.focused_block.take().is_some() || this.open_block_menu.take().is_some()
+                    let hit_block = this.timeline_block_at_virtual_position(event.position);
+                    let menu_closed = this.open_block_menu.take().is_some();
+                    let selection_cleared = if hit_block.is_none()
+                        && (!this.selected_blocks.is_empty() || this.focused_block.is_some())
                     {
+                        this.selected_blocks.clear();
+                        this.block_selection_anchor = None;
+                        this.focused_block = None;
+                        true
+                    } else {
+                        false
+                    };
+                    if menu_closed || selection_cleared {
                         cx.notify();
                     }
                 }
             }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.active_search_block.take().is_some() {
+                        // Do not force composer focus here: the outside click may target another
+                        // explicit text owner. Ordinary timeline mouse-up restores prompt focus.
+                        cx.notify();
+                    }
+                }),
+            )
             .on_action(cx.listener(Self::cancel_overlay))
             .on_action(cx.listener(Self::select_all_terminal_text))
             .on_action(cx.listener(Self::copy_terminal_selection))
-            .capture_any_mouse_up(cx.listener(|this, event: &MouseUpEvent, _, cx| {
-                if event.button == MouseButton::Left && this.finish_timeline_selection() {
-                    cx.notify();
+            .capture_any_mouse_up(cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                if event.button == MouseButton::Left {
+                    let selection_changed = this.finish_timeline_selection();
+                    this.restore_prompt_focus_after_timeline_interaction(window, cx);
+                    if selection_changed {
+                        cx.notify();
+                    }
                 }
             }))
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    if this.finish_timeline_selection() {
+                cx.listener(|this, _, window, cx| {
+                    let selection_changed = this.finish_timeline_selection();
+                    this.restore_prompt_focus_after_timeline_interaction(window, cx);
+                    if selection_changed {
                         cx.notify();
                     }
                 }),
@@ -8747,15 +9316,19 @@ impl PaneView {
                             event.modifiers.platform.then_some(hovered).flatten();
                         let rich_changed = this.rich_output_block != rich_output_block;
                         if rich_changed {
+                            tracing::info!(
+                                previous = ?this.rich_output_block,
+                                next = ?rich_output_block,
+                                reason = "platform modifier semantic hover",
+                                "timeline semantic enrichment changed"
+                            );
                             this.rich_output_block = rich_output_block;
                             this.hovered_output_target = None;
                         }
 
                         let selection_changed = event.dragging()
                             && event.pressed_button == Some(MouseButton::Left)
-                            && this
-                                .timeline_text_offset_at_position(event.position)
-                                .is_some_and(|offset| this.extend_timeline_selection(offset));
+                            && this.extend_timeline_selection_from_pointer(event.position);
                         if hover_changed || rich_changed || selection_changed {
                             cx.notify();
                         }
@@ -8763,7 +9336,16 @@ impl PaneView {
                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                         if !*hovered {
                             let hover_changed = this.hovered_timeline_block.take().is_some();
-                            let rich_changed = this.rich_output_block.take().is_some();
+                            let previous_rich = this.rich_output_block.take();
+                            let rich_changed = previous_rich.is_some();
+                            if rich_changed {
+                                tracing::info!(
+                                    previous = ?previous_rich,
+                                    next = ?Option::<BlockId>::None,
+                                    reason = "pointer left timeline semantic hover surface",
+                                    "timeline semantic enrichment changed"
+                                );
+                            }
                             let target_changed = this.hovered_output_target.take().is_some();
                             if hover_changed || rich_changed || target_changed {
                                 cx.notify();
@@ -8771,6 +9353,11 @@ impl PaneView {
                         }
                     }))
                     .child(virtual_list)
+                    .child(
+                        Scrollbar::vertical(&timeline_scrollbar_handle)
+                            .id("timeline-position-scrollbar")
+                            .scrollbar_show(ScrollbarShow::Always),
+                    )
                     .when_some(scroll_block_to_bottom, |this, block_id| {
                         this.child(
                             div()
@@ -8788,11 +9375,18 @@ impl PaneView {
                                 .border_1()
                                 .border_color(Palette::border())
                                 .bg(Palette::surface_raised())
+                                .occlude()
                                 .text_size(px(18.0))
                                 .text_color(Palette::foreground())
                                 .cursor_pointer()
                                 .hover(|this| this.bg(Palette::surface_muted()))
                                 .child("↓")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|_, _, _, cx| {
+                                        cx.stop_propagation();
+                                    }),
+                                )
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.scroll_to_timeline_block_bottom(block_id, cx);
@@ -8888,12 +9482,7 @@ impl PaneView {
         let selection_range = transcript.as_ref().and_then(|transcript| {
             timeline_selection_range_for(&transcript.text, self.timeline_selection)
         });
-        let selected_block_ids = match (transcript.as_ref(), selection_range.as_ref()) {
-            (Some(transcript), Some(selection)) => {
-                selected_timeline_block_ids_for(transcript, selection)
-            }
-            _ => HashSet::new(),
-        };
+        let selected_block_ids = self.selected_blocks.clone();
         let foreground_input_active = self.foreground_input_active();
         let warp_running = self.warp_running_layout_active();
         let pane_context = if foreground_input_active {
@@ -8954,26 +9543,45 @@ impl PaneView {
                         // focus remains authoritative in both pinned and Warp-style layouts.
                         this.foreground_input_focus.focus(window);
                     }
-                    if event.button == MouseButton::Left
-                        && (this.focused_block.take().is_some()
-                            || this.open_block_menu.take().is_some())
-                    {
-                        cx.notify();
+                    if event.button == MouseButton::Left {
+                        let hit_block = this
+                            .timeline_block_at_position(event.position)
+                            .map(|(block_id, _)| block_id);
+                        let menu_closed = this.open_block_menu.take().is_some();
+                        let selection_cleared = if hit_block.is_none()
+                            && (!this.selected_blocks.is_empty() || this.focused_block.is_some())
+                        {
+                            this.selected_blocks.clear();
+                            this.block_selection_anchor = None;
+                            this.focused_block = None;
+                            true
+                        } else {
+                            false
+                        };
+                        if menu_closed || selection_cleared {
+                            cx.notify();
+                        }
                     }
                 },
             ))
             .on_action(cx.listener(Self::cancel_overlay))
             .on_action(cx.listener(Self::select_all_terminal_text))
             .on_action(cx.listener(Self::copy_terminal_selection))
-            .capture_any_mouse_up(cx.listener(|this, event: &MouseUpEvent, _, cx| {
-                if event.button == MouseButton::Left && this.finish_timeline_selection() {
-                    cx.notify();
+            .capture_any_mouse_up(cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                if event.button == MouseButton::Left {
+                    let selection_changed = this.finish_timeline_selection();
+                    this.restore_prompt_focus_after_timeline_interaction(window, cx);
+                    if selection_changed {
+                        cx.notify();
+                    }
                 }
             }))
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    if this.finish_timeline_selection() {
+                cx.listener(|this, _, window, cx| {
+                    let selection_changed = this.finish_timeline_selection();
+                    this.restore_prompt_focus_after_timeline_interaction(window, cx);
+                    if selection_changed {
                         cx.notify();
                     }
                 }),
@@ -8994,18 +9602,10 @@ impl PaneView {
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.timeline_scroll)
-                    .capture_any_mouse_down(cx.listener(
-                        |this, event: &MouseDownEvent, _, _| {
-                            if event.button == MouseButton::Left {
-                                this.composer_focused = false;
-                            }
-                        },
-                    ))
                     .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
                         if event.dragging()
                             && event.pressed_button == Some(MouseButton::Left)
-                            && let Some(offset) = this.timeline_text_offset_at_position(event.position)
-                            && this.extend_timeline_selection(offset)
+                            && this.extend_timeline_selection_from_pointer(event.position)
                         {
                             cx.notify();
                         }
@@ -9033,19 +9633,21 @@ impl PaneView {
                             .unwrap_or_else(|| "not available".to_owned());
                         this.child(
                             div()
-                                .mx_3()
+                                .w_full()
                                 .mt_3()
-                                .rounded_lg()
-                                .border_1()
-                                .border_color(Palette::border())
-                                .bg(Palette::surface_muted())
-                                .px_3()
-                                .py_2()
+                                .px_6()
+                                .py_1()
+                                .flex()
+                                .flex_col()
+                                .items_center()
                                 .child(
                                     div()
                                         .text_size(px(10.5))
                                         .text_color(Palette::foreground())
-                                        .child(format!("Reopened {} as a new session", restored.title)),
+                                        .child(format!(
+                                            "Reopened {} as a new session",
+                                            restored.title
+                                        )),
                                 )
                                 .child(
                                     div()
@@ -9227,6 +9829,24 @@ impl PaneView {
             .cloned()
             .unwrap_or_default();
         let search_open = self.active_search_block == Some(id);
+        let filter_query = search_query.trim();
+        let filter_requested = !filter_query.is_empty();
+        let filter_case_sensitive = self.block_filter_case_sensitive.contains(&id);
+        let filter_regex = self.block_filter_regex.contains(&id);
+        let filter_matcher =
+            BlockFilterMatcher::new(filter_query, filter_case_sensitive, filter_regex);
+        let filter_valid = filter_matcher.is_valid();
+        let filter_applied = filter_requested && filter_valid;
+        let filter_regex_invalid = filter_requested && filter_regex && !filter_valid;
+        let filter_match_count = if filter_applied {
+            block
+                .output
+                .iter()
+                .filter(|line| filter_matcher.matches(&line.plain_text()))
+                .count()
+        } else {
+            block.output.len()
+        };
         let focused = self.focused_block == Some(id);
         let font_family: SharedString = self
             .config
@@ -9251,16 +9871,14 @@ impl PaneView {
             })
             .rounded_lg()
             .border_1()
-            .border_color(if focused {
+            .border_color(if focused || range_selected {
                 Palette::accent()
-            } else if range_selected {
-                Palette::accent_soft()
             } else if exit_failed {
                 Palette::danger()
             } else {
                 Palette::border()
             })
-            .bg(if focused {
+            .bg(if focused || range_selected {
                 Palette::block_tint()
             } else if exit_failed {
                 Palette::danger_soft()
@@ -9268,26 +9886,41 @@ impl PaneView {
                 Palette::surface_muted()
             })
             .when(
-                block.flags.used_alternate_screen && !focused && !exit_failed,
+                block.flags.used_alternate_screen
+                    && !focused
+                    && !range_selected
+                    && !exit_failed,
                 |this| this.bg(Palette::surface_muted()),
             )
             .capture_any_mouse_down(cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                 match event.button {
                     MouseButton::Left => {
-                        if event.modifiers.platform {
+                        if event.modifiers.platform
+                            && !event.modifiers.shift
+                            && this.hovered_output_target.is_some()
+                        {
                             return;
                         }
-                        if let Some(offset) = this.timeline_text_offset_at_position(event.position) {
-                            this.begin_timeline_selection(offset);
+                        if event.modifiers.platform || event.modifiers.shift {
+                            cx.stop_propagation();
+                            this.select_block_with_modifiers(
+                                id,
+                                event.modifiers.platform,
+                                event.modifiers.shift,
+                            );
                             this.open_block_menu = None;
                             cx.notify();
+                            return;
                         }
+                        this.begin_timeline_pointer_interaction(id, event.position);
+                        this.open_block_menu = None;
+                        cx.notify();
                     }
                     MouseButton::Right => {
-                        // Secondary click opens block actions without changing the existing
-                        // transcript selection.
+                        // Secondary click preserves a multi-selection when invoked on one of its
+                        // blocks; otherwise the clicked block becomes the action selection.
                         cx.stop_propagation();
-                        this.focused_block = Some(id);
+                        this.prepare_block_context_selection(id);
                         this.open_block_menu = Some(BlockMenuState {
                             block_id: id,
                             anchor: event.position,
@@ -9318,7 +9951,7 @@ impl PaneView {
                             .gap_1()
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.focused_block = Some(id);
+                                this.select_single_block(id);
                                 this.open_block_menu = None;
                                 cx.notify();
                             }))
@@ -9336,6 +9969,58 @@ impl PaneView {
                             .flex_shrink_0()
                             .gap_2()
                             .child(div().size(px(6.0)).rounded_full().bg(status_color))
+                            .child(
+                                div()
+                                    .id(("block-filter-toggle", index))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(28.0))
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| {
+                                        cx.stop_propagation();
+                                    }))
+                                    .when(filter_applied, |this| this.bg(Palette::accent()))
+                                    .when(!filter_applied && search_open, |this| {
+                                        this.bg(Palette::surface_raised())
+                                    })
+                                    .hover(|this| {
+                                        this.bg(if filter_applied {
+                                            Palette::accent()
+                                        } else {
+                                            Palette::surface_raised()
+                                        })
+                                    })
+                                    .child(funnel_icon(if filter_applied {
+                                        Palette::background()
+                                    } else if filter_regex_invalid {
+                                        Palette::warning()
+                                    } else {
+                                        Palette::muted()
+                                    }))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        if this.active_search_block == Some(id) {
+                                            this.active_search_block = None;
+                                            this.restore_prompt_focus_after_timeline_interaction(window, cx);
+                                        } else {
+                                            this.active_search_block = Some(id);
+                                            this.composer_focused = false;
+                                            let query = this
+                                                .block_search_queries
+                                                .get(&id)
+                                                .cloned()
+                                                .unwrap_or_default();
+                                            this.block_search.update(cx, |input, cx| {
+                                                set_input_value(input, &query, window, cx);
+                                                input.focus(window, cx);
+                                            });
+                                            this.open_block_menu = None;
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
                             .when(self.config.blocks.show_syntax_selector, |this| {
                                 this.child(
                                     div()
@@ -9388,8 +10073,11 @@ impl PaneView {
                                             .text_color(Palette::foreground())
                                     })
                                     .child("⋮")
+                                    .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| {
+                                        cx.stop_propagation();
+                                    }))
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.focused_block = Some(id);
+                                        this.prepare_block_context_selection(id);
                                         let menu = BlockMenuState {
                                             block_id: id,
                                             anchor: window.mouse_position(),
@@ -9444,15 +10132,141 @@ impl PaneView {
             .when(search_open, |this| {
                 this.child(
                     div()
-                        .mx_4()
-                        .mb_2()
+                        .id(("block-filter-popover", index))
+                        .absolute()
+                        .right(px(44.0))
+                        .top(px(34.0))
+                        .w(px(BLOCK_FILTER_POPOVER_WIDTH))
+                        .flex()
+                        .items_center()
+                        .gap_1()
                         .rounded_md()
                         .border_1()
                         .border_color(Palette::border())
-                        .bg(Palette::surface_muted())
-                        .px_2()
-                        .py_1()
-                        .child(Input::new(&self.block_search).appearance(false)),
+                        .bg(Palette::surface_raised())
+                        .shadow_lg()
+                        .px(px(3.0))
+                        .py(px(1.0))
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| {
+                            cx.stop_propagation();
+                        }))
+                        .on_scroll_wheel(cx.listener(|_, _, _, cx| {
+                            cx.stop_propagation();
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_1()
+                                .min_w_0()
+                                .px_2()
+                                .child(Input::new(&self.block_search)
+                                    .appearance(false)
+                                    .h(px(BLOCK_FILTER_CONTROL_HEIGHT))
+                                    .text_size(px(BLOCK_FILTER_TEXT_SIZE))),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px_1()
+                                .text_size(px(8.0))
+                                .text_color(if filter_regex_invalid {
+                                    Palette::warning()
+                                } else {
+                                    Palette::faint()
+                                })
+                                .child(if filter_regex_invalid {
+                                    "regex!".to_owned()
+                                } else {
+                                    format!("{filter_match_count}/{}", block.output.len())
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id(("block-filter-regex", index))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .h(px(BLOCK_FILTER_CONTROL_HEIGHT))
+                                .min_w(px(22.0))
+                                .rounded_md()
+                                .cursor_pointer()
+                                .text_size(px(8.0))
+                                .text_color(if filter_regex {
+                                    Palette::accent()
+                                } else {
+                                    Palette::muted()
+                                })
+                                .when(filter_regex, |this| this.bg(Palette::surface()))
+                                .hover(|this| this.bg(Palette::surface()))
+                                .child(".*")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    if !this.block_filter_regex.remove(&id) {
+                                        this.block_filter_regex.insert(id);
+                                    }
+                                    this.block_search
+                                        .update(cx, |input, cx| input.focus(window, cx));
+                                    this.timeline_selection = None;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id(("block-filter-case", index))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .h(px(BLOCK_FILTER_CONTROL_HEIGHT))
+                                .min_w(px(22.0))
+                                .rounded_md()
+                                .cursor_pointer()
+                                .text_size(px(8.0))
+                                .text_color(if filter_case_sensitive {
+                                    Palette::accent()
+                                } else {
+                                    Palette::muted()
+                                })
+                                .when(filter_case_sensitive, |this| this.bg(Palette::surface()))
+                                .hover(|this| this.bg(Palette::surface()))
+                                .child("Aa")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    if !this.block_filter_case_sensitive.remove(&id) {
+                                        this.block_filter_case_sensitive.insert(id);
+                                    }
+                                    this.block_search
+                                        .update(cx, |input, cx| input.focus(window, cx));
+                                    this.timeline_selection = None;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id(("block-filter-clear", index))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(BLOCK_FILTER_CONTROL_HEIGHT))
+                                .rounded_md()
+                                .cursor_pointer()
+                                .text_size(px(10.0))
+                                .text_color(Palette::muted())
+                                .hover(|this| this.bg(Palette::surface()))
+                                .child("×")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.block_search_queries.remove(&id);
+                                    this.block_filter_case_sensitive.remove(&id);
+                                    this.block_filter_regex.remove(&id);
+                                    this.block_search.update(cx, |input, cx| {
+                                        set_input_value(input, "", window, cx);
+                                        input.focus(window, cx);
+                                    });
+                                    this.timeline_selection = None;
+                                    cx.notify();
+                                })),
+                        ),
                 )
             })
             .when(!collapsed && selectable && transcript_block.is_some(), |this| {
@@ -9467,7 +10281,13 @@ impl PaneView {
                         .skip(transcript_block.command_line_count + visible_start)
                         .enumerate()
                     {
-                        visible_lines.push((line, block.output.get(visible_start + output_index)));
+                        if !filter_applied || filter_matcher.matches(&line.text)
+                        {
+                            visible_lines.push((
+                                line,
+                                block.output.get(visible_start + output_index),
+                            ));
+                        }
                     }
                 }
                 this.child(
@@ -9548,13 +10368,17 @@ impl PaneView {
                             block.output[visible_start..]
                                 .iter()
                                 .enumerate()
+                                .filter(|(_, line)| {
+                                    !filter_applied || filter_matcher.matches(&line.plain_text())
+                                })
                                 .map(|(line_index, line)| {
                                     self.render_interactive_output_line(
                                         ("output-line", index * 100_000 + line_index),
                                         block,
                                         visible_start + line_index,
                                         line,
-                                        (!search_query.is_empty()).then_some(search_query.as_str()),
+                                        (!search_query.is_empty() && !filter_regex)
+                                            .then_some(search_query.as_str()),
                                         font_family.clone(),
                                         semantic_enrichment,
                                         cx,
@@ -9587,13 +10411,17 @@ impl PaneView {
                             block.output[visible_start..]
                                 .iter()
                                 .enumerate()
+                                .filter(|(_, line)| {
+                                    !filter_applied || filter_matcher.matches(&line.plain_text())
+                                })
                                 .map(|(line_index, line)| {
                                     self.render_interactive_output_line(
                                         ("output-line", index * 100_000 + line_index),
                                         block,
                                         visible_start + line_index,
                                         line,
-                                        (!search_query.is_empty()).then_some(search_query.as_str()),
+                                        (!search_query.is_empty() && !filter_regex)
+                                            .then_some(search_query.as_str()),
                                         font_family.clone(),
                                         semantic_enrichment,
                                         cx,
@@ -9656,14 +10484,6 @@ impl PaneView {
             .unwrap_or_default();
         let collapsed = self.collapsed.contains(&id);
         let selectable = !block.is_running() && !self.styled_blocks.contains(&id);
-        let visible_start = block
-            .output
-            .len()
-            .saturating_sub(self.effective_materialized_line_limit(&block));
-        let block_for_copy = block.clone();
-        let block_for_command_copy = block.clone();
-        let block_for_output_copy = block.clone();
-        let block_for_visible_copy = block.clone();
         let command_for_rerun = block.command.clone();
         let viewport = window.viewport_size();
         let menu_width = px(220.0);
@@ -9675,13 +10495,9 @@ impl PaneView {
         // long menu from extending below a small display.
         let pane_width = pixels_max(menu_width + px(16.0), viewport.width);
         let pane_height = pixels_max(margin, viewport.height - top_bar_height);
-        let has_timeline_selection = self.timeline_selection_range().is_some();
         let output_target = menu.output_target.clone();
         let target_item_count = if output_target.is_some() { 2 } else { 0 };
-        let item_count = 8usize
-            + if visible_start > 0 { 1 } else { 0 }
-            + usize::from(has_timeline_selection)
-            + target_item_count;
+        let item_count = 7usize + target_item_count;
         let estimated_menu_height = px(item_count as f32 * 34.0 + 8.0);
         let available_menu_height = pixels_max(px(120.0), pane_height - px(16.0));
         let menu_height = pixels_min(estimated_menu_height, available_menu_height);
@@ -9721,6 +10537,9 @@ impl PaneView {
             .shadow_lg()
             .p_1()
             .occlude()
+            .on_scroll_wheel(cx.listener(|_, _, _, cx| {
+                cx.stop_propagation();
+            }))
             .when_some(output_target, |this, target_menu| {
                 let open_target = target_menu.clone();
                 let copy_text = target_menu.candidate.raw.clone();
@@ -9747,17 +10566,6 @@ impl PaneView {
                     }),
                 ))
             })
-            .when(has_timeline_selection, |this| {
-                this.child(block_menu_action(
-                    ("copy-selected-blocks", index),
-                    "Copy selected text",
-                    cx.listener(|this, _, _, cx| {
-                        this.copy_timeline_selection(cx);
-                        this.open_block_menu = None;
-                        cx.notify();
-                    }),
-                ))
-            })
             .child(block_menu_action(
                 ("collapse", index),
                 if collapsed {
@@ -9774,43 +10582,23 @@ impl PaneView {
                 }),
             ))
             .child(block_menu_action(
-                ("copy-command-output", index),
-                "Copy command and output",
+                ("copy", index),
+                "Copy",
                 cx.listener(move |this, _, _, cx| {
-                    this.copy_block(&block_for_copy, true, cx);
+                    this.copy_block_actions(id, false, cx);
                     this.open_block_menu = None;
                     cx.notify();
                 }),
             ))
             .child(block_menu_action(
-                ("copy-command", index),
-                "Copy command",
+                ("copy-commands", index),
+                "Copy commands",
                 cx.listener(move |this, _, _, cx| {
-                    this.copy_command(&block_for_command_copy, cx);
+                    this.copy_block_actions(id, true, cx);
                     this.open_block_menu = None;
                     cx.notify();
                 }),
             ))
-            .child(block_menu_action(
-                ("copy-output", index),
-                "Copy full output",
-                cx.listener(move |this, _, _, cx| {
-                    this.copy_block(&block_for_output_copy, false, cx);
-                    this.open_block_menu = None;
-                    cx.notify();
-                }),
-            ))
-            .when(visible_start > 0, |this| {
-                this.child(block_menu_action(
-                    ("copy-visible-output", index),
-                    "Copy visible output",
-                    cx.listener(move |this, _, _, cx| {
-                        this.copy_visible_output(&block_for_visible_copy, visible_start, cx);
-                        this.open_block_menu = None;
-                        cx.notify();
-                    }),
-                ))
-            })
             .when(!block.is_running(), |this| {
                 this.child(block_menu_action(
                     ("select-text", index),
@@ -9832,9 +10620,10 @@ impl PaneView {
             })
             .child(block_menu_action(
                 ("search", index),
-                "Search in block",
+                "Filter block output",
                 cx.listener(move |this, _, window, cx| {
                     this.active_search_block = Some(id);
+                    this.composer_focused = false;
                     let query = this
                         .block_search_queries
                         .get(&id)
@@ -9876,6 +10665,13 @@ impl PaneView {
                 "Remove from timeline",
                 cx.listener(move |this, _, _, cx| {
                     this.hidden_blocks.insert(id);
+                    this.selected_blocks.remove(&id);
+                    if this.block_selection_anchor == Some(id) {
+                        this.block_selection_anchor = None;
+                    }
+                    if this.focused_block == Some(id) {
+                        this.focused_block = None;
+                    }
                     if let Some(session) = &this.session {
                         let _ = session.remove_block(id);
                     }
@@ -9924,6 +10720,7 @@ impl PaneView {
             .blocks
             .iter()
             .rev()
+            .filter(|block| !block.flags.private_submission)
             .map(|block| history_draft_command(&block.command))
             .chain(self.external_prompt_history.iter().cloned())
             .chain(
@@ -10076,13 +10873,11 @@ impl PaneView {
         }
     }
 
-    fn capture_input_copy(&mut self, _: &InputCopy, _: &mut Window, cx: &mut Context<Self>) {
-        if self.composer_focused {
-            // Let the focused InputState copy its own selection. A stale transcript
-            // selection must never steal Cmd/Ctrl+C from the composer.
-            return;
-        }
-        if self.timeline_selection.is_some() && self.copy_timeline_selection(cx) {
+    fn capture_input_copy(&mut self, _: &InputCopy, window: &mut Window, cx: &mut Context<Self>) {
+        // The composer intentionally retains keyboard focus after timeline clicks, so copy
+        // ownership cannot be inferred from focus alone. Resolve the explicit state-machine
+        // instead and stop propagation only when Nexus actually copied something.
+        if self.copy_preferred_content(window, cx) {
             cx.stop_propagation();
         }
     }
@@ -10090,7 +10885,7 @@ impl PaneView {
     fn handle_timeline_key_down(
         &mut self,
         event: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.composer_focused
@@ -10115,9 +10910,10 @@ impl PaneView {
             && !modifiers.alt
             && ((modifiers.platform && !modifiers.control && !modifiers.shift)
                 || (modifiers.control && !modifiers.platform));
-        if copy_shortcut && self.timeline_selection.is_some() {
+        if copy_shortcut && (self.timeline_selection.is_some() || !self.selected_blocks.is_empty())
+        {
             cx.stop_propagation();
-            self.copy_timeline_selection(cx);
+            self.copy_preferred_content(window, cx);
         }
     }
 
@@ -10132,11 +10928,23 @@ impl PaneView {
         }
         let modifiers = event.keystroke.modifiers;
         if modifiers.platform {
-            // Platform shortcuts remain application-owned. Cmd+V is routed through the
-            // scoped PasteForegroundInput action to avoid dispatching clipboard content twice.
+            // Platform shortcuts remain application-owned. Cmd+C still copies an explicit
+            // Nexus text/block selection while a foreground process owns stdin; it never sends
+            // SIGINT. Cmd+V remains routed through the scoped PasteForegroundInput action.
+            if is_c_key(event.keystroke.key.as_str())
+                && !modifiers.control
+                && !modifiers.alt
+                && self.copy_preferred_content(window, cx)
+            {
+                cx.stop_propagation();
+            }
             return;
         }
         if modifiers.control && is_c_key(event.keystroke.key.as_str()) {
+            // Warp-compatible PC behavior: Ctrl+C keeps its terminal interrupt semantics, but
+            // if the user has an explicit Nexus selection we also place that selection on the
+            // clipboard before interrupting the foreground command.
+            self.copy_preferred_content(window, cx);
             cx.stop_propagation();
             self.interrupt_running_command(&InterruptRunningCommand, window, cx);
             return;
@@ -10508,19 +11316,16 @@ impl PaneView {
                             .child(startup_label),
                     )
                 })
-                .child(action_button(
+                .child(private_action_button(
                     "history-incognito",
-                    if self.history_incognito {
-                        "Private on"
-                    } else {
-                        "Private"
-                    },
+                    self.history_incognito,
                     cx.listener(|this, _, _, cx| {
                         this.history_incognito = !this.history_incognito;
+                        this.reset_prompt_history_navigation();
                         this.status_message = Some(if this.history_incognito {
-                            "Private mode enabled; typed commands are excluded from Nexus and shell history.".to_owned()
+                            "Private mode enabled; commands remain visible in this tab but are excluded from Nexus and shell history.".to_owned()
                         } else {
-                            "Incognito history disabled for this tab.".to_owned()
+                            "Private mode disabled for this tab.".to_owned()
                         });
                         cx.notify();
                     }),
@@ -10617,15 +11422,7 @@ impl PaneView {
                         }
                     }))
                     .overflow_hidden()
-                    .rounded_lg()
-                    .bg(if self.history_incognito {
-                        Palette::private_surface()
-                    } else {
-                        Palette::surface_muted()
-                    })
-                    .border_1()
-                    .border_color(Palette::border())
-                    .px_2()
+                    .px_0()
                     .child(
                         div()
                             .flex()
@@ -10633,7 +11430,7 @@ impl PaneView {
                             .justify_center()
                             .min_h(px(metrics.editor_height - 2.0))
                             .h_auto()
-                            .w(px(28.0))
+                            .w(px(COMPOSER_PROMPT_COLUMN_WIDTH))
                             .flex_shrink_0()
                             .text_color(Palette::accent())
                             .font_family(font_family.clone())
@@ -10728,18 +11525,14 @@ impl PaneView {
                     .relative()
                     .h(px(metrics.editor_height))
                     .overflow_hidden()
-                    .rounded_lg()
-                    .bg(Palette::surface_muted())
-                    .border_1()
-                    .border_color(Palette::border())
-                    .px_2()
+                    .px_0()
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_center()
                             .min_h(px(metrics.editor_height - 2.0))
-                            .w(px(28.0))
+                            .w(px(COMPOSER_PROMPT_COLUMN_WIDTH))
                             .flex_shrink_0()
                             .font_family(font_family.clone())
                             .text_color(Palette::faint())
@@ -11605,6 +12398,11 @@ impl PaneView {
         };
         div()
             .id("mini-app-panel")
+            // Scrollable children own wheel movement while the panel is open. Stop the
+            // bubbled event here so it cannot also move the terminal block timeline.
+            .on_scroll_wheel(cx.listener(|_, _, _, cx| {
+                cx.stop_propagation();
+            }))
             .absolute()
             .left(px(16.0))
             .right(px(16.0))
@@ -11744,6 +12542,18 @@ impl PaneView {
             .on_action(cx.listener(Self::delete_history_entry))
             .on_action(cx.listener(Self::toggle_cwd_filter))
             .on_action(cx.listener(Self::toggle_repository_filter))
+            .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
+                let delta = event.delta.pixel_delta(px(24.0));
+                let changed = this.overlay.as_mut().is_some_and(|overlay| {
+                    move_picker_selection_by_wheel(&mut overlay.picker, delta.y)
+                });
+                // Picker wheel input is modal. Never let the same wheel gesture reach the
+                // ListState/legacy scroll container behind the popup.
+                cx.stop_propagation();
+                if changed {
+                    cx.notify();
+                }
+            }))
             .rounded_lg()
             .border_1()
             .border_color(Palette::border())
@@ -12015,6 +12825,9 @@ impl PaneView {
             .absolute()
             .inset_0()
             .occlude()
+            .on_scroll_wheel(cx.listener(|_, _, _, cx| {
+                cx.stop_propagation();
+            }))
             .key_context("NexusWorkspaceSearchReview")
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if is_escape_key(&event.keystroke.key) {
@@ -12584,6 +13397,9 @@ impl PaneView {
             .absolute()
             .inset_0()
             .occlude()
+            .on_scroll_wheel(cx.listener(|_, _, _, cx| {
+                cx.stop_propagation();
+            }))
             .key_context("NexusGitReview")
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 if event.keystroke.key.eq_ignore_ascii_case("escape") {
@@ -13001,19 +13817,21 @@ fn render_timeline_virtual_item(
                 .map(|path| path.display().to_string())
                 .unwrap_or_else(|| "not available".to_owned());
             div()
-                .mx_3()
+                .w_full()
                 .mt_3()
-                .rounded_lg()
-                .border_1()
-                .border_color(Palette::border())
-                .bg(Palette::surface_muted())
-                .px_3()
-                .py_2()
+                .px_6()
+                .py_1()
+                .flex()
+                .flex_col()
+                .items_center()
                 .child(
                     div()
                         .text_size(px(10.5))
                         .text_color(Palette::foreground())
-                        .child(format!("Reopened {} as a new session", restored.title)),
+                        .child(format!(
+                            "Reopened {} as a new session",
+                            restored.title
+                        )),
                 )
                 .child(
                     div()
@@ -13105,10 +13923,29 @@ fn render_timeline_virtual_block_header(
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| "~".to_owned());
     let search_open = state.active_search_block == Some(id);
-    let pane_for_focus = state.pane.clone();
+    let filter_query = state
+        .search_queries
+        .get(&id)
+        .map(|query| query.trim())
+        .unwrap_or_default();
+    let filter_requested = !filter_query.is_empty();
+    let filter_case_sensitive = state.filter_case_sensitive.contains(&id);
+    let filter_regex = state.filter_regex.contains(&id);
+    let filter_matcher = BlockFilterMatcher::new(filter_query, filter_case_sensitive, filter_regex);
+    let filter_valid = filter_matcher.is_valid();
+    let filter_applied = filter_requested && filter_valid;
+    let filter_regex_invalid = filter_requested && filter_regex && !filter_valid;
+    let filter_match_count = if filter_applied {
+        block.output.len()
+    } else {
+        block.filter_source_lines
+    };
+    let filter_source_count = block.filter_source_lines;
+    let pane_for_filter = state.pane.clone();
     let pane_for_syntax = state.show_syntax_selector.then(|| state.pane.clone());
     let pane_for_menu = state.pane.clone();
-    let pane_for_mouse = state.pane.clone();
+    let pane_for_left_mouse = state.pane.clone();
+    let pane_for_right_mouse = state.pane.clone();
 
     let command_lines = if let Some(transcript) = state.transcript.as_ref()
         && let Some(transcript_block) = transcript.block(id)
@@ -13168,32 +14005,48 @@ fn render_timeline_virtual_block_header(
         .min_w_0()
         .px_2()
         .bg(surface_color)
-        .capture_any_mouse_down(window.listener_for(
-            &pane_for_mouse,
-            move |this, event: &MouseDownEvent, _, cx| match event.button {
-                MouseButton::Left => {
-                    if event.modifiers.platform {
-                        return;
-                    }
-                    if let Some(offset) = this.timeline_text_offset_at_position(event.position) {
-                        this.begin_timeline_selection(offset);
+        // Bubble ordinary header clicks instead of capturing them. Child controls (filter,
+        // syntax, three-dot menu) can therefore consume their own mouse-down before the header
+        // starts block/text selection, while clicks on metadata or command text still reach the
+        // whole block surface.
+        .on_mouse_down(
+            MouseButton::Left,
+            window.listener_for(
+                &pane_for_left_mouse,
+                move |this, event: &MouseDownEvent, _, cx| {
+                    if event.modifiers.platform || event.modifiers.shift {
+                        cx.stop_propagation();
+                        this.select_block_with_modifiers(
+                            id,
+                            event.modifiers.platform,
+                            event.modifiers.shift,
+                        );
                         this.open_block_menu = None;
                         cx.notify();
+                        return;
                     }
-                }
-                MouseButton::Right => {
+                    this.begin_timeline_pointer_interaction(id, event.position);
+                    this.open_block_menu = None;
+                    cx.notify();
+                },
+            ),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            window.listener_for(
+                &pane_for_right_mouse,
+                move |this, event: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
-                    this.focused_block = Some(id);
+                    this.prepare_block_context_selection(id);
                     this.open_block_menu = Some(BlockMenuState {
                         block_id: id,
                         anchor: event.position,
                         output_target: None,
                     });
                     cx.notify();
-                }
-                _ => {}
-            },
-        ))
+                },
+            ),
+        )
         .child(
             div()
                 .flex()
@@ -13212,11 +14065,6 @@ fn render_timeline_virtual_block_header(
                         .flex_1()
                         .min_w_0()
                         .cursor_pointer()
-                        .on_click(window.listener_for(&pane_for_focus, move |this, _, _, cx| {
-                            this.focused_block = Some(id);
-                            this.open_block_menu = None;
-                            cx.notify();
-                        }))
                         .child(
                             div()
                                 .overflow_hidden()
@@ -13234,6 +14082,66 @@ fn render_timeline_virtual_block_header(
                         .flex_shrink_0()
                         .gap_2()
                         .child(div().size(px(6.0)).rounded_full().bg(status_color))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("virtual-block-filter-{id}")))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(28.0))
+                                .rounded_md()
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    window.listener_for(&state.pane, |_, _, _, cx| {
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .when(filter_applied, |this| this.bg(Palette::accent()))
+                                .when(!filter_applied && search_open, |this| {
+                                    this.bg(Palette::surface_raised())
+                                })
+                                .hover(|this| {
+                                    this.bg(if filter_applied {
+                                        Palette::accent()
+                                    } else {
+                                        Palette::surface_raised()
+                                    })
+                                })
+                                .child(funnel_icon(if filter_applied {
+                                    Palette::background()
+                                } else if filter_regex_invalid {
+                                    Palette::warning()
+                                } else {
+                                    Palette::muted()
+                                }))
+                                .on_click(window.listener_for(
+                                    &pane_for_filter,
+                                    move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        if this.active_search_block == Some(id) {
+                                            this.active_search_block = None;
+                                            this.restore_prompt_focus_after_timeline_interaction(
+                                                window, cx,
+                                            );
+                                        } else {
+                                            this.active_search_block = Some(id);
+                                            this.composer_focused = false;
+                                            let query = this
+                                                .block_search_queries
+                                                .get(&id)
+                                                .cloned()
+                                                .unwrap_or_default();
+                                            this.block_search.update(cx, |input, cx| {
+                                                set_input_value(input, &query, window, cx);
+                                                input.focus(window, cx);
+                                            });
+                                            this.open_block_menu = None;
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
+                        )
                         .when_some(pane_for_syntax, |this, pane_for_syntax| {
                             this.child(
                                 div()
@@ -13254,6 +14162,12 @@ fn render_timeline_virtual_block_header(
                                     })
                                     .hover(|this| this.bg(Palette::surface_raised()))
                                     .child(syntax_mode.label())
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        window.listener_for(&state.pane, |_, _, _, cx| {
+                                            cx.stop_propagation();
+                                        }),
+                                    )
                                     .on_click(window.listener_for(
                                         &pane_for_syntax,
                                         move |this, _, _, cx| {
@@ -13289,10 +14203,16 @@ fn render_timeline_virtual_block_header(
                                         .text_color(Palette::foreground())
                                 })
                                 .child("⋮")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    window.listener_for(&state.pane, |_, _, _, cx| {
+                                        cx.stop_propagation();
+                                    }),
+                                )
                                 .on_click(window.listener_for(
                                     &pane_for_menu,
                                     move |this, _, window, cx| {
-                                        this.focused_block = Some(id);
+                                        this.prepare_block_context_selection(id);
                                         let menu = BlockMenuState {
                                             block_id: id,
                                             anchor: window.mouse_position(),
@@ -13338,17 +14258,164 @@ fn render_timeline_virtual_block_header(
             )
         })
         .when(search_open, |this| {
+            let pane_for_regex = state.pane.clone();
+            let pane_for_case = state.pane.clone();
+            let pane_for_clear = state.pane.clone();
             this.child(
                 div()
-                    .mx_3()
-                    .mb_2()
+                    .id(SharedString::from(format!(
+                        "virtual-block-filter-popover-{id}"
+                    )))
+                    .absolute()
+                    .right(px(40.0))
+                    .top(px(32.0))
+                    .w(px(BLOCK_FILTER_POPOVER_WIDTH))
+                    .max_w(px(BLOCK_FILTER_POPOVER_WIDTH))
+                    .flex()
+                    .items_center()
+                    .gap_1()
                     .rounded_md()
                     .border_1()
                     .border_color(Palette::border())
-                    .bg(Palette::surface_muted())
-                    .px_2()
-                    .py_1()
-                    .child(Input::new(&state.block_search).appearance(false)),
+                    .bg(Palette::surface_raised())
+                    .shadow_lg()
+                    .px(px(3.0))
+                    .py(px(1.0))
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        window.listener_for(&state.pane, |_, _, _, cx| {
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_scroll_wheel(window.listener_for(&state.pane, |_, _, _, cx| {
+                        cx.stop_propagation();
+                    }))
+                    .child(
+                        div().flex().items_center().flex_1().min_w_0().px_2().child(
+                            Input::new(&state.block_search)
+                                .appearance(false)
+                                .h(px(BLOCK_FILTER_CONTROL_HEIGHT))
+                                .text_size(px(BLOCK_FILTER_TEXT_SIZE)),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px_1()
+                            .text_size(px(8.0))
+                            .text_color(if filter_regex_invalid {
+                                Palette::warning()
+                            } else {
+                                Palette::faint()
+                            })
+                            .child(if filter_regex_invalid {
+                                "regex!".to_owned()
+                            } else {
+                                format!("{filter_match_count}/{filter_source_count}")
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "virtual-block-filter-regex-{id}"
+                            )))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .h(px(BLOCK_FILTER_CONTROL_HEIGHT))
+                            .min_w(px(22.0))
+                            .rounded_md()
+                            .cursor_pointer()
+                            .text_size(px(8.0))
+                            .text_color(if filter_regex {
+                                Palette::accent()
+                            } else {
+                                Palette::muted()
+                            })
+                            .when(filter_regex, |this| this.bg(Palette::surface()))
+                            .hover(|this| this.bg(Palette::surface()))
+                            .child(".*")
+                            .on_click(window.listener_for(
+                                &pane_for_regex,
+                                move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    if !this.block_filter_regex.remove(&id) {
+                                        this.block_filter_regex.insert(id);
+                                    }
+                                    this.block_search
+                                        .update(cx, |input, cx| input.focus(window, cx));
+                                    this.timeline_selection = None;
+                                    cx.notify();
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "virtual-block-filter-case-{id}"
+                            )))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .h(px(BLOCK_FILTER_CONTROL_HEIGHT))
+                            .min_w(px(22.0))
+                            .rounded_md()
+                            .cursor_pointer()
+                            .text_size(px(8.0))
+                            .text_color(if filter_case_sensitive {
+                                Palette::accent()
+                            } else {
+                                Palette::muted()
+                            })
+                            .when(filter_case_sensitive, |this| this.bg(Palette::surface()))
+                            .hover(|this| this.bg(Palette::surface()))
+                            .child("Aa")
+                            .on_click(window.listener_for(
+                                &pane_for_case,
+                                move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    if !this.block_filter_case_sensitive.remove(&id) {
+                                        this.block_filter_case_sensitive.insert(id);
+                                    }
+                                    this.block_search
+                                        .update(cx, |input, cx| input.focus(window, cx));
+                                    this.timeline_selection = None;
+                                    cx.notify();
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "virtual-block-filter-clear-{id}"
+                            )))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(BLOCK_FILTER_CONTROL_HEIGHT))
+                            .rounded_md()
+                            .cursor_pointer()
+                            .text_size(px(10.0))
+                            .text_color(Palette::muted())
+                            .hover(|this| this.bg(Palette::surface()))
+                            .child("×")
+                            .on_click(window.listener_for(
+                                &pane_for_clear,
+                                move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.block_search_queries.remove(&id);
+                                    this.block_filter_case_sensitive.remove(&id);
+                                    this.block_filter_regex.remove(&id);
+                                    this.block_search.update(cx, |input, cx| {
+                                        set_input_value(input, "", window, cx);
+                                        input.focus(window, cx);
+                                    });
+                                    this.timeline_selection = None;
+                                    cx.notify();
+                                },
+                            )),
+                    ),
             )
         })
         .into_any_element()
@@ -13452,18 +14519,30 @@ fn render_timeline_virtual_output_chunk(
             &pane_for_mouse,
             move |this, event: &MouseDownEvent, _, cx| match event.button {
                 MouseButton::Left => {
-                    if event.modifiers.platform {
+                    if event.modifiers.platform
+                        && !event.modifiers.shift
+                        && this.hovered_output_target.is_some()
+                    {
                         return;
                     }
-                    if let Some(offset) = this.timeline_text_offset_at_position(event.position) {
-                        this.begin_timeline_selection(offset);
+                    if event.modifiers.platform || event.modifiers.shift {
+                        cx.stop_propagation();
+                        this.select_block_with_modifiers(
+                            block_id,
+                            event.modifiers.platform,
+                            event.modifiers.shift,
+                        );
                         this.open_block_menu = None;
                         cx.notify();
+                        return;
                     }
+                    this.begin_timeline_pointer_interaction(block_id, event.position);
+                    this.open_block_menu = None;
+                    cx.notify();
                 }
                 MouseButton::Right => {
                     cx.stop_propagation();
-                    this.focused_block = Some(block_id);
+                    this.prepare_block_context_selection(block_id);
                     this.open_block_menu = Some(BlockMenuState {
                         block_id,
                         anchor: event.position,
@@ -13563,6 +14642,9 @@ fn render_timeline_virtual_display_line(
                         .text_color(foreground)
                         .when(run.style.bold, |this| this.font_weight(FontWeight::BOLD))
                         .when(run.style.faint, |this| this.opacity(0.68))
+                        .when(run.style.underline, |this| {
+                            this.border_b_1().border_color(foreground)
+                        })
                         .when_some(background, |this, background| this.bg(background))
                         .child(run.text)
                 }))
@@ -13596,8 +14678,12 @@ fn render_timeline_virtual_output_line(
     let search_query = state
         .search_queries
         .get(&block_id)
-        .map(String::as_str)
+        .map(|query| query.trim())
         .filter(|query| !query.is_empty());
+    let filter_case_sensitive = state.filter_case_sensitive.contains(&block_id);
+    let filter_regex = state.filter_regex.contains(&block_id);
+    let filter_matcher = search_query
+        .map(|query| BlockFilterMatcher::new(query, filter_case_sensitive, filter_regex));
     let semantic_enrichment =
         !record.flags.output_truncated_before && block.output_total_lines <= 64;
     let output_id = SharedString::from(format!("virtual-output-{}-{absolute_line}", block_id));
@@ -13624,12 +14710,9 @@ fn render_timeline_virtual_output_line(
                 styled: None,
             }
         });
-    let matched = search_query.is_some_and(|query| {
-        transcript_line
-            .text
-            .to_lowercase()
-            .contains(&query.to_lowercase())
-    });
+    let matched = filter_matcher
+        .as_ref()
+        .is_some_and(|matcher| matcher.is_valid() && matcher.matches(&transcript_line.text));
     render_timeline_virtual_transcript_line(
         record,
         &transcript_line,
@@ -14260,12 +15343,12 @@ fn render_timeline_virtual_block_footer(
     let retained_end = block.output_start_line.saturating_add(block.output.len());
     let retained_after = block.output_total_lines.saturating_sub(retained_end);
     let notices = [
-        (retained_before > 0).then(|| {
+        (block.filter_query.is_none() && retained_before > 0).then(|| {
             format!("{retained_before} older lines were dropped by the transcript retention limit")
         }),
-        (retained_after > 0)
+        (block.filter_query.is_none() && retained_after > 0)
             .then(|| format!("{retained_after} retained output lines are not materialized")),
-        (block.live_gap_before > 0).then(|| {
+        (block.filter_query.is_none() && block.live_gap_before > 0).then(|| {
             format!(
                 "Live rendering attached after {} earlier lines; retained output remains bounded",
                 block.live_gap_before
@@ -14288,15 +15371,47 @@ fn render_timeline_virtual_block_footer(
         record.is_running() && state.warp_running && state.active_block == Some(id);
 
     if notices.is_empty() {
+        let pane_for_mouse = state.pane.clone();
         return div()
             .id(SharedString::from(format!("virtual-block-footer-{id}")))
             .w_full()
             .min_h(px(if warp_running_block {
-                WARP_RUNNING_BLOCK_MIN_HEIGHT * 0.25
+                WARP_RUNNING_FOOTER_RESERVE
             } else {
                 10.0
             }))
             .bg(virtual_block_surface_color(record, state))
+            .capture_any_mouse_down(window.listener_for(
+                &pane_for_mouse,
+                move |this, event: &MouseDownEvent, _, cx| match event.button {
+                    MouseButton::Left => {
+                        if event.modifiers.platform || event.modifiers.shift {
+                            cx.stop_propagation();
+                            this.select_block_with_modifiers(
+                                id,
+                                event.modifiers.platform,
+                                event.modifiers.shift,
+                            );
+                            this.open_block_menu = None;
+                            cx.notify();
+                            return;
+                        }
+                        this.begin_timeline_pointer_interaction(id, event.position);
+                        cx.notify();
+                    }
+                    MouseButton::Right => {
+                        cx.stop_propagation();
+                        this.prepare_block_context_selection(id);
+                        this.open_block_menu = Some(BlockMenuState {
+                            block_id: id,
+                            anchor: event.position,
+                            output_target: None,
+                        });
+                        cx.notify();
+                    }
+                    _ => {}
+                },
+            ))
             .into_any_element();
     }
 
@@ -14311,17 +15426,23 @@ fn render_timeline_virtual_block_footer(
             &pane_for_mouse,
             move |this, event: &MouseDownEvent, _, cx| match event.button {
                 MouseButton::Left => {
-                    if event.modifiers.platform {
+                    if event.modifiers.platform || event.modifiers.shift {
+                        cx.stop_propagation();
+                        this.select_block_with_modifiers(
+                            id,
+                            event.modifiers.platform,
+                            event.modifiers.shift,
+                        );
+                        this.open_block_menu = None;
+                        cx.notify();
                         return;
                     }
-                    if let Some(offset) = this.timeline_text_offset_at_position(event.position) {
-                        this.begin_timeline_selection(offset);
-                        cx.notify();
-                    }
+                    this.begin_timeline_pointer_interaction(id, event.position);
+                    cx.notify();
                 }
                 MouseButton::Right => {
                     cx.stop_propagation();
-                    this.focused_block = Some(id);
+                    this.prepare_block_context_selection(id);
                     this.open_block_menu = Some(BlockMenuState {
                         block_id: id,
                         anchor: event.position,
@@ -14546,6 +15667,9 @@ fn render_timeline_virtual_transcript_row(
                         .text_color(if hovered { Palette::accent() } else { color })
                         .when(segment_bold, |this| this.font_weight(FontWeight::BOLD))
                         .when(style.faint, |this| this.opacity(0.68))
+                        .when(style.underline, |this| {
+                            this.border_b_1().border_color(color)
+                        })
                         .when_some(background, |this, background| this.bg(background))
                         .when(hovered, |this| {
                             this.cursor_pointer()
@@ -14592,7 +15716,7 @@ fn render_timeline_virtual_transcript_row(
                                 &pane_for_menu,
                                 move |this, event: &MouseDownEvent, _, cx| {
                                     cx.stop_propagation();
-                                    this.focused_block = Some(block_id);
+                                    this.prepare_block_context_selection(block_id);
                                     this.open_block_menu = Some(BlockMenuState {
                                         block_id,
                                         anchor: event.position,
@@ -14622,6 +15746,9 @@ fn render_timeline_virtual_transcript_row(
                         .text_color(color)
                         .when(segment_bold, |this| this.font_weight(FontWeight::BOLD))
                         .when(style.faint, |this| this.opacity(0.68))
+                        .when(style.underline, |this| {
+                            this.border_b_1().border_color(color)
+                        })
                         .when_some(background, |this, background| this.bg(background))
                         .child(text)
                         .on_mouse_move(window.listener_for(&pane_for_clear, |this, _, _, cx| {
@@ -14670,10 +15797,8 @@ fn virtual_block_surface_color(
     block: &BlockRecord,
     state: &TimelineVirtualRenderState,
 ) -> gpui::Rgba {
-    if state.focused_block == Some(block.id) {
+    if state.selected_block_ids.contains(&block.id) || state.focused_block == Some(block.id) {
         Palette::block_tint()
-    } else if state.selected_block_ids.contains(&block.id) {
-        Palette::accent_soft()
     } else if block_exit_failed(block.status, block.exit_code) {
         Palette::danger_soft()
     } else {
@@ -15646,6 +16771,36 @@ fn rgba_opacity_local(mut color: gpui::Rgba, opacity: f32) -> gpui::Rgba {
 
 fn uniform_list_max_offset(handle: &UniformListScrollHandle) -> gpui::Size<Pixels> {
     handle.0.borrow().base_handle.max_offset()
+}
+
+fn move_picker_selection_by_wheel<T: PickerItem>(
+    picker: &mut PickerState<T>,
+    delta_y: Pixels,
+) -> bool {
+    if delta_y == px(0.0) || picker.ranked.is_empty() {
+        return false;
+    }
+
+    let current = picker.selected_index().unwrap_or(0);
+    let visual_down = delta_y < px(0.0);
+    // History is painted newest-at-bottom while every other picker follows ranked order.
+    // Wheel navigation is clamped rather than cyclic so a trackpad resting at an edge does
+    // not unexpectedly jump from newest to oldest (or first to last).
+    let storage_forward = if picker.kind == OverlayKind::History {
+        !visual_down
+    } else {
+        visual_down
+    };
+    let next = if storage_forward {
+        current.saturating_add(1).min(picker.ranked.len() - 1)
+    } else {
+        current.saturating_sub(1)
+    };
+    if next == current {
+        return false;
+    }
+    picker.selected_id = Some(picker.ranked[next].item.stable_id());
+    true
 }
 
 fn clamp_pixels(value: Pixels, minimum: Pixels, maximum: Pixels) -> Pixels {
@@ -16805,7 +17960,7 @@ impl PaneView {
                                 MouseButton::Right,
                                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                                     cx.stop_propagation();
-                                    this.focused_block = Some(target_block_id);
+                                    this.prepare_block_context_selection(target_block_id);
                                     this.open_block_menu = Some(BlockMenuState {
                                         block_id: target_block_id,
                                         anchor: event.position,
@@ -17475,6 +18630,63 @@ fn action_button(
         .on_click(listener)
 }
 
+fn funnel_icon(color: gpui::Rgba) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .w(px(14.0))
+        .h(px(14.0))
+        .child(div().w(px(12.0)).h(px(2.0)).rounded_sm().bg(color))
+        .child(
+            div()
+                .mt(px(1.0))
+                .w(px(8.0))
+                .h(px(2.0))
+                .rounded_sm()
+                .bg(color),
+        )
+        .child(
+            div()
+                .mt(px(1.0))
+                .w(px(4.0))
+                .h(px(5.0))
+                .rounded_sm()
+                .bg(color),
+        )
+}
+
+fn private_action_button(
+    id: impl Into<gpui::ElementId>,
+    active: bool,
+    listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .cursor_pointer()
+        .rounded_md()
+        .px_2()
+        .py_1()
+        .text_size(px(10.0))
+        .text_color(if active {
+            Palette::foreground()
+        } else {
+            Palette::muted()
+        })
+        .when(active, |this| this.bg(Palette::private_surface()))
+        .hover(|this| {
+            this.bg(if active {
+                Palette::private_surface()
+            } else {
+                Palette::surface_raised()
+            })
+            .text_color(Palette::foreground())
+        })
+        .child(if active { "Private on" } else { "Private" })
+        .on_click(listener)
+}
+
 fn block_menu_action(
     id: impl Into<gpui::ElementId>,
     label: &'static str,
@@ -17694,10 +18906,91 @@ fn command_display_name(command: &str) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+#[derive(Debug)]
+enum BlockFilterMatcher {
+    MatchAll,
+    LiteralSensitive(String),
+    LiteralInsensitive(String),
+    Regex(Regex),
+    InvalidRegex,
+}
+
+impl BlockFilterMatcher {
+    fn new(query: &str, case_sensitive: bool, regex_enabled: bool) -> Self {
+        if query.is_empty() {
+            return Self::MatchAll;
+        }
+        if regex_enabled {
+            return RegexBuilder::new(query)
+                .case_insensitive(!case_sensitive)
+                .build()
+                .map(Self::Regex)
+                .unwrap_or(Self::InvalidRegex);
+        }
+        if case_sensitive {
+            Self::LiteralSensitive(query.to_owned())
+        } else {
+            Self::LiteralInsensitive(query.to_lowercase())
+        }
+    }
+
+    fn matches(&self, text: &str) -> bool {
+        match self {
+            Self::MatchAll => true,
+            Self::LiteralSensitive(query) => text.contains(query),
+            Self::LiteralInsensitive(query) => text.to_lowercase().contains(query),
+            Self::Regex(regex) => regex.is_match(text),
+            // Invalid regular expressions are intentionally non-destructive: keep the
+            // original block visible while the compact popover reports the invalid mode.
+            Self::InvalidRegex => true,
+        }
+    }
+
+    fn is_valid(&self) -> bool {
+        !matches!(self, Self::InvalidRegex)
+    }
+}
+
+const BLOCK_FILTER_POPOVER_WIDTH: f32 = 296.0;
+const BLOCK_FILTER_CONTROL_HEIGHT: f32 = 18.0;
+const BLOCK_FILTER_TEXT_SIZE: f32 = 9.0;
+
 const TIMELINE_BLOCK_HEADER_HEIGHT: f32 = 38.0;
 const TIMELINE_BLOCK_TEXT_INSET: f32 = 16.0;
 const TIMELINE_TRANSCRIPT_LINE_HEIGHT: f32 = 19.0;
 const TIMELINE_TRANSCRIPT_CELL_WIDTH: f32 = 7.25;
+const TIMELINE_HIT_TEST_LOOKBEHIND_ITEMS: usize = 16;
+const TIMELINE_HIT_TEST_LOOKAHEAD_ITEMS: usize = 128;
+const TIMELINE_TEXT_DRAG_THRESHOLD_PX: f32 = 3.0;
+
+fn timeline_text_drag_exceeded(origin: Point<Pixels>, position: Point<Pixels>) -> bool {
+    let delta_x = (position.x - origin.x) / px(1.0);
+    let delta_y = (position.y - origin.y) / px(1.0);
+    let threshold_squared = TIMELINE_TEXT_DRAG_THRESHOLD_PX * TIMELINE_TEXT_DRAG_THRESHOLD_PX;
+    delta_x.mul_add(delta_x, delta_y * delta_y) >= threshold_squared
+}
+
+fn timeline_fallback_item_range(item_count: usize, logical_item: usize) -> std::ops::Range<usize> {
+    if item_count == 0 {
+        return 0..0;
+    }
+    let anchor = logical_item.min(item_count);
+    let start = if anchor >= item_count {
+        item_count.saturating_sub(TIMELINE_HIT_TEST_LOOKAHEAD_ITEMS)
+    } else {
+        anchor
+            .saturating_sub(TIMELINE_HIT_TEST_LOOKBEHIND_ITEMS)
+            .min(item_count)
+    };
+    let end = if anchor >= item_count {
+        item_count
+    } else {
+        anchor
+            .saturating_add(TIMELINE_HIT_TEST_LOOKAHEAD_ITEMS)
+            .min(item_count)
+    };
+    start..end.max(start)
+}
 
 fn build_timeline_transcript<'a>(
     blocks: impl IntoIterator<Item = &'a BlockRecord>,
@@ -17843,9 +19136,12 @@ const COMPOSER_MAX_ROWS: usize = 3;
 const COMPOSER_CHROME_HEIGHT: f32 = 56.0;
 const COMPOSER_MIN_EDITOR_HEIGHT: f32 = 36.0;
 const COMPOSER_EDITOR_VERTICAL_PADDING: f32 = 16.0;
-// mt_3 contributes the remaining 12 px, so the initial Warp running block occupies
-// the same 92 px vertical budget as the one-row composer it replaces.
+const COMPOSER_PROMPT_COLUMN_WIDTH: f32 = 16.0;
+// Legacy cards still use an 80 px minimum plus mt_3. The virtual Warp-like path has no
+// mt_3, so it reserves 32 px below the active command to keep the submitted baseline
+// aligned with the one-row composer baseline instead of jumping downward after Enter.
 const WARP_RUNNING_BLOCK_MIN_HEIGHT: f32 = 80.0;
+const WARP_RUNNING_FOOTER_RESERVE: f32 = 32.0;
 const MAX_FOREGROUND_PASTE_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -18086,6 +19382,9 @@ fn render_output_line(
                         .text_color(foreground)
                         .when(run.style.bold, |this| this.font_weight(FontWeight::BOLD))
                         .when(run.style.faint, |this| this.opacity(0.68))
+                        .when(run.style.underline, |this| {
+                            this.border_b_1().border_color(foreground)
+                        })
                         .when_some(background, |this, background| this.bg(background))
                         .child(run.text)
                 }))
@@ -18314,16 +19613,18 @@ fn on_off(value: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        BlockSyntaxMode, COMPOSER_CHROME_HEIGHT, COMPOSER_MAX_ROWS, COMPOSER_MIN_EDITOR_HEIGHT,
-        ComposerVerticalRoute, GitReviewLayout, GitReviewRenderRow, SessionBootstrapPhase,
-        SnapshotSemanticRefresh, SyntaxTone, TERMINAL_GLYPH_ATLAS_VARIANT_LIMIT,
-        TIMELINE_OUTPUT_CHUNK_LINES, TerminalColorToken, TerminalFontVariant, TerminalGlyphVariant,
-        TerminalPaintColor, TerminalScenePaintCell, TerminalScenePaintChunk,
-        TerminalSceneRejectReason, TerminalSceneRowSpan, TerminalSceneSource,
-        TimelineOutputStorage, TimelineSelection, TimelineTranscript, TimelineVirtualBlock,
-        TimelineVirtualItem, TimelineVirtualModel, TranscriptBlock, TranscriptLine,
-        TranscriptLineKind, WARP_RUNNING_BLOCK_MIN_HEIGHT, bootstrap_phase_for_snapshot,
-        brief_status, build_workspace_search_preview, byte_offset_for_terminal_column,
+        BLOCK_FILTER_CONTROL_HEIGHT, BLOCK_FILTER_POPOVER_WIDTH, BLOCK_FILTER_TEXT_SIZE,
+        BlockFilterMatcher, BlockSyntaxMode, COMPOSER_CHROME_HEIGHT, COMPOSER_MAX_ROWS,
+        COMPOSER_MIN_EDITOR_HEIGHT, ComposerVerticalRoute, GitReviewLayout, GitReviewRenderRow,
+        SessionBootstrapPhase, SnapshotSemanticRefresh, SyntaxTone,
+        TERMINAL_GLYPH_ATLAS_VARIANT_LIMIT, TIMELINE_OUTPUT_CHUNK_LINES, TerminalColorToken,
+        TerminalFontVariant, TerminalGlyphVariant, TerminalPaintColor, TerminalScenePaintCell,
+        TerminalScenePaintChunk, TerminalSceneRejectReason, TerminalSceneRowSpan,
+        TerminalSceneSource, TimelineOutputStorage, TimelineSelection, TimelineTranscript,
+        TimelineViewportPipeline, TimelineVirtualBlock, TimelineVirtualItem, TimelineVirtualModel,
+        TranscriptBlock, TranscriptLine, TranscriptLineKind, WARP_RUNNING_BLOCK_MIN_HEIGHT,
+        WARP_RUNNING_FOOTER_RESERVE, bootstrap_phase_for_snapshot, brief_status,
+        build_workspace_search_preview, byte_offset_for_terminal_column,
         byte_range_to_input_positions, command_display_name, composer_metrics,
         composer_validation_color, composer_vertical_route, directory_change_command,
         ellipsize_middle_text, explicit_editor_rows, floor_char_boundary,
@@ -18332,17 +19633,19 @@ mod tests {
         inline_capture_visible_for, inline_suggestion_is_safe, internal_command_query,
         is_backspace_key, is_down_key, is_enter_key, is_escape_key, is_internal_command_draft,
         is_overlay_enter_artifact, is_right_key, is_tab_key, is_up_key, known_internal_command,
-        merge_timeline_output, normalize_foreground_paste, output_line_offset_to_item_index,
-        parse_remote_shell_history, prompt_history_matches, remove_inserted_newline_before_cursor,
-        running_command_status, selected_timeline_block_ids_for, shell_diagnostics_enabled,
-        skill_gui_arguments, snapshot_has_meaningful_activity, snapshot_semantic_refreshes,
-        stabilized_bootstrap_phase, styled_line_fits_terminal_row, syntax_highlight_ranges,
-        terminal_ascii_repertoire, terminal_ascii_row_source, terminal_hard_wrap_ranges,
-        terminal_row_geometry, terminal_scene_source, timeline_overdraw_pixels,
-        timeline_selection_range_for, transcript_line_selection_range, workspace_search_path_key,
+        merge_timeline_output, move_picker_selection_by_wheel, normalize_foreground_paste,
+        output_line_offset_to_item_index, parse_remote_shell_history, prompt_history_matches,
+        remove_inserted_newline_before_cursor, running_command_status,
+        selected_timeline_block_ids_for, shell_diagnostics_enabled, skill_gui_arguments,
+        snapshot_has_meaningful_activity, snapshot_semantic_refreshes, stabilized_bootstrap_phase,
+        styled_line_fits_terminal_row, syntax_highlight_ranges, terminal_ascii_repertoire,
+        terminal_ascii_row_source, terminal_hard_wrap_ranges, terminal_row_geometry,
+        terminal_scene_source, timeline_fallback_item_range, timeline_overdraw_pixels,
+        timeline_selection_range_for, timeline_text_drag_exceeded, transcript_line_selection_range,
+        workspace_search_path_key,
     };
     use crate::semantic_output::ipv4_segments;
-    use gpui::{Keystroke, px};
+    use gpui::{Keystroke, bounds, point, px, size};
     use gpui_component::input::Position;
     use nexus_domain::{
         BlockId, BlockRecord, BlockStatus, ByteRange, CommandSource, InteractionMode, PaneId,
@@ -18352,11 +19655,79 @@ mod tests {
     use nexus_ergonomics::{CommandDecoration, CommandValidityState, CompletionSource, Suggestion};
     use nexus_git_review::{DiffHunk, DiffLine, DiffLineKind, GitFileDiff, GitFileStatus};
     use nexus_intelligence::{GitContext, GitOperation, PathDecoration, PathValidationState};
-    use nexus_picker::OverlayKind;
+    use nexus_picker::{OverlayKind, PickerItem, PickerState};
     use nexus_skills::{MiniAppUi, PackageKind, SkillArgument, SkillArgumentType, SkillSummary};
     use nexus_workspace_search::{SearchResultSource, WorkspaceSearchMatch};
     use std::{collections::HashMap, fs, path::PathBuf, sync::Arc};
     use uuid::Uuid;
+
+    #[test]
+    fn timeline_tail_hit_test_fallback_covers_the_visible_tail_window() {
+        assert_eq!(timeline_fallback_item_range(0, 0), 0..0);
+        assert_eq!(timeline_fallback_item_range(300, 300), 172..300);
+        assert_eq!(timeline_fallback_item_range(300, 280), 264..300);
+        assert_eq!(timeline_fallback_item_range(40, 40), 0..40);
+    }
+
+    #[test]
+    fn block_click_does_not_enter_text_selection_until_pointer_is_actually_dragged() {
+        let origin = point(px(100.0), px(100.0));
+        assert!(!timeline_text_drag_exceeded(
+            origin,
+            point(px(102.0), px(102.0))
+        ));
+        assert!(timeline_text_drag_exceeded(
+            origin,
+            point(px(103.0), px(100.0))
+        ));
+        assert!(timeline_text_drag_exceeded(
+            origin,
+            point(px(100.0), px(104.0))
+        ));
+    }
+
+    #[test]
+    fn exact_tail_uses_prepainted_item_bounds_when_liststate_bounds_are_unavailable() {
+        let mut pipeline = TimelineViewportPipeline {
+            known_item_count: 300,
+            ..TimelineViewportPipeline::default()
+        };
+        pipeline.record_painted_item_bounds(
+            299,
+            bounds(point(px(10.0), px(20.0)), size(px(100.0), px(30.0))),
+        );
+
+        assert_eq!(
+            pipeline
+                .visible_item_at_position(point(px(50.0), px(35.0)))
+                .map(|(index, _)| index),
+            Some(299)
+        );
+        assert!(
+            pipeline
+                .visible_item_at_position(point(px(50.0), px(55.0)))
+                .is_none()
+        );
+
+        pipeline.invalidate_from(299);
+        assert!(
+            pipeline
+                .visible_item_at_position(point(px(50.0), px(35.0)))
+                .is_none()
+        );
+
+        pipeline.record_painted_item_bounds(
+            298,
+            bounds(point(px(10.0), px(20.0)), size(px(100.0), px(30.0))),
+        );
+        pipeline.begin_frame(300);
+        assert!(
+            pipeline
+                .visible_item_at_position(point(px(50.0), px(35.0)))
+                .is_none(),
+            "prepaint interaction geometry must never leak across frames"
+        );
+    }
 
     #[test]
     fn timeline_overdraw_covers_one_output_chunk() {
@@ -18479,6 +19850,8 @@ mod tests {
             collapsed: false,
             presentation_signature: 11,
             live_gap_before: 0,
+            filter_query: None,
+            filter_source_lines: 49,
         };
 
         assert_eq!(TIMELINE_OUTPUT_CHUNK_LINES, 24);
@@ -18688,6 +20061,8 @@ mod tests {
             collapsed: false,
             presentation_signature: 0,
             live_gap_before: 0,
+            filter_query: None,
+            filter_source_lines: 2,
         };
 
         record.output = Arc::new(vec![test_styled_line("20%"), test_styled_line("done")]);
@@ -18728,12 +20103,56 @@ mod tests {
         record.output = Arc::new(Vec::new());
         record.output_start_line = 1;
         record.output_total_lines = 1;
-        let truncated = merge_timeline_output(&mut cached, &record, 1_000);
-        assert_eq!(truncated.changed_from, Some(1));
-        assert_eq!(cached.output.len(), 1);
+        let transient_erase = merge_timeline_output(&mut cached, &record, 1_000);
+        assert_eq!(transient_erase.changed_from, None);
+        assert_eq!(cached.output.len(), 3);
         assert_eq!(
             cached.output.get(0).map(StyledLine::plain_text).as_deref(),
             Some("start")
+        );
+        assert!(
+            cached
+                .output
+                .get(1)
+                .is_some_and(|line| line.runs.is_empty())
+        );
+        assert_eq!(
+            cached.output.get(2).map(StyledLine::plain_text).as_deref(),
+            Some("done")
+        );
+
+        // A following redraw patches the stable live geometry in-place rather than growing the
+        // block again from a transiently collapsed state.
+        record.output = Arc::new(vec![
+            test_styled_line("30%"),
+            test_styled_line("done again"),
+        ]);
+        record.output_start_line = 1;
+        record.output_total_lines = 3;
+        let redraw = merge_timeline_output(&mut cached, &record, 1_000);
+        assert_eq!(redraw.changed_from, Some(1));
+        assert_eq!(cached.output.len(), 3);
+        assert_eq!(
+            cached.output.get(1).map(StyledLine::plain_text).as_deref(),
+            Some("30%")
+        );
+        assert_eq!(
+            cached.output.get(2).map(StyledLine::plain_text).as_deref(),
+            Some("done again")
+        );
+
+        // Completion is the synchronization barrier: the non-running snapshot is authoritative
+        // and may compact trailing rows that were kept only to stabilize live animation.
+        record.output = Arc::new(vec![test_styled_line("final")]);
+        record.output_start_line = 0;
+        record.output_total_lines = 1;
+        record.complete(Some(0), None);
+        let completed = merge_timeline_output(&mut cached, &record, 1_000);
+        assert_eq!(completed.changed_from, Some(0));
+        assert_eq!(cached.output.len(), 1);
+        assert_eq!(
+            cached.output.get(0).map(StyledLine::plain_text).as_deref(),
+            Some("final")
         );
     }
 
@@ -18768,6 +20187,44 @@ mod tests {
         )
         .expect("generic host form arguments should be valid");
         assert_eq!(arguments, vec![".".to_owned(), "--verbose".to_owned()]);
+    }
+
+    #[test]
+    fn picker_wheel_navigation_is_modal_ordered_and_clamped() {
+        #[derive(Clone, Debug)]
+        struct WheelItem(&'static str);
+
+        impl PickerItem for WheelItem {
+            type Id = &'static str;
+
+            fn stable_id(&self) -> Self::Id {
+                self.0
+            }
+
+            fn search_text(&self) -> &str {
+                self.0
+            }
+        }
+
+        let items = vec![WheelItem("alpha"), WheelItem("beta"), WheelItem("gamma")];
+        let mut completion = PickerState::new(OverlayKind::Completion, String::new(), 0);
+        completion.replace_items(items.clone());
+        assert_eq!(completion.selected_index(), Some(0));
+        assert!(move_picker_selection_by_wheel(&mut completion, px(-24.0),));
+        assert_eq!(completion.selected_index(), Some(1));
+        completion.selected_id = Some("gamma");
+        assert!(!move_picker_selection_by_wheel(&mut completion, px(-24.0),));
+        assert_eq!(completion.selected_index(), Some(2));
+
+        let mut history = PickerState::new(OverlayKind::History, String::new(), 0);
+        history.replace_items(items);
+        assert_eq!(history.selected_index(), Some(0));
+        assert!(move_picker_selection_by_wheel(&mut history, px(24.0),));
+        assert_eq!(history.selected_index(), Some(1));
+        history.selected_id = Some("alpha");
+        assert!(!move_picker_selection_by_wheel(&mut history, px(-24.0),));
+        assert_eq!(history.selected_index(), Some(0));
+        assert!(!move_picker_selection_by_wheel(&mut history, px(0.0),));
     }
 
     #[test]
@@ -19027,6 +20484,47 @@ mod tests {
             WARP_RUNNING_BLOCK_MIN_HEIGHT + 12.0,
             COMPOSER_CHROME_HEIGHT + COMPOSER_MIN_EDITOR_HEIGHT
         );
+    }
+
+    #[test]
+    fn virtual_warp_running_footer_compensates_for_the_missing_card_margin() {
+        assert_eq!(WARP_RUNNING_FOOTER_RESERVE, 32.0);
+        assert!(WARP_RUNNING_FOOTER_RESERVE > WARP_RUNNING_BLOCK_MIN_HEIGHT * 0.25);
+    }
+
+    #[test]
+    fn block_filter_is_case_insensitive_by_default_and_can_be_case_sensitive() {
+        let insensitive = BlockFilterMatcher::new("round", false, false);
+        let sensitive_lower = BlockFilterMatcher::new("round", true, false);
+        let sensitive_exact = BlockFilterMatcher::new("Round", true, false);
+        let empty = BlockFilterMatcher::new("", false, false);
+        assert!(insensitive.matches("Round-trip min/avg/max"));
+        assert!(!sensitive_lower.matches("Round-trip min/avg/max"));
+        assert!(sensitive_exact.matches("Round-trip min/avg/max"));
+        assert!(empty.matches("anything"));
+    }
+
+    #[test]
+    fn block_filter_regex_mode_is_bounded_and_invalid_patterns_are_non_destructive() {
+        let insensitive = BlockFilterMatcher::new(r"^error\s+\d+$", false, true);
+        assert!(insensitive.is_valid());
+        assert!(insensitive.matches("ERROR 42"));
+        assert!(!insensitive.matches("prefix ERROR 42"));
+
+        let sensitive = BlockFilterMatcher::new(r"^ERROR$", true, true);
+        assert!(sensitive.matches("ERROR"));
+        assert!(!sensitive.matches("error"));
+
+        let invalid = BlockFilterMatcher::new("[", false, true);
+        assert!(!invalid.is_valid());
+        assert!(invalid.matches("keep original output visible"));
+    }
+
+    #[test]
+    fn block_filter_popover_geometry_stays_compact() {
+        assert!(BLOCK_FILTER_POPOVER_WIDTH <= 320.0);
+        assert!(BLOCK_FILTER_CONTROL_HEIGHT <= 22.0);
+        assert!(BLOCK_FILTER_TEXT_SIZE <= 10.0);
     }
 
     #[test]

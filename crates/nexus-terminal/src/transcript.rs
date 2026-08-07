@@ -482,8 +482,10 @@ impl TranscriptBuffer {
     }
 
     /// Absolute logical range changed since the preceding published snapshot.
-    /// The range may be empty after a screen erase; the total-line metadata then
-    /// tells the consumer to truncate already published rows.
+    /// The range may be empty after a screen erase. Consumers own presentation policy:
+    /// a completed transcript may compact to the reported total immediately, while a live
+    /// block may retain its already-materialized high-water extent across an erase/redraw pair
+    /// so chunk boundaries cannot make animated output visibly collapse between PTY reads.
     #[must_use]
     pub fn dirty_absolute_range(&self) -> Option<std::ops::Range<usize>> {
         let retained_start = self.first_retained_line();

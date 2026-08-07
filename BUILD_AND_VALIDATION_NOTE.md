@@ -1,5 +1,95 @@
 # Build and validation note
 
+## Iteration 63 compile repair and compact regex block filter
+
+Target-macOS compilation of iteration 62 exposed three `E0599` diagnostics from `Option<&String>::map(String::trim)`. Iteration 63 keeps the filter architecture intact and replaces those invalid associated-function references with closure-based `str` trimming. The filter popup is also made materially smaller, keeps its per-block state in pane memory when dismissed, and gains an optional `.*` regex mode using the workspace-pinned Rust `regex` crate.
+
+Invalid regex input is intentionally non-destructive: it never hides the block output, reports `regex!`, and does not show the funnel as an active successful filter. A valid non-empty filter keeps the funnel button filled with the theme accent even while the popup is closed. Outside clicks dismiss only the popup; they do not clear the query and do not forcibly take focus from another explicit text owner.
+
+Dependency-free validation:
+
+```bash
+python3 scripts/static-validate.py
+python3 scripts/validate-iteration-58.py
+python3 scripts/validate-iteration-59.py
+python3 scripts/validate-iteration-60.py
+python3 scripts/validate-iteration-61.py
+python3 scripts/validate-iteration-62.py
+python3 scripts/validate-iteration-63.py
+bash -n scripts/check.sh
+bash -n assets/shell-integration/nexus-bash-integration.bash
+```
+
+Mandatory target-Mac gates remain:
+
+```bash
+cargo fmt --all -- --check
+cargo check --workspace --all-targets --all-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
+cargo build -p nexus-app --release
+RUST_LOG=${RUST_LOG:-nexus=info} cargo run -p nexus-app
+```
+
+The packaging host still has no Rust toolchain/Zsh and is not macOS. The reported three `String::trim` diagnostics are repaired at source level, but the next target-Mac `cargo check` remains authoritative for any diagnostics hidden behind them.
+
+## Iteration 61 compile repair and modal wheel isolation
+
+Target-macOS compilation of iteration 60 reported `E0599` on `UniformListScrollHandle::offset` and `set_offset`. `gpui-component 0.5.1` provides both through the `ScrollbarHandle` trait, so iteration 61 imports that trait instead of replacing the Git Review scroll architecture. Popup wheel ownership is also tightened: picker overlays move their own selected window and stop propagation; mini-app panels and review/context surfaces stop bubbled wheel events so the terminal block list cannot move from the same gesture.
+
+Dependency-free validation:
+
+```bash
+python3 scripts/static-validate.py
+python3 scripts/validate-iteration-58.py
+python3 scripts/validate-iteration-59.py
+python3 scripts/validate-iteration-60.py
+python3 scripts/validate-iteration-61.py
+bash -n scripts/check.sh
+bash -n assets/shell-integration/nexus-bash-integration.bash
+```
+
+Mandatory target-Mac gates remain:
+
+```bash
+cargo fmt --all -- --check
+cargo check --workspace --all-targets --all-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
+cargo build -p nexus-app --release
+RUST_LOG=${RUST_LOG:-nexus=info} cargo run -p nexus-app
+```
+
+The packaging host still has no Rust toolchain/Zsh and is not macOS. The reported trait-scope error is repaired at source level, but the first target-Mac `cargo check` remains authoritative for any diagnostics that were previously hidden behind it.
+
+## Iteration 60 terminal UX and session continuity
+
+Iteration 60 uses `archive_v59.zip` as the source of truth and addresses the reported visual/interaction regressions without replacing the established GPUI timeline or PTY/session architecture. The selected tab is now the lighter surface, restored context and the composer are visually flattened, the list owns an always-visible scrollbar, and exact-bottom pointer hit testing has a logical-position fallback. SSH reconnect seeds bounded prior history/draft into a new restored pane with the same tab lineage, rich semantic output preserves terminal underline decoration, PTY `CSI 2J/3J` clears semantic history outside alternate screen, and workspace file search refuses SSH panes rather than scanning the local filesystem.
+
+Dependency-free validation:
+
+```bash
+python3 scripts/static-validate.py
+python3 scripts/validate-iteration-58.py
+python3 scripts/validate-iteration-59.py
+python3 scripts/validate-iteration-60.py
+bash -n scripts/check.sh
+bash -n assets/shell-integration/nexus-bash-integration.bash
+```
+
+Mandatory target-Mac gates:
+
+```bash
+cargo fmt --all -- --check
+cargo check --workspace --all-targets --all-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
+cargo build -p nexus-app --release
+RUST_LOG=nexus=info ./target/release/nexus-terminal
+```
+
+The packaging environment has no `cargo`, `rustc`, `rustfmt` or `zsh` and is Linux, so native Rust compilation, Zsh syntax validation and GPUI/Metal runtime acceptance remain target-Mac gates. Do not promote this candidate to `current` until those checks pass, including real SSH disconnect/reconnect and exact-bottom selection tests.
+
 ## Iteration 59 compile repair and render-path audit
 
 `report58comp.md` reports two `E0308` failures in `terminal_fast_color`/`terminal_fast_foreground`. GPUI palette helpers and the local opacity helper use `Rgba`, while cached glyph paint colors use `Hsla`. Iteration 59 keeps color resolution and alpha multiplication in `Rgba`, converting once when the direct-paint color tables are built.
@@ -366,3 +456,106 @@ Details are in `docs/ITERATION_31_SEARCH_PRIVACY_SIDEBAR_STARTUP_2026-08-01.md`.
 The 2026-08-02 pass introduces application-owned slash-command discovery, corrects Mini-App print-budget accounting, exposes the completion-block preference, adds deterministic side-by-side Git diff rendering and opens Workspace Search/Quick Open results in a state-preserving review surface. Details and target-macOS acceptance steps are in `docs/ITERATION_36_INTERNAL_COMMANDS_GIT_SPLIT_SEARCH_REVIEW_2026-08-02.md`.
 
 Dependency-free validation is available through `scripts/validate-iteration-36.py` and the existing static contracts. The packaging environment still lacks Cargo, rustc, rustfmt, Clippy and a macOS GPUI/AppKit runtime; native build, test, formatting and interactive checks remain mandatory release gates.
+
+## Iteration 62 private history, focus, tail selection, Warp transition and block filters
+
+The iteration-61 candidate is the source slice for this pass because the user tested that build directly. Private mode now propagates a durable submission-time flag from session transport into semantic blocks; those blocks are excluded from Nexus history and live prompt-history reuse, while shell transport uses the leading-space history suppression policy already enabled by the bundled Zsh/Bash integrations and Enhanced Remote Bash launcher. The existing private palette is now consumed by the active Private control.
+
+Timeline input ownership is also tightened: ordinary block interaction returns keyboard focus to the NativePrompt composer while preserving transcript selection, except when a popup/mini-app or another explicit text owner is active. Exact-tail pointer hit-testing retains layout-proven visible bounds to cover GPUI's item-count tail sentinel. Composer horizontal geometry and the virtual running-block footer reserve are aligned to reduce the visible Enter transition shown in the supplied current-61 screenshots.
+
+The existing per-block search state now powers a Warp-style output-line filter through a funnel popover. Filtering happens at the displayed virtual-output boundary, so virtualization, selection and copy see the same filtered lines; the legacy fallback receives the same behavior. Popup wheel input is consumed locally.
+
+Dependency-free source validation is run in this packaging environment. Cargo, rustc, rustfmt and zsh are unavailable here, and the host is not macOS, so the mandatory native gates remain:
+
+```bash
+cargo fmt --all -- --check
+cargo check --workspace --all-targets --all-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
+cargo build -p nexus-app --release
+RUST_LOG=${RUST_LOG:-nexus=info} cargo run -p nexus-app
+```
+
+The candidate must not replace `/workspace/projects/nexus-terminal/current` until those gates and the manual Private/focus/exact-tail/filter acceptance matrix pass on the target Mac.
+## Iteration 64 exact-tail selection and block actions
+
+The target-Mac iteration-63 build exposed a single GPUI exact-tail sentinel failure shared by the disappearing timeline scrollbar, disabled block/text hit-testing and unstable three-dot menus. Iteration 64 keeps `ListState` authoritative but normalizes the item-count sentinel to the final real item, retains the last layout-proven visible bounds for the transition frame and clamps only the scrollbar presentation offset through a ListState-backed `ScrollbarHandle` adapter.
+
+Block selection is now explicitly separate from transcript text selection. Plain click selects one block; Command and Shift support additive/toggle and range selection; right-click/three-dot preserves an existing selected set. The block menu copy surface is reduced to `Copy` and `Copy commands`, with text-selection precedence for `Copy`. Filter chrome is tightened and the redundant retained-line footer is removed.
+
+Dependency-free validation is available through `scripts/validate-iteration-64.py` plus the prior 58–63 validators. This packaging host still lacks Cargo, rustc, rustfmt, zsh and macOS GPUI/Metal, so the mandatory target gates remain:
+
+```bash
+cargo fmt --all -- --check
+cargo check --workspace --all-targets --all-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
+cargo build -p nexus-app --release
+RUST_LOG=${RUST_LOG:-nexus=info} cargo run -p nexus-app
+```
+
+Manual acceptance must cover exact-tail scrollbar visibility, text selection at the newest-list tail, three-dot/right-click menu stability, independent text/block selection, Command/Shift multi-select, simplified clipboard behavior and compact filter rendering. The candidate must not replace `current` until those gates pass.
+
+
+## Iteration 65 compile repair and exact-tail prepaint geometry
+
+The 2026-08-07 pass repairs the target compiler errors in the iteration-64 `TimelineScrollbarHandle` and corrects the underlying exact-tail architecture. GPUI's bottom-aligned item-count sentinel is preserved rather than normalized away. The always-visible scrollbar remains `ListState`-backed and clamps only the offset presented to `gpui-component`. Exact-tail pointer interaction is recovered from frame-local bounds recorded during each materialized list item's GPUI prepaint, so selection/menu hit testing no longer depends on `ListState::bounds_for_item` in the sentinel representation.
+
+The previous Warp-like block selection/copy and filter contracts remain unchanged. Historical validators 62 and 64 were updated because they encoded the superseded sentinel-normalization/stale-cache mechanism rather than the intended behavior.
+
+The packaging environment has no cargo, rustc, rustfmt, clippy-driver, zsh or macOS GPUI/Metal runtime. Mandatory target gates remain:
+
+```bash
+cargo fmt --all -- --check
+cargo check --workspace --all-targets --all-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
+cargo build -p nexus-app --release
+RUST_LOG=${RUST_LOG:-nexus=info} cargo run -p nexus-app
+```
+
+Target runtime acceptance must again cover the exact-bottom scrollbar, text selection in arbitrary visible blocks, stable three-dot/right-click menus, independent block multi-selection/copy, Private history behavior and persistent block-filter accent state before promotion to `current`.
+
+## Iteration 66 block interaction, copy priority, SSH bulk-close and render-path audit
+
+Iteration 66 continues from the tested iteration-65 candidate. Plain timeline mouse-down no longer creates a transcript selection or forces full-transcript/rich rendering. A click is finalized as whole-block selection, while text selection is activated only after a real pointer drag threshold. Header metadata and command text now participate in the same block-click surface, while filter/syntax/menu and the floating scroll-to-bottom control consume their own pointer events.
+
+Clipboard behavior is centralized as composer text selection, then transcript text selection, then selected whole blocks. Foreground PC `Ctrl+C` copies any explicit Nexus selection and still sends the normal interrupt; macOS `Cmd+C` remains copy-only. Bulk tab-close actions now include SSH session tabs through the existing pane termination lifecycle while preserving confirmation-sensitive local tabs.
+
+The iteration-59 high-output architecture was explicitly re-audited. `TIMELINE_OUTPUT_CHUNK_LINES = 24`, `TIMELINE_VIEWPORT_CACHE_LIMIT = 256`, the direct-output eligibility predicate, bounded viewport/source/paint caches and modifier-scoped semantic enrichment remain intact. The post-59 regression was the later immediate creation of `TimelineSelection` on mouse-down; that path is removed. Structured logs now identify actual semantic/rich-mode transitions and their reason without logging ordinary pointer movement.
+
+Dependency-free validation is provided by `scripts/validate-iteration-66.py` plus the historical 58-65 contracts. The packaging host has no Cargo/rustc/rustfmt/Clippy/zsh and is not macOS, so the native gates remain mandatory:
+
+```bash
+cargo fmt --all -- --check
+cargo check --workspace --all-targets --all-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
+cargo build -p nexus-app --release
+RUST_LOG=${RUST_LOG:-nexus=info} cargo run -p nexus-app
+```
+
+Manual target acceptance must include clicks on every block region, no click-through from block chrome, clipboard priority, PC copy-plus-interrupt, live SSH bulk close, semantic-mode transition logs and the iteration-59 large-output scrolling/profiling fixture before promotion to `current`.
+
+## Iteration 67 compile repair and live-output stability
+
+Iteration 67 continues from the exact shipped iteration-66 result. The reported `E0277` is repaired by converting the Nexus `ByteRange` to the standard `usize` range expected by `str::get`; no domain trait or unsafe indexing workaround is added.
+
+The supplied `upll.mov` was reviewed frame-by-frame. The static command/header remain stable, while the animated multi-row task surface repeatedly collapses to a few rows and expands again. Source audit shows the live semantic merge was truncating its persistent deque whenever a running snapshot advertised a temporarily lower total. Progress renderers routinely split clear/redraw operations across PTY chunks, so this intermediate publication caused `ListState` row splices and Warp-style bottom-anchor jumps.
+
+Running virtual output now preserves a bounded materialized high-water extent across transient shrink snapshots while still merging blank/rewritten cells in place. The first non-running snapshot remains the authoritative compaction point and replaces the live deque with exact completed output. This keeps the terminal core authoritative, avoids ANSI-specific UI parsing and does not introduce a second scroll model.
+
+Iteration-59 performance invariants remain explicit: 24-line output chunks, the 256-item viewport cache, display-first direct-render predicate and bounded incremental live storage are unchanged. The stabilization removes structural splice churn during erase/redraw animation rather than adding whole-transcript work.
+
+Dependency-free validation is provided by `scripts/validate-iteration-67.py` plus historical iteration 58-66 contracts. The packaging host still has no Cargo/rustc/rustfmt/Clippy/zsh and is not macOS, so the native gates remain mandatory:
+
+```bash
+cargo fmt --all -- --check
+cargo check --workspace --all-targets --all-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
+cargo build -p nexus-app --release
+RUST_LOG=${RUST_LOG:-nexus=info} cargo run -p nexus-app
+```
+
+Target acceptance must repeat the exact animated Python workload from the video, verify stable running-block geometry and exact compaction on completion, then recheck the iteration-59 large-output fixture and iterations 64-66 exact-tail interaction behavior before promotion to `current`.
