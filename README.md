@@ -2,7 +2,9 @@
 
 Nexus Terminal is a macOS-first terminal emulator written in Rust. It combines a persistent UNIX PTY, an authoritative terminal surface, semantic command blocks, and a native command editor with local-first ergonomics.
 
-
+<p align="center">
+  <img src="assets/screenshot.webp" alt="Nexus screenshot" width="720">
+</p>
 
 ## Implemented scope
 
