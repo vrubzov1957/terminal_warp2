@@ -18,3 +18,9 @@ dist/
 *.dmg
 
 /dev-docs/
+
+# Generated third-party local inference artifacts (see scripts/setup-cactus-needle.sh)
+/assets/models/needle-cq4/
+/assets/cactus/macos/
+/assets/cactus/linux/
+/assets/cactus/windows/

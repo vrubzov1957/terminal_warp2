@@ -8,6 +8,7 @@ use nexus_history::HistoryService;
 use nexus_intelligence::{
     FileScanner, GitContextService, PathIntelligenceService, ShellHistoryService,
 };
+use nexus_local_intent::IntentTipService;
 use nexus_mcp::{McpRuntimeHandle, start_local_server};
 use nexus_project_workspace::ProjectWorkspaceService;
 use nexus_skills::{SkillService, SkillServiceConfig};
@@ -26,6 +27,7 @@ pub struct AppServices {
     pub paths: PathIntelligenceService,
     pub shell_history: ShellHistoryService,
     pub completion: CompletionBroker,
+    pub intent_tips: IntentTipService,
     pub ssh: SshService,
     pub project_workspaces: ProjectWorkspaceService,
     pub skills: SkillService,
@@ -46,6 +48,7 @@ impl AppServices {
         let paths = PathIntelligenceService::default();
         let shell_history = ShellHistoryService::default();
         let completion = CompletionBroker::new(history.clone(), filesystem.clone(), git.clone());
+        let intent_tips = IntentTipService::global();
         let ssh = SshService::open(config.ssh.clone());
         let project_workspaces = ProjectWorkspaceService::open_default();
         let skills = SkillService::open(SkillServiceConfig {
@@ -74,6 +77,7 @@ impl AppServices {
             paths,
             shell_history,
             completion,
+            intent_tips,
             ssh,
             project_workspaces,
             skills,

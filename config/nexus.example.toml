@@ -52,6 +52,7 @@ prompt_context = true
 
 [ergonomics.autosuggestions]
 enabled = true
+contextual_next_command = true
 accept_key = "Right"
 partial_accept_key = "Alt+Right"
 sources = ["session_history", "cwd_history", "repo_history", "global_history", "completion"]
@@ -59,6 +60,19 @@ max_buffer_bytes = 8192
 max_suggestion_bytes = 32768
 opacity = 0.45
 ignore_patterns = []
+
+[ergonomics.autosuggestions.intent_tip]
+enabled = true
+provider = "cactus-needle"
+debounce_ms = 180
+max_input_bytes = 512
+max_tip_bytes = 1024
+max_candidate_tools = 8
+min_confidence = 0.72
+process_control_min_confidence = 0.80
+slow_deadline_ms = 250
+circuit_breaker_failures = 3
+circuit_breaker_cooldown_secs = 60
 
 [ergonomics.completion]
 enabled = true

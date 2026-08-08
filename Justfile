@@ -6,6 +6,9 @@ _default:
 bootstrap:
     ./scripts/bootstrap-macos.sh
 
+setup-cactus:
+    NEXUS_ACCEPT_CACTUS_LICENSE=1 ./scripts/setup-cactus-needle.sh
+
 static:
     python3 scripts/static-validate.py
 

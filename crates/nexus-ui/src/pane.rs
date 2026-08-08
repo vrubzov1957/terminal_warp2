@@ -25,7 +25,7 @@ use gpui_component::{
 use gpui_terminal::{
     TerminalConfig as GpuiTerminalConfig, TerminalView, input::keystroke_to_bytes,
 };
-use nexus_ai::AiContextSnapshot;
+use nexus_ai::{AiContextSnapshot, sanitize_context_fragment};
 use nexus_context::ActiveContextSnapshot;
 use nexus_domain::{
     AppConfig, BlockId, BlockRecord, BlockStatus, ByteRange, ClipboardRequest, CommandSource,
@@ -34,17 +34,24 @@ use nexus_domain::{
     SessionStatus, ShellFamily, StyledLine, StyledRun, TabLineageId, TerminalDimensions,
     TerminalModes, TextStyle,
 };
-#[cfg(test)]
-use nexus_ergonomics::CommandValidityState;
+use nexus_ergonomics::next_command::{
+    MAX_CONTEXTUAL_HISTORY_EXAMPLES, MAX_RANKED_CONTEXTUAL_CANDIDATES, MAX_RECENT_BLOCK_CONTEXT,
+    NextCommandCandidate, NextCommandCompletedBlockContext, NextCommandRecentBlock,
+    NextCommandRemotePreview, NextCommandSuppressReason, NextCommandSystemContext,
+};
 use nexus_ergonomics::{
-    CommandDecoration, CompletionBatch, CompletionCandidate, CompletionRequest, CompletionSource,
-    CompletionTrigger, EditorSnapshot, ErgonomicsController, ErgonomicsMode, Suggestion,
+    CommandDecoration, CommandValidityState, CompletionBatch, CompletionCandidate,
+    CompletionRequest, CompletionSource, CompletionTrigger, EditorSnapshot, ErgonomicsController,
+    ErgonomicsMode, Suggestion,
 };
 use nexus_git_review::{
     DiffLine, DiffLineKind, GitDiffMode, GitFileDiff, GitFileStatus, GitReviewLimits,
     GitReviewRequest, GitReviewSnapshot,
 };
-use nexus_history::{HistoryCompletion, HistoryEntry, HistoryRecordDraft, HistorySearchRequest};
+use nexus_history::{
+    HistoryCompletion, HistoryEntry, HistoryRecordDraft, HistorySearchRequest,
+    HistoryTransitionRequest, HistoryTransitionResult,
+};
 use nexus_intelligence::{
     CancellationToken, FileCandidate, FileScanBatch, FileScanOptions, FileScanRequest, GitContext,
     GitRequest, OutputTargetCandidate, OutputTargetKind, PathDecoration, PathValidationRequest,
@@ -52,6 +59,10 @@ use nexus_intelligence::{
     ShellHistoryRequest, ShellHistorySource, SyntaxKind, TargetLocation, analyze_shell,
     exact_uri_target, extract_output_targets, open_local_target as open_target_local,
     open_local_target_with_system_checked, quoter_for, reveal_local_target, token_at_cursor,
+};
+use nexus_local_intent::{
+    EligibilityDecision, EligibilityInput, IntentTipRequest, IntentTipResult, IntentTipState,
+    IntentTipSuppressReason, TargetPlatform, evaluate_eligibility,
 };
 use nexus_picker::{OverlayKind, PickerItem, PickerState};
 use nexus_project_workspace::{
@@ -465,6 +476,10 @@ const TIMELINE_VIEWPORT_CACHE_LIMIT: usize = 256;
 const TIMELINE_VIEWPORT_CACHE_MARGIN: usize = 64;
 const TIMELINE_VIEWPORT_CACHE_GUARD: usize = 24;
 const TIMELINE_OUTPUT_CHUNK_LINES: usize = 24;
+const NEXT_COMMAND_OUTPUT_TOP_LINES: usize = 100;
+const NEXT_COMMAND_OUTPUT_BOTTOM_LINES: usize = 200;
+const NEXT_COMMAND_MIN_BLOCK_CONTEXT_BYTES: usize = 4 * 1024;
+const NEXT_COMMAND_MAX_BLOCK_CONTEXT_BYTES: usize = 32 * 1024;
 const TERMINAL_GLYPH_ATLAS_VARIANT_LIMIT: usize = 4;
 const TERMINAL_DYNAMIC_GLYPH_CACHE_LIMIT: usize = 4_096;
 const TERMINAL_ASCII_REPERTOIRE_START: u8 = 0x21;
@@ -2953,6 +2968,10 @@ pub struct PaneView {
     prompt_history_draft: String,
     programmatic_history_change: bool,
     fallback_suggestion_hidden_generation: Option<u64>,
+    next_command_last_triggered_block: Option<BlockId>,
+    intent_tip_state: IntentTipState,
+    intent_tip_cancellation: Option<CancellationToken>,
+    intent_tip_task: Option<Task<()>>,
     session_bootstrap_phase: SessionBootstrapPhase,
     session_bootstrap_started_at: Instant,
     session_runtime_attached_at: Option<Instant>,
@@ -3332,6 +3351,10 @@ impl PaneView {
             prompt_history_draft: String::new(),
             programmatic_history_change: false,
             fallback_suggestion_hidden_generation: None,
+            next_command_last_triggered_block: None,
+            intent_tip_state: IntentTipState::Idle,
+            intent_tip_cancellation: None,
+            intent_tip_task: None,
             session_bootstrap_phase: if spawn_session {
                 SessionBootstrapPhase::Spawning
             } else {
@@ -3515,6 +3538,7 @@ impl PaneView {
             window,
             |this, state, event, window, cx| match event {
                 InputEvent::Change => {
+                    this.invalidate_intent_tip(IntentTipSuppressReason::Stale);
                     let new_text = state.read(cx).value().to_string();
                     let previous_text = this.last_editor_text.clone();
                     this.timeline_selection = None;
@@ -3594,6 +3618,7 @@ impl PaneView {
                             }
                         }
                     }
+                    this.schedule_intent_tip(window, cx);
                     cx.notify();
                 }
                 InputEvent::Focus => {
@@ -3604,6 +3629,7 @@ impl PaneView {
                     this.focused_block = None;
                     this.open_block_menu = None;
                     this.request_git_refresh(window, cx);
+                    this.schedule_intent_tip(window, cx);
                     cx.notify();
                 }
                 InputEvent::PressEnter { secondary: false } => {
@@ -3639,6 +3665,7 @@ impl PaneView {
                 }
                 InputEvent::Blur => {
                     this.composer_focused = false;
+                    this.invalidate_intent_tip(IntentTipSuppressReason::Overlay);
                 }
             },
         )
@@ -4043,6 +4070,7 @@ impl PaneView {
                         }
                         if semantic_refresh.history {
                             this.reconcile_history();
+                            this.maybe_trigger_next_command_prediction(window, cx);
                         }
                         if semantic_refresh.workspace_bootstrap {
                             this.reconcile_workspace_bootstrap(cx);
@@ -5067,6 +5095,7 @@ impl PaneView {
             return;
         }
         if let Some(session) = &self.session {
+            let feedback_command = command.clone();
             let submission =
                 if self.history_incognito && source != CommandSource::WorkspaceBootstrap {
                     session.queue_submit_private_with_source(command, source)
@@ -5075,7 +5104,20 @@ impl PaneView {
                 };
             match submission {
                 Ok(()) => {
+                    self.invalidate_intent_tip(IntentTipSuppressReason::Stale);
                     self.user_command_submitted = true;
+                    if !self.history_incognito
+                        && self
+                            .services
+                            .history
+                            .command_is_safe_for_context(&feedback_command)
+                    {
+                        self.controller.note_submitted_command(&feedback_command);
+                    } else {
+                        self.controller.clear_next_command_feedback();
+                    }
+                    self.controller
+                        .invalidate_next_command(NextCommandSuppressReason::Stale);
                     state.update(cx, |input, cx| set_input_value(input, "", window, cx));
                     self.controller.transition(ErgonomicsMode::Submitting);
                     self.path_decorations.clear();
@@ -5098,6 +5140,235 @@ impl PaneView {
                 Some("Shell is still starting; the draft was preserved".to_owned());
         }
         cx.notify();
+    }
+
+    fn invalidate_intent_tip(&mut self, reason: IntentTipSuppressReason) {
+        if let Some(cancellation) = self.intent_tip_cancellation.take() {
+            cancellation.cancel();
+        }
+        drop(self.intent_tip_task.take());
+        if !matches!(self.intent_tip_state, IntentTipState::Idle) {
+            tracing::debug!(
+                target: "nexus::intent_tip",
+                ?reason,
+                generation = self.controller.editor_generation,
+                "local command tip invalidated"
+            );
+        }
+        self.intent_tip_state = IntentTipState::Suppressed(reason);
+    }
+
+    fn current_intent_tip(&self) -> Option<&nexus_local_intent::CommandTip> {
+        match &self.intent_tip_state {
+            IntentTipState::Ready(tip)
+                if self.config.ergonomics.autosuggestions.intent_tip.enabled
+                    && self
+                        .config
+                        .ergonomics
+                        .autosuggestions
+                        .intent_tip
+                        .provider
+                        .trim()
+                        == "cactus-needle"
+                    && self.composer_focused
+                    && tip.generation == self.controller.editor_generation
+                    && self.overlay.is_none()
+                    && self.resolved_suggestion().is_none() =>
+            {
+                Some(tip)
+            }
+            _ => None,
+        }
+    }
+
+    fn known_shell_command_for_intent_tip(&self) -> bool {
+        self.command_decorations.first().is_some_and(|decoration| {
+            matches!(
+                decoration.state,
+                CommandValidityState::KnownExecutable
+                    | CommandValidityState::KnownBuiltin
+                    | CommandValidityState::KnownAlias
+                    | CommandValidityState::KnownFunction
+                    | CommandValidityState::ExistingExecutablePath
+            )
+        })
+    }
+
+    fn schedule_intent_tip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(cancellation) = self.intent_tip_cancellation.take() {
+            cancellation.cancel();
+        }
+        drop(self.intent_tip_task.take());
+        let config = self.config.ergonomics.autosuggestions.intent_tip.clone();
+        let provider_enabled = config.enabled && config.provider.trim() == "cactus-needle";
+        let snapshot = self.controller.editor_snapshot.clone();
+        let eligibility = evaluate_eligibility(&EligibilityInput {
+            enabled: provider_enabled,
+            private: self.history_incognito,
+            remote: snapshot.remote_context,
+            interaction_mode: snapshot.interaction_mode,
+            text: &snapshot.text,
+            max_input_bytes: config.max_input_bytes,
+            selection: snapshot.selection.is_some(),
+            ime_active: snapshot.ime_active,
+            paste_active: snapshot.paste_active,
+            password_like: snapshot.password_like,
+            overlay_active: !self.composer_focused
+                || self.overlay.is_some()
+                || self.active_search_block.is_some()
+                || self.mini_app_panel.is_some()
+                || self.git_review_open
+                || self.workspace_search_review.is_some(),
+            ghost_available: self.resolved_suggestion().is_some(),
+            known_command: self.known_shell_command_for_intent_tip(),
+        });
+        if let EligibilityDecision::Suppressed(reason) = eligibility {
+            self.intent_tip_state = IntentTipState::Suppressed(reason);
+            return;
+        }
+        let Some(platform) = TargetPlatform::current() else {
+            self.intent_tip_state =
+                IntentTipState::Suppressed(IntentTipSuppressReason::ModelUnavailable);
+            return;
+        };
+        let dependencies = self.services.intent_tips.dependencies();
+        // This is cache-only. It never scans PATH or touches the filesystem on the input path.
+        let available_commands = self.services.completion.available_commands_for_environment(
+            dependencies.as_slice(),
+            snapshot.shell_family,
+            self.workspace_context
+                .as_ref()
+                .map(|context| context.environment_digest.as_str()),
+        );
+        let request = IntentTipRequest {
+            generation: snapshot.generation,
+            text: Arc::clone(&snapshot.text),
+            platform,
+            shell: snapshot.shell_family,
+            cwd: snapshot
+                .cwd
+                .clone()
+                .unwrap_or_else(|| Arc::new(self.effective_cwd().to_path_buf())),
+            in_git_repo: snapshot.git_root.is_some(),
+            available_commands: Arc::new(available_commands),
+            max_candidate_tools: config.max_candidate_tools,
+            min_confidence: config.min_confidence,
+            process_control_min_confidence: config.process_control_min_confidence,
+            slow_deadline_ms: config.slow_deadline_ms,
+            max_tip_bytes: config.max_tip_bytes,
+            circuit_breaker_failures: config.circuit_breaker_failures,
+            circuit_breaker_cooldown_secs: config.circuit_breaker_cooldown_secs,
+        };
+        let cancellation = CancellationToken::new();
+        self.intent_tip_cancellation = Some(cancellation.clone());
+        self.intent_tip_state = IntentTipState::Debouncing {
+            generation: request.generation,
+        };
+        let service = self.services.intent_tips.clone();
+        tracing::debug!(
+            target: "nexus::intent_tip",
+            generation = request.generation,
+            debounce_ms = config.debounce_ms,
+            input_bytes = request.text.len(),
+            "eligible natural-language draft scheduled for local Cactus/Needle tip"
+        );
+        let generation = request.generation;
+        let expected_text = Arc::clone(&request.text);
+        let task = cx.spawn_in(window, async move |this, cx| {
+            Timer::after(Duration::from_millis(config.debounce_ms)).await;
+            if cancellation.is_cancelled() {
+                return;
+            }
+            let proceed = this
+                .update_in(cx, |this, _, cx| {
+                    if cancellation.is_cancelled()
+                        || this.controller.editor_generation != generation
+                        || this.controller.editor_snapshot.text.as_ref() != expected_text.as_ref()
+                        || this.history_incognito
+                        || this.overlay.is_some()
+                        || this.resolved_suggestion().is_some()
+                    {
+                        return false;
+                    }
+                    this.intent_tip_state = IntentTipState::InFlight { generation };
+                    tracing::info!(
+                        target: "nexus::intent_tip",
+                        generation,
+                        "debounce completed; enqueueing local Cactus/Needle inference"
+                    );
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+            if !proceed || cancellation.is_cancelled() {
+                return;
+            }
+            let receiver = match service.request(request) {
+                Ok(receiver) => receiver,
+                Err(error) => {
+                    tracing::warn!(target: "nexus::intent_tip", %error, "local command-tip worker rejected request");
+                    let _ = this.update_in(cx, |this, _, cx| {
+                        if this.controller.editor_generation == generation {
+                            this.intent_tip_state = IntentTipState::Suppressed(
+                                IntentTipSuppressReason::ModelUnavailable,
+                            );
+                            cx.notify();
+                        }
+                    });
+                    return;
+                }
+            };
+            let Ok(result) = receiver.recv_async().await else {
+                return;
+            };
+            if cancellation.is_cancelled() {
+                return;
+            }
+            let _ = this.update_in(cx, |this, _, cx| {
+                if cancellation.is_cancelled()
+                    || this.controller.editor_generation != generation
+                    || this.controller.editor_snapshot.text.as_ref() != expected_text.as_ref()
+                {
+                    tracing::debug!(
+                        target: "nexus::intent_tip",
+                        generation,
+                        "dropping stale Cactus/Needle result"
+                    );
+                    return;
+                }
+                this.intent_tip_state = match result {
+                    IntentTipResult::Suggestion(tip) => IntentTipState::Ready(tip),
+                    IntentTipResult::NoMatch(reason) => IntentTipState::Suppressed(reason),
+                    IntentTipResult::Unavailable => IntentTipState::Suppressed(
+                        IntentTipSuppressReason::ModelUnavailable,
+                    ),
+                };
+                cx.notify();
+            });
+        });
+        self.intent_tip_task = Some(task);
+    }
+
+    fn accept_intent_tip(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(tip) = self.current_intent_tip().cloned() else {
+            return false;
+        };
+        let command = tip.command.to_string();
+        tracing::info!(
+            target: "nexus::intent_tip",
+            action = %tip.action_id,
+            confidence = tip.confidence,
+            inference_ms = tip.inference_ms,
+            command_bytes = command.len(),
+            "local Cactus/Needle command tip accepted into composer draft; command is not submitted"
+        );
+        self.invalidate_intent_tip(IntentTipSuppressReason::Stale);
+        self.composer
+            .update(cx, |input, cx| set_input_value(input, &command, window, cx));
+        self.last_editor_text = command;
+        self.update_editor_snapshot(window, cx);
+        self.refresh_editor_semantics(cx);
+        true
     }
 
     fn update_editor_snapshot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -5145,13 +5416,25 @@ impl PaneView {
             password_like,
             remote_context: self.snapshot.cwd_is_remote,
         };
-        self.controller.update_snapshot(
+        self.controller.update_snapshot_with_suggestion_policy(
             snapshot,
             &self.services.history,
             self.config.ergonomics.autosuggestions.max_buffer_bytes,
             self.config.ergonomics.autosuggestions.max_suggestion_bytes,
+            !self.history_incognito,
+            self.config
+                .ergonomics
+                .autosuggestions
+                .contextual_next_command,
         );
-        if editor_is_empty || !uses_shell_diagnostics {
+        self.validate_current_contextual_suggestion();
+        if editor_is_empty {
+            self.path_decorations.clear();
+            self.command_decorations.clear();
+            self.refresh_editor_semantics(cx);
+            return;
+        }
+        if !uses_shell_diagnostics {
             self.path_decorations.clear();
             self.command_decorations.clear();
             self.controller.hide_suggestion();
@@ -5234,6 +5517,7 @@ impl PaneView {
                 session_template_id: Some(session_template_id),
                 session_id: None,
                 tab_lineage_id: None,
+                remote_context: Some(true),
                 failures_only: false,
                 user_commands_only: true,
                 limit: 500,
@@ -5661,6 +5945,7 @@ impl PaneView {
                         .workspace_context
                         .as_ref()
                         .map(|context| context.workspace_generation),
+                    remote_context: self.snapshot.cwd_is_remote || block.flags.remote_context,
                     started_at: block.started_at.unwrap_or(block.created_at),
                     incognito: false,
                 };
@@ -5678,6 +5963,451 @@ impl PaneView {
                 );
             }
         }
+    }
+
+    fn maybe_trigger_next_command_prediction(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.config.ergonomics.autosuggestions.enabled
+            || !self
+                .config
+                .ergonomics
+                .autosuggestions
+                .contextual_next_command
+            || !self.config.ergonomics.history.enabled
+        {
+            self.controller
+                .suppress_next_command(NextCommandSuppressReason::Disabled);
+            return;
+        }
+        let Some(block) = self
+            .snapshot
+            .blocks
+            .iter()
+            .rev()
+            .find(|block| !block.is_running() && block.completed_at.is_some())
+            .cloned()
+        else {
+            return;
+        };
+        if self.next_command_last_triggered_block == Some(block.id) {
+            return;
+        }
+        if block.session_id != self.session_id || !self.user_command_submitted {
+            return;
+        }
+        if !next_command_user_block_source(block.source) {
+            self.next_command_last_triggered_block = Some(block.id);
+            self.controller
+                .suppress_next_command(NextCommandSuppressReason::NonUserBlock);
+            tracing::debug!(
+                target: "nexus::next_command",
+                block_id = %block.id,
+                source = ?block.source,
+                "next command prediction suppressed for non-user block"
+            );
+            return;
+        }
+        if self.history_incognito || block.flags.private_submission {
+            self.next_command_last_triggered_block = Some(block.id);
+            self.controller
+                .suppress_next_command(NextCommandSuppressReason::PrivateMode);
+            tracing::debug!(
+                target: "nexus::next_command",
+                block_id = %block.id,
+                "next command prediction suppressed by private mode"
+            );
+            return;
+        }
+        if !self
+            .services
+            .history
+            .command_is_safe_for_context(&block.command)
+        {
+            self.next_command_last_triggered_block = Some(block.id);
+            self.controller
+                .suppress_next_command(NextCommandSuppressReason::SensitiveCommand);
+            tracing::debug!(
+                target: "nexus::next_command",
+                block_id = %block.id,
+                "next command prediction suppressed for sensitive command"
+            );
+            return;
+        }
+        if !matches!(self.effective_mode(), InteractionMode::NativePrompt)
+            || self.snapshot.active_block.is_some()
+            || !self.snapshot.shell_integration_detected()
+        {
+            self.controller
+                .suppress_next_command(NextCommandSuppressReason::PromptUnavailable);
+            return;
+        }
+        self.next_command_last_triggered_block = Some(block.id);
+
+        // Synchronize the editor snapshot only on the semantic completion edge. This is not
+        // part of the PTY-output hot path, and it guarantees that the async result is tied to
+        // the exact empty NativePrompt generation that requested it.
+        self.update_editor_snapshot(window, cx);
+        let editor = &self.controller.editor_snapshot;
+        if !editor.text.is_empty()
+            || editor.selection.is_some()
+            || editor.ime_active
+            || editor.paste_active
+            || editor.password_like
+        {
+            self.controller
+                .suppress_next_command(NextCommandSuppressReason::DraftBusy);
+            return;
+        }
+
+        let generation = self.controller.begin_next_command_prediction(block.id);
+        let request = HistoryTransitionRequest {
+            request_generation: generation,
+            completed_command: block.command.clone(),
+            shell_family: self.shell_family().as_str().to_owned(),
+            session_id: block.session_id,
+            tab_lineage_id: self.tab_lineage_id,
+            cwd: block.cwd_before.clone(),
+            git_root: self.controller.git_context.repository_root.clone(),
+            git_branch: self
+                .controller
+                .git_context
+                .display_branch()
+                .map(ToOwned::to_owned),
+            project_workspace_id: self
+                .workspace_context
+                .as_ref()
+                .map(|context| context.workspace_id.to_string()),
+            session_template_id: self.history_session_template_id(),
+            exit_code: block.exit_code,
+            remote_context: self.snapshot.cwd_is_remote || block.flags.remote_context,
+            max_examples: MAX_CONTEXTUAL_HISTORY_EXAMPLES,
+        };
+        let receiver = self.services.history.contextual_transitions(request);
+        let requested_at = Instant::now();
+        tracing::debug!(
+            target: "nexus::next_command",
+            generation,
+            block_id = %block.id,
+            remote = self.snapshot.cwd_is_remote,
+            "next command contextual history query started"
+        );
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let result = receiver.recv_async().await;
+            let elapsed_ms = u64::try_from(requested_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let _ = this.update_in(cx, |this, _window, cx| match result {
+                Ok(Ok(result)) => {
+                    if !this
+                        .controller
+                        .next_command_result_is_current(generation, block.id)
+                    {
+                        tracing::debug!(
+                            target: "nexus::next_command",
+                            generation,
+                            block_id = %block.id,
+                            elapsed_ms,
+                            "stale next command history result dropped"
+                        );
+                        return;
+                    }
+                    tracing::debug!(
+                        target: "nexus::next_command",
+                        generation,
+                        block_id = %block.id,
+                        examples = result.transitions.len(),
+                        exact_examples = result.exact_invocation_examples,
+                        persistent_examples = result.persistent_cache_examples,
+                        elapsed_ms,
+                        "next command contextual history query completed"
+                    );
+                    let remote_preview_result = result.clone();
+                    this.controller.apply_contextual_history_result(
+                        block.id,
+                        result,
+                        this.config.ergonomics.autosuggestions.max_suggestion_bytes,
+                    );
+                    let candidate = this.validate_current_contextual_suggestion();
+                    if let Some(candidate) = candidate {
+                        tracing::info!(
+                            target: "nexus::next_command",
+                            generation,
+                            block_id = %block.id,
+                            source = ?candidate.source,
+                            observations = candidate.observations,
+                            confidence = candidate.confidence,
+                            elapsed_ms,
+                            "local contextual next command suggestion presented"
+                        );
+                    } else {
+                        tracing::info!(
+                            target: "nexus::next_command",
+                            generation,
+                            block_id = %block.id,
+                            history_examples = remote_preview_result.transitions.len(),
+                            elapsed_ms,
+                            "local next command confidence insufficient; hypothetical server request prepared"
+                        );
+                        this.log_next_command_remote_preview(
+                            generation,
+                            block.id,
+                            &remote_preview_result,
+                        );
+                    }
+                    cx.notify();
+                }
+                Ok(Err(error)) => {
+                    if this.controller.next_command_result_is_current(generation, block.id) {
+                        this.controller
+                            .invalidate_next_command(NextCommandSuppressReason::Stale);
+                    }
+                    tracing::warn!(
+                        target: "nexus::next_command",
+                        generation,
+                        block_id = %block.id,
+                        elapsed_ms,
+                        %error,
+                        "next command history query failed"
+                    );
+                }
+                Err(error) => {
+                    if this.controller.next_command_result_is_current(generation, block.id) {
+                        this.controller
+                            .invalidate_next_command(NextCommandSuppressReason::Stale);
+                    }
+                    tracing::debug!(
+                        target: "nexus::next_command",
+                        generation,
+                        block_id = %block.id,
+                        elapsed_ms,
+                        %error,
+                        "next command history response channel closed"
+                    );
+                }
+            });
+        });
+        self._tasks.push(task);
+    }
+
+    fn validate_current_contextual_suggestion(&mut self) -> Option<NextCommandCandidate> {
+        let mut excluded = HashSet::<String>::new();
+        for _ in 0..MAX_RANKED_CONTEXTUAL_CANDIDATES {
+            let Some(suggestion) = self.controller.suggestion.clone() else {
+                return None;
+            };
+            if !matches!(
+                suggestion.source,
+                CompletionSource::ContextualHistory | CompletionSource::ContextualPrefix
+            ) {
+                return None;
+            }
+            if self.next_command_candidate_is_valid(&suggestion.full_text) {
+                return self.controller.active_next_command_candidate();
+            }
+            tracing::debug!(
+                target: "nexus::next_command",
+                source = ?suggestion.source,
+                "contextual next command candidate rejected by local command validity caches"
+            );
+            excluded.insert(suggestion.full_text.to_string());
+            self.controller.reselect_contextual_candidate_excluding(
+                &excluded,
+                self.config.ergonomics.autosuggestions.max_suggestion_bytes,
+            );
+        }
+        None
+    }
+
+    fn next_command_candidate_is_valid(&self, command: &str) -> bool {
+        let mut snapshot = self.controller.editor_snapshot.clone();
+        snapshot.text = Arc::from(command);
+        snapshot.cursor_byte = command.len();
+        snapshot.selection = None;
+        snapshot.ime_active = false;
+        snapshot.paste_active = false;
+        snapshot.password_like = false;
+        let decorations = self
+            .services
+            .completion
+            .command_decorations_for_environment(
+                &snapshot,
+                self.workspace_context
+                    .as_ref()
+                    .map(|context| context.environment_digest.as_str()),
+            );
+        !decorations.iter().any(|decoration| {
+            matches!(
+                decoration.state,
+                CommandValidityState::Missing
+                    | CommandValidityState::NotExecutablePath
+                    | CommandValidityState::PermissionDenied
+            )
+        })
+    }
+
+    fn log_next_command_remote_preview(
+        &self,
+        generation: u64,
+        completed_block_id: BlockId,
+        history_result: &HistoryTransitionResult,
+    ) {
+        if self.history_incognito {
+            return;
+        }
+        let Some(preview) =
+            self.build_next_command_remote_preview(generation, completed_block_id, history_result)
+        else {
+            return;
+        };
+        tracing::debug!(
+            target: "nexus::next_command",
+            generation,
+            preview = ?preview,
+            "HYPOTHETICAL ONLY: this bounded/redacted payload would be eligible for a future server next-command request; no network request was made"
+        );
+    }
+
+    fn build_next_command_remote_preview(
+        &self,
+        generation: u64,
+        completed_block_id: BlockId,
+        history_result: &HistoryTransitionResult,
+    ) -> Option<NextCommandRemotePreview> {
+        let block = self
+            .snapshot
+            .blocks
+            .iter()
+            .find(|block| block.id == completed_block_id)?;
+        if block.flags.private_submission
+            || !self
+                .services
+                .history
+                .command_is_safe_for_context(&block.command)
+        {
+            return None;
+        }
+        let per_block_budget = (self.config.ai.max_context_bytes / 12).clamp(
+            NEXT_COMMAND_MIN_BLOCK_CONTEXT_BYTES,
+            NEXT_COMMAND_MAX_BLOCK_CONTEXT_BYTES,
+        );
+        let history_command_budget = (self.config.ai.max_context_bytes
+            / MAX_CONTEXTUAL_HISTORY_EXAMPLES.saturating_mul(8).max(1))
+        .clamp(256, 4 * 1024);
+        let current_excerpt = next_command_output_excerpt(block, per_block_budget);
+        let current_command =
+            sanitize_context_fragment(&block.command, history_command_budget).text;
+        let block_index = self
+            .snapshot
+            .blocks
+            .iter()
+            .position(|candidate| candidate.id == block.id)
+            .unwrap_or_default();
+        let block_context = NextCommandCompletedBlockContext {
+            block_id: block.id,
+            block_index,
+            session_id: block.session_id,
+            command: current_command,
+            output_excerpt: current_excerpt.text,
+            output_truncated: current_excerpt.truncated,
+            exit_code: block.exit_code,
+            cwd: block.cwd_before.clone(),
+            shell: self.shell_family().as_str().to_owned(),
+            git_branch: self
+                .controller
+                .git_context
+                .display_branch()
+                .map(ToOwned::to_owned),
+            started_at: block.started_at.unwrap_or(block.created_at),
+            completed_at: block.completed_at.unwrap_or(block.created_at),
+            os: std::env::consts::OS.to_owned(),
+            host_context: (!self.snapshot.cwd_is_remote && !block.flags.remote_context)
+                .then(|| self.history_session_template_id())
+                .flatten(),
+            remote: self.snapshot.cwd_is_remote || block.flags.remote_context,
+        };
+        let recent_blocks = self
+            .snapshot
+            .blocks
+            .iter()
+            .rev()
+            .filter(|candidate| {
+                !candidate.is_running()
+                    && candidate.completed_at.is_some()
+                    && candidate.session_id == block.session_id
+                    && (self.snapshot.cwd_is_remote || candidate.flags.remote_context)
+                        == (self.snapshot.cwd_is_remote || block.flags.remote_context)
+                    && !candidate.flags.private_submission
+                    && next_command_user_block_source(candidate.source)
+                    && self
+                        .services
+                        .history
+                        .command_is_safe_for_context(&candidate.command)
+            })
+            .take(MAX_RECENT_BLOCK_CONTEXT)
+            .map(|candidate| {
+                let excerpt = next_command_output_excerpt(candidate, per_block_budget);
+                NextCommandRecentBlock {
+                    command: sanitize_context_fragment(&candidate.command, history_command_budget)
+                        .text,
+                    output_excerpt: excerpt.text,
+                    output_truncated: excerpt.truncated,
+                    exit_code: candidate.exit_code,
+                    cwd: candidate.cwd_before.clone(),
+                    git_branch: (candidate.id == block.id)
+                        .then(|| {
+                            self.controller
+                                .git_context
+                                .display_branch()
+                                .map(ToOwned::to_owned)
+                        })
+                        .flatten(),
+                    duration_ms: candidate.duration_ms,
+                }
+            })
+            .collect::<Vec<_>>();
+        let mut recent_blocks = recent_blocks;
+        recent_blocks.reverse();
+        let history_context = next_command_remote_history_context(
+            history_result,
+            history_command_budget,
+            self.snapshot.cwd_is_remote || block.flags.remote_context,
+        );
+        let previous_feedback = self
+            .controller
+            .last_next_command_feedback()
+            .map(|mut feedback| {
+                feedback.predicted_command = Arc::from(
+                    sanitize_context_fragment(&feedback.predicted_command, history_command_budget)
+                        .text,
+                );
+                feedback.actual_command = feedback.actual_command.map(|command| {
+                    Arc::from(sanitize_context_fragment(&command, history_command_budget).text)
+                });
+                feedback
+            });
+        Some(NextCommandRemotePreview {
+            generation,
+            session_id: self.session_id,
+            tab_lineage_id: self.tab_lineage_id,
+            prefix: sanitize_context_fragment(
+                self.controller.editor_snapshot.text.as_ref(),
+                history_command_budget,
+            )
+            .text,
+            recent_blocks,
+            rejected_suggestions: Vec::new(),
+            history_context,
+            system_context: NextCommandSystemContext {
+                os: std::env::consts::OS.to_owned(),
+                distribution: self.snapshot.shell_integration.remote_platform.clone(),
+                shell_name: self.shell_family().as_str().to_owned(),
+                shell_version: None,
+                remote: self.snapshot.cwd_is_remote,
+            },
+            block_context,
+            previous_feedback,
+        })
     }
 
     fn handle_clipboard_request(&mut self, cx: &mut Context<Self>) {
@@ -7219,6 +7949,7 @@ impl PaneView {
             session_template_id: self.history_session_template_id(),
             session_id: None,
             tab_lineage_id: None,
+            remote_context: Some(self.snapshot.cwd_is_remote),
             failures_only: false,
             user_commands_only: true,
             limit: 420,
@@ -7399,6 +8130,9 @@ impl PaneView {
             self.accept_picker(&PickerAccept, window, cx);
             return;
         }
+        if self.accept_intent_tip(window, cx) {
+            return;
+        }
         self.open_completion_with_trigger(CompletionTrigger::Tab, window, cx);
     }
 
@@ -7433,11 +8167,22 @@ impl PaneView {
             let cursor_at_end = input_cursor_byte(&composer) == buffer.len();
             (buffer, cursor_at_end)
         };
-        if cursor_at_end
-            && let Some(value) = self
-                .resolved_suggestion()
-                .and_then(|suggestion| suggestion.accept_all(&buffer))
+        let resolved = cursor_at_end.then(|| self.resolved_suggestion()).flatten();
+        if let Some(suggestion) = resolved
+            && let Some(value) = suggestion.accept_all(&buffer)
         {
+            self.controller
+                .note_next_command_suggestion_accepted(&suggestion);
+            if matches!(
+                suggestion.source,
+                CompletionSource::ContextualHistory | CompletionSource::ContextualPrefix
+            ) {
+                tracing::debug!(
+                    target: "nexus::next_command",
+                    source = ?suggestion.source,
+                    "contextual next command suggestion accepted into draft"
+                );
+            }
             self.composer
                 .update(cx, |input, cx| set_input_value(input, &value, window, cx));
             self.update_editor_snapshot(window, cx);
@@ -11003,7 +11748,7 @@ impl PaneView {
     }
 
     fn resolved_suggestion(&self) -> Option<Suggestion> {
-        if !self.config.ergonomics.autosuggestions.enabled {
+        if !self.config.ergonomics.autosuggestions.enabled || self.history_incognito {
             return None;
         }
         if let Some(suggestion) = self
@@ -11035,7 +11780,10 @@ impl PaneView {
         // This query is served entirely from HistoryService's bounded in-memory cache; no
         // SQLite or shell-file I/O is performed during paint. It preserves ghost suggestions
         // for commands learned in another tab even before the current pane has produced blocks.
-        let hot_history = self.services.history.hot_candidates(prefix, 64);
+        let hot_history = self
+            .services
+            .history
+            .hot_candidates_scoped(prefix, 64, Some(false));
         let command = self
             .snapshot
             .blocks
@@ -11394,11 +12142,13 @@ impl PaneView {
             return;
         }
         if is_tab_key(key) && plain {
-            // Tab is reserved for the completion popup. Ghost text is committed only
-            // with Right Arrow; if no command candidates exist, completion falls back
-            // to the current-directory file/path picker.
+            // Cactus command tips are a separate non-executing layer above completion.
+            // Tab inserts a current validated tip; without one, existing completion behavior
+            // remains unchanged. Inline history ghost text is still Right-Arrow-only.
             cx.stop_propagation();
-            self.open_completion_with_trigger(CompletionTrigger::Tab, window, cx);
+            if !self.accept_intent_tip(window, cx) {
+                self.open_completion_with_trigger(CompletionTrigger::Tab, window, cx);
+            }
             return;
         }
         if is_right_key(key) && plain {
@@ -11493,6 +12243,11 @@ impl PaneView {
                 window,
             )
         });
+        let command_tip = if interactive && inline_ghost.is_none() {
+            self.current_intent_tip().cloned()
+        } else {
+            None
+        };
         let workspace_search_active = self
             .overlay
             .as_ref()
@@ -11558,6 +12313,8 @@ impl PaneView {
         } else if workspace_search_active {
             "Live workspace search · Enter opens · Esc or empty Backspace returns to Shell"
                 .to_owned()
+        } else if command_tip.is_some() {
+            "Tab use local command tip · → accept history hint · ⌃R history · ⇧⌘F search".to_owned()
         } else {
             "Tab complete · → accept hint · ⌃R history · ⇧⌘F search · ⌃T path".to_owned()
         };
@@ -11569,6 +12326,7 @@ impl PaneView {
         };
         let root = div()
             .key_context(prompt_context)
+            .relative()
             .flex()
             .flex_col()
             .flex_shrink_0()
@@ -11643,6 +12401,14 @@ impl PaneView {
                     cx.listener(|this, _, _, cx| {
                         this.history_incognito = !this.history_incognito;
                         this.reset_prompt_history_navigation();
+                        this.invalidate_intent_tip(IntentTipSuppressReason::Private);
+                        if this.history_incognito {
+                            this.controller
+                                .suppress_next_command(NextCommandSuppressReason::PrivateMode);
+                        } else {
+                            this.controller
+                                .invalidate_next_command(NextCommandSuppressReason::Stale);
+                        }
                         this.status_message = Some(if this.history_incognito {
                             "Private mode enabled; commands remain visible in this tab but are excluded from Nexus and shell history.".to_owned()
                         } else {
@@ -11925,7 +12691,54 @@ impl PaneView {
                 .child(right_controls),
         )
         .when_some(editor_surface, |this, editor_surface| {
-            this.child(editor_surface)
+            this.child(
+                div()
+                    .relative()
+                    .flex_shrink_0()
+                    .w_full()
+                    .h(px(metrics.editor_height))
+                    .when_some(command_tip.clone(), |this, tip| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .left(px(COMPOSER_PROMPT_COLUMN_WIDTH + 4.0))
+                                .right(px(2.0))
+                                .bottom(px(metrics.editor_height + 1.0))
+                                .h(px(18.0))
+                                .flex()
+                                .items_center()
+                                .min_w_0()
+                                .px_2()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(Palette::border())
+                                .bg(Palette::surface_raised())
+                                .font_family(font_family.clone())
+                                .text_size(px(9.5))
+                                .text_color(Palette::muted())
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .child(tip.command.to_string()),
+                                )
+                                .child(
+                                    div()
+                                        .ml_2()
+                                        .flex_shrink_0()
+                                        .px_1()
+                                        .rounded_sm()
+                                        .bg(Palette::accent_soft())
+                                        .text_color(Palette::accent())
+                                        .child("TAB"),
+                                ),
+                        )
+                    })
+                    .child(editor_surface),
+            )
         })
         .child(
             div()
@@ -17485,6 +18298,118 @@ fn is_overlay_enter_artifact(previous: &str, current: &str) -> bool {
             previous.as_bytes().get(..index) == Some(&current.as_bytes()[..index])
                 && previous.as_bytes().get(index..) == Some(&current.as_bytes()[index + 1..])
         })
+}
+
+#[derive(Clone, Debug)]
+struct NextCommandOutputExcerpt {
+    text: String,
+    truncated: bool,
+}
+
+fn next_command_user_block_source(source: CommandSource) -> bool {
+    matches!(
+        source,
+        CommandSource::Typed
+            | CommandSource::History
+            | CommandSource::Completion
+            | CommandSource::FilePicker
+            | CommandSource::Suggestion
+            | CommandSource::Rerun
+            | CommandSource::Paste
+    )
+}
+
+fn next_command_output_excerpt(block: &BlockRecord, max_bytes: usize) -> NextCommandOutputExcerpt {
+    if max_bytes == 0 || block.output.is_empty() {
+        return NextCommandOutputExcerpt {
+            text: String::new(),
+            truncated: block.effective_output_total_lines() > 0,
+        };
+    }
+
+    // Context building deliberately samples only bounded head/tail windows. It must never call
+    // BlockRecord::plain_output() for a huge transcript because next-command prediction is a
+    // semantic side service, not a reason to materialize the virtualized terminal history.
+    let retained = block.output.as_ref();
+    let head_len = retained.len().min(NEXT_COMMAND_OUTPUT_TOP_LINES);
+    let remaining = retained.len().saturating_sub(head_len);
+    let tail_len = remaining.min(NEXT_COMMAND_OUTPUT_BOTTOM_LINES);
+    let tail_start = retained.len().saturating_sub(tail_len);
+    let omitted_between = tail_start > head_len;
+    let mut raw = String::new();
+    for line in retained.iter().take(head_len) {
+        if !raw.is_empty() {
+            raw.push('\n');
+        }
+        raw.push_str(&line.plain_text());
+    }
+    if omitted_between {
+        if !raw.is_empty() {
+            raw.push('\n');
+        }
+        raw.push_str("[... output omitted ...]");
+    }
+    for line in retained.iter().skip(tail_start) {
+        if !raw.is_empty() {
+            raw.push('\n');
+        }
+        raw.push_str(&line.plain_text());
+    }
+
+    let sanitized = sanitize_context_fragment(&raw, max_bytes);
+    NextCommandOutputExcerpt {
+        text: sanitized.text,
+        truncated: omitted_between
+            || sanitized.truncated
+            || block.flags.output_truncated_before
+            || block.flags.output_truncated_after
+            || block.effective_output_total_lines() > retained.len(),
+    }
+}
+
+fn next_command_remote_history_context(
+    history_result: &HistoryTransitionResult,
+    max_command_bytes: usize,
+    remote: bool,
+) -> Vec<nexus_history::HistoryTransition> {
+    let mut transitions = history_result
+        .transitions
+        .iter()
+        .take(MAX_CONTEXTUAL_HISTORY_EXAMPLES)
+        .cloned()
+        .collect::<Vec<_>>();
+    for transition in &mut transitions {
+        for entry in &mut transition.previous {
+            sanitize_next_command_remote_history_entry(entry, max_command_bytes, remote);
+        }
+        sanitize_next_command_remote_history_entry(
+            &mut transition.anchor,
+            max_command_bytes,
+            remote,
+        );
+        sanitize_next_command_remote_history_entry(&mut transition.next, max_command_bytes, remote);
+    }
+    transitions
+}
+
+fn sanitize_next_command_remote_history_entry(
+    entry: &mut nexus_history::HistoryTransitionEntry,
+    max_command_bytes: usize,
+    remote: bool,
+) {
+    entry.command = sanitize_context_fragment(&entry.command, max_command_bytes).text;
+    // Normalized text is useful to the local scorer, but a future provider needs only the
+    // bounded command plus contextual metadata. Do not duplicate user content.
+    entry.normalized_command.clear();
+    entry.session_id = None;
+    entry.tab_lineage_id = None;
+    entry.block_id = None;
+    entry.project_workspace_id = None;
+    entry.session_template_id = None;
+    if remote {
+        // Remote host/user identity is intentionally not part of the provider preview.
+        entry.git_root = None;
+    }
 }
 
 fn shell_diagnostics_enabled(overlay_kind: Option<OverlayKind>, text: &str) -> bool {

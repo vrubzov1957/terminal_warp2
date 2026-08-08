@@ -3,11 +3,17 @@
 //! The native editor remains the only owner of the draft. Providers only
 //! return immutable, generation-bound suggestions and replacement ranges.
 
+pub mod next_command;
+
 use flume::{Receiver, Sender};
+use next_command::{
+    NextCommandCandidate, NextCommandFeedback, NextCommandSource, NextCommandState,
+    NextCommandSuppressReason, ZeroStatePredictionContext,
+};
 use nexus_domain::{
     ByteRange, CandidateId, CompletionConfig, InteractionMode, RequestId, SessionId, ShellFamily,
 };
-use nexus_history::{HistoryEntry, HistoryService};
+use nexus_history::{HistoryEntry, HistoryService, HistoryTransitionResult};
 use nexus_intelligence::{
     CancellationToken, CommandTokenState, FileCandidate, FileScanOptions, FileScanRequest,
     FileScanner, GitContext, GitContextService, GitRefRequest, QuoteContext, ShellCatalog,
@@ -216,6 +222,8 @@ pub enum CompletionSource {
     Executable,
     Filesystem,
     History,
+    ContextualHistory,
+    ContextualPrefix,
     Environment,
     Git,
     Project,
@@ -408,6 +416,50 @@ impl CompletionBroker {
             digest,
             path,
         );
+    }
+
+    #[must_use]
+    pub fn available_commands_for_environment(
+        &self,
+        names: &[String],
+        shell_family: ShellFamily,
+        environment_digest: Option<&str>,
+    ) -> HashSet<String> {
+        if names.is_empty() {
+            return HashSet::new();
+        }
+        let catalog = self.catalog.read();
+        let aliases = catalog
+            .names_by_kind(ShellSymbolKind::Alias)
+            .collect::<HashSet<_>>();
+        let functions = catalog
+            .names_by_kind(ShellSymbolKind::Function)
+            .collect::<HashSet<_>>();
+        let builtins = catalog
+            .names_by_kind(ShellSymbolKind::Builtin)
+            .chain(static_builtins(shell_family).iter().copied())
+            .collect::<HashSet<_>>();
+        let process_executables = self.path_cache.read();
+        let environment_caches = self.environment_path_caches.read();
+        let environment_catalog =
+            environment_digest.and_then(|digest| environment_caches.get(digest));
+        let executables: &[String] = match (environment_digest, environment_catalog) {
+            (Some(_), Some(Some(values))) => values.as_slice(),
+            (Some(_), Some(None) | None) => &[],
+            (None, _) => process_executables.as_slice(),
+        };
+        names
+            .iter()
+            .filter(|name| {
+                aliases.contains(name.as_str())
+                    || functions.contains(name.as_str())
+                    || builtins.contains(name.as_str())
+                    || executables
+                        .binary_search_by(|candidate| candidate.as_str().cmp(name.as_str()))
+                        .is_ok()
+            })
+            .cloned()
+            .collect()
     }
 
     #[must_use]
@@ -610,10 +662,16 @@ pub struct ErgonomicsController {
     pub editor_generation: u64,
     pub editor_snapshot: EditorSnapshot,
     pub suggestion: Option<Suggestion>,
+    pub next_command_state: NextCommandState,
     pub syntax: SyntaxAnalysis,
     pub git_context: GitContext,
     pub overlay_generation: u64,
     hidden_suggestion_generation: Option<u64>,
+    next_command_generation: u64,
+    next_command_context: Option<ZeroStatePredictionContext>,
+    active_next_command_candidate: Option<NextCommandCandidate>,
+    active_next_command_accepted: bool,
+    last_next_command_feedback: Option<NextCommandFeedback>,
     cancellation: HashMap<&'static str, CancellationToken>,
 }
 
@@ -626,21 +684,62 @@ impl ErgonomicsController {
             editor_generation: 0,
             editor_snapshot: EditorSnapshot::empty(session_id),
             suggestion: None,
+            next_command_state: NextCommandState::Idle,
             syntax: SyntaxAnalysis::default(),
             git_context: GitContext::default(),
             overlay_generation: 0,
             hidden_suggestion_generation: None,
+            next_command_generation: 0,
+            next_command_context: None,
+            active_next_command_candidate: None,
+            active_next_command_accepted: false,
+            last_next_command_feedback: None,
             cancellation: HashMap::new(),
         }
     }
 
     pub fn update_snapshot(
         &mut self,
-        mut snapshot: EditorSnapshot,
+        snapshot: EditorSnapshot,
         history: &HistoryService,
         max_buffer_bytes: usize,
         max_suggestion_bytes: usize,
     ) {
+        self.update_snapshot_with_suggestion_policy(
+            snapshot,
+            history,
+            max_buffer_bytes,
+            max_suggestion_bytes,
+            true,
+            true,
+        );
+    }
+
+    pub fn update_snapshot_with_suggestion_policy(
+        &mut self,
+        mut snapshot: EditorSnapshot,
+        history: &HistoryService,
+        max_buffer_bytes: usize,
+        max_suggestion_bytes: usize,
+        allow_history_suggestions: bool,
+        allow_contextual_next_command: bool,
+    ) {
+        if !allow_contextual_next_command
+            && (self.next_command_context.is_some()
+                || matches!(
+                    self.next_command_state,
+                    NextCommandState::Pending { .. } | NextCommandState::Ready(_)
+                ))
+        {
+            self.invalidate_next_command(NextCommandSuppressReason::Disabled);
+        }
+        if snapshot.session_id != self.editor_snapshot.session_id {
+            self.invalidate_next_command(NextCommandSuppressReason::SessionChanged);
+        } else if matches!(self.next_command_state, NextCommandState::Pending { .. })
+            && snapshot.text != self.editor_snapshot.text
+        {
+            self.invalidate_next_command(NextCommandSuppressReason::Stale);
+        }
         self.cancel_all();
         self.editor_generation = self.editor_generation.saturating_add(1);
         snapshot.generation = self.editor_generation;
@@ -653,13 +752,24 @@ impl ErgonomicsController {
             SyntaxAnalysis::default()
         };
         self.editor_snapshot = snapshot;
-        self.suggestion =
-            self.compute_history_suggestion(history, max_buffer_bytes, max_suggestion_bytes);
+        self.suggestion = if allow_history_suggestions {
+            let contextual = if allow_contextual_next_command {
+                self.compute_contextual_next_command_suggestion(max_suggestion_bytes)
+            } else {
+                None
+            };
+            contextual.or_else(|| {
+                self.compute_history_suggestion(history, max_buffer_bytes, max_suggestion_bytes)
+            })
+        } else {
+            None
+        };
     }
 
     pub fn transition(&mut self, mode: ErgonomicsMode) {
         if !mode.allows_prompt_features() {
             self.cancel_all();
+            self.suppress_next_command(NextCommandSuppressReason::PromptUnavailable);
             self.suggestion = None;
         }
         self.mode = mode;
@@ -678,6 +788,183 @@ impl ErgonomicsController {
             .is_some_and(|value| value.generation == self.editor_generation)
     }
 
+    pub fn begin_next_command_prediction(
+        &mut self,
+        completed_block_id: nexus_domain::BlockId,
+    ) -> u64 {
+        self.next_command_generation = self.next_command_generation.saturating_add(1);
+        self.next_command_context = None;
+        self.active_next_command_candidate = None;
+        self.active_next_command_accepted = false;
+        if self.suggestion.as_ref().is_some_and(|suggestion| {
+            matches!(
+                suggestion.source,
+                CompletionSource::ContextualHistory | CompletionSource::ContextualPrefix
+            )
+        }) {
+            self.suggestion = None;
+        }
+        self.next_command_state = NextCommandState::Pending {
+            generation: self.next_command_generation,
+            completed_block_id,
+        };
+        self.next_command_generation
+    }
+
+    #[must_use]
+    pub fn next_command_result_is_current(
+        &self,
+        generation: u64,
+        completed_block_id: nexus_domain::BlockId,
+    ) -> bool {
+        matches!(
+            self.next_command_state,
+            NextCommandState::Pending {
+                generation: pending_generation,
+                completed_block_id: pending_block_id,
+            } if pending_generation == generation && pending_block_id == completed_block_id
+        )
+    }
+
+    pub fn apply_contextual_history_result(
+        &mut self,
+        completed_block_id: nexus_domain::BlockId,
+        result: HistoryTransitionResult,
+        max_suggestion_bytes: usize,
+    ) -> Option<NextCommandCandidate> {
+        if !self.next_command_result_is_current(result.request_generation, completed_block_id) {
+            return None;
+        }
+        let context = ZeroStatePredictionContext::from_history_result(completed_block_id, result);
+        self.next_command_context = Some(context);
+        let candidate = self.contextual_candidate_for_current_snapshot(max_suggestion_bytes);
+        if let Some(candidate) = candidate.as_ref() {
+            self.install_contextual_candidate(candidate.clone(), max_suggestion_bytes);
+        } else {
+            self.next_command_state = NextCommandState::Idle;
+            self.active_next_command_candidate = None;
+        }
+        candidate
+    }
+
+    pub fn reselect_contextual_candidate_excluding(
+        &mut self,
+        excluded_commands: &HashSet<String>,
+        max_suggestion_bytes: usize,
+    ) -> Option<NextCommandCandidate> {
+        let snapshot = &self.editor_snapshot;
+        if !self.mode.allows_prompt_features()
+            || !snapshot.prompt_confirmed
+            || snapshot.selection.is_some()
+            || snapshot.ime_active
+            || snapshot.paste_active
+            || snapshot.password_like
+            || snapshot.valid_cursor() != snapshot.text.len()
+            || self.hidden_suggestion_generation == Some(snapshot.generation)
+        {
+            return None;
+        }
+        let candidate = self
+            .next_command_context
+            .as_ref()?
+            .candidate_for_prefix_excluding(
+                &snapshot.text,
+                max_suggestion_bytes,
+                excluded_commands,
+            );
+        if let Some(candidate) = candidate.as_ref() {
+            self.install_contextual_candidate(candidate.clone(), max_suggestion_bytes);
+        } else {
+            if self.suggestion.as_ref().is_some_and(|suggestion| {
+                matches!(
+                    suggestion.source,
+                    CompletionSource::ContextualHistory | CompletionSource::ContextualPrefix
+                )
+            }) {
+                self.suggestion = None;
+            }
+            self.active_next_command_candidate = None;
+            self.next_command_state = NextCommandState::Idle;
+        }
+        candidate
+    }
+
+    pub fn suppress_next_command(&mut self, reason: NextCommandSuppressReason) {
+        self.next_command_generation = self.next_command_generation.saturating_add(1);
+        if reason == NextCommandSuppressReason::PrivateMode {
+            self.last_next_command_feedback = None;
+        }
+        self.next_command_context = None;
+        self.active_next_command_candidate = None;
+        self.active_next_command_accepted = false;
+        if self.suggestion.as_ref().is_some_and(|suggestion| {
+            matches!(
+                suggestion.source,
+                CompletionSource::ContextualHistory | CompletionSource::ContextualPrefix
+            )
+        }) {
+            self.suggestion = None;
+        }
+        self.next_command_state = NextCommandState::Suppressed {
+            generation: self.next_command_generation,
+            reason,
+        };
+    }
+
+    pub fn invalidate_next_command(&mut self, reason: NextCommandSuppressReason) {
+        self.suppress_next_command(reason);
+        self.next_command_state = NextCommandState::Idle;
+    }
+
+    #[must_use]
+    pub fn next_command_context(&self) -> Option<&ZeroStatePredictionContext> {
+        self.next_command_context.as_ref()
+    }
+
+    #[must_use]
+    pub fn last_next_command_feedback(&self) -> Option<NextCommandFeedback> {
+        self.last_next_command_feedback.clone()
+    }
+
+    #[must_use]
+    pub fn active_next_command_candidate(&self) -> Option<NextCommandCandidate> {
+        self.active_next_command_candidate.clone()
+    }
+
+    pub fn note_next_command_suggestion_accepted(&mut self, suggestion: &Suggestion) {
+        let Some(candidate) = self.active_next_command_candidate.as_ref() else {
+            return;
+        };
+        if candidate.command.as_ref() == suggestion.full_text.as_ref()
+            && matches!(
+                suggestion.source,
+                CompletionSource::ContextualHistory | CompletionSource::ContextualPrefix
+            )
+        {
+            self.active_next_command_accepted = true;
+        }
+    }
+
+    pub fn note_submitted_command(&mut self, command: &str) {
+        if let Some(candidate) = self.active_next_command_candidate.take() {
+            self.last_next_command_feedback = Some(NextCommandFeedback {
+                predicted_command: candidate.command,
+                source: candidate.source,
+                accepted: self.active_next_command_accepted,
+                actual_command: Some(Arc::from(command)),
+                confidence: candidate.confidence,
+                observations: candidate.observations,
+            });
+        }
+        self.active_next_command_accepted = false;
+    }
+
+    pub fn clear_next_command_feedback(&mut self) {
+        self.active_next_command_candidate = None;
+        self.active_next_command_accepted = false;
+        self.last_next_command_feedback = None;
+    }
+
     pub fn register_cancellation(&mut self, key: &'static str, token: CancellationToken) {
         if let Some(previous) = self.cancellation.insert(key, token) {
             previous.cancel();
@@ -688,6 +975,85 @@ impl ErgonomicsController {
         for (_, token) in self.cancellation.drain() {
             token.cancel();
         }
+    }
+
+    fn contextual_candidate_for_current_snapshot(
+        &self,
+        max_suggestion_bytes: usize,
+    ) -> Option<NextCommandCandidate> {
+        let snapshot = &self.editor_snapshot;
+        if !self.mode.allows_prompt_features()
+            || !snapshot.prompt_confirmed
+            || snapshot.selection.is_some()
+            || snapshot.ime_active
+            || snapshot.paste_active
+            || snapshot.password_like
+            || snapshot.valid_cursor() != snapshot.text.len()
+            || self.hidden_suggestion_generation == Some(snapshot.generation)
+        {
+            return None;
+        }
+        self.next_command_context
+            .as_ref()?
+            .candidate_for_prefix(&snapshot.text, max_suggestion_bytes)
+    }
+
+    fn install_contextual_candidate(
+        &mut self,
+        candidate: NextCommandCandidate,
+        max_suggestion_bytes: usize,
+    ) {
+        let prefix = self.editor_snapshot.text.as_ref();
+        if !candidate.command.starts_with(prefix) || candidate.command.as_ref() == prefix {
+            return;
+        }
+        let suffix = &candidate.command[prefix.len()..];
+        if suffix.len() > max_suggestion_bytes {
+            return;
+        }
+        let source = match candidate.source {
+            NextCommandSource::ContextualHistory => CompletionSource::ContextualHistory,
+            NextCommandSource::PrefixHistory => CompletionSource::ContextualPrefix,
+            NextCommandSource::Completion => CompletionSource::History,
+            NextCommandSource::RemoteAi | NextCommandSource::LocalModel => {
+                CompletionSource::ContextualHistory
+            }
+        };
+        self.suggestion = Some(Suggestion {
+            generation: self.editor_generation,
+            replacement: ByteRange::new(0, prefix.len()),
+            full_text: Arc::clone(&candidate.command),
+            suffix: Arc::from(suffix),
+            source,
+        });
+        self.active_next_command_candidate = Some(candidate.clone());
+        self.next_command_state = NextCommandState::Ready(candidate);
+    }
+
+    fn compute_contextual_next_command_suggestion(
+        &mut self,
+        max_suggestion_bytes: usize,
+    ) -> Option<Suggestion> {
+        let candidate = self.contextual_candidate_for_current_snapshot(max_suggestion_bytes)?;
+        let prefix = self.editor_snapshot.text.as_ref();
+        let suffix: Arc<str> = Arc::from(&candidate.command[prefix.len()..]);
+        let source = match candidate.source {
+            NextCommandSource::ContextualHistory => CompletionSource::ContextualHistory,
+            NextCommandSource::PrefixHistory => CompletionSource::ContextualPrefix,
+            NextCommandSource::Completion => CompletionSource::History,
+            NextCommandSource::RemoteAi | NextCommandSource::LocalModel => {
+                CompletionSource::ContextualHistory
+            }
+        };
+        self.active_next_command_candidate = Some(candidate.clone());
+        self.next_command_state = NextCommandState::Ready(candidate.clone());
+        Some(Suggestion {
+            generation: self.editor_generation,
+            replacement: ByteRange::new(0, prefix.len()),
+            full_text: Arc::clone(&candidate.command),
+            suffix,
+            source,
+        })
     }
 
     fn compute_history_suggestion(
@@ -714,11 +1080,12 @@ impl ErgonomicsController {
         if cursor != snapshot.text.len() {
             return None;
         }
-        let entry = history.hot_suggestion(
+        let entry = history.hot_suggestion_scoped(
             &snapshot.text,
             Some(snapshot.session_id),
             snapshot.cwd.as_deref().map(PathBuf::as_path),
             snapshot.git_root.as_deref().map(PathBuf::as_path),
+            Some(snapshot.remote_context),
         )?;
         if !entry.command.starts_with(snapshot.text.as_ref())
             || entry.command == snapshot.text.as_ref()
@@ -839,7 +1206,7 @@ fn history_candidates(
 ) -> Vec<CompletionCandidate> {
     context
         .history
-        .hot_candidates(&token.query, 100)
+        .hot_candidates_scoped(&token.query, 100, Some(request.remote_context))
         .into_iter()
         .filter_map(|entry| candidate_from_history(request, token, entry))
         .collect()
@@ -2209,6 +2576,7 @@ mod tests {
             project_workspace_id: None,
             session_template_id: None,
             workspace_generation: None,
+            remote_context: false,
             started_at: now,
             duration_ms: Some(10),
             exit_code: Some(0),

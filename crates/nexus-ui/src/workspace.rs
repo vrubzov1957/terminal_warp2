@@ -7336,6 +7336,28 @@ impl WorkspaceView {
                     }),
                 ))
                 .child(toggle_row(
+                    "Contextual next command",
+                    "Predict the next command locally from matching command transitions; no server AI is used.",
+                    self.config.ergonomics.autosuggestions.contextual_next_command,
+                    "contextual-next-command-toggle",
+                    cx.listener(|this, _, window, cx| {
+                        this.config.ergonomics.autosuggestions.contextual_next_command =
+                            !this.config.ergonomics.autosuggestions.contextual_next_command;
+                        this.save_config(window, cx);
+                    }),
+                ))
+                .child(toggle_row(
+                    "Local command tips",
+                    "Use the bundled Cactus Needle model for local natural-language command tips; Tab inserts the validated command without running it.",
+                    self.config.ergonomics.autosuggestions.intent_tip.enabled,
+                    "local-command-tips-toggle",
+                    cx.listener(|this, _, window, cx| {
+                        this.config.ergonomics.autosuggestions.intent_tip.enabled =
+                            !this.config.ergonomics.autosuggestions.intent_tip.enabled;
+                        this.save_config(window, cx);
+                    }),
+                ))
+                .child(toggle_row(
                     "Git context",
                     "Show repository branch and dirty counts above the command editor.",
                     self.config.ergonomics.git.enabled,

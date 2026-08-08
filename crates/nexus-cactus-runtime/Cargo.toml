@@ -1,0 +1,16 @@
+[package]
+name = "nexus-cactus-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+# This crate is the sole audited native-FFI boundary for Cactus. It deliberately
+# does not inherit the workspace `unsafe_code = "forbid"` lint; all other Nexus
+# crates remain safe Rust and access Cactus only through this safe wrapper.

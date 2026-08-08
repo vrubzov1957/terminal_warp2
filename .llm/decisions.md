@@ -159,3 +159,32 @@
 - Font shaping is not used to decide terminal grid width on the hot path. It remains a cached paint concern only.
 - Warp source remains architecture-only reference: the transferable principle is storing/using grapheme cell width independently from grapheme byte length, not copying Warp code.
 - Iteration-59 24-row chunks, 256-item cache bounds and direct renderer, plus iteration-69 repaint coalescing, remain release invariants.
+
+## Iteration 71 — local contextual Next Command
+
+- Next Command remains an editor-side prediction projection, not a second owner of command text. Candidates are converted into the existing `Suggestion`; Right Arrow inserts and Enter separately executes.
+- Do not add ONNX/ORT/Candle for Next Command. The researched Warp client uses deterministic history/completion locally and reserves remote AI for fallback. Iteration 71 implements only deterministic local prediction.
+- The local transition query is bounded to 25 examples and uses normalized command/shell/local-vs-remote/success-class hard constraints with session/tab/workspace/cwd/git/recency scoring. Candidate thresholds start at 2 observations + 0.25 zero-state and 1 observation + 0.10 prefix.
+- Exact repeated invocations needed for transition statistics live in a bounded RAM cache. Do not add a separate persistent behavioral-learning database; after restart the existing deduplicated history hot cache is only a conservative fallback.
+- A deduplicated persistent history row contributes exactly one transition observation. Its `repeated_count` describes the command row, not proof that the same A → B pair repeated. Exact same-process pair frequency comes only from the bounded invocation cache.
+- The schema-v4 `remote_context` column is backfilled only where legacy Nexus metadata already proves an SSH session via the `ssh:<host-id>` template namespace; do not guess remote identity from command text or cwd.
+- Prefix prediction must reuse the cached zero-state context and must not perform SQLite/network/model work per keystroke.
+- Private and sensitive commands are absolute prediction-context boundaries. Private commands never enter transition history and enabling Private clears cached prediction/feedback immediately. Local and SSH histories must not mix.
+- Private mode suppresses every history-backed ghost source, including the pre-existing ordinary prefix-history fallback; contextual gating alone is not sufficient.
+- Future provider integration must reuse the existing `nexus-ai` redaction/transport boundary. Iteration 71 only builds a bounded/redacted hypothetical context preview at explicit debug logging and makes no network request.
+- Prediction context collection may never call full transcript materialization. Iteration-59 24-line chunks/256-item bounded caches/direct renderer and iteration-69 repaint coalescing remain unchanged release gates.
+
+## Iteration 72 — local Cactus/Needle command tips
+
+- Cactus/Needle is a separate semantic-command-tip provider, not a replacement for iteration-71 contextual Next Command or shell completion. Right Arrow remains history ghost acceptance; Tab accepts a current Cactus tip into the draft and never submits it.
+- Needle is treated only as a bounded function-calling parser. It receives the current query plus at most eight curated tool schemas and never receives PTY output, history, files, secrets, CWD text, SSH content or authoritative command templates.
+- Nexus owns command authority: typed arguments are validated and platform/shell commands are rendered deterministically from `assets/intent/command-recipes.toml` with explicit escaping.
+- One process-wide worker owns one lazy Cactus model and at most one native inference. UI changes cancel debounce generations; already-running native calls finish but stale results are unobservable. Repeated slow/errors open a bounded cooldown circuit breaker.
+- Runtime absence/failure is progressive degradation and must never affect terminal startup, completion, history ghost, PTY or rendering.
+- Cactus native unsafe code is isolated to `nexus-cactus-runtime`; the rest of the workspace keeps `unsafe_code = forbid`.
+- Cactus native logging is bridged to tracing. The documented telemetry subsystem is shut down before model initialization and cloud handoff is disabled per request; any reported cloud handoff is rejected.
+- Runtime/model artifacts are version/hash pinned and acquired by an explicit setup/release step. No runtime HTTP server, Python inference sidecar or background model download is introduced into app startup.
+- The Cactus v2.0.1 license is a release gate, not silently treated as MIT. Needle is MIT. Production bundling requires eligibility/commercial-license review.
+- The documented Cactus C FFI currently does not expose the CLI's backend selector, so Nexus uses the supported engine default rather than binding undocumented symbols merely to force CPU.
+- Skills/Mini-Apps remain a future typed seam and are not executable from this command-tip path.
+- Terminal performance invariants from iterations 59/69 remain untouched; tip rendering is outside timeline geometry.

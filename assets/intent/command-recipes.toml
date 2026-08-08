@@ -1,0 +1,1010 @@
+schema_version = 1
+
+[[recipe]]
+id = "net.list_tcp"
+tool_name = "net_list_tcp"
+title = "List TCP listeners"
+description = "List local TCP listening sockets and owning processes."
+category = "network"
+risk = "read_only"
+keywords_en = ["list ports", "tcp listeners", "listening ports"]
+keywords_ru = ["покажи порты", "слушающие порты", "список портов"]
+examples_en = ["list listening tcp ports"]
+examples_ru = ["покажи слушающие tcp порты"]
+
+[[recipe.renderer]]
+platform = "macos"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "lsof"
+args = ["-nP", "-iTCP", "-sTCP:LISTEN"]
+requires = ["lsof"]
+
+[[recipe.renderer]]
+platform = "linux"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "ss"
+args = ["-ltnp"]
+requires = ["ss"]
+
+[[recipe.renderer]]
+platform = "windows"
+shells = ["powershell"]
+kind = "powershell_template"
+template = "Get-NetTCPConnection -State Listen | Sort-Object LocalPort"
+requires = []
+
+[[recipe]]
+id = "net.find_port"
+tool_name = "net_find_port"
+title = "Find process on TCP port"
+description = "Show the process that owns a local TCP listening port."
+category = "network"
+risk = "read_only"
+keywords_en = ["find port", "who uses port", "process on port"]
+keywords_ru = ["кто слушает порт", "процесс на порту", "найди порт"]
+examples_en = ["show process listening on port 8080"]
+examples_ru = ["покажи процесс который слушает порт 8080"]
+
+[recipe.parameters.port]
+type = "port"
+required = true
+description = "TCP port from 1 to 65535"
+
+[[recipe.renderer]]
+platform = "macos"
+shells = ["zsh", "bash", "fish"]
+kind = "shell_template"
+template = "lsof -nP -iTCP:{{port}} -sTCP:LISTEN"
+requires = ["lsof"]
+
+[[recipe.renderer]]
+platform = "linux"
+shells = ["zsh", "bash", "fish"]
+kind = "shell_template"
+template = 'ss -ltnp "sport = :{{port}}"'
+requires = ["ss"]
+
+[[recipe.renderer]]
+platform = "windows"
+shells = ["powershell"]
+kind = "powershell_template"
+template = "Get-NetTCPConnection -LocalPort {{port}} -State Listen | Select-Object LocalAddress,LocalPort,OwningProcess"
+requires = []
+
+[[recipe]]
+id = "net.close_port"
+tool_name = "net_close_port"
+title = "Close TCP port"
+description = "Stop the local process that is listening on a TCP port."
+category = "network"
+risk = "process_control"
+keywords_en = ["close port", "free port", "kill port", "stop listener"]
+keywords_ru = ["закрой порт", "освободи порт", "убей порт", "останови порт"]
+examples_en = ["close port 8080"]
+examples_ru = ["закрой порт 8080"]
+
+[recipe.parameters.port]
+type = "port"
+required = true
+description = "TCP port from 1 to 65535"
+
+[[recipe.renderer]]
+platform = "macos"
+shells = ["zsh", "bash", "fish"]
+kind = "shell_template"
+template = "kill -TERM $(lsof -tiTCP:{{port}} -sTCP:LISTEN)"
+requires = ["lsof", "kill"]
+
+[[recipe.renderer]]
+platform = "linux"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "fuser"
+args = ["-k", "{{port}}/tcp"]
+requires = ["fuser"]
+
+[[recipe.renderer]]
+platform = "windows"
+shells = ["powershell"]
+kind = "powershell_template"
+template = "Get-NetTCPConnection -LocalPort {{port}} -State Listen | Select-Object -ExpandProperty OwningProcess -Unique | ForEach-Object { Stop-Process -Id $_ -ErrorAction Stop }"
+requires = []
+
+[[recipe]]
+id = "web.headers"
+tool_name = "web_headers"
+title = "Fetch HTTP headers"
+description = "Fetch response headers for an HTTP or HTTPS URL."
+category = "web"
+risk = "network_request"
+keywords_en = ["http headers", "show headers", "head request"]
+keywords_ru = ["заголовки сайта", "покажи headers", "http заголовки"]
+examples_en = ["show http headers for https://example.com"]
+examples_ru = ["покажи http заголовки https://example.com"]
+
+[recipe.parameters.url]
+type = "url"
+required = true
+description = "HTTP or HTTPS URL"
+
+[[recipe.renderer]]
+platform = "macos"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "curl"
+args = ["-I", "--", "{{url}}"]
+requires = ["curl"]
+
+[[recipe.renderer]]
+platform = "linux"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "curl"
+args = ["-I", "--", "{{url}}"]
+requires = ["curl"]
+
+[[recipe.renderer]]
+platform = "windows"
+shells = ["powershell"]
+kind = "powershell_template"
+template = "Invoke-WebRequest -Method Head -Uri {{url}}"
+requires = []
+
+[[recipe]]
+id = "web.download"
+tool_name = "web_download"
+title = "Download URL"
+description = "Download an HTTP or HTTPS URL to a local file."
+category = "web"
+risk = "local_write"
+keywords_en = ["download file", "download url", "save url"]
+keywords_ru = ["скачай файл", "скачай ссылку", "сохрани url"]
+examples_en = ["download https://example.com/file.zip to file.zip"]
+examples_ru = ["скачай https://example.com/file.zip в file.zip"]
+
+[recipe.parameters.url]
+type = "url"
+required = true
+description = "HTTP or HTTPS URL"
+
+[recipe.parameters.output]
+type = "output_path"
+required = true
+description = "Destination file path"
+
+[[recipe.renderer]]
+platform = "macos"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "curl"
+args = ["-L", "--fail", "--output", "{{output}}", "--", "{{url}}"]
+requires = ["curl"]
+
+[[recipe.renderer]]
+platform = "linux"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "curl"
+args = ["-L", "--fail", "--output", "{{output}}", "--", "{{url}}"]
+requires = ["curl"]
+
+[[recipe.renderer]]
+platform = "windows"
+shells = ["powershell"]
+kind = "powershell_template"
+template = "Invoke-WebRequest -Uri {{url}} -OutFile {{output}}"
+requires = []
+
+[[recipe]]
+id = "net.dns"
+tool_name = "net_dns"
+title = "DNS lookup"
+description = "Resolve DNS records for a hostname."
+category = "network"
+risk = "read_only"
+keywords_en = ["dns lookup", "resolve host", "lookup domain"]
+keywords_ru = ["dns запрос", "разреши домен", "найди dns"]
+examples_en = ["lookup dns for example.com"]
+examples_ru = ["проверь dns example.com"]
+
+[recipe.parameters.host]
+type = "hostname"
+required = true
+description = "Hostname or IP address"
+
+[[recipe.renderer]]
+platform = "macos"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "dig"
+args = ["{{host}}"]
+requires = ["dig"]
+
+[[recipe.renderer]]
+platform = "linux"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "dig"
+args = ["{{host}}"]
+requires = ["dig"]
+
+[[recipe.renderer]]
+platform = "windows"
+shells = ["powershell"]
+kind = "powershell_template"
+template = "Resolve-DnsName {{host}}"
+requires = []
+
+[[recipe]]
+id = "net.ping"
+tool_name = "net_ping"
+title = "Ping host"
+description = "Send four ICMP echo requests to a host."
+category = "network"
+risk = "network_request"
+keywords_en = ["ping host", "ping server"]
+keywords_ru = ["пингани хост", "проверь пинг", "ping сервер"]
+examples_en = ["ping example.com four times"]
+examples_ru = ["проверь ping example.com"]
+
+[recipe.parameters.host]
+type = "hostname"
+required = true
+description = "Hostname or IP address"
+
+[[recipe.renderer]]
+platform = "macos"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "ping"
+args = ["-c", "4", "{{host}}"]
+requires = ["ping"]
+
+[[recipe.renderer]]
+platform = "linux"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "ping"
+args = ["-c", "4", "{{host}}"]
+requires = ["ping"]
+
+[[recipe.renderer]]
+platform = "windows"
+shells = ["powershell"]
+kind = "powershell_template"
+template = "Test-Connection {{host}} -Count 4"
+requires = []
+
+[[recipe]]
+id = "proc.top"
+tool_name = "proc_top"
+title = "Top CPU processes"
+description = "Show the top local processes by CPU usage."
+category = "process"
+risk = "read_only"
+keywords_en = ["top cpu", "cpu processes", "highest cpu"]
+keywords_ru = ["процессы cpu", "кто грузит cpu", "топ процессов"]
+examples_en = ["show top cpu processes"]
+examples_ru = ["покажи процессы которые грузят cpu"]
+
+[[recipe.renderer]]
+platform = "macos"
+shells = ["zsh", "bash", "fish"]
+kind = "shell_template"
+template = "ps -Ao pid,ppid,%cpu,%mem,command -r | head -n 21"
+requires = ["ps", "head"]
+
+[[recipe.renderer]]
+platform = "linux"
+shells = ["zsh", "bash", "fish"]
+kind = "shell_template"
+template = "ps -eo pid,ppid,%cpu,%mem,cmd --sort=-%cpu | head -n 21"
+requires = ["ps", "head"]
+
+[[recipe.renderer]]
+platform = "windows"
+shells = ["powershell"]
+kind = "powershell_template"
+template = "Get-Process | Sort-Object CPU -Descending | Select-Object -First 20 Id,ProcessName,CPU,WorkingSet"
+requires = []
+
+[[recipe]]
+id = "proc.stop"
+tool_name = "proc_stop"
+title = "Stop process"
+description = "Stop a local process by PID."
+category = "process"
+risk = "process_control"
+keywords_en = ["kill pid", "stop pid", "terminate process"]
+keywords_ru = ["убей pid", "останови процесс", "заверши процесс"]
+examples_en = ["stop process pid 1234"]
+examples_ru = ["останови процесс 1234"]
+
+[recipe.parameters.pid]
+type = "pid"
+required = true
+description = "Local process ID"
+
+[[recipe.renderer]]
+platform = "macos"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "kill"
+args = ["-TERM", "{{pid}}"]
+requires = ["kill"]
+
+[[recipe.renderer]]
+platform = "linux"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "kill"
+args = ["-TERM", "{{pid}}"]
+requires = ["kill"]
+
+[[recipe.renderer]]
+platform = "windows"
+shells = ["powershell"]
+kind = "powershell_template"
+template = "Stop-Process -Id {{pid}}"
+requires = []
+
+[[recipe]]
+id = "fs.find_files"
+tool_name = "fs_find_files"
+title = "Find files"
+description = "Find files below the current directory by filename glob."
+category = "filesystem"
+risk = "read_only"
+keywords_en = ["find files", "find filename", "search files"]
+keywords_ru = ["найди файлы", "найди файл", "поиск файлов"]
+examples_en = ["find all rust files"]
+examples_ru = ["найди все rust файлы"]
+
+[recipe.parameters.pattern]
+type = "glob"
+required = true
+description = "Filename glob such as *.rs"
+
+[[recipe.renderer]]
+platform = "macos"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "find"
+args = [".", "-type", "f", "-name", "{{pattern}}"]
+requires = ["find"]
+
+[[recipe.renderer]]
+platform = "linux"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "find"
+args = [".", "-type", "f", "-name", "{{pattern}}"]
+requires = ["find"]
+
+[[recipe.renderer]]
+platform = "windows"
+shells = ["powershell"]
+kind = "powershell_template"
+template = "Get-ChildItem -Path . -Recurse -File -Filter {{pattern}}"
+requires = []
+
+[[recipe]]
+id = "fs.search_text"
+tool_name = "fs_search_text"
+title = "Search text"
+description = "Search text recursively below the current directory using ripgrep."
+category = "filesystem"
+risk = "read_only"
+keywords_en = ["search text", "find text", "grep text"]
+keywords_ru = ["найди текст", "поиск текста", "найди строку"]
+examples_en = ["find TODO in rust files"]
+examples_ru = ["найди TODO в rust файлах"]
+
+[recipe.parameters.query]
+type = "regex_literal"
+required = true
+description = "Text or regular expression to search for"
+
+[[recipe.renderer]]
+platform = "macos"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "rg"
+args = ["--line-number", "--hidden", "--glob", "!target", "{{query}}", "."]
+requires = ["rg"]
+
+[[recipe.renderer]]
+platform = "linux"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "rg"
+args = ["--line-number", "--hidden", "--glob", "!target", "{{query}}", "."]
+requires = ["rg"]
+
+[[recipe.renderer]]
+platform = "windows"
+shells = ["powershell"]
+kind = "argv"
+program = "rg"
+args = ["--line-number", "--hidden", "--glob", "!target", "{{query}}", "."]
+requires = ["rg"]
+
+[[recipe]]
+id = "fs.disk_usage"
+tool_name = "fs_disk_usage"
+title = "Directory sizes"
+description = "Show sizes of immediate child directories."
+category = "filesystem"
+risk = "read_only"
+keywords_en = ["folder sizes", "directory sizes", "disk usage"]
+keywords_ru = ["размер папок", "размер директорий", "место на диске"]
+examples_en = ["show directory sizes"]
+examples_ru = ["покажи размеры папок"]
+
+[[recipe.renderer]]
+platform = "macos"
+shells = ["zsh", "bash", "fish"]
+kind = "shell_template"
+template = "du -sh ./* | sort -h"
+requires = ["du", "sort"]
+
+[[recipe.renderer]]
+platform = "linux"
+shells = ["zsh", "bash", "fish"]
+kind = "shell_template"
+template = "du -sh ./* | sort -h"
+requires = ["du", "sort"]
+
+[[recipe.renderer]]
+platform = "windows"
+shells = ["powershell"]
+kind = "powershell_template"
+template = "Get-ChildItem -Directory | ForEach-Object { [PSCustomObject]@{Name=$_.Name; Bytes=(Get-ChildItem $_.FullName -Recurse -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum} } | Sort-Object Bytes"
+requires = []
+
+[[recipe]]
+id = "archive.zip"
+tool_name = "archive_zip"
+title = "Create ZIP archive"
+description = "Create a ZIP archive from a local file or directory."
+category = "archive"
+risk = "local_write"
+keywords_en = ["create zip", "zip folder", "compress zip"]
+keywords_ru = ["создай zip", "заархивируй", "сожми в zip"]
+examples_en = ["zip folder into archive.zip"]
+examples_ru = ["заархивируй folder в archive.zip"]
+
+[recipe.parameters.input]
+type = "path"
+required = true
+description = "Input file or directory"
+
+[recipe.parameters.output]
+type = "output_path"
+required = true
+description = "Destination ZIP file"
+
+[[recipe.renderer]]
+platform = "macos"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "ditto"
+args = ["-c", "-k", "--sequesterRsrc", "--keepParent", "{{input}}", "{{output}}"]
+requires = ["ditto"]
+
+[[recipe.renderer]]
+platform = "linux"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "zip"
+args = ["-r", "{{output}}", "{{input}}"]
+requires = ["zip"]
+
+[[recipe.renderer]]
+platform = "windows"
+shells = ["powershell"]
+kind = "powershell_template"
+template = "Compress-Archive -Path {{input}} -DestinationPath {{output}}"
+requires = []
+
+[[recipe]]
+id = "archive.unzip"
+tool_name = "archive_unzip"
+title = "Extract ZIP archive"
+description = "Extract a ZIP archive to a local directory."
+category = "archive"
+risk = "local_write"
+keywords_en = ["extract zip", "unzip archive"]
+keywords_ru = ["распакуй zip", "извлеки архив"]
+examples_en = ["extract archive.zip to output"]
+examples_ru = ["распакуй archive.zip в output"]
+
+[recipe.parameters.input]
+type = "path"
+required = true
+description = "ZIP archive path"
+
+[recipe.parameters.output_dir]
+type = "output_path"
+required = true
+description = "Destination directory"
+
+[[recipe.renderer]]
+platform = "macos"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "ditto"
+args = ["-x", "-k", "{{input}}", "{{output_dir}}"]
+requires = ["ditto"]
+
+[[recipe.renderer]]
+platform = "linux"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "unzip"
+args = ["{{input}}", "-d", "{{output_dir}}"]
+requires = ["unzip"]
+
+[[recipe.renderer]]
+platform = "windows"
+shells = ["powershell"]
+kind = "powershell_template"
+template = "Expand-Archive -Path {{input}} -DestinationPath {{output_dir}}"
+requires = []
+
+[[recipe]]
+id = "media.video_mp4"
+tool_name = "media_video_mp4"
+title = "Convert video to MP4"
+description = "Convert a local video to H.264 MP4 using ffmpeg."
+category = "media"
+risk = "local_write"
+keywords_en = ["convert video", "video to mp4", "mov to mp4"]
+keywords_ru = ["сконвертируй видео", "видео в mp4", "mov в mp4"]
+examples_en = ["convert demo.mov to mp4"]
+examples_ru = ["сконвертируй demo.mov в mp4"]
+
+[recipe.parameters.input]
+type = "path"
+required = true
+description = "Input video path"
+
+[recipe.parameters.output]
+type = "output_path"
+required = false
+description = "Output MP4 path"
+
+[[recipe.renderer]]
+platform = "macos"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "ffmpeg"
+args = ["-i", "{{input}}", "-c:v", "libx264", "-crf", "23", "-c:a", "aac", "{{output}}"]
+requires = ["ffmpeg"]
+
+[[recipe.renderer]]
+platform = "linux"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "ffmpeg"
+args = ["-i", "{{input}}", "-c:v", "libx264", "-crf", "23", "-c:a", "aac", "{{output}}"]
+requires = ["ffmpeg"]
+
+[[recipe.renderer]]
+platform = "windows"
+shells = ["powershell"]
+kind = "argv"
+program = "ffmpeg"
+args = ["-i", "{{input}}", "-c:v", "libx264", "-crf", "23", "-c:a", "aac", "{{output}}"]
+requires = ["ffmpeg"]
+
+[[recipe]]
+id = "media.extract_audio"
+tool_name = "media_extract_audio"
+title = "Extract MP3 audio"
+description = "Extract audio from a local video as MP3 using ffmpeg."
+category = "media"
+risk = "local_write"
+keywords_en = ["extract audio", "video to mp3", "audio from video"]
+keywords_ru = ["извлеки аудио", "видео в mp3", "достань звук"]
+examples_en = ["extract mp3 audio from demo.mp4"]
+examples_ru = ["извлеки mp3 аудио из demo.mp4"]
+
+[recipe.parameters.input]
+type = "path"
+required = true
+description = "Input media path"
+
+[recipe.parameters.output]
+type = "output_path"
+required = false
+description = "Output MP3 path"
+
+[[recipe.renderer]]
+platform = "macos"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "ffmpeg"
+args = ["-i", "{{input}}", "-vn", "-c:a", "libmp3lame", "-q:a", "2", "{{output}}"]
+requires = ["ffmpeg"]
+
+[[recipe.renderer]]
+platform = "linux"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "ffmpeg"
+args = ["-i", "{{input}}", "-vn", "-c:a", "libmp3lame", "-q:a", "2", "{{output}}"]
+requires = ["ffmpeg"]
+
+[[recipe.renderer]]
+platform = "windows"
+shells = ["powershell"]
+kind = "argv"
+program = "ffmpeg"
+args = ["-i", "{{input}}", "-vn", "-c:a", "libmp3lame", "-q:a", "2", "{{output}}"]
+requires = ["ffmpeg"]
+
+[[recipe]]
+id = "image.convert"
+tool_name = "image_convert"
+title = "Convert image format"
+description = "Convert a local image to another image file using ImageMagick."
+category = "media"
+risk = "local_write"
+keywords_en = ["convert image", "image format", "webp to png", "jpg to png"]
+keywords_ru = ["сконвертируй картинку", "конвертируй изображение", "webp в png"]
+examples_en = ["convert image.webp to image.png"]
+examples_ru = ["сконвертируй image.webp в image.png"]
+
+[recipe.parameters.input]
+type = "path"
+required = true
+description = "Input image path"
+
+[recipe.parameters.output]
+type = "output_path"
+required = true
+description = "Output image path"
+
+[[recipe.renderer]]
+platform = "macos"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "magick"
+args = ["{{input}}", "{{output}}"]
+requires = ["magick"]
+
+[[recipe.renderer]]
+platform = "linux"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "magick"
+args = ["{{input}}", "{{output}}"]
+requires = ["magick"]
+
+[[recipe.renderer]]
+platform = "windows"
+shells = ["powershell"]
+kind = "argv"
+program = "magick"
+args = ["{{input}}", "{{output}}"]
+requires = ["magick"]
+
+[[recipe]]
+id = "image.resize"
+tool_name = "image_resize"
+title = "Resize image"
+description = "Resize a local image to bounded dimensions using ImageMagick."
+category = "media"
+risk = "local_write"
+keywords_en = ["resize image", "scale image", "make image 512"]
+keywords_ru = ["измени размер картинки", "уменьши изображение", "сделай 512x512"]
+examples_en = ["resize logo.png to 512x512"]
+examples_ru = ["измени logo.png до 512x512"]
+
+[recipe.parameters.input]
+type = "path"
+required = true
+description = "Input image path"
+
+[recipe.parameters.output]
+type = "output_path"
+required = true
+description = "Output image path"
+
+[recipe.parameters.dimensions]
+type = "dimensions"
+required = true
+description = "Maximum WIDTHxHEIGHT"
+
+[[recipe.renderer]]
+platform = "macos"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "magick"
+args = ["{{input}}", "-resize", "{{dimensions}}>", "{{output}}"]
+requires = ["magick"]
+
+[[recipe.renderer]]
+platform = "linux"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "magick"
+args = ["{{input}}", "-resize", "{{dimensions}}>", "{{output}}"]
+requires = ["magick"]
+
+[[recipe.renderer]]
+platform = "windows"
+shells = ["powershell"]
+kind = "argv"
+program = "magick"
+args = ["{{input}}", "-resize", "{{dimensions}}>", "{{output}}"]
+requires = ["magick"]
+
+[[recipe]]
+id = "git.status"
+tool_name = "git_status"
+title = "Git status"
+description = "Show concise Git working tree status."
+category = "git"
+risk = "read_only"
+keywords_en = ["git status", "repository status"]
+keywords_ru = ["статус git", "состояние git"]
+examples_en = ["show git status"]
+examples_ru = ["покажи git status"]
+
+[[recipe.renderer]]
+platform = "macos"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "git"
+args = ["status", "--short", "--branch"]
+requires = ["git"]
+
+[[recipe.renderer]]
+platform = "linux"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "git"
+args = ["status", "--short", "--branch"]
+requires = ["git"]
+
+[[recipe.renderer]]
+platform = "windows"
+shells = ["powershell"]
+kind = "argv"
+program = "git"
+args = ["status", "--short", "--branch"]
+requires = ["git"]
+
+[[recipe]]
+id = "git.diff"
+tool_name = "git_diff"
+title = "Git diff"
+description = "Show the current unstaged Git diff."
+category = "git"
+risk = "read_only"
+keywords_en = ["git diff", "show changes"]
+keywords_ru = ["git diff", "покажи изменения"]
+examples_en = ["show git diff"]
+examples_ru = ["покажи git diff"]
+
+[[recipe.renderer]]
+platform = "macos"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "git"
+args = ["diff"]
+requires = ["git"]
+
+[[recipe.renderer]]
+platform = "linux"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "git"
+args = ["diff"]
+requires = ["git"]
+
+[[recipe.renderer]]
+platform = "windows"
+shells = ["powershell"]
+kind = "argv"
+program = "git"
+args = ["diff"]
+requires = ["git"]
+
+[[recipe]]
+id = "git.log"
+tool_name = "git_log"
+title = "Recent Git log"
+description = "Show the last twenty Git commits."
+category = "git"
+risk = "read_only"
+keywords_en = ["git log", "recent commits"]
+keywords_ru = ["история git", "последние коммиты"]
+examples_en = ["show recent git commits"]
+examples_ru = ["покажи последние git коммиты"]
+
+[[recipe.renderer]]
+platform = "macos"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "git"
+args = ["log", "--oneline", "--decorate", "-n", "20"]
+requires = ["git"]
+
+[[recipe.renderer]]
+platform = "linux"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "git"
+args = ["log", "--oneline", "--decorate", "-n", "20"]
+requires = ["git"]
+
+[[recipe.renderer]]
+platform = "windows"
+shells = ["powershell"]
+kind = "argv"
+program = "git"
+args = ["log", "--oneline", "--decorate", "-n", "20"]
+requires = ["git"]
+
+[[recipe]]
+id = "docker.ps"
+tool_name = "docker_ps"
+title = "Docker containers"
+description = "List running Docker containers."
+category = "docker"
+risk = "read_only"
+keywords_en = ["docker containers", "list containers", "docker ps"]
+keywords_ru = ["контейнеры docker", "список контейнеров"]
+examples_en = ["list running docker containers"]
+examples_ru = ["покажи запущенные docker контейнеры"]
+
+[[recipe.renderer]]
+platform = "macos"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "docker"
+args = ["ps"]
+requires = ["docker"]
+
+[[recipe.renderer]]
+platform = "linux"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "docker"
+args = ["ps"]
+requires = ["docker"]
+
+[[recipe.renderer]]
+platform = "windows"
+shells = ["powershell"]
+kind = "argv"
+program = "docker"
+args = ["ps"]
+requires = ["docker"]
+
+[[recipe]]
+id = "docker.logs"
+tool_name = "docker_logs"
+title = "Docker logs"
+description = "Follow recent logs for a Docker container."
+category = "docker"
+risk = "read_only"
+keywords_en = ["docker logs", "container logs", "show logs"]
+keywords_ru = ["логи docker", "логи контейнера", "покажи логи"]
+examples_en = ["show docker logs for api"]
+examples_ru = ["покажи docker логи api"]
+
+[recipe.parameters.container]
+type = "container_name"
+required = true
+description = "Docker container name or ID"
+
+[[recipe.renderer]]
+platform = "macos"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "docker"
+args = ["logs", "--tail", "200", "-f", "{{container}}"]
+requires = ["docker"]
+
+[[recipe.renderer]]
+platform = "linux"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "docker"
+args = ["logs", "--tail", "200", "-f", "{{container}}"]
+requires = ["docker"]
+
+[[recipe.renderer]]
+platform = "windows"
+shells = ["powershell"]
+kind = "argv"
+program = "docker"
+args = ["logs", "--tail", "200", "-f", "{{container}}"]
+requires = ["docker"]
+
+[[recipe]]
+id = "python.venv"
+tool_name = "python_venv"
+title = "Create Python venv"
+description = "Create a Python virtual environment."
+category = "python"
+risk = "local_write"
+keywords_en = ["create venv", "python venv", "virtual environment"]
+keywords_ru = ["создай venv", "виртуальное окружение python"]
+examples_en = ["create python venv .venv"]
+examples_ru = ["создай python venv .venv"]
+
+[recipe.parameters.path]
+type = "output_path"
+required = true
+description = "Virtual environment directory"
+
+[[recipe.renderer]]
+platform = "macos"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "python3"
+args = ["-m", "venv", "{{path}}"]
+requires = ["python3"]
+
+[[recipe.renderer]]
+platform = "linux"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "python3"
+args = ["-m", "venv", "{{path}}"]
+requires = ["python3"]
+
+[[recipe.renderer]]
+platform = "windows"
+shells = ["powershell"]
+kind = "argv"
+program = "python"
+args = ["-m", "venv", "{{path}}"]
+requires = ["python"]
+
+[[recipe]]
+id = "json.pretty"
+tool_name = "json_pretty"
+title = "Pretty-print JSON"
+description = "Pretty-print a local JSON file."
+category = "data"
+risk = "read_only"
+keywords_en = ["pretty json", "format json", "json pretty print"]
+keywords_ru = ["форматируй json", "красивый json", "покажи json"]
+examples_en = ["pretty print input.json"]
+examples_ru = ["красиво отформатируй input.json"]
+
+[recipe.parameters.input]
+type = "path"
+required = true
+description = "JSON file path"
+
+[[recipe.renderer]]
+platform = "macos"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "python3"
+args = ["-m", "json.tool", "{{input}}"]
+requires = ["python3"]
+
+[[recipe.renderer]]
+platform = "linux"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "python3"
+args = ["-m", "json.tool", "{{input}}"]
+requires = ["python3"]
+
+[[recipe.renderer]]
+platform = "windows"
+shells = ["powershell"]
+kind = "powershell_template"
+template = "Get-Content {{input}} -Raw | ConvertFrom-Json | ConvertTo-Json -Depth 100"
+requires = []

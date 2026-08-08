@@ -1,3 +1,23 @@
+## 0.3.72 — 2026-08-08
+
+- Added a separate local Cactus/Needle natural-language command-tip pipeline without changing iteration-71 contextual history ghost semantics.
+- Added cheap eligibility/debounce/stale-generation gates, cache-only dependency checks, lexical top-8 recipe retrieval, one process-wide inference worker and a slow/error circuit breaker.
+- Added a 25-action TOML command recipe catalog with typed arguments and deterministic macOS/Linux/PowerShell renderers; the model selects intent/arguments but never emits authoritative shell text.
+- Added compact absolute composer tips accepted by Tab without submission; Right Arrow remains reserved for the existing inline ghost suggestion.
+- Added an audited dynamically-loaded Cactus Engine FFI boundary, INFO/DEBUG tracing bridge, lazy Needle model initialization, `cactus_reset` between requests, Cactus telemetry shutdown before model initialization and `auto_handoff=false`.
+- Added pinned Cactus v2.0.1 / Needle CQ4 acquisition, SHA-256 verification, macOS packaging hooks, third-party license notices and developer setup/eval tooling.
+- Preserved iteration-59 virtual timeline and iteration-69 repaint-coalescing performance invariants.
+
+## 0.3.71 — 2026-08-08
+
+- Added a local contextual Next Command predictor that learns bounded command-transition patterns from existing history and projects high-confidence results through the existing non-executing ghost suggestion path.
+- Added Warp-derived conservative local thresholds: 25 transition examples, two observations / 0.25 for empty-prompt predictions, one observation / 0.10 for cached prefix predictions, and at most five candidates passed through existing command validity caches.
+- Added a bounded exact-invocation RAM transition cache while keeping persistent history as the existing SQLite store; Private/sensitive commands never enter prediction context and local/SSH contexts are separated.
+- Added schema-v4 local/remote history scoping with conservative backfill for legacy `ssh:<host-id>` rows; deduplicated persistent rows count as one transition observation so command-level repeat counters cannot create false A → B confidence after restart.
+- Private mode now suppresses the pre-existing ordinary history ghost path as well as contextual Next Command, closing a parallel suggestion leak while incognito.
+- Added a redacted/bounded debug-only future-provider context preview containing recent blocks, bounded output, transition chains, system/completed-block context and prior feedback; iteration 71 performs no Next Command network request.
+- Added a separate Contextual Next Command setting, stale-generation/session protection and content-free diagnostics while preserving iteration-59 virtualization and iteration-69 repaint-coalescing paths.
+
 ## 0.3.70 — 2026-08-08
 
 - Made native-composer Enter perform a one-shot O(1) jump to GPUI's exact bottom sentinel, so submitting a new command always returns the history timeline to the newest tail without measuring the full variable-height list.

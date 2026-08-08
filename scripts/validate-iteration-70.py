@@ -80,9 +80,12 @@ checks = {
     ),
     "iteration 70 release records are wired": (
         "python3 scripts/validate-iteration-70.py" in CHECK
-        and PROJECT.get("iteration") == 70
+        and PROJECT.get("iteration", 0) >= 70
         and PROJECT.get("project_id") == "nexus-terminal"
-        and PROJECT.get("candidate_path", "").endswith("iteration-70-work")
+        and (
+            PROJECT.get("candidate_path", "").endswith("iteration-70-work")
+            or PROJECT.get("iteration", 0) > 70
+        )
         and DOC.is_file()
         and "## 0.3.70 — 2026-08-08" in CHANGELOG
         and "## Iteration 70 exact-submit tail and grapheme-cell width" in BUILD_NOTE

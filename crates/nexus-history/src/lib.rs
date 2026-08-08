@@ -25,7 +25,11 @@ use uuid::Uuid;
 const WRITER_QUEUE_CAPACITY: usize = 1_024;
 const READ_QUEUE_CAPACITY: usize = 256;
 const DEFAULT_RESULT_LIMIT: usize = 100;
-const SCHEMA_VERSION: i64 = 3;
+const DEFAULT_TRANSITION_LIMIT: usize = 25;
+const MAX_TRANSITION_PREVIOUS: usize = 2;
+const TRANSITION_CACHE_MAX_ENTRIES: usize = 8_192;
+const TRANSITION_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
+const SCHEMA_VERSION: i64 = 4;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -52,6 +56,8 @@ pub struct HistoryEntry {
     pub project_workspace_id: Option<String>,
     pub session_template_id: Option<String>,
     pub workspace_generation: Option<u64>,
+    #[serde(default)]
+    pub remote_context: bool,
     pub started_at: OffsetDateTime,
     pub duration_ms: Option<u64>,
     pub exit_code: Option<i32>,
@@ -77,6 +83,7 @@ pub struct HistoryRecordDraft {
     pub project_workspace_id: Option<String>,
     pub session_template_id: Option<String>,
     pub workspace_generation: Option<u64>,
+    pub remote_context: bool,
     pub started_at: OffsetDateTime,
     pub incognito: bool,
 }
@@ -99,6 +106,7 @@ pub struct HistorySearchRequest {
     pub session_template_id: Option<String>,
     pub session_id: Option<SessionId>,
     pub tab_lineage_id: Option<TabLineageId>,
+    pub remote_context: Option<bool>,
     pub failures_only: bool,
     pub user_commands_only: bool,
     pub limit: usize,
@@ -115,6 +123,7 @@ impl Default for HistorySearchRequest {
             session_template_id: None,
             session_id: None,
             tab_lineage_id: None,
+            remote_context: None,
             failures_only: false,
             user_commands_only: false,
             limit: DEFAULT_RESULT_LIMIT,
@@ -127,6 +136,83 @@ pub struct HistorySearchResult {
     pub request_generation: u64,
     pub entries: Vec<HistoryEntry>,
     pub degraded: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct HistoryTransitionRequest {
+    pub request_generation: u64,
+    pub completed_command: String,
+    pub shell_family: String,
+    pub session_id: SessionId,
+    pub tab_lineage_id: TabLineageId,
+    pub cwd: Option<PathBuf>,
+    pub git_root: Option<PathBuf>,
+    pub git_branch: Option<String>,
+    pub project_workspace_id: Option<String>,
+    pub session_template_id: Option<String>,
+    pub exit_code: Option<i32>,
+    pub remote_context: bool,
+    pub max_examples: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HistoryTransitionEntry {
+    pub command: String,
+    pub normalized_command: String,
+    pub shell_family: String,
+    pub session_id: Option<SessionId>,
+    pub tab_lineage_id: Option<TabLineageId>,
+    pub block_id: Option<BlockId>,
+    pub source: CommandSource,
+    pub cwd: Option<PathBuf>,
+    pub git_root: Option<PathBuf>,
+    pub git_branch: Option<String>,
+    pub project_workspace_id: Option<String>,
+    pub session_template_id: Option<String>,
+    pub remote_context: bool,
+    pub started_at: OffsetDateTime,
+    pub exit_code: Option<i32>,
+    pub repeated_count: u32,
+}
+
+impl From<&HistoryEntry> for HistoryTransitionEntry {
+    fn from(entry: &HistoryEntry) -> Self {
+        Self {
+            command: entry.command.clone(),
+            normalized_command: entry.normalized_command.clone(),
+            shell_family: entry.shell_family.clone(),
+            session_id: entry.session_id,
+            tab_lineage_id: entry.tab_lineage_id,
+            block_id: entry.block_id,
+            source: entry.source,
+            cwd: entry.cwd.clone(),
+            git_root: entry.git_root.clone(),
+            git_branch: entry.git_branch.clone(),
+            project_workspace_id: entry.project_workspace_id.clone(),
+            session_template_id: entry.session_template_id.clone(),
+            remote_context: entry.remote_context,
+            started_at: entry.started_at,
+            exit_code: entry.exit_code,
+            repeated_count: entry.repeated_count,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HistoryTransition {
+    pub previous: Vec<HistoryTransitionEntry>,
+    pub anchor: HistoryTransitionEntry,
+    pub next: HistoryTransitionEntry,
+    pub context_score: i32,
+    pub observation_weight: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct HistoryTransitionResult {
+    pub request_generation: u64,
+    pub transitions: Vec<HistoryTransition>,
+    pub exact_invocation_examples: usize,
+    pub persistent_cache_examples: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -195,6 +281,7 @@ struct HistoryServiceInner {
     writer_tx: Sender<WriterCommand>,
     read_tx: Sender<ReadCommand>,
     cache: Arc<RwLock<HotCache>>,
+    transition_cache: Arc<RwLock<TransitionCache>>,
     status: Arc<RwLock<HistoryStatus>>,
     paused: Arc<RwLock<bool>>,
     redactor: Redactor,
@@ -220,6 +307,15 @@ impl HistoryService {
         let cache = Arc::new(RwLock::new(HotCache::new(
             config.hot_cache_entries,
             config.hot_cache_mib.saturating_mul(1024 * 1024),
+        )));
+        let transition_cache = Arc::new(RwLock::new(TransitionCache::new(
+            config
+                .hot_cache_entries
+                .clamp(1, TRANSITION_CACHE_MAX_ENTRIES),
+            config
+                .hot_cache_mib
+                .saturating_mul(1024 * 1024)
+                .clamp(1, TRANSITION_CACHE_MAX_BYTES),
         )));
         let paused = Arc::new(RwLock::new(false));
         let redactor = Redactor::from_config(&config);
@@ -255,6 +351,7 @@ impl HistoryService {
                 prepared_path.clone(),
                 read_rx.clone(),
                 Arc::clone(&cache),
+                Arc::clone(&transition_cache),
             );
         }
         if let Some(path) = prepared_path {
@@ -267,6 +364,7 @@ impl HistoryService {
                 writer_tx,
                 read_tx,
                 cache,
+                transition_cache,
                 status,
                 paused,
                 redactor,
@@ -299,6 +397,10 @@ impl HistoryService {
             let _ = tx.send(Ok(HistoryRecordOutcome::Skipped(reason)));
             return rx;
         }
+        self.inner
+            .transition_cache
+            .write()
+            .push(history_entry_from_draft(&draft, OffsetDateTime::now_utc()));
         let command = WriterCommand::Record { draft, reply: tx };
         if let Err(error) = self.inner.writer_tx.try_send(command) {
             match error {
@@ -319,6 +421,10 @@ impl HistoryService {
         block_id: BlockId,
         completion: HistoryCompletion,
     ) -> Result<(), HistoryError> {
+        self.inner
+            .transition_cache
+            .write()
+            .complete(block_id, &completion);
         self.inner
             .writer_tx
             .try_send(WriterCommand::Complete {
@@ -349,7 +455,33 @@ impl HistoryService {
         rx
     }
 
+    pub fn contextual_transitions(
+        &self,
+        mut request: HistoryTransitionRequest,
+    ) -> Receiver<Result<HistoryTransitionResult, HistoryError>> {
+        request.max_examples = request.max_examples.clamp(1, DEFAULT_TRANSITION_LIMIT);
+        let (tx, rx) = flume::bounded(1);
+        let command = ReadCommand::Transitions { request, reply: tx };
+        if let Err(error) = self.inner.read_tx.try_send(command) {
+            match error {
+                flume::TrySendError::Full(ReadCommand::Transitions { reply, .. }) => {
+                    let _ = reply.send(Err(HistoryError::QueueFull));
+                }
+                flume::TrySendError::Disconnected(ReadCommand::Transitions { reply, .. }) => {
+                    let _ = reply.send(Err(HistoryError::WorkerUnavailable));
+                }
+                _ => {}
+            }
+        }
+        rx
+    }
+
     pub fn delete(&self, id: HistoryEntryId) -> Result<(), HistoryError> {
+        // Exact invocation records intentionally use ephemeral IDs, so a persistent-row
+        // delete cannot be mapped back losslessly. Clearing the bounded transition cache is
+        // conservative and prevents a user-deleted command from remaining eligible for a
+        // contextual suggestion until the process restarts.
+        self.inner.transition_cache.write().clear();
         self.inner
             .writer_tx
             .try_send(WriterCommand::Delete(id))
@@ -361,6 +493,7 @@ impl HistoryService {
     }
 
     pub fn clear_scope(&self, scope: HistoryClearScope) -> Result<(), HistoryError> {
+        self.inner.transition_cache.write().clear_scope(&scope);
         self.inner
             .writer_tx
             .try_send(WriterCommand::ClearScope(scope))
@@ -375,18 +508,53 @@ impl HistoryService {
         cwd: Option<&Path>,
         git_root: Option<&Path>,
     ) -> Option<HistoryEntry> {
+        self.hot_suggestion_scoped(prefix, session_id, cwd, git_root, None)
+    }
+
+    #[must_use]
+    pub fn hot_suggestion_scoped(
+        &self,
+        prefix: &str,
+        session_id: Option<SessionId>,
+        cwd: Option<&Path>,
+        git_root: Option<&Path>,
+        remote_context: Option<bool>,
+    ) -> Option<HistoryEntry> {
         if prefix.is_empty() {
             return None;
         }
         self.inner
             .cache
             .read()
-            .best_prefix(prefix, session_id, cwd, git_root)
+            .best_prefix(prefix, session_id, cwd, git_root, remote_context)
     }
 
     #[must_use]
     pub fn hot_candidates(&self, prefix: &str, limit: usize) -> Vec<HistoryEntry> {
-        self.inner.cache.read().search(prefix, limit.min(500))
+        self.hot_candidates_scoped(prefix, limit, None)
+    }
+
+    #[must_use]
+    pub fn hot_candidates_scoped(
+        &self,
+        prefix: &str,
+        limit: usize,
+        remote_context: Option<bool>,
+    ) -> Vec<HistoryEntry> {
+        self.inner
+            .cache
+            .read()
+            .search_scoped(prefix, limit.min(500), remote_context)
+    }
+
+    #[must_use]
+    pub fn command_is_safe_for_context(&self, command: &str) -> bool {
+        !command.trim().is_empty()
+            && !command.chars().any(|character| {
+                character == '\0'
+                    || (character.is_control() && character != '\n' && character != '\t')
+            })
+            && (!self.inner.config.redact_secrets || !self.inner.redactor.is_sensitive(command))
     }
 
     fn preflight(&self, draft: &HistoryRecordDraft) -> Result<(), HistorySkipReason> {
@@ -449,6 +617,10 @@ enum ReadCommand {
     Search {
         request: HistorySearchRequest,
         reply: Sender<Result<HistorySearchResult, HistoryError>>,
+    },
+    Transitions {
+        request: HistoryTransitionRequest,
+        reply: Sender<Result<HistoryTransitionResult, HistoryError>>,
     },
     Shutdown,
 }
@@ -530,6 +702,7 @@ fn spawn_reader(
     path: Option<PathBuf>,
     rx: Receiver<ReadCommand>,
     cache: Arc<RwLock<HotCache>>,
+    transition_cache: Arc<RwLock<TransitionCache>>,
 ) {
     thread::Builder::new()
         .name(format!("nexus-history-reader-{index}"))
@@ -552,6 +725,44 @@ fn spawn_reader(
                                 degraded: true,
                             });
                         let _ = reply.send(Ok(result));
+                    }
+                    ReadCommand::Transitions { request, reply } => {
+                        let exact = transition_cache
+                            .read()
+                            .contextual_transitions(&request, request.max_examples);
+                        let exact_count = exact.len();
+                        let mut transitions = exact;
+                        let mut persistent_count = 0usize;
+                        if transitions.len() < request.max_examples {
+                            let remaining = request.max_examples.saturating_sub(transitions.len());
+                            let fallback = cache
+                                .read()
+                                .contextual_transitions(&request, request.max_examples);
+                            let mut seen_blocks = transitions
+                                .iter()
+                                .filter_map(|transition| transition.anchor.block_id)
+                                .collect::<HashSet<_>>();
+                            for transition in fallback {
+                                if transition
+                                    .anchor
+                                    .block_id
+                                    .is_some_and(|block_id| !seen_blocks.insert(block_id))
+                                {
+                                    continue;
+                                }
+                                transitions.push(transition);
+                                persistent_count = persistent_count.saturating_add(1);
+                                if persistent_count >= remaining {
+                                    break;
+                                }
+                            }
+                        }
+                        let _ = reply.send(Ok(HistoryTransitionResult {
+                            request_generation: request.request_generation,
+                            transitions,
+                            exact_invocation_examples: exact_count,
+                            persistent_cache_examples: persistent_count,
+                        }));
                     }
                     ReadCommand::Shutdown => break,
                 }
@@ -664,7 +875,8 @@ fn migrate(connection: &Connection) -> Result<(), HistoryError> {
              repeated_count INTEGER NOT NULL DEFAULT 1,
              first_seen_at_ms INTEGER NOT NULL,
              last_seen_at_ms INTEGER NOT NULL,
-             privacy_class INTEGER NOT NULL DEFAULT 0
+             privacy_class INTEGER NOT NULL DEFAULT 0,
+             remote_context INTEGER NOT NULL DEFAULT 0
          );
          CREATE INDEX IF NOT EXISTS idx_history_last_seen ON history_entry(last_seen_at_ms DESC);
          CREATE INDEX IF NOT EXISTS idx_history_cwd ON history_entry(cwd, last_seen_at_ms DESC);
@@ -701,6 +913,21 @@ fn migrate(connection: &Connection) -> Result<(), HistoryError> {
         "workspace_generation",
         "INTEGER",
     )?;
+    ensure_column(
+        connection,
+        "history_entry",
+        "remote_context",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    // `remote_context` did not exist before schema v4. Nexus has historically namespaced SSH
+    // session templates as `ssh:<host-id>`, so backfill those rows before scoped history/Next
+    // Command queries start treating the default `0` as an authoritative local classification.
+    connection.execute(
+        "UPDATE history_entry
+         SET remote_context = 1
+         WHERE remote_context = 0 AND session_template_id LIKE 'ssh:%'",
+        [],
+    )?;
     connection.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_history_workspace_time
              ON history_entry(project_workspace_id, last_seen_at_ms DESC);
@@ -709,7 +936,9 @@ fn migrate(connection: &Connection) -> Result<(), HistoryError> {
          CREATE INDEX IF NOT EXISTS idx_history_session_time
              ON history_entry(session_id, last_seen_at_ms DESC);
          CREATE INDEX IF NOT EXISTS idx_history_tab_lineage_time
-             ON history_entry(tab_lineage_id, last_seen_at_ms DESC);",
+             ON history_entry(tab_lineage_id, last_seen_at_ms DESC);
+         CREATE INDEX IF NOT EXISTS idx_history_remote_time
+             ON history_entry(remote_context, last_seen_at_ms DESC);",
     )?;
     connection.execute(
         "INSERT INTO schema_meta(key, value) VALUES('schema_version', ?1)
@@ -757,9 +986,9 @@ fn record_entry(
                          session_id = ?2, tab_lineage_id = ?3, block_id = ?4, started_at_ms = ?5,
                          source = ?6, git_root = ?7, git_branch = ?8,
                          project_workspace_id = ?9, session_template_id = ?10,
-                         workspace_generation = ?11,
+                         workspace_generation = ?11, remote_context = ?12,
                          duration_ms = NULL, exit_code = NULL, signal = NULL
-                     WHERE entry_uuid = ?12",
+                     WHERE entry_uuid = ?13",
                     params![
                         to_millis(now),
                         draft.session_id.to_string(),
@@ -777,6 +1006,7 @@ fn record_entry(
                         draft
                             .workspace_generation
                             .and_then(|value| i64::try_from(value).ok()),
+                        i64::from(draft.remote_context),
                         existing.to_string(),
                     ],
                 )?;
@@ -786,10 +1016,30 @@ fn record_entry(
         }
     }
 
-    let entry = HistoryEntry {
+    let entry = history_entry_from_draft_with_normalized(draft, now, normalized);
+    cache.write().push(entry.clone());
+    if let Some(connection) = connection {
+        let transaction = connection.transaction()?;
+        insert_sqlite(&transaction, &entry)?;
+        enforce_limits(&transaction, config)?;
+        transaction.commit()?;
+    }
+    Ok(HistoryRecordOutcome::Stored(entry.id))
+}
+
+fn history_entry_from_draft(draft: &HistoryRecordDraft, now: OffsetDateTime) -> HistoryEntry {
+    history_entry_from_draft_with_normalized(draft, now, normalize_command(&draft.command))
+}
+
+fn history_entry_from_draft_with_normalized(
+    draft: &HistoryRecordDraft,
+    now: OffsetDateTime,
+    normalized_command: String,
+) -> HistoryEntry {
+    HistoryEntry {
         id: HistoryEntryId(Uuid::new_v4()),
         command: draft.command.clone(),
-        normalized_command: normalized,
+        normalized_command,
         shell_family: draft.shell_family.clone(),
         profile_id: draft.profile_id,
         session_id: Some(draft.session_id),
@@ -802,6 +1052,7 @@ fn record_entry(
         project_workspace_id: draft.project_workspace_id.clone(),
         session_template_id: draft.session_template_id.clone(),
         workspace_generation: draft.workspace_generation,
+        remote_context: draft.remote_context,
         started_at: draft.started_at,
         duration_ms: None,
         exit_code: None,
@@ -810,15 +1061,7 @@ fn record_entry(
         first_seen_at: now,
         last_seen_at: now,
         privacy_class: HistoryPrivacyClass::Normal,
-    };
-    cache.write().push(entry.clone());
-    if let Some(connection) = connection {
-        let transaction = connection.transaction()?;
-        insert_sqlite(&transaction, &entry)?;
-        enforce_limits(&transaction, config)?;
-        transaction.commit()?;
     }
-    Ok(HistoryRecordOutcome::Stored(entry.id))
 }
 
 fn insert_sqlite(connection: &Connection, entry: &HistoryEntry) -> Result<(), HistoryError> {
@@ -827,9 +1070,9 @@ fn insert_sqlite(connection: &Connection, entry: &HistoryEntry) -> Result<(), Hi
              entry_uuid, command, normalized, shell_family, profile_id, session_id, tab_lineage_id, block_id,
              source, cwd, git_root, git_branch, project_workspace_id, session_template_id,
              workspace_generation, started_at_ms, duration_ms, exit_code, signal,
-             repeated_count, first_seen_at_ms, last_seen_at_ms, privacy_class
+             repeated_count, first_seen_at_ms, last_seen_at_ms, privacy_class, remote_context
          ) VALUES(
-             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23
+             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24
          )",
         params![
             entry.id.to_string(),
@@ -863,6 +1106,7 @@ fn insert_sqlite(connection: &Connection, entry: &HistoryEntry) -> Result<(), Hi
             to_millis(entry.first_seen_at),
             to_millis(entry.last_seen_at),
             privacy_value(entry.privacy_class),
+            i64::from(entry.remote_context),
         ],
     )?;
     Ok(())
@@ -973,6 +1217,7 @@ fn search_sqlite(
     let session_template_id = request.session_template_id.clone();
     let session_id = request.session_id.map(|value| value.to_string());
     let tab_lineage_id = request.tab_lineage_id.map(|value| value.to_string());
+    let remote_context = request.remote_context.map(i64::from);
     let failures_only = i64::from(request.failures_only);
     let user_commands_only = i64::from(request.user_commands_only);
     let limit = i64::try_from(request.limit).unwrap_or(500);
@@ -983,7 +1228,7 @@ fn search_sqlite(
                     tab_lineage_id, block_id, source, cwd, git_root, git_branch, project_workspace_id,
                     session_template_id, workspace_generation, started_at_ms, duration_ms,
                     exit_code, signal, repeated_count, first_seen_at_ms, last_seen_at_ms,
-                    privacy_class
+                    privacy_class, remote_context
              FROM history_entry
              WHERE (?1 IS NULL OR cwd = ?1)
                AND (?2 IS NULL OR git_root = ?2)
@@ -991,9 +1236,10 @@ fn search_sqlite(
                AND (?4 IS NULL OR session_template_id = ?4)
                AND (?5 IS NULL OR session_id = ?5)
                AND (?6 IS NULL OR tab_lineage_id = ?6)
-               AND (?7 = 0 OR (exit_code IS NOT NULL AND exit_code != 0))
-               AND (?8 = 0 OR source = 'typed')
-             ORDER BY last_seen_at_ms DESC LIMIT ?9",
+               AND (?7 IS NULL OR remote_context = ?7)
+               AND (?8 = 0 OR (exit_code IS NOT NULL AND exit_code != 0))
+               AND (?9 = 0 OR source = 'typed')
+             ORDER BY last_seen_at_ms DESC LIMIT ?10",
         )?;
         let rows = statement.query_map(
             params![
@@ -1003,6 +1249,7 @@ fn search_sqlite(
                 session_template_id,
                 session_id,
                 tab_lineage_id,
+                remote_context,
                 failures_only,
                 user_commands_only,
                 limit
@@ -1019,7 +1266,7 @@ fn search_sqlite(
                     h.session_id, h.tab_lineage_id, h.block_id, h.source, h.cwd, h.git_root, h.git_branch,
                     h.project_workspace_id, h.session_template_id, h.workspace_generation,
                     h.started_at_ms, h.duration_ms, h.exit_code, h.signal, h.repeated_count,
-                    h.first_seen_at_ms, h.last_seen_at_ms, h.privacy_class
+                    h.first_seen_at_ms, h.last_seen_at_ms, h.privacy_class, h.remote_context
              FROM history_fts f JOIN history_entry h ON h.id = f.rowid
              WHERE history_fts MATCH ?1
                AND (?2 IS NULL OR h.cwd = ?2)
@@ -1028,9 +1275,10 @@ fn search_sqlite(
                AND (?5 IS NULL OR h.session_template_id = ?5)
                AND (?6 IS NULL OR h.session_id = ?6)
                AND (?7 IS NULL OR h.tab_lineage_id = ?7)
-               AND (?8 = 0 OR (h.exit_code IS NOT NULL AND h.exit_code != 0))
-               AND (?9 = 0 OR h.source = 'typed')
-             ORDER BY bm25(history_fts), h.last_seen_at_ms DESC LIMIT ?10",
+               AND (?8 IS NULL OR h.remote_context = ?8)
+               AND (?9 = 0 OR (h.exit_code IS NOT NULL AND h.exit_code != 0))
+               AND (?10 = 0 OR h.source = 'typed')
+             ORDER BY bm25(history_fts), h.last_seen_at_ms DESC LIMIT ?11",
         )?;
         let rows = statement.query_map(
             params![
@@ -1041,6 +1289,7 @@ fn search_sqlite(
                 session_template_id,
                 session_id,
                 tab_lineage_id,
+                remote_context,
                 failures_only,
                 user_commands_only,
                 limit
@@ -1086,6 +1335,7 @@ fn row_to_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryEntry> {
         workspace_generation: row
             .get::<_, Option<i64>>(14)?
             .and_then(|value| u64::try_from(value).ok()),
+        remote_context: row.get::<_, i64>(23)? != 0,
         started_at: from_millis(row.get(15)?),
         duration_ms: row
             .get::<_, Option<i64>>(16)?
@@ -1169,6 +1419,7 @@ impl HotCache {
                 && entry.profile_id == draft.profile_id
                 && entry.project_workspace_id == draft.project_workspace_id
                 && entry.session_template_id == draft.session_template_id
+                && entry.remote_context == draft.remote_context
         })?;
         entry.repeated_count = entry.repeated_count.saturating_add(1);
         entry.last_seen_at = now;
@@ -1186,6 +1437,7 @@ impl HotCache {
             .session_template_id
             .clone_from(&draft.session_template_id);
         entry.workspace_generation = draft.workspace_generation;
+        entry.remote_context = draft.remote_context;
         entry.duration_ms = None;
         entry.exit_code = None;
         entry.signal = None;
@@ -1240,10 +1492,20 @@ impl HotCache {
     }
 
     fn search(&self, query: &str, limit: usize) -> Vec<HistoryEntry> {
+        self.search_scoped(query, limit, None)
+    }
+
+    fn search_scoped(
+        &self,
+        query: &str,
+        limit: usize,
+        remote_context: Option<bool>,
+    ) -> Vec<HistoryEntry> {
         let normalized = query.to_lowercase();
         self.entries
             .iter()
             .rev()
+            .filter(|entry| remote_context.is_none_or(|remote| entry.remote_context == remote))
             .filter(|entry| {
                 normalized.is_empty()
                     || entry.normalized_command.contains(&normalized)
@@ -1284,6 +1546,9 @@ impl HotCache {
                     && request
                         .tab_lineage_id
                         .is_none_or(|tab_id| entry.tab_lineage_id == Some(tab_id))
+                    && request
+                        .remote_context
+                        .is_none_or(|remote| entry.remote_context == remote)
                     && (!request.failures_only || entry.exit_code.is_some_and(|code| code != 0))
                     && (!request.user_commands_only || entry.source == CommandSource::Typed)
             })
@@ -1297,10 +1562,12 @@ impl HotCache {
         session_id: Option<SessionId>,
         cwd: Option<&Path>,
         git_root: Option<&Path>,
+        remote_context: Option<bool>,
     ) -> Option<HistoryEntry> {
         self.entries
             .iter()
             .rev()
+            .filter(|entry| remote_context.is_none_or(|remote| entry.remote_context == remote))
             .filter(|entry| entry.command.starts_with(prefix) && entry.command != prefix)
             .max_by_key(|entry| {
                 let mut score = i64::from(entry.repeated_count) * 10;
@@ -1333,6 +1600,305 @@ impl HotCache {
                 .saturating_sub(estimate_entry_bytes(&entry));
         }
     }
+
+    fn contextual_transitions(
+        &self,
+        request: &HistoryTransitionRequest,
+        limit: usize,
+    ) -> Vec<HistoryTransition> {
+        collect_contextual_transitions(&self.entries, request, limit)
+    }
+}
+
+#[derive(Debug)]
+struct TransitionCache {
+    entries: VecDeque<HistoryEntry>,
+    max_entries: usize,
+    max_bytes: usize,
+    estimated_bytes: usize,
+}
+
+impl TransitionCache {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            max_entries,
+            max_bytes,
+            estimated_bytes: 0,
+        }
+    }
+
+    fn push(&mut self, entry: HistoryEntry) {
+        if self
+            .entries
+            .iter()
+            .rev()
+            .take(8)
+            .any(|existing| existing.block_id == entry.block_id)
+        {
+            return;
+        }
+        self.estimated_bytes = self
+            .estimated_bytes
+            .saturating_add(estimate_entry_bytes(&entry));
+        self.entries.push_back(entry);
+        self.trim();
+    }
+
+    fn complete(&mut self, block_id: BlockId, completion: &HistoryCompletion) {
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .rev()
+            .find(|entry| entry.block_id == Some(block_id))
+        {
+            entry.duration_ms = completion.duration_ms;
+            entry.exit_code = completion.exit_code;
+            entry.signal = completion.signal;
+            if completion.cwd_after.is_some() {
+                entry.cwd.clone_from(&completion.cwd_after);
+            }
+            entry.last_seen_at = OffsetDateTime::now_utc();
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.estimated_bytes = 0;
+    }
+
+    fn clear_scope(&mut self, scope: &HistoryClearScope) {
+        if matches!(scope, HistoryClearScope::All) {
+            self.clear();
+            return;
+        }
+        self.entries.retain(|entry| match scope {
+            HistoryClearScope::All => false,
+            HistoryClearScope::CurrentDirectory(cwd) => entry.cwd.as_ref() != Some(cwd),
+            HistoryClearScope::Repository(root) => entry.git_root.as_ref() != Some(root),
+            HistoryClearScope::Session(session_id) => entry.session_id != Some(*session_id),
+        });
+        self.estimated_bytes = self.entries.iter().map(estimate_entry_bytes).sum();
+        self.trim();
+    }
+
+    fn contextual_transitions(
+        &self,
+        request: &HistoryTransitionRequest,
+        limit: usize,
+    ) -> Vec<HistoryTransition> {
+        collect_contextual_transitions(&self.entries, request, limit)
+    }
+
+    fn trim(&mut self) {
+        while self.entries.len() > self.max_entries || self.estimated_bytes > self.max_bytes {
+            let Some(entry) = self.entries.pop_front() else {
+                break;
+            };
+            self.estimated_bytes = self
+                .estimated_bytes
+                .saturating_sub(estimate_entry_bytes(&entry));
+        }
+    }
+}
+
+fn collect_contextual_transitions(
+    entries: &VecDeque<HistoryEntry>,
+    request: &HistoryTransitionRequest,
+    limit: usize,
+) -> Vec<HistoryTransition> {
+    let normalized = normalize_command(&request.completed_command);
+    if normalized.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let now = OffsetDateTime::now_utc();
+    let mut anchors = entries
+        .iter()
+        .filter(|entry| transition_anchor_matches(entry, request, &normalized))
+        .collect::<Vec<_>>();
+    anchors.sort_by(|left, right| {
+        transition_context_score(right, request, now)
+            .cmp(&transition_context_score(left, request, now))
+            .then_with(|| right.started_at.cmp(&left.started_at))
+    });
+    anchors.truncate(limit.saturating_mul(4).max(limit));
+
+    let mut transitions = Vec::with_capacity(limit.min(anchors.len()));
+    for anchor in anchors {
+        let Some(next) = next_entry_in_lineage(entries, anchor) else {
+            continue;
+        };
+        if !transition_user_command(next) || next.command.trim().is_empty() {
+            continue;
+        }
+        let previous = previous_entries_in_lineage(entries, anchor, MAX_TRANSITION_PREVIOUS)
+            .into_iter()
+            .map(HistoryTransitionEntry::from)
+            .collect();
+        // One materialized transition is one observation. The exact invocation cache keeps
+        // every current-process occurrence, while the persistent hot cache is deduplicated and
+        // cannot prove that its repeated counters describe the same A -> B sequence. Giving a
+        // deduplicated row extra weight would create false confidence after restart.
+        let observation_weight = 1;
+        transitions.push(HistoryTransition {
+            previous,
+            anchor: HistoryTransitionEntry::from(anchor),
+            next: HistoryTransitionEntry::from(next),
+            context_score: transition_context_score(anchor, request, now),
+            observation_weight,
+        });
+        if transitions.len() >= limit {
+            break;
+        }
+    }
+    transitions
+}
+
+fn transition_anchor_matches(
+    entry: &HistoryEntry,
+    request: &HistoryTransitionRequest,
+    normalized: &str,
+) -> bool {
+    entry.normalized_command == normalized
+        && entry.shell_family == request.shell_family
+        && entry.remote_context == request.remote_context
+        && entry.privacy_class != HistoryPrivacyClass::SensitiveSkipped
+        && transition_user_command(entry)
+        && exit_status_compatible(entry.exit_code, request.exit_code)
+}
+
+fn transition_user_command(entry: &HistoryEntry) -> bool {
+    entry.privacy_class != HistoryPrivacyClass::SensitiveSkipped
+        && matches!(
+            entry.source,
+            CommandSource::Typed
+                | CommandSource::History
+                | CommandSource::Completion
+                | CommandSource::FilePicker
+                | CommandSource::Suggestion
+                | CommandSource::Rerun
+                | CommandSource::Paste
+        )
+}
+
+fn next_entry_in_lineage<'a>(
+    entries: &'a VecDeque<HistoryEntry>,
+    anchor: &HistoryEntry,
+) -> Option<&'a HistoryEntry> {
+    entries
+        .iter()
+        .filter(|entry| same_history_lineage(entry, anchor))
+        .filter(|entry| entry.started_at > anchor.started_at)
+        .filter(|entry| entry.block_id != anchor.block_id)
+        .filter(|entry| transition_user_command(entry))
+        .min_by_key(|entry| entry.started_at)
+}
+
+fn previous_entries_in_lineage<'a>(
+    entries: &'a VecDeque<HistoryEntry>,
+    anchor: &HistoryEntry,
+    limit: usize,
+) -> Vec<&'a HistoryEntry> {
+    let mut previous = entries
+        .iter()
+        .filter(|entry| same_history_lineage(entry, anchor))
+        .filter(|entry| entry.started_at < anchor.started_at)
+        .filter(|entry| transition_user_command(entry))
+        .collect::<Vec<_>>();
+    previous.sort_by_key(|entry| entry.started_at);
+    let retain_from = previous.len().saturating_sub(limit);
+    previous.into_iter().skip(retain_from).collect()
+}
+
+fn same_history_lineage(left: &HistoryEntry, right: &HistoryEntry) -> bool {
+    left.session_id.is_some()
+        && left.session_id == right.session_id
+        && left.tab_lineage_id.is_some()
+        && left.tab_lineage_id == right.tab_lineage_id
+        && left.remote_context == right.remote_context
+}
+
+const fn exit_status_class(exit_code: Option<i32>) -> Option<bool> {
+    match exit_code {
+        Some(0) => Some(true),
+        Some(_) => Some(false),
+        None => None,
+    }
+}
+
+fn exit_status_compatible(left: Option<i32>, right: Option<i32>) -> bool {
+    match (exit_status_class(left), exit_status_class(right)) {
+        (Some(left), Some(right)) => left == right,
+        _ => true,
+    }
+}
+
+fn transition_context_score(
+    entry: &HistoryEntry,
+    request: &HistoryTransitionRequest,
+    now: OffsetDateTime,
+) -> i32 {
+    let mut score = 0i32;
+    if entry.session_id == Some(request.session_id) {
+        score += 80;
+    }
+    if entry.tab_lineage_id == Some(request.tab_lineage_id) {
+        score += 70;
+    }
+    if request
+        .project_workspace_id
+        .as_ref()
+        .is_some_and(|workspace| entry.project_workspace_id.as_ref() == Some(workspace))
+    {
+        score += 55;
+    }
+    if request
+        .session_template_id
+        .as_ref()
+        .is_some_and(|template| entry.session_template_id.as_ref() == Some(template))
+    {
+        score += 50;
+    }
+    if request
+        .cwd
+        .as_ref()
+        .is_some_and(|cwd| entry.cwd.as_ref() == Some(cwd))
+    {
+        score += 40;
+    }
+    if request
+        .git_root
+        .as_ref()
+        .is_some_and(|root| entry.git_root.as_ref() == Some(root))
+    {
+        score += 30;
+    }
+    if request
+        .git_branch
+        .as_ref()
+        .is_some_and(|branch| entry.git_branch.as_ref() == Some(branch))
+    {
+        score += 15;
+    }
+    if exit_status_class(entry.exit_code) == exit_status_class(request.exit_code)
+        && exit_status_class(entry.exit_code).is_some()
+    {
+        score += 25;
+    }
+    let age = now - entry.last_seen_at;
+    let age_hours = age.whole_hours().max(0);
+    score += if age_hours < 1 {
+        20
+    } else if age_hours < 24 {
+        14
+    } else if age_hours < 24 * 7 {
+        8
+    } else if age_hours < 24 * 30 {
+        4
+    } else {
+        0
+    };
+    score
 }
 
 #[derive(Debug)]
@@ -1499,6 +2065,7 @@ mod tests {
             project_workspace_id: None,
             session_template_id: None,
             workspace_generation: None,
+            remote_context: false,
             started_at: OffsetDateTime::now_utc(),
             incognito: false,
         }
@@ -1534,6 +2101,33 @@ mod tests {
         )
         .expect("search");
         assert_eq!(entries.len(), 1);
+    }
+
+    #[test]
+    fn schema_v4_backfills_known_legacy_ssh_rows_as_remote() {
+        let directory = tempdir().expect("tempdir");
+        let path = directory.path().join("history.sqlite3");
+        prepare_database(&path).expect("prepare");
+        let connection = open_writer(&path).expect("writer");
+        let session = SessionId::new();
+        let tab = TabLineageId::new();
+        let mut entry = transition_test_entry("uname -a", session, tab, 1, false);
+        entry.session_template_id = Some("ssh:legacy-host".to_owned());
+        entry.remote_context = false;
+        insert_sqlite(&connection, &entry).expect("legacy row");
+
+        migrate(&connection).expect("schema-v4 backfill");
+        let entries = search_sqlite(
+            &connection,
+            &HistorySearchRequest {
+                session_template_id: Some("ssh:legacy-host".to_owned()),
+                remote_context: Some(true),
+                ..HistorySearchRequest::default()
+            },
+        )
+        .expect("remote search");
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].remote_context);
     }
 
     #[test]
@@ -1641,6 +2235,7 @@ mod tests {
                 project_workspace_id: None,
                 session_template_id: None,
                 workspace_generation: None,
+                remote_context: false,
                 started_at: value.started_at,
                 duration_ms: None,
                 exit_code: Some(0),
@@ -1654,7 +2249,13 @@ mod tests {
         }
         assert_eq!(
             cache
-                .best_prefix("git check", Some(current), Some(Path::new("/tmp")), None)
+                .best_prefix(
+                    "git check",
+                    Some(current),
+                    Some(Path::new("/tmp")),
+                    None,
+                    Some(false),
+                )
                 .expect("suggestion")
                 .command,
             "git checkout feature"
@@ -1682,6 +2283,7 @@ mod tests {
             project_workspace_id: None,
             session_template_id: None,
             workspace_generation: None,
+            remote_context: false,
             started_at: now,
             duration_ms: Some(1),
             exit_code: Some(0),
@@ -1706,6 +2308,7 @@ mod tests {
             project_workspace_id: None,
             session_template_id: None,
             workspace_generation: None,
+            remote_context: false,
             started_at: now,
             incognito: false,
         };
@@ -1723,5 +2326,227 @@ mod tests {
         assert_eq!(entry.block_id, Some(second_block));
         assert_eq!(entry.exit_code, Some(7));
         assert_eq!(entry.source, CommandSource::Rerun);
+    }
+    fn transition_test_entry(
+        command: &str,
+        session_id: SessionId,
+        tab_lineage_id: TabLineageId,
+        second: i64,
+        remote_context: bool,
+    ) -> HistoryEntry {
+        let started_at = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(second);
+        HistoryEntry {
+            id: HistoryEntryId::new(),
+            command: command.to_owned(),
+            normalized_command: normalize_command(command),
+            shell_family: "zsh".to_owned(),
+            profile_id: None,
+            session_id: Some(session_id),
+            tab_lineage_id: Some(tab_lineage_id),
+            block_id: Some(BlockId::new()),
+            source: CommandSource::Typed,
+            cwd: Some(PathBuf::from("/repo")),
+            git_root: Some(PathBuf::from("/repo")),
+            git_branch: Some("main".to_owned()),
+            project_workspace_id: Some("workspace".to_owned()),
+            session_template_id: Some(if remote_context {
+                "ssh:host-a".to_owned()
+            } else {
+                "local".to_owned()
+            }),
+            workspace_generation: Some(1),
+            remote_context,
+            started_at,
+            duration_ms: Some(10),
+            exit_code: Some(0),
+            signal: None,
+            repeated_count: 1,
+            first_seen_at: started_at,
+            last_seen_at: started_at,
+            privacy_class: HistoryPrivacyClass::Normal,
+        }
+    }
+
+    fn transition_request(
+        session_id: SessionId,
+        tab_lineage_id: TabLineageId,
+        remote_context: bool,
+    ) -> HistoryTransitionRequest {
+        HistoryTransitionRequest {
+            request_generation: 1,
+            completed_command: "cargo check".to_owned(),
+            shell_family: "zsh".to_owned(),
+            session_id,
+            tab_lineage_id,
+            cwd: Some(PathBuf::from("/repo")),
+            git_root: Some(PathBuf::from("/repo")),
+            git_branch: Some("main".to_owned()),
+            project_workspace_id: Some("workspace".to_owned()),
+            session_template_id: Some(if remote_context {
+                "ssh:host-a".to_owned()
+            } else {
+                "local".to_owned()
+            }),
+            exit_code: Some(0),
+            remote_context,
+            max_examples: 25,
+        }
+    }
+
+    #[test]
+    fn contextual_transition_stays_in_tab_lineage_and_keeps_only_two_previous_commands() {
+        let session = SessionId::new();
+        let tab = TabLineageId::new();
+        let other_tab = TabLineageId::new();
+        let entries = VecDeque::from([
+            transition_test_entry("git status", session, tab, 1, false),
+            transition_test_entry("git diff", session, tab, 2, false),
+            transition_test_entry("cargo fmt", session, tab, 3, false),
+            transition_test_entry("cargo check", session, tab, 4, false),
+            transition_test_entry("cargo test", session, tab, 5, false),
+            transition_test_entry("cargo check", session, other_tab, 6, false),
+            transition_test_entry("wrong-next", session, other_tab, 7, false),
+        ]);
+        let transitions =
+            collect_contextual_transitions(&entries, &transition_request(session, tab, false), 25);
+        let current = transitions
+            .iter()
+            .find(|transition| transition.anchor.tab_lineage_id == Some(tab))
+            .expect("matching lineage transition");
+        assert_eq!(current.next.command, "cargo test");
+        assert_eq!(current.previous.len(), 2);
+        assert_eq!(current.previous[0].command, "git diff");
+        assert_eq!(current.previous[1].command, "cargo fmt");
+    }
+
+    #[test]
+    fn contextual_transitions_never_mix_local_and_remote_history() {
+        let session = SessionId::new();
+        let tab = TabLineageId::new();
+        let entries = VecDeque::from([
+            transition_test_entry("cargo check", session, tab, 1, false),
+            transition_test_entry("cargo test", session, tab, 2, false),
+            transition_test_entry("cargo check", session, tab, 3, true),
+            transition_test_entry("remote-next", session, tab, 4, true),
+        ]);
+        let local =
+            collect_contextual_transitions(&entries, &transition_request(session, tab, false), 25);
+        let remote =
+            collect_contextual_transitions(&entries, &transition_request(session, tab, true), 25);
+        assert!(
+            local
+                .iter()
+                .all(|transition| !transition.anchor.remote_context)
+        );
+        assert!(
+            local
+                .iter()
+                .all(|transition| transition.next.command == "cargo test")
+        );
+        assert!(
+            remote
+                .iter()
+                .all(|transition| transition.anchor.remote_context)
+        );
+        assert!(
+            remote
+                .iter()
+                .all(|transition| transition.next.command == "remote-next")
+        );
+    }
+
+    #[test]
+    fn contextual_transition_query_is_bounded_to_twenty_five_examples() {
+        let requested_session = SessionId::new();
+        let requested_tab = TabLineageId::new();
+        let mut entries = VecDeque::new();
+        for index in 0..40i64 {
+            let session = if index == 39 {
+                requested_session
+            } else {
+                SessionId::new()
+            };
+            let tab = if index == 39 {
+                requested_tab
+            } else {
+                TabLineageId::new()
+            };
+            entries.push_back(transition_test_entry(
+                "cargo check",
+                session,
+                tab,
+                index.saturating_mul(2),
+                false,
+            ));
+            entries.push_back(transition_test_entry(
+                "cargo test",
+                session,
+                tab,
+                index.saturating_mul(2).saturating_add(1),
+                false,
+            ));
+        }
+        let transitions = collect_contextual_transitions(
+            &entries,
+            &transition_request(requested_session, requested_tab, false),
+            25,
+        );
+        assert_eq!(transitions.len(), 25);
+    }
+
+    #[test]
+    fn sensitive_history_entries_never_enter_contextual_transitions() {
+        let session = SessionId::new();
+        let tab = TabLineageId::new();
+        let mut anchor = transition_test_entry("cargo check", session, tab, 1, false);
+        anchor.privacy_class = HistoryPrivacyClass::SensitiveSkipped;
+        let entries = VecDeque::from([
+            anchor,
+            transition_test_entry("cargo test", session, tab, 2, false),
+        ]);
+        assert!(
+            collect_contextual_transitions(&entries, &transition_request(session, tab, false), 25,)
+                .is_empty()
+        );
+
+        let mut sensitive_next = transition_test_entry("cargo test", session, tab, 4, false);
+        sensitive_next.privacy_class = HistoryPrivacyClass::SensitiveSkipped;
+        let entries = VecDeque::from([
+            transition_test_entry("cargo check", session, tab, 3, false),
+            sensitive_next,
+        ]);
+        assert!(
+            collect_contextual_transitions(&entries, &transition_request(session, tab, false), 25,)
+                .is_empty()
+        );
+        assert!(Redactor::default().is_sensitive("curl --token secret-value"));
+    }
+
+    #[test]
+    fn successful_and_failed_anchor_transitions_are_separated() {
+        let session = SessionId::new();
+        let tab = TabLineageId::new();
+        let mut success_anchor = transition_test_entry("cargo check", session, tab, 1, false);
+        success_anchor.exit_code = Some(0);
+        let mut failed_anchor = transition_test_entry("cargo check", session, tab, 3, false);
+        failed_anchor.exit_code = Some(101);
+        let entries = VecDeque::from([
+            success_anchor,
+            transition_test_entry("cargo test", session, tab, 2, false),
+            failed_anchor,
+            transition_test_entry("cargo fix", session, tab, 4, false),
+        ]);
+
+        let mut successful_request = transition_request(session, tab, false);
+        successful_request.exit_code = Some(0);
+        let successful = collect_contextual_transitions(&entries, &successful_request, 25);
+        assert_eq!(successful.len(), 1);
+        assert_eq!(successful[0].next.command, "cargo test");
+
+        let mut failed_request = transition_request(session, tab, false);
+        failed_request.exit_code = Some(101);
+        let failed = collect_contextual_transitions(&entries, &failed_request, 25);
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].next.command, "cargo fix");
     }
 }

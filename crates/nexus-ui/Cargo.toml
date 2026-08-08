@@ -9,6 +9,7 @@ license.workspace = true
 nexus-domain = { path = "../nexus-domain" }
 nexus-session = { path = "../nexus-session" }
 nexus-ergonomics = { path = "../nexus-ergonomics" }
+nexus-local-intent = { path = "../nexus-local-intent" }
 nexus-history = { path = "../nexus-history" }
 nexus-intelligence = { path = "../nexus-intelligence" }
 nexus-picker = { path = "../nexus-picker" }

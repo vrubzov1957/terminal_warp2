@@ -300,6 +300,8 @@ impl Default for ErgonomicsConfig {
 #[serde(default)]
 pub struct AutosuggestionsConfig {
     pub enabled: bool,
+    pub contextual_next_command: bool,
+    pub intent_tip: IntentTipConfig,
     pub accept_key: String,
     pub partial_accept_key: String,
     pub sources: Vec<String>,
@@ -313,6 +315,8 @@ impl Default for AutosuggestionsConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            contextual_next_command: true,
+            intent_tip: IntentTipConfig::default(),
             accept_key: "Tab".to_owned(),
             partial_accept_key: "Alt+Right".to_owned(),
             sources: vec![
@@ -326,6 +330,40 @@ impl Default for AutosuggestionsConfig {
             max_suggestion_bytes: 32_768,
             opacity: 0.45,
             ignore_patterns: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IntentTipConfig {
+    pub enabled: bool,
+    pub provider: String,
+    pub debounce_ms: u64,
+    pub max_input_bytes: usize,
+    pub max_tip_bytes: usize,
+    pub max_candidate_tools: usize,
+    pub min_confidence: f32,
+    pub process_control_min_confidence: f32,
+    pub slow_deadline_ms: u64,
+    pub circuit_breaker_failures: u8,
+    pub circuit_breaker_cooldown_secs: u64,
+}
+
+impl Default for IntentTipConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            provider: "cactus-needle".to_owned(),
+            debounce_ms: 180,
+            max_input_bytes: 512,
+            max_tip_bytes: 1_024,
+            max_candidate_tools: 8,
+            min_confidence: 0.72,
+            process_control_min_confidence: 0.80,
+            slow_deadline_ms: 250,
+            circuit_breaker_failures: 3,
+            circuit_breaker_cooldown_secs: 60,
         }
     }
 }
@@ -856,6 +894,22 @@ impl AppConfig {
             .clamp(256, 1_048_576);
         self.ergonomics.autosuggestions.opacity =
             self.ergonomics.autosuggestions.opacity.clamp(0.1, 0.9);
+        let intent_tip = &mut self.ergonomics.autosuggestions.intent_tip;
+        if intent_tip.provider.trim().is_empty() {
+            intent_tip.provider = "cactus-needle".to_owned();
+        }
+        intent_tip.debounce_ms = intent_tip.debounce_ms.clamp(80, 1_500);
+        intent_tip.max_input_bytes = intent_tip.max_input_bytes.clamp(64, 4_096);
+        intent_tip.max_tip_bytes = intent_tip.max_tip_bytes.clamp(128, 4_096);
+        intent_tip.max_candidate_tools = intent_tip.max_candidate_tools.clamp(1, 8);
+        intent_tip.min_confidence = intent_tip.min_confidence.clamp(0.0, 1.0);
+        intent_tip.process_control_min_confidence = intent_tip
+            .process_control_min_confidence
+            .clamp(intent_tip.min_confidence, 1.0);
+        intent_tip.slow_deadline_ms = intent_tip.slow_deadline_ms.clamp(50, 2_000);
+        intent_tip.circuit_breaker_failures = intent_tip.circuit_breaker_failures.clamp(1, 10);
+        intent_tip.circuit_breaker_cooldown_secs =
+            intent_tip.circuit_breaker_cooldown_secs.clamp(5, 600);
         self.ergonomics.completion.max_visible_rows =
             self.ergonomics.completion.max_visible_rows.clamp(4, 50);
         self.ergonomics.history.max_entries =

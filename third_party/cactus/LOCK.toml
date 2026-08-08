@@ -1,0 +1,19 @@
+schema_version = 1
+
+[cactus]
+version = "2.0.1"
+git_revision = "7e7eada40c387736dec138db003ab38f028f3a15"
+repository = "https://github.com/cactus-compute/cactus.git"
+license_file = "third_party/cactus/LICENSE-CACTUS"
+# Cactus v2.0.1 is source-available under a thresholded license, not MIT.
+# See LICENSE-CACTUS before distributing a runtime build.
+
+[needle]
+repository = "https://huggingface.co/Cactus-Compute/needle"
+revision = "5f89b43"
+bundle = "needle-cq4.zip"
+bundle_url = "https://huggingface.co/Cactus-Compute/needle/resolve/5f89b43/needle-cq4.zip?download=true"
+sha256 = "a3423af7d7bd2a35e08ba1f262c4796f4e97963da0a3fbe124d3a8eaae9e4098"
+quantization = "cq4"
+license = "MIT"
+license_file = "third_party/needle/LICENSE-NEEDLE"

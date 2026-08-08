@@ -141,7 +141,7 @@ fn nexus_shell_highlight_theme() -> Arc<HighlightTheme> {
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
         EnvFilter::new(
-            "nexus_app=info,nexus_session=info,nexus_terminal=info,nexus_ssh=info,nexus_ui=info",
+            "nexus_app=info,nexus_session=info,nexus_terminal=info,nexus_ssh=info,nexus_ui=info,nexus::cactus=info,nexus::intent_tip=info",
         )
     });
     let _ = tracing_subscriber::fmt()

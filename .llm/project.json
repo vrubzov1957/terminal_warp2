@@ -8,19 +8,14 @@
     "alacritty_terminal"
   ],
   "current_path": "/workspace/projects/nexus-terminal/current",
-  "candidate_path": "/workspace/projects/nexus-terminal/iteration-70-work",
-  "source": "nexus-terminal-iteration-69-result.zip (primary source, exact shipped candidate); target runtime reports iteration 69 behavior stable; supplied warp_v1_big.zip remains architecture-only reference for terminal grapheme/cell-width principles, not a code source to copy",
-  "iteration": 70,
+  "candidate_path": "/workspace/projects/nexus-terminal/iteration-72-work",
+  "source": "nexus-terminal-iteration-71-result.zip (primary source, exact direct predecessor, SHA-256 9864c0f7006635eea45e3e32998139e8689fd9f97d1ae2f139cb3393e8f3a07b); nexus-terminal-cactus-needle-command-tip-tz.md (authoritative iteration-72 spec, SHA-256 de1e95f907d1f31edc64d28b255b2135a9a9f7fb5c72aa384110bdc8e2bec77b); official Cactus Engine v2.0.1 FFI/runtime docs and official Cactus-Compute/needle CQ4 bundle used only to pin external runtime/model integration; no Cactus/Needle binary is vendored into the source archive",
+  "iteration": 72,
   "build_commands": [
     "cargo build -p nexus-app --release",
     "RUST_LOG=nexus=info cargo run -p nexus-app"
   ],
   "test_commands": [
-    "cargo fmt --all -- --check",
-    "cargo check --workspace --all-targets --all-features",
-    "cargo clippy --workspace --all-targets --all-features -- -D warnings",
-    "cargo test --workspace --all-features",
-    "python3 scripts/static-validate.py",
     "python3 scripts/validate-iteration-58.py",
     "python3 scripts/validate-iteration-59.py",
     "python3 scripts/validate-iteration-60.py",
@@ -33,16 +28,29 @@
     "python3 scripts/validate-iteration-67.py",
     "python3 scripts/validate-iteration-68.py",
     "python3 scripts/validate-iteration-69.py",
-    "python3 scripts/validate-iteration-70.py"
+    "python3 scripts/validate-iteration-70.py",
+    "python3 scripts/validate-iteration-71.py",
+    "python3 scripts/validate-iteration-72.py",
+    "cargo fmt --all -- --check",
+    "cargo check --workspace --all-targets --all-features",
+    "cargo clippy --workspace --all-targets --all-features -- -D warnings",
+    "cargo test --workspace --all-features",
+    "python3 scripts/static-validate.py",
+    "bash -n scripts/setup-cactus-needle.sh",
+    "bash -n assets/shell-integration/nexus-bash-integration.bash",
+    "zsh -n assets/shell-integration/nexus-zsh-integration.zsh"
   ],
   "known_limitations": [
-    "Packaging environment has no cargo, rustc, rustfmt, clippy-driver or zsh",
-    "Packaging environment is Linux and cannot run the macOS GPUI/Metal target",
-    "Iteration 70 uses GPUI ListState item_count as the exact-bottom sentinel only for explicit native-composer submission; target-Mac runtime remains the authority for framework behavior",
-    "Grapheme layout is intentionally terminal-grid based (1 or 2 cells) rather than proportional font advance; actual glyph shaping remains cached paint work",
+    "Packaging environment has no cargo, rustc, rustfmt, clippy-driver or zsh, so native Rust/Clippy and zsh syntax gates cannot be proven here",
+    "Packaging environment is Linux and cannot run the macOS GPUI/Metal target or validate Apple code signing/notarization",
+    "The official Cactus Engine v2.0.1 runtime is external and governed by third_party/cactus/LICENSE-CACTUS; production redistribution requires license eligibility or a commercial license",
+    "Needle CQ4 and native Cactus binaries are intentionally not vendored in the source archive; scripts/setup-cactus-needle.sh reproducibly fetches/builds the pinned artifacts after explicit Cactus license acceptance",
+    "Cactus Engine documentation describes anonymous telemetry as opt-out; Nexus does not configure Cactus cloud auth, calls cactus_telemetry_shutdown before model init, disables auto_handoff on every request and rejects cloud responses, but target runtime network instrumentation is still required to prove zero telemetry egress for the pinned v2.0.1 binary",
+    "Windows catalog/renderers and dynamic loader are implemented, but the official/current Cactus desktop Windows build remains feature-gated until Nexus CI proves the native runtime on Windows",
+    "The current documented Cactus C FFI does not expose the CLI backend selector; Nexus therefore uses the engine default backend rather than relying on an undocumented CPU-forcing symbol",
+    "Target-Mac cargo fmt/check/clippy/test/build/run, real Needle inference quality, load/RSS/latency measurements and Tab UX acceptance remain authoritative before promotion",
     "Iteration-59 24-line chunking, 256-item viewport cache, direct renderer and ListState virtualization remain unchanged",
-    "Iteration-69 repaint coalescing and snapshot publication cadence remain unchanged",
-    "warp_v1_big.zip is used only to confirm transferable grapheme/cell-width architecture; no Warp implementation code is copied",
-    "Iteration 70 is not promoted to current until native Rust and target-Mac gates pass"
+    "Iteration-69 ordered snapshot merge and no-op repaint coalescing remain unchanged",
+    "Iteration 72 is not promoted to current until native Rust and target-Mac gates pass"
   ]
 }

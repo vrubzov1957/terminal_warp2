@@ -3836,6 +3836,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexus-cactus-runtime"
+version = "0.3.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.19",
+ "tracing",
+]
+
+[[package]]
 name = "nexus-context"
 version = "0.3.0"
 dependencies = [
@@ -3940,6 +3950,22 @@ dependencies = [
  "tracing",
  "uuid",
  "wait-timeout",
+]
+
+[[package]]
+name = "nexus-local-intent"
+version = "0.3.0"
+dependencies = [
+ "flume 0.12.0",
+ "nexus-cactus-runtime",
+ "nexus-domain",
+ "pretty_assertions",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.19",
+ "toml 0.9.12+spec-1.1.0",
+ "tracing",
+ "unicode-segmentation",
 ]
 
 [[package]]
@@ -4124,6 +4150,7 @@ dependencies = [
  "nexus-git-review",
  "nexus-history",
  "nexus-intelligence",
+ "nexus-local-intent",
  "nexus-mascot",
  "nexus-mcp",
  "nexus-picker",

@@ -7,6 +7,8 @@ members = [
   "crates/nexus-terminal",
   "crates/nexus-ui",
   "crates/nexus-ergonomics",
+  "crates/nexus-cactus-runtime",
+  "crates/nexus-local-intent",
   "crates/nexus-history",
   "crates/nexus-intelligence",
   "crates/nexus-picker",
