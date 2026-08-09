@@ -8,7 +8,7 @@
   ],
   "algorithm": "technical_context_plus_hashed_unicode_char_3_5gram_token_multinomial_logistic_regression",
   "role": "pre-Cactus product gate: automatic vs explicit-only vs no-tip",
-  "training_rows": 25051,
+  "training_rows": 2275,
   "training": {
     "epochs": 28,
     "learning_rate": 0.09,
@@ -16,19 +16,22 @@
     "shuffle_seed": 79
   },
   "thresholds": {
-    "automatic_min_probability": 0.99,
+    "automatic_min_probability": 0.97,
     "automatic_min_margin": 0.05,
     "explicit_no_tip_probability": 0.88
   },
   "metrics": {
     "rows": 46,
-    "accuracy": 0.7608695652173914,
-    "auto_precision": 0.6451612903225806,
+    "accuracy": 0.8695652173913043,
+    "auto_precision": 0.8,
     "auto_recall": 1.0,
     "per_class_accuracy": {
       "auto_tip": 1.0,
-      "explicit_only": 0.5,
-      "no_tip": 0.6428571428571429
+      "explicit_only": 0.75,
+      "no_tip": 0.7857142857142857
     }
-  }
+  },
+  "training_source_mode": "bundled_curated_only",
+  "external_training_rows_redistributed": false,
+  "source_provenance": "assets/intent/training/source-provenance.json"
 }

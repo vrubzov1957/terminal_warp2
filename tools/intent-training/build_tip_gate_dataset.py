@@ -144,6 +144,11 @@ def main() -> None:
         if not line.strip():
             continue
         item = json.loads(line)
+        # External CLI corpora answer "what command is this description about?", not the product
+        # question "should Nexus interrupt typing with an automatic tip?". Keep weak rows out of
+        # TipGate so public positive-only command descriptions cannot collapse NO_TIP/EXPLICIT_ONLY.
+        if float(item.get("weight", 1.0)) < 0.75:
+            continue
         label = "no_tip" if item["action"] == "other" else "auto_tip"
         rows.append({"text": item["text"], "class": label})
     rows.extend({"text": text, "class": "explicit_only"} for text in EXPLICIT_ONLY)

@@ -39,10 +39,6 @@
 {"text": "convert demo.mov to mp4", "action": "media.video_mp4"}
 {"text": "извлеки аудио из demo.mp4", "action": "media.extract_audio"}
 {"text": "resize logo.png to 512x512", "action": "image.resize"}
-{"text": "what is systemd", "action": "other"}
-{"text": "почему docker тормозит", "action": "other"}
-{"text": "help with networking", "action": "other"}
-{"text": "why is docker slow", "action": "other"}
 {"text": "stop docker container api", "action": "docker.stop"}
 {"text": "останови docker контейнер api", "action": "docker.stop"}
 {"text": "restart docker container api", "action": "docker.restart"}
@@ -58,9 +54,7 @@
 {"text": "restart service nginx", "action": "service.restart"}
 {"text": "перезапусти сервис nginx", "action": "service.restart"}
 {"text": "подключись по ssh к 8.8.8.8", "action": "remote.ssh_connect"}
-{"text": "подключись по ssh", "action": "other"}
 {"text": "трассировка до 8.8.8.8", "action": "net.trace_route"}
-{"text": "трассировка до", "action": "other"}
 {"text": "доккер процессы", "action": "docker.ps"}
 {"text": "docker процессы", "action": "docker.ps"}
 {"text": "traceroute to 8.8.8.8", "action": "net.trace_route"}
@@ -74,8 +68,9 @@
 {"text": "convert photo.webp to png", "action": "image.convert"}
 {"text": "сконвертируй photo.webp в png", "action": "image.convert"}
 {"text": "подключись по ssh к 8.8.8.8", "action": "remote.ssh_connect"}
-{"text": "подключись по ssh", "action": "other"}
 {"text": "трассировка до 8.8.8.8", "action": "net.trace_route"}
-{"text": "трассировка до", "action": "other"}
 {"text": "доккер процессы", "action": "docker.ps"}
 {"text": "docker процессы", "action": "docker.ps"}
+{"text": "why is docker slow", "action": "other"}
+{"text": "explain ssh keys", "action": "other"}
+{"text": "что такое traceroute", "action": "other"}

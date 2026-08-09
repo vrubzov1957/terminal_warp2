@@ -73,10 +73,10 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("tab", AcceptSuggestion, Some("NexusPrompt")),
         KeyBinding::new("right", AcceptSuggestionRight, Some("NexusPrompt")),
         KeyBinding::new("alt-right", AcceptSuggestionWord, Some("NexusPrompt")),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-enter", RequestIntentTip, Some("NexusPrompt")),
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-enter", RequestIntentTip, Some("NexusPrompt")),
+        // Ctrl+Y is the explicit Cactus command-tip request. Cmd/Ctrl+Enter are deliberately
+        // left to the input widget's multiline editing behavior. The binding is prompt-scoped, so a
+        // foreground terminal/TUI still receives its ordinary Ctrl+Y byte.
+        KeyBinding::new("ctrl-y", RequestIntentTip, Some("NexusPrompt")),
         KeyBinding::new("escape", CancelOverlay, Some("NexusPrompt")),
         KeyBinding::new("escape", CancelOverlay, Some("NexusOverlay")),
         KeyBinding::new("escape", CancelOverlay, Some("NexusOverlay && Input")),
@@ -201,10 +201,7 @@ pub fn init(cx: &mut App) {
             AcceptSuggestionWord,
             Some("NexusPrompt && Input"),
         ),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-enter", RequestIntentTip, Some("NexusPrompt && Input")),
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-enter", RequestIntentTip, Some("NexusPrompt && Input")),
+        KeyBinding::new("ctrl-y", RequestIntentTip, Some("NexusPrompt && Input")),
         KeyBinding::new(
             "shift-enter",
             Enter { secondary: true },

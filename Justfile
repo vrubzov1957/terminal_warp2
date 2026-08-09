@@ -45,31 +45,42 @@ clean-recent:
 clean-full:
     cargo clean
 
-# Optional isolated developer environment for training/benchmark tooling. Nexus runtime never
-# depends on this venv.
+# Isolated developer environment for training/benchmark tooling. `uv` creates exactly one venv
+# under tools/intent-training/.venv; Nexus runtime never depends on Python or this environment.
 intent-ml-setup:
-    uv venv .venv-intent --python 3.11
-    uv sync --project tools/intent-training
+    uv sync --project tools/intent-training --python 3.11
 
-# Rebuild committed tiny pre-Cactus models from bundled curated corpora (offline).
+# Optional classical-ML benchmark dependencies (scikit-learn/numpy). Production training scripts
+# remain stdlib-only, so this is needed only for research comparisons.
+intent-ml-setup-benchmark:
+    uv sync --project tools/intent-training --python 3.11 --extra benchmark
+
+# Rebuild committed tiny pre-Cactus models from bundled curated corpora (offline). `uv run` forces
+# the same project Python instead of silently using Homebrew/system Python.
 intent-ml-train:
-    python3 tools/intent-training/train_pipeline.py
+    uv run --project tools/intent-training --python 3.11 python tools/intent-training/train_pipeline.py
 
-# Fetch optional public CLI corpora, conservatively map them to the existing Nexus ontology,
-# then rebuild and evaluate the committed release models. Developer/release task only.
+# Fetch optional public CLI corpora, conservatively map/balance them against the existing Nexus
+# ontology, then train transactionally. A weak-data candidate that misses quality gates is rejected
+# and the previous accepted release bundle is restored rather than left half-written.
 intent-ml-train-external:
-    python3 tools/intent-training/train_pipeline.py --sync-external
+    uv run --project tools/intent-training --python 3.11 python tools/intent-training/train_pipeline.py --sync-external
 
-# Reproduce an already recorded external-data model build using the exact tracked source commits.
+# Strict CI/release variant: unlike the safe developer command above, rejection is non-zero.
+intent-ml-train-external-strict:
+    uv run --project tools/intent-training --python 3.11 python tools/intent-training/train_pipeline.py --sync-external --strict-external
+
+# Reproduce an already recorded external-data model build using exact tracked source commits.
 intent-ml-train-locked:
-    python3 tools/intent-training/sync_datasets.py --locked
-    python3 tools/intent-training/train_pipeline.py --use-cached-external
+    uv run --project tools/intent-training --python 3.11 python tools/intent-training/sync_datasets.py --locked
+    uv run --project tools/intent-training --python 3.11 python tools/intent-training/train_pipeline.py --use-cached-external
 
 intent-ml-eval:
-    python3 tools/intent-training/evaluate_router.py
-    python3 tools/intent-training/evaluate_action_router.py
-    python3 tools/intent-training/evaluate_tip_gate.py
-    python3 tools/intent-training/evaluate_tip_policy.py
+    uv run --project tools/intent-training --python 3.11 python tools/intent-training/evaluate_router.py
+    uv run --project tools/intent-training --python 3.11 python tools/intent-training/evaluate_action_router.py
+    uv run --project tools/intent-training --python 3.11 python tools/intent-training/evaluate_tip_gate.py
+    uv run --project tools/intent-training --python 3.11 python tools/intent-training/evaluate_tip_policy.py
+    uv run --project tools/intent-training --python 3.11 python tools/intent-training/validate_model_bundle.py
 
 run:
     ./scripts/run-dev.sh

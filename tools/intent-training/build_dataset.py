@@ -393,7 +393,7 @@ def main() -> None:
             if family in valid_families and item.get("text"):
                 language = item.get("language", "multi")
                 language = language if language in {"en", "ru", "multi"} else "multi"
-                train.append({"text": item["text"], "family": family, "language": language, "weight": 0.35})
+                train.append({"text": item["text"], "family": family, "language": language, "weight": 0.10})
         print(f"family-router external weak rows considered: {len(external_rows)}")
 
     # Stable dedupe within each split; the template split ensures there is no exact cross-split

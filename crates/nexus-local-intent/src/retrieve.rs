@@ -19,7 +19,7 @@ const FAMILY_ROUTER_TOP_K: usize = 8;
 const ACTIVE_FAMILY_COUNT: usize = 2;
 const ACTION_ROUTER_TOP_K: usize = 12;
 const ACTIVE_ACTION_COUNT: usize = 6;
-const AUTO_MIN_PROB_READ_ONLY: f32 = 0.45;
+const AUTO_MIN_PROB_READ_ONLY: f32 = 0.50;
 const AUTO_MIN_PROB_NETWORK: f32 = 0.45;
 const AUTO_MIN_MARGIN_READ_ONLY: f32 = 0.28;
 const AUTO_MIN_MARGIN_NETWORK: f32 = 0.30;
@@ -411,7 +411,7 @@ mod tests {
         let catalog = CommandRecipeCatalog::built_in().expect("catalog");
         let selection = retrieve_candidates(
             catalog.recipes(),
-            &request_for(
+            &explicit_request_for(
                 "convert demo.mov to mp4",
                 Arc::new(HashSet::from(["ffmpeg".to_owned()])),
             ),

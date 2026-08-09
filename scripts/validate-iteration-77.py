@@ -64,7 +64,14 @@ check(
     and ".split(['.', '_', '-'])" in compat
     and "#[default]" in request
     and "impl Default for IntentTipState" not in request
-    and "IntentTipSuppressReason::InvalidArguments | IntentTipSuppressReason::SemanticMismatch" in worker,
+    and (
+        "IntentTipSuppressReason::InvalidArguments | IntentTipSuppressReason::SemanticMismatch" in worker
+        or (
+            json.loads(read(".llm/project.json")).get("iteration", 0) >= 80
+            and "IntentTipResult::NoMatch(IntentTipSuppressReason::BackendError)" in worker
+            and "IntentTipSuppressReason::InvalidArguments | IntentTipSuppressReason::SemanticMismatch" not in worker
+        )
+    ),
 )
 check(
     "iteration-76 git/intelligence/terminal Clippy findings are repaired",

@@ -11,7 +11,7 @@ import json
 import re
 import shlex
 import tomllib
-from collections import Counter
+from collections import Counter, defaultdict, deque
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -22,6 +22,50 @@ CAPABILITIES = GENERATED / "external-capabilities.json"
 MAPPING = tomllib.loads(Path(__file__).with_name("source-action-map.toml").read_text(encoding="utf-8"))["mapping"]
 CATALOG = tomllib.loads((ROOT / "assets/intent/command-recipes.toml").read_text(encoding="utf-8"))
 FAMILY = {recipe["id"]: recipe["family"] for recipe in CATALOG["recipe"]}
+
+MAX_EXTERNAL_ROWS_PER_ACTION_SOURCE = 24
+
+
+def balanced_weak_rows(rows: list[dict]) -> list[dict]:
+    """Keep weak supervision diverse without letting frequent commands dominate training.
+
+    tldr contains many translations/pages for common commands. A simple global row cap still lets
+    one action/source dominate because the first language encountered can consume the entire cap.
+    Round-robin language buckets keep the weak corpus multilingual while bounding every semantic
+    action/source pair.
+    """
+    unique: dict[tuple[str, str, str, str], dict] = {}
+    for row in rows:
+        normalized = " ".join(row["text"].lower().split())
+        key = (normalized, row["action"], row["language"], row["source"])
+        unique.setdefault(key, row)
+
+    grouped: dict[tuple[str, str], dict[str, deque[dict]]] = defaultdict(lambda: defaultdict(deque))
+    for row in sorted(
+        unique.values(),
+        key=lambda item: (item["action"], item["source"], item["language"], item["text"]),
+    ):
+        grouped[(row["action"], row["source"])][row["language"]].append(row)
+
+    selected: list[dict] = []
+    for key in sorted(grouped):
+        by_language = grouped[key]
+        languages = sorted(by_language)
+        count = 0
+        while count < MAX_EXTERNAL_ROWS_PER_ACTION_SOURCE:
+            progressed = False
+            for language in languages:
+                bucket = by_language[language]
+                if not bucket:
+                    continue
+                selected.append(bucket.popleft())
+                count += 1
+                progressed = True
+                if count >= MAX_EXTERNAL_ROWS_PER_ACTION_SOURCE:
+                    break
+            if not progressed:
+                break
+    return selected
 
 
 def command_tokens(command: str) -> list[str]:
@@ -170,24 +214,16 @@ def fig_capabilities(root: Path) -> dict:
 
 def main() -> None:
     rows = tldr_rows(CACHE / "tldr") + nl2bash_rows(CACHE / "nl2bash")
-    # Stable dedupe prevents very common external commands from swamping curated Nexus data.
-    unique = {}
-    per_action_source = Counter()
-    for row in rows:
-        key = (" ".join(row["text"].lower().split()), row["action"], row["language"])
-        if key in unique:
-            continue
-        bucket = (row["action"], row["source"])
-        if per_action_source[bucket] >= 200:
-            continue
-        per_action_source[bucket] += 1
-        unique[key] = row
-    output = sorted(unique.values(), key=lambda row: (row["action"], row["language"], row["text"]))
+    output = sorted(
+        balanced_weak_rows(rows),
+        key=lambda row: (row["action"], row["source"], row["language"], row["text"]),
+    )
     GENERATED.mkdir(parents=True, exist_ok=True)
     OUTPUT.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in output), encoding="utf-8")
     CAPABILITIES.write_text(json.dumps(fig_capabilities(CACHE / "fig"), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"external weak action rows: {len(output)}")
     print(f"per source: {dict(Counter(row['source'] for row in output))}")
+    print(f"per-action/source cap: {MAX_EXTERNAL_ROWS_PER_ACTION_SOURCE}")
     print(OUTPUT)
 
 

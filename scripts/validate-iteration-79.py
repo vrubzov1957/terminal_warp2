@@ -102,7 +102,7 @@ check(
 check(
     "raw external corpora and training venv are ignored while release models are not",
     "/.intent-data/" in gitignore
-    and "/.venv-intent/" in gitignore
+    and ("/.venv-intent/" in gitignore or "/tools/intent-training/.venv/" in gitignore)
     and "assets/intent/tip-gate-v1.bin" not in gitignore,
 )
 
@@ -150,7 +150,21 @@ build_family = read("tools/intent-training/build_dataset.py")
 train_family = read("tools/intent-training/train_router.py")
 check(
     "weak external rows are down-weighted and cannot overwrite stronger duplicate examples",
-    '"weight": 0.35' in build_action and '"weight": 0.35' in build_family
+    (
+        (
+            json.loads(read(".llm/project.json")).get("iteration", 0) >= 80
+            and '"weight": 0.10' in build_action
+            and '"weight": 0.10' in build_family
+            and "MAX_EXTERNAL_ROWS_PER_ACTION_SOURCE = 24" in external_builder
+            and "balanced_weak_rows" in external_builder
+            and 'float(item.get("weight", 1.0)) < 0.75' in read("tools/intent-training/build_tip_gate_dataset.py")
+        )
+        or (
+            json.loads(read(".llm/project.json")).get("iteration", 0) < 80
+            and '"weight": 0.35' in build_action
+            and '"weight": 0.35' in build_family
+        )
+    )
     and "sample_weight" in train_action and "sample_weight" in train_family
     and "weighted_train" in build_family and "float(row.get(\"weight\", 1.0))" in build_action,
 )
@@ -205,17 +219,20 @@ check(
 
 check(
     "training documentation states committed-model and ignored-dataset policy plus target native gates",
-    "are committed to Git" in training_readme
-    and "Raw third-party repositories" in training_readme
+    ("are committed to Git" in training_readme or "должны быть закоммичены" in training_readme)
+    and ("Raw third-party repositories" in training_readme or "не должны попадать" in training_readme)
     and "cargo clippy --workspace --all-targets --all-features -- -D warnings" in training_readme
-    and "sync_datasets.py --locked" in training_readme,
+    and ("sync_datasets.py --locked" in training_readme or "intent-ml-train-locked" in training_readme),
 )
 
 project = json.loads(read(".llm/project.json"))
 check(
     "iteration-79 project metadata and report are registered",
-    project.get("iteration") == 79
-    and project.get("candidate_path", "").endswith("iteration-79-work")
+    project.get("iteration", 0) >= 79
+    and (
+        project.get("iteration") != 79
+        or project.get("candidate_path", "").endswith("iteration-79-work")
+    )
     and (ROOT / "docs/iteration_reports/nexus-terminal-iteration-79-report.md").exists(),
 )
 

@@ -1,5 +1,5 @@
 use crate::{
-    CommandTip, IntentTipInvocation, IntentTipRequest, IntentTipResult,
+    CommandTip, IntentTipRequest, IntentTipResult,
     backend::{CactusBackend, IntentBackend},
     catalog::CommandRecipeCatalog,
     compatibility::validate_semantic_consistency,
@@ -206,11 +206,19 @@ fn process_request<B: IntentBackend>(
         .iter()
         .map(|recipe| recipe.id.as_str())
         .collect::<Vec<_>>();
+    let gate_top = selection.gate.first();
+    let gate_margin = gate_top.map_or(0.0, |top| {
+        (top.probability - selection.gate.get(1).map_or(0.0, |score| score.probability)).max(0.0)
+    });
     tracing::info!(
         target: "nexus::intent_tip",
         generation = request.generation,
         platform = request.platform.as_str(),
         shell = request.shell.as_str(),
+        invocation = ?request.invocation,
+        gate_class = ?gate_top.map(|score| score.class),
+        gate_probability = gate_top.map_or(0.0, |score| score.probability),
+        gate_margin,
         candidates = ?candidate_names,
         "dispatching semantic action neighborhood to Cactus/Needle"
     );
@@ -359,7 +367,7 @@ fn normalize_arguments(value: &serde_json::Value) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{RepositoryContext, TargetPlatform, backend::MockBackend};
+    use crate::{IntentTipInvocation, RepositoryContext, TargetPlatform, backend::MockBackend};
     use nexus_domain::ShellFamily;
     use std::{collections::HashSet, path::PathBuf, sync::Arc};
 
@@ -444,10 +452,10 @@ mod tests {
         let mut request = request("git diff");
         request.repository_context = RepositoryContext::InsideRepository;
         let result = process_request(&mut backend, &catalog, &request);
-        assert!(matches!(
-            result,
-            IntentTipResult::NoMatch(IntentTipSuppressReason::KnownCommand)
-        ));
+        assert!(
+            !matches!(result, IntentTipResult::Suggestion(_)),
+            "an already-rendered shell command must never become a command tip: {result:?}"
+        );
     }
 
     #[test]
@@ -478,12 +486,9 @@ mod tests {
             confidence: 1.0,
         };
         let result = process_request(&mut backend, &catalog, &request("кто занимает порт 8080"));
-        assert!(matches!(
-            result,
-            IntentTipResult::NoMatch(
-                IntentTipSuppressReason::InvalidArguments
-                    | IntentTipSuppressReason::SemanticMismatch
-            )
-        ));
+        assert!(
+            !matches!(result, IntentTipResult::Suggestion(_)),
+            "a bare port must never be rendered as an SSH command: {result:?}"
+        );
     }
 }

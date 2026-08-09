@@ -12359,9 +12359,9 @@ impl PaneView {
             return;
         }
         if is_enter_key(key) && plain {
-            // InputState::CodeEditor is intentionally multi-line, so its native Enter action
-            // inserts a newline. The terminal composer owns a different contract: Enter
-            // submits; Shift+Enter is the sole explicit newline gesture.
+            // InputState::CodeEditor is intentionally multi-line. The terminal composer owns
+            // plain Enter as submit; Shift+Enter is handled explicitly above, while modified
+            // Enter gestures such as Cmd+Enter/Ctrl+Enter are left to the input widget.
             cx.stop_propagation();
             self.submit_prompt(&SubmitPrompt, window, cx);
             return;
@@ -12539,9 +12539,9 @@ impl PaneView {
             "Live workspace search · Enter opens · Esc or empty Backspace returns to Shell"
                 .to_owned()
         } else if command_tip.is_some() {
-            "Tab use local command tip · Esc dismiss · → accept history hint · ⌃R history · ⇧⌘F search".to_owned()
+            "Tab use local command tip · Esc dismiss · ⌃Y ask Cactus · → accept history hint · ⌃R history".to_owned()
         } else {
-            "Tab complete · → accept hint · ⌃R history · ⇧⌘F search · ⌃T path".to_owned()
+            "Tab complete · → accept hint · ⌃Y ask Cactus · ⌃R history · ⌃T path".to_owned()
         };
 
         let composer_height = if warp_running {

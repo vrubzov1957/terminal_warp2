@@ -1,21 +1,24 @@
 {
   "schema_version": 1,
   "runtime_policy": "release model artifacts are committed; raw third-party datasets and venvs are ignored",
+  "training_python": "3.11.11",
+  "training_python_policy": "CPython 3.11 via uv project environment",
+  "total_artifact_bytes": 1148499,
   "artifacts": [
     {
       "path": "assets/intent/router-v1.bin",
       "bytes": 328006,
-      "sha256": "bf31f1c81bfbc80c3e9ac41d686ff7f1861690a75680aac3d296c510a04f75e5"
+      "sha256": "9cbd5fc21e7d22620a0a386f5dec748b03b076b5d07eec0f211a2392aa884e50"
     },
     {
       "path": "assets/intent/action-router-v1.bin",
       "bytes": 770908,
-      "sha256": "d1325091a854400810467c97da6e9c44760a53b23d62a7a30d9e92d2a95d82f3"
+      "sha256": "d0e6af501ecb9aea4a3049702e481cbbe908421f6027d7e564bb0843dffaa2f0"
     },
     {
       "path": "assets/intent/tip-gate-v1.bin",
       "bytes": 49211,
-      "sha256": "21d98b45c04661a27605ee7bd89a4aae74d929d6f43ccb6ad562969068412fa3"
+      "sha256": "3fce1f4b8c7fd7776af0016da8a316b67625190543f755db8a94ce42dbc2cead"
     },
     {
       "path": "assets/intent/confidence-v1.json",

@@ -159,13 +159,13 @@ impl WorkspaceSearchService {
         let (tx, rx) = flume::bounded(RESULT_CHANNEL_CAPACITY);
         thread::Builder::new()
             .name("nexus-workspace-search".to_owned())
-            .spawn(move || run_search(request, &tx))
+            .spawn(move || run_search(&request, &tx))
             .map_err(|error| WorkspaceSearchError::Spawn(error.to_string()))?;
         Ok(rx)
     }
 }
 
-fn run_search(request: WorkspaceSearchRequest, tx: &flume::Sender<WorkspaceSearchBatch>) {
+fn run_search(request: &WorkspaceSearchRequest, tx: &flume::Sender<WorkspaceSearchBatch>) {
     let query = request.query.trim().to_owned();
     if query.is_empty() {
         let _ = tx.send(WorkspaceSearchBatch {
@@ -191,7 +191,7 @@ fn run_search(request: WorkspaceSearchRequest, tx: &flume::Sender<WorkspaceSearc
         WorkspaceSearchMode::Path | WorkspaceSearchMode::Combined
     ) {
         let path_state = scan_paths(
-            &request,
+            request,
             &query,
             deadline,
             tx,
@@ -201,7 +201,7 @@ fn run_search(request: WorkspaceSearchRequest, tx: &flume::Sender<WorkspaceSearc
         );
         if path_state != SearchCompletionState::Completed || sent >= request.max_results {
             finish(
-                &request,
+                request,
                 tx,
                 sent,
                 truncated,
@@ -217,11 +217,11 @@ fn run_search(request: WorkspaceSearchRequest, tx: &flume::Sender<WorkspaceSearc
         request.mode,
         WorkspaceSearchMode::Content | WorkspaceSearchMode::Combined
     ) {
-        match spawn_ripgrep(&request, &query) {
+        match spawn_ripgrep(request, &query) {
             Ok(child) => {
                 let state = consume_ripgrep(
                     child,
-                    &request,
+                    request,
                     deadline,
                     tx,
                     &mut sent,
@@ -229,7 +229,7 @@ fn run_search(request: WorkspaceSearchRequest, tx: &flume::Sender<WorkspaceSearc
                     &mut truncated,
                 );
                 finish(
-                    &request,
+                    request,
                     tx,
                     sent,
                     truncated,
@@ -240,7 +240,7 @@ fn run_search(request: WorkspaceSearchRequest, tx: &flume::Sender<WorkspaceSearc
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let state = scan_contents(
-                    &request,
+                    request,
                     &query,
                     deadline,
                     tx,
@@ -249,7 +249,7 @@ fn run_search(request: WorkspaceSearchRequest, tx: &flume::Sender<WorkspaceSearc
                     &mut truncated,
                 );
                 finish(
-                    &request,
+                    request,
                     tx,
                     sent,
                     truncated,
@@ -259,7 +259,7 @@ fn run_search(request: WorkspaceSearchRequest, tx: &flume::Sender<WorkspaceSearc
                 );
             }
             Err(error) => finish(
-                &request,
+                request,
                 tx,
                 sent,
                 truncated,
@@ -270,7 +270,7 @@ fn run_search(request: WorkspaceSearchRequest, tx: &flume::Sender<WorkspaceSearc
         }
     } else {
         finish(
-            &request,
+            request,
             tx,
             sent,
             truncated,
@@ -441,7 +441,7 @@ fn consume_ripgrep(
         return SearchCompletionState::Failed;
     };
     let (line_tx, line_rx) = flume::bounded::<String>(READER_CHANNEL_CAPACITY);
-    let reader = match thread::Builder::new()
+    let Ok(reader) = thread::Builder::new()
         .name("nexus-ripgrep-reader".to_owned())
         .spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
@@ -449,13 +449,11 @@ fn consume_ripgrep(
                     break;
                 }
             }
-        }) {
-        Ok(reader) => reader,
-        Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return SearchCompletionState::Failed;
-        }
+        })
+    else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return SearchCompletionState::Failed;
     };
 
     let mut batch = Vec::with_capacity(DEFAULT_BATCH_SIZE);
@@ -705,10 +703,15 @@ fn is_sensitive_relative_path(path: &Path) -> bool {
         .and_then(|name| name.to_str())
         .unwrap_or_default()
         .to_lowercase();
+    let sensitive_extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("pem") || extension.eq_ignore_ascii_case("key")
+        });
     file_name == ".env"
         || file_name.starts_with(".env.")
-        || file_name.ends_with(".pem")
-        || file_name.ends_with(".key")
+        || sensitive_extension
         || file_name.starts_with("id_rsa")
         || file_name.starts_with("id_ed25519")
         || normalized.starts_with(".ssh/")

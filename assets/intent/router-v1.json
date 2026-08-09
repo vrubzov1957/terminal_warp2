@@ -23,7 +23,7 @@
     "text.search",
     "web.request"
   ],
-  "training_rows": 5519,
+  "training_rows": 3415,
   "training_source": "assets/intent/training/router-training.jsonl",
   "model_file": "assets/intent/router-v1.bin",
   "algorithm": "hashed_unicode_char_3_5gram_plus_token_multinomial_logistic_regression",
@@ -31,23 +31,26 @@
   "metrics": {
     "all": {
       "accuracy": 0.8848920863309353,
-      "top3": 0.9784172661870504,
+      "top3": 0.9928057553956835,
       "rows": 139
     },
     "en": {
-      "accuracy": 0.925,
-      "top3": 0.975,
+      "accuracy": 0.9,
+      "top3": 1.0,
       "rows": 40
     },
     "ru": {
-      "accuracy": 0.8888888888888888,
-      "top3": 0.9555555555555556,
+      "accuracy": 0.9333333333333333,
+      "top3": 0.9777777777777777,
       "rows": 45
     },
     "multi": {
-      "accuracy": 0.8518518518518519,
+      "accuracy": 0.8333333333333334,
       "top3": 1.0,
       "rows": 54
     }
-  }
+  },
+  "training_source_mode": "bundled_curated_only",
+  "external_training_rows_redistributed": false,
+  "source_provenance": "assets/intent/training/source-provenance.json"
 }

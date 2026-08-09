@@ -180,7 +180,12 @@ def rows_from_regressions() -> list[dict[str, str]]:
         if not line.strip():
             continue
         item = json.loads(line)
-        rows.append({"text": item["query"], "action": item["expected_action"] or "other"})
+        # Missing-target/no-tip cases belong to TipGate + entity compatibility evaluation. The
+        # ActionRouter answers the narrower semantic question "which operation is this about?";
+        # treating an incomplete SSH request as semantic `other` conflates two pipeline layers.
+        if item.get("expected_action") is None:
+            continue
+        rows.append({"text": item["query"], "action": item["expected_action"]})
     return rows
 
 
@@ -205,11 +210,12 @@ def main() -> None:
     reviewed = rows_from_regressions()
     critical = [
         {"text": "подключись по ssh к 8.8.8.8", "action": "remote.ssh_connect"},
-        {"text": "подключись по ssh", "action": "other"},
         {"text": "трассировка до 8.8.8.8", "action": "net.trace_route"},
-        {"text": "трассировка до", "action": "other"},
         {"text": "доккер процессы", "action": "docker.ps"},
         {"text": "docker процессы", "action": "docker.ps"},
+        {"text": "why is docker slow", "action": "other"},
+        {"text": "explain ssh keys", "action": "other"},
+        {"text": "что такое traceroute", "action": "other"},
     ]
     eval_rows = reviewed + critical
     eval_texts = {" ".join(row["text"].strip().lower().split()) for row in eval_rows}
@@ -228,7 +234,7 @@ def main() -> None:
         ]
         for item in external_rows:
             if item.get("action") in recipe_ids:
-                rows.append({"text": item["text"], "action": item["action"], "weight": 0.35})
+                rows.append({"text": item["text"], "action": item["action"], "weight": 0.10})
         print(f"action-router external weak rows considered: {len(external_rows)}")
 
     # Ensure every current action has canonical semantic training signal without adding runtime
@@ -239,7 +245,12 @@ def main() -> None:
 
     expanded: list[dict[str, str]] = []
     for row in rows:
-        for variant in simple_variants(row["text"]):
+        # Public corpora are already naturally diverse. Do not multiply weak rows with punctuation
+        # variants: that previously turned ~3k weak examples into ~9k training rows and drowned the
+        # curated DevOps decision surface. Curated examples keep neutral augmentation.
+        row_weight = float(row.get("weight", 1.0))
+        variants = simple_variants(row["text"]) if row_weight >= 1.0 else {row["text"]}
+        for variant in variants:
             normalized = " ".join(variant.strip().lower().split())
             if normalized in eval_texts:
                 continue

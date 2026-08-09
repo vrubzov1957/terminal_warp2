@@ -761,3 +761,34 @@ Iteration 79 adds a dedicated three-way learned TipGate before Family/Action rou
 Developer/release training is under `tools/intent-training/`. `just intent-ml-train` rebuilds from tracked curated corpora; `just intent-ml-train-external` optionally fetches tldr/Fig/NL2Bash into ignored `.intent-data/`, conservatively maps only existing actions, trains/evaluates, and records provenance; `just intent-ml-train-locked` reproduces recorded external commits. Raw third-party data and `.venv-intent/` are not runtime or source-archive dependencies.
 
 On this packaging host the complete stdlib training/evaluation pipeline and dependency-free validators can run, but Cargo/rustfmt/Clippy/just/zsh and macOS GPUI/Cactus execution remain unavailable. Target-Mac release validation must still run `cargo fmt --all -- --check`, `cargo check --workspace --all-targets --all-features`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`, `cargo test --workspace --all-features`, release build and `just run` manual Cactus checks before promotion.
+
+## Iteration 80 — target-Mac it79 validation repair and safe intent-ML promotion
+
+Iteration 80 использует `it79check.md` и `it79train.md` как authoritative target evidence. В native log iteration 79 `cargo check --workspace --all-targets --all-features` завершился успешно; оставшиеся `clippy -D warnings` относятся к unused/dead observability field, nested or-pattern и workspace-search ownership/reader/extension checks. Эти места исправлены source-level без broad lint suppression.
+
+Training log отдельно показал, что curated модели проходят свои gates, а прямое добавление 3059 external weak rows ухудшает Family/Action Router и TipGate. Более серьёзная проблема iteration 79 — model files записывались до evaluation failure, поэтому после rejected external experiment Rust tests могли видеть degraded weights. Новый `train_pipeline.py` обучает во временном staging tree и atomically promotes candidate только после всех evaluators и `validate_model_bundle.py`. External weak data ограничено и down-weighted; TipGate его не получает.
+
+Ручной command-tip gesture теперь `Ctrl+Y` в active Nexus prompt/input. `Cmd+Enter` и `Ctrl+Enter` не связаны с `RequestIntentTip` и остаются modified Enter gestures input widget.
+
+Target-Mac повторная проверка iteration 80:
+
+```bash
+just intent-ml-setup
+just intent-ml-train
+just intent-ml-eval
+cargo fmt --all -- --check
+cargo check --workspace --all-targets --all-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
+RUST_LOG='nexus=info,nexus::intent_tip=debug,nexus::cactus=debug' just run
+```
+
+Optional external experiment:
+
+```bash
+just intent-ml-train-external
+cat .intent-data/last-training-report.json
+just intent-ml-eval
+```
+
+Если external candidate не проходит quality gates, это штатный rejected experiment: release `.bin` должны остаться прежними. Для CI используется `just intent-ml-train-external-strict`.

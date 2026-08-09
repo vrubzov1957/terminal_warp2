@@ -97,8 +97,19 @@ check(
 check(
     "explicit Cactus hotkey is bound without replacing normal Enter/Tab semantics",
     "RequestIntentTip" in actions
-    and 'KeyBinding::new("cmd-enter", RequestIntentTip' in actions
-    and 'KeyBinding::new("ctrl-enter", RequestIntentTip' in actions
+    and (
+        (
+            project.get("iteration", 0) >= 80
+            and 'KeyBinding::new("ctrl-y", RequestIntentTip' in actions
+            and 'KeyBinding::new("cmd-enter", RequestIntentTip' not in actions
+            and 'KeyBinding::new("ctrl-enter", RequestIntentTip' not in actions
+        )
+        or (
+            project.get("iteration", 0) < 80
+            and 'KeyBinding::new("cmd-enter", RequestIntentTip' in actions
+            and 'KeyBinding::new("ctrl-enter", RequestIntentTip' in actions
+        )
+    )
     and 'KeyBinding::new("enter", SubmitPrompt' in actions
     and 'KeyBinding::new("tab", AcceptSuggestion' in actions,
 )

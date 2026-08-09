@@ -20,9 +20,7 @@ MAGIC = b"NXACTR1\0"
 
 CRITICAL_TOP1 = {
     "подключись по ssh к 8.8.8.8": "remote.ssh_connect",
-    "подключись по ssh": "other",
     "трассировка до 8.8.8.8": "net.trace_route",
-    "трассировка до": "other",
     "доккер процессы": "docker.ps",
     "docker процессы": "docker.ps",
     "пропингуй адрес 8.8.8.8": "net.ping",
@@ -35,6 +33,8 @@ CRITICAL_TOP1 = {
     "сконвертируй report.md в html": "document.convert",
     "convert photo.webp to png": "image.convert",
     "сконвертируй photo.webp в png": "image.convert",
+    "why is docker slow": "other",
+    "explain ssh keys": "other",
 }
 
 

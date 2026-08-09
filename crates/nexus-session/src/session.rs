@@ -732,8 +732,10 @@ fn spawn_projection_worker(
                                 snapshot_dirty = false;
                             }
                         }
-                        Some(WorkerMessage::Bytes(Err(_)))
-                        | Some(WorkerMessage::Command(Ok(CoreCommand::Shutdown) | Err(_))) => break,
+                        Some(
+                            WorkerMessage::Bytes(Err(_))
+                            | WorkerMessage::Command(Ok(CoreCommand::Shutdown) | Err(_)),
+                        ) => break,
                         Some(WorkerMessage::Command(Ok(CoreCommand::QueueSubmit {
                             command,
                             suppress_shell_history,

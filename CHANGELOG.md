@@ -1,3 +1,13 @@
+## 0.3.80 — 2026-08-10
+
+- Исправлены все warning/Clippy-проблемы, показанные target-Mac `it79check.md`: `nexus-local-intent`, `nexus-session`, `nexus-workspace-search`; смежные semantic tests сделаны устойчивыми к тому, на каком именно эшелоне precision-first pipeline происходит abstention.
+- Ручной вызов Cactus Tip перенесён с `Cmd+Enter`/`Ctrl+Enter` на `Ctrl+Y` в активном Nexus input; modified Enter больше не принадлежит Cactus и остаётся multiline editor behavior.
+- Исправлен intent-ML environment: `uv` теперь использует один project venv и pinned CPython 3.11 вместо одновременных 3.11/3.12/system 3.14 из target training log.
+- External weak training сделан quality-safe: multilingual round-robin cap 24 на action/source, weight 0.10, отсутствие weak-data augmentation, external rows исключены из TipGate.
+- Training pipeline стал transactional: candidate обучается/проверяется в staging и попадает в committed `assets/intent` только после всех quality gates; отклонённый external candidate не оставляет degraded `.bin` для последующих Rust tests.
+- External accepted weights больше не требуют включать generated public-derived JSONL в source/result archive: продвигаются model/meta/provenance artifacts, curated Nexus corpora остаются audited source data.
+- Добавлен exact model-bundle validator: текущие `router-v1.bin` 328006 B, `action-router-v1.bin` 770908 B, `tip-gate-v1.bin` 49211 B; весь pre-Cactus bundle с confidence policy ≈1.095 MiB при budget 4 MiB.
+
 ## 0.3.79 — 2026-08-10
 
 - Added a dedicated three-way learned pre-Cactus TipGate (`AUTO_TIP` / `EXPLICIT_ONLY` / `NO_TIP`) that runs before family/action routing and makes automatic command tips substantially more selective; explicit Cmd+Enter/Ctrl+Enter remains the broader opt-in path.

@@ -36,7 +36,7 @@ GATE_META = json.loads(gate_eval.META.read_text(encoding="utf-8"))
 GATE_THRESHOLDS = GATE_META["thresholds"]
 
 ACTION_THRESHOLDS = {
-    "read_only": (0.45, 0.28),
+    "read_only": (0.50, 0.28),
     "network_request": (0.45, 0.30),
     "local_write": (0.70, 0.40),
     "process_control": (0.75, 0.45),

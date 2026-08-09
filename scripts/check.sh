@@ -28,6 +28,8 @@ python3 tools/intent-training/evaluate_tip_gate.py
 python3 tools/intent-training/evaluate_tip_policy.py
 python3 scripts/validate-iteration-78.py
 python3 scripts/validate-iteration-79.py
+python3 tools/intent-training/validate_model_bundle.py
+python3 scripts/validate-iteration-80.py
 cargo fmt --all -- --check
 cargo check --workspace --all-targets --all-features
 cargo clippy --workspace --all-targets --all-features -- -D warnings

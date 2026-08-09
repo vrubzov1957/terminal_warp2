@@ -2,7 +2,7 @@
 name = "nexus-intent-training"
 version = "0.1.0"
 description = "Offline dataset and tiny classical-ML training tools for Nexus Cactus command tips"
-requires-python = ">=3.11"
+requires-python = ">=3.11,<3.12"
 dependencies = []
 
 [project.optional-dependencies]
