@@ -1,37 +1,37 @@
-# Nexus Terminal — Iteration 72 report
+# Nexus Terminal — Отчет об итерации 72
 
-## Status
+## Статус
 
 **PARTIAL**
 
-Source implementation of the approved Cactus/Needle command-tip specification is complete in the iteration-72 candidate, including the native FFI boundary, model/runtime acquisition path, external command-recipe catalog, async/debounced inference state machine, UI tip, Tab acceptance, logging, packaging hooks, validation tooling and documentation.
+Реализация в исходном коде утвержденной спецификации подсказок команд Cactus/Needle полностью завершена в кандидате итерации 72, включая нативную границу FFI, путь загрузки модели/среды выполнения, внешний каталог рецептов команд, асинхронный конечный автомат инференса с дебаунсом, UI-подсказку, принятие по клавише Tab, логирование, хуки упаковки, инструменты валидации и документацию.
 
-Promotion remains blocked because the packaging host is Linux and has no Rust toolchain (`cargo`, `rustc`, `rustfmt`, `clippy-driver`) or `zsh`; therefore native compile/Clippy/tests and the macOS GPUI/Cactus runtime cannot be proven here. The external Cactus runtime/model are intentionally staged by the pinned setup workflow rather than committed as generated binaries to the source archive.
+Продвижение (promotion) остается заблокированным, поскольку сборочный хост работает на Linux и не имеет инструментария Rust (`cargo`, `rustc`, `rustfmt`, `clippy-driver`) или `zsh`; следовательно, нативная компиляция, проверки Clippy, тесты и среда выполнения macOS GPUI/Cactus не могут быть подтверждены здесь. Внешняя среда выполнения Cactus и модель намеренно подготавливаются зафиксированным (pinned) рабочим процессом настройки, а не коммитятся в виде сгенерированных бинарных файлов в архив исходного кода.
 
-## Source basis
+## Исходная база
 
-- Primary direct predecessor: `nexus-terminal-iteration-71-result.zip`
+- Основной прямой предшественник: `nexus-terminal-iteration-71-result.zip`
   - SHA-256: `9864c0f7006635eea45e3e32998139e8689fd9f97d1ae2f139cb3393e8f3a07b`
-- Authoritative iteration specification: `nexus-terminal-cactus-needle-command-tip-tz.md`
+- Эталонная спецификация итерации: `nexus-terminal-cactus-needle-command-tip-tz.md`
   - SHA-256: `de1e95f907d1f31edc64d28b255b2135a9a9f7fb5c72aa384110bdc8e2bec77b`
-- External integration contract reviewed against current official Cactus Engine FFI documentation and the official `Cactus-Compute/needle` model bundle.
+- Контракт внешней интеграции проверен на соответствие текущей официальной документации Cactus Engine FFI и официальному комплекту модели `Cactus-Compute/needle`.
 
-No changes were promoted to `/workspace/projects/nexus-terminal/current` because native verification is not available on this host.
+Никакие изменения не были продвинуты в `/workspace/projects/nexus-terminal/current`, так как нативная проверка недоступна на данном хосте.
 
-## Work done
+## Выполненная работа
 
-### 1. Separate local-intent architecture
+### 1. Разделение архитектуры локальных намерений
 
-Added two new crates so the feature does not leak model/runtime concerns into the terminal renderer:
+Добавлены два новых крейта, чтобы функциональность модели и среды выполнения не протекала в рендерер терминала:
 
-- `nexus-cactus-runtime` — the only audited native/unsafe C FFI boundary.
-- `nexus-local-intent` — safe Rust orchestration for eligibility, recipe retrieval, typed validation, command rendering, worker/circuit breaker and Cactus backend adaptation.
+- `nexus-cactus-runtime` — единственная аутентифицированная нативная/unsafe C FFI граница.
+- `nexus-local-intent` — безопасная оркестрация на Rust для проверки применимости, получения рецептов, типизированной валидации, рендеринга команд, воркера/предохранителя (circuit breaker) и адаптации бэкенда Cactus.
 
-The PTY, terminal projection, semantic block model, virtual timeline and direct renderer are not model-aware.
+PTY, проекция терминала, семантическая модель блоков, виртуальная временная шкала (timeline) и прямой рендерер ничего не знают о модели ML.
 
-### 2. Cactus Engine / Needle runtime integration
+### 2. Интеграция Cactus Engine / среды выполнения Needle
 
-Implemented dynamic Cactus Engine loading on Unix/macOS/Linux and Windows with a narrow FFI surface:
+Реализована динамическая загрузка Cactus Engine на Unix/macOS/Linux и Windows с узким интерфейсом FFI:
 
 - `cactus_init`
 - `cactus_complete`
@@ -43,210 +43,210 @@ Implemented dynamic Cactus Engine loading on Unix/macOS/Linux and Windows with a
 - `cactus_log_set_callback`
 - `cactus_telemetry_shutdown`
 
-The runtime:
+Среда выполнения:
 
-- is loaded lazily on the first eligible request;
-- has one model instance per Nexus process, not per pane/tab/window;
-- runs only on a dedicated `nexus-cactus-needle` worker thread;
-- never runs inference on the GPUI/input/render thread;
-- uses a bounded 64 KiB response buffer;
-- resets model/session state between unrelated command-tip requests;
-- sends `auto_handoff=false` for every completion and rejects any result that reports `cloud_handoff=true`;
-- bridges native Cactus INFO/WARN/ERROR messages into Nexus tracing.
+- загружается лениво при первом подходящем запросе;
+- имеет один экземпляр модели на процесс Nexus, а не на панель/вкладку/окно;
+- выполняется только в dedicated рабочем потоке `nexus-cactus-needle`;
+- никогда не запускает инференс в потоке GPUI/ввода/рендеринга;
+- использует ограниченный буфер ответов размером 64 КиБ;
+- сбрасывает состояние модели/сессии между не связанными запросами подсказок команд;
+- отправляет `auto_handoff=false` для каждого дополнения и отклоняет любой результат, сообщающий `cloud_handoff=true`;
+- транслирует нативные сообщения Cactus INFO/WARN/ERROR в систему трассировки Nexus (tracing).
 
-Cactus Engine documentation currently describes anonymous telemetry as opt-out. Nexus does not configure Cactus cloud authentication, invokes `cactus_telemetry_shutdown` before model initialization, disables cloud handoff per request, and rejects cloud results. Because the packaging host cannot run the pinned native runtime, target acceptance must still verify actual network behavior with instrumentation before this can be claimed as zero-egress at runtime.
+Документация Cactus Engine в настоящее время описывает анонимную телеметрию как opt-out (отключаемую по желанию). Nexus не настраивает облачную аутентификацию Cactus, вызывает `cactus_telemetry_shutdown` перед инициализацией модели, отключает передачу данных в облако для каждого запроса и отклоняет результаты из облака. Поскольку сборочный хост не может запустить зафиксированную нативную среду выполнения, приемка на целевой системе должна дополнительно проверить фактическое поведение сети с помощью инструментария, прежде чем гарантировать полное отсутствие внешних сетевых запросов (zero-egress) во время выполнения.
 
-### 3. Detailed console diagnostics
+### 3. Подробная консольная диагностика
 
-Added two tracing targets:
+Добавлены две цели трассировки (tracing targets):
 
 - `nexus::cactus`
 - `nexus::intent_tip`
 
-Default Nexus logging now includes their INFO lifecycle events. Debug logging records the complete operational path without logging raw user queries by default:
+Логирование Nexus по умолчанию теперь включает их жизненные события уровня INFO. Логирование уровня Debug фиксирует полный операционный путь без сохранения необработанных пользовательских запросов по умолчанию:
 
-- runtime/model discovery paths;
-- library load and model initialization;
-- Cactus native messages;
-- request byte sizes and bounded candidate tool IDs;
-- inference start/end;
-- confidence and function-call count;
-- model TTFT/total-time, prefill/decode TPS and RAM metrics when supplied by Cactus;
-- stale result drops;
-- argument/render rejection;
-- tip presentation and acceptance;
-- slow/error circuit breaker transitions.
+- пути обнаружения среды выполнения/модели;
+- загрузка библиотеки и инициализация модели;
+- нативные сообщения Cactus;
+- размеры запросов в байтах и ограниченные ID кандидатов инструментов;
+- начало/окончание инференса;
+- уровень уверенности (confidence) и количество вызовов функций;
+- метрики модели TTFT/общее время, TPS префилла/декодирования и ОЗУ (если предоставляются Cactus);
+- отбрасывание устаревших результатов;
+- отклонение аргументов/рендеринга;
+- отображение и принятие подсказки;
+- переходы состояния предохранителя (circuit breaker) при задержках/ошибках.
 
-### 4. External first-party command recipe catalog
+### 4. Внешний каталог рецептов команд первого уровня (first-party)
 
-Added `assets/intent/command-recipes.toml` instead of hardcoding shell recipes in Rust.
+Добавлен `assets/intent/command-recipes.toml` вместо жесткого кодирования рецептов оболочки в Rust.
 
-The catalog contains **25 curated actions**, each with macOS, Linux and Windows rendering paths. Current categories include:
+Каталог содержит **25 отобранных действий**, каждое из которых имеет пути рендеринга для macOS, Linux и Windows. Текущие категории включают:
 
-- TCP listeners / process-on-port / close-port;
-- HTTP headers and downloads;
-- DNS and ping;
-- process inspection and stop-PID;
-- file search and text search;
-- directory size inspection;
-- ZIP create/extract;
-- ffmpeg video conversion and audio extraction;
-- ImageMagick conversion and resize;
+- прослушиватели TCP / процессы на порту / закрытие порта;
+- HTTP-заголовки и загрузки;
+- DNS и ping;
+- инспекция процессов и остановка PID;
+- поиск файлов и текстовый поиск;
+- инспекция размера директорий;
+- создание/распаковка ZIP;
+- конвертация видео и извлечение аудио через ffmpeg;
+- конвертация и изменение размера изображений через ImageMagick;
 - Git status/diff/log;
 - Docker list/logs;
-- Python venv;
-- JSON formatting.
+- виртуальное окружение Python (venv);
+- форматирование JSON.
 
-The first catalog intentionally excludes privilege escalation and destructive system actions.
+Первый каталог намеренно исключает эскалацию привилегий и деструктивные системные действия.
 
-### 5. Typed model boundary
+### 5. Типизированная граница модели
 
-Needle does **not** generate authoritative shell strings.
+Needle **не** генерирует итоговые строки команд оболочки напрямую.
 
-The pipeline is:
+Конвейер обработки выглядит так:
 
-`natural-language draft → bounded recipe retrieval → Needle function call → typed argument validation → platform/shell renderer → non-executing command tip`
+`черновик на естественном языке → ограниченное получение рецепта → вызов функции Needle → типизированная валидация аргументов → рендерер для платформы/оболочки → неисполняемая подсказка команды`
 
-Needle sees only:
+Needle видит только:
 
-- the current natural-language query;
-- at most eight OpenAI-style first-party tool schemas.
+- текущий запрос на естественном языке;
+- максимум восемь схем инструментов первого уровня в стиле OpenAI.
 
-It does not receive terminal history, block output, filesystem contents, secrets, command templates or SSH data.
+Модель не получает историю терминала, вывод блоков, содержимое файловой системы, секреты, шаблоны команд или данные SSH.
 
-Target platform, shell, Git state and dependency availability remain Nexus-side typed context.
+Целевая платформа, оболочка, состояние Git и доступность зависимостей остаются типизированным контекстом на стороне Nexus.
 
-### 6. Safe argument validation and rendering
+### 6. Безопасная валидация аргументов и рендеринг
 
-Implemented typed argument kinds and bounds for ports, PIDs, paths, URLs, hostnames, dimensions, enums, container names, Git refs, globs and regex literals.
+Реализованы типизированные типы и границы аргументов для портов, PID, путей, URL, имен хостов, размеров, перечислений (enums), имен контейнеров, ссылок Git, шаблонов glob и литералов регулярных выражений.
 
-The renderer owns POSIX/PowerShell quoting and rejects unresolved placeholders, control-line breaks and oversized commands. Optional safe output names are derived locally for selected media recipes.
+Рендерер отвечает за экранирование POSIX/PowerShell и отклоняет неразрешенные заполнители (placeholders), управляющие символы перевода строки и слишком длинные команды. Опциональные безопасные имена выходных файлов формируются локально для выбранных медиа-рецептов.
 
-### 7. Cheap eligibility and dependency filtering
+### 7. Быстрая фильтрация применимости и зависимостей
 
-The hot input path only performs bounded checks. Cactus is suppressed for:
+Частый путь ввода (hot input path) выполняет только ограниченные проверки. Cactus подавляется в случаях:
 
-- disabled provider;
-- Private mode;
-- remote/SSH sessions in this first release;
-- non-NativePrompt input;
-- selections, IME/paste/password-like input;
-- modal/overlay ownership;
-- multiline/oversized drafts;
-- an already-available iteration-71 inline ghost;
-- already recognized shell commands;
-- strongly shell-like input.
+- отключенного провайдера;
+- приватного режима (Private mode);
+- удаленных/SSH сессий в этом первом релизе;
+- ввода, отличного от NativePrompt;
+- выделений текста, ввода IME/вставки/паролеподобного ввода;
+- активности модальных окон/оверлеев;
+- многострочных/слишком длинных черновиков;
+- уже доступного инлайн-призрака из итерации 71;
+- уже распознанных команд оболочки;
+- ввода, строго похожего на команду оболочки.
 
-Dependency checks reuse the existing completion/shell/PATH caches. There is no synchronous PATH/filesystem scan on every keystroke.
+Проверки зависимостей повторно используют существующие кэши автодополнения/оболочки/PATH. Синхронное сканирование PATH/файловой системы при каждом нажатии клавиши отсутствует.
 
-A lexical RU/EN retriever then reduces the catalog to at most 8 tools before inference.
+Лексический поисковик RU/EN затем сокращает каталог максимум до 8 инструментов перед запуском инференса.
 
-### 8. Async/debounce/cancellation behavior
+### 8. Асинхронное поведение, дебаунс и отмена
 
-Implemented:
+Реализовано:
 
-- 180 ms configurable debounce;
-- physical cancellation of superseded debounce timers;
-- generation IDs and stale-result rejection;
-- a process-wide single worker;
-- queued request collapse to the latest request;
-- at most one native inference in flight;
-- 250 ms default UI display deadline;
-- 3 slow/error events → 60-second circuit breaker;
-- graceful degradation to the existing Nexus ergonomics path when Cactus/model is unavailable.
+- настраиваемый дебаунс 180 мс;
+- физическая отмена устаревших таймеров дебаунса;
+- идентификаторы генераций (generation IDs) и отклонение устаревших результатов;
+- единый рабочий поток на весь процесс;
+- схлопывание очереди запросов до самого последнего запроса;
+- не более одного нативного инференса в процессе выполнения;
+- тайм-аут отображения в UI по умолчанию 250 мс;
+- 3 медленных/ошибочных события → срабатывание предохранителя (circuit breaker) на 60 секунд;
+- плавное понижение функциональности (graceful degradation) до существующего эргономичного пути Nexus при недоступности Cactus/модели.
 
-An already-running native FFI call is not force-killed because the current safe contract does not guarantee cooperative cancellation; its result simply becomes stale and cannot surface in UI.
+Уже running нативный вызов FFI не завершается принудительно, так как текущий безопасный контракт не гарантирует кооперативную отмену; его результат просто становится устаревшим и не отображается в UI.
 
-### 9. Composer UX
+### 9. UX компоновщика (Composer UX)
 
-Added a compact one-line command tip as an **absolute overlay above the native composer**.
+Добавлена компактная однострочная подсказка команды в виде **абсолютного оверлея над нативным компоновщиком (composer)**.
 
-It does not add timeline height and therefore does not participate in `ListState` geometry or block virtualization.
+Она не увеличивает высоту временной шкалы и, следовательно, не участвует в геометрии `ListState` или виртуализации блоков.
 
-Key contract:
+Ключевой контракт:
 
-- `Tab` with a current valid Cactus tip replaces the entire draft and moves back through the normal editor update path;
-- `Tab` never submits the suggested command;
-- `Tab` without a Cactus tip keeps the existing completion behavior;
-- Right Arrow remains exclusively the iteration-71 inline ghost acceptance path;
-- ordinary `Enter` remains command submission;
-- any input mutation immediately hides the previous tip.
+- `Tab` при наличии текущей валидной подсказки Cactus заменяет весь черновик и возвращается через обычный путь обновления редактора;
+- `Tab` никогда не отправляет предложенную команду на выполнение;
+- `Tab` без подсказки Cactus сохраняет существующее поведение автодополнения;
+- Стрелка вправо (Right Arrow) остается исключительно путем принятия инлайн-призрака из итерации 71;
+- обычный `Enter` остается отправкой команды на выполнение;
+- любое изменение ввода немедленно скрывает предыдущую подсказку.
 
-### 10. Existing Next Command preserved
+### 10. Сохранение существующей функции Next Command
 
-Iteration 71 remains a separate local statistical/history predictor. Cactus does not replace or call it.
+Итерация 71 остается отдельным локальным статистическим/историческим предиктором. Cactus не заменяет и не вызывает его.
 
-Priority is deliberately:
+Приоритет намеренно распределен следующим образом:
 
-1. existing inline/contextual ghost;
-2. normal completion/overlay ownership;
-3. Cactus natural-language command tip.
+1. существующий инлайн/контекстный призрак;
+2. обычное автодополнение / перехват оверлеем;
+3. подсказка команды на естественном языке Cactus.
 
-### 11. Runtime/model acquisition and pinning
+### 11. Получение и зафиксированные версии (pinning) среды выполнения и модели
 
-Added `third_party/cactus/LOCK.toml` with exact revisions/hashes.
+Добавлен `third_party/cactus/LOCK.toml` с точными ревизиями/хешами.
 
-Pinned Cactus Engine:
+Зафиксированный Cactus Engine:
 
-- version: `2.0.1`
-- Git revision: `7e7eada40c387736dec138db003ab38f028f3a15`
+- версия: `2.0.1`
+- Git-ревизия: `7e7eada40c387736dec138db003ab38f028f3a15`
 
-Pinned Needle CQ4:
+Зафиксированный Needle CQ4:
 
-- repository: `Cactus-Compute/needle`
-- revision: `5f89b43`
-- bundle: `needle-cq4.zip`
+- репозиторий: `Cactus-Compute/needle`
+- ревизия: `5f89b43`
+- комплект: `needle-cq4.zip`
 - SHA-256: `a3423af7d7bd2a35e08ba1f262c4796f4e97963da0a3fbe124d3a8eaae9e4098`
 
-The official CQ4 bundle is approximately 16 MB and is the small production model used by the setup path, rather than the much larger BF16/training artifacts.
+Официальный комплект CQ4 имеет размер около 16 МБ и является небольшой продакшен-моделью, используемой скриптом установки, в отличие от значительно более крупных артефактов BF16/обучения.
 
-Added:
+Добавлено:
 
 ```bash
 NEXUS_ACCEPT_CACTUS_LICENSE=1 ./scripts/setup-cactus-needle.sh
 ```
 
-The script:
+Скрипт:
 
-1. requires explicit acknowledgement of the vendored Cactus license text;
-2. downloads the exact Needle CQ4 bundle;
-3. verifies its SHA-256;
-4. atomically stages the model under `assets/models/needle-cq4`;
-5. checks out the exact Cactus commit;
-6. verifies the Git revision;
-7. runs upstream `cactus build --python` to build the native shared FFI library;
-8. stages the resulting dylib/so under `assets/cactus/<platform>/<arch>`.
+1. требует явного подтверждения текста вложенной лицензии Cactus;
+2. скачивает точный комплект Needle CQ4;
+3. проверяет его SHA-256;
+4. атомарно размещает модель в `assets/models/needle-cq4`;
+5. переключает точный коммит Cactus;
+6. проверяет Git-ревизию;
+7. запускает вышестоящий `cactus build --python` для сборки нативной разделяемой библиотеки FFI;
+8. размещает полученную dylib/so в `assets/cactus/<platform>/<arch>`.
 
-Users are not expected to install Python/Cactus/model manually for a packaged release: release packaging is designed to stage the pinned artifacts once and bundle them into Nexus. The source candidate deliberately excludes generated model/native binaries.
+От пользователей не требуется ручная установка Python/Cactus/модели для упакованного релиза: упаковка релиза предназначена для однократной подготовки зафиксированных артефактов и их включения в Nexus. Исходный кандидат намеренно исключает сгенерированные модель/нативные бинарные файлы.
 
-### 12. macOS packaging
+### 12. Упаковка для macOS
 
-`package-macos.sh` now copies staged:
+`package-macos.sh` теперь копирует подготовленные:
 
-- Needle CQ4 model bundle;
-- Cactus native runtime;
-- Cactus license;
-- Needle license.
+- комплект модели Needle CQ4;
+- нативную среду выполнения Cactus;
+- лицензию Cactus;
+- лицензию Needle.
 
-If the optional artifacts were not staged, packaging emits an explicit warning and the terminal remains usable with local command tips unavailable.
+Если опциональные артефакты не были подготовлены, процесс упаковки выводит явное предупреждение, а терминал остается работоспособным без доступа к локальным подсказкам команд.
 
-### 13. Platform handling
+### 13. Поддержка платформ
 
-- **macOS:** runtime loader, setup/build path, model discovery, recipe renderers and packaging are implemented.
-- **Linux:** runtime loader, setup/build path and recipe renderers are implemented.
-- **Windows:** runtime loader and all 25 PowerShell renderers are present, but automatic Cactus setup remains intentionally feature-gated until the current upstream native Windows desktop runtime is proven in Nexus CI. Existing terminal behavior is unaffected.
+- **macOS:** загрузчик среды выполнения, путь установки/сборки, обнаружение модели, рендереры рецептов и упаковка реализованы.
+- **Linux:** загрузчик среды выполнения, путь установки/сборки и рендереры рецептов реализованы.
+- **Windows:** загрузчик среды выполнения и все 25 рендереров PowerShell присутствуют, но автоматическая установка Cactus намеренно заблокирована флагом (feature-gated) до тех пор, пока текущая вышестоящая нативная среда выполнения для Windows Desktop не будет подтверждена в Nexus CI. Существующее поведение терминала не затрагивается.
 
-### 14. Fine-tune/eval groundwork
+### 14. Подготовка к тонкой настройке и оценке (fine-tune/eval)
 
-The product path uses base Needle and does not require fine-tuning.
+Продуктовый путь использует базовый Needle и не требует fine-tuning.
 
-Added `scripts/export-needle-reference-dataset.py`, which exports the curated RU/EN recipe examples into JSONL-compatible seed/evaluation rows. Current catalog produces **50 seed rows**. They are explicitly marked `seed_only` and are not mislabeled as a complete training corpus.
+Добавлен скрипт `scripts/export-needle-reference-dataset.py`, который экспортирует отобранные RU/EN примеры рецептов в JSONL-совместимые строки для обучения/оценки. Текущий каталог генерирует **50 начальных строк (seed rows)**. Они явно помечены как `seed_only` и не позиционируются как полный обучающий корпус.
 
-Automatic background training on shell history was not introduced. History commands do not provide the required natural-language-query → typed-tool-call supervision.
+Автоматическое фоновое обучение на истории оболочки не вводилось. Команды истории не обеспечивают необходимого контроля вида "запрос на естественном языке → типизированный вызов инструмента".
 
-### 15. Settings/configuration
+### 15. Настройки и конфигурация
 
-Added `[ergonomics.autosuggestions.intent_tip]` with bounded defaults:
+Добавлен блок `[ergonomics.autosuggestions.intent_tip]` с ограниченными значениями по умолчанию:
 
 - enabled: true;
 - provider: `cactus-needle`;
@@ -259,28 +259,28 @@ Added `[ergonomics.autosuggestions.intent_tip]` with bounded defaults:
 - display deadline: 250 ms;
 - circuit breaker: 3 failures / 60 seconds.
 
-Settings UI adds a single user-facing `Local command tips` toggle. Tuning knobs stay configuration/debug level.
+В UI настроек добавлен один пользовательский переключатель `Local command tips`. Тонкие параметры настройки остаются на уровне конфигурации/отладки.
 
-## Performance/architecture decisions
+## Архитектурные решения и производительность
 
-The feature was deliberately kept outside the terminal/render hot path.
+Функциональность намеренно вынесена за пределы критического пути терминала/рендеринга.
 
-Untouched critical contracts include:
+Незатронутые критические контракты включают:
 
-- iteration-59 `TIMELINE_OUTPUT_CHUNK_LINES = 24`;
-- iteration-59 viewport cache limit = 256;
-- GPUI `ListState` remains the timeline scroll authority;
-- direct output renderer remains display-first;
-- no full transcript construction for normal huge-output rendering;
-- iteration-69 ordered snapshot merge/no-op repaint coalescing remains intact;
-- no Cactus timers/polling when the user is not editing an eligible draft;
-- no model inference while a Rich/progress application merely updates terminal output.
+- итерация 59: `TIMELINE_OUTPUT_CHUNK_LINES = 24`;
+- итерация 59: лимит кэша области просмотра = 256;
+- GPUI `ListState` остается единственным источником истины для прокрутки временной шкалы;
+- прямой рендерер вывода остается сфокусированным на отображении;
+- отсутствие сборки полного транскрипта при обычном рендеринге огромного вывода;
+- итерация 69: упорядоченное объединение снапшотов / объединение холостых перерисовок сохранено;
+- отсутствие таймеров/опроса Cactus, когда пользователь не редактирует подходящий черновик;
+- отсутствие инференса модели, пока приложение Rich/прогресса просто обновляет вывод терминала.
 
-Cactus does not receive a dedicated Metal selection in this iteration because the currently documented C FFI does not expose the CLI backend selector. The implementation uses the supported runtime default rather than binding an undocumented symbol. Target profiling must decide whether a later backend-control extension is warranted.
+Cactus не получает отдельного выбора Metal в этой итерации, так как текущий документированный C FFI не предоставляет селектор бэкенда CLI. Реализация использует поддерживаемое значение по умолчанию среды выполнения вместо привязки недокументированного символа. Профилирование на целевой системе должно определить, требуется ли в будущем расширение управления бэкендом.
 
-## Modified/new files
+## Измененные/новые файлы
 
-### New
+### Новые
 
 - `assets/cactus/README.md`
 - `assets/intent/command-recipes.toml`
@@ -306,7 +306,7 @@ Cactus does not receive a dedicated Metal selection in this iteration because th
 - `third_party/cactus/README.md`
 - `third_party/needle/LICENSE-NEEDLE`
 
-### Modified
+### Измененные
 
 - `.gitignore`
 - `.llm/decisions.md`
@@ -328,60 +328,60 @@ Cactus does not receive a dedicated Metal selection in this iteration because th
 - `crates/nexus-ui/src/workspace.rs`
 - `scripts/check.sh`
 - `scripts/package-macos.sh`
-- `scripts/validate-iteration-71.py` (historical metadata check made future-safe; behavioral contracts unchanged)
+- `scripts/validate-iteration-71.py` (проверка исторических метаданных сделана устойчивой к будущим изменениям; контракты поведения не изменились)
 
-No source files were deleted.
+Исходные файлы не удалялись.
 
-## Checks
+## Проверки
 
-| Command / check | Result | Notes |
+| Команда / проверка | Результат | Примечания |
 |---|---|---|
-| `python3 scripts/static-validate.py` | **passed** | 446 repository files; workspace manifest fingerprint `0b1af90636bb` |
-| validators 58–70 | **passed** | all historical performance/UX/architecture contracts retained |
-| `python3 scripts/validate-iteration-71.py` | **passed 13/13** | historical metadata assertion made future-safe, behavior unchanged |
-| `python3 scripts/validate-iteration-72.py` | **passed 12/12** | Cactus/Needle integration contracts |
-| `python3 -m py_compile scripts/*.py` | **passed** | generated Python cache removed afterward |
-| `bash -n scripts/setup-cactus-needle.sh` | **passed** | setup syntax |
-| `bash -n scripts/package-macos.sh` | **passed** | packaging syntax |
-| `bash -n assets/shell-integration/nexus-bash-integration.bash` | **passed** | historical shell integration syntax |
-| `python3 scripts/export-needle-reference-dataset.py --out /tmp/nexus72-needle-reference.jsonl` | **passed** | 50 curated seed rows |
-| `sha256sum -c MANIFEST.sha256` | **passed** | 445/445 payload entries before final ZIP packaging |
-| `./scripts/check.sh` | **failed at native stage** | all dependency-free validators pass, then line 20: `cargo: command not found`; exit 127 |
-| `cargo fmt --all -- --check` | **not run** | `cargo`/`rustfmt` absent on packaging host |
-| `cargo check --workspace --all-targets --all-features` | **not run** | `cargo`/`rustc` absent |
-| `cargo clippy --workspace --all-targets --all-features -- -D warnings` | **not run** | `cargo`/`clippy-driver` absent |
-| `cargo test --workspace --all-features` | **not run** | Rust toolchain absent |
-| `cargo build -p nexus-app --release` | **not run** | Rust toolchain absent |
-| target macOS GPUI run | **not run** | packaging host is Linux |
-| real Cactus/Needle FFI inference | **not run** | native Cactus/model artifacts are not staged on packaging host |
-| `zsh -n assets/shell-integration/nexus-zsh-integration.zsh` | **not run** | `zsh` absent |
+| `python3 scripts/static-validate.py` | **успешно** | 446 файлов репозитория; отпечаток манифеста workspace `0b1af90636bb` |
+| валидаторы 58–70 | **успешно** | сохранены все исторические контракты производительности/UX/архитектуры |
+| `python3 scripts/validate-iteration-71.py` | **успешно 13/13** | проверка исторических метаданных сделана устойчивой к будущим изменениям, поведение не изменено |
+| `python3 scripts/validate-iteration-72.py` | **успешно 12/12** | контракты интеграции Cactus/Needle |
+| `python3 -m py_compile scripts/*.py` | **успешно** | сгенерированный кэш Python впоследствии удален |
+| `bash -n scripts/setup-cactus-needle.sh` | **успешно** | синтаксис скрипта установки |
+| `bash -n scripts/package-macos.sh` | **успешно** | синтаксис скрипта упаковки |
+| `bash -n assets/shell-integration/nexus-bash-integration.bash` | **успешно** | синтаксис исторической интеграции оболочки |
+| `python3 scripts/export-needle-reference-dataset.py --out /tmp/nexus72-needle-reference.jsonl` | **успешно** | 50 отобранных начальных строк |
+| `sha256sum -c MANIFEST.sha256` | **успешно** | 445/445 элементов перед финальной упаковкой в ZIP |
+| `./scripts/check.sh` | **сбой на нативной стадии** | все независимые от внешних утилит валидаторы пройдены, затем строка 20: `cargo: command not found`; exit 127 |
+| `cargo fmt --all -- --check` | **не запускалось** | `cargo`/`rustfmt` отсутствуют на сборочном хосте |
+| `cargo check --workspace --all-targets --all-features` | **не запускалось** | `cargo`/`rustc` отсутствуют |
+| `cargo clippy --workspace --all-targets --all-features -- -D warnings` | **не запускалось** | `cargo`/`clippy-driver` отсутствуют |
+| `cargo test --workspace --all-features` | **не запускалось** | инструментарий Rust отсутствует |
+| `cargo build -p nexus-app --release` | **не запускалось** | инструментарий Rust отсутствует |
+| целевой запуск macOS GPUI | **не запускалось** | сборочный хост работает на Linux |
+| реальный инференс Cactus/Needle FFI | **не запускалось** | нативные артефакты Cactus/модели не размещены на сборочном хосте |
+| `zsh -n assets/shell-integration/nexus-zsh-integration.zsh` | **не запускалось** | `zsh` отсутствует |
 
-The packaging host identifies as Linux x86_64 and has no `cargo`, `rustc`, `rustfmt`, `clippy-driver` or `zsh` in PATH.
+Сборочный хост определяется как Linux x86_64 и не имеет `cargo`, `rustc`, `rustfmt`, `clippy-driver` или `zsh` в PATH.
 
-## Exact target-Mac setup/build/run commands
+## Точные команды для настройки, сборки и запуска на целевом Mac
 
-From the project root:
+Из корня проекта:
 
 ```bash
-# 1. Review the Cactus license shipped in the repository.
+# 1. Просмотр лицензии Cactus, поставляемой в репозитории.
 cat third_party/cactus/LICENSE-CACTUS
 
-# 2. Fetch the pinned ~16 MB Needle CQ4 bundle, verify its hash,
-#    build the pinned Cactus native runtime and stage both under assets/.
+# 2. Скачивание зафиксированного комплекта Needle CQ4 (~16 МБ), проверка его хеша,
+#    сборка зафиксированной нативной среды выполнения Cactus и размещение обоих артефактов в assets/.
 NEXUS_ACCEPT_CACTUS_LICENSE=1 ./scripts/setup-cactus-needle.sh
 
-# 3. Native quality gates.
+# 3. Нативные проверки качества.
 cargo fmt --all -- --check
 cargo check --workspace --all-targets --all-features
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-features
 cargo build -p nexus-app --release
 
-# 4. Run with complete Cactus/intent diagnostics.
+# 4. Запуск с полной диагностикой Cactus/намерений.
 RUST_LOG='nexus=info,nexus::cactus=debug,nexus::intent_tip=debug' cargo run -p nexus-app
 ```
 
-Alternative manual runtime/model locations:
+Альтернативные пути к среде выполнения/модели вручную:
 
 ```bash
 NEXUS_CACTUS_LIBRARY=/absolute/path/to/libcactus_engine.dylib \
@@ -390,65 +390,65 @@ RUST_LOG='nexus=info,nexus::cactus=debug,nexus::intent_tip=debug' \
   cargo run -p nexus-app
 ```
 
-## Manual UX acceptance matrix
+## Матрица ручного UX-тестирования
 
-1. Type `закрой порт 8080`, stop typing and verify exactly one inference after the debounce.
-2. Verify the compact tip appears above the composer without moving the timeline.
-3. Press `Tab`: the tip must replace the draft with a validated command and **must not execute it**.
-4. Press ordinary `Enter` afterward to submit normally.
-5. Change one character while a tip is visible: the tip must disappear immediately; an old result must never reappear.
-6. Type rapidly: no inference should start on every character; only the settled generation should be useful.
-7. Type a recognized command such as `cargo check`, `git status`, `ffmpeg -i ...`: the existing completion/ghost path should remain authoritative and Cactus should not run.
-8. Verify Right Arrow still accepts iteration-71 ghost text and does not accept the Cactus tip.
-9. Enable Private mode: no Cactus request should be scheduled.
-10. Open SSH: command tips remain suppressed in this first release.
-11. Temporarily remove/rename the staged Cactus library/model: terminal/completion/history features must continue normally, with an explicit diagnostic that local command tips are unavailable.
-12. Test `сконвертируй demo.mov в mp4`, `resize logo.png to 512x512`, `show docker logs api`, and `найди TODO в rust файлах` when corresponding executables are available.
-13. Verify invalid/missing dependencies do not produce unusable tips.
-14. Verify console logging shows Cactus load/inference lifecycle and metrics without raw query text by default.
-15. With a network monitor/firewall, verify the pinned runtime does not produce undesired telemetry/network egress in Nexus usage; cloud inference handoff must remain absent.
+1. Введите `закрой порт 8080`, прекратите ввод и убедитесь, что ровно один инференс выполняется после истечения дебаунса.
+2. Убедитесь, что компактная подсказка появляется над компоновщиком (composer), не смещая временную шкалу.
+3. Нажмите `Tab`: подсказка должна заменить черновик на проверенную команду и **не должна выполнять ее**.
+4. Нажмите обычный `Enter` после этого для стандартной отправки команды.
+5. Измените один символ, пока подсказка видна: подсказка должна немедленно исчезнуть; старый результат никогда не должен появляться повторно.
+6. Вводите текст быстро: инференс не должен запускаться на каждый символ; полезной должна оставаться только установившаяся генерация.
+7. Введите распознанную команду, например `cargo check`, `git status`, `ffmpeg -i ...`: существующий путь дополнения/призрака должен оставаться приоритетным, а Cactus не должен запускаться.
+8. Убедитесь, что Стрелка вправо (Right Arrow) по-прежнему принимает текст инлайн-призрака из итерации 71 и не принимает подсказку Cactus.
+9. Включите Private mode: запросы к Cactus не должны планироваться.
+10. Откройте SSH: подсказки команд остаются подавленными в этом первом релизе.
+11. Временно удалите/переименуйте подготовленную библиотеку/модель Cactus: функции терминала/автодополнения/истории должны продолжать работать штатно с явной диагностикой о недоступности локальных подсказок команд.
+12. Протестируйте `сконвертируй demo.mov в mp4`, `resize logo.png to 512x512`, `show docker logs api` и `найди TODO в rust файлах`, когда соответствующие исполняемые файлы доступны.
+13. Убедитесь, что невалидные/отсутствующие зависимости не создают непригодные подсказки.
+14. Убедитесь, что логирование в консоли показывает жизненный цикл загрузки/инференса Cactus и метрики без отображения необработанного текста запросов по умолчанию.
+15. С помощью сетевого монитора/файрвола убедитесь, что зафиксированная среда выполнения не генерирует нежелательной телеметрии/сетевых запросов при использовании Nexus; передача данных для облачного инференса должна отсутствовать.
 
-## Performance acceptance matrix
+## Матрица тестирования производительности
 
-Re-run the previously established baselines:
+Повторно запустите ранее установленные базовые тесты:
 
-- static idle CPU;
-- huge block-list scrolling;
-- large-output selection/copy;
-- Python/Rich animated progress workload;
-- known-command rapid typing;
-- natural-language rapid typing.
+- статическая загрузка ЦП в простое (idle);
+- прокрутка огромного списка блоков;
+- выделение/копирование в большом выводе;
+- нагрузка с анимированным прогрессом Python/Rich;
+- быстрый ввод известных команд;
+- быстрый ввод текста на естественном языке.
 
-Required behavior:
+Требуемое поведение:
 
-- Cactus does zero inference while terminal output alone is changing;
-- no per-frame/per-PTY-snapshot Cactus work;
-- no inference per keystroke during continuous typing;
-- at most one native inference in flight;
-- huge-scroll/direct-render performance remains equivalent to iteration 71;
-- warm inference should be profiled for P50/P95 latency and RSS on the actual target Mac before promotion.
+- Cactus выполняет ноль инференсов, пока меняется только вывод терминала;
+- отсутствие работы Cactus на каждый кадр / на каждый снапшот PTY;
+- отсутствие инференса на каждое нажатие клавиши при непрерывном вводе;
+- не более одного нативного инференса в процессе выполнения;
+- производительность прокрутки/прямого рендеринга больших объемов данных остается эквивалентной итерации 71;
+- горячий инференс должен быть пропрофилирован на задержки P50/P95 и RSS на реальном целевом Mac перед продвижением.
 
-## Known limitations / release gates
+## Известные ограничения / критерии релиза (release gates)
 
-1. Native Rust compile/format/Clippy/tests are not proven on this packaging host.
-2. The macOS GPUI application and real Cactus v2.0.1 / Needle CQ4 inference were not runnable here.
-3. Cactus Engine v2.0.1 is governed by the vendored `LICENSE-CACTUS`, which is **not an unconditional MIT license**. Production redistribution must satisfy that license or obtain the required commercial rights. Needle itself is MIT licensed.
-4. Cactus Engine upstream documentation describes anonymous telemetry as opt-out. Nexus explicitly disables cloud inference handoff and does not configure Cactus cloud auth, but target runtime network instrumentation is still required before claiming zero telemetry egress.
-5. Windows command recipes and loader are implemented, but the current Cactus native Windows desktop build must be proven in Nexus CI before enabling the provider there.
-6. Backend selection is left to the documented Cactus engine default because the current C FFI does not expose the CLI `cpu|metal` selector. Do not bind undocumented private symbols just to force CPU.
-7. Real-model quality thresholds (`0.72`, `0.80` for process control) are initial conservative values and must be calibrated against the actual eval corpus before broad release.
-8. The 50 exported examples are curation/eval seeds, not a complete fine-tuning dataset. Fine-tuning remains optional and offline.
-9. Skills/Mini-App execution is intentionally not wired to Tab command tips; the schema remains extensible for a future separately approved authority/permission design.
-10. Candidate is not promoted to `current` until target native gates pass.
+1. Нативная компиляция Rust/форматирование/Clippy/тесты не подтверждены на данном сборочном хосте.
+2. Приложение macOS GPUI и реальный инференс Cactus v2.0.1 / Needle CQ4 не могли быть запущены здесь.
+3. Cactus Engine v2.0.1 регулируется вложенной лицензией `LICENSE-CACTUS`, которая **не является безусловной лицензией MIT**. Коммерческое распространение дистрибутива должно соответствовать этой лицензии или иметь необходимые коммерческие права. Сам Needle распространяется под лицензией MIT.
+4. Вышестоящая документация Cactus Engine описывает анонимную телеметрию как opt-out. Nexus явно отключает передачу данных для облачного инференса и не настраивает облачную аутентификацию Cactus, однако перед заявлением о полном отсутствии сетевой телеметрии требуется сетевое профилирование среды выполнения на целевой системе.
+5. Рецепты команд для Windows и загрузчик реализованы, но текущая нативная сборка Cactus для Windows Desktop должна быть подтверждена в Nexus CI перед включением провайдера на этой платформе.
+6. Выбор бэкенда оставлен на усмотрение документированного значения по умолчанию движка Cactus, так как текущий C FFI не предоставляет селектор CLI `cpu|metal`. Не привязывайте недокументированные приватные символы только ради принудительного включения CPU.
+7. Пороги качества для реальной модели (`0.72`, `0.80` для управления процессами) являются начальными консервативными значениями и должны быть откалиброваны на реальном корпусе оценки перед широким релизом.
+8. 50 экспортированных примеров — это начальные данные для проверки/оценки (eval seeds), а не полный датасет для fine-tuning. Тонкая настройка остается опциональной и выполняется оффлайн.
+9. Выполнение навыков/мини-приложений (Skills/Mini-App) намеренно не привязано к подсказкам команд по Tab; схема остается расширяемой для будущей отдельно утвержденной архитектуры полномочий/разрешений.
+10. Кандидат не продвигается в `current` до тех пор, пока нативные проверки на целевой системе не пройдут успешно.
 
-## Next iteration guidance
+## Рекомендации для следующей итерации
 
-If iteration 72 compiles and real Needle inference works on the target Mac, the next iteration should be driven by measured results rather than new architecture:
+Если итерация 72 компилируется и реальный инференс Needle работает на целевом Mac, следующая итерация должна быть направлена на обработку измеренных результатов, а не на создание новой архитектуры:
 
-- fix any Rust/FFI compile or ABI mismatches first;
-- collect cold-load, warm P50/P95, RSS and CPU measurements;
-- run the 25-recipe RU/EN eval set and record false-positive rate;
-- tune only recipe descriptions/keywords/retrieval/confidence where data shows a problem;
-- verify no render/scroll/Rich-animation regression;
-- verify network behavior of the pinned Cactus runtime;
-- only then consider remote-session support, larger catalogs, personalization priors or optional fine-tuning.
+- в первую очередь исправить любые несоответствия компиляции Rust/FFI или ABI;
+- собрать измерения холодного запуска, горячих задержек P50/P95, RSS и ЦП;
+- запустить набор оценки из 25 рецептов RU/EN и зафиксировать уровень ложноположительных срабатываний;
+- корректировать описания/ключевые слова/поиск/уверенность рецептов только там, где данные показывают проблему;
+- убедиться в отсутствии регрессий рендеринга/прокрутки/анимаций Rich;
+- проверить сетевое поведение зафиксированной среды выполнения Cactus;
+- только после этого рассматривать поддержку удаленных сессий, расширение каталогов, персонализацию или опциональный fine-tuning.

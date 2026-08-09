@@ -1,171 +1,171 @@
-# Nexus Terminal — Iteration 71 Report
+# Nexus Terminal — Отчет об итерации 71
 
-## Status
+## Статус
 
 **PARTIAL**
 
-The requested source implementation is complete and the dependency-free regression suite passes, but the packaging environment has no Rust toolchain and is not macOS. Native `cargo fmt/check/clippy/test/build/run` and live GPUI acceptance therefore remain mandatory before promotion to `/workspace/projects/nexus-terminal/current`.
+Запрошенная реализация в исходном коде завершена, и набор тестов регрессии, не требующий внешних зависимостей, пройден успешно. Однако в среде упаковки отсутствует инструментарий Rust и она не является macOS. Поэтому нативная проверка `cargo fmt/check/clippy/test/build/run` и живая приемка в GPUI остаются обязательными перед продвижением (promotion) в `/workspace/projects/nexus-terminal/current`.
 
-## Source and material roles
+## Источники и роли материалов
 
-- `nexus-terminal-iteration-70-result.zip` is the primary source tree because it is the exact direct predecessor tested by the user. SHA-256: `26a9ab99918f9d9d7f0762619269e2f8a6c9bd85e5dec4dceb64e008bce5d84f`.
-- `nexus-terminal-next-command-warp-research-and-tz.md` is the authoritative iteration-71 functional/architectural specification. SHA-256: `808b5be081545a8fcff5a6b5992ae6e39cd8cd427f7e1591d4b90096467f25d6`.
-- Warp findings are used only as architecture/behavior reference. No Warp implementation code is copied.
-- Scope is intentionally local-only: deterministic/statistical history prediction is implemented; the future server branch is represented by bounded/redacted debug context preparation only and performs no network request.
+- `nexus-terminal-iteration-70-result.zip` является основным деревом исходного кода, поскольку это точный прямой предшественник, протестированный пользователем. SHA-256: `26a9ab99918f9d9d7f0762619269e2f8a6c9bd85e5dec4dceb64e008bce5d84f`.
+- `nexus-terminal-next-command-warp-research-and-tz.md` является эталонной функциональной/архитектурной спецификацией итерации 71. SHA-256: `808b5be081545a8fcff5a6b5992ae6e39cd8cd427f7e1591d4b90096467f25d6`.
+- Результаты исследования Warp используются только в качестве архитектурного/поведенческого ориентира. Код реализации Warp не копировался.
+- Область применения намеренно ограничена исключительно локальным функционалом: реализовано детерминированное/статистическое прогнозирование истории; будущая серверная ветка представлена только ограниченным/отредктированным подготовленным контекстом отладки и не выполняет сетевых запросов.
 
-## Work completed
+## Выполненная работа
 
-### Local contextual Next Command
+### Локальная контекстная функция Next Command
 
-- Added a deterministic Next Command state machine and scorer on top of the existing ghost-text `Suggestion` path.
-- Prediction starts from a semantic completed user block, not PTY bytes, paint, prepaint or a periodic timer.
-- Historical transition lookup is bounded to 25 examples and keeps at most two commands preceding each matching anchor.
-- Anchor matching hard-separates normalized command, shell family, local/remote class and success/failure class; contextual score additionally considers session/tab lineage, Project Workspace/session template, cwd, git root, branch and recency.
-- Equal next commands are aggregated and ranked deterministically.
-- Empty-prompt threshold starts at the researched Warp values: at least 2 observations and dominant probability at least 0.25.
-- Prefix threshold starts at at least 1 observation and probability at least 0.10.
-- At most the top five local candidates are passed through the existing command-validity/catalog caches. Known missing, non-executable and permission-denied candidates are rejected; unknown/dynamic/loading states fail open.
-- Multi-line, control-containing, oversized and incomplete-shell candidates are not emitted as ghosts.
+- Добавлен детерминированный конечный автомат и ранжировщик (scorer) Next Command поверх существующего пути полупрозрачного текста подсказки `Suggestion` (ghost-text).
+- Прогнозирование начинается с семантически завершенного пользовательского блока, а не с байтов PTY, фаз отрисовки (paint/prepaint) или периодического таймера.
+- Поиск исторических переходов ограничен 25 примерами и сохраняет не более двух команд, предшествующих каждому совпадающему якорю.
+- Сопоставление якорей строго разделяет нормализованную команду, семейство оболочек, локальный/удаленный класс и класс успеха/ошибки; контекстная оценка дополнительно учитывает происхождение сессии/вкладки, шаблон Project Workspace/сессии, текущую рабочую директорию (cwd), корень git, ветку и актуальность по времени (recency).
+- Одинаковые следующие команды агрегируются и ранжируются детерминированно.
+- Порог для пустого ввода (empty prompt) начинается с исследованных значений Warp: не менее 2 наблюдений и доминирующая вероятность не менее 0.25.
+- Порог для префикса начинается с не менее 1 наблюдения и вероятности не менее 0.10.
+- Не более пяти лучших локальных кандидатов передаются через существующие кэши валидности команд и каталога. Заведомо отсутствующие, неисполняемые и запрещенные по правам кандидаты отклоняются; неизвестные/динамические/загружаемые состояния пропускаются (fail open).
+- Многострочные, содержащие управляющие символы, слишком большие и незавершенные команды оболочки не выводятся в качестве призрачных подсказок (ghosts).
 
-### Cached prefix path and existing ghost UX
+### Кэшированный путь префикса и существующий UX призрачного текста
 
-- The zero-state transition context is retained in `ErgonomicsController` and filtered in memory as the user types a matching prefix.
-- Prefix typing performs no additional SQLite transition query, output scan, network request or model inference.
-- The contextual candidate is projected into the existing `Suggestion` structure, so the current faded ghost renderer remains the presentation owner.
-- Right Arrow accepts the entire contextual ghost into the draft only. It never submits the command; Enter remains the separate execution action.
-- Existing ordinary prefix-history fallback remains available when contextual prediction has no candidate.
-- Explicit completion/Tab behavior is preserved. Iteration 71 does not schedule the completion worker on every ghost-text keystroke, avoiding new hot-path work.
+- Контекст перехода с нулевым состоянием сохраняется в `ErgonomicsController` и фильтруется в памяти по мере ввода пользователем совпадающего префикса.
+- Ввод префикса не выполняет дополнительных SQL-запросов переходов в SQLite, сканирования вывода, сетевых запросов или инференса модели.
+- Контекстный кандидат проецируется в существующую структуру `Suggestion`, поэтому текущий рендерер полупрозрачного призрачного текста остается владельцем отображения.
+- Нажатие Стрелки вправо (Right Arrow) подставляет весь контекстный призрак только в черновик. Это никогда не отправляет команду на исполнение; Enter остается отдельным действием выполнения.
+- Существующий обычный резервный вариант истории префиксов остается доступным, когда контекстное прогнозирование не имеет кандидатов.
+- Явное поведение автодополнения/Tab сохранено. Итерация 71 не запускает воркер автодополнения при каждом нажатии клавиши призрачного текста, избегая новой работы на частом пути выполнения (hot path).
 
-### History-transition architecture
+### Архитектура переходов истории
 
-- Added a bounded exact-invocation transition cache in process memory, capped by both entry count and estimated bytes.
-- Exact same-process command occurrences remain distinct so repeated A → B patterns retain real frequency.
-- No new persistent behavioral-learning table/database was added.
-- Existing deduplicated SQLite history remains a conservative restart fallback. A materialized persistent transition contributes one observation only; command-row `repeated_count` is deliberately not treated as proof that the same A → B pair repeated.
-- Transition history accepts only user command sources and excludes `SensitiveSkipped` entries from anchors, next commands and previous-command context.
-- History delete/clear operations conservatively clear or scope-clear the exact transition cache.
+- Добавлен ограниченный кэш точных вызовов переходов в памяти процесса, ограниченный как количеством записей, так и оценочным объемом в байтах.
+- Точные совпадения вызовов команд в рамках одного процесса остаются отдельными, поэтому повторяющиеся шаблоны A → B сохраняют реальную частоту.
+- Новая персистентная таблица/база данных для поведенческого обучения не добавлялась.
+- Существующая дедуплицированная история SQLite остается консервативным резервным вариантом при перезапуске. Материализованный персистентный переход дает только одно наблюдение; поле `repeated_count` строки команды намеренно не рассматривается как доказательство того, что одна и та же пара A → B повторялась.
+- История переходов принимает только пользовательские источники команд и исключает записи `SensitiveSkipped` из якорей, следующих команд и контекста предыдущих команд.
+- Операции удаления/очистки истории консервативно очищают или точечно удаляют соответствующий кэш точных переходов.
 
-### Local/SSH separation
+### Разделение Local/SSH
 
-- Added `remote_context` to history metadata/search/dedup scope and schema v4.
-- New local and SSH commands cannot deduplicate into each other or appear in each other's scoped history candidates/transitions.
-- Schema v4 backfills legacy Nexus rows whose existing session-template metadata proves an SSH session through the established `ssh:<host-id>` namespace.
-- A regression test covers the legacy SSH backfill.
-- Rows old enough to have neither remote metadata nor the SSH template marker cannot be reconstructed reliably and are documented as a legacy-data limitation.
+- В область видимости метаданных/поиска/дедупликации истории и схему v4 добавлено поле `remote_context`.
+- Новые локальные и SSH-команды не могут дедуплицироваться друг в друга или появляться в кандидатах/переходах истории друг друга.
+- Схема v4 восстанавливает устаревшие строки Nexus, чьи существующие метаданные шаблона сессии подтверждают SSH-сессию через установленное пространство имен `ssh:<host-id>`.
+- Регрессионный тест покрывает восстановление устаревших данных SSH.
+- Строки, достаточно старые, чтобы не иметь ни удаленных метаданных, ни маркера шаблона SSH, не могут быть надежно восстановлены и задокументированы как ограничение устаревших данных.
 
-### Privacy and Private mode
+### Конфиденциальность и приватный режим (Private mode)
 
-- Private blocks continue to bypass Nexus history and therefore never enter the exact transition cache.
-- Sensitive commands fail existing history context policy before transition caching/prediction.
-- Private mode suppresses both the new contextual predictor and the pre-existing ordinary history ghost source. This closes a parallel history-suggestion path while incognito.
-- Toggling Private invalidates contextual state and clears retained Next Command feedback immediately.
-- Stale asynchronous results are generation/block checked and cannot overwrite a changed draft/session.
-- IME, selection, paste suppression, password-like input, non-NativePrompt ownership and foreground-terminal ownership suppress contextual ghost presentation.
+- Приватные блоки продолжают обходить историю Nexus и, следовательно, никогда не попадают в кэш точных переходов.
+- Конфиденциальные команды не проходят существующую политику контекста истории до кэширования/прогнозирования переходов.
+- Приватный режим подавляет как новый контекстный предиктор, так и ранее существовавший обычный источник призрачной истории. Это закрывает параллельный путь исторических подсказок в режиме инкогнито.
+- Переключение приватного режима немедленно аннулирует контекстное состояние и очищает сохраненный отклик Next Command.
+- Устаревшие асинхронные результаты проверяются по генерации/блоку и не могут перезаписать измененный черновик/сессию.
+- IME, выделение текста, подавление вставки, ввод, похожий на пароль, владение вводом не через NativePrompt и владение фоновым терминалом подавляют отображение контекстного призрака.
 
-### Future server-provider seam, debug only
+### Задел под будущего серверного провайдера (только отладка)
 
-- Added future-provider context structures compatible with the researched Warp client pattern, adapted to Nexus boundaries.
-- A hypothetical provider preview is built only when the zero-state local branch has insufficient confidence.
-- The preview contains at most five recent completed user blocks, the completed block, OS/shell/local-or-remote metadata, up to 25 transition examples, at most two preceding commands per example, current prefix, previous suggestion feedback and a reserved rejected-suggestions field.
-- Terminal output is sampled from at most 100 retained head lines plus 200 retained tail lines and then byte-bounded. It never calls full `BlockRecord::plain_output()` and never materializes an enormous virtual transcript.
-- Command, prefix, feedback and output content use the existing `nexus-ai` redaction/bounding helper.
-- Raw remote host/user identifiers are not introduced into the future-provider history payload; internal session/tab/block/workspace/template IDs are removed from provider-eligible transition entries.
-- Logging is under `nexus::next_command=debug` and explicitly says `HYPOTHETICAL ONLY` and `no network request was made`.
-- No HTTP/AI provider, ONNX, ORT, Candle or local generative model path was added.
-- Prefix-provider preview is intentionally not rebuilt on every keypress. A real future remote prefix path must first gain explicit debounce/cancellation semantics.
+- Добавлены структуры контекста будущего провайдера, совместимые с исследованным клиентским паттерном Warp, адаптированные под границы Nexus.
+- Гипотетический просмотр провайдера формируется только тогда, когда локальная ветка нулевого состояния имеет недостаточную уверенность.
+- Предпросмотр содержит не более пяти последних завершенных пользовательских блоков, завершенный блок, метаданные ОС/оболочки/локальности или удаленности, до 25 примеров переходов, не более двух предшествующих команд на пример, текущий префикс, отклик на предыдущую подсказку и зарезервированное поле отклоненных подсказок.
+- Вывод терминала сэмплируется из не более чем 100 сохраненных начальных строк плюс 200 сохраненных конечных строк и затем ограничивается по байтам. Он никогда не вызывает полный `BlockRecord::plain_output()` и никогда не материализует огромный виртуальный транскрипт.
+- Содержимое команд, префиксов, обратной связи и вывода использует существующий помощник анонимизации/ограничения `nexus-ai`.
+- Идентификаторы необработанных удаленных хостов/пользователей не вводятся в полезную нагрузку истории будущего провайдера; внутренние ID сессий/вкладок/блоков/рабочих областей/шаблонов удаляются из записей переходов, подходящих для провайдера.
+- Логирование выполняется под тегом `nexus::next_command=debug` и явно содержит пометки `HYPOTHETICAL ONLY` и `no network request was made`.
+- Никакие HTTP/AI-провайдеры, ONNX, ORT, Candle или локальные генеративные модели не добавлялись.
+- Предпросмотр провайдера префиксов намеренно не перестраивается при каждом нажатии клавиши. Реальный будущий удаленный путь префиксов должен сначала получить явную семантику дебаунса/отмены.
 
-### Configuration and diagnostics
+### Конфигурация и диагностика
 
-- Added `ergonomics.autosuggestions.contextual_next_command`, default `true`.
-- Added a separate `Contextual next command` toggle in Ergonomics settings.
-- Normal Next Command logs contain IDs/counts/source/confidence/timing but not command text.
-- Command/output content appears only in the explicit debug-only hypothetical provider preview.
-- Fixed the pre-existing `ComposedContext` test constructor so it includes the already-required byte/redaction fields and remains test-compilable after reusing the sanitizer.
+- Добавлен параметр `ergonomics.autosuggestions.contextual_next_command`, по умолчанию `true`.
+- Добавлен отдельный переключатель `Contextual next command` в настройках Ergonomics.
+- Обычные логи Next Command содержат ID/счетчики/источник/уверенность/время, но не текст команд.
+- Текст команд/вывода появляется только в явном предпросмотре гипотетического провайдера исключительно для целей отладки.
+- Исправлен ранее существовавший тестовый конструктор `ComposedContext`, чтобы он включал уже требуемые поля байтов/анонимизации и оставался компилируемым в тестах после повторного использования санитайзера.
 
-### Performance/architecture preservation
+### Сохранение производительности и архитектуры
 
-The implementation deliberately does not modify the terminal rendering architecture.
+Реализация намеренно не изменяет архитектуру рендеринга терминала.
 
-Preserved release-critical invariants:
+Сохраненные инварианты, критичные для релиза:
 
 - `TIMELINE_OUTPUT_CHUNK_LINES = 24`;
 - `TIMELINE_VIEWPORT_CACHE_LIMIT = 256`;
-- GPUI `ListState` remains the timeline scroll owner;
-- display-first direct renderer remains the ordinary output path;
-- no full transcript materialization for Next Command;
-- no prediction SQL/network/model work in paint/prepaint;
-- no per-keystroke transition database query;
-- no new PTY snapshot throttle/timer;
-- iteration-69 ordered snapshot merge and no-op repaint coalescing remain intact.
+- GPUI `ListState` остается владельцем прокрутки временной шкалы;
+- прямой рендерер, ориентированный на отображение, остается обычным путем вывода;
+- отсутствие материализации полного транскрипта для Next Command;
+- отсутствие работы с SQL/сетью/моделью прогнозирования во время фаз paint/prepaint;
+- отсутствие запросов к базе данных переходов на каждое нажатие клавиши;
+- отсутствие новых ограничений (throttle)/таймеров снапшотов PTY;
+- итерация 69: упорядоченное объединение снапшотов и объединение холостых перерисовок сохранены в полном объеме.
 
-## Modified/new files
+## Измененные/новые файлы
 
-- `.llm/project.json` — iteration/source lineage/limitations.
-- `.llm/decisions.md` — Next Command architecture decisions.
-- `BUILD_AND_VALIDATION_NOTE.md` — build/validation contract.
-- `CHANGELOG.md` — iteration 71 release notes.
-- `config/nexus.example.toml` — contextual Next Command setting.
-- `crates/nexus-domain/src/config.rs` — `contextual_next_command` config field/default.
-- `crates/nexus-ai/src/lib.rs` — reusable bounded/redacted context-fragment helper and tests.
-- `crates/nexus-history/src/lib.rs` — scoped local/remote history, schema v4, exact transition cache/query/scoring/tests.
-- `crates/nexus-ergonomics/src/lib.rs` — Next Command state integration with existing ghost/history suggestion engine.
-- `crates/nexus-ergonomics/src/next_command.rs` — new deterministic ranking/state/context types and pure regression tests.
-- `crates/nexus-ui/src/pane.rs` — semantic trigger, stale/private gates, validity filtering, Right-Arrow feedback, future-provider debug preview.
-- `crates/nexus-ui/src/workspace.rs` — settings toggle.
-- `docs/ITERATION_71_LOCAL_CONTEXTUAL_NEXT_COMMAND_2026-08-08.md` — implementation/acceptance documentation.
-- `scripts/check.sh` — iteration-71 validator wiring.
-- `scripts/validate-iteration-70.py` — made prior metadata validation future-iteration safe.
-- `scripts/validate-iteration-71.py` — dependency-free iteration-71 contracts.
-- `MANIFEST.sha256` — regenerated after final report/packaging preparation.
+- `.llm/project.json` — итерация / происхождение исходников / ограничения.
+- `.llm/decisions.md` — архитектурные решения Next Command.
+- `BUILD_AND_VALIDATION_NOTE.md` — контракт сборки/валидации.
+- `CHANGELOG.md` — примечания к релизу итерации 71.
+- `config/nexus.example.toml` — настройка контекстной Next Command.
+- `crates/nexus-domain/src/config.rs` — поле конфигурации `contextual_next_command` / значение по умолчанию.
+- `crates/nexus-ai/src/lib.rs` — переиспользуемый помощник анонимизации/ограничения фрагментов контекста и тесты.
+- `crates/nexus-history/src/lib.rs` — изолированная локальная/удаленная история, схема v4, кэш/запрос/оценка точных переходов и тесты.
+- `crates/nexus-ergonomics/src/lib.rs` — интеграция состояния Next Command с существующим движком подсказок/истории.
+- `crates/nexus-ergonomics/src/next_command.rs` — новые типы детерминированного ранжирования/состояния/контекста и чистые регрессионные тесты.
+- `crates/nexus-ui/src/pane.rs` — семантический триггер, проверки устаревания/приватности, фильтрация валидности, обратная связь по Стрелке вправо, отладочный предпросмотр будущего провайдера.
+- `crates/nexus-ui/src/workspace.rs` — переключатель в настройках.
+- `docs/ITERATION_71_LOCAL_CONTEXTUAL_NEXT_COMMAND_2026-08-08.md` — документация по реализации/приемке.
+- `scripts/check.sh` — подключение валидатора итерации 71.
+- `scripts/validate-iteration-70.py` — предшествующая валидация метаданных сделана устойчивой к будущим итерациям.
+- `scripts/validate-iteration-71.py` — контракты итерации 71, не требующие внешних зависимостей.
+- `MANIFEST.sha256` — перегенерирован после финального отчета и подготовки упаковки.
 
-## Architectural decisions
+## Архитектурные решения
 
-1. The native editor remains the only owner of command text. Next Command only produces an immutable `Suggestion` projection.
-2. Local prediction is deterministic and local-first. No ONNX/generative model dependency is introduced because the supplied Warp research does not support that architecture for Next Command.
-3. Exact transition frequency is process-memory behavior. Persistent deduplicated command history is only a conservative fallback, not a new behavioral-learning store.
-4. Local/remote history is an explicit metadata dimension. Command text/cwd heuristics are not used to guess remote identity.
-5. Private mode is an absolute boundary for every history-backed ghost path, not only the new predictor.
-6. The future provider must reuse the existing `nexus-ai` privacy/transport boundary. Iteration 71 only prepares/logs a bounded preview.
-7. Prediction context must never force full terminal transcript materialization.
-8. Existing explicit completion behavior is preserved instead of adding a new completion request on every keystroke.
-9. No change to iteration-59/69 rendering and snapshot-performance architecture is accepted as part of this feature.
+1. Нативный редактор остается единственным владельцем текста команд. Next Command создает только неизменяемую проекцию `Suggestion`.
+2. Локальное прогнозирование является детерминированным и ориентированным на локальное выполнение (local-first). Зависимости от ONNX/генеративных моделей не вводятся, так как предоставленное исследование Warp не поддерживает такую архитектуру для Next Command.
+3. Точная частота переходов является поведением на уровне оперативной памяти процесса. Персистентная дедуплицированная история команд служит лишь консервативным резервным вариантом, а не новым хранилищем поведенческого обучения.
+4. Локальная/удаленная история является явным измерением метаданных. Эвристики текста команд/cwd не используются для угадывания удаленной идентичности.
+5. Приватный режим является абсолютной границей для каждого пути призрачных подсказок на основе истории, а не только для нового предиктора.
+6. Будущий провайдер должен повторно использовать существующую границу приватности/транспорта `nexus-ai`. Итерация 71 только подготавливает/логирует ограниченный предпросмотр.
+7. Контекст прогнозирования никогда не должен принудительно материализовать полный транскрипт терминала.
+8. Существующее явное поведение автодополнения сохранено вместо добавления нового запроса автодополнения при каждом нажатии клавиши.
+9. Изменения в архитектуре рендеринга и производительности снапшотов итераций 59/69 не допускаются в рамках этой функциональности.
 
-## Checks
+## Проверки
 
-| Command / check | Result | Notes |
+| Команда / проверка | Результат | Примечания |
 |---|---|---|
-| `python3 scripts/static-validate.py` | PASSED | 423 files in the final candidate tree before manifest regeneration; workspace manifest `71d84d77ca9f`. |
-| `python3 scripts/validate-iteration-58.py` | PASSED | Historical contracts. |
-| `python3 scripts/validate-iteration-59.py` | PASSED | 12/12. |
-| `python3 scripts/validate-iteration-60.py` | PASSED | 12/12. |
-| `python3 scripts/validate-iteration-61.py` | PASSED | 10/10. |
-| `python3 scripts/validate-iteration-62.py` | PASSED | 11/11. |
-| `python3 scripts/validate-iteration-63.py` | PASSED | 11/11. |
-| `python3 scripts/validate-iteration-64.py` | PASSED | 10/10. |
-| `python3 scripts/validate-iteration-65.py` | PASSED | 10/10. |
-| `python3 scripts/validate-iteration-66.py` | PASSED | 10/10. |
-| `python3 scripts/validate-iteration-67.py` | PASSED | 10/10. |
-| `python3 scripts/validate-iteration-68.py` | PASSED | 10/10. |
-| `python3 scripts/validate-iteration-69.py` | PASSED | 10/10. |
-| `python3 scripts/validate-iteration-70.py` | PASSED | 10/10. |
-| `python3 scripts/validate-iteration-71.py` | PASSED | 13/13, including bounded transitions, thresholds, stale/private gates, Right Arrow insertion, provider-preview privacy and render invariants. |
-| `python3 -m py_compile scripts/*.py` | PASSED | Generated cache removed afterwards. |
-| `bash -n scripts/check.sh` | PASSED | Shell syntax. |
-| `bash -n assets/shell-integration/nexus-bash-integration.bash` | PASSED | Bash integration syntax. |
-| `sha256sum -c MANIFEST.sha256` | PASSED | Final manifest is regenerated after the internal report and contains 422/422 repository files excluding the manifest itself. |
-| `./scripts/check.sh` | FAILED / ENVIRONMENT | All dependency-free validators reached/passed; then line 19 failed with `cargo: command not found`, exit 127. |
-| `cargo fmt --all -- --check` | NOT RUN | `cargo`/`rustfmt` unavailable on packaging host. |
-| `cargo check --workspace --all-targets --all-features` | NOT RUN | Rust toolchain unavailable. |
-| `cargo clippy --workspace --all-targets --all-features -- -D warnings` | NOT RUN | Rust/Clippy unavailable. |
-| `cargo test --workspace --all-features` | NOT RUN | Rust toolchain unavailable. |
-| `cargo build -p nexus-app --release` | NOT RUN | Rust toolchain unavailable. |
-| `RUST_LOG=${RUST_LOG:-nexus=info} cargo run -p nexus-app` | NOT RUN | Rust/macOS GPUI runtime unavailable. |
-| `RUST_LOG=nexus=info,nexus::next_command=debug cargo run -p nexus-app` | NOT RUN | Required for live hypothetical-provider logging acceptance on target Mac. |
-| Zsh syntax/runtime verification | NOT RUN | `zsh` unavailable. |
+| `python3 scripts/static-validate.py` | УСПЕШНО | 423 файла в финальном дереве кандидатов перед перегенерацией манифеста; манифест workspace `71d84d77ca9f`. |
+| `python3 scripts/validate-iteration-58.py` | УСПЕШНО | Исторические контракты. |
+| `python3 scripts/validate-iteration-59.py` | УСПЕШНО | 12/12. |
+| `python3 scripts/validate-iteration-60.py` | УСПЕШНО | 12/12. |
+| `python3 scripts/validate-iteration-61.py` | УСПЕШНО | 10/10. |
+| `python3 scripts/validate-iteration-62.py` | УСПЕШНО | 11/11. |
+| `python3 scripts/validate-iteration-63.py` | УСПЕШНО | 11/11. |
+| `python3 scripts/validate-iteration-64.py` | УСПЕШНО | 10/10. |
+| `python3 scripts/validate-iteration-65.py` | УСПЕШНО | 10/10. |
+| `python3 scripts/validate-iteration-66.py` | УСПЕШНО | 10/10. |
+| `python3 scripts/validate-iteration-67.py` | УСПЕШНО | 10/10. |
+| `python3 scripts/validate-iteration-68.py` | УСПЕШНО | 10/10. |
+| `python3 scripts/validate-iteration-69.py` | УСПЕШНО | 10/10. |
+| `python3 scripts/validate-iteration-70.py` | УСПЕШНО | 10/10. |
+| `python3 scripts/validate-iteration-71.py` | УСПЕШНО | 13/13, включая ограниченные переходы, пороги, проверки устаревания/приватности, вставку по Стрелке вправо, приватность предпросмотра провайдера и инварианты рендеринга. |
+| `python3 -m py_compile scripts/*.py` | УСПЕШНО | Сгенерированный кэш впоследствии удален. |
+| `bash -n scripts/check.sh` | УСПЕШНО | Синтаксис shell. |
+| `bash -n assets/shell-integration/nexus-bash-integration.bash` | УСПЕШНО | Синтаксис интеграции Bash. |
+| `sha256sum -c MANIFEST.sha256` | УСПЕШНО | Финальный манифест перегенерирован после внутреннего отчета и содержит 422/422 файлов репозитория, исключая сам манифест. |
+| `./scripts/check.sh` | СБОЙ / ОКРУЖЕНИЕ | Все независимые от внешних утилит валидаторы пройдены; затем строка 19 завершилась с ошибкой `cargo: command not found`, exit 127. |
+| `cargo fmt --all -- --check` | НЕ ЗАПУСКАЛОСЬ | `cargo`/`rustfmt` недоступны на сборочном хосте. |
+| `cargo check --workspace --all-targets --all-features` | НЕ ЗАПУСКАЛОСЬ | Инструментарий Rust недоступен. |
+| `cargo clippy --workspace --all-targets --all-features -- -D warnings` | НЕ ЗАПУСКАЛОСЬ | Rust/Clippy недоступны. |
+| `cargo test --workspace --all-features` | НЕ ЗАПУСКАЛОСЬ | Инструментарий Rust недоступен. |
+| `cargo build -p nexus-app --release` | НЕ ЗАПУСКАЛОСЬ | Инструментарий Rust недоступен. |
+| `RUST_LOG=${RUST_LOG:-nexus=info} cargo run -p nexus-app` | НЕ ЗАПУСКАЛОСЬ | Среда выполнения Rust/macOS GPUI недоступна. |
+| `RUST_LOG=nexus=info,nexus::next_command=debug cargo run -p nexus-app` | НЕ ЗАПУСКАЛОСЬ | Требуется для живой приемки логирования гипотетического провайдера на целевом Mac. |
+| Проверка синтаксиса/среды выполнения Zsh | НЕ ЗАПУСКАЛОСЬ | `zsh` недоступен. |
 
-## Exact target-Mac verification commands
+## Точные команды для проверки на целевом Mac
 
-Run from the unpacked iteration-71 repository:
+Запустите из распакованного репозитория итерации 71:
 
 ```bash
 cargo fmt --all -- --check
@@ -176,53 +176,53 @@ cargo build -p nexus-app --release
 RUST_LOG=${RUST_LOG:-nexus=info} cargo run -p nexus-app
 ```
 
-For the debug-only future-provider preview:
+Для просмотра отладочного предпросмотра будущего провайдера:
 
 ```bash
 RUST_LOG=nexus=info,nexus::next_command=debug cargo run -p nexus-app
 ```
 
-## Manual acceptance matrix
+## Матрица ручной приемки
 
-1. **Zero-state learning:** run `cargo check`, then `cargo test`; repeat the sequence. After another completed `cargo check`, the empty prompt should be eligible to show `cargo test` as faded ghost text once the local 2-observation / 0.25 gate is met.
-2. **One observation:** with only one A → B observation, empty-prompt zero-state remains suppressed.
-3. **Cached prefix:** after the completed A query has cached context, type a matching prefix of B. The lower 1-observation / 0.10 prefix gate may show the remaining suffix without a second transition DB query.
-4. **Right Arrow:** pressing Right Arrow on the contextual ghost inserts the command into the editor only. Nothing executes until Enter.
-5. **Mismatching typing/stale result:** type a prefix that no longer matches while a query is outstanding. The stale result must not overwrite the changed draft.
-6. **Private:** enable Private. Contextual ghosts, ordinary history ghosts, transition queries and hypothetical provider previews must all remain absent. Disable Private and verify normal history behavior returns.
-7. **Sensitive command:** commands rejected by history secret policy must not enter transition context or retained prediction feedback.
-8. **Local vs SSH:** teach similar sequences locally and over SSH. Neither class may suggest commands learned only from the other class.
-9. **Legacy SSH history:** existing DB entries carrying `ssh:<host-id>` session-template metadata should become remote-scoped after schema v4 migration rather than appearing in local suggestions.
-10. **Feature toggle:** disable `Contextual next command`. Existing ordinary prefix-history ghost and explicit completion UI must continue to work, while contextual zero-state querying/state is disabled.
-11. **Debug provider seam:** with `RUST_LOG=nexus=info,nexus::next_command=debug`, force a zero-state local-confidence miss. The log should contain a bounded/redacted `HYPOTHETICAL ONLY` payload and no network request should occur.
-12. **Restart behavior:** after restart, persistent fallback may be less confident than the same-process exact cache; it must not turn a deduplicated command `repeated_count` into fictitious repeated A → B observations.
-13. **Huge history:** repeat iteration-59 large-output/fast-scroll tests. No Next Command path may materialize full block output or change 24-line/256-item virtualization behavior.
-14. **Animated Rich workload:** repeat iteration-69 Python/Rich progress animation. CPU/FPS/render cadence should remain effectively unchanged because prediction runs only on semantic block completion.
-15. **Idle/low-volume server:** verify idle and low-volume CPU behavior remains at the iteration-69 baseline.
-16. **Rapid typing/completion:** type quickly, use Tab/completion, IME/selection/paste states and foreground process input. No contextual query is allowed per keypress and ghost ownership must not interfere with existing editor/completion state.
+1. **Обучение с нулевого состояния:** выполните `cargo check`, затем `cargo test`; повторите последовательность. После еще одного завершенного `cargo check` пустой ввод должен получить возможность отображать `cargo test` в виде полупрозрачного призрачного текста, как только будет пройден локальный порог 2 наблюдения / 0.25.
+2. **Одно наблюдение:** при наличии только одного наблюдения A → B нулевое состояние с пустым вводом остается подавленным.
+3. **Кэшированный префикс:** после того как завершенный запрос A скэшировал контекст, введите совпадающий префикс B. Более низкий порог префикса 1 наблюдение / 0.10 может отобразить оставшийся суффикс без второго запроса переходов к БД.
+4. **Стрелка вправо:** нажатие Стрелки вправо на контекстном призраке подставляет команду только в редактор. Ничего не исполняется до нажатия Enter.
+5. **Несовпадающий ввод / устаревший результат:** введите префикс, который больше не совпадает, пока запрос находится в обработке. Устаревший результат не должен перезаписывать измененный черновик.
+6. **Приватный режим:** включите Private. Контекстные призраки, обычные призраки истории, запросы переходов и гипотетические предпросмотры провайдеров должны полностью отсутствовать. Отключите Private и убедитесь, что обычное поведение истории восстанавливается.
+7. **Конфиденциальная команда:** команды, отклоненные политикой секретов истории, не должны попадать в контекст переходов или сохраненный отклик прогнозирования.
+8. **Local против SSH:** обучите аналогичные последовательности локально и через SSH. Ни один из классов не должен предлагать команды, изученные только из другого класса.
+9. **Устаревшая история SSH:** существующие записи БД, содержащие метаданные шаблона сессии `ssh:<host-id>`, должны стать изолированными для удаленного режима после миграции схемы v4, вместо того чтобы появляться в локальных подсказках.
+10. **Переключатель функции:** отключите `Contextual next command`. Существующий обычный призрак истории префиксов и явный UI автодополнения должны продолжать работать, в то время как контекстные запросы/состояние нулевого состояния отключены.
+11. **Отладочный стык провайдера:** при `RUST_LOG=nexus=info,nexus::next_command=debug` спровоцируйте промах локальной уверенности в нулевом состоянии. Лог должен содержать ограниченную/отредактированную полезную нагрузку `HYPOTHETICAL ONLY`, и сетевой запрос происходить не должен.
+12. **Поведение при перезапуске:** после перезапуска персистентный резервный вариант может быть менее уверенным, чем точный кэш в рамках одного процесса; он не должен превращать значение `repeated_count` дедуплицированной команды в фиктивные повторяющиеся наблюдения A → B.
+13. **Огромная история:** повторите тесты итерации 59 с большим выводом/быстрой прокруткой. Никакой путь Next Command не должен материализовать полный вывод блоков или изменять поведение виртуализации 24 строки / 256 элементов.
+14. **Анимированная нагрузка Rich:** повторите анимацию прогресса Python/Rich из итерации 69. ЦП / FPS / ритм рендеринга должны оставаться фактически неизменными, поскольку прогнозирование запускается только при семантическом завершении блока.
+15. **Простаивающий/малонагруженный сервер:** убедитесь, что поведение ЦП в простое и при низкой нагрузке остается на базовом уровне итерации 69.
+16. **Быстрый ввод / автодополнение:** вводите текст быстро, используйте Tab/автодополнение, состояния IME/выделения/вставки и ввод фонового процесса. Контекстный запрос не допускается на каждое нажатие клавиши, а владение призраком не должно мешать существующему состоянию редактора/автодополнения.
 
-## Known limitations
+## Известные ограничения
 
-- Native Rust formatting, compilation, Clippy and tests are not proven on this packaging host.
-- macOS GPUI/Metal ghost rendering and live Right-Arrow UX require target-Mac acceptance.
-- There is intentionally no server AI Next Command implementation in iteration 71. The remote path is debug-preview only and cannot affect suggestions.
-- A real future prefix-server fallback still needs explicit debounce/cancellation and provider policy; iteration 71 intentionally does not construct provider payloads on every keypress.
-- Exact repeated transition sequences are RAM-only. After restart, the existing deduplicated history cache is intentionally conservative and may produce fewer zero-state suggestions.
-- Legacy history rows that predate both `remote_context` and the `ssh:<host-id>` session-template marker cannot be reliably reconstructed as local vs remote.
-- The ordinary completion engine is preserved as explicit completion UI rather than automatically queried as a new ghost source per keypress.
-- No candidate is promoted to `/current` until native gates pass.
+- Нативное форматирование Rust, компиляция, Clippy и тесты не подтверждены на данном сборочном хосте.
+- Рендеринг призраков macOS GPUI/Metal и живой UX по Стрелке вправо требуют приемки на целевом Mac.
+- В итерации 71 намеренно отсутствует реализация серверного AI Next Command. Удаленный путь представляет собой только отладочный предпросмотр и не может влиять на подсказки.
+- Реальный будущий резервный серверный путь для префиксов все еще требует явного дебаунса/отмены и политики провайдера; итерация 71 намеренно не формирует полезные нагрузки провайдера при каждом нажатии клавиши.
+- Точные повторяющиеся последовательности переходов хранятся только в ОЗУ. После перезапуска существующий кэш дедуплицированной истории намеренно консервативен и может давать меньше подсказок в нулевом состоянии.
+- Устаревшие строки истории, созданные до появления как `remote_context`, так и маркера шаблона сессии `ssh:<host-id>`, не могут быть надежно восстановлены как локальные или удаленные.
+- Обычный движок автодополнения сохранен в виде явного UI автодополнения, а не автоматически опрашивается как новый источник призраков при каждом нажатии клавиши.
+- Ни один кандидат не продвигается в `/current` до прохождения нативных проверок.
 
-## Next iteration
+## Следующая итерация
 
-If iteration 71 compiles and the local ghost behavior passes target-Mac acceptance, the next feature iteration should be driven by observed quality/latency telemetry rather than immediately adding server AI. Useful follow-up data are local hit rate, candidate rejection rate, zero-state/prefix acceptance rate and history-query latency. A future remote provider should be a separate gated iteration that reuses the already-prepared bounded context contract and adds cancellation/debounce without touching the terminal render path.
+Если итерация 71 компилируется и поведение локального призрака проходит приемку на целевом Mac, следующая функциональная итерация должна быть основана на наблюдаемой телеметрии качества/задержки, а не на немедленном добавлении серверного ИИ. Полезными последующими данными являются локальный процент попаданий (hit rate), процент отклонения кандидатов, процент принятия в нулевом состоянии/префиксе и задержка запросов истории. Будущий удаленный провайдер должен быть отдельной итерацией с флагом доступа, которая повторно использует уже подготовленный контракт ограниченного контекста и добавляет отмену/дебаунс без затягивания в путь рендеринга терминала.
 
-## Final packaging verification
+## Финальная проверка упаковки
 
-- Result archive: `nexus-terminal-iteration-71-result.zip`.
-- Result archive SHA-256: `9864c0f7006635eea45e3e32998139e8689fd9f97d1ae2f139cb3393e8f3a07b`.
-- `unzip -t` passed with no compressed-data errors.
-- Fresh extraction contains 423 repository files.
-- Extracted `MANIFEST.sha256` verification passed 422/422 entries; the manifest itself is intentionally excluded from its own list.
-- Freshly extracted file tree matches the iteration-71 candidate exactly by relative path and SHA-256.
-- Forbidden packaging residue check found no `target`, `build`, `dist`, `node_modules`, `__pycache__`, `.pyc` or `.log` content.
-- `/workspace/projects/nexus-terminal/current` was intentionally not updated because native Rust/macOS gates remain unverified on this host.
+- Архив результата: `nexus-terminal-iteration-71-result.zip`.
+- SHA-256 архива результата: `9864c0f7006635eea45e3e32998139e8689fd9f97d1ae2f139cb3393e8f3a07b`.
+- `unzip -t` пройден без ошибок сжатых данных.
+- Свежая распаковка содержит 423 файла репозитория.
+- Проверка распакованного `MANIFEST.sha256` успешно прошла 422/422 записей; сам манифест намеренно исключен из собственного списка.
+- Свежераспакованное дерево файлов точно совпадает с кандидатом итерации 71 по относительным путям и SHA-256.
+- Проверка на запрещенные остаточные файлы упаковки не выявила содержимого `target`, `build`, `dist`, `node_modules`, `__pycache__`, `.pyc` или `.log`.
+- Каталог `/workspace/projects/nexus-terminal/current` намеренно не обновлялся, так как нативные проверки Rust/macOS остаются неподтвержденными на этом хосте.
