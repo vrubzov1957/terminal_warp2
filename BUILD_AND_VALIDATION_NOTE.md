@@ -753,3 +753,11 @@ cargo test --workspace --all-features
 cargo build -p nexus-app --release
 RUST_LOG='nexus=info,nexus::cactus=debug,nexus::intent_tip=debug' just run
 ```
+
+## Iteration 79 — pre-Cactus ML product gate and training pipeline
+
+Iteration 79 adds a dedicated three-way learned TipGate before Family/Action routing. It is deliberately precision-first: normal typing may stop before semantic routing/Cactus, while explicit Cmd+Enter/Ctrl+Enter can request broader bounded interpretation. The gate is a ~49 KiB classical linear model; all three pre-Cactus release model binaries total about 1.10 MiB and are committed/embedded for deterministic offline builds.
+
+Developer/release training is under `tools/intent-training/`. `just intent-ml-train` rebuilds from tracked curated corpora; `just intent-ml-train-external` optionally fetches tldr/Fig/NL2Bash into ignored `.intent-data/`, conservatively maps only existing actions, trains/evaluates, and records provenance; `just intent-ml-train-locked` reproduces recorded external commits. Raw third-party data and `.venv-intent/` are not runtime or source-archive dependencies.
+
+On this packaging host the complete stdlib training/evaluation pipeline and dependency-free validators can run, but Cargo/rustfmt/Clippy/just/zsh and macOS GPUI/Cactus execution remain unavailable. Target-Mac release validation must still run `cargo fmt --all -- --check`, `cargo check --workspace --all-targets --all-features`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`, `cargo test --workspace --all-features`, release build and `just run` manual Cactus checks before promotion.

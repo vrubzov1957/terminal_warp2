@@ -50,7 +50,7 @@
     "web.download",
     "web.headers"
   ],
-  "training_rows": 706,
+  "training_rows": 9418,
   "algorithm": "canonicalized_technical_entities_plus_hashed_unicode_char_3_5gram_token_multinomial_logistic_regression",
   "role": "action-level semantic reranker fused with family router before Needle",
   "training": {
@@ -61,7 +61,7 @@
   },
   "metrics": {
     "rows": 81,
-    "top1": 0.8888888888888888,
-    "top3": 1.0
+    "top1": 0.8271604938271605,
+    "top3": 0.9876543209876543
   }
 }

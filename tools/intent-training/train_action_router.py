@@ -135,7 +135,7 @@ def softmax(values: list[float]) -> list[float]:
 def train(rows: list[dict[str, str]], epochs: int, learning_rate: float, l2: float):
     labels = sorted({row["action"] for row in rows})
     label_index = {label: index for index, label in enumerate(labels)}
-    prepared = [(features(row["text"]), label_index[row["action"]]) for row in rows]
+    prepared = [(features(row["text"]), label_index[row["action"]], float(row.get("weight", 1.0))) for row in rows]
     weights = [[0.0] * DIM for _ in labels]
     biases = [0.0] * len(labels)
     rng = random.Random(77)
@@ -144,13 +144,13 @@ def train(rows: list[dict[str, str]], epochs: int, learning_rate: float, l2: flo
         lr = learning_rate / (1.0 + 0.035 * epoch)
         correct = 0
         loss = 0.0
-        for feats, truth in prepared:
+        for feats, truth, sample_weight in prepared:
             probabilities = softmax(raw_scores(weights, biases, feats))
             predicted = max(range(len(labels)), key=lambda index: probabilities[index])
             correct += int(predicted == truth)
-            loss -= math.log(max(probabilities[truth], 1e-9))
+            loss -= sample_weight * math.log(max(probabilities[truth], 1e-9))
             for label, probability in enumerate(probabilities):
-                error = (1.0 if label == truth else 0.0) - probability
+                error = sample_weight * ((1.0 if label == truth else 0.0) - probability)
                 biases[label] += lr * error
                 row = weights[label]
                 for index, value in feats.items():

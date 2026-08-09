@@ -101,7 +101,10 @@ checks: dict[str, bool] = {
     ),
     "tiny router training now matches multinomial logistic design": (
         "Multinomial logistic regression" in trainer
-        and "error = (1.0 if family == truth else 0.0) - probability" in trainer
+        and (
+            "error = (1.0 if family == truth else 0.0) - probability" in trainer
+            or "error = sample_weight * ((1.0 if family == truth else 0.0) - probability)" in trainer
+        )
         and meta.get("algorithm") == "hashed_unicode_char_3_5gram_plus_token_multinomial_logistic_regression"
         and "const LOGIT_SCALE: f32 = 1.0;" in family
     ),

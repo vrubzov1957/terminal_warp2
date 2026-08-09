@@ -261,11 +261,17 @@ fn classify_token(token: &str, entities: &mut Vec<TechnicalEntity>) {
 fn collect_technical_tokens(text: &str) -> BTreeSet<String> {
     const TOKENS: &[&str] = &[
         "docker",
+        "podman",
         "git",
         "ssh",
+        "scp",
         "ping",
         "dns",
+        "dig",
+        "traceroute",
+        "tracert",
         "kubectl",
+        "kubernetes",
         "k8s",
         "systemd",
         "journalctl",
@@ -273,16 +279,24 @@ fn collect_technical_tokens(text: &str) -> BTreeSet<String> {
         "nginx",
         "postgres",
         "postgresql",
+        "mysql",
         "redis",
         "cargo",
         "npm",
         "pnpm",
+        "yarn",
         "python",
         "python3",
+        "pip",
         "ffmpeg",
         "ffprobe",
         "magick",
+        "imagemagick",
         "pandoc",
+        "curl",
+        "wget",
+        "lsof",
+        "netstat",
         "json",
         "http",
         "https",
@@ -375,9 +389,10 @@ fn looks_like_path(value: &str) -> bool {
 
 fn common_file_extension(value: &str) -> bool {
     const EXTENSIONS: &[&str] = &[
-        "rs", "go", "ex", "exs", "dart", "toml", "yaml", "yml", "json", "log", "txt", "md", "zip",
-        "tar", "gz", "mov", "mp4", "mkv", "webm", "mp3", "wav", "png", "jpg", "jpeg", "webp",
-        "gif", "py", "js", "ts", "tsx", "jsx", "sh", "zsh", "bash", "conf", "ini",
+        "rs", "go", "ex", "exs", "dart", "toml", "yaml", "yml", "json", "xml", "csv", "log", "txt",
+        "md", "markdown", "html", "htm", "docx", "pdf", "zip", "tar", "gz", "mov", "mp4", "mkv",
+        "avi", "webm", "mp3", "wav", "flac", "png", "jpg", "jpeg", "webp", "gif", "svg", "py",
+        "js", "ts", "tsx", "jsx", "sh", "zsh", "bash", "conf", "ini",
     ];
     value.rsplit_once('.').is_some_and(|(_, extension)| {
         EXTENSIONS

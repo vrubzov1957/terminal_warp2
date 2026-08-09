@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "generated_at_utc": "2026-08-09T22:14:58.038553+00:00",
+  "sources": [
+    {
+      "id": "tldr",
+      "url": "https://github.com/tldr-pages/tldr.git",
+      "ref": "main",
+      "license": "CC-BY-4.0",
+      "role": "multilingual human-authored command descriptions and platform examples",
+      "commit": "9acd956f9a9fd14496344cb26fe5a6b57f102293"
+    },
+    {
+      "id": "fig",
+      "url": "https://github.com/withfig/autocomplete.git",
+      "ref": "master",
+      "license": "MIT",
+      "role": "CLI command/subcommand/option capability inventory; not direct semantic authority",
+      "commit": "aef52acff84c45edde61ae610cc2c964802b9a38"
+    },
+    {
+      "id": "nl2bash",
+      "url": "https://github.com/TellinaTool/nl2bash.git",
+      "ref": "master",
+      "license": "MIT for data/bash dataset; repository code has a different license",
+      "role": "English weak-supervision examples mapped only to existing Nexus actions",
+      "commit": "d6b9f5bdff45621d190134e31ab63b7bf7002190"
+    }
+  ]
+}

@@ -11,6 +11,7 @@ use crate::{
     },
     entities::{EntityAnchor, ParsedIntentInput},
     family_router::{FamilyRouter, FamilyScore},
+    tip_gate::{TipGate, TipGateScore},
 };
 use std::cmp::Ordering;
 
@@ -30,6 +31,7 @@ const AUTO_MIN_MARGIN_PROCESS_CONTROL: f32 = 0.45;
 #[derive(Debug)]
 pub struct CandidateSelection<'a> {
     pub parsed: ParsedIntentInput,
+    pub gate: Vec<TipGateScore>,
     pub families: Vec<FamilyScore>,
     pub actions: Vec<ActionScore>,
     pub candidates: Vec<&'a CommandRecipe>,
@@ -40,6 +42,57 @@ pub fn retrieve_candidates<'a>(
     request: &IntentTipRequest,
 ) -> CandidateSelection<'a> {
     let parsed = ParsedIntentInput::parse(&request.text);
+    // Product intent is intentionally decided before the semantic routers. Most ordinary editor
+    // input should stop here without paying for Action/Family routing, and—more importantly—
+    // without ever reaching Cactus. Explicit invocation is broader but still honors a
+    // high-confidence NoTip decision unless a typed technical entity grounds the request.
+    let gate = TipGate::global().rank(&request.text, &parsed);
+    let has_strong_entity = parsed.has_anchor(EntityAnchor::Integer)
+        || parsed.has_anchor(EntityAnchor::HostLike)
+        || parsed.has_anchor(EntityAnchor::Url)
+        || parsed.has_anchor(EntityAnchor::Dimensions);
+    let automatic = matches!(request.invocation, IntentTipInvocation::Automatic);
+    let gate_top = gate.first();
+    let gate_margin = gate_top.map_or(0.0, |top| {
+        (top.probability - gate.get(1).map_or(0.0, |score| score.probability)).max(0.0)
+    });
+    if automatic && !TipGate::global().automatic_allows(&gate) {
+        tracing::debug!(
+            target: "nexus::intent_tip",
+            generation = request.generation,
+            gate_class = ?gate_top.map(|score| score.class),
+            gate_probability = gate_top.map_or(0.0, |score| score.probability),
+            gate_margin,
+            "learned automatic TipGate abstained before semantic routing/Cactus"
+        );
+        return CandidateSelection {
+            parsed,
+            gate,
+            families: Vec::new(),
+            actions: Vec::new(),
+            candidates: Vec::new(),
+        };
+    }
+    if request.invocation.is_explicit()
+        && TipGate::global().explicit_hard_rejects(&gate)
+        && !has_strong_entity
+    {
+        tracing::debug!(
+            target: "nexus::intent_tip",
+            generation = request.generation,
+            gate_probability = gate_top.map_or(0.0, |score| score.probability),
+            gate_margin,
+            "explicit command-tip request classified as high-confidence no-tip chatter"
+        );
+        return CandidateSelection {
+            parsed,
+            gate,
+            families: Vec::new(),
+            actions: Vec::new(),
+            candidates: Vec::new(),
+        };
+    }
+
     let families = FamilyRouter::global().rank(&request.text, FAMILY_ROUTER_TOP_K);
     let actions = ActionRouter::global().rank(&request.text, ACTION_ROUTER_TOP_K);
     let active_families = families
@@ -54,11 +107,6 @@ pub fn retrieve_candidates<'a>(
         .take(ACTIVE_ACTION_COUNT)
         .map(|score| score.action_id.as_str())
         .collect::<Vec<_>>();
-
-    let has_strong_entity = parsed.has_anchor(EntityAnchor::Integer)
-        || parsed.has_anchor(EntityAnchor::HostLike)
-        || parsed.has_anchor(EntityAnchor::Url)
-        || parsed.has_anchor(EntityAnchor::Dimensions);
     let top_action = actions.first();
     let second_action_probability = actions.get(1).map_or(0.0, |score| score.probability);
     let top_action_margin = top_action.map_or(0.0, |score| {
@@ -68,7 +116,6 @@ pub fn retrieve_candidates<'a>(
     let action_signal_is_weak =
         top_action.is_none_or(|score| score.probability < MIN_ACTION_SIGNAL_PROBABILITY);
 
-    let automatic = matches!(request.invocation, IntentTipInvocation::Automatic);
     let top_recipe = top_action.and_then(|score| {
         recipes
             .iter()
@@ -97,6 +144,7 @@ pub fn retrieve_candidates<'a>(
             );
             return CandidateSelection {
                 parsed,
+                gate,
                 families,
                 actions,
                 candidates: Vec::new(),
@@ -118,6 +166,7 @@ pub fn retrieve_candidates<'a>(
         );
         return CandidateSelection {
             parsed,
+            gate,
             families,
             actions,
             candidates: Vec::new(),
@@ -142,6 +191,7 @@ pub fn retrieve_candidates<'a>(
         );
         return CandidateSelection {
             parsed,
+            gate,
             families,
             actions,
             candidates: Vec::new(),
@@ -176,6 +226,7 @@ pub fn retrieve_candidates<'a>(
         );
         return CandidateSelection {
             parsed,
+            gate,
             families,
             actions,
             candidates: Vec::new(),
@@ -255,6 +306,8 @@ pub fn retrieve_candidates<'a>(
             .take(6)
             .map(|score| (&score.action_id, score.probability))
             .collect::<Vec<_>>(),
+        gate_top = ?gate_top.map(|score| (score.class, score.probability)),
+        gate_margin,
         candidate_actions = ?candidates.iter().map(|recipe| recipe.id.as_str()).collect::<Vec<_>>(),
         strong_action_lock,
         action_margin = top_action_margin,
@@ -262,6 +315,7 @@ pub fn retrieve_candidates<'a>(
     );
     CandidateSelection {
         parsed,
+        gate,
         families,
         actions,
         candidates,
@@ -325,6 +379,15 @@ mod tests {
         }
     }
 
+    fn explicit_request_for(
+        text: &'static str,
+        available: Arc<HashSet<String>>,
+    ) -> IntentTipRequest {
+        let mut request = request_for(text, available);
+        request.invocation = IntentTipInvocation::Explicit;
+        request
+    }
+
     fn devops_commands() -> Arc<HashSet<String>> {
         Arc::new(HashSet::from([
             "lsof".to_owned(),
@@ -367,7 +430,7 @@ mod tests {
         let catalog = CommandRecipeCatalog::built_in().expect("catalog");
         let selection = retrieve_candidates(
             catalog.recipes(),
-            &request_for("кто занимает порт 8080", devops_commands()),
+            &explicit_request_for("кто занимает порт 8080", devops_commands()),
         );
         assert_eq!(
             selection
@@ -389,7 +452,7 @@ mod tests {
         let catalog = CommandRecipeCatalog::built_in().expect("catalog");
         let ping = retrieve_candidates(
             catalog.recipes(),
-            &request_for("пропингуй адрес 8.8.8.8", devops_commands()),
+            &explicit_request_for("пропингуй адрес 8.8.8.8", devops_commands()),
         );
         assert_eq!(
             ping.candidates.first().map(|recipe| recipe.id.as_str()),
@@ -398,7 +461,7 @@ mod tests {
 
         let ssh = retrieve_candidates(
             catalog.recipes(),
-            &request_for("подключись по ssh к 8.8.8.8", devops_commands()),
+            &explicit_request_for("подключись по ssh к 8.8.8.8", devops_commands()),
         );
         assert_eq!(
             ssh.candidates.first().map(|recipe| recipe.id.as_str()),
@@ -407,7 +470,7 @@ mod tests {
 
         let trace = retrieve_candidates(
             catalog.recipes(),
-            &request_for("трассировка до 8.8.8.8", devops_commands()),
+            &explicit_request_for("трассировка до 8.8.8.8", devops_commands()),
         );
         assert_eq!(
             trace.candidates.first().map(|recipe| recipe.id.as_str()),
@@ -419,6 +482,7 @@ mod tests {
     fn loading_capability_cache_does_not_suppress_a_valid_strong_intent() {
         let catalog = CommandRecipeCatalog::built_in().expect("catalog");
         let mut loading = request_for("подключись по ssh к 8.8.8.8", Arc::new(HashSet::new()));
+        loading.invocation = IntentTipInvocation::Explicit;
         loading.command_availability_known = false;
         let selection = retrieve_candidates(catalog.recipes(), &loading);
         assert_eq!(
@@ -429,7 +493,8 @@ mod tests {
             Some("remote.ssh_connect")
         );
 
-        let known_missing = request_for("подключись по ssh к 8.8.8.8", Arc::new(HashSet::new()));
+        let known_missing =
+            explicit_request_for("подключись по ssh к 8.8.8.8", Arc::new(HashSet::new()));
         let selection = retrieve_candidates(catalog.recipes(), &known_missing);
         assert!(selection.candidates.is_empty());
     }
@@ -438,8 +503,10 @@ mod tests {
     fn incomplete_strong_intents_abstain_instead_of_falling_through() {
         let catalog = CommandRecipeCatalog::built_in().expect("catalog");
         for text in ["подключись по ssh", "трассировка до"] {
-            let selection =
-                retrieve_candidates(catalog.recipes(), &request_for(text, devops_commands()));
+            let selection = retrieve_candidates(
+                catalog.recipes(),
+                &explicit_request_for(text, devops_commands()),
+            );
             assert!(
                 selection.candidates.is_empty(),
                 "{text}: {:#?}",
@@ -452,8 +519,10 @@ mod tests {
     fn docker_process_phrases_do_not_fall_back_to_host_process_list() {
         let catalog = CommandRecipeCatalog::built_in().expect("catalog");
         for text in ["docker процессы", "доккер процессы"] {
-            let selection =
-                retrieve_candidates(catalog.recipes(), &request_for(text, devops_commands()));
+            let selection = retrieve_candidates(
+                catalog.recipes(),
+                &explicit_request_for(text, devops_commands()),
+            );
             assert_eq!(
                 selection
                     .candidates
@@ -476,7 +545,7 @@ mod tests {
         let catalog = CommandRecipeCatalog::built_in().expect("catalog");
         let selection = retrieve_candidates(
             catalog.recipes(),
-            &request_for("xyzzy frobnicate 8080", devops_commands()),
+            &explicit_request_for("xyzzy frobnicate 8080", devops_commands()),
         );
         assert!(
             selection
@@ -553,10 +622,17 @@ mod tests {
     }
 
     #[test]
-    fn automatic_read_only_high_margin_docker_request_is_allowed() {
+    fn precision_first_gate_can_hide_valid_docker_intent_until_explicit_invocation() {
         let catalog = CommandRecipeCatalog::built_in().expect("catalog");
-        let request = request_for("доккер процессы", devops_commands());
-        let selection = retrieve_candidates(catalog.recipes(), &request);
+        let automatic = request_for("доккер процессы", devops_commands());
+        assert!(
+            retrieve_candidates(catalog.recipes(), &automatic)
+                .candidates
+                .is_empty()
+        );
+
+        let explicit = explicit_request_for("доккер процессы", devops_commands());
+        let selection = retrieve_candidates(catalog.recipes(), &explicit);
         assert_eq!(
             selection
                 .candidates

@@ -13,6 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 TRAIN = ROOT / "assets/intent/training/router-training.jsonl"
 EVAL_DIR = ROOT / "assets/intent/eval"
+EXTERNAL = ROOT / ".intent-data/generated/external-actions.jsonl"
 
 # Semantic families are intentionally coarser than concrete command recipes. The tiny router only
 # establishes a neighborhood; Needle remains responsible for the final typed action selection.
@@ -380,9 +381,29 @@ def main() -> None:
                     for variant in augment(text):
                         train.append({"text": variant, "family": family, "language": language})
 
+    if EXTERNAL.exists():
+        external_rows = [
+            json.loads(line)
+            for line in EXTERNAL.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        valid_families = set(SEEDS)
+        for item in external_rows:
+            family = item.get("family")
+            if family in valid_families and item.get("text"):
+                language = item.get("language", "multi")
+                language = language if language in {"en", "ru", "multi"} else "multi"
+                train.append({"text": item["text"], "family": family, "language": language, "weight": 0.35})
+        print(f"family-router external weak rows considered: {len(external_rows)}")
+
     # Stable dedupe within each split; the template split ensures there is no exact cross-split
     # source phrase before parameter expansion.
-    train = list({(row["text"], row["family"]): row for row in train}.values())
+    weighted_train: dict[tuple[str, str], dict] = {}
+    for row in train:
+        key = (row["text"], row["family"])
+        if key not in weighted_train or float(row.get("weight", 1.0)) > float(weighted_train[key].get("weight", 1.0)):
+            weighted_train[key] = row
+    train = list(weighted_train.values())
     eval_rows = list({(row["text"], row["family"]): row for row in eval_rows}.values())
     train.sort(key=lambda row: (row["family"], row["language"], row["text"]))
     eval_rows.sort(key=lambda row: (row["family"], row["language"], row["text"]))

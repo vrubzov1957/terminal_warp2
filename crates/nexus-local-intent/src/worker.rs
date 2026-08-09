@@ -46,6 +46,7 @@ impl IntentTipService {
         // assets fail development/release validation immediately rather than on the first keypress.
         let _ = crate::family_router::FamilyRouter::global();
         let _ = crate::action_router::ActionRouter::global();
+        let _ = crate::tip_gate::TipGate::global();
         let _ = IntentConfidenceCalibrator::global();
         // One wake token plus one replaceable latest-job slot implements the architectural
         // invariant "one inference in flight + one latest pending request" without blocking the
@@ -62,7 +63,7 @@ impl IntentTipService {
             target: "nexus::intent_tip",
             recipes = catalog.recipes().len(),
             dependencies = catalog.dependencies().len(),
-            semantic_router = "family-router-v1 + canonicalized-action-router-v1",
+            semantic_router = "tip-gate-v1 + family-router-v1 + canonicalized-action-router-v1",
             "local command-tip service initialized; Cactus/Needle model remains lazy until an eligible request"
         );
         Self {

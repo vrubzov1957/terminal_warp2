@@ -1,0 +1,79 @@
+# Curated ontology bridge used only by offline dataset ingestion. It deliberately maps external
+# command examples into EXISTING Nexus semantic actions; it never creates recipes/renderers.
+
+[[mapping]]
+prefix = ["docker", "ps"]
+action = "docker.ps"
+[[mapping]]
+prefix = ["docker", "logs"]
+action = "docker.logs"
+[[mapping]]
+prefix = ["docker", "inspect"]
+action = "docker.inspect"
+[[mapping]]
+prefix = ["docker", "stop"]
+action = "docker.stop"
+[[mapping]]
+prefix = ["docker", "restart"]
+action = "docker.restart"
+
+[[mapping]]
+prefix = ["git", "status"]
+action = "git.status"
+[[mapping]]
+prefix = ["git", "diff"]
+action = "git.diff"
+[[mapping]]
+prefix = ["git", "log"]
+action = "git.log"
+[[mapping]]
+prefix = ["git", "branch"]
+action = "git.branch"
+
+[[mapping]]
+prefix = ["ping"]
+action = "net.ping"
+[[mapping]]
+prefix = ["traceroute"]
+action = "net.trace_route"
+[[mapping]]
+prefix = ["tracert"]
+action = "net.trace_route"
+[[mapping]]
+prefix = ["dig"]
+action = "net.dns"
+[[mapping]]
+prefix = ["nslookup"]
+action = "net.dns"
+
+[[mapping]]
+prefix = ["df"]
+action = "fs.free_space"
+[[mapping]]
+prefix = ["du"]
+action = "fs.disk_usage"
+[[mapping]]
+prefix = ["tail"]
+action = "fs.tail"
+[[mapping]]
+prefix = ["find"]
+action = "fs.find_files"
+[[mapping]]
+prefix = ["rg"]
+action = "fs.search_text"
+[[mapping]]
+prefix = ["grep"]
+action = "fs.search_text"
+
+[[mapping]]
+prefix = ["zip"]
+action = "archive.zip"
+[[mapping]]
+prefix = ["unzip"]
+action = "archive.unzip"
+[[mapping]]
+prefix = ["ffprobe"]
+action = "media.probe"
+[[mapping]]
+prefix = ["pandoc"]
+action = "document.convert"

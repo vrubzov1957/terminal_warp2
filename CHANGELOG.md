@@ -1,3 +1,12 @@
+## 0.3.79 — 2026-08-10
+
+- Added a dedicated three-way learned pre-Cactus TipGate (`AUTO_TIP` / `EXPLICIT_ONLY` / `NO_TIP`) that runs before family/action routing and makes automatic command tips substantially more selective; explicit Cmd+Enter/Ctrl+Enter remains the broader opt-in path.
+- Added a complete offline/release intent-ML pipeline with reproducible model bundle hashing, optional pinned external source sync, conservative tldr/NL2Bash ingestion, Fig capability inventory and exact-commit reproduction.
+- Kept tiny release model binaries committed and Rust-embedded for deterministic offline builds while ignoring raw third-party datasets, generated weak corpora and Python venvs.
+- Added weak-data sample weighting so optional public corpora enrich semantic coverage without swamping curated Nexus examples or replacing stronger duplicates.
+- Expanded language-neutral technical token/entity coverage and tightened external command-to-action mapping for SSH, systemd/journalctl, routes/interfaces, lsof/ss, JSON and media/document tooling.
+- Extended Rust and dependency-free regression coverage so product-gate abstention is tested separately from explicit semantic routing, grounding and one-shot Cactus behavior.
+
 ## 0.3.78 — 2026-08-09
 
 - Repaired the iteration-77 target-Mac compile blocker caused by importing unavailable `gpui_component::input::SelectRight`; composer double-click now uses the public `SelectToNextWordEnd` action and triple-click keeps native SelectAll.

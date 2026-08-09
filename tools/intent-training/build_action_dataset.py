@@ -17,6 +17,7 @@ CATALOG = ROOT / "assets/intent/command-recipes.toml"
 REGRESSIONS = ROOT / "assets/intent/eval/command-tip-regressions.jsonl"
 TRAIN = ROOT / "assets/intent/training/action-router-training.jsonl"
 EVAL = ROOT / "assets/intent/eval/action-router-reviewed.jsonl"
+EXTERNAL = ROOT / ".intent-data/generated/external-actions.jsonl"
 
 # These are intentionally concentrated on high-confusion operational actions. They are examples
 # for a learned classifier, not keyword lists consumed by the application.
@@ -219,6 +220,16 @@ def main() -> None:
             raise SystemExit(f"action seed references missing recipe: {action}")
         rows.extend({"text": text, "action": action} for text in examples)
     rows.extend({"text": text, "action": "other"} for text in NEGATIVES)
+    if EXTERNAL.exists():
+        external_rows = [
+            json.loads(line)
+            for line in EXTERNAL.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        for item in external_rows:
+            if item.get("action") in recipe_ids:
+                rows.append({"text": item["text"], "action": item["action"], "weight": 0.35})
+        print(f"action-router external weak rows considered: {len(external_rows)}")
 
     # Ensure every current action has canonical semantic training signal without adding runtime
     # language rules. Exact holdout strings are filtered after neutral augmentation below.
@@ -232,8 +243,15 @@ def main() -> None:
             normalized = " ".join(variant.strip().lower().split())
             if normalized in eval_texts:
                 continue
-            expanded.append({"text": variant, "action": row["action"]})
-    unique = {(row["text"], row["action"]): row for row in expanded}
+            expanded_row: dict = {"text": variant, "action": row["action"]}
+            if "weight" in row:
+                expanded_row["weight"] = row["weight"]
+            expanded.append(expanded_row)
+    unique: dict[tuple[str, str], dict] = {}
+    for row in expanded:
+        key = (row["text"], row["action"])
+        if key not in unique or float(row.get("weight", 1.0)) > float(unique[key].get("weight", 1.0)):
+            unique[key] = row
     train = sorted(unique.values(), key=lambda row: (row["action"], row["text"]))
     TRAIN.parent.mkdir(parents=True, exist_ok=True)
     TRAIN.write_text("\n".join(json.dumps(row, ensure_ascii=False) for row in train) + "\n", encoding="utf-8")

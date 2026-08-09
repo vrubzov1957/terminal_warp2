@@ -250,8 +250,11 @@ check(
 # 15. Iteration metadata/check pipeline are wired for this candidate.
 check(
     "iteration-78 metadata and QA wiring are current",
-    project.get("iteration") == 78
-    and project.get("candidate_path", "").endswith("iteration-78-work")
+    project.get("iteration", 0) >= 78
+    and (
+        project.get("iteration") != 78
+        or project.get("candidate_path", "").endswith("iteration-78-work")
+    )
     and "python3 tools/intent-training/evaluate_tip_policy.py" in check_sh
     and "python3 scripts/validate-iteration-78.py" in check_sh
     and (ROOT / "docs/iteration_reports/nexus-terminal-iteration-78-report.md").exists(),

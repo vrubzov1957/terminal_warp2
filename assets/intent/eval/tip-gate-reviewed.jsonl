@@ -1,0 +1,46 @@
+{"text": "which local program has tcp port 8080 open", "class": "auto_tip"}
+{"text": "show me the running containers in docker", "class": "auto_tip"}
+{"text": "connect through ssh to 1.1.1.1", "class": "auto_tip"}
+{"text": "trace the network path to example.com", "class": "auto_tip"}
+{"text": "tell me which process is consuming the most ram", "class": "auto_tip"}
+{"text": "convert clip.mov into an mp4 file", "class": "auto_tip"}
+{"text": "scale avatar.png to 256x256", "class": "auto_tip"}
+{"text": "turn notes.md into html", "class": "auto_tip"}
+{"text": "какая локальная программа слушает порт 8080", "class": "auto_tip"}
+{"text": "покажи какие контейнеры сейчас запущены через docker", "class": "auto_tip"}
+{"text": "соединись по ssh с 1.1.1.1", "class": "auto_tip"}
+{"text": "покажи сетевой маршрут до example.com", "class": "auto_tip"}
+{"text": "какой процесс больше всех расходует память", "class": "auto_tip"}
+{"text": "сделай из clip.mov файл mp4", "class": "auto_tip"}
+{"text": "сделай avatar.png размером 256x256", "class": "auto_tip"}
+{"text": "преобразуй notes.md в html документ", "class": "auto_tip"}
+{"text": "muestra los contenedores docker en ejecución", "class": "auto_tip"}
+{"text": "conéctate por ssh a 1.1.1.1", "class": "auto_tip"}
+{"text": "zeige laufende docker-container", "class": "auto_tip"}
+{"text": "verbinde dich per ssh mit 1.1.1.1", "class": "auto_tip"}
+{"text": "connect to the machine over ssh", "class": "explicit_only"}
+{"text": "trace the route there", "class": "explicit_only"}
+{"text": "show the service logs", "class": "explicit_only"}
+{"text": "restart that service", "class": "explicit_only"}
+{"text": "convert this video", "class": "explicit_only"}
+{"text": "подключись к машине по ssh", "class": "explicit_only"}
+{"text": "покажи маршрут до него", "class": "explicit_only"}
+{"text": "покажи логи этого сервиса", "class": "explicit_only"}
+{"text": "перезапусти этот сервис", "class": "explicit_only"}
+{"text": "перекодируй это видео", "class": "explicit_only"}
+{"text": "conecta por ssh al servidor", "class": "explicit_only"}
+{"text": "zeige die service-logs", "class": "explicit_only"}
+{"text": "why would i use docker here", "class": "no_tip"}
+{"text": "explain why ssh uses keys", "class": "no_tip"}
+{"text": "is ffmpeg better than another encoder", "class": "no_tip"}
+{"text": "how do linux services work", "class": "no_tip"}
+{"text": "почему здесь вообще нужен docker", "class": "no_tip"}
+{"text": "расскажи зачем ssh ключи", "class": "no_tip"}
+{"text": "что лучше ffmpeg или другой кодировщик", "class": "no_tip"}
+{"text": "как устроены сервисы linux", "class": "no_tip"}
+{"text": "docker ps", "class": "no_tip"}
+{"text": "git status", "class": "no_tip"}
+{"text": "ssh root@1.1.1.1", "class": "no_tip"}
+{"text": "ffmpeg -i source.mov out.mp4", "class": "no_tip"}
+{"text": "por qué usar docker", "class": "no_tip"}
+{"text": "warum ssh-schlüssel verwenden", "class": "no_tip"}

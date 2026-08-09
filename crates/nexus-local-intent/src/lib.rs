@@ -12,6 +12,7 @@ mod entities;
 mod family_router;
 mod render;
 mod retrieve;
+mod tip_gate;
 mod validate;
 mod worker;
 
@@ -25,6 +26,7 @@ pub use eligibility::{
 };
 pub use entities::{ParsedIntentInput, TechnicalEntity, TechnicalEntityKind};
 pub use family_router::{FamilyRouter, FamilyScore};
+pub use tip_gate::{TipGate, TipGateClass, TipGateScore};
 pub use worker::{IntentTipError, IntentTipService};
 
 use nexus_domain::ShellFamily;

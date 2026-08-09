@@ -45,6 +45,32 @@ clean-recent:
 clean-full:
     cargo clean
 
+# Optional isolated developer environment for training/benchmark tooling. Nexus runtime never
+# depends on this venv.
+intent-ml-setup:
+    uv venv .venv-intent --python 3.11
+    uv sync --project tools/intent-training
+
+# Rebuild committed tiny pre-Cactus models from bundled curated corpora (offline).
+intent-ml-train:
+    python3 tools/intent-training/train_pipeline.py
+
+# Fetch optional public CLI corpora, conservatively map them to the existing Nexus ontology,
+# then rebuild and evaluate the committed release models. Developer/release task only.
+intent-ml-train-external:
+    python3 tools/intent-training/train_pipeline.py --sync-external
+
+# Reproduce an already recorded external-data model build using the exact tracked source commits.
+intent-ml-train-locked:
+    python3 tools/intent-training/sync_datasets.py --locked
+    python3 tools/intent-training/train_pipeline.py --use-cached-external
+
+intent-ml-eval:
+    python3 tools/intent-training/evaluate_router.py
+    python3 tools/intent-training/evaluate_action_router.py
+    python3 tools/intent-training/evaluate_tip_gate.py
+    python3 tools/intent-training/evaluate_tip_policy.py
+
 run:
     ./scripts/run-dev.sh
 
