@@ -1,3 +1,20 @@
+## Iteration 76 target-Mac compile/clippy repair and semantic-v2 audit
+
+Iteration 76 consumes `it75run.md` as the authoritative target-Mac failure inventory. It repairs the Rust 1.97.1 family-router const-evaluation blocker and every Clippy diagnostic visible in that log, then re-audits `nexus-local-intent` against the semantic-v2 design. The audit hardens the worker to one in-flight + one latest pending request, removes the remaining family-probability dependency from strong typed-entity rescue, keeps open-ended `other` abstention, removes language keyword metadata from the runtime recipe type, validates ontology/renderer ambiguity, and retrains the compact family router as multinomial logistic regression with template-level holdout.
+
+Dependency-free gates pass through iteration 76, including 45/45 reviewed family regressions and generated top-3 holdout recall above 0.97. The packaging host still has no Rust toolchain, `just`, Zsh or macOS runtime, so native cargo/clippy/test/run remain target-Mac gates rather than claimed passes.
+
+Target-Mac commands:
+
+```bash
+cargo fmt --all -- --check
+cargo check --workspace --all-targets --all-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
+cargo build -p nexus-app --release
+RUST_LOG='nexus=info,nexus::cactus=debug,nexus::intent_tip=debug' just run
+```
+
 ## Iteration 74 target-Mac feedback repair
 
 Iteration 74 uses the iteration-73 candidate that the user actually tested, with `it73log.md` as target-Mac evidence. The log proves eligibility/retrieval reached `net.ping`, then failed before model inference because the new source checkout no longer contained the gitignored Cactus/Needle artifacts; after three `Unavailable` results the old worker also opened its 60-second circuit breaker. The repair therefore targets artifact lifecycle and optional-backend health semantics rather than weakening the command-intent heuristics again.
@@ -980,3 +997,11 @@ RUST_LOG='nexus=info,nexus::cactus=debug,nexus::intent_tip=debug' just run
 
 Target-Mac manual acceptance must verify application/menu-bar activation after switching from another app, native menu clickability, newest-active-block live follow after the floating down control, older-block local scrolling, Cactus Tab precedence, content-width tip geometry, the `8.8.8.8` Ping examples and SSH routing before promotion to `current`.
 
+
+## Iteration 75 — Cactus/Needle DevOps semantic engine v2
+
+The command-tip runtime no longer uses RU/EN keyword lists as production routing authority. It now combines language-neutral technical entities, a compact learned multilingual family router, runtime/platform capability masks, a bounded semantic action set, one Cactus/Needle function call, explicit `nexus_no_match`, semantic/argument grounding and risk-aware application confidence before deterministic command rendering.
+
+Local dependency-free validation includes `scripts/validate-iteration-75.py` and `tools/intent-training/evaluate_router.py`. The shipped family-router corpus/eval assets are reproducible with stdlib-only Python developer tooling and are not runtime dependencies.
+
+This packaging environment does not contain the pinned Rust toolchain or zsh, and it is not macOS. Therefore the mandatory `cargo fmt/check/clippy/test/build`, `zsh -n`, target-Mac Cactus inference quality and GPUI runtime checks remain target-environment gates. The initial confidence artifact must be recalibrated from real held-out Needle results before it is described as statistically calibrated, and a positive DevOps Needle fine-tune remains gated on reviewed exact action/argument labels rather than fabricated family labels.

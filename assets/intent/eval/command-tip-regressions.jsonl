@@ -1,0 +1,45 @@
+{"query":"who is using port 8080","expected_action":"net.find_port","expected_family":"network.inspect","language":"en","arguments":{"port":8080}}
+{"query":"what process owns 5432","expected_action":"net.find_port","expected_family":"network.inspect","language":"en","arguments":{"port":5432}}
+{"query":"what is listening on 3000","expected_action":"net.find_port","expected_family":"network.inspect","language":"en","arguments":{"port":3000}}
+{"query":"кто занимает порт 8080","expected_action":"net.find_port","expected_family":"network.inspect","language":"ru","arguments":{"port":8080}}
+{"query":"какой процесс слушает 5432","expected_action":"net.find_port","expected_family":"network.inspect","language":"ru","arguments":{"port":5432}}
+{"query":"qué proceso usa el puerto 8080","expected_action":"net.find_port","expected_family":"network.inspect","language":"es","arguments":{"port":8080}}
+{"query":"close port 8080","expected_action":"net.close_port","expected_family":"network.control","language":"en","arguments":{"port":8080}}
+{"query":"kill the process using port 3000","expected_action":"net.close_port","expected_family":"network.control","language":"en","arguments":{"port":3000}}
+{"query":"закрой порт 8080","expected_action":"net.close_port","expected_family":"network.control","language":"ru","arguments":{"port":8080}}
+{"query":"останови процесс на порту 3000","expected_action":"net.close_port","expected_family":"network.control","language":"ru","arguments":{"port":3000}}
+{"query":"ping 1.2.3.4 please","expected_action":"net.ping","expected_family":"network.connectivity","language":"en","arguments":{"host":"1.2.3.4"}}
+{"query":"check connectivity to example.com","expected_action":"net.ping","expected_family":"network.connectivity","language":"en","arguments":{"host":"example.com"}}
+{"query":"пропингуй 8.8.8","expected_action":"net.ping","expected_family":"network.connectivity","language":"ru","arguments":{"host":"8.8.8"}}
+{"query":"пропингуй адрес 8.8.8.8","expected_action":"net.ping","expected_family":"network.connectivity","language":"ru","arguments":{"host":"8.8.8.8"}}
+{"query":"connect to 1.2.3.4 over ssh on port 2222","expected_action":"remote.ssh_connect","expected_family":"remote.ssh","language":"en","arguments":{"host":"1.2.3.4","port":2222}}
+{"query":"ssh to 1.2.3.4 please","expected_action":"remote.ssh_connect","expected_family":"remote.ssh","language":"en","arguments":{"host":"1.2.3.4"}}
+{"query":"connect to db01.internal over ssh","expected_action":"remote.ssh_connect","expected_family":"remote.ssh","language":"en","arguments":{"host":"db01.internal"}}
+{"query":"подключись по ssh к 1.2.3.4","expected_action":"remote.ssh_connect","expected_family":"remote.ssh","language":"ru","arguments":{"host":"1.2.3.4"}}
+{"query":"show top cpu processes","expected_action":"proc.top","expected_family":"process.inspect","language":"en","arguments":{}}
+{"query":"покажи процессы которые грузят cpu","expected_action":"proc.top","expected_family":"process.inspect","language":"ru","arguments":{}}
+{"query":"inspect pid 1234","expected_action":"proc.inspect_pid","expected_family":"process.inspect","language":"en","arguments":{"pid":1234}}
+{"query":"покажи процесс pid 4242","expected_action":"proc.inspect_pid","expected_family":"process.inspect","language":"ru","arguments":{"pid":4242}}
+{"query":"stop pid 1234","expected_action":"proc.stop","expected_family":"process.control","language":"en","arguments":{"pid":1234}}
+{"query":"останови pid 4242","expected_action":"proc.stop","expected_family":"process.control","language":"ru","arguments":{"pid":4242}}
+{"query":"find rust files","expected_action":"fs.find_files","expected_family":"files.find","language":"en","arguments":{}}
+{"query":"найди rust файлы","expected_action":"fs.find_files","expected_family":"files.find","language":"ru","arguments":{}}
+{"query":"search TODO in source files","expected_action":"fs.search_text","expected_family":"text.search","language":"en","arguments":{}}
+{"query":"найди TODO в исходниках","expected_action":"fs.search_text","expected_family":"text.search","language":"ru","arguments":{}}
+{"query":"show free disk space","expected_action":"fs.free_space","expected_family":"filesystem.inspect","language":"en","arguments":{}}
+{"query":"покажи свободное место на диске","expected_action":"fs.free_space","expected_family":"filesystem.inspect","language":"ru","arguments":{}}
+{"query":"show last lines of app.log","expected_action":"fs.tail","expected_family":"filesystem.inspect","language":"en","arguments":{"path":"app.log"}}
+{"query":"последние строки app.log","expected_action":"fs.tail","expected_family":"filesystem.inspect","language":"ru","arguments":{"path":"app.log"}}
+{"query":"show git status","expected_action":"git.status","expected_family":"git","language":"en","arguments":{}}
+{"query":"покажи git diff","expected_action":"git.diff","expected_family":"git","language":"ru","arguments":{}}
+{"query":"show current git branch","expected_action":"git.branch","expected_family":"git","language":"en","arguments":{}}
+{"query":"list running docker containers","expected_action":"docker.ps","expected_family":"docker","language":"en","arguments":{}}
+{"query":"покажи docker логи api","expected_action":"docker.logs","expected_family":"docker","language":"ru","arguments":{"container":"api"}}
+{"query":"inspect docker container api","expected_action":"docker.inspect","expected_family":"docker","language":"en","arguments":{"container":"api"}}
+{"query":"convert demo.mov to mp4","expected_action":"media.video_mp4","expected_family":"media","language":"en","arguments":{"input":"demo.mov"}}
+{"query":"извлеки аудио из demo.mp4","expected_action":"media.extract_audio","expected_family":"media","language":"ru","arguments":{"input":"demo.mp4"}}
+{"query":"resize logo.png to 512x512","expected_action":"image.resize","expected_family":"image","language":"en","arguments":{"input":"logo.png","dimensions":"512x512"}}
+{"query":"what is systemd","expected_action":null,"expected_family":"other","language":"en","arguments":{}}
+{"query":"почему docker тормозит","expected_action":null,"expected_family":"other","language":"ru","arguments":{}}
+{"query":"help with networking","expected_action":null,"expected_family":"other","language":"en","arguments":{}}
+{"query":"why is docker slow","expected_action":null,"expected_family":"other","language":"en","arguments":{}}

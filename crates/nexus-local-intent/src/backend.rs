@@ -8,6 +8,7 @@ pub trait IntentBackend {
         &mut self,
         query: &str,
         candidates: &[&CommandRecipe],
+        tool_rag_top_k: usize,
     ) -> Result<BackendResult, String>;
 }
 
@@ -77,23 +78,23 @@ impl IntentBackend for CactusBackend {
         &mut self,
         query: &str,
         candidates: &[&CommandRecipe],
+        tool_rag_top_k: usize,
     ) -> Result<BackendResult, String> {
         let messages = serde_json::to_string(&[json!({"role":"user", "content":query})])
             .map_err(|error| error.to_string())?;
-        let tools = serde_json::to_string(
-            &candidates
-                .iter()
-                .map(|recipe| recipe.tool_schema())
-                .collect::<Vec<_>>(),
-        )
-        .map_err(|error| error.to_string())?;
+        let mut tool_schemas = candidates
+            .iter()
+            .map(|recipe| recipe.tool_schema())
+            .collect::<Vec<_>>();
+        tool_schemas.push(no_match_tool_schema());
+        let tools = serde_json::to_string(&tool_schemas).map_err(|error| error.to_string())?;
         let options = json!({
             "max_tokens": 96,
             "temperature": 0.0,
             "top_p": 0.0,
             "top_k": 0,
             "force_tools": true,
-            "tool_rag_top_k": 0,
+            "tool_rag_top_k": tool_rag_top_k.min(4),
             "confidence_threshold": 0.0,
             "auto_handoff": false
         });
@@ -103,6 +104,7 @@ impl IntentBackend for CactusBackend {
             target: "nexus::intent_tip",
             query_bytes = query.len(),
             candidate_tools = candidates.len(),
+            tool_rag_top_k = tool_rag_top_k.min(4),
             "starting local Cactus/Needle command-tip inference"
         );
         let response = {
@@ -129,6 +131,27 @@ impl IntentBackend for CactusBackend {
     }
 }
 
+fn no_match_tool_schema() -> serde_json::Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "nexus_no_match",
+            "description": "Use when none of the available actions correctly matches the user's requested operation or when a required target value is missing.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "reason": {
+                        "type": "string",
+                        "enum": ["unsupported", "ambiguous", "missing_argument", "not_an_action"]
+                    }
+                },
+                "required": ["reason"],
+                "additionalProperties": false
+            }
+        }
+    })
+}
+
 #[cfg(test)]
 pub struct MockBackend {
     pub tool: String,
@@ -142,6 +165,7 @@ impl IntentBackend for MockBackend {
         &mut self,
         _query: &str,
         _candidates: &[&CommandRecipe],
+        _tool_rag_top_k: usize,
     ) -> Result<BackendResult, String> {
         Ok(BackendResult {
             response: CompletionResponse {

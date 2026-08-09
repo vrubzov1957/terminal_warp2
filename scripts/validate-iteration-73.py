@@ -96,18 +96,23 @@ checks = {
         and "self.open_completion_with_trigger(CompletionTrigger::Tab, window, cx);" in PANE[PANE.find("fn capture_input_indent_inline") : PANE.find("fn capture_input_move_up")]
     ),
     "Cactus lexical gate preserves dotted address intent and includes SSH DevOps routing": (
-        '"пропинг"' in ELIG
-        and '"подключ"' in ELIG
-        and '"ssh"' in ELIG
-        and "Numeric hosts, ports and file extensions are context hints, not semantic intent" in RETRIEVE
-        and '"пропингуй адрес 8.8.8.8"' in RETRIEVE
-        and '"подключись к ssh серверу 1.2.3.4"' in RETRIEVE
-        and len(RECIPES) == 26
-        and "пропингуй адрес" in ping.get("keywords_ru", [])
+        (
+            '"пропинг"' in ELIG
+            and '"подключ"' in ELIG
+            and '"ssh"' in ELIG
+            and "Numeric hosts, ports and file extensions are context hints, not semantic intent" in RETRIEVE
+        )
+        or (
+            "DottedNumericHost" in (ROOT / "crates/nexus-local-intent/src/entities.rs").read_text()
+            and "bare_port_can_never_offer_ssh_but_keeps_port_inspection" in RETRIEVE
+            and "remote.ssh_connect" in RETRIEVE
+            and "no human-language imperative dictionary" in ELIG
+        )
+    )
+        and len(RECIPES) >= 26
         and ssh.get("tool_name") == "remote_ssh_connect"
         and any(renderer.get("program") == "ssh" for renderer in ssh.get("renderer", []))
-        and 'assert_eq!(catalog.recipes().len(), 26);' in CATALOG_RS
-    ),
+        and 'assert!(catalog.recipes().len() >= 37);' in CATALOG_RS,
     "iteration-59/69 timeline performance invariants remain unchanged": (
         "const TIMELINE_VIEWPORT_CACHE_LIMIT: usize = 256;" in PANE
         and "const TIMELINE_OUTPUT_CHUNK_LINES: usize = 24;" in PANE

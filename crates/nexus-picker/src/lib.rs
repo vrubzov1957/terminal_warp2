@@ -210,12 +210,14 @@ pub fn fuzzy_match(query: &str, candidate: &str) -> Option<(i64, SmallVec<[u32; 
     if query.is_empty() {
         return Some((0, SmallVec::new()));
     }
+    let query_len = u32::try_from(query.chars().count()).ok()?;
     if candidate_normalized == query {
-        return Some((20_000, (0..query.chars().count() as u32).collect()));
+        return Some((20_000, (0..query_len).collect()));
     }
     if candidate_normalized.starts_with(&query) {
-        let positions = (0..query.chars().count() as u32).collect();
-        return Some((15_000 - candidate_normalized.len() as i64, positions));
+        let positions = (0..query_len).collect();
+        let candidate_len = i64::try_from(candidate_normalized.len()).unwrap_or(i64::MAX);
+        return Some((15_000_i64.saturating_sub(candidate_len), positions));
     }
 
     let query_chars = query.chars().collect::<Vec<_>>();
@@ -231,7 +233,7 @@ pub fn fuzzy_match(query: &str, candidate: &str) -> Option<(i64, SmallVec<[u32; 
         if *ch != query_chars[query_index] {
             continue;
         }
-        positions.push(candidate_index as u32);
+        positions.push(u32::try_from(candidate_index).ok()?);
         score += 100;
         if candidate_index == 0
             || candidate_chars
@@ -249,7 +251,8 @@ pub fn fuzzy_match(query: &str, candidate: &str) -> Option<(i64, SmallVec<[u32; 
     if query_index != query_chars.len() {
         return None;
     }
-    score -= candidate_chars.len() as i64;
+    let candidate_len = i64::try_from(candidate_chars.len()).unwrap_or(i64::MAX);
+    score = score.saturating_sub(candidate_len);
     Some((score, positions))
 }
 

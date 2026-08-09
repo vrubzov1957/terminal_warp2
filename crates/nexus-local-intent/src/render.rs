@@ -21,8 +21,22 @@ pub fn render_command(
                 .program
                 .as_deref()
                 .ok_or_else(|| "argv renderer is missing program".to_owned())?;
-            let mut parts = Vec::with_capacity(renderer.args.len() + 1);
+            let optional_capacity = renderer
+                .optional_args
+                .iter()
+                .map(|group| group.args.len())
+                .sum::<usize>();
+            let mut parts = Vec::with_capacity(renderer.args.len() + optional_capacity + 1);
             parts.push(quote_for_shell(program, shell));
+            for group in &renderer.optional_args {
+                if !arguments.contains_key(&group.parameter) {
+                    continue;
+                }
+                for argument in &group.args {
+                    let raw = substitute_raw(argument, arguments)?;
+                    parts.push(quote_for_shell(&raw, shell));
+                }
+            }
             for argument in &renderer.args {
                 let raw = substitute_raw(argument, arguments)?;
                 parts.push(quote_for_shell(&raw, shell));
@@ -116,6 +130,18 @@ fn safe_unquoted(value: &str) -> bool {
 mod tests {
     use super::*;
     use crate::{CommandRecipeCatalog, validate::validate_arguments};
+
+    #[test]
+    fn ssh_renderer_inserts_optional_port_before_host() {
+        let catalog = CommandRecipeCatalog::built_in().expect("catalog");
+        let recipe = catalog.by_tool_name("remote_ssh_connect").expect("recipe");
+        let arguments =
+            validate_arguments(recipe, &serde_json::json!({"host":"1.2.3.4","port":2222}))
+                .expect("arguments");
+        let command = render_command(recipe, TargetPlatform::MacOs, ShellFamily::Zsh, &arguments)
+            .expect("render");
+        assert_eq!(command, "ssh -p 2222 1.2.3.4");
+    }
 
     #[test]
     fn argv_renderer_quotes_spaces_in_paths() {

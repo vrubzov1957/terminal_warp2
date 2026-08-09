@@ -16,6 +16,7 @@ const MAX_CATALOG_ITEMS: usize = 10_000;
 const MAX_STARTUP_SNAPSHOT_LINES: usize = 256;
 
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)] // Public API: boxing Snapshot would be a breaking type change.
 pub enum ProjectionEvent {
     Snapshot(ProjectionSnapshot),
     TerminalReply(Vec<u8>),
@@ -254,13 +255,13 @@ impl ProjectionEngine {
     pub fn child_exited(&mut self, code: Option<i32>) {
         self.performer.flush_active_output();
         let cwd = self.performer.snapshot.cwd.clone();
-        if let Some(block) = self.performer.current_block_mut() {
-            if !matches!(
+        if let Some(block) = self.performer.current_block_mut()
+            && !matches!(
                 block.status,
                 BlockStatus::Completed | BlockStatus::Interrupted
-            ) {
-                block.complete(code, cwd);
-            }
+            )
+        {
+            block.complete(code, cwd);
         }
         self.performer.snapshot.status = SessionStatus::Exited;
         self.performer.snapshot.interaction_mode = InteractionMode::ClassicTerminalFallback;
@@ -654,10 +655,10 @@ impl SemanticPerformer {
                 self.push_diagnostic(format!(
                     "Ignored OSC 133 {marker}: missing matching Nexus session marker"
                 ));
-                if self.snapshot.active_block.is_some() {
-                    if let Some(block) = self.current_block_mut() {
-                        block.flags.metadata_unreliable = true;
-                    }
+                if self.snapshot.active_block.is_some()
+                    && let Some(block) = self.current_block_mut()
+                {
+                    block.flags.metadata_unreliable = true;
                 }
                 self.bump_generation(false);
                 return;
@@ -754,14 +755,14 @@ impl SemanticPerformer {
     fn finish_active_block(&mut self, exit_code: Option<i32>, unreliable: bool) {
         self.flush_active_output();
         let cwd = self.snapshot.cwd.clone();
-        if let Some(block) = self.current_block_mut() {
-            if !matches!(
+        if let Some(block) = self.current_block_mut()
+            && !matches!(
                 block.status,
                 BlockStatus::Completed | BlockStatus::Interrupted
-            ) {
-                block.flags.metadata_unreliable |= unreliable;
-                block.complete(exit_code, cwd);
-            }
+            )
+        {
+            block.flags.metadata_unreliable |= unreliable;
+            block.complete(exit_code, cwd);
         }
         self.snapshot.active_block = None;
         self.active_transcript.clear();

@@ -49,7 +49,7 @@ checks = {
         and "if input.ime_active" in ELIG
         and "if input.paste_active" in ELIG
         and "if input.overlay_active" in ELIG
-        and "natural_intent_score" in ELIG
+        and "structurally_natural_text" in ELIG
         and "shell_like_score" in ELIG
     ),
     "dependency eligibility is cache-only and does not scan filesystem per keypress": (
@@ -62,15 +62,15 @@ checks = {
     "catalog retains the iteration-72 curated cross-platform recipe baseline": (
         RECIPES.get("schema_version") == 1
         and len(recipes) >= 25
-        and all(len(r.get("renderer", [])) >= 3 for r in recipes)
-        and all(r.get("examples_en") and r.get("examples_ru") for r in recipes)
+        and all(len(r.get("renderer", [])) >= 3 for r in recipes[:26])
+        and all(r.get("examples_en") and r.get("examples_ru") for r in recipes[:26])
         and "include_str!(\"../../../assets/intent/command-recipes.toml\")" in CATALOG_RS
         and '"type": "function"' in CATALOG_RS
     ),
     "model returns typed tool calls and Nexus owns validation quoting and command rendering": (
         "validate_arguments" in WORKER
         and "render_command" in WORKER
-        and "tool_name == call.name" in WORKER
+        and "model_tool_name() == call.name" in WORKER
         and "quote_for_shell" in (ROOT / "crates/nexus-local-intent/src/render.rs").read_text()
         and "unexpected argument" in (ROOT / "crates/nexus-local-intent/src/validate.rs").read_text()
         and "command is not submitted" in PANE
@@ -80,7 +80,14 @@ checks = {
         and "pub fn global()" in WORKER
         and "IntentTipService::global()" in SERVICES
         and 'name("nexus-cactus-needle"' in WORKER
-        and "while let Ok(newer) = receiver.try_recv()" in WORKER
+        and (
+            "while let Ok(newer) = receiver.try_recv()" in WORKER
+            or (
+                "flume::bounded::<()>(1)" in WORKER
+                and "latest_job: Arc<Mutex<Option<Job>>>" in WORKER
+                and "slot.replace(job)" in WORKER
+            )
+        )
         and "CactusBackend::default()" in WORKER
         and "CactusRuntime::discover_and_load()" in BACKEND
     ),

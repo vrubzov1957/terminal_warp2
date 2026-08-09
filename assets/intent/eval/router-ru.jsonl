@@ -1,0 +1,45 @@
+{"text": "распакуй archive.zip", "family": "archive", "language": "ru"}
+{"text": "отформатируй json input.json", "family": "data", "language": "ru"}
+{"text": "останови docker контейнер api", "family": "docker", "language": "ru"}
+{"text": "найди app.log в этой папке", "family": "files.find", "language": "ru"}
+{"text": "найди archive.zip в этой папке", "family": "files.find", "language": "ru"}
+{"text": "найди config.toml в этой папке", "family": "files.find", "language": "ru"}
+{"text": "найди input.json в этой папке", "family": "files.find", "language": "ru"}
+{"text": "какие папки самые большие", "family": "filesystem.inspect", "language": "ru"}
+{"text": "последние git коммиты", "family": "git", "language": "ru"}
+{"text": "уменьши logo.png до 512x512", "family": "image", "language": "ru"}
+{"text": "последние ошибки сервиса", "family": "logs", "language": "ru"}
+{"text": "извлеки аудио из demo.mp4", "family": "media", "language": "ru"}
+{"text": "проверь доступность 1.2.3.4", "family": "network.connectivity", "language": "ru"}
+{"text": "проверь доступность 8.8.8.8", "family": "network.connectivity", "language": "ru"}
+{"text": "проверь доступность db01.internal", "family": "network.connectivity", "language": "ru"}
+{"text": "проверь доступность example.com", "family": "network.connectivity", "language": "ru"}
+{"text": "проверь доступность server-2", "family": "network.connectivity", "language": "ru"}
+{"text": "останови процесс на порту 3000", "family": "network.control", "language": "ru"}
+{"text": "останови процесс на порту 5432", "family": "network.control", "language": "ru"}
+{"text": "останови процесс на порту 8000", "family": "network.control", "language": "ru"}
+{"text": "останови процесс на порту 8080", "family": "network.control", "language": "ru"}
+{"text": "останови процесс на порту 8443", "family": "network.control", "language": "ru"}
+{"text": "останови процесс на порту 9000", "family": "network.control", "language": "ru"}
+{"text": "что слушает 3000", "family": "network.inspect", "language": "ru"}
+{"text": "что слушает 5432", "family": "network.inspect", "language": "ru"}
+{"text": "что слушает 8000", "family": "network.inspect", "language": "ru"}
+{"text": "что слушает 8080", "family": "network.inspect", "language": "ru"}
+{"text": "что слушает 8443", "family": "network.inspect", "language": "ru"}
+{"text": "что слушает 9000", "family": "network.inspect", "language": "ru"}
+{"text": "помоги с сетью", "family": "other", "language": "ru"}
+{"text": "останови pid 123", "family": "process.control", "language": "ru"}
+{"text": "останови pid 1234", "family": "process.control", "language": "ru"}
+{"text": "останови pid 4242", "family": "process.control", "language": "ru"}
+{"text": "останови pid 6553", "family": "process.control", "language": "ru"}
+{"text": "покажи процессы по памяти", "family": "process.inspect", "language": "ru"}
+{"text": "создай python venv .venv", "family": "python", "language": "ru"}
+{"text": "зайди по ssh на 1.2.3.4", "family": "remote.ssh", "language": "ru"}
+{"text": "зайди по ssh на 8.8.8.8", "family": "remote.ssh", "language": "ru"}
+{"text": "зайди по ssh на db01.internal", "family": "remote.ssh", "language": "ru"}
+{"text": "зайди по ssh на example.com", "family": "remote.ssh", "language": "ru"}
+{"text": "зайди по ssh на server-2", "family": "remote.ssh", "language": "ru"}
+{"text": "покажи статус сервиса nginx", "family": "service", "language": "ru"}
+{"text": "найди текст error в файлах", "family": "text.search", "language": "ru"}
+{"text": "получи заголовки https://example.com", "family": "web.request", "language": "ru"}
+{"text": "получи заголовки https://example.com/file.zip", "family": "web.request", "language": "ru"}

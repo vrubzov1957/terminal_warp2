@@ -15,6 +15,7 @@ toml.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 unicode-segmentation.workspace = true
+unicode-normalization.workspace = true
 
 [dev-dependencies]
 pretty_assertions.workspace = true

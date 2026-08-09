@@ -124,8 +124,11 @@ checks = {
     "iteration 74 records and validation wiring are present": (
         "python3 scripts/validate-iteration-74.py" in CHECK
         and PROJECT.get("project_id") == "nexus-terminal"
-        and PROJECT.get("iteration") == 74
-        and PROJECT.get("candidate_path", "").endswith("iteration-74-work")
+        and PROJECT.get("iteration", 0) >= 74
+        and (
+            PROJECT.get("iteration") > 74
+            or PROJECT.get("candidate_path", "").endswith("iteration-74-work")
+        )
         and "it73log.md" in PROJECT.get("source", "")
         and REPORT.is_file()
         and "## 0.3.74 — 2026-08-09" in CHANGELOG

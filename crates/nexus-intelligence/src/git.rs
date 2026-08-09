@@ -238,17 +238,17 @@ fn worker_loop(
 ) {
     while let Ok(job) = receiver.recv() {
         let ttl = Duration::from_millis(750);
-        if let Some(cached) = cache.lock().get(&job.request.cwd).cloned() {
-            if cached.stored_at.elapsed() <= ttl {
-                let _ = job.result.send(Ok(GitResponse {
-                    request_id: job.request.request_id,
-                    session_id: job.request.session_id,
-                    generation: job.request.generation,
-                    context: cached.value,
-                    from_cache: true,
-                }));
-                continue;
-            }
+        if let Some(cached) = cache.lock().get(&job.request.cwd).cloned()
+            && cached.stored_at.elapsed() <= ttl
+        {
+            let _ = job.result.send(Ok(GitResponse {
+                request_id: job.request.request_id,
+                session_id: job.request.session_id,
+                generation: job.request.generation,
+                context: cached.value,
+                from_cache: true,
+            }));
+            continue;
         }
         if circuit_open(failures, &job.request.cwd) {
             let mut stale = cache
@@ -420,18 +420,16 @@ fn parse_porcelain_v2(output: &str, include_ahead_behind: bool) -> GitContext {
             }
             continue;
         }
-        if include_ahead_behind {
-            if let Some(value) = line.strip_prefix("# branch.ab ") {
-                for part in value.split_ascii_whitespace() {
-                    if let Some(ahead) = part.strip_prefix('+').and_then(|raw| raw.parse().ok()) {
-                        context.ahead = Some(ahead);
-                    }
-                    if let Some(behind) = part.strip_prefix('-').and_then(|raw| raw.parse().ok()) {
-                        context.behind = Some(behind);
-                    }
+        if include_ahead_behind && let Some(value) = line.strip_prefix("# branch.ab ") {
+            for part in value.split_ascii_whitespace() {
+                if let Some(ahead) = part.strip_prefix('+').and_then(|raw| raw.parse().ok()) {
+                    context.ahead = Some(ahead);
                 }
-                continue;
+                if let Some(behind) = part.strip_prefix('-').and_then(|raw| raw.parse().ok()) {
+                    context.behind = Some(behind);
+                }
             }
+            continue;
         }
         if line.starts_with("? ") {
             context.changed_files = context.changed_files.saturating_add(1);
@@ -527,15 +525,12 @@ where
     let stdout_reader = thread::spawn(move || read_capped(stdout));
     let stderr_reader = thread::spawn(move || read_capped(stderr));
 
-    let status = match child.wait_timeout(timeout).map_err(GitError::Spawn)? {
-        Some(status) => status,
-        None => {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = stdout_reader.join();
-            let _ = stderr_reader.join();
-            return Err(GitError::TimedOut);
-        }
+    let Some(status) = child.wait_timeout(timeout).map_err(GitError::Spawn)? else {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = stdout_reader.join();
+        let _ = stderr_reader.join();
+        return Err(GitError::TimedOut);
     };
     let stdout = stdout_reader
         .join()

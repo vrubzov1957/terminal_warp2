@@ -946,17 +946,14 @@ async fn send_and_stream(
         if remaining.is_zero() {
             return Err(AiError::Request("provider connection timed out".to_owned()));
         }
-        match tokio::time::timeout(
+        if let Ok(result) = tokio::time::timeout(
             remaining.min(Duration::from_millis(250)),
             request_future.as_mut(),
         )
         .await
         {
-            Ok(result) => {
-                break result
-                    .map_err(|error| AiError::Request(sanitize_http_error(&error.to_string())))?;
-            }
-            Err(_) => continue,
+            break result
+                .map_err(|error| AiError::Request(sanitize_http_error(&error.to_string())))?;
         }
     };
     let status = response.status();
@@ -1008,13 +1005,11 @@ async fn collect_body_limited(
         if remaining.is_zero() {
             return Err(AiError::Request("provider response timed out".to_owned()));
         }
-        let frame =
-            match tokio::time::timeout(remaining.min(Duration::from_millis(250)), body.frame())
-                .await
-            {
-                Ok(frame) => frame,
-                Err(_) => continue,
-            };
+        let Ok(frame) =
+            tokio::time::timeout(remaining.min(Duration::from_millis(250)), body.frame()).await
+        else {
+            continue;
+        };
         let Some(frame) = frame else {
             return Ok(output);
         };
@@ -1047,13 +1042,11 @@ async fn stream_sse(
         if remaining.is_zero() {
             return Err(AiError::Request("provider stream timed out".to_owned()));
         }
-        let frame =
-            match tokio::time::timeout(remaining.min(Duration::from_millis(250)), body.frame())
-                .await
-            {
-                Ok(frame) => frame,
-                Err(_) => continue,
-            };
+        let Ok(frame) =
+            tokio::time::timeout(remaining.min(Duration::from_millis(250)), body.frame()).await
+        else {
+            continue;
+        };
         let Some(frame) = frame else {
             break;
         };

@@ -24,3 +24,5 @@ dist/
 /assets/cactus/macos/
 /assets/cactus/linux/
 /assets/cactus/windows/
+
+__pycache__

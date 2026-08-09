@@ -1,0 +1,54 @@
+{"text": "extrais archive.zip", "family": "archive", "language": "multi"}
+{"text": "formatea input.json", "family": "data", "language": "multi"}
+{"text": "zeige docker logs für api", "family": "docker", "language": "multi"}
+{"text": "trouve le fichier app.log", "family": "files.find", "language": "multi"}
+{"text": "trouve le fichier archive.zip", "family": "files.find", "language": "multi"}
+{"text": "trouve le fichier config.toml", "family": "files.find", "language": "multi"}
+{"text": "trouve le fichier input.json", "family": "files.find", "language": "multi"}
+{"text": "zeige ordnergrößen", "family": "filesystem.inspect", "language": "multi"}
+{"text": "montre les derniers commits git", "family": "git", "language": "multi"}
+{"text": "redimensionne logo.png", "family": "image", "language": "multi"}
+{"text": "zeige system logs", "family": "logs", "language": "multi"}
+{"text": "wandle demo.mov in mp4 um", "family": "media", "language": "multi"}
+{"text": "verifique o ping de 1.2.3.4", "family": "network.connectivity", "language": "multi"}
+{"text": "verifique o ping de 8.8.8.8", "family": "network.connectivity", "language": "multi"}
+{"text": "verifique o ping de db01.internal", "family": "network.connectivity", "language": "multi"}
+{"text": "verifique o ping de example.com", "family": "network.connectivity", "language": "multi"}
+{"text": "verifique o ping de server-2", "family": "network.connectivity", "language": "multi"}
+{"text": "ferme le port 3000", "family": "network.control", "language": "multi"}
+{"text": "ferme le port 5432", "family": "network.control", "language": "multi"}
+{"text": "ferme le port 8000", "family": "network.control", "language": "multi"}
+{"text": "ferme le port 8080", "family": "network.control", "language": "multi"}
+{"text": "ferme le port 8443", "family": "network.control", "language": "multi"}
+{"text": "ferme le port 9000", "family": "network.control", "language": "multi"}
+{"text": "quel processus utilise le port 3000", "family": "network.inspect", "language": "multi"}
+{"text": "quel processus utilise le port 5432", "family": "network.inspect", "language": "multi"}
+{"text": "quel processus utilise le port 8000", "family": "network.inspect", "language": "multi"}
+{"text": "quel processus utilise le port 8080", "family": "network.inspect", "language": "multi"}
+{"text": "quel processus utilise le port 8443", "family": "network.inspect", "language": "multi"}
+{"text": "quel processus utilise le port 9000", "family": "network.inspect", "language": "multi"}
+{"text": "explique kubernetes", "family": "other", "language": "multi"}
+{"text": "beende pid 123", "family": "process.control", "language": "multi"}
+{"text": "beende pid 1234", "family": "process.control", "language": "multi"}
+{"text": "beende pid 4242", "family": "process.control", "language": "multi"}
+{"text": "beende pid 6553", "family": "process.control", "language": "multi"}
+{"text": "mostre o processo 123", "family": "process.inspect", "language": "multi"}
+{"text": "mostre o processo 1234", "family": "process.inspect", "language": "multi"}
+{"text": "mostre o processo 4242", "family": "process.inspect", "language": "multi"}
+{"text": "mostre o processo 6553", "family": "process.inspect", "language": "multi"}
+{"text": "erstelle python venv .venv", "family": "python", "language": "multi"}
+{"text": "connecte-toi en ssh à 1.2.3.4", "family": "remote.ssh", "language": "multi"}
+{"text": "connecte-toi en ssh à 8.8.8.8", "family": "remote.ssh", "language": "multi"}
+{"text": "connecte-toi en ssh à db01.internal", "family": "remote.ssh", "language": "multi"}
+{"text": "connecte-toi en ssh à example.com", "family": "remote.ssh", "language": "multi"}
+{"text": "connecte-toi en ssh à server-2", "family": "remote.ssh", "language": "multi"}
+{"text": "redémarre le service nginx", "family": "service", "language": "multi"}
+{"text": "suche nach timeout im code", "family": "text.search", "language": "multi"}
+{"text": "télécharge https://example.com vers app.log", "family": "web.request", "language": "multi"}
+{"text": "télécharge https://example.com vers archive.zip", "family": "web.request", "language": "multi"}
+{"text": "télécharge https://example.com vers config.toml", "family": "web.request", "language": "multi"}
+{"text": "télécharge https://example.com vers input.json", "family": "web.request", "language": "multi"}
+{"text": "télécharge https://example.com/file.zip vers app.log", "family": "web.request", "language": "multi"}
+{"text": "télécharge https://example.com/file.zip vers archive.zip", "family": "web.request", "language": "multi"}
+{"text": "télécharge https://example.com/file.zip vers config.toml", "family": "web.request", "language": "multi"}
+{"text": "télécharge https://example.com/file.zip vers input.json", "family": "web.request", "language": "multi"}

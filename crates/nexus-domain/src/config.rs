@@ -353,6 +353,7 @@ pub struct IntentTipConfig {
     pub slow_deadline_ms: u64,
     pub circuit_breaker_failures: u8,
     pub circuit_breaker_cooldown_secs: u64,
+    pub tool_rag_top_k: usize,
 }
 
 impl Default for IntentTipConfig {
@@ -369,6 +370,7 @@ impl Default for IntentTipConfig {
             slow_deadline_ms: 250,
             circuit_breaker_failures: 3,
             circuit_breaker_cooldown_secs: 60,
+            tool_rag_top_k: 0,
         }
     }
 }
@@ -923,6 +925,7 @@ impl AppConfig {
         intent_tip.circuit_breaker_failures = intent_tip.circuit_breaker_failures.clamp(1, 10);
         intent_tip.circuit_breaker_cooldown_secs =
             intent_tip.circuit_breaker_cooldown_secs.clamp(5, 600);
+        intent_tip.tool_rag_top_k = intent_tip.tool_rag_top_k.min(4);
         self.ergonomics.completion.max_visible_rows =
             self.ergonomics.completion.max_visible_rows.clamp(4, 50);
         self.ergonomics.history.max_entries =

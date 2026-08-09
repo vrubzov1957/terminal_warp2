@@ -4,7 +4,11 @@
 //! extracts typed arguments; Nexus validates those arguments and renders the final command.
 mod backend;
 mod catalog;
+mod compatibility;
+mod confidence;
 mod eligibility;
+mod entities;
+mod family_router;
 mod render;
 mod retrieve;
 mod validate;
@@ -14,6 +18,8 @@ pub use catalog::{CommandRecipeCatalog, RecipeRisk};
 pub use eligibility::{
     EligibilityDecision, EligibilityInput, IntentTipSuppressReason, evaluate_eligibility,
 };
+pub use entities::{ParsedIntentInput, TechnicalEntity, TechnicalEntityKind};
+pub use family_router::{FamilyRouter, FamilyScore};
 pub use worker::{IntentTipError, IntentTipService};
 
 use nexus_domain::ShellFamily;
@@ -71,6 +77,7 @@ pub struct IntentTipRequest {
     pub max_tip_bytes: usize,
     pub circuit_breaker_failures: u8,
     pub circuit_breaker_cooldown_secs: u64,
+    pub tool_rag_top_k: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]

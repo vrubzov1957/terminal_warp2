@@ -384,9 +384,10 @@ impl HistoryService {
         self.inner
             .writer_tx
             .try_send(WriterCommand::SetPaused(paused))
-            .map_err(map_try_send)
+            .map_err(|error| map_try_send(&error))
     }
 
+    #[must_use]
     pub fn record(
         &self,
         draft: HistoryRecordDraft,
@@ -401,7 +402,10 @@ impl HistoryService {
             .transition_cache
             .write()
             .push(history_entry_from_draft(&draft, OffsetDateTime::now_utc()));
-        let command = WriterCommand::Record { draft, reply: tx };
+        let command = WriterCommand::Record {
+            draft: Box::new(draft),
+            reply: tx,
+        };
         if let Err(error) = self.inner.writer_tx.try_send(command) {
             match error {
                 flume::TrySendError::Full(WriterCommand::Record { reply, .. }) => {
@@ -431,9 +435,10 @@ impl HistoryService {
                 block_id,
                 completion,
             })
-            .map_err(map_try_send)
+            .map_err(|error| map_try_send(&error))
     }
 
+    #[must_use]
     pub fn search(
         &self,
         mut request: HistorySearchRequest,
@@ -455,6 +460,7 @@ impl HistoryService {
         rx
     }
 
+    #[must_use]
     pub fn contextual_transitions(
         &self,
         mut request: HistoryTransitionRequest,
@@ -485,7 +491,7 @@ impl HistoryService {
         self.inner
             .writer_tx
             .try_send(WriterCommand::Delete(id))
-            .map_err(map_try_send)
+            .map_err(|error| map_try_send(&error))
     }
 
     pub fn clear_all(&self) -> Result<(), HistoryError> {
@@ -497,7 +503,7 @@ impl HistoryService {
         self.inner
             .writer_tx
             .try_send(WriterCommand::ClearScope(scope))
-            .map_err(map_try_send)
+            .map_err(|error| map_try_send(&error))
     }
 
     #[must_use]
@@ -591,7 +597,7 @@ impl HistoryService {
     }
 }
 
-fn map_try_send<T>(error: flume::TrySendError<T>) -> HistoryError {
+fn map_try_send<T>(error: &flume::TrySendError<T>) -> HistoryError {
     match error {
         flume::TrySendError::Full(_) => HistoryError::QueueFull,
         flume::TrySendError::Disconnected(_) => HistoryError::WorkerUnavailable,
@@ -600,7 +606,7 @@ fn map_try_send<T>(error: flume::TrySendError<T>) -> HistoryError {
 
 enum WriterCommand {
     Record {
-        draft: HistoryRecordDraft,
+        draft: Box<HistoryRecordDraft>,
         reply: Sender<Result<HistoryRecordOutcome, HistoryError>>,
     },
     Complete {
@@ -714,16 +720,18 @@ fn spawn_reader(
                         let result = connection
                             .as_ref()
                             .and_then(|connection| search_sqlite(connection, &request).ok())
-                            .map(|entries| HistorySearchResult {
-                                request_generation: request.request_generation,
-                                entries,
-                                degraded: false,
-                            })
-                            .unwrap_or_else(|| HistorySearchResult {
-                                request_generation: request.request_generation,
-                                entries: cache.read().search_filtered(&request),
-                                degraded: true,
-                            });
+                            .map_or_else(
+                                || HistorySearchResult {
+                                    request_generation: request.request_generation,
+                                    entries: cache.read().search_filtered(&request),
+                                    degraded: true,
+                                },
+                                |entries| HistorySearchResult {
+                                    request_generation: request.request_generation,
+                                    entries,
+                                    degraded: false,
+                                },
+                            );
                         let _ = reply.send(Ok(result));
                     }
                     ReadCommand::Transitions { request, reply } => {
@@ -976,44 +984,44 @@ fn record_entry(
 ) -> Result<HistoryRecordOutcome, HistoryError> {
     let now = OffsetDateTime::now_utc();
     let normalized = normalize_command(&draft.command);
-    if config.deduplicate {
-        if let Some(existing) = cache.write().deduplicate(&normalized, draft, now) {
-            if let Some(connection) = connection {
-                let transaction = connection.transaction()?;
-                transaction.execute(
-                    "UPDATE history_entry
-                     SET repeated_count = repeated_count + 1, last_seen_at_ms = ?1,
-                         session_id = ?2, tab_lineage_id = ?3, block_id = ?4, started_at_ms = ?5,
-                         source = ?6, git_root = ?7, git_branch = ?8,
-                         project_workspace_id = ?9, session_template_id = ?10,
-                         workspace_generation = ?11, remote_context = ?12,
-                         duration_ms = NULL, exit_code = NULL, signal = NULL
-                     WHERE entry_uuid = ?13",
-                    params![
-                        to_millis(now),
-                        draft.session_id.to_string(),
-                        draft.tab_lineage_id.to_string(),
-                        draft.block_id.to_string(),
-                        to_millis(draft.started_at),
-                        source_name(draft.source),
-                        draft
-                            .git_root
-                            .as_ref()
-                            .map(|value| value.to_string_lossy().into_owned()),
-                        draft.git_branch,
-                        draft.project_workspace_id,
-                        draft.session_template_id,
-                        draft
-                            .workspace_generation
-                            .and_then(|value| i64::try_from(value).ok()),
-                        i64::from(draft.remote_context),
-                        existing.to_string(),
-                    ],
-                )?;
-                transaction.commit()?;
-            }
-            return Ok(HistoryRecordOutcome::Deduplicated(existing));
+    if config.deduplicate
+        && let Some(existing) = cache.write().deduplicate(&normalized, draft, now)
+    {
+        if let Some(connection) = connection {
+            let transaction = connection.transaction()?;
+            transaction.execute(
+                "UPDATE history_entry
+                 SET repeated_count = repeated_count + 1, last_seen_at_ms = ?1,
+                     session_id = ?2, tab_lineage_id = ?3, block_id = ?4, started_at_ms = ?5,
+                     source = ?6, git_root = ?7, git_branch = ?8,
+                     project_workspace_id = ?9, session_template_id = ?10,
+                     workspace_generation = ?11, remote_context = ?12,
+                     duration_ms = NULL, exit_code = NULL, signal = NULL
+                 WHERE entry_uuid = ?13",
+                params![
+                    to_millis(now),
+                    draft.session_id.to_string(),
+                    draft.tab_lineage_id.to_string(),
+                    draft.block_id.to_string(),
+                    to_millis(draft.started_at),
+                    source_name(draft.source),
+                    draft
+                        .git_root
+                        .as_ref()
+                        .map(|value| value.to_string_lossy().into_owned()),
+                    draft.git_branch,
+                    draft.project_workspace_id,
+                    draft.session_template_id,
+                    draft
+                        .workspace_generation
+                        .and_then(|value| i64::try_from(value).ok()),
+                    i64::from(draft.remote_context),
+                    existing.to_string(),
+                ],
+            )?;
+            transaction.commit()?;
         }
+        return Ok(HistoryRecordOutcome::Deduplicated(existing));
     }
 
     let entry = history_entry_from_draft_with_normalized(draft, now, normalized);
@@ -1982,7 +1990,14 @@ fn estimate_entry_bytes(entry: &HistoryEntry) -> usize {
 }
 
 fn to_millis(value: OffsetDateTime) -> i64 {
-    value.unix_timestamp_nanos().div_euclid(1_000_000) as i64
+    let millis = value.unix_timestamp_nanos().div_euclid(1_000_000);
+    i64::try_from(millis).unwrap_or_else(|_| {
+        if millis.is_negative() {
+            i64::MIN
+        } else {
+            i64::MAX
+        }
+    })
 }
 
 fn from_millis(value: i64) -> OffsetDateTime {

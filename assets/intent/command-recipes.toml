@@ -4,9 +4,13 @@ schema_version = 1
 id = "net.list_tcp"
 tool_name = "net_list_tcp"
 title = "List TCP listeners"
-description = "List local TCP listening sockets and owning processes."
+description = "List local TCP listening sockets and owning processes. Read-only; does not stop processes or open remote connections."
 category = "network"
 risk = "read_only"
+family = "network.inspect"
+semantic_tool_name = "net_list_tcp_listeners"
+required_anchors = []
+confusable_with = ["net.find_port", "net.close_port"]
 keywords_en = ["list ports", "tcp listeners", "listening ports"]
 keywords_ru = ["покажи порты", "слушающие порты", "список портов"]
 examples_en = ["list listening tcp ports"]
@@ -39,9 +43,13 @@ requires = []
 id = "net.find_port"
 tool_name = "net_find_port"
 title = "Find process on TCP port"
-description = "Show the process that owns a local TCP listening port."
+description = "Identify the local process that is listening on a TCP port. Read-only; does not stop the process and does not open a remote connection."
 category = "network"
 risk = "read_only"
+family = "network.inspect"
+semantic_tool_name = "net_inspect_listener_on_port"
+required_anchors = ["integer"]
+confusable_with = ["net.list_tcp", "net.close_port", "remote.ssh_connect", "proc.stop"]
 keywords_en = ["find port", "who uses port", "process on port"]
 keywords_ru = ["кто слушает порт", "процесс на порту", "найди порт"]
 examples_en = ["show process listening on port 8080"]
@@ -77,9 +85,13 @@ requires = []
 id = "net.close_port"
 tool_name = "net_close_port"
 title = "Close TCP port"
-description = "Stop the local process that is listening on a TCP port."
+description = "Stop the local process that is listening on a TCP port. Process-control side effect; do not use for read-only inspection."
 category = "network"
 risk = "process_control"
+family = "network.control"
+semantic_tool_name = "net_stop_listener_on_port"
+required_anchors = ["integer"]
+confusable_with = ["net.find_port", "proc.stop"]
 keywords_en = ["close port", "free port", "kill port", "stop listener"]
 keywords_ru = ["закрой порт", "освободи порт", "убей порт", "останови порт"]
 examples_en = ["close port 8080"]
@@ -119,6 +131,10 @@ title = "Fetch HTTP headers"
 description = "Fetch response headers for an HTTP or HTTPS URL."
 category = "web"
 risk = "network_request"
+family = "web.request"
+semantic_tool_name = "web_fetch_http_headers"
+required_anchors = ["url"]
+confusable_with = ["web.download"]
 keywords_en = ["http headers", "show headers", "head request"]
 keywords_ru = ["заголовки сайта", "покажи headers", "http заголовки"]
 examples_en = ["show http headers for https://example.com"]
@@ -159,6 +175,10 @@ title = "Download URL"
 description = "Download an HTTP or HTTPS URL to a local file."
 category = "web"
 risk = "local_write"
+family = "web.request"
+semantic_tool_name = "web_download_url"
+required_anchors = ["url"]
+confusable_with = ["web.headers"]
 keywords_en = ["download file", "download url", "save url"]
 keywords_ru = ["скачай файл", "скачай ссылку", "сохрани url"]
 examples_en = ["download https://example.com/file.zip to file.zip"]
@@ -201,9 +221,13 @@ requires = []
 id = "net.dns"
 tool_name = "net_dns"
 title = "DNS lookup"
-description = "Resolve DNS records for a hostname."
+description = "Resolve DNS records for a host. Read-only network inspection; does not ping or open an SSH session."
 category = "network"
 risk = "read_only"
+family = "network.connectivity"
+semantic_tool_name = "net_resolve_dns"
+required_anchors = ["host_like"]
+confusable_with = ["net.ping", "remote.ssh_connect"]
 keywords_en = ["dns lookup", "resolve host", "lookup domain"]
 keywords_ru = ["dns запрос", "разреши домен", "найди dns"]
 examples_en = ["lookup dns for example.com"]
@@ -241,9 +265,13 @@ requires = []
 id = "net.ping"
 tool_name = "net_ping"
 title = "Ping host"
-description = "Send four ICMP echo requests to a host."
+description = "Send ICMP echo requests to a host to test reachability. Network request; does not open an SSH session."
 category = "network"
 risk = "network_request"
+family = "network.connectivity"
+semantic_tool_name = "net_ping_host"
+required_anchors = ["host_like"]
+confusable_with = ["net.dns", "remote.ssh_connect"]
 keywords_en = ["ping host", "ping server", "ping address"]
 keywords_ru = ["пингани хост", "проверь пинг", "пропингуй", "пропингуй адрес", "пропингуй хост", "ping сервер"]
 examples_en = ["ping example.com four times", "ping address 8.8.8.8"]
@@ -281,9 +309,13 @@ requires = []
 id = "remote.ssh_connect"
 tool_name = "remote_ssh_connect"
 title = "Connect over SSH"
-description = "Open an interactive connection to a host using the local system OpenSSH client."
+description = "Prepare an SSH command that connects to a remote host, optionally on an explicit SSH port. Requires a host/IP target; a bare local port number is not a host."
 category = "remote"
 risk = "network_request"
+family = "remote.ssh"
+semantic_tool_name = "remote_open_ssh_session"
+required_anchors = ["host_like"]
+confusable_with = ["net.ping", "net.dns", "net.find_port"]
 keywords_en = ["connect ssh", "connect over ssh", "ssh server", "connect to server"]
 keywords_ru = ["подключись по ssh", "подключись к ssh", "ssh сервер", "зайди по ssh", "подключись к серверу"]
 examples_en = ["connect to ssh server 1.2.3.4"]
@@ -294,6 +326,11 @@ type = "hostname"
 required = true
 description = "SSH hostname or IP address only; omit words such as server or сервер"
 
+[recipe.parameters.port]
+type = "port"
+required = false
+description = "Optional SSH server port"
+
 [[recipe.renderer]]
 platform = "macos"
 shells = ["zsh", "bash", "fish"]
@@ -301,6 +338,10 @@ kind = "argv"
 program = "ssh"
 args = ["{{host}}"]
 requires = ["ssh"]
+
+[[recipe.renderer.optional_args]]
+parameter = "port"
+args = ["-p", "{{port}}"]
 
 [[recipe.renderer]]
 platform = "linux"
@@ -310,6 +351,10 @@ program = "ssh"
 args = ["{{host}}"]
 requires = ["ssh"]
 
+[[recipe.renderer.optional_args]]
+parameter = "port"
+args = ["-p", "{{port}}"]
+
 [[recipe.renderer]]
 platform = "windows"
 shells = ["powershell"]
@@ -318,13 +363,21 @@ program = "ssh"
 args = ["{{host}}"]
 requires = ["ssh"]
 
+[[recipe.renderer.optional_args]]
+parameter = "port"
+args = ["-p", "{{port}}"]
+
 [[recipe]]
 id = "proc.top"
 tool_name = "proc_top"
 title = "Top CPU processes"
-description = "Show the top local processes by CPU usage."
+description = "Show local processes using the most CPU. Read-only; does not stop processes."
 category = "process"
 risk = "read_only"
+family = "process.inspect"
+semantic_tool_name = "proc_show_top_cpu"
+required_anchors = []
+confusable_with = ["proc.stop"]
 keywords_en = ["top cpu", "cpu processes", "highest cpu"]
 keywords_ru = ["процессы cpu", "кто грузит cpu", "топ процессов"]
 examples_en = ["show top cpu processes"]
@@ -355,9 +408,13 @@ requires = []
 id = "proc.stop"
 tool_name = "proc_stop"
 title = "Stop process"
-description = "Stop a local process by PID."
+description = "Stop a local process by PID. Process-control side effect; requires an explicit PID."
 category = "process"
 risk = "process_control"
+family = "process.control"
+semantic_tool_name = "proc_stop_pid"
+required_anchors = ["integer"]
+confusable_with = ["net.close_port", "proc.top"]
 keywords_en = ["kill pid", "stop pid", "terminate process"]
 keywords_ru = ["убей pid", "останови процесс", "заверши процесс"]
 examples_en = ["stop process pid 1234"]
@@ -398,6 +455,10 @@ title = "Find files"
 description = "Find files below the current directory by filename glob."
 category = "filesystem"
 risk = "read_only"
+family = "files.find"
+semantic_tool_name = "fs_find_files"
+required_anchors = []
+confusable_with = ["fs.search_text"]
 keywords_en = ["find files", "find filename", "search files"]
 keywords_ru = ["найди файлы", "найди файл", "поиск файлов"]
 examples_en = ["find all rust files"]
@@ -438,6 +499,10 @@ title = "Search text"
 description = "Search text recursively below the current directory using ripgrep."
 category = "filesystem"
 risk = "read_only"
+family = "text.search"
+semantic_tool_name = "fs_search_text"
+required_anchors = []
+confusable_with = ["fs.find_files"]
 keywords_en = ["search text", "find text", "grep text"]
 keywords_ru = ["найди текст", "поиск текста", "найди строку"]
 examples_en = ["find TODO in rust files"]
@@ -479,6 +544,10 @@ title = "Directory sizes"
 description = "Show sizes of immediate child directories."
 category = "filesystem"
 risk = "read_only"
+family = "filesystem.inspect"
+semantic_tool_name = "fs_show_directory_sizes"
+required_anchors = []
+confusable_with = []
 keywords_en = ["folder sizes", "directory sizes", "disk usage"]
 keywords_ru = ["размер папок", "размер директорий", "место на диске"]
 examples_en = ["show directory sizes"]
@@ -512,6 +581,10 @@ title = "Create ZIP archive"
 description = "Create a ZIP archive from a local file or directory."
 category = "archive"
 risk = "local_write"
+family = "archive"
+semantic_tool_name = "archive_create_zip"
+required_anchors = ["path_like"]
+confusable_with = ["archive.unzip"]
 keywords_en = ["create zip", "zip folder", "compress zip"]
 keywords_ru = ["создай zip", "заархивируй", "сожми в zip"]
 examples_en = ["zip folder into archive.zip"]
@@ -557,6 +630,10 @@ title = "Extract ZIP archive"
 description = "Extract a ZIP archive to a local directory."
 category = "archive"
 risk = "local_write"
+family = "archive"
+semantic_tool_name = "archive_extract_zip"
+required_anchors = ["path_like"]
+confusable_with = ["archive.zip"]
 keywords_en = ["extract zip", "unzip archive"]
 keywords_ru = ["распакуй zip", "извлеки архив"]
 examples_en = ["extract archive.zip to output"]
@@ -602,6 +679,10 @@ title = "Convert video to MP4"
 description = "Convert a local video to H.264 MP4 using ffmpeg."
 category = "media"
 risk = "local_write"
+family = "media"
+semantic_tool_name = "media_transcode_video_mp4"
+required_anchors = ["path_like"]
+confusable_with = ["media.extract_audio"]
 keywords_en = ["convert video", "video to mp4", "mov to mp4"]
 keywords_ru = ["сконвертируй видео", "видео в mp4", "mov в mp4"]
 examples_en = ["convert demo.mov to mp4"]
@@ -648,6 +729,10 @@ title = "Extract MP3 audio"
 description = "Extract audio from a local video as MP3 using ffmpeg."
 category = "media"
 risk = "local_write"
+family = "media"
+semantic_tool_name = "media_extract_audio_mp3"
+required_anchors = ["path_like"]
+confusable_with = ["media.video_mp4"]
 keywords_en = ["extract audio", "video to mp3", "audio from video"]
 keywords_ru = ["извлеки аудио", "видео в mp3", "достань звук"]
 examples_en = ["extract mp3 audio from demo.mp4"]
@@ -694,6 +779,10 @@ title = "Convert image format"
 description = "Convert a local image to another image file using ImageMagick."
 category = "media"
 risk = "local_write"
+family = "image"
+semantic_tool_name = "image_convert_format"
+required_anchors = ["path_like"]
+confusable_with = ["image.resize"]
 keywords_en = ["convert image", "image format", "webp to png", "jpg to png"]
 keywords_ru = ["сконвертируй картинку", "конвертируй изображение", "webp в png"]
 examples_en = ["convert image.webp to image.png"]
@@ -740,6 +829,10 @@ title = "Resize image"
 description = "Resize a local image to bounded dimensions using ImageMagick."
 category = "media"
 risk = "local_write"
+family = "image"
+semantic_tool_name = "image_resize"
+required_anchors = ["path_like", "dimensions"]
+confusable_with = ["image.convert"]
 keywords_en = ["resize image", "scale image", "make image 512"]
 keywords_ru = ["измени размер картинки", "уменьши изображение", "сделай 512x512"]
 examples_en = ["resize logo.png to 512x512"]
@@ -791,6 +884,10 @@ title = "Git status"
 description = "Show concise Git working tree status."
 category = "git"
 risk = "read_only"
+family = "git"
+semantic_tool_name = "git_show_status"
+required_anchors = []
+confusable_with = ["git.diff", "git.log"]
 keywords_en = ["git status", "repository status"]
 keywords_ru = ["статус git", "состояние git"]
 examples_en = ["show git status"]
@@ -827,6 +924,10 @@ title = "Git diff"
 description = "Show the current unstaged Git diff."
 category = "git"
 risk = "read_only"
+family = "git"
+semantic_tool_name = "git_show_diff"
+required_anchors = []
+confusable_with = ["git.status", "git.log"]
 keywords_en = ["git diff", "show changes"]
 keywords_ru = ["git diff", "покажи изменения"]
 examples_en = ["show git diff"]
@@ -863,6 +964,10 @@ title = "Recent Git log"
 description = "Show the last twenty Git commits."
 category = "git"
 risk = "read_only"
+family = "git"
+semantic_tool_name = "git_show_recent_log"
+required_anchors = []
+confusable_with = ["git.status", "git.diff"]
 keywords_en = ["git log", "recent commits"]
 keywords_ru = ["история git", "последние коммиты"]
 examples_en = ["show recent git commits"]
@@ -896,9 +1001,13 @@ requires = ["git"]
 id = "docker.ps"
 tool_name = "docker_ps"
 title = "Docker containers"
-description = "List running Docker containers."
+description = "List running Docker containers. Read-only; does not show logs or change container state."
 category = "docker"
 risk = "read_only"
+family = "docker"
+semantic_tool_name = "docker_list_running_containers"
+required_anchors = []
+confusable_with = ["docker.logs"]
 keywords_en = ["docker containers", "list containers", "docker ps"]
 keywords_ru = ["контейнеры docker", "список контейнеров"]
 examples_en = ["list running docker containers"]
@@ -932,9 +1041,13 @@ requires = ["docker"]
 id = "docker.logs"
 tool_name = "docker_logs"
 title = "Docker logs"
-description = "Follow recent logs for a Docker container."
+description = "Follow recent logs for one Docker container. Read-only; does not restart or stop the container."
 category = "docker"
 risk = "read_only"
+family = "docker"
+semantic_tool_name = "docker_show_container_logs"
+required_anchors = []
+confusable_with = ["docker.ps"]
 keywords_en = ["docker logs", "container logs", "show logs"]
 keywords_ru = ["логи docker", "логи контейнера", "покажи логи"]
 examples_en = ["show docker logs for api"]
@@ -976,6 +1089,10 @@ title = "Create Python venv"
 description = "Create a Python virtual environment."
 category = "python"
 risk = "local_write"
+family = "python"
+semantic_tool_name = "python_create_virtual_environment"
+required_anchors = ["path_like"]
+confusable_with = []
 keywords_en = ["create venv", "python venv", "virtual environment"]
 keywords_ru = ["создай venv", "виртуальное окружение python"]
 examples_en = ["create python venv .venv"]
@@ -1017,6 +1134,10 @@ title = "Pretty-print JSON"
 description = "Pretty-print a local JSON file."
 category = "data"
 risk = "read_only"
+family = "data"
+semantic_tool_name = "json_pretty_print_file"
+required_anchors = ["path_like"]
+confusable_with = []
 keywords_en = ["pretty json", "format json", "json pretty print"]
 keywords_ru = ["форматируй json", "красивый json", "покажи json"]
 examples_en = ["pretty print input.json"]
@@ -1048,4 +1169,442 @@ platform = "windows"
 shells = ["powershell"]
 kind = "powershell_template"
 template = "Get-Content {{input}} -Raw | ConvertFrom-Json | ConvertTo-Json -Depth 100"
+requires = []
+
+[[recipe]]
+id = "net.interfaces"
+tool_name = "net_interfaces"
+semantic_tool_name = "net_show_interfaces"
+title = "Show network interfaces"
+description = "Show local network interfaces and addresses. Read-only; does not change network configuration."
+category = "network"
+family = "network.inspect"
+risk = "read_only"
+required_anchors = []
+confusable_with = ["net.routes", "net.list_tcp"]
+keywords_en = []
+keywords_ru = []
+examples_en = []
+examples_ru = []
+
+[[recipe.renderer]]
+platform = "macos"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "ifconfig"
+args = []
+requires = ["ifconfig"]
+
+[[recipe.renderer]]
+platform = "linux"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "ip"
+args = ["addr", "show"]
+requires = ["ip"]
+
+[[recipe.renderer]]
+platform = "windows"
+shells = ["powershell"]
+kind = "powershell_template"
+template = "Get-NetIPConfiguration"
+requires = []
+
+[[recipe]]
+id = "net.routes"
+tool_name = "net_routes"
+semantic_tool_name = "net_show_routes"
+title = "Show routing table"
+description = "Show the local network routing table. Read-only; does not change routes."
+category = "network"
+family = "network.inspect"
+risk = "read_only"
+required_anchors = []
+confusable_with = ["net.interfaces"]
+keywords_en = []
+keywords_ru = []
+examples_en = []
+examples_ru = []
+
+[[recipe.renderer]]
+platform = "macos"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "netstat"
+args = ["-rn"]
+requires = ["netstat"]
+
+[[recipe.renderer]]
+platform = "linux"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "ip"
+args = ["route", "show"]
+requires = ["ip"]
+
+[[recipe.renderer]]
+platform = "windows"
+shells = ["powershell"]
+kind = "powershell_template"
+template = "Get-NetRoute | Sort-Object RouteMetric,DestinationPrefix"
+requires = []
+
+[[recipe]]
+id = "proc.top_memory"
+tool_name = "proc_top_memory"
+semantic_tool_name = "proc_show_top_memory"
+title = "Top memory processes"
+description = "Show local processes using the most memory. Read-only; does not stop processes."
+category = "process"
+family = "process.inspect"
+risk = "read_only"
+required_anchors = []
+confusable_with = ["proc.top", "proc.stop"]
+keywords_en = []
+keywords_ru = []
+examples_en = []
+examples_ru = []
+
+[[recipe.renderer]]
+platform = "macos"
+shells = ["zsh", "bash", "fish"]
+kind = "shell_template"
+template = "ps -Ao pid,ppid,%mem,%cpu,command -m | head -n 21"
+requires = ["ps", "head"]
+
+[[recipe.renderer]]
+platform = "linux"
+shells = ["zsh", "bash", "fish"]
+kind = "shell_template"
+template = "ps -eo pid,ppid,%mem,%cpu,cmd --sort=-%mem | head -n 21"
+requires = ["ps", "head"]
+
+[[recipe.renderer]]
+platform = "windows"
+shells = ["powershell"]
+kind = "powershell_template"
+template = "Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 20 Id,ProcessName,CPU,WorkingSet64"
+requires = []
+
+[[recipe]]
+id = "proc.inspect_pid"
+tool_name = "proc_inspect_pid"
+semantic_tool_name = "proc_inspect_pid"
+title = "Inspect process by PID"
+description = "Show details for one local process by PID. Read-only; does not stop the process."
+category = "process"
+family = "process.inspect"
+risk = "read_only"
+required_anchors = ["integer"]
+confusable_with = ["proc.stop", "net.find_port"]
+keywords_en = []
+keywords_ru = []
+examples_en = []
+examples_ru = []
+
+[recipe.parameters.pid]
+type = "pid"
+required = true
+description = "Local process ID"
+
+[[recipe.renderer]]
+platform = "macos"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "ps"
+args = ["-p", "{{pid}}", "-o", "pid,ppid,%cpu,%mem,etime,command"]
+requires = ["ps"]
+
+[[recipe.renderer]]
+platform = "linux"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "ps"
+args = ["-p", "{{pid}}", "-o", "pid,ppid,%cpu,%mem,etime,cmd"]
+requires = ["ps"]
+
+[[recipe.renderer]]
+platform = "windows"
+shells = ["powershell"]
+kind = "powershell_template"
+template = "Get-Process -Id {{pid}} | Select-Object Id,ProcessName,CPU,WorkingSet64,StartTime"
+requires = []
+
+[[recipe]]
+id = "fs.free_space"
+tool_name = "fs_free_space"
+semantic_tool_name = "fs_show_free_space"
+title = "Show free disk space"
+description = "Show free and used filesystem space. Read-only."
+category = "filesystem"
+family = "filesystem.inspect"
+risk = "read_only"
+required_anchors = []
+confusable_with = ["fs.disk_usage"]
+keywords_en = []
+keywords_ru = []
+examples_en = []
+examples_ru = []
+
+[[recipe.renderer]]
+platform = "macos"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "df"
+args = ["-h"]
+requires = ["df"]
+
+[[recipe.renderer]]
+platform = "linux"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "df"
+args = ["-h"]
+requires = ["df"]
+
+[[recipe.renderer]]
+platform = "windows"
+shells = ["powershell"]
+kind = "powershell_template"
+template = "Get-PSDrive -PSProvider FileSystem | Select-Object Name,Used,Free"
+requires = []
+
+[[recipe]]
+id = "fs.tail"
+tool_name = "fs_tail"
+semantic_tool_name = "fs_show_file_tail"
+title = "Show file tail"
+description = "Show the last 200 lines of a local text file. Read-only."
+category = "filesystem"
+family = "filesystem.inspect"
+risk = "read_only"
+required_anchors = ["path_like"]
+confusable_with = ["fs.search_text"]
+keywords_en = []
+keywords_ru = []
+examples_en = []
+examples_ru = []
+
+[recipe.parameters.path]
+type = "path"
+required = true
+description = "Local text file path"
+
+[[recipe.renderer]]
+platform = "macos"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "tail"
+args = ["-n", "200", "--", "{{path}}"]
+requires = ["tail"]
+
+[[recipe.renderer]]
+platform = "linux"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "tail"
+args = ["-n", "200", "--", "{{path}}"]
+requires = ["tail"]
+
+[[recipe.renderer]]
+platform = "windows"
+shells = ["powershell"]
+kind = "powershell_template"
+template = "Get-Content {{path}} -Tail 200"
+requires = []
+
+[[recipe]]
+id = "git.branch"
+tool_name = "git_branch"
+semantic_tool_name = "git_show_current_branch"
+title = "Current Git branch"
+description = "Show the current Git branch name. Read-only."
+category = "git"
+family = "git"
+risk = "read_only"
+required_anchors = []
+confusable_with = ["git.status", "git.log"]
+keywords_en = []
+keywords_ru = []
+examples_en = []
+examples_ru = []
+
+[[recipe.renderer]]
+platform = "macos"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "git"
+args = ["branch", "--show-current"]
+requires = ["git"]
+
+[[recipe.renderer]]
+platform = "linux"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "git"
+args = ["branch", "--show-current"]
+requires = ["git"]
+
+[[recipe.renderer]]
+platform = "windows"
+shells = ["powershell"]
+kind = "argv"
+program = "git"
+args = ["branch", "--show-current"]
+requires = ["git"]
+
+[[recipe]]
+id = "docker.inspect"
+tool_name = "docker_inspect"
+semantic_tool_name = "docker_inspect_container"
+title = "Inspect Docker container"
+description = "Show structured Docker metadata for one container. Read-only; does not change container state."
+category = "docker"
+family = "docker"
+risk = "read_only"
+required_anchors = []
+confusable_with = ["docker.logs"]
+keywords_en = []
+keywords_ru = []
+examples_en = []
+examples_ru = []
+
+[recipe.parameters.container]
+type = "container_name"
+required = true
+description = "Docker container name or ID"
+
+[[recipe.renderer]]
+platform = "macos"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "docker"
+args = ["inspect", "{{container}}"]
+requires = ["docker"]
+
+[[recipe.renderer]]
+platform = "linux"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "docker"
+args = ["inspect", "{{container}}"]
+requires = ["docker"]
+
+[[recipe.renderer]]
+platform = "windows"
+shells = ["powershell"]
+kind = "argv"
+program = "docker"
+args = ["inspect", "{{container}}"]
+requires = ["docker"]
+
+[[recipe]]
+id = "logs.system"
+tool_name = "logs_system"
+semantic_tool_name = "logs_show_recent_system"
+title = "Recent system logs"
+description = "Show a bounded recent slice of local system logs. Read-only."
+category = "logs"
+family = "logs"
+risk = "read_only"
+required_anchors = []
+confusable_with = ["docker.logs"]
+keywords_en = []
+keywords_ru = []
+examples_en = []
+examples_ru = []
+
+[[recipe.renderer]]
+platform = "macos"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "log"
+args = ["show", "--last", "10m", "--style", "compact"]
+requires = ["log"]
+
+[[recipe.renderer]]
+platform = "linux"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "journalctl"
+args = ["-n", "200", "--no-pager"]
+requires = ["journalctl"]
+
+[[recipe.renderer]]
+platform = "windows"
+shells = ["powershell"]
+kind = "powershell_template"
+template = "Get-WinEvent -LogName System -MaxEvents 200"
+requires = []
+
+[[recipe]]
+id = "service.status"
+tool_name = "service_status"
+semantic_tool_name = "service_show_status"
+title = "Service status"
+description = "Show status for one system service. Read-only; does not start, stop, or restart it."
+category = "service"
+family = "service"
+risk = "read_only"
+required_anchors = []
+confusable_with = ["service.logs"]
+keywords_en = []
+keywords_ru = []
+examples_en = []
+examples_ru = []
+
+[recipe.parameters.service]
+type = "string"
+required = true
+description = "System service name"
+
+[[recipe.renderer]]
+platform = "linux"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "systemctl"
+args = ["status", "--no-pager", "{{service}}"]
+requires = ["systemctl"]
+
+[[recipe.renderer]]
+platform = "windows"
+shells = ["powershell"]
+kind = "powershell_template"
+template = "Get-Service -Name {{service}} | Select-Object Name,Status,StartType"
+requires = []
+
+[[recipe]]
+id = "service.logs"
+tool_name = "service_logs"
+semantic_tool_name = "service_show_logs"
+title = "Service logs"
+description = "Show a bounded recent slice of logs for one system service. Read-only."
+category = "service"
+family = "logs"
+risk = "read_only"
+required_anchors = []
+confusable_with = ["service.status", "logs.system"]
+keywords_en = []
+keywords_ru = []
+examples_en = []
+examples_ru = []
+
+[recipe.parameters.service]
+type = "string"
+required = true
+description = "System service name"
+
+[[recipe.renderer]]
+platform = "linux"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "journalctl"
+args = ["-u", "{{service}}", "-n", "200", "--no-pager"]
+requires = ["journalctl"]
+
+[[recipe.renderer]]
+platform = "windows"
+shells = ["powershell"]
+kind = "powershell_template"
+template = "Get-WinEvent -LogName System -MaxEvents 500 | Where-Object ProviderName -eq {{service}} | Select-Object -First 200"
 requires = []

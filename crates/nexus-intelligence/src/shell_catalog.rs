@@ -67,7 +67,6 @@ impl ShellCatalog {
         }
     }
 
-    #[must_use]
     pub fn names_by_kind(&self, kind: ShellSymbolKind) -> impl Iterator<Item = &str> {
         self.symbols
             .iter()

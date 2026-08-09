@@ -1,0 +1,40 @@
+{"text": "zip folder logs", "family": "archive", "language": "en"}
+{"text": "pretty print input.json", "family": "data", "language": "en"}
+{"text": "restart docker container api", "family": "docker", "language": "en"}
+{"text": "find rust files", "family": "files.find", "language": "en"}
+{"text": "show free disk space", "family": "filesystem.inspect", "language": "en"}
+{"text": "show git status", "family": "git", "language": "en"}
+{"text": "convert image.webp to png", "family": "image", "language": "en"}
+{"text": "tail service logs", "family": "logs", "language": "en"}
+{"text": "convert demo.mov to mp4", "family": "media", "language": "en"}
+{"text": "resolve dns for 1.2.3.4", "family": "network.connectivity", "language": "en"}
+{"text": "resolve dns for 8.8.8.8", "family": "network.connectivity", "language": "en"}
+{"text": "resolve dns for db01.internal", "family": "network.connectivity", "language": "en"}
+{"text": "resolve dns for example.com", "family": "network.connectivity", "language": "en"}
+{"text": "resolve dns for server-2", "family": "network.connectivity", "language": "en"}
+{"text": "terminate listener on 3000", "family": "network.control", "language": "en"}
+{"text": "terminate listener on 5432", "family": "network.control", "language": "en"}
+{"text": "terminate listener on 8000", "family": "network.control", "language": "en"}
+{"text": "terminate listener on 8080", "family": "network.control", "language": "en"}
+{"text": "terminate listener on 8443", "family": "network.control", "language": "en"}
+{"text": "terminate listener on 9000", "family": "network.control", "language": "en"}
+{"text": "show routing table", "family": "network.inspect", "language": "en"}
+{"text": "why is docker slow", "family": "other", "language": "en"}
+{"text": "stop pid 123", "family": "process.control", "language": "en"}
+{"text": "stop pid 1234", "family": "process.control", "language": "en"}
+{"text": "stop pid 4242", "family": "process.control", "language": "en"}
+{"text": "stop pid 6553", "family": "process.control", "language": "en"}
+{"text": "what is pid 123", "family": "process.inspect", "language": "en"}
+{"text": "what is pid 1234", "family": "process.inspect", "language": "en"}
+{"text": "what is pid 4242", "family": "process.inspect", "language": "en"}
+{"text": "what is pid 6553", "family": "process.inspect", "language": "en"}
+{"text": "make virtual environment .venv", "family": "python", "language": "en"}
+{"text": "open ssh session to 1.2.3.4", "family": "remote.ssh", "language": "en"}
+{"text": "open ssh session to 8.8.8.8", "family": "remote.ssh", "language": "en"}
+{"text": "open ssh session to db01.internal", "family": "remote.ssh", "language": "en"}
+{"text": "open ssh session to example.com", "family": "remote.ssh", "language": "en"}
+{"text": "open ssh session to server-2", "family": "remote.ssh", "language": "en"}
+{"text": "start service nginx", "family": "service", "language": "en"}
+{"text": "search rust files for unsafe", "family": "text.search", "language": "en"}
+{"text": "show http headers for https://example.com", "family": "web.request", "language": "en"}
+{"text": "show http headers for https://example.com/file.zip", "family": "web.request", "language": "en"}

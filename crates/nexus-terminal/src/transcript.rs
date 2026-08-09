@@ -400,19 +400,21 @@ impl TranscriptBuffer {
                     let foreground = params[i] == 38;
                     if params.get(i + 1) == Some(&5) {
                         if let Some(index) = params.get(i + 2).copied() {
-                            let color = xterm_color(index as u8);
-                            if foreground {
-                                self.style.foreground = Some(color);
-                            } else {
-                                self.style.background = Some(color);
+                            if let Ok(index) = u8::try_from(index) {
+                                let color = xterm_color(index);
+                                if foreground {
+                                    self.style.foreground = Some(color);
+                                } else {
+                                    self.style.background = Some(color);
+                                }
                             }
                             i += 2;
                         }
                     } else if params.get(i + 1) == Some(&2) && i + 4 < params.len() {
                         let color = RgbColor::new(
-                            params[i + 2].min(255) as u8,
-                            params[i + 3].min(255) as u8,
-                            params[i + 4].min(255) as u8,
+                            u8::try_from(params[i + 2].min(255)).unwrap_or(u8::MAX),
+                            u8::try_from(params[i + 3].min(255)).unwrap_or(u8::MAX),
+                            u8::try_from(params[i + 4].min(255)).unwrap_or(u8::MAX),
                         );
                         if foreground {
                             self.style.foreground = Some(color);
@@ -532,11 +534,12 @@ impl TranscriptBuffer {
                 let Some((text, style, hyperlink)) = cell.materialized_parts() else {
                     continue;
                 };
-                if let Some(last) = runs.last_mut() {
-                    if last.style == style && last.hyperlink.as_deref() == hyperlink {
-                        last.text.push_str(text);
-                        continue;
-                    }
+                if let Some(last) = runs.last_mut()
+                    && last.style == style
+                    && last.hyperlink.as_deref() == hyperlink
+                {
+                    last.text.push_str(text);
+                    continue;
                 }
                 runs.push(StyledRun {
                     text: text.to_owned(),
@@ -659,21 +662,35 @@ fn clear_grapheme_at(line: &mut [Cell], column: usize) {
 
 fn ansi_color(index: u16, bright: bool) -> RgbColor {
     const NORMAL: [u32; 8] = [
-        0x1d2b3a, 0xd97d8b, 0x5ee561, 0xc8c858, 0x17e1dc, 0xb69ad8, 0x7bad9b, 0x9fa3a7,
+        0x001d_2b3a,
+        0x00d9_7d8b,
+        0x005e_e561,
+        0x00c8_c858,
+        0x0017_e1dc,
+        0x00b6_9ad8,
+        0x007b_ad9b,
+        0x009f_a3a7,
     ];
     const BRIGHT: [u32; 8] = [
-        0x708393, 0xff899d, 0x5ee561, 0xe7d36f, 0x8fb8c9, 0xcba6f7, 0x17e1dc, 0xd7dde4,
+        0x0070_8393,
+        0x00ff_899d,
+        0x005e_e561,
+        0x00e7_d36f,
+        0x008f_b8c9,
+        0x00cb_a6f7,
+        0x0017_e1dc,
+        0x00d7_dde4,
     ];
     let palette = if bright { &BRIGHT } else { &NORMAL };
-    RgbColor::from_hex(palette[index.min(7) as usize])
+    RgbColor::from_hex(palette[usize::from(index.min(7))])
 }
 
 fn xterm_color(index: u8) -> RgbColor {
     if index < 8 {
-        return ansi_color(index as u16, false);
+        return ansi_color(u16::from(index), false);
     }
     if index < 16 {
-        return ansi_color((index - 8) as u16, true);
+        return ansi_color(u16::from(index - 8), true);
     }
     if index < 232 {
         let value = index - 16;

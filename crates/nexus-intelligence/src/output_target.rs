@@ -96,7 +96,7 @@ fn path_targets(text: &str) -> Vec<OutputTargetCandidate> {
     static LOCATION: OnceLock<Regex> = OnceLock::new();
     let regex = LOCATION.get_or_init(|| {
         Regex::new(
-            r#"(?x)
+            r"(?x)
             (?P<path>
                 (?:~?/|\.{1,2}/|/)?
                 [A-Za-z0-9_@+.,()\-]+(?:/[A-Za-z0-9_@+.,()\-]+)*
@@ -104,7 +104,7 @@ fn path_targets(text: &str) -> Vec<OutputTargetCandidate> {
             )
             (?::(?P<line>[1-9][0-9]{0,8}))?
             (?::(?P<column>[1-9][0-9]{0,8}))?
-            "#,
+            ",
         )
         .expect("valid path recognizer")
     });
@@ -139,9 +139,10 @@ fn path_targets(text: &str) -> Vec<OutputTargetCandidate> {
 fn trim_trailing_punctuation(value: &str) -> &str {
     let mut end = value.len();
     while let Some(ch) = value[..end].chars().next_back() {
-        if matches!(ch, '.' | ',' | ';' | ':' | '!' | '?') {
-            end = end.saturating_sub(ch.len_utf8());
-        } else if matches!(ch, ')' | ']' | '}') && closing_is_unbalanced(&value[..end], ch) {
+        let trailing_punctuation = matches!(ch, '.' | ',' | ';' | ':' | '!' | '?');
+        let unbalanced_closing =
+            matches!(ch, ')' | ']' | '}') && closing_is_unbalanced(&value[..end], ch);
+        if trailing_punctuation || unbalanced_closing {
             end = end.saturating_sub(ch.len_utf8());
         } else {
             break;

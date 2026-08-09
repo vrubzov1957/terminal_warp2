@@ -8,9 +8,9 @@
     "alacritty_terminal"
   ],
   "current_path": "/workspace/projects/nexus-terminal/current",
-  "candidate_path": "/workspace/projects/nexus-terminal/iteration-74-work",
-  "source": "iteration-73-work (previous verified source candidate derived from archive_v72.zip; user explicitly tested this candidate); it73log.md (target-Mac just run/runtime feedback log for iteration 74, SHA-256 badcb2a7ef71a2a1fe330169a5507393403ffba828013af081b07a8afecdcf78)",
-  "iteration": 74,
+  "candidate_path": "/workspace/projects/nexus-terminal/iteration-75-work",
+  "source": "archive_v72.zip + it73log.md lineage → iteration-74-work (target-Mac accepted by user after just run); nexus-terminal-cactus-devops-semantic-engine-v2-tz.md SHA-256 6ae8a3b6bd51380acc173a4690971ccbe0481a6ec18bd2eb6bdef298dcb67bea; it74log.md SHA-256 ce2bd3e10cf21519b6b6aa4c25d88fc5cb92f0bb58f0d50d17da7c02f34938ba",
+  "iteration": 75,
   "build_commands": [
     "cargo build -p nexus-app --release",
     "just run",
@@ -34,6 +34,8 @@
     "python3 scripts/validate-iteration-72.py",
     "python3 scripts/validate-iteration-73.py",
     "python3 scripts/validate-iteration-74.py",
+    "python3 tools/intent-training/evaluate_router.py",
+    "python3 scripts/validate-iteration-75.py",
     "cargo fmt --all -- --check",
     "cargo check --workspace --all-targets --all-features",
     "cargo clippy --workspace --all-targets --all-features -- -D warnings",
@@ -49,14 +51,16 @@
     "zsh -n assets/shell-integration/nexus-zsh-integration.zsh"
   ],
   "known_limitations": [
-    "Packaging environment has no cargo, rustc, rustfmt, clippy-driver, just or zsh, so native Rust/Clippy and zsh syntax gates cannot be proven here",
-    "Packaging environment is Linux and cannot run the macOS GPUI/AppKit target or validate native menu-bar ownership, visual Interrupt styling, code signing or notarization",
+    "Packaging environment has no cargo, rustc, rustfmt, clippy-driver, just or zsh, so iteration-75 native Rust/Clippy and zsh gates cannot be proven here",
+    "Packaging environment is Linux and cannot run the macOS GPUI/Cactus target; real Cactus semantic action accuracy/latency, menu ownership, code signing and notarization must be rechecked on the target Mac",
     "The official Cactus Engine v2.0.1 runtime is external and governed by third_party/cactus/LICENSE-CACTUS; fresh acquisition/build and production redistribution remain subject to that license",
-    "Needle CQ4 and native Cactus binaries remain intentionally outside the source archive; iteration 74 keeps durable prepared copies in the user cache and just run restores gitignored staging automatically",
+    "Needle CQ4 and native Cactus binaries remain intentionally outside the source archive; iteration 74 durable cache/staging restoration remains the runtime packaging path",
     "Cactus Engine documentation describes anonymous telemetry as opt-out; Nexus calls cactus_telemetry_shutdown before model init, disables auto_handoff per request and rejects cloud responses, but target runtime network instrumentation remains the proof for zero egress",
     "Windows Cactus native backend remains feature-gated until native CI proof",
+    "The checked-in confidence-v1.json is a conservative initial post-hoc gate, not a statistically calibrated production model; calibrate.py requires real held-out Needle observations before replacing it",
+    "The checked-in Needle training JSONL is a reviewed seed, not a production-sized DevOps fine-tune corpus; replacing the pinned base CQ4 requires expanded exact action/argument labels, upstream training/conversion, hash lock update and target-Mac eval",
+    "Cactus Tool RAG is wired but disabled by default (tool_rag_top_k=0); changing the default requires corpus and target-device evidence",
     "Iteration-59 24-line output chunks, 256-item viewport cache, direct renderer and ListState virtualization remain unchanged",
-    "Iteration-69 ordered snapshot merge and no-op repaint coalescing remain unchanged",
-    "Iteration 74 cannot be promoted to current on this host until target-Mac cargo fmt/check/clippy/test/build/run and manual UI/Cactus acceptance are completed"
+    "Iteration-69 ordered snapshot merge and no-op repaint coalescing remain unchanged"
   ]
 }

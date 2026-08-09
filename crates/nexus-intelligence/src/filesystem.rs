@@ -187,7 +187,7 @@ fn run_scan(job: ScanJob) {
     let mut shallow = Vec::new();
     if let Ok(entries) = fs::read_dir(&request.root) {
         let mut entries = entries.filter_map(Result::ok).collect::<Vec<_>>();
-        entries.sort_by_key(|entry| entry.file_name());
+        entries.sort_by_key(std::fs::DirEntry::file_name);
         for entry in entries {
             if request.cancellation.is_cancelled() {
                 return;
@@ -201,14 +201,15 @@ fn run_scan(job: ScanJob) {
                 continue;
             }
             scanned = scanned.saturating_add(1);
-            if let Some(candidate) = make_candidate(&request.root, &path) {
-                if prefix_matches(&candidate, &request.typed_prefix) && seen.insert(path) {
-                    shallow.push(candidate);
-                    emitted = emitted.saturating_add(1);
-                    if emitted >= options.max_candidates {
-                        truncated = true;
-                        break;
-                    }
+            if let Some(candidate) = make_candidate(&request.root, &path)
+                && prefix_matches(&candidate, &request.typed_prefix)
+                && seen.insert(path)
+            {
+                shallow.push(candidate);
+                emitted = emitted.saturating_add(1);
+                if emitted >= options.max_candidates {
+                    truncated = true;
+                    break;
                 }
             }
         }
@@ -219,10 +220,12 @@ fn run_scan(job: ScanJob) {
         &request,
         shallow,
         scanned,
-        true,
-        timed_out || truncated,
-        truncated,
-        timed_out,
+        FileScanBatchStatus {
+            shallow: true,
+            complete: timed_out || truncated,
+            truncated,
+            timed_out,
+        },
     );
     if timed_out || truncated || request.cancellation.is_cancelled() {
         return;
@@ -277,10 +280,12 @@ fn run_scan(job: ScanJob) {
                 &request,
                 outgoing,
                 scanned,
-                false,
-                false,
-                false,
-                false,
+                FileScanBatchStatus {
+                    shallow: false,
+                    complete: false,
+                    truncated: false,
+                    timed_out: false,
+                },
             ) {
                 return;
             }
@@ -296,10 +301,12 @@ fn run_scan(job: ScanJob) {
         &request,
         batch,
         scanned,
-        false,
-        true,
-        truncated,
-        timed_out,
+        FileScanBatchStatus {
+            shallow: false,
+            complete: true,
+            truncated,
+            timed_out,
+        },
     );
 }
 
@@ -317,16 +324,20 @@ fn normalized_options(value: &FileScanOptions) -> FileScanOptions {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+struct FileScanBatchStatus {
+    shallow: bool,
+    complete: bool,
+    truncated: bool,
+    timed_out: bool,
+}
+
 fn send_batch(
     sender: &Sender<FileScanBatch>,
     request: &FileScanRequest,
     candidates: Vec<FileCandidate>,
     scanned: usize,
-    shallow: bool,
-    complete: bool,
-    truncated: bool,
-    timed_out: bool,
+    status: FileScanBatchStatus,
 ) -> bool {
     sender
         .send(FileScanBatch {
@@ -335,10 +346,10 @@ fn send_batch(
             generation: request.generation,
             candidates,
             scanned,
-            shallow,
-            complete,
-            truncated,
-            timed_out,
+            shallow: status.shallow,
+            complete: status.complete,
+            truncated: status.truncated,
+            timed_out: status.timed_out,
         })
         .is_ok()
 }

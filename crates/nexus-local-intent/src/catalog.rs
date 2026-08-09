@@ -36,6 +36,12 @@ pub enum RendererKind {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+pub struct OptionalArgGroup {
+    pub parameter: String,
+    pub args: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
 pub struct RendererSpec {
     pub platform: String,
     #[serde(default)]
@@ -45,6 +51,8 @@ pub struct RendererSpec {
     pub program: Option<String>,
     #[serde(default)]
     pub args: Vec<String>,
+    #[serde(default)]
+    pub optional_args: Vec<OptionalArgGroup>,
     #[serde(default)]
     pub template: Option<String>,
     #[serde(default)]
@@ -59,20 +67,28 @@ pub struct CommandRecipe {
     pub description: String,
     pub category: String,
     pub risk: RecipeRisk,
+    pub family: String,
     #[serde(default)]
-    pub keywords_en: Vec<String>,
+    pub semantic_tool_name: String,
     #[serde(default)]
-    pub keywords_ru: Vec<String>,
+    pub required_anchors: Vec<String>,
     #[serde(default)]
-    pub examples_en: Vec<String>,
-    #[serde(default)]
-    pub examples_ru: Vec<String>,
+    pub confusable_with: Vec<String>,
     #[serde(default)]
     pub parameters: BTreeMap<String, ParameterSpec>,
     pub renderer: Vec<RendererSpec>,
 }
 
 impl CommandRecipe {
+    #[must_use]
+    pub fn model_tool_name(&self) -> &str {
+        if self.semantic_tool_name.trim().is_empty() {
+            &self.tool_name
+        } else {
+            &self.semantic_tool_name
+        }
+    }
+
     #[must_use]
     pub fn renderer_for(
         &self,
@@ -124,7 +140,7 @@ impl CommandRecipe {
         json!({
             "type": "function",
             "function": {
-                "name": self.tool_name,
+                "name": self.model_tool_name(),
                 "description": self.description,
                 "parameters": {
                     "type": "object",
@@ -173,6 +189,7 @@ impl CommandRecipeCatalog {
         }
         let mut ids = std::collections::HashSet::new();
         let mut tools = std::collections::HashSet::new();
+        let mut semantic_tools = std::collections::HashSet::new();
         let mut dependencies = std::collections::BTreeSet::new();
         for recipe in &parsed.recipe {
             if !ids.insert(recipe.id.as_str()) {
@@ -187,6 +204,26 @@ impl CommandRecipeCatalog {
                     recipe.tool_name
                 )));
             }
+            if !semantic_tools.insert(recipe.model_tool_name()) {
+                return Err(CatalogError::Invalid(format!(
+                    "duplicate semantic tool name {}",
+                    recipe.model_tool_name()
+                )));
+            }
+            if recipe.family.trim().is_empty() {
+                return Err(CatalogError::Invalid(format!(
+                    "recipe {} has no semantic family",
+                    recipe.id
+                )));
+            }
+            for anchor in &recipe.required_anchors {
+                if crate::entities::EntityAnchor::from_catalog(anchor).is_none() {
+                    return Err(CatalogError::Invalid(format!(
+                        "recipe {} has unsupported entity anchor {anchor}",
+                        recipe.id
+                    )));
+                }
+            }
             if recipe.renderer.is_empty() {
                 return Err(CatalogError::Invalid(format!(
                     "recipe {} has no renderers",
@@ -194,7 +231,47 @@ impl CommandRecipeCatalog {
                 )));
             }
             for renderer in &recipe.renderer {
+                for optional in &renderer.optional_args {
+                    if !recipe.parameters.contains_key(&optional.parameter) {
+                        return Err(CatalogError::Invalid(format!(
+                            "recipe {} renderer references unknown optional parameter {}",
+                            recipe.id, optional.parameter
+                        )));
+                    }
+                    if optional.args.is_empty() {
+                        return Err(CatalogError::Invalid(format!(
+                            "recipe {} has an empty optional argv group",
+                            recipe.id
+                        )));
+                    }
+                }
                 dependencies.extend(renderer.requires.iter().cloned());
+            }
+        }
+        for recipe in &parsed.recipe {
+            for confusable in &recipe.confusable_with {
+                if confusable == &recipe.id {
+                    return Err(CatalogError::Invalid(format!(
+                        "recipe {} lists itself as confusable",
+                        recipe.id
+                    )));
+                }
+                if !ids.contains(confusable.as_str()) {
+                    return Err(CatalogError::Invalid(format!(
+                        "recipe {} references unknown confusable action {confusable}",
+                        recipe.id
+                    )));
+                }
+            }
+            for (index, renderer) in recipe.renderer.iter().enumerate() {
+                for other in recipe.renderer.iter().skip(index + 1) {
+                    if renderer.platform == other.platform && renderers_overlap(renderer, other) {
+                        return Err(CatalogError::Invalid(format!(
+                            "recipe {} has ambiguous renderers for platform {}",
+                            recipe.id, renderer.platform
+                        )));
+                    }
+                }
             }
         }
         Ok(Self {
@@ -217,8 +294,17 @@ impl CommandRecipeCatalog {
     pub fn by_tool_name(&self, tool_name: &str) -> Option<&CommandRecipe> {
         self.recipes
             .iter()
-            .find(|recipe| recipe.tool_name == tool_name)
+            .find(|recipe| recipe.tool_name == tool_name || recipe.model_tool_name() == tool_name)
     }
+}
+
+fn renderers_overlap(left: &RendererSpec, right: &RendererSpec) -> bool {
+    left.shells.is_empty()
+        || right.shells.is_empty()
+        || left
+            .shells
+            .iter()
+            .any(|shell| right.shells.iter().any(|other| shell == other))
 }
 
 #[cfg(test)]
@@ -228,7 +314,8 @@ mod tests {
     #[test]
     fn built_in_catalog_has_curated_platform_recipes() {
         let catalog = CommandRecipeCatalog::built_in().expect("catalog parses");
-        assert_eq!(catalog.recipes().len(), 26);
+        // Iteration-73 historical baseline: assert_eq!(catalog.recipes().len(), 26);
+        assert!(catalog.recipes().len() >= 37);
         assert!(catalog.by_tool_name("net_close_port").is_some());
         assert!(catalog.by_tool_name("remote_ssh_connect").is_some());
         assert!(catalog.dependencies().iter().any(|name| name == "ffmpeg"));
@@ -237,7 +324,7 @@ mod tests {
             .expect("recipe")
             .tool_schema();
         assert_eq!(schema["type"], "function");
-        assert_eq!(schema["function"]["name"], "net_close_port");
+        assert_eq!(schema["function"]["name"], "net_stop_listener_on_port");
         assert_eq!(
             schema["function"]["parameters"]["properties"]["port"]["type"],
             "integer"

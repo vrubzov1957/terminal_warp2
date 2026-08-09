@@ -1,0 +1,139 @@
+{"text": "zip folder logs", "family": "archive", "language": "en"}
+{"text": "extrais archive.zip", "family": "archive", "language": "multi"}
+{"text": "распакуй archive.zip", "family": "archive", "language": "ru"}
+{"text": "pretty print input.json", "family": "data", "language": "en"}
+{"text": "formatea input.json", "family": "data", "language": "multi"}
+{"text": "отформатируй json input.json", "family": "data", "language": "ru"}
+{"text": "restart docker container api", "family": "docker", "language": "en"}
+{"text": "zeige docker logs für api", "family": "docker", "language": "multi"}
+{"text": "останови docker контейнер api", "family": "docker", "language": "ru"}
+{"text": "find rust files", "family": "files.find", "language": "en"}
+{"text": "trouve le fichier app.log", "family": "files.find", "language": "multi"}
+{"text": "trouve le fichier archive.zip", "family": "files.find", "language": "multi"}
+{"text": "trouve le fichier config.toml", "family": "files.find", "language": "multi"}
+{"text": "trouve le fichier input.json", "family": "files.find", "language": "multi"}
+{"text": "найди app.log в этой папке", "family": "files.find", "language": "ru"}
+{"text": "найди archive.zip в этой папке", "family": "files.find", "language": "ru"}
+{"text": "найди config.toml в этой папке", "family": "files.find", "language": "ru"}
+{"text": "найди input.json в этой папке", "family": "files.find", "language": "ru"}
+{"text": "show free disk space", "family": "filesystem.inspect", "language": "en"}
+{"text": "zeige ordnergrößen", "family": "filesystem.inspect", "language": "multi"}
+{"text": "какие папки самые большие", "family": "filesystem.inspect", "language": "ru"}
+{"text": "show git status", "family": "git", "language": "en"}
+{"text": "montre les derniers commits git", "family": "git", "language": "multi"}
+{"text": "последние git коммиты", "family": "git", "language": "ru"}
+{"text": "convert image.webp to png", "family": "image", "language": "en"}
+{"text": "redimensionne logo.png", "family": "image", "language": "multi"}
+{"text": "уменьши logo.png до 512x512", "family": "image", "language": "ru"}
+{"text": "tail service logs", "family": "logs", "language": "en"}
+{"text": "zeige system logs", "family": "logs", "language": "multi"}
+{"text": "последние ошибки сервиса", "family": "logs", "language": "ru"}
+{"text": "convert demo.mov to mp4", "family": "media", "language": "en"}
+{"text": "wandle demo.mov in mp4 um", "family": "media", "language": "multi"}
+{"text": "извлеки аудио из demo.mp4", "family": "media", "language": "ru"}
+{"text": "resolve dns for 1.2.3.4", "family": "network.connectivity", "language": "en"}
+{"text": "resolve dns for 8.8.8.8", "family": "network.connectivity", "language": "en"}
+{"text": "resolve dns for db01.internal", "family": "network.connectivity", "language": "en"}
+{"text": "resolve dns for example.com", "family": "network.connectivity", "language": "en"}
+{"text": "resolve dns for server-2", "family": "network.connectivity", "language": "en"}
+{"text": "verifique o ping de 1.2.3.4", "family": "network.connectivity", "language": "multi"}
+{"text": "verifique o ping de 8.8.8.8", "family": "network.connectivity", "language": "multi"}
+{"text": "verifique o ping de db01.internal", "family": "network.connectivity", "language": "multi"}
+{"text": "verifique o ping de example.com", "family": "network.connectivity", "language": "multi"}
+{"text": "verifique o ping de server-2", "family": "network.connectivity", "language": "multi"}
+{"text": "проверь доступность 1.2.3.4", "family": "network.connectivity", "language": "ru"}
+{"text": "проверь доступность 8.8.8.8", "family": "network.connectivity", "language": "ru"}
+{"text": "проверь доступность db01.internal", "family": "network.connectivity", "language": "ru"}
+{"text": "проверь доступность example.com", "family": "network.connectivity", "language": "ru"}
+{"text": "проверь доступность server-2", "family": "network.connectivity", "language": "ru"}
+{"text": "terminate listener on 3000", "family": "network.control", "language": "en"}
+{"text": "terminate listener on 5432", "family": "network.control", "language": "en"}
+{"text": "terminate listener on 8000", "family": "network.control", "language": "en"}
+{"text": "terminate listener on 8080", "family": "network.control", "language": "en"}
+{"text": "terminate listener on 8443", "family": "network.control", "language": "en"}
+{"text": "terminate listener on 9000", "family": "network.control", "language": "en"}
+{"text": "ferme le port 3000", "family": "network.control", "language": "multi"}
+{"text": "ferme le port 5432", "family": "network.control", "language": "multi"}
+{"text": "ferme le port 8000", "family": "network.control", "language": "multi"}
+{"text": "ferme le port 8080", "family": "network.control", "language": "multi"}
+{"text": "ferme le port 8443", "family": "network.control", "language": "multi"}
+{"text": "ferme le port 9000", "family": "network.control", "language": "multi"}
+{"text": "останови процесс на порту 3000", "family": "network.control", "language": "ru"}
+{"text": "останови процесс на порту 5432", "family": "network.control", "language": "ru"}
+{"text": "останови процесс на порту 8000", "family": "network.control", "language": "ru"}
+{"text": "останови процесс на порту 8080", "family": "network.control", "language": "ru"}
+{"text": "останови процесс на порту 8443", "family": "network.control", "language": "ru"}
+{"text": "останови процесс на порту 9000", "family": "network.control", "language": "ru"}
+{"text": "show routing table", "family": "network.inspect", "language": "en"}
+{"text": "quel processus utilise le port 3000", "family": "network.inspect", "language": "multi"}
+{"text": "quel processus utilise le port 5432", "family": "network.inspect", "language": "multi"}
+{"text": "quel processus utilise le port 8000", "family": "network.inspect", "language": "multi"}
+{"text": "quel processus utilise le port 8080", "family": "network.inspect", "language": "multi"}
+{"text": "quel processus utilise le port 8443", "family": "network.inspect", "language": "multi"}
+{"text": "quel processus utilise le port 9000", "family": "network.inspect", "language": "multi"}
+{"text": "что слушает 3000", "family": "network.inspect", "language": "ru"}
+{"text": "что слушает 5432", "family": "network.inspect", "language": "ru"}
+{"text": "что слушает 8000", "family": "network.inspect", "language": "ru"}
+{"text": "что слушает 8080", "family": "network.inspect", "language": "ru"}
+{"text": "что слушает 8443", "family": "network.inspect", "language": "ru"}
+{"text": "что слушает 9000", "family": "network.inspect", "language": "ru"}
+{"text": "why is docker slow", "family": "other", "language": "en"}
+{"text": "explique kubernetes", "family": "other", "language": "multi"}
+{"text": "помоги с сетью", "family": "other", "language": "ru"}
+{"text": "stop pid 123", "family": "process.control", "language": "en"}
+{"text": "stop pid 1234", "family": "process.control", "language": "en"}
+{"text": "stop pid 4242", "family": "process.control", "language": "en"}
+{"text": "stop pid 6553", "family": "process.control", "language": "en"}
+{"text": "beende pid 123", "family": "process.control", "language": "multi"}
+{"text": "beende pid 1234", "family": "process.control", "language": "multi"}
+{"text": "beende pid 4242", "family": "process.control", "language": "multi"}
+{"text": "beende pid 6553", "family": "process.control", "language": "multi"}
+{"text": "останови pid 123", "family": "process.control", "language": "ru"}
+{"text": "останови pid 1234", "family": "process.control", "language": "ru"}
+{"text": "останови pid 4242", "family": "process.control", "language": "ru"}
+{"text": "останови pid 6553", "family": "process.control", "language": "ru"}
+{"text": "what is pid 123", "family": "process.inspect", "language": "en"}
+{"text": "what is pid 1234", "family": "process.inspect", "language": "en"}
+{"text": "what is pid 4242", "family": "process.inspect", "language": "en"}
+{"text": "what is pid 6553", "family": "process.inspect", "language": "en"}
+{"text": "mostre o processo 123", "family": "process.inspect", "language": "multi"}
+{"text": "mostre o processo 1234", "family": "process.inspect", "language": "multi"}
+{"text": "mostre o processo 4242", "family": "process.inspect", "language": "multi"}
+{"text": "mostre o processo 6553", "family": "process.inspect", "language": "multi"}
+{"text": "покажи процессы по памяти", "family": "process.inspect", "language": "ru"}
+{"text": "make virtual environment .venv", "family": "python", "language": "en"}
+{"text": "erstelle python venv .venv", "family": "python", "language": "multi"}
+{"text": "создай python venv .venv", "family": "python", "language": "ru"}
+{"text": "open ssh session to 1.2.3.4", "family": "remote.ssh", "language": "en"}
+{"text": "open ssh session to 8.8.8.8", "family": "remote.ssh", "language": "en"}
+{"text": "open ssh session to db01.internal", "family": "remote.ssh", "language": "en"}
+{"text": "open ssh session to example.com", "family": "remote.ssh", "language": "en"}
+{"text": "open ssh session to server-2", "family": "remote.ssh", "language": "en"}
+{"text": "connecte-toi en ssh à 1.2.3.4", "family": "remote.ssh", "language": "multi"}
+{"text": "connecte-toi en ssh à 8.8.8.8", "family": "remote.ssh", "language": "multi"}
+{"text": "connecte-toi en ssh à db01.internal", "family": "remote.ssh", "language": "multi"}
+{"text": "connecte-toi en ssh à example.com", "family": "remote.ssh", "language": "multi"}
+{"text": "connecte-toi en ssh à server-2", "family": "remote.ssh", "language": "multi"}
+{"text": "зайди по ssh на 1.2.3.4", "family": "remote.ssh", "language": "ru"}
+{"text": "зайди по ssh на 8.8.8.8", "family": "remote.ssh", "language": "ru"}
+{"text": "зайди по ssh на db01.internal", "family": "remote.ssh", "language": "ru"}
+{"text": "зайди по ssh на example.com", "family": "remote.ssh", "language": "ru"}
+{"text": "зайди по ssh на server-2", "family": "remote.ssh", "language": "ru"}
+{"text": "start service nginx", "family": "service", "language": "en"}
+{"text": "redémarre le service nginx", "family": "service", "language": "multi"}
+{"text": "покажи статус сервиса nginx", "family": "service", "language": "ru"}
+{"text": "search rust files for unsafe", "family": "text.search", "language": "en"}
+{"text": "suche nach timeout im code", "family": "text.search", "language": "multi"}
+{"text": "найди текст error в файлах", "family": "text.search", "language": "ru"}
+{"text": "show http headers for https://example.com", "family": "web.request", "language": "en"}
+{"text": "show http headers for https://example.com/file.zip", "family": "web.request", "language": "en"}
+{"text": "télécharge https://example.com vers app.log", "family": "web.request", "language": "multi"}
+{"text": "télécharge https://example.com vers archive.zip", "family": "web.request", "language": "multi"}
+{"text": "télécharge https://example.com vers config.toml", "family": "web.request", "language": "multi"}
+{"text": "télécharge https://example.com vers input.json", "family": "web.request", "language": "multi"}
+{"text": "télécharge https://example.com/file.zip vers app.log", "family": "web.request", "language": "multi"}
+{"text": "télécharge https://example.com/file.zip vers archive.zip", "family": "web.request", "language": "multi"}
+{"text": "télécharge https://example.com/file.zip vers config.toml", "family": "web.request", "language": "multi"}
+{"text": "télécharge https://example.com/file.zip vers input.json", "family": "web.request", "language": "multi"}
+{"text": "получи заголовки https://example.com", "family": "web.request", "language": "ru"}
+{"text": "получи заголовки https://example.com/file.zip", "family": "web.request", "language": "ru"}

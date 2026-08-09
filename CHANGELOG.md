@@ -1,3 +1,22 @@
+## 0.3.76 — 2026-08-09
+
+- Repaired the iteration-75 target-Mac Rust 1.97.1 compile blocker in the learned family-router hash and addressed every `cargo clippy --workspace --all-targets --all-features -- -D warnings` finding captured in `it75run.md` across terminal, history, intelligence, picker and AI crates.
+- Re-audited Cactus/Needle semantic-v2 against its architecture plan: replaced the unbounded intent job queue with one replaceable pending slot, made typed-entity rescue independent from language-family confidence, kept open-ended `other` abstention, and strengthened catalog semantic/renderer integrity validation.
+- Upgraded the tiny router training artifact to multinomial logistic regression and changed generated eval splitting to hold out whole templates before augmentation; added hard-confusion training data while keeping runtime routing language-rule independent.
+- Removed legacy RU/EN keyword/example fields from the Rust runtime recipe type; language examples remain release/training data only.
+- Preserved the one-shot Needle/no-match/grounding/risk-calibration/late-platform-renderer architecture, Cactus local-only boundary, iteration-71 suggestion ownership and iteration-59/69 terminal rendering invariants.
+
+## 0.3.75 — 2026-08-09
+
+- Replaced the Cactus command-tip RU/EN lexical candidate router with a layered semantic engine: structural shell gating, language-neutral technical entities, runtime/platform possibility masks, a tiny learned multilingual intent-family router, bounded semantic action neighborhoods, one Needle function call, semantic grounding, risk-aware application confidence and deterministic OS/shell rendering.
+- Made bare integers incompatible with SSH host actions, eliminating the observed `кто занимает порт 8080` → `ssh 8080` failure class without adding Russian-specific rules; dotted numeric hosts such as `8.8.8` remain supported.
+- Added an explicit internal `nexus_no_match` function so forced Cactus tool-calling can abstain instead of selecting an unrelated command.
+- Added semantic tool names/descriptions/entity contracts and expanded the safe/read-oriented DevOps catalog from 26 to 37+ actions while keeping command rendering typed and platform-owned.
+- Stopped treating Cactus raw `confidence=1.0` as end-to-end correctness; added post-model argument grounding, semantic consistency, process-control family agreement and a risk-specific application confidence layer.
+- Added an offline stdlib-only multilingual router training/eval toolchain, a compact checked-in router artifact, EN/RU/multilingual held-out data, reviewed end-to-end regression cases and safe Needle fine-tune/calibration tooling without adding Python to the shipped runtime.
+- Wired Cactus Tool RAG as a bounded hidden experiment (`0` by default, max `4`) rather than making it a release-critical routing dependency.
+- Preserved the existing Next Command/Tab/Escape ownership, one-inference worker, local-only/no-cloud Cactus boundary and iteration-59/69 terminal rendering invariants.
+
 ## 0.3.74 — 2026-08-09
 
 - Repaired the iteration-73 target-Mac Cactus regression: normal `just run` now restores the already prepared pinned Needle/Cactus artifacts from a durable user cache instead of losing them when gitignored source-tree staging is replaced; runtime discovery also knows that cache and backend availability is retryable without restarting Nexus.

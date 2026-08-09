@@ -84,7 +84,7 @@ impl ShellHistoryService {
         let (sender, receiver) = flume::bounded::<ShellHistoryJob>(REQUEST_QUEUE_CAPACITY);
         let _ = thread::Builder::new()
             .name("nexus-shell-history".to_owned())
-            .spawn(move || worker_loop(receiver));
+            .spawn(move || worker_loop(&receiver));
         Self { sender }
     }
 
@@ -109,7 +109,7 @@ impl Default for ShellHistoryService {
     }
 }
 
-fn worker_loop(receiver: Receiver<ShellHistoryJob>) {
+fn worker_loop(receiver: &Receiver<ShellHistoryJob>) {
     while let Ok(job) = receiver.recv() {
         let result = search_files(&job.request);
         let _ = job.result.send(Ok(result));
@@ -176,10 +176,10 @@ fn candidate_files() -> Vec<(ShellHistorySource, PathBuf)> {
     }
 
     if let Some(home) = home {
-        let zdotdir = env::var_os("ZDOTDIR")
-            .map(PathBuf::from)
-            .map(|path| resolve_history_path(path, Some(&home)))
-            .unwrap_or_else(|| home.clone());
+        let zdotdir = env::var_os("ZDOTDIR").map(PathBuf::from).map_or_else(
+            || home.clone(),
+            |path| resolve_history_path(path, Some(&home)),
+        );
         result.extend([
             (ShellHistorySource::Zsh, zdotdir.join(".zsh_history")),
             (ShellHistorySource::Zsh, zdotdir.join(".zshhistory")),
@@ -322,9 +322,12 @@ fn history_score(command: &str, query: &str) -> i64 {
     if command == query {
         20_000
     } else if command.starts_with(query) {
-        15_000 - command.len() as i64
+        let command_len = i64::try_from(command.len()).unwrap_or(i64::MAX);
+        15_000_i64.saturating_sub(command_len)
     } else if let Some(index) = command.find(query) {
-        10_000 - index as i64 - command.len() as i64
+        let index = i64::try_from(index).unwrap_or(i64::MAX);
+        let command_len = i64::try_from(command.len()).unwrap_or(i64::MAX);
+        10_000_i64.saturating_sub(index).saturating_sub(command_len)
     } else {
         0
     }

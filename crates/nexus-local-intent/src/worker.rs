@@ -1,7 +1,9 @@
 use crate::{
     CommandTip, IntentTipRequest, IntentTipResult,
     backend::{CactusBackend, IntentBackend},
-    catalog::{CommandRecipeCatalog, RecipeRisk},
+    catalog::CommandRecipeCatalog,
+    compatibility::validate_semantic_consistency,
+    confidence::{ConfidenceFeatures, IntentConfidenceCalibrator},
     eligibility::IntentTipSuppressReason,
     render::render_command,
     retrieve::retrieve_candidates,
@@ -9,7 +11,7 @@ use crate::{
 };
 use flume::{Receiver, Sender};
 use std::{
-    sync::OnceLock,
+    sync::{Arc, Mutex, OnceLock},
     thread,
     time::{Duration, Instant},
 };
@@ -23,7 +25,8 @@ pub enum IntentTipError {
 
 #[derive(Clone, Debug)]
 pub struct IntentTipService {
-    sender: Sender<Job>,
+    wake_sender: Sender<()>,
+    latest_job: Arc<Mutex<Option<Job>>>,
     catalog: CommandRecipeCatalog,
 }
 
@@ -39,19 +42,33 @@ impl IntentTipService {
         let catalog = CommandRecipeCatalog::built_in().unwrap_or_else(|error| {
             panic!("built-in local command recipe catalog must be valid: {error}")
         });
-        let (sender, receiver) = flume::unbounded::<Job>();
+        // Parse these release artifacts before spawning the worker so corrupt router/calibrator
+        // assets fail development/release validation immediately rather than on the first keypress.
+        let _ = crate::family_router::FamilyRouter::global();
+        let _ = IntentConfidenceCalibrator::global();
+        // One wake token plus one replaceable latest-job slot implements the architectural
+        // invariant "one inference in flight + one latest pending request" without blocking the
+        // GPUI input path or allowing an unbounded queue to accumulate while Cactus is busy.
+        let (wake_sender, wake_receiver) = flume::bounded::<()>(1);
+        let latest_job = Arc::new(Mutex::new(None));
+        let worker_latest_job = Arc::clone(&latest_job);
         let worker_catalog = catalog.clone();
         thread::Builder::new()
             .name("nexus-cactus-needle".to_owned())
-            .spawn(move || worker_loop(receiver, worker_catalog))
+            .spawn(move || worker_loop(&wake_receiver, &worker_latest_job, &worker_catalog))
             .expect("spawn bounded Cactus/Needle intent worker");
         tracing::info!(
             target: "nexus::intent_tip",
             recipes = catalog.recipes().len(),
             dependencies = catalog.dependencies().len(),
+            semantic_router = "hashed-char-ngram-v1",
             "local command-tip service initialized; Cactus/Needle model remains lazy until an eligible request"
         );
-        Self { sender, catalog }
+        Self {
+            wake_sender,
+            latest_job,
+            catalog,
+        }
     }
 
     /// Returns the process-wide command-tip service. Multiple Nexus windows share one
@@ -67,10 +84,23 @@ impl IntentTipService {
         request: IntentTipRequest,
     ) -> Result<Receiver<IntentTipResult>, IntentTipError> {
         let (result, receiver) = flume::bounded(1);
-        self.sender
-            .send(Job { request, result })
-            .map_err(|_| IntentTipError::Unavailable)?;
-        Ok(receiver)
+        let job = Job { request, result };
+        let stale = {
+            let mut slot = lock_latest_job(&self.latest_job);
+            slot.replace(job)
+        };
+        if let Some(stale) = stale {
+            let _ = stale
+                .result
+                .try_send(IntentTipResult::NoMatch(IntentTipSuppressReason::Stale));
+        }
+        match self.wake_sender.try_send(()) {
+            Ok(()) | Err(flume::TrySendError::Full(())) => Ok(receiver),
+            Err(flume::TrySendError::Disconnected(())) => {
+                let _ = lock_latest_job(&self.latest_job).take();
+                Err(IntentTipError::Unavailable)
+            }
+        }
     }
 
     #[must_use]
@@ -85,19 +115,18 @@ impl Default for IntentTipService {
     }
 }
 
-fn worker_loop(receiver: Receiver<Job>, catalog: CommandRecipeCatalog) {
+fn worker_loop(
+    wake_receiver: &Receiver<()>,
+    latest_job: &Mutex<Option<Job>>,
+    catalog: &CommandRecipeCatalog,
+) {
     let mut backend = CactusBackend::default();
     let mut consecutive_slow_or_failed = 0_u8;
     let mut suspended_until: Option<Instant> = None;
-    while let Ok(mut job) = receiver.recv() {
-        // The UI already cancels debounce generations. Draining here adds a second bounded layer:
-        // before starting a native inference, collapse any queued superseded request to newest.
-        while let Ok(newer) = receiver.try_recv() {
-            let _ = job
-                .result
-                .try_send(IntentTipResult::NoMatch(IntentTipSuppressReason::Stale));
-            job = newer;
-        }
+    while wake_receiver.recv().is_ok() {
+        let Some(job) = lock_latest_job(latest_job).take() else {
+            continue;
+        };
         if suspended_until.is_some_and(|deadline| Instant::now() < deadline) {
             tracing::debug!(target: "nexus::intent_tip", generation = job.request.generation, "Cactus command tips suppressed by slow/error circuit breaker");
             let _ = job
@@ -107,7 +136,7 @@ fn worker_loop(receiver: Receiver<Job>, catalog: CommandRecipeCatalog) {
         }
         suspended_until = None;
         let started = Instant::now();
-        let result = process_request(&mut backend, &catalog, &job.request);
+        let result = process_request(&mut backend, catalog, &job.request);
         let elapsed = started.elapsed();
         // A missing optional runtime/model is not an inference health failure. In particular,
         // source-archive replacement can temporarily remove gitignored staged artifacts while
@@ -136,6 +165,11 @@ fn worker_loop(receiver: Receiver<Job>, catalog: CommandRecipeCatalog) {
     tracing::info!(target: "nexus::intent_tip", "local Cactus/Needle intent worker stopped");
 }
 
+fn lock_latest_job(slot: &Mutex<Option<Job>>) -> std::sync::MutexGuard<'_, Option<Job>> {
+    slot.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn result_counts_toward_circuit_breaker(
     result: &IntentTipResult,
     elapsed: Duration,
@@ -156,12 +190,17 @@ fn process_request<B: IntentBackend>(
     catalog: &CommandRecipeCatalog,
     request: &IntentTipRequest,
 ) -> IntentTipResult {
-    let candidates = retrieve_candidates(catalog.recipes(), request);
-    if candidates.is_empty() {
-        tracing::debug!(target: "nexus::intent_tip", generation = request.generation, "no local command recipes survived retrieval/context/dependency filters");
+    let selection = retrieve_candidates(catalog.recipes(), request);
+    if selection.candidates.is_empty() {
+        tracing::debug!(
+            target: "nexus::intent_tip",
+            generation = request.generation,
+            "no local command recipes survived learned routing/entity/context filters"
+        );
         return IntentTipResult::NoMatch(IntentTipSuppressReason::NoRecipeCandidates);
     }
-    let candidate_names = candidates
+    let candidate_names = selection
+        .candidates
         .iter()
         .map(|recipe| recipe.id.as_str())
         .collect::<Vec<_>>();
@@ -171,9 +210,13 @@ fn process_request<B: IntentBackend>(
         platform = request.platform.as_str(),
         shell = request.shell.as_str(),
         candidates = ?candidate_names,
-        "dispatching bounded recipe set to Cactus/Needle"
+        "dispatching semantic action neighborhood to Cactus/Needle"
     );
-    let inference = match backend.infer(&request.text, &candidates) {
+    let inference = match backend.infer(
+        &request.text,
+        &selection.candidates,
+        request.tool_rag_top_k,
+    ) {
         Ok(inference) => inference,
         Err(error) => {
             tracing::warn!(target: "nexus::intent_tip", %error, "Cactus/Needle inference unavailable or failed");
@@ -188,23 +231,29 @@ fn process_request<B: IntentBackend>(
         return IntentTipResult::NoMatch(IntentTipSuppressReason::InvalidArguments);
     }
     let call = &inference.response.function_calls[0];
-    let Some(recipe) = candidates
+    if call.name == "nexus_no_match" {
+        tracing::debug!(
+            target: "nexus::intent_tip",
+            generation = request.generation,
+            "Needle explicitly abstained from the current semantic action neighborhood"
+        );
+        return IntentTipResult::NoMatch(IntentTipSuppressReason::ModelNoMatch);
+    }
+    let Some(recipe) = selection
+        .candidates
         .iter()
         .copied()
-        .find(|recipe| recipe.tool_name == call.name)
+        .find(|recipe| recipe.model_tool_name() == call.name)
     else {
+        tracing::debug!(
+            target: "nexus::intent_tip",
+            tool = %call.name,
+            "Needle returned a tool outside the bounded semantic candidate set"
+        );
         return IntentTipResult::NoMatch(IntentTipSuppressReason::InvalidArguments);
     };
-    let confidence = inference.response.confidence.unwrap_or(0.0);
-    let threshold = if recipe.risk == RecipeRisk::ProcessControl {
-        request
-            .process_control_min_confidence
-            .max(request.min_confidence)
-    } else {
-        request.min_confidence
-    };
-    if !confidence.is_finite() || confidence < threshold {
-        tracing::debug!(target: "nexus::intent_tip", action = %recipe.id, confidence, threshold, "Cactus command-tip match below application confidence threshold");
+    let needle_confidence = inference.response.confidence.unwrap_or(0.0);
+    if !needle_confidence.is_finite() {
         return IntentTipResult::NoMatch(IntentTipSuppressReason::LowConfidence);
     }
     let arguments_value = normalize_arguments(&call.arguments);
@@ -215,6 +264,52 @@ fn process_request<B: IntentBackend>(
             return IntentTipResult::NoMatch(IntentTipSuppressReason::InvalidArguments);
         }
     };
+    let evidence = match validate_semantic_consistency(
+        recipe,
+        &arguments_value,
+        &arguments,
+        &selection.parsed,
+        &selection.families,
+    ) {
+        Ok(evidence) => evidence,
+        Err(error) => {
+            tracing::debug!(
+                target: "nexus::intent_tip",
+                action = %recipe.id,
+                %error,
+                "Needle result rejected by semantic/entity grounding validator"
+            );
+            return IntentTipResult::NoMatch(IntentTipSuppressReason::SemanticMismatch);
+        }
+    };
+    let calibrator = IntentConfidenceCalibrator::global();
+    let calibrated_confidence = calibrator.score(ConfidenceFeatures {
+        router_probability: evidence.router_probability,
+        router_margin: evidence.router_margin,
+        family_agreement: evidence.family_agreement,
+        required_slot_coverage: evidence.required_slot_coverage,
+        grounding_ratio: evidence.grounding_ratio,
+        needle_confidence,
+    });
+    let threshold = calibrator.threshold(
+        recipe.risk,
+        request.min_confidence,
+        request.process_control_min_confidence,
+    );
+    if !calibrated_confidence.is_finite() || calibrated_confidence < threshold {
+        tracing::debug!(
+            target: "nexus::intent_tip",
+            action = %recipe.id,
+            needle_confidence,
+            calibrated_confidence,
+            threshold,
+            router_probability = evidence.router_probability,
+            router_margin = evidence.router_margin,
+            grounding_ratio = evidence.grounding_ratio,
+            "semantic command-tip decision below application calibrated precision threshold"
+        );
+        return IntentTipResult::NoMatch(IntentTipSuppressReason::LowConfidence);
+    }
     let command = match render_command(recipe, request.platform, request.shell, &arguments) {
         Ok(command) if command.len() <= request.max_tip_bytes => command,
         Ok(_) => return IntentTipResult::NoMatch(IntentTipSuppressReason::InvalidArguments),
@@ -227,16 +322,17 @@ fn process_request<B: IntentBackend>(
         target: "nexus::intent_tip",
         generation = request.generation,
         action = %recipe.id,
-        confidence,
+        needle_confidence,
+        calibrated_confidence,
         inference_ms = inference.elapsed_ms,
         command_bytes = command.len(),
-        "Cactus/Needle command tip validated and ready for UI"
+        "Cactus/Needle semantic command tip validated and ready for UI"
     );
     IntentTipResult::Suggestion(CommandTip {
         generation: request.generation,
         action_id: recipe.id.clone().into(),
         command: command.into(),
-        confidence,
+        confidence: calibrated_confidence,
         inference_ms: inference.elapsed_ms,
     })
 }
@@ -279,7 +375,11 @@ mod tests {
             shell: ShellFamily::Zsh,
             cwd: Arc::new(PathBuf::from("/tmp")),
             in_git_repo: false,
-            available_commands: Arc::new(HashSet::from(["lsof".to_owned(), "kill".to_owned()])),
+            available_commands: Arc::new(HashSet::from([
+                "lsof".to_owned(),
+                "kill".to_owned(),
+                "ssh".to_owned(),
+            ])),
             max_candidate_tools: 8,
             min_confidence: 0.72,
             process_control_min_confidence: 0.80,
@@ -287,6 +387,7 @@ mod tests {
             max_tip_bytes: 1024,
             circuit_breaker_failures: 3,
             circuit_breaker_cooldown_secs: 60,
+            tool_rag_top_k: 0,
         }
     }
 
@@ -294,9 +395,9 @@ mod tests {
     fn mock_tool_call_becomes_non_executing_rendered_command() {
         let catalog = CommandRecipeCatalog::built_in().expect("catalog");
         let mut backend = MockBackend {
-            tool: "net_close_port".to_owned(),
+            tool: "net_stop_listener_on_port".to_owned(),
             arguments: serde_json::json!({"port":8080}),
-            confidence: 0.93,
+            confidence: 1.0,
         };
         let result = process_request(&mut backend, &catalog, &request("закрой порт 8080"));
         let IntentTipResult::Suggestion(tip) = result else {
@@ -306,5 +407,36 @@ mod tests {
             tip.command.as_ref(),
             "kill -TERM $(lsof -tiTCP:8080 -sTCP:LISTEN)"
         );
+    }
+
+    #[test]
+    fn no_match_tool_is_a_normal_abstention() {
+        let catalog = CommandRecipeCatalog::built_in().expect("catalog");
+        let mut backend = MockBackend {
+            tool: "nexus_no_match".to_owned(),
+            arguments: serde_json::json!({"reason":"unsupported"}),
+            confidence: 1.0,
+        };
+        let result = process_request(&mut backend, &catalog, &request("закрой порт 8080"));
+        assert_eq!(
+            result,
+            IntentTipResult::NoMatch(IntentTipSuppressReason::ModelNoMatch)
+        );
+    }
+
+    #[test]
+    fn bare_port_query_cannot_be_rendered_as_ssh_even_if_backend_tries() {
+        let catalog = CommandRecipeCatalog::built_in().expect("catalog");
+        let mut backend = MockBackend {
+            tool: "remote_open_ssh_session".to_owned(),
+            arguments: serde_json::json!({"host":"8080"}),
+            confidence: 1.0,
+        };
+        let result = process_request(&mut backend, &catalog, &request("кто занимает порт 8080"));
+        assert!(matches!(
+            result,
+            IntentTipResult::NoMatch(IntentTipSuppressReason::InvalidArguments)
+                | IntentTipResult::NoMatch(IntentTipSuppressReason::SemanticMismatch)
+        ));
     }
 }

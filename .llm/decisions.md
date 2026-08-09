@@ -210,3 +210,16 @@
 - macOS application recognition should use GPUI's supported application lifecycle: activate + `set_menus` before the first window. Do not introduce raw AppKit, frameless replacement or custom traffic lights while GPUI 0.2.2 provides native menu ownership directly.
 - The iteration-59/69 terminal hot path and iteration-71/73 suggestion ownership remain release invariants.
 
+
+## Iteration 75 — Cactus/Needle DevOps semantic engine v2
+
+- Human-language keyword dictionaries are no longer production authority for command-tip routing. Deterministic code owns shell syntax/facts/capabilities; learned components own semantic routing.
+- A bare integer is not a host. SSH actions require a `host_like` technical entity; dotted numeric hosts remain distinct from strict IPs so inputs such as `8.8.8` remain useful.
+- The learned family router is deliberately tiny and only narrows the semantic neighborhood. It never renders or executes commands and cannot override platform/dependency/entity constraints.
+- Cactus/Needle remains exactly one single-shot function-call inference. `nexus_no_match` is always present so `force_tools=true` can abstain safely.
+- Raw Cactus confidence is diagnostic input only. Visible tips pass typed grounding, semantic consistency and an application confidence/risk gate first.
+- Platform filtering before Needle is a possibility mask only; concrete executable/shell selection and escaping remain after semantic action selection in the deterministic renderer.
+- Human languages are added through training/eval utterances, not duplicated runtime rule sets. English is primary; Russian is explicit; additional language claims require their own eval slice.
+- Cactus Tool RAG is experimental and disabled by default until target-device quality measurements prove it improves the Nexus corpus.
+- Do not fabricate action-level Needle labels from coarse family labels. A future Needle DevOps CQ4 fine-tune requires reviewed exact action + typed-argument examples and target-Mac eval before the model lock is changed.
+- The iteration-59 24-line chunks/256-item viewport cache/direct renderer, iteration-69 repaint coalescing and iteration-71/74 suggestion input ownership remain release invariants.

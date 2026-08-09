@@ -5270,6 +5270,7 @@ impl PaneView {
             max_tip_bytes: config.max_tip_bytes,
             circuit_breaker_failures: config.circuit_breaker_failures,
             circuit_breaker_cooldown_secs: config.circuit_breaker_cooldown_secs,
+            tool_rag_top_k: config.tool_rag_top_k,
         };
         let cancellation = CancellationToken::new();
         self.intent_tip_cancellation = Some(cancellation.clone());
