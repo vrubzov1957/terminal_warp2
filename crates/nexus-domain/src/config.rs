@@ -145,6 +145,7 @@ impl TerminalConfig {
         self.scrollback_lines.min(byte_cap)
     }
 
+    #[must_use]
     pub fn resolved_font_family(&self) -> &str {
         let configured = self.font_family.trim();
         if configured.is_empty() || configured.eq_ignore_ascii_case("SF Mono") {
@@ -237,6 +238,10 @@ pub enum Osc52Policy {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "serialized UI feature flags are independent compatibility settings"
+)]
 #[serde(default)]
 pub struct BlockUiConfig {
     pub compact: bool,
@@ -627,6 +632,10 @@ impl Default for OmniboxConfig {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "serialized search feature flags are independent compatibility settings"
+)]
 #[serde(default)]
 pub struct WorkspaceSearchConfig {
     pub enabled: bool,
@@ -714,6 +723,10 @@ pub struct McpConfig {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "serialized MCP capability flags intentionally remain independent"
+)]
 #[serde(default)]
 pub struct McpServerConfig {
     pub enabled: bool,
@@ -896,7 +909,7 @@ impl AppConfig {
             self.ergonomics.autosuggestions.opacity.clamp(0.1, 0.9);
         let intent_tip = &mut self.ergonomics.autosuggestions.intent_tip;
         if intent_tip.provider.trim().is_empty() {
-            intent_tip.provider = "cactus-needle".to_owned();
+            "cactus-needle".clone_into(&mut intent_tip.provider);
         }
         intent_tip.debounce_ms = intent_tip.debounce_ms.clamp(80, 1_500);
         intent_tip.max_input_bytes = intent_tip.max_input_bytes.clamp(64, 4_096);
@@ -1050,19 +1063,17 @@ font_size = 12.0
 ";
         let decoded: AppConfig = toml::from_str(encoded).expect("parse legacy config");
         let migrated = decoded.validated().expect("validate legacy config");
-        assert_eq!(migrated.terminal.font_size, 10.0);
+        assert!((migrated.terminal.font_size - 10.0).abs() < f32::EPSILON);
 
         let mut customized = migrated;
         customized.appearance.typography_customized = true;
         customized.terminal.font_size = 12.0;
-        assert_eq!(
-            customized
-                .validated()
-                .expect("validate custom typography")
-                .terminal
-                .font_size,
-            12.0
-        );
+        let custom_font_size = customized
+            .validated()
+            .expect("validate custom typography")
+            .terminal
+            .font_size;
+        assert!((custom_font_size - 12.0).abs() < f32::EPSILON);
     }
 
     #[test]

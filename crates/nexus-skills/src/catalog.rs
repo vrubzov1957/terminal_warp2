@@ -38,7 +38,6 @@ impl SkillCatalogEntry {
         format!("/skill install {}", self.id)
     }
 
-    #[must_use]
     pub fn search_terms(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.id.as_str())
             .chain(std::iter::once(self.name.as_str()))
@@ -242,7 +241,7 @@ fn valid_catalog_entry(entry: &SkillCatalogEntry) -> bool {
         && entry.aliases.iter().all(|alias| {
             !alias.trim().is_empty()
                 && alias.chars().count() <= 160
-                && !alias.chars().any(|character| character.is_control())
+                && !alias.chars().any(char::is_control)
         })
         && Version::parse(&entry.version).is_ok()
 }

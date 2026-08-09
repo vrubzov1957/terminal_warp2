@@ -23,6 +23,7 @@ pub enum IntentTipSuppressReason {
     LowConfidence,
     InvalidArguments,
     MissingDependency,
+    Dismissed,
     Stale,
     Slow,
     BackendError,
@@ -148,6 +149,8 @@ fn natural_intent_score(text: &str) -> u8 {
         "pretty",
         "logs",
         "ping",
+        "connect",
+        "ssh",
         "lookup",
         "закрой",
         "освободи",
@@ -166,6 +169,12 @@ fn natural_intent_score(text: &str) -> u8 {
         "извлеки",
         "создай",
         "логи",
+        "пинг",
+        "пропинг",
+        "подключ",
+        "ssh",
+        "сервер",
+        "адрес",
         "порт",
         "процесс",
     ];
@@ -214,6 +223,14 @@ mod tests {
         );
         assert_eq!(
             evaluate_eligibility(&input("convert demo.mov to mp4")),
+            EligibilityDecision::Eligible
+        );
+        assert_eq!(
+            evaluate_eligibility(&input("пропингуй адрес 8.8.8.8")),
+            EligibilityDecision::Eligible
+        );
+        assert_eq!(
+            evaluate_eligibility(&input("подключись к ssh серверу 1.2.3.4")),
             EligibilityDecision::Eligible
         );
     }

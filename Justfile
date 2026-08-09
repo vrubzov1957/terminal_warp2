@@ -7,7 +7,7 @@ bootstrap:
     ./scripts/bootstrap-macos.sh
 
 setup-cactus:
-    NEXUS_ACCEPT_CACTUS_LICENSE=1 ./scripts/setup-cactus-needle.sh
+    ./scripts/prepare-cactus-needle.sh
 
 static:
     python3 scripts/static-validate.py
@@ -34,7 +34,7 @@ qa:
     ./scripts/check.sh
 
 run:
-    RUST_LOG=${RUST_LOG:-nexus=info} cargo run -p nexus-app
+    ./scripts/run-dev.sh
 
 dev:
     ./scripts/dev-macos.sh

@@ -278,34 +278,31 @@ fn replace_integrity_hash(source: &str, sha256: &str) -> String {
     let had_trailing_newline = source.ends_with('\n');
     let mut lines = source.lines().map(str::to_owned).collect::<Vec<_>>();
     let integrity_start = lines.iter().position(|line| line.trim() == "[integrity]");
-    match integrity_start {
-        Some(start) => {
-            let end = lines
-                .iter()
-                .enumerate()
-                .skip(start + 1)
-                .find_map(|(index, line)| {
-                    let trimmed = line.trim();
-                    (trimmed.starts_with('[') && trimmed.ends_with(']')).then_some(index)
-                })
-                .unwrap_or(lines.len());
-            if let Some(index) = (start + 1..end).find(|index| {
-                lines[*index]
-                    .split_once('=')
-                    .is_some_and(|(key, _)| key.trim() == "entrypoint_sha256")
-            }) {
-                lines[index] = format!("entrypoint_sha256 = \"{sha256}\"");
-            } else {
-                lines.insert(start + 1, format!("entrypoint_sha256 = \"{sha256}\""));
-            }
+    if let Some(start) = integrity_start {
+        let end = lines
+            .iter()
+            .enumerate()
+            .skip(start + 1)
+            .find_map(|(index, line)| {
+                let trimmed = line.trim();
+                (trimmed.starts_with('[') && trimmed.ends_with(']')).then_some(index)
+            })
+            .unwrap_or(lines.len());
+        if let Some(index) = (start + 1..end).find(|index| {
+            lines[*index]
+                .split_once('=')
+                .is_some_and(|(key, _)| key.trim() == "entrypoint_sha256")
+        }) {
+            lines[index] = format!("entrypoint_sha256 = \"{sha256}\"");
+        } else {
+            lines.insert(start + 1, format!("entrypoint_sha256 = \"{sha256}\""));
         }
-        None => {
-            if !lines.is_empty() && !lines.last().is_some_and(String::is_empty) {
-                lines.push(String::new());
-            }
-            lines.push("[integrity]".to_owned());
-            lines.push(format!("entrypoint_sha256 = \"{sha256}\""));
+    } else {
+        if !lines.is_empty() && !lines.last().is_some_and(String::is_empty) {
+            lines.push(String::new());
         }
+        lines.push("[integrity]".to_owned());
+        lines.push(format!("entrypoint_sha256 = \"{sha256}\""));
     }
     let mut result = lines.join("\n");
     if had_trailing_newline || !result.is_empty() {
@@ -368,8 +365,8 @@ fn atomic_replace(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
     const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = Sha256::digest(bytes);
     let mut result = String::with_capacity(digest.len() * 2);
     for byte in digest {
         result.push(char::from(HEX[usize::from(byte >> 4)]));

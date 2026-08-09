@@ -244,15 +244,15 @@ title = "Ping host"
 description = "Send four ICMP echo requests to a host."
 category = "network"
 risk = "network_request"
-keywords_en = ["ping host", "ping server"]
-keywords_ru = ["пингани хост", "проверь пинг", "ping сервер"]
-examples_en = ["ping example.com four times"]
-examples_ru = ["проверь ping example.com"]
+keywords_en = ["ping host", "ping server", "ping address"]
+keywords_ru = ["пингани хост", "проверь пинг", "пропингуй", "пропингуй адрес", "пропингуй хост", "ping сервер"]
+examples_en = ["ping example.com four times", "ping address 8.8.8.8"]
+examples_ru = ["проверь ping example.com", "пропингуй адрес 8.8.8.8", "пропингуй 8.8.8"]
 
 [recipe.parameters.host]
 type = "hostname"
 required = true
-description = "Hostname or IP address"
+description = "Hostname or IP address only; omit natural-language words such as address or адрес"
 
 [[recipe.renderer]]
 platform = "macos"
@@ -276,6 +276,47 @@ shells = ["powershell"]
 kind = "powershell_template"
 template = "Test-Connection {{host}} -Count 4"
 requires = []
+
+[[recipe]]
+id = "remote.ssh_connect"
+tool_name = "remote_ssh_connect"
+title = "Connect over SSH"
+description = "Open an interactive connection to a host using the local system OpenSSH client."
+category = "remote"
+risk = "network_request"
+keywords_en = ["connect ssh", "connect over ssh", "ssh server", "connect to server"]
+keywords_ru = ["подключись по ssh", "подключись к ssh", "ssh сервер", "зайди по ssh", "подключись к серверу"]
+examples_en = ["connect to ssh server 1.2.3.4"]
+examples_ru = ["подключись к ssh серверу 1.2.3.4", "зайди по ssh на example.com"]
+
+[recipe.parameters.host]
+type = "hostname"
+required = true
+description = "SSH hostname or IP address only; omit words such as server or сервер"
+
+[[recipe.renderer]]
+platform = "macos"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "ssh"
+args = ["{{host}}"]
+requires = ["ssh"]
+
+[[recipe.renderer]]
+platform = "linux"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "ssh"
+args = ["{{host}}"]
+requires = ["ssh"]
+
+[[recipe.renderer]]
+platform = "windows"
+shells = ["powershell"]
+kind = "argv"
+program = "ssh"
+args = ["{{host}}"]
+requires = ["ssh"]
 
 [[recipe]]
 id = "proc.top"

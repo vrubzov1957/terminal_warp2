@@ -3984,6 +3984,7 @@ dependencies = [
  "keyring",
  "nexus-context",
  "nexus-domain",
+ "nexus-history",
  "nexus-policy",
  "nexus-workspace-search",
  "pretty_assertions",

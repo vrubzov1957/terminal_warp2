@@ -256,12 +256,11 @@ pub(crate) fn run_command_bounded(
         .name("host-skill-stderr".to_owned())
         .spawn(move || read_limited(stderr, output_limit))?;
 
-    let (status, timed_out) = match child.wait_timeout(timeout)? {
-        Some(status) => (status, false),
-        None => {
-            let _ = child.kill();
-            (child.wait()?, true)
-        }
+    let (status, timed_out) = if let Some(status) = child.wait_timeout(timeout)? {
+        (status, false)
+    } else {
+        let _ = child.kill();
+        (child.wait()?, true)
     };
     let (stdout_bytes, stdout_truncated) = stdout_reader
         .join()

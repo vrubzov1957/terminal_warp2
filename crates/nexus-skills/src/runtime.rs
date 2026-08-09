@@ -76,10 +76,12 @@ impl std::fmt::Debug for PermissionPrompt {
 }
 
 impl PermissionPrompt {
+    #[must_use]
     pub fn allow_once(&self) -> bool {
         self.response.send(PermissionDecision::AllowOnce).is_ok()
     }
 
+    #[must_use]
     pub fn deny(&self) -> bool {
         self.response.send(PermissionDecision::Deny).is_ok()
     }
@@ -444,7 +446,7 @@ impl RuntimeState {
     fn invoke_process(
         &self,
         requested_binary: &str,
-        arguments: Vec<String>,
+        arguments: &[String],
         options: ProcessOptions,
     ) -> Result<ProcessRunRecord, MiniAppRuntimeError> {
         self.host_call()?;
@@ -467,13 +469,13 @@ impl RuntimeState {
             network: options.network || binary.network,
         };
 
-        let mut network_targets = detect_network_targets(&arguments);
+        let mut network_targets = detect_network_targets(arguments);
         if effective_options.network && network_targets.is_empty() {
             network_targets.push("any endpoint used by this invocation".to_owned());
         }
-        self.enforce_network(binary, &arguments, &network_targets)?;
+        self.enforce_network(binary, arguments, &network_targets)?;
 
-        for candidate in path_like_arguments(&arguments) {
+        for candidate in path_like_arguments(arguments) {
             let path = self
                 .guard
                 .resolve_existing(&candidate)
@@ -490,7 +492,7 @@ impl RuntimeState {
                         &path,
                         "allow declared binary to write outside the current directory",
                         Some(binary),
-                        &arguments,
+                        arguments,
                     )?;
                 } else {
                     self.enforce_read_path(
@@ -504,14 +506,14 @@ impl RuntimeState {
             self.enforce_workspace_write(
                 "allow declared binaries to write in the current directory for this action",
                 Some(binary),
-                &arguments,
+                arguments,
             )?;
         }
 
         let timeout = self.remaining_time()?;
         let record = invoke_declared_binary(
             binary,
-            &arguments,
+            arguments,
             self.guard.root(),
             timeout,
             self.limits.max_output_kib.saturating_mul(1024),
@@ -541,7 +543,7 @@ enum OutputKind {
 }
 
 pub(crate) fn execute(
-    package: Arc<SkillPackage>,
+    package: &SkillPackage,
     binaries: BTreeMap<String, ResolvedBinary>,
     workspace_root: PathBuf,
     arguments: Vec<String>,
@@ -825,9 +827,9 @@ fn package_module_environment(
                 )));
             }
         }
-        let loader = preload_for_require.get::<Value>(name.as_str())?;
-        let result = match loader {
-            Value::Function(loader) => loader.call::<Value>(name.as_str()),
+        let module_loader = preload_for_require.get::<Value>(name.as_str())?;
+        let result = match module_loader {
+            Value::Function(module_loader) => module_loader.call::<Value>(name.as_str()),
             _ => Err(mlua::Error::runtime(format!(
                 "package-local module {name:?} was not found"
             ))),
@@ -1144,10 +1146,10 @@ fn process_table(lua: &Lua, state: &Arc<RuntimeState>) -> mlua::Result<Table> {
         "run",
         lua.create_function(
             move |lua, (binary, args, options): (String, Table, Option<Table>)| {
-                let arguments = lua_array_to_strings(args)?;
+                let arguments = lua_array_to_strings(&args)?;
                 let options = process_options(options)?;
                 let record = run_state
-                    .invoke_process(&binary, arguments, options)
+                    .invoke_process(&binary, &arguments, options)
                     .map_err(mlua::Error::external)?;
                 process_record_to_lua(lua, record)
             },
@@ -1158,13 +1160,13 @@ fn process_table(lua: &Lua, state: &Arc<RuntimeState>) -> mlua::Result<Table> {
         "invoke",
         lua.create_function(move |lua, (binary, values): (String, Table)| {
             let arguments = if let Ok(args) = values.get::<Table>("args") {
-                lua_array_to_strings(args)?
+                lua_array_to_strings(&args)?
             } else {
-                lua_array_to_strings(values.clone())?
+                lua_array_to_strings(&values)?
             };
             let options = process_options(Some(values))?;
             let record = invoke_state
-                .invoke_process(&binary, arguments, options)
+                .invoke_process(&binary, &arguments, options)
                 .map_err(mlua::Error::external)?;
             process_record_to_lua(lua, record)
         })?,
@@ -1300,7 +1302,7 @@ fn os_table(
             // runtime remains generic and applies that manifest metadata rather
             // than embedding knowledge about individual utilities.
             let record = execute_state
-                .invoke_process(&program, arguments, ProcessOptions::default())
+                .invoke_process(&program, &arguments, ProcessOptions::default())
                 .map_err(mlua::Error::external)?;
             Ok((record.success, "exit", record.exit_code.unwrap_or(-1)))
         })?,
@@ -1449,7 +1451,7 @@ fn io_table(lua: &Lua, state: &Arc<RuntimeState>) -> mlua::Result<Table> {
             let (program, arguments) =
                 parse_command_line(&command).map_err(mlua::Error::external)?;
             let record = popen_state
-                .invoke_process(&program, arguments, ProcessOptions::default())
+                .invoke_process(&program, &arguments, ProcessOptions::default())
                 .map_err(mlua::Error::external)?;
             text_reader_table(lua, record.stdout, record.exit_code)
         })?,
@@ -1671,10 +1673,10 @@ fn read_line(file: &mut File) -> mlua::Result<Option<String>> {
             output.push(byte[0]);
         }
     }
-    if !consumed {
-        Ok(None)
-    } else {
+    if consumed {
         Ok(Some(String::from_utf8_lossy(&output).into_owned()))
+    } else {
+        Ok(None)
     }
 }
 
@@ -1939,7 +1941,7 @@ fn json_to_lua(lua: &Lua, value: JsonValue, depth: usize) -> mlua::Result<Value>
     }
 }
 
-fn lua_array_to_strings(table: Table) -> mlua::Result<Vec<String>> {
+fn lua_array_to_strings(table: &Table) -> mlua::Result<Vec<String>> {
     table
         .sequence_values::<Value>()
         .map(|value| value.map(|value| lua_value_to_string(&value)))
@@ -1964,6 +1966,17 @@ fn verify_binary_identity(binary: &ResolvedBinary) -> Result<(), MiniAppRuntimeE
         return Err(MiniAppRuntimeError::BinaryUnavailable(binary.id.clone()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut result = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        result.push(char::from(HEX[usize::from(byte >> 4)]));
+        result.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    result
 }
 
 #[cfg(test)]
@@ -2022,7 +2035,7 @@ ui = true
             "fs_scope = \"cwd_recursive\"\nmax_level = \"read\"",
         );
         let result = execute(
-            package,
+            package.as_ref(),
             BTreeMap::new(),
             root.path().to_path_buf(),
             Vec::new(),
@@ -2042,7 +2055,7 @@ ui = true
             "fs_scope = \"cwd_recursive\"\nmax_level = \"read\"",
         );
         let result = execute(
-            package,
+            package.as_ref(),
             BTreeMap::new(),
             root.path().to_path_buf(),
             vec!["first".to_owned(), "second".to_owned()],
@@ -2092,7 +2105,7 @@ max_host_calls = 1
         .expect("manifest");
         let package = Arc::new(SkillPackage::load(root.path()).expect("package"));
         let result = execute(
-            package,
+            package.as_ref(),
             BTreeMap::new(),
             root.path().to_path_buf(),
             Vec::new(),
@@ -2117,7 +2130,7 @@ max_host_calls = 1
             "fs_scope = \"cwd_recursive\"\nmax_level = \"read\"",
         );
         let result = execute(
-            package,
+            package.as_ref(),
             BTreeMap::new(),
             root.path().to_path_buf(),
             Vec::new(),
@@ -2139,7 +2152,7 @@ max_host_calls = 1
             "fs_scope = \"cwd_recursive\"\nmax_level = \"read\"",
         );
         execute(
-            package,
+            package.as_ref(),
             BTreeMap::new(),
             root.path().to_path_buf(),
             Vec::new(),
@@ -2167,7 +2180,7 @@ max_host_calls = 1
             "fs_scope = \"cwd_recursive\"\nmax_level = \"write\"",
         );
         execute(
-            package,
+            package.as_ref(),
             BTreeMap::new(),
             root.path().to_path_buf(),
             Vec::new(),
@@ -2183,17 +2196,17 @@ max_host_calls = 1
         let root = tempfile::tempdir().expect("root");
         let package = write_package(
             root.path(),
-            r#"local file = assert(io.open('roundtrip.txt', 'w+'))
+            r"local file = assert(io.open('roundtrip.txt', 'w+'))
 file:write('one\ntwo\n')
 assert(file:seek('set', 0) == 0)
 local lines = file:lines()
 assert(lines() == 'one')
 assert(lines() == 'two')
-file:close()"#,
+file:close()",
             "fs_scope = \"cwd_recursive\"\nmax_level = \"write\"",
         );
         execute(
-            package,
+            package.as_ref(),
             BTreeMap::new(),
             root.path().to_path_buf(),
             Vec::new(),
@@ -2212,7 +2225,7 @@ file:close()"#,
             "fs_scope = \"cwd_recursive\"\nmax_level = \"read\"",
         );
         execute(
-            package,
+            package.as_ref(),
             BTreeMap::new(),
             root.path().to_path_buf(),
             Vec::new(),
@@ -2221,15 +2234,4 @@ file:close()"#,
         )
         .expect("run");
     }
-}
-
-#[cfg(test)]
-fn hex_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut result = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        result.push(char::from(HEX[usize::from(byte >> 4)]));
-        result.push(char::from(HEX[usize::from(byte & 0x0f)]));
-    }
-    result
 }

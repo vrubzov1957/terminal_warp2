@@ -121,7 +121,7 @@ impl PreparedSkillAction {
             .spawn(move || {
                 let broker = PermissionBroker::new(worker_events.clone());
                 let event = match execute(
-                    package,
+                    package.as_ref(),
                     binaries,
                     workspace_root,
                     arguments,
@@ -329,7 +329,7 @@ impl SkillService {
                         ),
                     )));
                 }
-                let prepared = self.prepare_package(package, &workspace_root, arguments)?;
+                let prepared = Self::prepare_package(package, &workspace_root, arguments)?;
                 Ok(SkillCommandOutcome::Prepared(Arc::new(prepared)))
             }
             SkillCliCommand::DevelopmentInit { directory } => {
@@ -413,12 +413,12 @@ impl SkillService {
             .get(&id)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("mini-app {skill_id:?} is not installed"))?;
-        self.prepare_package(package, &workspace_root, arguments)
+        Self::prepare_package(package, &workspace_root, arguments)
     }
 
     pub fn install_from_folder(&self, source: impl AsRef<Path>) -> anyhow::Result<SkillSummary> {
         let package = SkillPackage::load(source.as_ref())?;
-        self.install_loaded_package(package)
+        self.install_loaded_package(&package)
     }
 
     fn install_catalog_artifact(
@@ -448,10 +448,10 @@ impl SkillService {
                 }),
             "catalog artifact kind does not match the catalog entry"
         );
-        self.install_loaded_package(package)
+        self.install_loaded_package(&package)
     }
 
-    fn install_loaded_package(&self, package: SkillPackage) -> anyhow::Result<SkillSummary> {
+    fn install_loaded_package(&self, package: &SkillPackage) -> anyhow::Result<SkillSummary> {
         let _mutation = self.mutations.lock();
         anyhow::ensure!(
             package.is_runnable(),
@@ -494,12 +494,10 @@ impl SkillService {
         }
 
         let had_previous = destination.exists();
-        if had_previous {
-            if let Err(error) = fs::rename(&destination, &backup) {
-                let _ = fs::remove_dir_all(&temporary);
-                let _ = fs::remove_dir(&transaction_root);
-                return Err(error.into());
-            }
+        if had_previous && let Err(error) = fs::rename(&destination, &backup) {
+            let _ = fs::remove_dir_all(&temporary);
+            let _ = fs::remove_dir(&transaction_root);
+            return Err(error.into());
         }
         if let Err(error) = fs::rename(&temporary, &destination) {
             let rollback = if had_previous {
@@ -600,7 +598,7 @@ impl SkillService {
                         ),
                     )));
                 }
-                let prepared = self.prepare_package(package, workspace_root, arguments)?;
+                let prepared = Self::prepare_package(package, workspace_root, arguments)?;
                 Ok(SkillCommandOutcome::Prepared(Arc::new(prepared)))
             }
             PackageReferenceResolution::Catalog(entry) => {
@@ -654,7 +652,6 @@ impl SkillService {
     }
 
     fn prepare_package(
-        &self,
         package: Arc<SkillPackage>,
         workspace_root: &Path,
         arguments: Vec<String>,
@@ -1241,15 +1238,14 @@ fn append_compat_warnings(
 
 fn default_roots(config: &SkillServiceConfig) -> (PathBuf, PathBuf, Vec<PathBuf>) {
     let project_dirs = ProjectDirs::from("dev", "nexus", "NexusTerminal");
-    let data_directory = project_dirs
-        .as_ref()
-        .map(|dirs| dirs.data_local_dir().to_path_buf())
-        .unwrap_or_else(|| {
+    let data_directory = project_dirs.as_ref().map_or_else(
+        || {
             env::var_os("HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("."))
+                .map_or_else(|| PathBuf::from("."), PathBuf::from)
                 .join(".nexus-terminal")
-        });
+        },
+        |dirs| dirs.data_local_dir().to_path_buf(),
+    );
     let managed = data_directory.join("skills");
     let catalog = config
         .catalog_cache_dir
@@ -1472,9 +1468,8 @@ fn canonical_working_directory(path: &Path) -> anyhow::Result<PathBuf> {
 
 fn resolve_user_path(working_directory: &Path, value: &str) -> PathBuf {
     if value == "~" || value.starts_with("~/") || value.starts_with("~\\") {
-        let home = env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| working_directory.to_path_buf());
+        let home =
+            env::var_os("HOME").map_or_else(|| working_directory.to_path_buf(), PathBuf::from);
         return if value == "~" {
             home
         } else {

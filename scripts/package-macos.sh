@@ -12,6 +12,9 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
 fi
 
 cd "$ROOT"
+if ! "$ROOT/scripts/prepare-cactus-needle.sh"; then
+  echo "[nexus-cactus] packaging without local command tips" >&2
+fi
 python3 scripts/generate-icons.py
 cargo build -p nexus-app --release
 

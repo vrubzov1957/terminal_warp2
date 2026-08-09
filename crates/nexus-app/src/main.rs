@@ -1,4 +1,7 @@
-use gpui::{App, AppContext, Application, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+use gpui::{
+    App, AppContext, Application, Menu, MenuItem, SystemMenuType, TitlebarOptions, WindowBounds,
+    WindowOptions, actions, px, size,
+};
 use gpui_component::{Root, Theme, highlighter::HighlightTheme};
 use nexus_domain::AppConfig;
 use nexus_ui::WorkspaceView;
@@ -23,10 +26,33 @@ fn main() -> anyhow::Result<()> {
     application.run(|cx: &mut App| {
         gpui_component::init(cx);
         nexus_ui::init(cx);
+        configure_native_application(cx);
         open_main_window(cx).expect("failed to open Nexus Terminal window");
     });
 
     Ok(())
+}
+
+actions!(nexus_terminal, [QuitNexus]);
+
+fn configure_native_application(cx: &mut App) {
+    // GPUI 0.2.2's own native-menu example activates the application and installs menus before
+    // opening the first window. On macOS this makes Nexus the NSApplication menu-bar owner rather
+    // than leaving the previously active application's name/menu visible above our window.
+    cx.activate(true);
+    cx.on_action(quit_nexus);
+    cx.set_menus(vec![Menu {
+        name: "Nexus Terminal".into(),
+        items: vec![
+            MenuItem::os_submenu("Services", SystemMenuType::Services),
+            MenuItem::separator(),
+            MenuItem::action("Quit Nexus Terminal", QuitNexus),
+        ],
+    }]);
+}
+
+fn quit_nexus(_: &QuitNexus, cx: &mut App) {
+    cx.quit();
 }
 
 fn open_main_window(cx: &mut App) -> anyhow::Result<()> {

@@ -1,7 +1,7 @@
 use crate::catalog::CommandRecipe;
 use nexus_cactus_runtime::{CactusError, CactusRuntime, CompletionResponse};
 use serde_json::json;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub trait IntentBackend {
     fn infer(
@@ -17,23 +17,50 @@ pub struct BackendResult {
     pub elapsed_ms: u32,
 }
 
+const RUNTIME_REDISCOVERY_COOLDOWN: Duration = Duration::from_secs(2);
+
 #[derive(Debug, Default)]
 pub struct CactusBackend {
     runtime: Option<CactusRuntime>,
-    permanently_unavailable: bool,
+    retry_runtime_after: Option<Instant>,
+    last_unavailable_error: Option<String>,
 }
 
 impl CactusBackend {
     fn ensure_runtime(&mut self) -> Result<&mut CactusRuntime, String> {
-        if self.permanently_unavailable {
-            return Err("Cactus runtime is unavailable for this process".to_owned());
-        }
         if self.runtime.is_none() {
+            let now = Instant::now();
+            if self
+                .retry_runtime_after
+                .is_some_and(|deadline| now < deadline)
+            {
+                return Err(self
+                    .last_unavailable_error
+                    .clone()
+                    .unwrap_or_else(|| "Cactus runtime is not staged yet".to_owned()));
+            }
             match CactusRuntime::discover_and_load() {
-                Ok(runtime) => self.runtime = Some(runtime),
+                Ok(runtime) => {
+                    let paths = runtime.paths().clone();
+                    tracing::info!(
+                        target: "nexus::cactus",
+                        library = %paths.library.display(),
+                        model = %paths.model.display(),
+                        "Cactus/Needle backend became available"
+                    );
+                    self.runtime = Some(runtime);
+                    self.retry_runtime_after = None;
+                    self.last_unavailable_error = None;
+                }
                 Err(CactusError::Unavailable(error) | CactusError::Initialization(error)) => {
-                    self.permanently_unavailable = true;
-                    tracing::warn!(target: "nexus::cactus", %error, "Cactus/Needle backend is unavailable; command tips degrade to existing Nexus ergonomics");
+                    self.retry_runtime_after = Some(now + RUNTIME_REDISCOVERY_COOLDOWN);
+                    self.last_unavailable_error = Some(error.clone());
+                    tracing::warn!(
+                        target: "nexus::cactus",
+                        %error,
+                        retry_after_ms = RUNTIME_REDISCOVERY_COOLDOWN.as_millis(),
+                        "Cactus/Needle backend is unavailable; Nexus will rediscover staged runtime/model artifacts without requiring an app restart"
+                    );
                     return Err(error);
                 }
                 Err(error) => return Err(error.to_string()),

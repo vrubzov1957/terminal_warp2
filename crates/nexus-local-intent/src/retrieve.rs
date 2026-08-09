@@ -40,19 +40,23 @@ pub fn retrieve_candidates<'a>(
                 .count();
             score += i32::try_from(common).unwrap_or(0);
         }
-        if recipe.category == "media"
-            && [
-                ".mov", ".mp4", ".mkv", ".webm", ".png", ".jpg", ".jpeg", ".webp",
-            ]
-            .iter()
-            .any(|extension| lower.contains(extension))
-        {
-            score += 2;
-        }
-        if recipe.category == "network" && lower.chars().any(|ch| ch.is_ascii_digit()) {
-            score += 1;
-        }
+        // Numeric hosts, ports and file extensions are context hints, not semantic intent.
+        // In iteration 72 they could give every network/media recipe a non-zero score, so an
+        // unmatched DevOps request reached Needle with several unrelated tools (for example SSH
+        // phrasing could be offered Ping). Only apply these bonuses after a keyword/example match.
         if score > 0 {
+            if recipe.category == "media"
+                && [
+                    ".mov", ".mp4", ".mkv", ".webm", ".png", ".jpg", ".jpeg", ".webp",
+                ]
+                .iter()
+                .any(|extension| lower.contains(extension))
+            {
+                score += 2;
+            }
+            if recipe.category == "network" && lower.chars().any(|ch| ch.is_ascii_digit()) {
+                score += 1;
+            }
             scored.push((score, recipe.id.as_str(), recipe));
         }
     }
@@ -97,5 +101,42 @@ mod tests {
                 .any(|recipe| recipe.id == "media.video_mp4")
         );
         assert!(candidates.len() <= 8);
+    }
+    #[test]
+    fn russian_ping_and_ssh_queries_keep_their_semantic_recipe_narrow() {
+        let catalog = CommandRecipeCatalog::built_in().expect("catalog");
+        let available = Arc::new(HashSet::from(["ping".to_owned(), "ssh".to_owned()]));
+        let request_for = |text: &'static str| IntentTipRequest {
+            generation: 1,
+            text: Arc::from(text),
+            platform: TargetPlatform::MacOs,
+            shell: ShellFamily::Zsh,
+            cwd: Arc::new(PathBuf::from("/tmp")),
+            in_git_repo: false,
+            available_commands: Arc::clone(&available),
+            max_candidate_tools: 8,
+            min_confidence: 0.72,
+            process_control_min_confidence: 0.8,
+            slow_deadline_ms: 250,
+            max_tip_bytes: 1024,
+            circuit_breaker_failures: 3,
+            circuit_breaker_cooldown_secs: 60,
+        };
+
+        let ping = retrieve_candidates(catalog.recipes(), &request_for("пропингуй адрес 8.8.8.8"));
+        assert_eq!(
+            ping.first().map(|recipe| recipe.id.as_str()),
+            Some("net.ping")
+        );
+
+        let ssh = retrieve_candidates(
+            catalog.recipes(),
+            &request_for("подключись к ssh серверу 1.2.3.4"),
+        );
+        assert_eq!(
+            ssh.first().map(|recipe| recipe.id.as_str()),
+            Some("remote.ssh_connect")
+        );
+        assert!(!ssh.iter().any(|recipe| recipe.id == "net.ping"));
     }
 }

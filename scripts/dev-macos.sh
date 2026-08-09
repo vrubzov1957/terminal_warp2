@@ -4,6 +4,10 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
+if ! "$ROOT/scripts/prepare-cactus-needle.sh"; then
+  echo "[nexus-cactus] continuing dev bundle without local command tips" >&2
+fi
+
 # Anchor new shells to the repository even when the .app binary is launched
 # from Finder or another process with an unrelated working directory.
 export NEXUS_INITIAL_CWD="${NEXUS_INITIAL_CWD:-$ROOT}"
@@ -26,6 +30,17 @@ cp packaging/macos/Info.plist "$CONTENTS/Info.plist"
 cp assets/icons/NexusTerminal.icns "$CONTENTS/Resources/NexusTerminal.icns"
 cp -R assets/themes "$CONTENTS/Resources/themes"
 cp -R assets/shell-integration "$CONTENTS/Resources/shell-integration"
+if [[ -d assets/models/needle-cq4 ]]; then
+  mkdir -p "$CONTENTS/Resources/models"
+  cp -R assets/models/needle-cq4 "$CONTENTS/Resources/models/needle-cq4"
+fi
+if [[ -d assets/cactus/macos ]]; then
+  mkdir -p "$CONTENTS/Resources/cactus"
+  cp -R assets/cactus/macos/. "$CONTENTS/Resources/cactus/"
+fi
+mkdir -p "$CONTENTS/Resources/licenses"
+cp third_party/cactus/LICENSE-CACTUS "$CONTENTS/Resources/licenses/Cactus-Engine-LICENSE.txt"
+cp third_party/needle/LICENSE-NEEDLE "$CONTENTS/Resources/licenses/Needle-LICENSE.txt"
 
 # Ad-hoc signing keeps the local development bundle internally coherent without
 # introducing a developer certificate requirement.

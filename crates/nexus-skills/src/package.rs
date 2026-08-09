@@ -183,12 +183,10 @@ impl SkillPackage {
             name: self.manifest.name.clone(),
             version: self.manifest.version.clone(),
             description: self.manifest.description.clone(),
-            trigger: self
-                .manifest
-                .trigger
-                .as_deref()
-                .map(|trigger| trigger.trim_start_matches('/').to_owned())
-                .unwrap_or_else(|| self.manifest.id.clone()),
+            trigger: self.manifest.trigger.as_deref().map_or_else(
+                || self.manifest.id.clone(),
+                |trigger| trigger.trim_start_matches('/').to_owned(),
+            ),
             content_hash: self.content_hash.clone(),
             runnable: self.is_runnable(),
             warning_count: self

@@ -137,8 +137,8 @@ impl PolicyEngine {
 fn access_allows(granted: AccessLevel, requested: AccessLevel) -> bool {
     match (granted, requested) {
         (_, AccessLevel::Deny) => false,
-        (AccessLevel::Admin, _) => true,
-        (AccessLevel::Write, AccessLevel::Read | AccessLevel::Write)
+        (AccessLevel::Admin, _)
+        | (AccessLevel::Write, AccessLevel::Read | AccessLevel::Write)
         | (AccessLevel::Execute, AccessLevel::Read | AccessLevel::Execute)
         | (AccessLevel::Read, AccessLevel::Read) => true,
         _ => false,
@@ -160,22 +160,15 @@ fn inherently_requires_approval(request: &CapabilityRequest) -> bool {
     matches!(
         (request.class, request.level),
         (
-            CapabilityClass::Process,
+            CapabilityClass::Process | CapabilityClass::Network | CapabilityClass::RemoteSession,
             AccessLevel::Execute | AccessLevel::Admin
         ) | (
-            CapabilityClass::WorkspaceFiles,
+            CapabilityClass::WorkspaceFiles | CapabilityClass::Git,
             AccessLevel::Write | AccessLevel::Admin
         ) | (
-            CapabilityClass::Git,
-            AccessLevel::Write | AccessLevel::Admin
-        ) | (
-            CapabilityClass::Network,
-            AccessLevel::Execute | AccessLevel::Admin
-        ) | (
-            CapabilityClass::RemoteSession,
-            AccessLevel::Execute | AccessLevel::Admin
-        ) | (CapabilityClass::Credentials, _)
-            | (CapabilityClass::DestructiveFilesystem, _)
+            CapabilityClass::Credentials | CapabilityClass::DestructiveFilesystem,
+            _
+        )
     )
 }
 

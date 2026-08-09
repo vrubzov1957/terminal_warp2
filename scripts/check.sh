@@ -17,9 +17,16 @@ python3 scripts/validate-iteration-69.py
 python3 scripts/validate-iteration-70.py
 python3 scripts/validate-iteration-71.py
 python3 scripts/validate-iteration-72.py
+python3 scripts/validate-iteration-73.py
+python3 scripts/validate-iteration-74.py
 cargo fmt --all -- --check
 cargo check --workspace --all-targets --all-features
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-features
+bash -n scripts/setup-cactus-needle.sh
+bash -n scripts/prepare-cactus-needle.sh
+bash -n scripts/run-dev.sh
+bash -n scripts/dev-macos.sh
+bash -n scripts/package-macos.sh
 bash -n assets/shell-integration/nexus-bash-integration.bash
 zsh -n assets/shell-integration/nexus-zsh-integration.zsh

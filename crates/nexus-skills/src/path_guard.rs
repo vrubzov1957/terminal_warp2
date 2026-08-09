@@ -2,6 +2,7 @@ use std::{
     env,
     ffi::OsStr,
     fs,
+    io::Write as _,
     path::{Component, Path, PathBuf},
 };
 
@@ -36,6 +37,10 @@ pub(crate) struct WorkspacePathGuard {
     root: PathBuf,
 }
 
+#[allow(
+    clippy::unused_self,
+    reason = "guard methods remain instance-bound so filesystem authority is carried by the workspace-scoped guard"
+)]
 impl WorkspacePathGuard {
     pub(crate) fn new(root: impl AsRef<Path>) -> Result<Self, PathGuardError> {
         let root = fs::canonicalize(root.as_ref()).map_err(PathGuardError::Io)?;
@@ -196,7 +201,6 @@ impl WorkspacePathGuard {
             .create_new(true)
             .open(&temporary)
             .map_err(PathGuardError::Io)?;
-        use std::io::Write as _;
         if let Err(error) = file
             .write_all(contents.as_bytes())
             .and_then(|()| file.sync_all())
@@ -415,11 +419,9 @@ fn activate_temporary_file(
     backup: &Path,
     had_previous: bool,
 ) -> Result<(), PathGuardError> {
-    if had_previous {
-        if let Err(error) = fs::rename(destination, backup) {
-            let _ = fs::remove_file(temporary);
-            return Err(PathGuardError::Io(error));
-        }
+    if had_previous && let Err(error) = fs::rename(destination, backup) {
+        let _ = fs::remove_file(temporary);
+        return Err(PathGuardError::Io(error));
     }
     if let Err(error) = fs::rename(temporary, destination) {
         let rollback = if had_previous {

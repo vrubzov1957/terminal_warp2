@@ -2,7 +2,6 @@ use crate::{
     manifest::{BinaryAccess, BinaryRequirement, parse_lenient_version},
     process::run_command_bounded,
 };
-use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 use regex::Regex;
 use semver::Version;
@@ -12,6 +11,7 @@ use std::{
     env, fs,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
+    sync::LazyLock,
     time::{Duration, SystemTime},
 };
 
@@ -20,8 +20,8 @@ const PROBE_OUTPUT_LIMIT: usize = 64 * 1024;
 const BINARY_CHECK_CACHE_LIMIT: usize = 256;
 const BINARY_FINGERPRINT_WINDOW: usize = 64 * 1024;
 
-static BINARY_CHECK_CACHE: Lazy<Mutex<BTreeMap<String, BinaryCheck>>> =
-    Lazy::new(|| Mutex::new(BTreeMap::new()));
+static BINARY_CHECK_CACHE: LazyLock<Mutex<BTreeMap<String, BinaryCheck>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BinaryFileIdentity {

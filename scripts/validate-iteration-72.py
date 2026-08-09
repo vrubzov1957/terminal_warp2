@@ -59,9 +59,9 @@ checks = {
         and "available_commands_for_environment(" in PANE
         and "This is cache-only" in PANE
     ),
-    "catalog is external TOML with exactly 25 curated cross-platform recipes": (
+    "catalog retains the iteration-72 curated cross-platform recipe baseline": (
         RECIPES.get("schema_version") == 1
-        and len(recipes) == 25
+        and len(recipes) >= 25
         and all(len(r.get("renderer", [])) >= 3 for r in recipes)
         and all(r.get("examples_en") and r.get("examples_ru") for r in recipes)
         and "include_str!(\"../../../assets/intent/command-recipes.toml\")" in CATALOG_RS
@@ -136,8 +136,12 @@ checks = {
         and (ROOT / "third_party/cactus/LICENSE-CACTUS").is_file()
         and (ROOT / "third_party/needle/LICENSE-NEEDLE").is_file()
         and "python3 scripts/validate-iteration-72.py" in CHECK
-        and PROJECT.get("iteration") == 72
-        and PROJECT.get("candidate_path", "").endswith("iteration-72-work")
+        and PROJECT.get("iteration", 0) >= 72
+        and PROJECT.get("project_id") == "nexus-terminal"
+        and (
+            PROJECT.get("iteration") > 72
+            or PROJECT.get("candidate_path", "").endswith("iteration-72-work")
+        )
         and "## 0.3.72 — 2026-08-08" in CHANGELOG
         and "## Iteration 72 local Cactus/Needle command tips" in BUILD
         and "## Iteration 72 — local Cactus/Needle command tips" in DECISIONS

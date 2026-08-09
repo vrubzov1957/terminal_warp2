@@ -109,12 +109,12 @@ fn worker_loop(receiver: Receiver<Job>, catalog: CommandRecipeCatalog) {
         let started = Instant::now();
         let result = process_request(&mut backend, &catalog, &job.request);
         let elapsed = started.elapsed();
-        let unhealthy = elapsed > Duration::from_millis(job.request.slow_deadline_ms)
-            || matches!(
-                &result,
-                IntentTipResult::NoMatch(IntentTipSuppressReason::BackendError)
-                    | IntentTipResult::Unavailable
-            );
+        // A missing optional runtime/model is not an inference health failure. In particular,
+        // source-archive replacement can temporarily remove gitignored staged artifacts while
+        // the persistent Cactus cache is still valid. Keep rediscovery responsive instead of
+        // turning three "Unavailable" results into a 60-second user-visible blackout.
+        let unhealthy =
+            result_counts_toward_circuit_breaker(&result, elapsed, job.request.slow_deadline_ms);
         if unhealthy {
             consecutive_slow_or_failed = consecutive_slow_or_failed.saturating_add(1);
             if consecutive_slow_or_failed >= job.request.circuit_breaker_failures.max(1) {
@@ -134,6 +134,21 @@ fn worker_loop(receiver: Receiver<Job>, catalog: CommandRecipeCatalog) {
         let _ = job.result.send(result);
     }
     tracing::info!(target: "nexus::intent_tip", "local Cactus/Needle intent worker stopped");
+}
+
+fn result_counts_toward_circuit_breaker(
+    result: &IntentTipResult,
+    elapsed: Duration,
+    slow_deadline_ms: u64,
+) -> bool {
+    if matches!(result, IntentTipResult::Unavailable) {
+        return false;
+    }
+    elapsed > Duration::from_millis(slow_deadline_ms)
+        || matches!(
+            result,
+            IntentTipResult::NoMatch(IntentTipSuppressReason::BackendError)
+        )
 }
 
 fn process_request<B: IntentBackend>(
@@ -241,6 +256,20 @@ mod tests {
     use crate::{TargetPlatform, backend::MockBackend};
     use nexus_domain::ShellFamily;
     use std::{collections::HashSet, path::PathBuf, sync::Arc};
+
+    #[test]
+    fn unavailable_backend_never_opens_slow_error_circuit_breaker() {
+        assert!(!result_counts_toward_circuit_breaker(
+            &IntentTipResult::Unavailable,
+            Duration::from_secs(5),
+            250,
+        ));
+        assert!(result_counts_toward_circuit_breaker(
+            &IntentTipResult::NoMatch(IntentTipSuppressReason::BackendError),
+            Duration::from_millis(1),
+            250,
+        ));
+    }
 
     fn request(text: &str) -> IntentTipRequest {
         IntentTipRequest {

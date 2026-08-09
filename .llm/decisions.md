@@ -188,3 +188,25 @@
 - The documented Cactus C FFI currently does not expose the CLI's backend selector, so Nexus uses the supported engine default rather than binding undocumented symbols merely to force CPU.
 - Skills/Mini-Apps remain a future typed seam and are not executable from this command-tip path.
 - Terminal performance invariants from iterations 59/69 remain untouched; tip rendering is outside timeline geometry.
+## Iteration 73 — polish and iteration-72 QA repair
+
+- `archive_v72.zip` is the authoritative iteration-73 source; `it72cargo.md` is treated as the exact native failure inventory, while the roadmap/Cactus documents are context only.
+- Accidental suggestion duplication is blocked at the final inline-suggestion safety boundary rather than deleting or rewriting history: a whole-buffer continuation equal to the current draft (including whitespace-normalized equality) is never shown as ghost text.
+- Initial GPUI window creation must be followed by `App::activate(true)`, matching the GPUI 0.2.2 native application lifecycle; reopen keeps its existing activation. No custom macOS traffic lights or frameless replacement are introduced.
+- The floating down action has two semantics by position: for the newest block it is an explicit exact-tail/follow action using GPUI's native `item_ix == item_count` sentinel; for older blocks it remains a bounded block-footer reveal. `ListState` remains the only scroll model.
+- Cactus command tips own plain Tab only while a current validated tip is visible, including GPUI's captured `IndentInline` action path. Otherwise completion behavior is unchanged; Right Arrow remains history-ghost-only and Tab never submits.
+- Cactus retrieval is semantic-first. Numeric hosts/ports and file extensions may boost an already semantically matched recipe but cannot create a candidate alone. The raw natural-language query is not stripped before Needle, so IPv4-like dotted tokens survive.
+- `remote.ssh_connect` is a local shell-command recipe using the system `ssh` binary, not Enhanced Remote/SSH session authority. It only inserts visible shell text and therefore stays within the iteration-72 command-tip contract.
+- The first-party command-tip catalog grows from 25 to 26 recipes; historical iteration-72 validation now checks its baseline as `>=25` and later project iterations without freezing future catalog growth.
+- Iteration-59 output chunk/cache/direct-render invariants and iteration-69 lossless merge/repaint-coalescing remain untouched.
+## Iteration 74 — target-Mac feedback repair
+
+- `it73log.md` is authoritative runtime evidence for this iteration: the query passed eligibility and selected `net.ping`; failure occurred because the Cactus runtime/model staging was absent after source replacement. Do not compensate by broadening heuristics or adding fake deterministic tips.
+- Generated Cactus/Needle artifacts have two layers: a durable per-user cache survives repository/archive replacement; `assets/models/needle-cq4` and `assets/cactus/<platform>/<arch>` are disposable gitignored staging for packaging. The exact pinned legacy iteration-72 build may be migrated only after revision/hash validation.
+- Cache recovery is not fresh acquisition. It performs no network/build/license acceptance. Fresh Cactus acquisition remains behind explicit `LICENSE-CACTUS` consent.
+- Optional runtime absence is `Unavailable`, not an inference-health strike. It cannot open the slow/error circuit breaker; the backend periodically rediscovers artifacts so setup/recovery can take effect without an application restart.
+- Escape owns command-tip dismissal when no higher-priority modal/selection surface consumes it. Dismissal persists by text-edit latch, not editor generation, because focus/semantic refresh can advance generations without user input.
+- The red `Interrupt` requirement applies to the pinned running-command bar; reuse the existing `interrupt_action_button` instead of changing action semantics or adding a second danger palette.
+- macOS application recognition should use GPUI's supported application lifecycle: activate + `set_menus` before the first window. Do not introduce raw AppKit, frameless replacement or custom traffic lights while GPUI 0.2.2 provides native menu ownership directly.
+- The iteration-59/69 terminal hot path and iteration-71/73 suggestion ownership remain release invariants.
+

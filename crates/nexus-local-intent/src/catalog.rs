@@ -228,8 +228,9 @@ mod tests {
     #[test]
     fn built_in_catalog_has_curated_platform_recipes() {
         let catalog = CommandRecipeCatalog::built_in().expect("catalog parses");
-        assert_eq!(catalog.recipes().len(), 25);
+        assert_eq!(catalog.recipes().len(), 26);
         assert!(catalog.by_tool_name("net_close_port").is_some());
+        assert!(catalog.by_tool_name("remote_ssh_connect").is_some());
         assert!(catalog.dependencies().iter().any(|name| name == "ffmpeg"));
         let schema = catalog
             .by_tool_name("net_close_port")

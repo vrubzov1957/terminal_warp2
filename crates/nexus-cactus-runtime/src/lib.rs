@@ -142,7 +142,7 @@ impl CactusRuntime {
     pub fn discover_and_load() -> Result<Self, CactusError> {
         let Some(paths) = RuntimePaths::discover() else {
             return Err(CactusError::Unavailable(
-                "set NEXUS_CACTUS_LIBRARY/NEXUS_NEEDLE_MODEL or run scripts/setup-cactus-needle.sh"
+                "set NEXUS_CACTUS_LIBRARY/NEXUS_NEEDLE_MODEL, run `just run` to restore a previous pinned cache, or run scripts/setup-cactus-needle.sh after reviewing the Cactus license"
                     .to_owned(),
             ));
         };
@@ -350,6 +350,18 @@ fn c_string_lossy(ptr: *const c_char) -> String {
         .into_owned()
 }
 
+fn cactus_cache_root() -> Option<PathBuf> {
+    if let Some(path) = env::var_os("NEXUS_CACTUS_CACHE") {
+        return Some(PathBuf::from(path));
+    }
+    if let Some(path) = env::var_os("XDG_CACHE_HOME") {
+        return Some(PathBuf::from(path).join("nexus-terminal/cactus"));
+    }
+    env::var_os("HOME")
+        .map(PathBuf::from)
+        .map(|home| home.join(".cache/nexus-terminal/cactus"))
+}
+
 fn discover_model_path() -> Option<PathBuf> {
     if let Some(path) = env::var_os("NEXUS_NEEDLE_MODEL").map(PathBuf::from)
         && path.is_dir()
@@ -358,6 +370,7 @@ fn discover_model_path() -> Option<PathBuf> {
     }
     let exe = env::current_exe().ok();
     let cwd = env::current_dir().ok();
+    let cache = cactus_cache_root();
     let candidates = [
         exe.as_deref()
             .and_then(|path| path.parent())
@@ -367,6 +380,7 @@ fn discover_model_path() -> Option<PathBuf> {
             .map(|path| path.join("models/needle-cq4")),
         cwd.as_deref()
             .map(|path| path.join("assets/models/needle-cq4")),
+        cache.as_deref().map(|path| path.join("models/needle-cq4")),
     ];
     candidates.into_iter().flatten().find(|path| path.is_dir())
 }
@@ -379,6 +393,7 @@ fn discover_library_path() -> Option<PathBuf> {
     }
     let exe = env::current_exe().ok();
     let cwd = env::current_dir().ok();
+    let cache = cactus_cache_root();
     let mut roots = Vec::new();
     if let Some(parent) = exe.as_deref().and_then(|path| path.parent()) {
         roots.push(parent.join("../Resources/cactus"));
@@ -387,6 +402,11 @@ fn discover_library_path() -> Option<PathBuf> {
     if let Some(cwd) = cwd {
         roots.push(cwd.join("assets/cactus"));
         roots.push(cwd.join("third_party/cactus/runtime"));
+    }
+    if let Some(cache) = cache {
+        // Only the stable cache is trusted here. `scripts/prepare-cactus-needle.sh` validates the
+        // exact legacy git revision before migrating an older iteration-72 build into this path.
+        roots.push(cache.join("runtime"));
     }
     for root in roots {
         if let Some(found) = find_library_bounded(&root, 0) {

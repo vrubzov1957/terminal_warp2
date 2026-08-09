@@ -25,8 +25,10 @@ for tool in git curl unzip cmake python3; do
 done
 
 sha256_file() {
-  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{print $1}'
-  else shasum -a 256 "$1" | awk '{print $1}'
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
   fi
 }
 
@@ -36,7 +38,12 @@ case "$(uname -s)" in
   *) echo "Cactus native desktop backend is not certified by this setup script on $(uname -s). Windows remains feature-gated until native CI proof." >&2; exit 3 ;;
 esac
 arch="$(uname -m)"
-mkdir -p "$CACHE" "$ROOT/assets/models" "$ROOT/assets/cactus/$platform/$arch"
+mkdir -p \
+  "$CACHE" \
+  "$CACHE/models" \
+  "$CACHE/runtime/$platform/$arch" \
+  "$ROOT/assets/models" \
+  "$ROOT/assets/cactus/$platform/$arch"
 
 echo "[nexus-cactus] downloading/verifying Needle CQ4..."
 zip="$CACHE/needle-cq4.zip"
@@ -51,19 +58,26 @@ fi
 tmp_model="$CACHE/needle-unpack.tmp"
 rm -rf "$tmp_model" && mkdir -p "$tmp_model"
 unzip -q -o "$zip" -d "$tmp_model"
-model_dst="$ROOT/assets/models/needle-cq4"
-rm -rf "$model_dst.tmp" && mkdir -p "$model_dst.tmp"
+cache_model="$CACHE/models/needle-cq4"
+rm -rf "$cache_model.tmp" && mkdir -p "$cache_model.tmp"
 # The official bundle may contain either files directly or one top-level directory.
 shopt -s dotglob nullglob
 entries=("$tmp_model"/*)
 if [[ ${#entries[@]} -eq 1 && -d "${entries[0]}" ]]; then
-  cp -R "${entries[0]}/." "$model_dst.tmp/"
+  cp -R "${entries[0]}/." "$cache_model.tmp/"
 else
-  cp -R "$tmp_model/." "$model_dst.tmp/"
+  cp -R "$tmp_model/." "$cache_model.tmp/"
 fi
+printf '%s  needle-cq4.zip\n' "$NEEDLE_SHA" > "$cache_model.tmp/NEXUS_SOURCE_SHA256"
+rm -rf "$cache_model"
+mv "$cache_model.tmp" "$cache_model"
+
+# Keep the durable copy outside the repository, then stage a gitignored copy for packaging.
+model_dst="$ROOT/assets/models/needle-cq4"
+rm -rf "$model_dst.tmp" && mkdir -p "$model_dst.tmp"
+cp -R "$cache_model/." "$model_dst.tmp/"
 rm -rf "$model_dst"
 mv "$model_dst.tmp" "$model_dst"
-echo "$NEEDLE_SHA  needle-cq4.zip" > "$model_dst/NEXUS_SOURCE_SHA256"
 
 echo "[nexus-cactus] checking out Cactus $CACTUS_VERSION ($CACTUS_REV)..."
 src="$CACHE/cactus-src"
@@ -84,14 +98,31 @@ echo "[nexus-cactus] building native Cactus Engine..."
   cactus build --python
 )
 
-lib="$(find "$src" -type f -name "$lib_pattern" -print | head -n 1)"
+lib="$(python3 - "$src" "$lib_pattern" <<'PY'
+import os
+import sys
+
+root, filename = sys.argv[1:]
+for base, _dirs, files in os.walk(root):
+    if filename in files:
+        print(os.path.join(base, filename))
+        break
+PY
+)"
 [[ -n "$lib" && -f "$lib" ]] || { echo "Could not find built $lib_pattern under $src" >&2; exit 1; }
-cp "$lib" "$ROOT/assets/cactus/$platform/$arch/$lib_pattern"
+cache_runtime="$CACHE/runtime/$platform/$arch/$lib_pattern"
+cp "$lib" "$cache_runtime.tmp"
+mv "$cache_runtime.tmp" "$cache_runtime"
+repo_runtime="$ROOT/assets/cactus/$platform/$arch/$lib_pattern"
+cp "$cache_runtime" "$repo_runtime.tmp"
+mv "$repo_runtime.tmp" "$repo_runtime"
 
 cat <<MSG
 [nexus-cactus] ready
-  model:   $model_dst
-  runtime: $ROOT/assets/cactus/$platform/$arch/$lib_pattern
+  model:          $model_dst
+  runtime:        $repo_runtime
+  cached model:   $cache_model
+  cached runtime: $cache_runtime
 Run with detailed local inference logs:
   RUST_LOG='nexus=info,nexus::cactus=debug,nexus::intent_tip=debug' cargo run -p nexus-app
 MSG

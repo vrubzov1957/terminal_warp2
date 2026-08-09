@@ -1,3 +1,31 @@
+## Iteration 74 target-Mac feedback repair
+
+Iteration 74 uses the iteration-73 candidate that the user actually tested, with `it73log.md` as target-Mac evidence. The log proves eligibility/retrieval reached `net.ping`, then failed before model inference because the new source checkout no longer contained the gitignored Cactus/Needle artifacts; after three `Unavailable` results the old worker also opened its 60-second circuit breaker. The repair therefore targets artifact lifecycle and optional-backend health semantics rather than weakening the command-intent heuristics again.
+
+Release contracts for this iteration:
+
+- `just run` must restore a previously prepared pinned runtime/model from the persistent Nexus Cactus cache before `cargo run`; source-archive replacement must not disable an already set-up local feature.
+- Fresh Cactus acquisition/build remains explicitly license-gated. Cache recovery itself performs no network/build/license acceptance.
+- Cactus runtime discovery checks the durable cache directly; an unavailable runtime is retryable and cannot by itself trip the inference slow/error circuit breaker.
+- Escape cancels a Ready/Debouncing/InFlight command tip and suppresses rescheduling for identical composer text until the next real `InputEvent::Change`.
+- The pinned running-command `Interrupt` uses `Palette::danger()` / `Palette::danger_soft()` via the existing compact interrupt helper.
+- The native GPUI application is activated, a first application menu named `Nexus Terminal` is installed, and only then is the first window opened. This follows GPUI 0.2.2's own `set_menus` example instead of introducing raw AppKit/custom titlebar code.
+- Iteration-59 24-line chunks / 256-item cache / GPUI `ListState`, iteration-69 ordered merge/repaint coalescing and iteration-71/73 suggestion key semantics remain unchanged.
+
+Target-Mac acceptance after source checks:
+
+```bash
+cargo fmt --all -- --check
+cargo check --workspace --all-targets --all-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
+RUST_LOG='nexus=info,nexus::cactus=debug,nexus::intent_tip=debug' just run
+```
+
+For a machine that already prepared iteration 72/73 Cactus artifacts, `just run` must report recovery/readiness from the persistent cache and the next eligible query must proceed past `starting local Cactus/Needle command-tip inference` into native runtime/model initialization rather than printing the old `set NEXUS_CACTUS_LIBRARY/NEXUS_NEEDLE_MODEL` error. For a fresh machine, normal interactive `just run` may ask for explicit Cactus license consent; declining must still launch Nexus without command tips.
+
+Manual UI acceptance: with a tip visible press Esc and wait/focus elsewhere—the same tip must remain dismissed; edit one character and it may be scheduled again. Verify the pinned `Interrupt` text is softly red. Launch from another active app and verify the macOS menu bar shows/clicks `Nexus Terminal`, including Services and Quit.
+
 # Build and validation note
 
 ## Iteration 71 local contextual Next Command
@@ -931,3 +959,24 @@ RUST_LOG='nexus=info,nexus::cactus=debug,nexus::intent_tip=debug' cargo run -p n
 ```
 
 Iteration-59 24-line chunks, 256-item viewport caches, GPUI `ListState`, direct output renderer and iteration-69 no-op repaint coalescing are unchanged. The command tip is an absolute composer overlay and does not participate in timeline geometry.
+## Iteration 73 polish and iteration-72 QA repair
+
+Iteration 73 uses `archive_v72.zip` as the source of truth and treats `it72cargo.md` as the exact native QA defect list. The source fixes cover the missing `nexus-history` test dependency, stale Project Workspace test type assumptions, missing `nexus-ui` test imports and the Clippy findings recorded for policy/config/skills code. No workspace-wide Clippy suppression was introduced; stable manifest/config structs with intentionally independent booleans use local rationale-bearing allowances, while behavioral warnings were fixed directly.
+
+The user-visible polish is deliberately narrow. Inline ghost presentation now rejects a candidate whose continuation is the complete current draft again, preventing polluted history from producing `commandcommand` without deleting legitimate history. On macOS the initial GPUI launch now mirrors GPUI's native examples and explicitly calls `cx.activate(true)` after opening the first window, so AppKit can switch menu-bar ownership to Nexus. The newest block's floating down button uses the same exact `ListState` tail sentinel as composer submission, which preserves live bottom-follow when new output arrives; older block buttons still reveal only their own footer. The pinned-command `Interrupt` label uses the existing danger/danger-soft palette.
+
+Cactus/Needle remains a separate, non-executing local command-tip layer. The GPUI `IndentInline` capture path now gives a currently visible validated tip priority before file completion, closing the Tab path that bypassed the iteration-72 raw-key handler. The tip overlay no longer has both left/right anchors; it shrink-sizes to content and is bounded by the current window viewport. The lexical retriever no longer turns a numeric address/port into a semantic match for every network recipe. Russian `пропингуй ...` phrases are explicit Ping signals, the original dotted address text is still passed to Needle unchanged, and the catalog now includes a typed `remote.ssh_connect` recipe rendering the system `ssh` client for local DevOps requests.
+
+Dependency-free validation is `python3 scripts/validate-iteration-73.py` plus historical iteration 58-72 contracts. This host still does not provide Cargo/rustc/rustfmt/Clippy/zsh and is not macOS, therefore source work remains a PARTIAL candidate until these authoritative target gates are run:
+
+```bash
+cargo fmt --all -- --check
+cargo check --workspace --all-targets --all-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
+cargo build -p nexus-app --release
+RUST_LOG='nexus=info,nexus::cactus=debug,nexus::intent_tip=debug' just run
+```
+
+Target-Mac manual acceptance must verify application/menu-bar activation after switching from another app, native menu clickability, newest-active-block live follow after the floating down control, older-block local scrolling, Cactus Tab precedence, content-width tip geometry, the `8.8.8.8` Ping examples and SSH routing before promotion to `current`.
+

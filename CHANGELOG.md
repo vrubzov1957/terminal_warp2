@@ -1,3 +1,23 @@
+## 0.3.74 — 2026-08-09
+
+- Repaired the iteration-73 target-Mac Cactus regression: normal `just run` now restores the already prepared pinned Needle/Cactus artifacts from a durable user cache instead of losing them when gitignored source-tree staging is replaced; runtime discovery also knows that cache and backend availability is retryable without restarting Nexus.
+- Stopped treating optional-runtime absence as a model-health failure, so three missing-artifact requests no longer open the 60-second Cactus slow/error circuit breaker seen in the supplied run log.
+- Added Escape ownership for command tips: Esc cancels a visible or pending tip and latches dismissal until the composer text actually changes; focus/semantic refresh cannot resurrect the same tip.
+- Corrected the actual pinned running-command `Interrupt` control to use the existing soft danger helper.
+- Installed a real GPUI native application menu (`Nexus Terminal`, Services, Quit) after activation and before first-window creation, matching GPUI 0.2.2's native-menu lifecycle so macOS can own/show/click the Nexus menu bar under `just run`.
+- Made `just dev` / macOS packaging restore and bundle staged Cactus resources when available, while retaining explicit Cactus license consent for fresh acquisition/build.
+- Preserved iteration-59 terminal virtualization/rendering, iteration-69 repaint coalescing, iteration-71 Right Arrow history ghost and iteration-73 Tab semantics.
+
+## 0.3.73 — 2026-08-09
+
+- Repaired the concrete iteration-72 `cargo check`/`cargo test` source failures and the `clippy -D warnings` findings captured in `it72cargo.md`, keeping intentional public/config capability shapes explicit with narrowly-scoped lint rationale where structural refactors would change stable contracts.
+- Rejected accidental whole-command ghost duplication, including polluted-history candidates shaped like `draft + draft`, without mutating user history or changing Right Arrow acceptance semantics.
+- Activated the GPUI application immediately after the first window opens so macOS owns the active menu bar from launch; the existing native AppKit traffic-light/titlebar path remains intact.
+- Made the newest block's floating down control jump to GPUI's exact tail sentinel so subsequently appended live output keeps following; older block controls remain block-local.
+- Styled the pinned-command `Interrupt` action with the existing soft danger palette.
+- Polished Cactus tips: captured `Tab` now accepts a visible tip before file completion, the overlay shrinks to content with a viewport maximum, Russian ping/address phrasing is retained, numeric network hints no longer manufacture unrelated candidates, and a typed system-`ssh` DevOps recipe was added.
+- Preserved iteration-59 24-line output chunks / 256-item viewport cache and iteration-69 lossless merge / repaint-coalescing invariants.
+
 ## 0.3.72 — 2026-08-08
 
 - Added a separate local Cactus/Needle natural-language command-tip pipeline without changing iteration-71 contextual history ghost semantics.

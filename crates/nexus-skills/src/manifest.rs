@@ -75,6 +75,10 @@ pub enum PackageKind {
 /// readable so packages from the first dogfood iteration do not fail to parse,
 /// but they never raise the manifest permission ceiling.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "capabilities are an explicit independent permission set in the package schema"
+)]
 #[serde(default)]
 pub struct MiniAppCapabilities {
     pub context_read: bool,
@@ -711,6 +715,10 @@ impl SkillArgument {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "declarative UI flags are independent fields in the stable package schema"
+)]
 #[serde(default)]
 pub struct MiniAppUi {
     /// Enables the host-rendered launch form. Even when false, the picker can
@@ -1214,11 +1222,10 @@ fn push_argument_value(
 }
 
 fn valid_entrypoint_path(value: &str) -> bool {
-    if value.is_empty()
-        || !value.ends_with(".lua")
-        || value.starts_with('/')
-        || value.contains('\\')
-    {
+    let has_lua_extension = std::path::Path::new(value)
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("lua"));
+    if value.is_empty() || !has_lua_extension || value.starts_with('/') || value.contains('\\') {
         return false;
     }
     let mut components = value.split('/');

@@ -2970,6 +2970,9 @@ pub struct PaneView {
     fallback_suggestion_hidden_generation: Option<u64>,
     next_command_last_triggered_block: Option<BlockId>,
     intent_tip_state: IntentTipState,
+    // Escape dismisses the current/pending command tip until the composer text actually
+    // changes. Focus churn and semantic refreshes must not resurrect the same suggestion.
+    intent_tip_dismissed_until_edit: bool,
     intent_tip_cancellation: Option<CancellationToken>,
     intent_tip_task: Option<Task<()>>,
     session_bootstrap_phase: SessionBootstrapPhase,
@@ -3353,6 +3356,7 @@ impl PaneView {
             fallback_suggestion_hidden_generation: None,
             next_command_last_triggered_block: None,
             intent_tip_state: IntentTipState::Idle,
+            intent_tip_dismissed_until_edit: false,
             intent_tip_cancellation: None,
             intent_tip_task: None,
             session_bootstrap_phase: if spawn_session {
@@ -3565,6 +3569,10 @@ impl PaneView {
                         // PressEnter repairs the transient LF and accepts that selection.
                         return;
                     }
+                    // This InputEvent::Change is the sole re-arm boundary after Escape. Merely
+                    // focusing the composer or refreshing diagnostics for the same text must not
+                    // allow the dismissed tip to reappear.
+                    this.intent_tip_dismissed_until_edit = false;
                     let programmatic_change = this.programmatic_history_change;
                     if programmatic_change {
                         this.programmatic_history_change = false;
@@ -5201,6 +5209,10 @@ impl PaneView {
         drop(self.intent_tip_task.take());
         let config = self.config.ergonomics.autosuggestions.intent_tip.clone();
         let provider_enabled = config.enabled && config.provider.trim() == "cactus-needle";
+        if self.intent_tip_dismissed_until_edit {
+            self.intent_tip_state = IntentTipState::Suppressed(IntentTipSuppressReason::Dismissed);
+            return;
+        }
         let snapshot = self.controller.editor_snapshot.clone();
         let eligibility = evaluate_eligibility(&EligibilityInput {
             enabled: provider_enabled,
@@ -5285,6 +5297,7 @@ impl PaneView {
                         || this.controller.editor_generation != generation
                         || this.controller.editor_snapshot.text.as_ref() != expected_text.as_ref()
                         || this.history_incognito
+                        || this.intent_tip_dismissed_until_edit
                         || this.overlay.is_some()
                         || this.resolved_suggestion().is_some()
                     {
@@ -5328,6 +5341,7 @@ impl PaneView {
                 if cancellation.is_cancelled()
                     || this.controller.editor_generation != generation
                     || this.controller.editor_snapshot.text.as_ref() != expected_text.as_ref()
+                    || this.intent_tip_dismissed_until_edit
                 {
                     tracing::debug!(
                         target: "nexus::intent_tip",
@@ -8219,6 +8233,22 @@ impl PaneView {
             cx.notify();
             return;
         }
+        if self.current_intent_tip().is_some()
+            || matches!(
+                self.intent_tip_state,
+                IntentTipState::Debouncing { .. } | IntentTipState::InFlight { .. }
+            )
+        {
+            self.intent_tip_dismissed_until_edit = true;
+            self.invalidate_intent_tip(IntentTipSuppressReason::Dismissed);
+            tracing::debug!(
+                target: "nexus::intent_tip",
+                generation = self.controller.editor_generation,
+                "local command tip dismissed by Escape until composer input changes"
+            );
+            cx.notify();
+            return;
+        }
         if window.is_fullscreen() {
             // Native macOS fullscreen can hide the system titlebar until AppKit reveals it.
             // Escape therefore remains a deterministic, framework-level exit route even when
@@ -9546,7 +9576,7 @@ impl PaneView {
                                     }),
                                 ))
                             })
-                            .child(action_button(
+                            .child(interrupt_action_button(
                                 "interrupt-inline-capture",
                                 "Interrupt",
                                 cx.listener(|this, _, _, cx| {
@@ -9977,10 +10007,16 @@ impl PaneView {
     }
 
     fn scroll_to_timeline_block_bottom(&mut self, block_id: BlockId, cx: &mut Context<Self>) {
-        let footer_index = self
-            .timeline_virtual_model
-            .borrow()
-            .footer_index_for_block(block_id);
+        let (footer_index, is_latest_block) = {
+            let model = self.timeline_virtual_model.borrow();
+            (
+                model.footer_index_for_block(block_id),
+                model
+                    .blocks
+                    .last()
+                    .is_some_and(|block| block.record.id == block_id),
+            )
+        };
         let Some(footer_index) = footer_index else {
             self.pending_block_footer_reveal = None;
             self.pending_block_footer_reveal_passes = 0;
@@ -9988,10 +10024,26 @@ impl PaneView {
             return;
         };
 
-        self.pending_scroll_to_tail = false;
         self.hovered_scroll_to_bottom_block = None;
         self.pending_block_click = None;
         self.pending_timeline_pointer_origin = None;
+        if is_latest_block {
+            // The newest block's control is also an explicit request to follow its live tail.
+            // Use GPUI's exact-bottom sentinel (the same path as Enter) rather than revealing
+            // today's footer geometry. That keeps ListState bottom-pinned when more output rows
+            // are appended after the click. Older block controls remain block-scoped below.
+            self.pending_block_footer_reveal = None;
+            self.pending_block_footer_reveal_passes = 0;
+            self.pending_submission_scroll_to_tail = false;
+            self.pending_scroll_to_tail = false;
+            if let Some(offset) = exact_timeline_tail_offset(self.timeline_list.item_count()) {
+                self.timeline_list.scroll_to(offset);
+            }
+            cx.notify();
+            return;
+        }
+
+        self.pending_scroll_to_tail = false;
 
         if self.timeline_list.bounds_for_item(footer_index).is_some() {
             self.pending_block_footer_reveal = None;
@@ -11849,7 +11901,9 @@ impl PaneView {
             return;
         }
         cx.stop_propagation();
-        self.open_completion_with_trigger(CompletionTrigger::Tab, window, cx);
+        if !self.accept_intent_tip(window, cx) {
+            self.open_completion_with_trigger(CompletionTrigger::Tab, window, cx);
+        }
     }
 
     fn capture_input_move_up(&mut self, _: &MoveUp, window: &mut Window, cx: &mut Context<Self>) {
@@ -12314,7 +12368,7 @@ impl PaneView {
             "Live workspace search · Enter opens · Esc or empty Backspace returns to Shell"
                 .to_owned()
         } else if command_tip.is_some() {
-            "Tab use local command tip · → accept history hint · ⌃R history · ⇧⌘F search".to_owned()
+            "Tab use local command tip · Esc dismiss · → accept history hint · ⌃R history · ⇧⌘F search".to_owned()
         } else {
             "Tab complete · → accept hint · ⌃R history · ⇧⌘F search · ⌃T path".to_owned()
         };
@@ -12478,7 +12532,7 @@ impl PaneView {
                         )
                         .child("Running"),
                 )
-                .child(action_button(
+                .child(interrupt_action_button(
                     "interrupt-running-command",
                     "Interrupt",
                     cx.listener(|this, _, window, cx| {
@@ -12702,7 +12756,11 @@ impl PaneView {
                             div()
                                 .absolute()
                                 .left(px(COMPOSER_PROMPT_COLUMN_WIDTH + 4.0))
-                                .right(px(2.0))
+                                .max_w(pixels_max(
+                                    px(96.0),
+                                    window.viewport_size().width
+                                        - px(COMPOSER_PROMPT_COLUMN_WIDTH + 18.0),
+                                ))
                                 .bottom(px(metrics.editor_height + 1.0))
                                 .h(px(18.0))
                                 .flex()
@@ -19876,6 +19934,29 @@ fn action_button(
         .on_click(listener)
 }
 
+fn interrupt_action_button(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<String>,
+    listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .cursor_pointer()
+        .rounded_md()
+        .px_2()
+        .py_1()
+        .text_size(px(10.0))
+        .text_color(Palette::danger())
+        .opacity(0.82)
+        .hover(|this| {
+            this.bg(Palette::danger_soft())
+                .text_color(Palette::danger())
+                .opacity(1.0)
+        })
+        .child(label.into())
+        .on_click(listener)
+}
+
 fn funnel_icon(color: gpui::Rgba) -> impl IntoElement {
     div()
         .flex()
@@ -20553,8 +20634,21 @@ fn inline_suggestion_is_safe(suggestion: &Suggestion, buffer: &str) -> bool {
         && suggestion.full_text.starts_with(buffer)
         && suggestion.suffix.as_ref() == &suggestion.full_text[buffer.len()..]
         && !suggestion.suffix.is_empty()
+        && !suggestion_full_command_is_duplicated(buffer, suggestion.suffix.as_ref())
         && !suggestion.full_text.chars().any(char::is_control)
         && !suggestion.suffix.chars().any(char::is_control)
+}
+
+fn suggestion_full_command_is_duplicated(buffer: &str, suffix: &str) -> bool {
+    let buffer = buffer.trim();
+    let suffix = suffix.trim();
+    if buffer.len() < 5 || suffix.is_empty() {
+        return false;
+    }
+    if suffix == buffer {
+        return true;
+    }
+    buffer.split_whitespace().eq(suffix.split_whitespace())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -20873,25 +20967,26 @@ mod tests {
         build_workspace_search_preview, byte_offset_for_terminal_column,
         byte_range_to_input_positions, command_display_name, composer_metrics,
         composer_validation_color, composer_vertical_route, directory_change_command,
-        ellipsize_middle_text, explicit_editor_rows, floor_char_boundary,
-        foreground_keystroke_bytes, foreground_paste_bytes, git_context_summary,
-        git_review_render_rows, history_display_command, history_draft_command,
-        inline_capture_visible_for, inline_suggestion_is_safe, internal_command_query,
-        is_backspace_key, is_down_key, is_enter_key, is_escape_key, is_internal_command_draft,
-        is_overlay_enter_artifact, is_right_key, is_tab_key, is_up_key, known_internal_command,
-        merge_timeline_output, move_picker_selection_by_wheel, normalize_foreground_paste,
-        output_line_offset_to_item_index, parse_remote_shell_history, prompt_history_matches,
-        remove_inserted_newline_before_cursor, running_command_status,
+        ellipsize_middle_text, exact_timeline_tail_offset, explicit_editor_rows,
+        floor_char_boundary, foreground_keystroke_bytes, foreground_paste_bytes,
+        git_context_summary, git_review_render_rows, history_display_command,
+        history_draft_command, inline_capture_visible_for, inline_suggestion_is_safe,
+        internal_command_query, is_backspace_key, is_down_key, is_enter_key, is_escape_key,
+        is_internal_command_draft, is_overlay_enter_artifact, is_right_key, is_tab_key, is_up_key,
+        known_internal_command, merge_timeline_output, move_picker_selection_by_wheel,
+        normalize_foreground_paste, output_line_offset_to_item_index, parse_remote_shell_history,
+        prompt_history_matches, remove_inserted_newline_before_cursor, running_command_status,
         selected_timeline_block_ids_for, shell_diagnostics_enabled, skill_gui_arguments,
         snapshot_has_meaningful_activity, snapshot_repaint_required, snapshot_semantic_refreshes,
-        stabilized_bootstrap_phase, styled_line_fits_terminal_row, syntax_highlight_ranges,
-        terminal_ascii_repertoire, terminal_ascii_row_source, terminal_hard_wrap_ranges,
-        terminal_row_geometry, terminal_scene_source, timeline_fallback_item_range,
-        timeline_overdraw_pixels, timeline_selection_range_for, timeline_text_drag_exceeded,
-        transcript_line_selection_range, workspace_search_path_key,
+        stabilized_bootstrap_phase, styled_line_display_width, styled_line_fits_terminal_row,
+        syntax_highlight_ranges, terminal_ascii_repertoire, terminal_ascii_row_source,
+        terminal_hard_wrap_ranges, terminal_row_geometry, terminal_scene_source,
+        timeline_fallback_item_range, timeline_overdraw_pixels, timeline_selection_range_for,
+        timeline_text_drag_exceeded, transcript_line_selection_range, virtual_output_total_lines,
+        workspace_search_path_key,
     };
     use crate::semantic_output::ipv4_segments;
-    use gpui::{Keystroke, bounds, point, px, size};
+    use gpui::{Keystroke, SharedString, bounds, point, px, size};
     use gpui_component::input::Position;
     use nexus_domain::{
         BlockId, BlockRecord, BlockStatus, ByteRange, CommandSource, InteractionMode, PaneId,
@@ -20904,7 +20999,7 @@ mod tests {
     use nexus_picker::{OverlayKind, PickerItem, PickerState};
     use nexus_skills::{MiniAppUi, PackageKind, SkillArgument, SkillArgumentType, SkillSummary};
     use nexus_workspace_search::{SearchResultSource, WorkspaceSearchMatch};
-    use std::{collections::HashMap, fs, path::PathBuf, sync::Arc};
+    use std::{fs, path::PathBuf, sync::Arc};
     use uuid::Uuid;
 
     #[test]
@@ -22226,6 +22321,19 @@ mod tests {
             ..valid.clone()
         };
         assert!(!inline_suggestion_is_safe(&multiline, "uv run"));
+
+        let duplicated_buffer = "uv run start_server --port 8001";
+        let duplicate_command = Suggestion {
+            generation: 1,
+            replacement: ByteRange::new(0, duplicated_buffer.len()),
+            full_text: Arc::from("uv run start_server --port 8001uv run start_server --port 8001"),
+            suffix: Arc::from("uv run start_server --port 8001"),
+            source: CompletionSource::History,
+        };
+        assert!(!inline_suggestion_is_safe(
+            &duplicate_command,
+            duplicated_buffer
+        ));
 
         let token_replacement = Suggestion {
             replacement: ByteRange::new(3, 6),
