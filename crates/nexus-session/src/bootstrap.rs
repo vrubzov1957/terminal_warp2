@@ -127,24 +127,24 @@ fn prepare_bash(config: &ShellConfig, mut args: Vec<OsString>) -> io::Result<Boo
         let home = home_directory();
         let user_startup = if config.login {
             format!(
-                r#"if [[ -r {bash_profile} ]]; then
+                r"if [[ -r {bash_profile} ]]; then
   source {bash_profile}
 elif [[ -r {bash_login} ]]; then
   source {bash_login}
 elif [[ -r {profile} ]]; then
   source {profile}
 fi
-"#,
+",
                 bash_profile = bash_quote(&home.join(".bash_profile")),
                 bash_login = bash_quote(&home.join(".bash_login")),
                 profile = bash_quote(&home.join(".profile")),
             )
         } else {
             format!(
-                r#"if [[ -r {bashrc} ]]; then
+                r"if [[ -r {bashrc} ]]; then
   source {bashrc}
 fi
-"#,
+",
                 bashrc = bash_quote(&home.join(".bashrc")),
             )
         };
@@ -207,9 +207,7 @@ fn original_zdotdir() -> PathBuf {
 }
 
 fn home_directory() -> PathBuf {
-    env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/"))
+    env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from)
 }
 
 fn zsh_quote(path: &Path) -> String {

@@ -122,7 +122,8 @@ fn duration_average_ms(total: Duration, samples: u64) -> f64 {
     if samples == 0 {
         0.0
     } else {
-        total.as_secs_f64() * 1_000.0 / samples as f64
+        let bounded_samples = u32::try_from(samples).unwrap_or(u32::MAX);
+        total.as_secs_f64() * 1_000.0 / f64::from(bounded_samples)
     }
 }
 
@@ -201,8 +202,8 @@ impl Drop for SessionControl {
 }
 
 impl SessionHandle {
-    pub fn submit(&self, command: String) -> io::Result<BlockId> {
-        let command = prepare_command(&command, CommandSource::Typed)?;
+    pub fn submit(&self, command: &str) -> io::Result<BlockId> {
+        let command = prepare_command(command, CommandSource::Typed)?;
         let (ack_tx, ack_rx) = flume::bounded(1);
         self.inner
             .core_tx
@@ -224,15 +225,11 @@ impl SessionHandle {
 
     /// Queues a command without blocking the UI thread. The projection worker
     /// creates the semantic block and serializes the matching PTY write.
-    pub fn queue_submit(&self, command: String) -> io::Result<()> {
+    pub fn queue_submit(&self, command: &str) -> io::Result<()> {
         self.queue_submit_with_source(command, CommandSource::Typed)
     }
 
-    pub fn queue_submit_with_source(
-        &self,
-        command: String,
-        source: CommandSource,
-    ) -> io::Result<()> {
+    pub fn queue_submit_with_source(&self, command: &str, source: CommandSource) -> io::Result<()> {
         self.queue_submit_with_source_and_privacy(command, source, false)
     }
 
@@ -242,7 +239,7 @@ impl SessionHandle {
     /// command from its persistent history as well.
     pub fn queue_submit_private_with_source(
         &self,
-        command: String,
+        command: &str,
         source: CommandSource,
     ) -> io::Result<()> {
         self.queue_submit_with_source_and_privacy(command, source, true)
@@ -250,11 +247,11 @@ impl SessionHandle {
 
     fn queue_submit_with_source_and_privacy(
         &self,
-        command: String,
+        command: &str,
         source: CommandSource,
         suppress_shell_history: bool,
     ) -> io::Result<()> {
-        let command = prepare_command(&command, source)?;
+        let command = prepare_command(command, source)?;
         self.inner
             .core_tx
             .try_send(CoreCommand::QueueSubmit {
@@ -396,7 +393,7 @@ impl SessionManager {
             elapsed_ms = started_at.elapsed().as_millis(),
             "resolved local shell profile"
         );
-        Self::spawn_resolved(config, session_id, profile, started_at)
+        Self::spawn_resolved(config, session_id, &profile, started_at)
     }
 
     pub fn spawn_command(
@@ -412,13 +409,13 @@ impl SessionManager {
             pane_kind = ?command.pane_kind,
             "prepared managed terminal profile"
         );
-        Self::spawn_resolved(config, session_id, command, started_at)
+        Self::spawn_resolved(config, session_id, &command, started_at)
     }
 
     fn spawn_resolved(
         config: &AppConfig,
         session_id: SessionId,
-        profile: SessionCommand,
+        profile: &SessionCommand,
         started_at: Instant,
     ) -> Result<SessionIo, SessionSpawnError> {
         let pane_id = PaneId::new();
@@ -600,7 +597,7 @@ fn spawn_reader_worker(
                             break;
                         }
                     }
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                     Err(error) => {
                         let _ =
                             event_tx.send(SessionEvent::Fatal(format!("PTY read failed: {error}")));
@@ -624,7 +621,7 @@ fn spawn_writer_worker(
         .name(format!("nexus-pty-write-{session_id}"))
         .spawn(move || {
             while let Ok(bytes) = writer_rx.recv() {
-                if let Err(error) = writer.write_all(&bytes).and_then(|_| writer.flush()) {
+                if let Err(error) = writer.write_all(&bytes).and_then(|()| writer.flush()) {
                     let _ =
                         event_tx.send(SessionEvent::Fatal(format!("PTY write failed: {error}")));
                     break;
@@ -735,7 +732,8 @@ fn spawn_projection_worker(
                                 snapshot_dirty = false;
                             }
                         }
-                        Some(WorkerMessage::Bytes(Err(_))) => break,
+                        Some(WorkerMessage::Bytes(Err(_)))
+                        | Some(WorkerMessage::Command(Ok(CoreCommand::Shutdown) | Err(_))) => break,
                         Some(WorkerMessage::Command(Ok(CoreCommand::QueueSubmit {
                             command,
                             suppress_shell_history,
@@ -877,7 +875,6 @@ fn spawn_projection_worker(
                             );
                             snapshot_dirty = false;
                         }
-                        Some(WorkerMessage::Command(Ok(CoreCommand::Shutdown) | Err(_))) => break,
                         None => {}
                     }
 
@@ -958,7 +955,7 @@ fn spawn_wait_worker(
         .name("nexus-child-wait".to_owned())
         .spawn(move || match child.wait() {
             Ok(status) => {
-                let code = Some(status.exit_code() as i32);
+                let code = Some(status.exit_code().cast_signed());
                 let _ = core_tx.send(CoreCommand::ChildExited(code));
                 let _ = event_tx.send(SessionEvent::ChildExited(code));
             }

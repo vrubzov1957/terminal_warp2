@@ -37,6 +37,7 @@ pub struct EligibilityInput<'a> {
     pub enabled: bool,
     pub private: bool,
     pub remote: bool,
+    pub remote_supported: bool,
     pub interaction_mode: InteractionMode,
     pub text: &'a str,
     pub max_input_bytes: usize,
@@ -64,7 +65,7 @@ pub fn evaluate_eligibility(input: &EligibilityInput<'_>) -> EligibilityDecision
     if input.private {
         return EligibilityDecision::Suppressed(S::Private);
     }
-    if input.remote {
+    if input.remote && !input.remote_supported {
         return EligibilityDecision::Suppressed(S::Remote);
     }
     if !matches!(input.interaction_mode, InteractionMode::NativePrompt) {
@@ -163,6 +164,7 @@ mod tests {
             enabled: true,
             private: false,
             remote: false,
+            remote_supported: false,
             interaction_mode: InteractionMode::NativePrompt,
             text,
             max_input_bytes: 512,
@@ -194,6 +196,22 @@ mod tests {
         assert_eq!(
             evaluate_eligibility(&input("подключись к ssh серверу 1.2.3.4")),
             EligibilityDecision::Eligible
+        );
+    }
+
+    #[test]
+    fn verified_enhanced_remote_prompt_can_use_command_tips() {
+        let mut candidate = input("show docker processes");
+        candidate.remote = true;
+        candidate.remote_supported = true;
+        assert_eq!(
+            evaluate_eligibility(&candidate),
+            EligibilityDecision::Eligible
+        );
+        candidate.remote_supported = false;
+        assert_eq!(
+            evaluate_eligibility(&candidate),
+            EligibilityDecision::Suppressed(IntentTipSuppressReason::Remote)
         );
     }
 

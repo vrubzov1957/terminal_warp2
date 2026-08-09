@@ -85,8 +85,7 @@ impl IntegrationInstaller {
         let home = base.home_dir();
         let rc_path = match shell {
             SupportedShell::Zsh => std::env::var_os("ZDOTDIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| home.to_path_buf())
+                .map_or_else(|| home.to_path_buf(), PathBuf::from)
                 .join(".zshrc"),
             SupportedShell::Bash => home.join(".bashrc"),
         };
@@ -275,8 +274,8 @@ fn remove_block(content: &str, path: &Path) -> Result<(String, bool), Integratio
     } else {
         "\n"
     };
-    let before = content[..start].trim_end_matches(|ch| ch == '\r' || ch == '\n');
-    let after = content[end..].trim_start_matches(|ch| ch == '\r' || ch == '\n');
+    let before = content[..start].trim_end_matches(['\r', '\n']);
+    let after = content[end..].trim_start_matches(['\r', '\n']);
     let mut updated = String::new();
     updated.push_str(before);
     if !before.is_empty() && !after.is_empty() {

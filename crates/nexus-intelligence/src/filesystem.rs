@@ -325,6 +325,10 @@ fn normalized_options(value: &FileScanOptions) -> FileScanOptions {
 }
 
 #[derive(Clone, Copy)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "these are independent wire-status flags copied into FileScanBatch, not mutually exclusive state"
+)]
 struct FileScanBatchStatus {
     shallow: bool,
     complete: bool,

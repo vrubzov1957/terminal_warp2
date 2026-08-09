@@ -76,6 +76,14 @@ impl ParsedIntentInput {
     }
 
     #[must_use]
+    pub fn has_strong_anchor(&self) -> bool {
+        self.has_anchor(EntityAnchor::Integer)
+            || self.has_anchor(EntityAnchor::HostLike)
+            || self.has_anchor(EntityAnchor::Url)
+            || self.has_anchor(EntityAnchor::Dimensions)
+    }
+
+    #[must_use]
     pub fn has_anchor(&self, anchor: EntityAnchor) -> bool {
         match anchor {
             EntityAnchor::Integer => self
@@ -118,7 +126,13 @@ impl ParsedIntentInput {
     #[must_use]
     pub fn grounded_text(&self, value: &str) -> bool {
         let value = normalize_text(value);
-        !value.is_empty() && self.normalized.contains(&value)
+        if value.is_empty() {
+            return false;
+        }
+        self.entities
+            .iter()
+            .any(|entity| normalize_text(&entity.text) == value)
+            || contains_grounded_span(&self.normalized, &value)
     }
 
     #[must_use]
@@ -142,6 +156,20 @@ impl ParsedIntentInput {
             ) && normalize_text(&entity.text) == value
         })
     }
+}
+
+fn contains_grounded_span(text: &str, value: &str) -> bool {
+    text.match_indices(value).any(|(start, matched)| {
+        let before = text[..start].chars().next_back();
+        let end = start + matched.len();
+        let after = text[end..].chars().next();
+        before.is_none_or(|character| !grounding_continuation(character))
+            && after.is_none_or(|character| !grounding_continuation(character))
+    })
+}
+
+fn grounding_continuation(character: char) -> bool {
+    character.is_alphanumeric() || matches!(character, '_' | '-' | '.' | '/' | '\\' | ':' | '@')
 }
 
 #[must_use]
@@ -252,7 +280,9 @@ fn collect_technical_tokens(text: &str) -> BTreeSet<String> {
         "python",
         "python3",
         "ffmpeg",
+        "ffprobe",
         "magick",
+        "pandoc",
         "json",
         "http",
         "https",
@@ -402,6 +432,15 @@ mod tests {
         assert!(
             ParsedIntentInput::parse("ping address 8.8.8.8").has_anchor(EntityAnchor::HostLike)
         );
+    }
+
+    #[test]
+    fn grounding_requires_a_real_span_not_an_identifier_substring() {
+        let parsed = ParsedIntentInput::parse("show docker logs for api-server in production");
+        assert!(parsed.grounded_text("api-server"));
+        assert!(!parsed.grounded_text("api"));
+        assert!(!parsed.grounded_text("prod"));
+        assert!(parsed.grounded_text("production"));
     }
 
     #[test]

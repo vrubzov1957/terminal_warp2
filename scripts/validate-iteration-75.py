@@ -96,7 +96,11 @@ check(
     "semantic grounding and calibrated selective prediction",
     "validate_semantic_consistency" in compatibility
     and "argument_is_grounded" in compatibility
-    and "process-control action is not the learned router's primary semantic family" in compatibility
+    and (
+        "process-control action is not the learned router's primary semantic family" in compatibility
+        or "state-changing action is not the learned router's primary semantic family" in compatibility
+        or "state-changing action is not primary in the learned semantic neighborhood" in compatibility
+    )
     and "IntentConfidenceCalibrator" in confidence
     and "calibrated_confidence" in worker
     and "needle_confidence" in worker,
@@ -168,19 +172,29 @@ check(
     and "TIMELINE_VIEWPORT_CACHE_LIMIT: usize = 256" in pane,
 )
 
-# 11. Config defaults keep Cactus Tool RAG experimental/off.
+# 11. Iteration 75 exposed Tool RAG as an opt-in experiment. Forward revisions may
+# hard-disable it in production to preserve the mandatory nexus_no_match tool.
 config_rs = text("crates/nexus-domain/src/config.rs")
 example = text("config/nexus.example.toml")
-check(
-    "Cactus Tool RAG stays opt-in and bounded",
-    "pub tool_rag_top_k: usize" in config_rs
-    and "tool_rag_top_k: 0" in config_rs
-    and "tool_rag_top_k = 0" in example
-    and "tool_rag_top_k.min(4)" in backend,
-)
+project = json.loads(text(".llm/project.json"))
+if project.get("iteration", 0) >= 77:
+    tool_rag_safe = (
+        "pub tool_rag_top_k: usize" not in config_rs
+        and "tool_rag_top_k =" not in example
+        and '"tool_rag_top_k": 0' in backend
+        and "mandatory" in backend.lower()
+        and "nexus_no_match" in backend
+    )
+else:
+    tool_rag_safe = (
+        "pub tool_rag_top_k: usize" in config_rs
+        and "tool_rag_top_k: 0" in config_rs
+        and "tool_rag_top_k = 0" in example
+        and "tool_rag_top_k.min(4)" in backend
+    )
+check("Cactus Tool RAG policy preserves abstention", tool_rag_safe)
 
 # 12. Iteration metadata/docs/report scaffolding is updated.
-project = json.loads(text(".llm/project.json"))
 check(
     "iteration metadata is 75",
     project.get("iteration", 0) >= 75

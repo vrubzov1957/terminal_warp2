@@ -780,8 +780,12 @@ pub fn parse_unified_diff(input: &str) -> Vec<GitFileDiff> {
 fn parse_diff_git_paths(rest: &str) -> (Option<PathBuf>, Option<PathBuf>) {
     if rest.starts_with('"') {
         let mut parts = split_git_header_paths(rest);
-        let old = parts.next().map(strip_diff_prefix).map(PathBuf::from);
-        let new = parts.next().map(strip_diff_prefix).map(PathBuf::from);
+        let old = parts
+            .next()
+            .map(|value| PathBuf::from(strip_diff_prefix(&value)));
+        let new = parts
+            .next()
+            .map(|value| PathBuf::from(strip_diff_prefix(&value)));
         return (old, new);
     }
     if let Some((old, new)) = rest.split_once(" b/") {
@@ -841,12 +845,11 @@ fn split_git_header_paths(value: &str) -> impl Iterator<Item = String> + '_ {
     values.into_iter()
 }
 
-fn strip_diff_prefix(value: String) -> String {
+fn strip_diff_prefix(value: &str) -> &str {
     value
         .strip_prefix("a/")
         .or_else(|| value.strip_prefix("b/"))
-        .unwrap_or(&value)
-        .to_owned()
+        .unwrap_or(value)
 }
 
 fn unquote_git_path(value: &str) -> String {
@@ -1048,15 +1051,12 @@ where
     let stdout_reader = thread::spawn(move || read_capped(stdout, output_cap));
     let stderr_reader = thread::spawn(move || read_capped(stderr, 256 * 1024));
 
-    let status = match child.wait_timeout(timeout).map_err(GitReviewError::Spawn)? {
-        Some(status) => status,
-        None => {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = stdout_reader.join();
-            let _ = stderr_reader.join();
-            return Err(GitReviewError::TimedOut);
-        }
+    let Some(status) = child.wait_timeout(timeout).map_err(GitReviewError::Spawn)? else {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = stdout_reader.join();
+        let _ = stderr_reader.join();
+        return Err(GitReviewError::TimedOut);
     };
     let stdout = stdout_reader
         .join()

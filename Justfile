@@ -22,16 +22,28 @@ fmt-check:
     cargo fmt --all -- --check
 
 check:
-    cargo check --workspace --all-targets
+    cargo check --workspace --all-targets --all-features
 
 test:
-    cargo test --workspace
+    cargo test --workspace --all-features
 
 clippy:
-    cargo clippy --workspace --all-targets -- -D warnings
+    cargo clippy --workspace --all-targets --all-features -- -D warnings
 
 qa:
     ./scripts/check.sh
+
+# Safe default clean: removes only artifacts produced by Nexus workspace packages.
+# Third-party dependency artifacts remain cached, so the next build is not a full rebuild.
+clean: clean-recent
+
+clean-recent:
+    cargo clean --workspace
+
+# Rare recovery clean: Cargo removes the complete target directory, including dependency
+# artifacts. Source code, assets, config, Cactus models/cache outside target are untouched.
+clean-full:
+    cargo clean
 
 run:
     ./scripts/run-dev.sh

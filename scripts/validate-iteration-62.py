@@ -44,7 +44,10 @@ checks = {
         "if block.flags.private_submission" in PANE
         and "history_recorded.insert(block.id);" in PANE
         and PANE.count(".filter(|block| !block.flags.private_submission)") >= 2
-        and "queue_submit_private_with_source(command, source)" in PANE
+        and (
+            "queue_submit_private_with_source(command, source)" in PANE
+            or "queue_submit_private_with_source(&command, source)" in PANE
+        )
     ),
     "private palette is used by the active Private control": (
         "PRIVATE_SURFACE_HEX" in THEME

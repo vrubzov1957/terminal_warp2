@@ -18,6 +18,7 @@ pub enum ParameterKind {
     Dimensions,
     Enum,
     ContainerName,
+    ServiceName,
     GitRef,
     Glob,
     RegexLiteral,
@@ -102,9 +103,13 @@ pub fn validate_arguments(
                 }
                 TypedArgument::String(text)
             }
-            ParameterKind::ContainerName | ParameterKind::GitRef => {
-                TypedArgument::String(validate_text(value, 512, name)?)
+            ParameterKind::ContainerName => {
+                TypedArgument::String(validate_container_name(value, name)?)
             }
+            ParameterKind::ServiceName => {
+                TypedArgument::String(validate_service_name(value, name)?)
+            }
+            ParameterKind::GitRef => TypedArgument::String(validate_text(value, 512, name)?),
             ParameterKind::Glob | ParameterKind::RegexLiteral => {
                 TypedArgument::String(validate_text(value, 1024, name)?)
             }
@@ -163,6 +168,38 @@ fn validate_hostname(value: &Value, name: &str) -> Result<String, String> {
     }
 }
 
+fn validate_container_name(value: &Value, name: &str) -> Result<String, String> {
+    let text = validate_text(value, 255, name)?;
+    let mut characters = text.chars();
+    let Some(first) = characters.next() else {
+        return Err(format!("{name} is empty"));
+    };
+    if !first.is_ascii_alphanumeric()
+        || !characters.all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '_' | '.' | '-')
+        })
+    {
+        return Err(format!("{name} is not a safe Docker container name or ID"));
+    }
+    Ok(text)
+}
+
+fn validate_service_name(value: &Value, name: &str) -> Result<String, String> {
+    let text = validate_text(value, 255, name)?;
+    let mut characters = text.chars();
+    let Some(first) = characters.next() else {
+        return Err(format!("{name} is empty"));
+    };
+    if !first.is_ascii_alphanumeric()
+        || !characters.all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '_' | '.' | '-' | '@')
+        })
+    {
+        return Err(format!("{name} is not a safe service name"));
+    }
+    Ok(text)
+}
+
 fn valid_dimensions(value: &str) -> bool {
     let Some((width, height)) = value.split_once('x').or_else(|| value.split_once('X')) else {
         return false;
@@ -184,26 +221,57 @@ fn apply_safe_defaults(recipe: &CommandRecipe, arguments: &mut BTreeMap<String, 
         return;
     };
     let output = match recipe.id.as_str() {
-        "media.video_mp4" => replace_extension(input, "mp4"),
-        "media.extract_audio" => replace_extension(input, "mp3"),
+        "media.video_mp4" => derive_sibling_output(input, "mp4", "converted"),
+        "media.extract_audio" => derive_sibling_output(input, "mp3", "audio"),
+        "image.convert" => {
+            let Some(TypedArgument::String(format)) = arguments.get("format") else {
+                return;
+            };
+            derive_sibling_output(input, format, "converted")
+        }
+        "image.resize" => {
+            let extension = std::path::Path::new(input)
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .unwrap_or("png");
+            derive_sibling_output(input, extension, "resized")
+        }
+        "document.convert" => {
+            let Some(TypedArgument::String(format)) = arguments.get("format") else {
+                return;
+            };
+            let extension = if format == "markdown" {
+                "md"
+            } else {
+                format.as_str()
+            };
+            derive_sibling_output(input, extension, "converted")
+        }
         _ => return,
     };
     arguments.insert("output".to_owned(), TypedArgument::String(output));
 }
 
-fn replace_extension(path: &str, extension: &str) -> String {
+fn derive_sibling_output(path: &str, extension: &str, same_extension_suffix: &str) -> String {
     let path = std::path::Path::new(path);
     let stem = path
         .file_stem()
         .and_then(|stem| stem.to_str())
         .unwrap_or("output");
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty());
-    let filename = format!("{stem}.{extension}");
-    parent.map_or(filename.clone(), |parent| {
-        parent.join(filename).to_string_lossy().into_owned()
-    })
+    let existing_extension = path.extension().and_then(|value| value.to_str());
+    let same_extension =
+        existing_extension.is_some_and(|value| value.eq_ignore_ascii_case(extension));
+    let filename = if same_extension {
+        format!("{stem}-{same_extension_suffix}.{extension}")
+    } else {
+        format!("{stem}.{extension}")
+    };
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map_or_else(
+            || filename.clone(),
+            |parent| parent.join(&filename).to_string_lossy().into_owned(),
+        )
 }
 
 #[cfg(test)]
@@ -212,10 +280,65 @@ mod tests {
     use crate::catalog::CommandRecipeCatalog;
 
     #[test]
+    fn service_argument_cannot_become_an_option() {
+        let catalog = CommandRecipeCatalog::built_in().expect("catalog");
+        let recipe = catalog.by_tool_name("service_status").expect("recipe");
+        assert!(
+            validate_arguments(recipe, &serde_json::json!({"service":"nginx.service"})).is_ok()
+        );
+        assert!(validate_arguments(recipe, &serde_json::json!({"service":"--user"})).is_err());
+    }
+
+    #[test]
+    fn docker_container_argument_cannot_become_an_option() {
+        let catalog = CommandRecipeCatalog::built_in().expect("catalog");
+        let recipe = catalog.by_tool_name("docker_logs").expect("recipe");
+        assert!(validate_arguments(recipe, &serde_json::json!({"container":"api-1"})).is_ok());
+        assert!(validate_arguments(recipe, &serde_json::json!({"container":"--help"})).is_err());
+    }
+
+    #[test]
     fn port_is_bounded() {
         let catalog = CommandRecipeCatalog::built_in().expect("catalog");
         let recipe = catalog.by_tool_name("net_close_port").expect("recipe");
         assert!(validate_arguments(recipe, &serde_json::json!({"port": 8080})).is_ok());
         assert!(validate_arguments(recipe, &serde_json::json!({"port": 70000})).is_err());
+    }
+
+    #[test]
+    fn image_and_document_defaults_never_require_an_invented_output_path() {
+        let catalog = CommandRecipeCatalog::built_in().expect("catalog");
+        let resize = catalog.by_tool_name("image_resize").expect("resize");
+        let resize_arguments = validate_arguments(
+            resize,
+            &serde_json::json!({"input":"logo.png","dimensions":"512x512"}),
+        )
+        .expect("resize arguments");
+        assert_eq!(
+            resize_arguments.get("output"),
+            Some(&TypedArgument::String("logo-resized.png".to_owned()))
+        );
+
+        let convert = catalog.by_tool_name("image_convert").expect("convert");
+        let convert_arguments = validate_arguments(
+            convert,
+            &serde_json::json!({"input":"photo.webp","format":"png"}),
+        )
+        .expect("convert arguments");
+        assert_eq!(
+            convert_arguments.get("output"),
+            Some(&TypedArgument::String("photo.png".to_owned()))
+        );
+
+        let document = catalog.by_tool_name("document_convert").expect("document");
+        let document_arguments = validate_arguments(
+            document,
+            &serde_json::json!({"input":"notes.md","format":"markdown"}),
+        )
+        .expect("document arguments");
+        assert_eq!(
+            document_arguments.get("output"),
+            Some(&TypedArgument::String("notes-converted.md".to_owned()))
+        );
     }
 }

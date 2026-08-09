@@ -12,6 +12,7 @@ actions!(
         AcceptSuggestion,
         AcceptSuggestionRight,
         AcceptSuggestionWord,
+        RequestIntentTip,
         CancelOverlay,
         ClearPromptInput,
         InterruptRunningCommand,
@@ -72,6 +73,10 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("tab", AcceptSuggestion, Some("NexusPrompt")),
         KeyBinding::new("right", AcceptSuggestionRight, Some("NexusPrompt")),
         KeyBinding::new("alt-right", AcceptSuggestionWord, Some("NexusPrompt")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-enter", RequestIntentTip, Some("NexusPrompt")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-enter", RequestIntentTip, Some("NexusPrompt")),
         KeyBinding::new("escape", CancelOverlay, Some("NexusPrompt")),
         KeyBinding::new("escape", CancelOverlay, Some("NexusOverlay")),
         KeyBinding::new("escape", CancelOverlay, Some("NexusOverlay && Input")),
@@ -196,6 +201,10 @@ pub fn init(cx: &mut App) {
             AcceptSuggestionWord,
             Some("NexusPrompt && Input"),
         ),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-enter", RequestIntentTip, Some("NexusPrompt && Input")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-enter", RequestIntentTip, Some("NexusPrompt && Input")),
         KeyBinding::new(
             "shift-enter",
             Enter { secondary: true },

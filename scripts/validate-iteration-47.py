@@ -112,6 +112,8 @@ for token in [
     require(token in pane, f"subdued chip styling missing: {token}")
 
 # Terminal grid and semantic transcript share the Warp-reference base palette.
+transcript_literal_view = transcript.replace("_", "")
+
 require("Palette::terminal_foreground()" in pane,
         "unstyled semantic output does not use the terminal default foreground")
 for token in [
@@ -123,7 +125,7 @@ for token in [
 ]:
     require(token in theme, f"Warp-like terminal palette marker missing: {token}")
 for token in ["0x7bad9b", "0x5ee561", "0x17e1dc", "0x9fa3a7"]:
-    require(token in transcript, f"semantic transcript palette marker missing: {token}")
+    require(token.removeprefix("0x") in transcript_literal_view, f"semantic transcript palette marker missing: {token}")
 require("standard_ansi_colors_match_the_warp_like_terminal_palette" in transcript,
         "terminal/transcript palette synchronization test is absent")
 

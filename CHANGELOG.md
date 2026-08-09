@@ -1,3 +1,25 @@
+## 0.3.78 — 2026-08-09
+
+- Repaired the iteration-77 target-Mac compile blocker caused by importing unavailable `gpui_component::input::SelectRight`; composer double-click now uses the public `SelectToNextWordEnd` action and triple-click keeps native SelectAll.
+- Addressed every Clippy finding captured in `it77compile.md` across `nexus-session`, `nexus-testkit` and `nexus-local-intent`, including raw strings, map-or patterns, char patterns, let-else, duration units, conversion safety and ownership signatures.
+- Split Cactus usage into conservative automatic tips and explicit `Cmd+Enter`/`Ctrl+Enter` invocation. Automatic mode requires a high-margin exact learned action before Needle; explicit mode can inspect a broader bounded set but still fails closed on missing factual targets.
+- Made Enhanced SSH command tips target-aware: verified remote platform/shell markers select renderers, local host PATH is never used as remote dependency authority, and unknown remote OS remains unsupported rather than guessed.
+- Hardened the learned action router with technical-value canonicalization, honest train/eval phrase separation and a dedicated selective-tip policy evaluator; no production per-language keyword routing was reintroduced.
+- Expanded/validated cross-platform DevOps utility coverage for traceroute, ffmpeg/ffprobe, ImageMagick and pandoc; output files are deterministic safe siblings when the user did not provide one.
+- Kept Cactus/Needle as one local deterministic bounded function-call selector with mandatory `nexus_no_match`, Tool RAG disabled, cloud handoff disabled, typed grounding and late OS/shell rendering.
+
+## 0.3.77 — 2026-08-09
+
+- Repaired every remaining target-Mac issue shown after the iteration-76 targeted Cargo clean: Git review borrowing/timeout Clippy warnings, local-intent hash/pattern/default/or-pattern warnings, filesystem wire-flag lint and terminal ANSI test literals/conversions; the stale public `tool_rag_top_k` UI/config transport is absent.
+- Added `just clean` / `clean-recent` as `cargo clean --workspace` for routine workspace-member cleanup and `just clean-full` as bare `cargo clean` for rare complete target/dependency rebuilds; no source/assets/config/model path is manually deleted.
+- Added composer multi-click normalization: double-click selects a complete Unicode word and triple-click dispatches native SelectAll for the complete draft.
+- Added a compact action-level multilingual router beside the advisory family router. Strong compatible action decisions now narrow the Cactus candidate set; incomplete high-confidence intents fail closed instead of falling through to unrelated commands.
+- Added `net.trace_route` with HostLike grounding and macOS/Linux/Windows renderers; fixed target cases for complete/incomplete SSH and traceroute plus `docker`/`доккер` process listing without adding production per-language keyword branches.
+- Made dependency capability filtering tri-state so an uninitialized completion/PATH cache is not treated as authoritative binary absence.
+- Refined the known-command boundary using existing static CLI specs: real invocations such as `docker ps`, `git status` and `cargo check` keep shell authority, while product-prefixed natural language such as `docker процессы` may reach semantic routing.
+- Kept Cactus/Needle as one deterministic, bounded function-call selector with mandatory `nexus_no_match`, Tool RAG disabled, typed grounding, application confidence/risk gating and late OS/shell rendering.
+- Current quality gates: family-router held-out top-3 99.28% overall / 97.78% RU / 100% EN+multilingual; action-router reviewed top-1 95.89%, top-3 100%, critical target cases 8/8.
+
 ## 0.3.76 — 2026-08-09
 
 - Repaired the iteration-75 target-Mac Rust 1.97.1 compile blocker in the learned family-router hash and addressed every `cargo clippy --workspace --all-targets --all-features -- -D warnings` finding captured in `it75run.md` across terminal, history, intelligence, picker and AI crates.

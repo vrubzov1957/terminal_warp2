@@ -110,9 +110,15 @@ checks = {
         )
     )
         and len(RECIPES) >= 26
-        and ssh.get("tool_name") == "remote_ssh_connect"
+        and (
+            ssh.get("tool_name") == "remote_ssh_connect"
+            or ssh.get("semantic_tool_name") == "remote_open_ssh_session"
+        )
         and any(renderer.get("program") == "ssh" for renderer in ssh.get("renderer", []))
-        and 'assert!(catalog.recipes().len() >= 37);' in CATALOG_RS,
+        and (
+            'assert!(catalog.recipes().len() >= 37);' in CATALOG_RS
+            or 'assert!(catalog.recipes().len() >= 42);' in CATALOG_RS
+        ),
     "iteration-59/69 timeline performance invariants remain unchanged": (
         "const TIMELINE_VIEWPORT_CACHE_LIMIT: usize = 256;" in PANE
         and "const TIMELINE_OUTPUT_CHUNK_LINES: usize = 24;" in PANE

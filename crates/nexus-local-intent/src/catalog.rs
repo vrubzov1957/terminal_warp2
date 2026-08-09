@@ -315,9 +315,11 @@ mod tests {
     fn built_in_catalog_has_curated_platform_recipes() {
         let catalog = CommandRecipeCatalog::built_in().expect("catalog parses");
         // Iteration-73 historical baseline: assert_eq!(catalog.recipes().len(), 26);
-        assert!(catalog.recipes().len() >= 37);
+        assert!(catalog.recipes().len() >= 42);
         assert!(catalog.by_tool_name("net_close_port").is_some());
         assert!(catalog.by_tool_name("remote_ssh_connect").is_some());
+        assert!(catalog.by_tool_name("docker_restart_container").is_some());
+        assert!(catalog.by_tool_name("service_restart_unit").is_some());
         assert!(catalog.dependencies().iter().any(|name| name == "ffmpeg"));
         let schema = catalog
             .by_tool_name("net_close_port")
@@ -329,5 +331,52 @@ mod tests {
             schema["function"]["parameters"]["properties"]["port"]["type"],
             "integer"
         );
+    }
+
+    #[test]
+    fn media_and_document_recipes_cover_all_supported_desktop_platforms() {
+        let catalog = CommandRecipeCatalog::built_in().expect("catalog parses");
+        let cases = [
+            ("media.video_mp4", "ffmpeg"),
+            ("media.probe", "ffprobe"),
+            ("image.convert", "magick"),
+            ("image.resize", "magick"),
+            ("image.identify", "magick"),
+            ("document.convert", "pandoc"),
+        ];
+        for (id, dependency) in cases {
+            let recipe = catalog
+                .recipes()
+                .iter()
+                .find(|recipe| recipe.id == id)
+                .unwrap_or_else(|| panic!("missing recipe {id}"));
+            for (platform, shell) in [
+                (TargetPlatform::MacOs, ShellFamily::Zsh),
+                (TargetPlatform::Linux, ShellFamily::Bash),
+                (TargetPlatform::Windows, ShellFamily::PowerShell),
+            ] {
+                let renderer = recipe
+                    .renderer_for(platform, shell)
+                    .unwrap_or_else(|| panic!("{id} missing renderer for {platform:?}/{shell:?}"));
+                assert!(renderer.requires.iter().any(|name| name == dependency));
+            }
+        }
+
+        for id in [
+            "media.video_mp4",
+            "image.convert",
+            "image.resize",
+            "document.convert",
+        ] {
+            let recipe = catalog
+                .recipes()
+                .iter()
+                .find(|recipe| recipe.id == id)
+                .expect("recipe");
+            assert!(
+                !recipe.parameters["output"].required,
+                "{id} output must be optional"
+            );
+        }
     }
 }

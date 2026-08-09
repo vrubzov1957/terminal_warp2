@@ -8,8 +8,7 @@ pub const OSC_ST: &str = "\x1b\\";
 #[must_use]
 pub fn semantic_command(command: &str, output: &str, exit_code: i32) -> Vec<u8> {
     format!(
-        "\x1b]133;A{st}\x1b]7;file://localhost/tmp{st}\x1b]133;B{st}{command}\r\n\x1b]133;C{st}{output}\x1b]133;D;{exit_code}{st}\x1b]133;A{st}\x1b]133;B{st}",
-        st = OSC_ST,
+        "\x1b]133;A{OSC_ST}\x1b]7;file://localhost/tmp{OSC_ST}\x1b]133;B{OSC_ST}{command}\r\n\x1b]133;C{OSC_ST}{output}\x1b]133;D;{exit_code}{OSC_ST}\x1b]133;A{OSC_ST}\x1b]133;B{OSC_ST}"
     )
     .into_bytes()
 }
@@ -43,8 +42,7 @@ mod tests {
 
     fn trusted_marker(session_id: SessionId, marker: &str) -> Vec<u8> {
         format!(
-            "\x1b]633;Nexus;session={};version=2;shell=zsh;event={};caps=osc133,osc7,catalog{OSC_ST}",
-            session_id, marker
+            "\x1b]633;Nexus;session={session_id};version=2;shell=zsh;event={marker};caps=osc133,osc7,catalog{OSC_ST}"
         )
         .into_bytes()
     }

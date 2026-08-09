@@ -73,8 +73,6 @@ process_control_min_confidence = 0.80
 slow_deadline_ms = 250
 circuit_breaker_failures = 3
 circuit_breaker_cooldown_secs = 60
-# Experimental Cactus Tool RAG second-stage ranker. Keep 0 unless the local eval corpus proves a gain.
-tool_rag_top_k = 0
 
 [ergonomics.completion]
 enabled = true

@@ -1,5 +1,5 @@
 use crate::{
-    CommandTip, IntentTipRequest, IntentTipResult,
+    CommandTip, IntentTipInvocation, IntentTipRequest, IntentTipResult,
     backend::{CactusBackend, IntentBackend},
     catalog::CommandRecipeCatalog,
     compatibility::validate_semantic_consistency,
@@ -45,6 +45,7 @@ impl IntentTipService {
         // Parse these release artifacts before spawning the worker so corrupt router/calibrator
         // assets fail development/release validation immediately rather than on the first keypress.
         let _ = crate::family_router::FamilyRouter::global();
+        let _ = crate::action_router::ActionRouter::global();
         let _ = IntentConfidenceCalibrator::global();
         // One wake token plus one replaceable latest-job slot implements the architectural
         // invariant "one inference in flight + one latest pending request" without blocking the
@@ -61,7 +62,7 @@ impl IntentTipService {
             target: "nexus::intent_tip",
             recipes = catalog.recipes().len(),
             dependencies = catalog.dependencies().len(),
-            semantic_router = "hashed-char-ngram-v1",
+            semantic_router = "family-router-v1 + canonicalized-action-router-v1",
             "local command-tip service initialized; Cactus/Needle model remains lazy until an eligible request"
         );
         Self {
@@ -212,11 +213,7 @@ fn process_request<B: IntentBackend>(
         candidates = ?candidate_names,
         "dispatching semantic action neighborhood to Cactus/Needle"
     );
-    let inference = match backend.infer(
-        &request.text,
-        &selection.candidates,
-        request.tool_rag_top_k,
-    ) {
+    let inference = match backend.infer(&request.text, &selection.candidates) {
         Ok(inference) => inference,
         Err(error) => {
             tracing::warn!(target: "nexus::intent_tip", %error, "Cactus/Needle inference unavailable or failed");
@@ -270,6 +267,7 @@ fn process_request<B: IntentBackend>(
         &arguments,
         &selection.parsed,
         &selection.families,
+        &selection.actions,
     ) {
         Ok(evidence) => evidence,
         Err(error) => {
@@ -318,6 +316,17 @@ fn process_request<B: IntentBackend>(
             return IntentTipResult::NoMatch(IntentTipSuppressReason::InvalidArguments);
         }
     };
+    if command
+        .split_ascii_whitespace()
+        .eq(request.text.trim().split_ascii_whitespace())
+    {
+        tracing::debug!(
+            target: "nexus::intent_tip",
+            action = %recipe.id,
+            "suppressing command tip because the draft is already the rendered shell command"
+        );
+        return IntentTipResult::NoMatch(IntentTipSuppressReason::KnownCommand);
+    }
     tracing::info!(
         target: "nexus::intent_tip",
         generation = request.generation,
@@ -349,7 +358,7 @@ fn normalize_arguments(value: &serde_json::Value) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{TargetPlatform, backend::MockBackend};
+    use crate::{RepositoryContext, TargetPlatform, backend::MockBackend};
     use nexus_domain::ShellFamily;
     use std::{collections::HashSet, path::PathBuf, sync::Arc};
 
@@ -371,15 +380,20 @@ mod tests {
         IntentTipRequest {
             generation: 7,
             text: Arc::from(text),
+            invocation: IntentTipInvocation::Automatic,
+            remote_context: false,
             platform: TargetPlatform::MacOs,
             shell: ShellFamily::Zsh,
             cwd: Arc::new(PathBuf::from("/tmp")),
-            in_git_repo: false,
+            repository_context: RepositoryContext::OutsideRepository,
             available_commands: Arc::new(HashSet::from([
                 "lsof".to_owned(),
                 "kill".to_owned(),
                 "ssh".to_owned(),
+                "docker".to_owned(),
+                "git".to_owned(),
             ])),
+            command_availability_known: true,
             max_candidate_tools: 8,
             min_confidence: 0.72,
             process_control_min_confidence: 0.80,
@@ -387,8 +401,13 @@ mod tests {
             max_tip_bytes: 1024,
             circuit_breaker_failures: 3,
             circuit_breaker_cooldown_secs: 60,
-            tool_rag_top_k: 0,
         }
+    }
+
+    fn explicit_request(text: &str) -> IntentTipRequest {
+        let mut request = request(text);
+        request.invocation = IntentTipInvocation::Explicit;
+        request
     }
 
     #[test]
@@ -399,7 +418,11 @@ mod tests {
             arguments: serde_json::json!({"port":8080}),
             confidence: 1.0,
         };
-        let result = process_request(&mut backend, &catalog, &request("закрой порт 8080"));
+        let result = process_request(
+            &mut backend,
+            &catalog,
+            &explicit_request("закрой порт 8080"),
+        );
         let IntentTipResult::Suggestion(tip) = result else {
             panic!("expected suggestion")
         };
@@ -410,6 +433,23 @@ mod tests {
     }
 
     #[test]
+    fn already_rendered_shell_command_is_not_recommended_again() {
+        let catalog = CommandRecipeCatalog::built_in().expect("catalog");
+        let mut backend = MockBackend {
+            tool: "git_show_diff".to_owned(),
+            arguments: serde_json::json!({}),
+            confidence: 1.0,
+        };
+        let mut request = request("git diff");
+        request.repository_context = RepositoryContext::InsideRepository;
+        let result = process_request(&mut backend, &catalog, &request);
+        assert!(matches!(
+            result,
+            IntentTipResult::NoMatch(IntentTipSuppressReason::KnownCommand)
+        ));
+    }
+
+    #[test]
     fn no_match_tool_is_a_normal_abstention() {
         let catalog = CommandRecipeCatalog::built_in().expect("catalog");
         let mut backend = MockBackend {
@@ -417,7 +457,11 @@ mod tests {
             arguments: serde_json::json!({"reason":"unsupported"}),
             confidence: 1.0,
         };
-        let result = process_request(&mut backend, &catalog, &request("закрой порт 8080"));
+        let result = process_request(
+            &mut backend,
+            &catalog,
+            &explicit_request("закрой порт 8080"),
+        );
         assert_eq!(
             result,
             IntentTipResult::NoMatch(IntentTipSuppressReason::ModelNoMatch)
@@ -435,8 +479,10 @@ mod tests {
         let result = process_request(&mut backend, &catalog, &request("кто занимает порт 8080"));
         assert!(matches!(
             result,
-            IntentTipResult::NoMatch(IntentTipSuppressReason::InvalidArguments)
-                | IntentTipResult::NoMatch(IntentTipSuppressReason::SemanticMismatch)
+            IntentTipResult::NoMatch(
+                IntentTipSuppressReason::InvalidArguments
+                    | IntentTipSuppressReason::SemanticMismatch
+            )
         ));
     }
 }

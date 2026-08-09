@@ -33,7 +33,7 @@ impl SessionCommand {
             environment: Vec::new(),
             environment_remove: Vec::new(),
             pane_kind,
-            integration_timeout: Duration::from_millis(1_000),
+            integration_timeout: Duration::from_secs(1),
             bootstrap_guard: None,
         }
     }

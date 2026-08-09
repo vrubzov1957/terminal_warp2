@@ -321,6 +321,7 @@ pub struct CompletionBroker {
     catalog: Arc<RwLock<ShellCatalog>>,
     path_cache: Arc<RwLock<Vec<String>>>,
     environment_path_caches: Arc<RwLock<HashMap<String, Option<Vec<String>>>>>,
+    specs: Arc<Vec<StaticCommandSpec>>,
 }
 
 impl std::fmt::Debug for CompletionBroker {
@@ -350,13 +351,14 @@ impl CompletionBroker {
         let catalog = Arc::new(RwLock::new(ShellCatalog::default()));
         let path_cache = Arc::new(RwLock::new(Vec::new()));
         spawn_path_cache_refresh(&path_cache);
+        let specs = Arc::new(default_specs());
         let context = Arc::new(ProviderContext {
             history,
             filesystem,
             git,
             catalog: Arc::clone(&catalog),
             path_cache: Arc::clone(&path_cache),
-            specs: Arc::new(default_specs()),
+            specs: Arc::clone(&specs),
         });
         for index in 0..4 {
             let receiver = receiver.clone();
@@ -371,6 +373,7 @@ impl CompletionBroker {
             catalog,
             path_cache,
             environment_path_caches: Arc::new(RwLock::new(HashMap::new())),
+            specs,
         }
     }
 
@@ -416,6 +419,33 @@ impl CompletionBroker {
             digest,
             path,
         );
+    }
+
+    /// Returns true when a known static CLI specification confirms that the current buffer is
+    /// already a shell invocation (for example `docker ps` or `git status`). This lets command
+    /// tips distinguish product-prefixed natural language such as `docker processes` from a real
+    /// CLI subcommand without adding human-language keyword rules.
+    #[must_use]
+    pub fn is_known_static_invocation(&self, buffer: &str) -> bool {
+        static_invocation_is_known(self.specs.as_slice(), buffer)
+    }
+
+    /// Returns whether the executable catalog for the active environment has finished loading.
+    ///
+    /// Command tips use this to distinguish "definitely unavailable" from "capability cache not
+    /// ready yet". Treating an empty loading cache as authoritative would suppress otherwise valid
+    /// SSH/traceroute/Docker intents during startup.
+    #[must_use]
+    pub fn command_availability_known_for_environment(
+        &self,
+        environment_digest: Option<&str>,
+    ) -> bool {
+        let process_executables = self.path_cache.read();
+        let environment_caches = self.environment_path_caches.read();
+        match environment_digest {
+            Some(digest) => matches!(environment_caches.get(digest), Some(Some(_))),
+            None => !process_executables.is_empty(),
+        }
     }
 
     #[must_use]
@@ -1357,6 +1387,22 @@ fn environment_candidates(
             )
         })
         .collect()
+}
+
+fn static_invocation_is_known(specs: &[StaticCommandSpec], buffer: &str) -> bool {
+    let mut words = buffer.split_ascii_whitespace();
+    let Some(command) = words.next() else {
+        return false;
+    };
+    let Some(spec) = specs.iter().find(|spec| spec.command == command) else {
+        return false;
+    };
+    let Some(argument) = words.next() else {
+        return true;
+    };
+    argument.starts_with('-')
+        || spec.subcommands.iter().any(|(value, _)| value == argument)
+        || spec.options.iter().any(|(value, _)| value == argument)
 }
 
 fn static_command_candidates(
@@ -2641,6 +2687,16 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["build".to_owned()]
         );
+    }
+
+    #[test]
+    fn static_invocation_classifier_does_not_confuse_product_nouns_with_subcommands() {
+        let specs = default_specs();
+        assert!(static_invocation_is_known(&specs, "docker ps"));
+        assert!(static_invocation_is_known(&specs, "git status"));
+        assert!(static_invocation_is_known(&specs, "cargo check"));
+        assert!(!static_invocation_is_known(&specs, "docker processes"));
+        assert!(!static_invocation_is_known(&specs, "docker процессы"));
     }
 
     #[test]

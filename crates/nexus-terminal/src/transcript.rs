@@ -711,19 +711,42 @@ mod tests {
     #[test]
     fn standard_ansi_colors_match_the_warp_like_terminal_palette() {
         let normal = [
-            0x1d2b3a, 0xd97d8b, 0x5ee561, 0xc8c858, 0x17e1dc, 0xb69ad8, 0x7bad9b, 0x9fa3a7,
+            0x001d_2b3a,
+            0x00d9_7d8b,
+            0x005e_e561,
+            0x00c8_c858,
+            0x0017_e1dc,
+            0x00b6_9ad8,
+            0x007b_ad9b,
+            0x009f_a3a7,
         ];
         let bright = [
-            0x708393, 0xff899d, 0x5ee561, 0xe7d36f, 0x8fb8c9, 0xcba6f7, 0x17e1dc, 0xd7dde4,
+            0x0070_8393,
+            0x00ff_899d,
+            0x005e_e561,
+            0x00e7_d36f,
+            0x008f_b8c9,
+            0x00cb_a6f7,
+            0x0017_e1dc,
+            0x00d7_dde4,
         ];
         for (index, expected) in normal.into_iter().enumerate() {
             assert_eq!(
-                ansi_color(index as u16, false),
+                ansi_color(
+                    u16::try_from(index).expect("ANSI palette index fits u16"),
+                    false
+                ),
                 RgbColor::from_hex(expected)
             );
         }
         for (index, expected) in bright.into_iter().enumerate() {
-            assert_eq!(ansi_color(index as u16, true), RgbColor::from_hex(expected));
+            assert_eq!(
+                ansi_color(
+                    u16::try_from(index).expect("ANSI palette index fits u16"),
+                    true,
+                ),
+                RgbColor::from_hex(expected)
+            );
         }
     }
 

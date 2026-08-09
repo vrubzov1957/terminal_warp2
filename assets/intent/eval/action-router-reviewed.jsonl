@@ -1,0 +1,81 @@
+{"text": "who is using port 8080", "action": "net.find_port"}
+{"text": "what process owns 5432", "action": "net.find_port"}
+{"text": "what is listening on 3000", "action": "net.find_port"}
+{"text": "кто занимает порт 8080", "action": "net.find_port"}
+{"text": "какой процесс слушает 5432", "action": "net.find_port"}
+{"text": "qué proceso usa el puerto 8080", "action": "net.find_port"}
+{"text": "close port 8080", "action": "net.close_port"}
+{"text": "kill the process using port 3000", "action": "net.close_port"}
+{"text": "закрой порт 8080", "action": "net.close_port"}
+{"text": "останови процесс на порту 3000", "action": "net.close_port"}
+{"text": "ping 1.2.3.4 please", "action": "net.ping"}
+{"text": "check connectivity to example.com", "action": "net.ping"}
+{"text": "пропингуй 8.8.8", "action": "net.ping"}
+{"text": "пропингуй адрес 8.8.8.8", "action": "net.ping"}
+{"text": "connect to 1.2.3.4 over ssh on port 2222", "action": "remote.ssh_connect"}
+{"text": "ssh to 1.2.3.4 please", "action": "remote.ssh_connect"}
+{"text": "connect to db01.internal over ssh", "action": "remote.ssh_connect"}
+{"text": "подключись по ssh к 1.2.3.4", "action": "remote.ssh_connect"}
+{"text": "show top cpu processes", "action": "proc.top"}
+{"text": "покажи процессы которые грузят cpu", "action": "proc.top"}
+{"text": "inspect pid 1234", "action": "proc.inspect_pid"}
+{"text": "покажи процесс pid 4242", "action": "proc.inspect_pid"}
+{"text": "stop pid 1234", "action": "proc.stop"}
+{"text": "останови pid 4242", "action": "proc.stop"}
+{"text": "find rust files", "action": "fs.find_files"}
+{"text": "найди rust файлы", "action": "fs.find_files"}
+{"text": "search TODO in source files", "action": "fs.search_text"}
+{"text": "найди TODO в исходниках", "action": "fs.search_text"}
+{"text": "show free disk space", "action": "fs.free_space"}
+{"text": "покажи свободное место на диске", "action": "fs.free_space"}
+{"text": "show last lines of app.log", "action": "fs.tail"}
+{"text": "последние строки app.log", "action": "fs.tail"}
+{"text": "show git status", "action": "git.status"}
+{"text": "покажи git diff", "action": "git.diff"}
+{"text": "show current git branch", "action": "git.branch"}
+{"text": "list running docker containers", "action": "docker.ps"}
+{"text": "покажи docker логи api", "action": "docker.logs"}
+{"text": "inspect docker container api", "action": "docker.inspect"}
+{"text": "convert demo.mov to mp4", "action": "media.video_mp4"}
+{"text": "извлеки аудио из demo.mp4", "action": "media.extract_audio"}
+{"text": "resize logo.png to 512x512", "action": "image.resize"}
+{"text": "what is systemd", "action": "other"}
+{"text": "почему docker тормозит", "action": "other"}
+{"text": "help with networking", "action": "other"}
+{"text": "why is docker slow", "action": "other"}
+{"text": "stop docker container api", "action": "docker.stop"}
+{"text": "останови docker контейнер api", "action": "docker.stop"}
+{"text": "restart docker container api", "action": "docker.restart"}
+{"text": "перезапусти docker контейнер api", "action": "docker.restart"}
+{"text": "show service nginx status", "action": "service.status"}
+{"text": "покажи статус сервиса nginx", "action": "service.status"}
+{"text": "show service nginx logs", "action": "service.logs"}
+{"text": "покажи логи сервиса nginx", "action": "service.logs"}
+{"text": "start service nginx", "action": "service.start"}
+{"text": "запусти сервис nginx", "action": "service.start"}
+{"text": "stop service nginx", "action": "service.stop"}
+{"text": "останови сервис nginx", "action": "service.stop"}
+{"text": "restart service nginx", "action": "service.restart"}
+{"text": "перезапусти сервис nginx", "action": "service.restart"}
+{"text": "подключись по ssh к 8.8.8.8", "action": "remote.ssh_connect"}
+{"text": "подключись по ssh", "action": "other"}
+{"text": "трассировка до 8.8.8.8", "action": "net.trace_route"}
+{"text": "трассировка до", "action": "other"}
+{"text": "доккер процессы", "action": "docker.ps"}
+{"text": "docker процессы", "action": "docker.ps"}
+{"text": "traceroute to 8.8.8.8", "action": "net.trace_route"}
+{"text": "trace route to example.com", "action": "net.trace_route"}
+{"text": "сконвертируй demo.mov в mp4", "action": "media.video_mp4"}
+{"text": "покажи метаданные demo.mp4", "action": "media.probe"}
+{"text": "уменьши logo.png до 512x512", "action": "image.resize"}
+{"text": "покажи параметры logo.png", "action": "image.identify"}
+{"text": "convert report.md to html", "action": "document.convert"}
+{"text": "сконвертируй report.md в html", "action": "document.convert"}
+{"text": "convert photo.webp to png", "action": "image.convert"}
+{"text": "сконвертируй photo.webp в png", "action": "image.convert"}
+{"text": "подключись по ssh к 8.8.8.8", "action": "remote.ssh_connect"}
+{"text": "подключись по ssh", "action": "other"}
+{"text": "трассировка до 8.8.8.8", "action": "net.trace_route"}
+{"text": "трассировка до", "action": "other"}
+{"text": "доккер процессы", "action": "docker.ps"}
+{"text": "docker процессы", "action": "docker.ps"}

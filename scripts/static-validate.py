@@ -547,9 +547,12 @@ def iteration_22_contracts() -> None:
     for marker in ("PASTEL_TEAL_HEX", ".blue(0x17, 0xe1, 0xdc)", ".bright_cyan(0x17, 0xe1, 0xdc)"):
         if marker not in theme:
             fail(f"iteration-22/47 contract: live terminal palette lost marker {marker!r}")
-    for marker in ("0x7bad9b", "0x17e1dc", "standard_ansi_colors_match_the_warp_like_terminal_palette"):
-        if marker not in transcript:
-            fail(f"iteration-22/47 contract: transcript palette lost marker {marker!r}")
+    transcript_literal_view = transcript.replace("_", "")
+    for marker in ("7bad9b", "17e1dc"):
+        if marker not in transcript_literal_view:
+            fail(f"iteration-22/47 contract: transcript palette lost color marker {marker!r}")
+    if "standard_ansi_colors_match_the_warp_like_terminal_palette" not in transcript:
+        fail("iteration-22/47 contract: transcript palette synchronization test is missing")
 
     for marker in ("application.on_reopen", "cx.windows().is_empty()", "cx.activate(true)"):
         if marker not in app:

@@ -35,7 +35,7 @@ impl FamilyRouter {
 
     #[must_use]
     pub fn rank(&self, text: &str, limit: usize) -> Vec<FamilyScore> {
-        let features = features(text, self.dimension);
+        let features = hashed_features(text, self.dimension);
         let mut logits = self.biases.clone();
         for (family_index, logit) in logits.iter_mut().enumerate() {
             let offset = family_index * self.dimension;
@@ -165,7 +165,7 @@ impl<'a> Cursor<'a> {
     }
 }
 
-fn features(text: &str, dimension: usize) -> Vec<(usize, f32)> {
+pub(crate) fn hashed_features(text: &str, dimension: usize) -> Vec<(usize, f32)> {
     let normalized = normalize_text(text);
     let mut characters = Vec::with_capacity(normalized.chars().count() + 2);
     characters.push('^');
@@ -220,11 +220,11 @@ fn tokenize(text: &str) -> Vec<String> {
 }
 
 fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut value = 0xcbf29ce484222325_u64;
+    let mut value = 0xcbf2_9ce4_8422_2325_u64;
     let mut index = 0;
     while index < bytes.len() {
         value ^= u64::from(bytes[index]);
-        value = value.wrapping_mul(0x100000001b3);
+        value = value.wrapping_mul(0x0100_0000_01b3);
         index += 1;
     }
     value

@@ -1,0 +1,706 @@
+{"text": "Extract ZIP archive", "action": "archive.unzip"}
+{"text": "Extract ZIP archive?", "action": "archive.unzip"}
+{"text": "archive extract zip", "action": "archive.unzip"}
+{"text": "archive extract zip?", "action": "archive.unzip"}
+{"text": "extract zip archive", "action": "archive.unzip"}
+{"text": "Create ZIP archive", "action": "archive.zip"}
+{"text": "Create ZIP archive?", "action": "archive.zip"}
+{"text": "archive create zip", "action": "archive.zip"}
+{"text": "archive create zip?", "action": "archive.zip"}
+{"text": "create zip archive", "action": "archive.zip"}
+{"text": "Inspect Docker container", "action": "docker.inspect"}
+{"text": "Inspect Docker container?", "action": "docker.inspect"}
+{"text": "docker inspect api", "action": "docker.inspect"}
+{"text": "docker inspect api?", "action": "docker.inspect"}
+{"text": "docker inspect container", "action": "docker.inspect"}
+{"text": "docker inspect container?", "action": "docker.inspect"}
+{"text": "inspect container api", "action": "docker.inspect"}
+{"text": "inspect container api?", "action": "docker.inspect"}
+{"text": "inspect docker container", "action": "docker.inspect"}
+{"text": "show docker metadata for api", "action": "docker.inspect"}
+{"text": "show docker metadata for api?", "action": "docker.inspect"}
+{"text": "инспект контейнера api", "action": "docker.inspect"}
+{"text": "инспект контейнера api?", "action": "docker.inspect"}
+{"text": "информация о docker контейнере api", "action": "docker.inspect"}
+{"text": "информация о docker контейнере api?", "action": "docker.inspect"}
+{"text": "покажи docker inspect api", "action": "docker.inspect"}
+{"text": "покажи docker inspect api?", "action": "docker.inspect"}
+{"text": "Docker logs", "action": "docker.logs"}
+{"text": "Docker logs?", "action": "docker.logs"}
+{"text": "docker logs", "action": "docker.logs"}
+{"text": "docker logs api", "action": "docker.logs"}
+{"text": "docker logs api?", "action": "docker.logs"}
+{"text": "docker show container logs", "action": "docker.logs"}
+{"text": "docker show container logs?", "action": "docker.logs"}
+{"text": "show logs from docker container api", "action": "docker.logs"}
+{"text": "show logs from docker container api?", "action": "docker.logs"}
+{"text": "tail container api logs", "action": "docker.logs"}
+{"text": "tail container api logs?", "action": "docker.logs"}
+{"text": "логи docker api", "action": "docker.logs"}
+{"text": "логи docker api?", "action": "docker.logs"}
+{"text": "логи контейнера api", "action": "docker.logs"}
+{"text": "логи контейнера api?", "action": "docker.logs"}
+{"text": "покажи логи доккер контейнера api", "action": "docker.logs"}
+{"text": "покажи логи доккер контейнера api?", "action": "docker.logs"}
+{"text": "Docker containers", "action": "docker.ps"}
+{"text": "Docker containers?", "action": "docker.ps"}
+{"text": "contenedores docker en ejecución", "action": "docker.ps"}
+{"text": "contenedores docker en ejecución?", "action": "docker.ps"}
+{"text": "docker containers", "action": "docker.ps"}
+{"text": "docker list running containers", "action": "docker.ps"}
+{"text": "docker list running containers?", "action": "docker.ps"}
+{"text": "docker processes", "action": "docker.ps"}
+{"text": "docker processes?", "action": "docker.ps"}
+{"text": "list docker containers", "action": "docker.ps"}
+{"text": "list docker containers?", "action": "docker.ps"}
+{"text": "running docker containers", "action": "docker.ps"}
+{"text": "running docker containers?", "action": "docker.ps"}
+{"text": "show docker processes", "action": "docker.ps"}
+{"text": "show docker processes?", "action": "docker.ps"}
+{"text": "выведи запущенные контейнеры docker", "action": "docker.ps"}
+{"text": "выведи запущенные контейнеры docker?", "action": "docker.ps"}
+{"text": "доккер список процессов", "action": "docker.ps"}
+{"text": "доккер список процессов?", "action": "docker.ps"}
+{"text": "какие docker контейнеры сейчас работают", "action": "docker.ps"}
+{"text": "какие docker контейнеры сейчас работают?", "action": "docker.ps"}
+{"text": "какие контейнеры запущены в доккере", "action": "docker.ps"}
+{"text": "какие контейнеры запущены в доккере?", "action": "docker.ps"}
+{"text": "какие процессы доккера", "action": "docker.ps"}
+{"text": "какие процессы доккера?", "action": "docker.ps"}
+{"text": "покажи доккер контейнеры", "action": "docker.ps"}
+{"text": "покажи доккер контейнеры?", "action": "docker.ps"}
+{"text": "покажи запущенное в доккере", "action": "docker.ps"}
+{"text": "покажи запущенное в доккере?", "action": "docker.ps"}
+{"text": "покажи процессы в доккере", "action": "docker.ps"}
+{"text": "покажи процессы в доккере?", "action": "docker.ps"}
+{"text": "покажи процессы доккера", "action": "docker.ps"}
+{"text": "покажи процессы доккера?", "action": "docker.ps"}
+{"text": "процессы docker", "action": "docker.ps"}
+{"text": "процессы docker?", "action": "docker.ps"}
+{"text": "процессы в доккере", "action": "docker.ps"}
+{"text": "процессы в доккере?", "action": "docker.ps"}
+{"text": "процессы доккера", "action": "docker.ps"}
+{"text": "процессы доккера?", "action": "docker.ps"}
+{"text": "список запущенных docker контейнеров", "action": "docker.ps"}
+{"text": "список запущенных docker контейнеров?", "action": "docker.ps"}
+{"text": "список контейнеров доккера", "action": "docker.ps"}
+{"text": "список контейнеров доккера?", "action": "docker.ps"}
+{"text": "список процессов доккера", "action": "docker.ps"}
+{"text": "список процессов доккера?", "action": "docker.ps"}
+{"text": "что запущено в docker", "action": "docker.ps"}
+{"text": "что запущено в docker?", "action": "docker.ps"}
+{"text": "что запущено в доккере", "action": "docker.ps"}
+{"text": "что запущено в доккере?", "action": "docker.ps"}
+{"text": "Restart Docker container", "action": "docker.restart"}
+{"text": "Restart Docker container?", "action": "docker.restart"}
+{"text": "bounce container api", "action": "docker.restart"}
+{"text": "bounce container api?", "action": "docker.restart"}
+{"text": "docker restart api", "action": "docker.restart"}
+{"text": "docker restart api?", "action": "docker.restart"}
+{"text": "docker restart container", "action": "docker.restart"}
+{"text": "docker restart container?", "action": "docker.restart"}
+{"text": "restart docker container", "action": "docker.restart"}
+{"text": "restart docker container api?", "action": "docker.restart"}
+{"text": "перезапусти docker контейнер api?", "action": "docker.restart"}
+{"text": "рестарт доккер api", "action": "docker.restart"}
+{"text": "рестарт доккер api?", "action": "docker.restart"}
+{"text": "Stop Docker container", "action": "docker.stop"}
+{"text": "Stop Docker container?", "action": "docker.stop"}
+{"text": "docker stop api", "action": "docker.stop"}
+{"text": "docker stop api?", "action": "docker.stop"}
+{"text": "docker stop container", "action": "docker.stop"}
+{"text": "docker stop container?", "action": "docker.stop"}
+{"text": "stop docker container", "action": "docker.stop"}
+{"text": "stop docker container api?", "action": "docker.stop"}
+{"text": "terminate container api", "action": "docker.stop"}
+{"text": "terminate container api?", "action": "docker.stop"}
+{"text": "останови docker контейнер api?", "action": "docker.stop"}
+{"text": "останови доккер api", "action": "docker.stop"}
+{"text": "останови доккер api?", "action": "docker.stop"}
+{"text": "Convert document format", "action": "document.convert"}
+{"text": "Convert document format?", "action": "document.convert"}
+{"text": "convert document format", "action": "document.convert"}
+{"text": "convert notes.md to docx", "action": "document.convert"}
+{"text": "convert notes.md to docx?", "action": "document.convert"}
+{"text": "convert report.md to html?", "action": "document.convert"}
+{"text": "convierte report.md a html", "action": "document.convert"}
+{"text": "convierte report.md a html?", "action": "document.convert"}
+{"text": "document convert format", "action": "document.convert"}
+{"text": "document convert format?", "action": "document.convert"}
+{"text": "make markdown from report.html", "action": "document.convert"}
+{"text": "make markdown from report.html?", "action": "document.convert"}
+{"text": "wandle notes.md in docx um", "action": "document.convert"}
+{"text": "wandle notes.md in docx um?", "action": "document.convert"}
+{"text": "преобразуй notes.md в docx", "action": "document.convert"}
+{"text": "преобразуй notes.md в docx?", "action": "document.convert"}
+{"text": "сделай markdown из report.html", "action": "document.convert"}
+{"text": "сделай markdown из report.html?", "action": "document.convert"}
+{"text": "сконвертируй report.md в html?", "action": "document.convert"}
+{"text": "Directory sizes", "action": "fs.disk_usage"}
+{"text": "Directory sizes?", "action": "fs.disk_usage"}
+{"text": "directory sizes", "action": "fs.disk_usage"}
+{"text": "directory sizes?", "action": "fs.disk_usage"}
+{"text": "fs show directory sizes", "action": "fs.disk_usage"}
+{"text": "fs show directory sizes?", "action": "fs.disk_usage"}
+{"text": "largest folders", "action": "fs.disk_usage"}
+{"text": "largest folders?", "action": "fs.disk_usage"}
+{"text": "какие папки занимают место", "action": "fs.disk_usage"}
+{"text": "какие папки занимают место?", "action": "fs.disk_usage"}
+{"text": "размеры папок", "action": "fs.disk_usage"}
+{"text": "размеры папок?", "action": "fs.disk_usage"}
+{"text": "Find files", "action": "fs.find_files"}
+{"text": "Find files?", "action": "fs.find_files"}
+{"text": "find files", "action": "fs.find_files"}
+{"text": "find rust files?", "action": "fs.find_files"}
+{"text": "fs find files", "action": "fs.find_files"}
+{"text": "fs find files?", "action": "fs.find_files"}
+{"text": "locate config.toml", "action": "fs.find_files"}
+{"text": "locate config.toml?", "action": "fs.find_files"}
+{"text": "найди config.toml", "action": "fs.find_files"}
+{"text": "найди config.toml?", "action": "fs.find_files"}
+{"text": "найди rust файлы?", "action": "fs.find_files"}
+{"text": "Show free disk space?", "action": "fs.free_space"}
+{"text": "disk free space", "action": "fs.free_space"}
+{"text": "disk free space?", "action": "fs.free_space"}
+{"text": "fs show free space", "action": "fs.free_space"}
+{"text": "fs show free space?", "action": "fs.free_space"}
+{"text": "show disk free", "action": "fs.free_space"}
+{"text": "show disk free?", "action": "fs.free_space"}
+{"text": "свободное место на диске", "action": "fs.free_space"}
+{"text": "свободное место на диске?", "action": "fs.free_space"}
+{"text": "сколько места на диске", "action": "fs.free_space"}
+{"text": "сколько места на диске?", "action": "fs.free_space"}
+{"text": "Search text", "action": "fs.search_text"}
+{"text": "Search text?", "action": "fs.search_text"}
+{"text": "fs search text", "action": "fs.search_text"}
+{"text": "fs search text?", "action": "fs.search_text"}
+{"text": "grep timeout in source", "action": "fs.search_text"}
+{"text": "grep timeout in source?", "action": "fs.search_text"}
+{"text": "search TODO in files", "action": "fs.search_text"}
+{"text": "search TODO in files?", "action": "fs.search_text"}
+{"text": "search text", "action": "fs.search_text"}
+{"text": "search todo in files", "action": "fs.search_text"}
+{"text": "найди TODO в файлах", "action": "fs.search_text"}
+{"text": "найди TODO в файлах?", "action": "fs.search_text"}
+{"text": "найди todo в файлах", "action": "fs.search_text"}
+{"text": "поищи timeout в коде", "action": "fs.search_text"}
+{"text": "поищи timeout в коде?", "action": "fs.search_text"}
+{"text": "Show file tail", "action": "fs.tail"}
+{"text": "Show file tail?", "action": "fs.tail"}
+{"text": "fs show file tail", "action": "fs.tail"}
+{"text": "fs show file tail?", "action": "fs.tail"}
+{"text": "last lines of app.log", "action": "fs.tail"}
+{"text": "last lines of app.log?", "action": "fs.tail"}
+{"text": "show file tail", "action": "fs.tail"}
+{"text": "tail app.log", "action": "fs.tail"}
+{"text": "tail app.log?", "action": "fs.tail"}
+{"text": "последние строки app.log?", "action": "fs.tail"}
+{"text": "хвост app.log", "action": "fs.tail"}
+{"text": "хвост app.log?", "action": "fs.tail"}
+{"text": "Current Git branch", "action": "git.branch"}
+{"text": "Current Git branch?", "action": "git.branch"}
+{"text": "current git branch", "action": "git.branch"}
+{"text": "current git branch?", "action": "git.branch"}
+{"text": "git show current branch", "action": "git.branch"}
+{"text": "git show current branch?", "action": "git.branch"}
+{"text": "what branch am i on", "action": "git.branch"}
+{"text": "what branch am i on?", "action": "git.branch"}
+{"text": "какая git ветка", "action": "git.branch"}
+{"text": "какая git ветка?", "action": "git.branch"}
+{"text": "текущая ветка git", "action": "git.branch"}
+{"text": "текущая ветка git?", "action": "git.branch"}
+{"text": "Git diff", "action": "git.diff"}
+{"text": "Git diff?", "action": "git.diff"}
+{"text": "git diff", "action": "git.diff"}
+{"text": "git diff please", "action": "git.diff"}
+{"text": "git diff please?", "action": "git.diff"}
+{"text": "git show diff", "action": "git.diff"}
+{"text": "git show diff?", "action": "git.diff"}
+{"text": "show working tree diff", "action": "git.diff"}
+{"text": "show working tree diff?", "action": "git.diff"}
+{"text": "покажи изменения git", "action": "git.diff"}
+{"text": "покажи изменения git?", "action": "git.diff"}
+{"text": "разница git", "action": "git.diff"}
+{"text": "разница git?", "action": "git.diff"}
+{"text": "Recent Git log", "action": "git.log"}
+{"text": "Recent Git log?", "action": "git.log"}
+{"text": "git history", "action": "git.log"}
+{"text": "git history?", "action": "git.log"}
+{"text": "git show recent log", "action": "git.log"}
+{"text": "git show recent log?", "action": "git.log"}
+{"text": "recent commits", "action": "git.log"}
+{"text": "recent commits?", "action": "git.log"}
+{"text": "recent git log", "action": "git.log"}
+{"text": "история git", "action": "git.log"}
+{"text": "история git?", "action": "git.log"}
+{"text": "последние коммиты", "action": "git.log"}
+{"text": "последние коммиты?", "action": "git.log"}
+{"text": "Git status", "action": "git.status"}
+{"text": "Git status?", "action": "git.status"}
+{"text": "git show status", "action": "git.status"}
+{"text": "git show status?", "action": "git.status"}
+{"text": "git status", "action": "git.status"}
+{"text": "git status please", "action": "git.status"}
+{"text": "git status please?", "action": "git.status"}
+{"text": "working tree status", "action": "git.status"}
+{"text": "working tree status?", "action": "git.status"}
+{"text": "состояние git репозитория", "action": "git.status"}
+{"text": "состояние git репозитория?", "action": "git.status"}
+{"text": "статус git", "action": "git.status"}
+{"text": "статус git?", "action": "git.status"}
+{"text": "Convert image format", "action": "image.convert"}
+{"text": "Convert image format?", "action": "image.convert"}
+{"text": "convert image format", "action": "image.convert"}
+{"text": "convert image.webp to png", "action": "image.convert"}
+{"text": "convert image.webp to png?", "action": "image.convert"}
+{"text": "convert photo.png to jpg", "action": "image.convert"}
+{"text": "convert photo.png to jpg?", "action": "image.convert"}
+{"text": "image convert format", "action": "image.convert"}
+{"text": "image convert format?", "action": "image.convert"}
+{"text": "преобразуй photo.png в jpg", "action": "image.convert"}
+{"text": "преобразуй photo.png в jpg?", "action": "image.convert"}
+{"text": "сконвертируй image.webp в png", "action": "image.convert"}
+{"text": "сконвертируй image.webp в png?", "action": "image.convert"}
+{"text": "Inspect image metadata", "action": "image.identify"}
+{"text": "Inspect image metadata?", "action": "image.identify"}
+{"text": "image inspect metadata", "action": "image.identify"}
+{"text": "image inspect metadata?", "action": "image.identify"}
+{"text": "inspect image metadata", "action": "image.identify"}
+{"text": "inspect logo.png metadata", "action": "image.identify"}
+{"text": "inspect logo.png metadata?", "action": "image.identify"}
+{"text": "magick identify logo.png", "action": "image.identify"}
+{"text": "magick identify logo.png?", "action": "image.identify"}
+{"text": "show image dimensions for photo.jpg", "action": "image.identify"}
+{"text": "show image dimensions for photo.jpg?", "action": "image.identify"}
+{"text": "метаданные картинки logo.png", "action": "image.identify"}
+{"text": "метаданные картинки logo.png?", "action": "image.identify"}
+{"text": "покажи параметры logo.png?", "action": "image.identify"}
+{"text": "узнай размер photo.jpg", "action": "image.identify"}
+{"text": "узнай размер photo.jpg?", "action": "image.identify"}
+{"text": "Resize image", "action": "image.resize"}
+{"text": "Resize image?", "action": "image.resize"}
+{"text": "image resize", "action": "image.resize"}
+{"text": "image resize?", "action": "image.resize"}
+{"text": "resize image", "action": "image.resize"}
+{"text": "resize logo.png to 512x512?", "action": "image.resize"}
+{"text": "scale photo.jpg to 1024x768", "action": "image.resize"}
+{"text": "scale photo.jpg to 1024x768?", "action": "image.resize"}
+{"text": "измени размер photo.jpg до 1024x768", "action": "image.resize"}
+{"text": "измени размер photo.jpg до 1024x768?", "action": "image.resize"}
+{"text": "уменьши logo.png до 512x512?", "action": "image.resize"}
+{"text": "Pretty-print JSON", "action": "json.pretty"}
+{"text": "Pretty-print JSON?", "action": "json.pretty"}
+{"text": "json pretty print file", "action": "json.pretty"}
+{"text": "json pretty print file?", "action": "json.pretty"}
+{"text": "pretty-print json", "action": "json.pretty"}
+{"text": "Recent system logs", "action": "logs.system"}
+{"text": "Recent system logs?", "action": "logs.system"}
+{"text": "logs show recent system", "action": "logs.system"}
+{"text": "logs show recent system?", "action": "logs.system"}
+{"text": "recent operating system logs", "action": "logs.system"}
+{"text": "recent operating system logs?", "action": "logs.system"}
+{"text": "recent system logs", "action": "logs.system"}
+{"text": "show system logs", "action": "logs.system"}
+{"text": "show system logs?", "action": "logs.system"}
+{"text": "system log messages", "action": "logs.system"}
+{"text": "system log messages?", "action": "logs.system"}
+{"text": "покажи системные логи", "action": "logs.system"}
+{"text": "покажи системные логи?", "action": "logs.system"}
+{"text": "последние логи системы", "action": "logs.system"}
+{"text": "последние логи системы?", "action": "logs.system"}
+{"text": "системный журнал", "action": "logs.system"}
+{"text": "системный журнал?", "action": "logs.system"}
+{"text": "Extract MP3 audio", "action": "media.extract_audio"}
+{"text": "Extract MP3 audio?", "action": "media.extract_audio"}
+{"text": "extract audio from demo.mp4", "action": "media.extract_audio"}
+{"text": "extract audio from demo.mp4?", "action": "media.extract_audio"}
+{"text": "extract mp3 audio", "action": "media.extract_audio"}
+{"text": "make mp3 from clip.mov", "action": "media.extract_audio"}
+{"text": "make mp3 from clip.mov?", "action": "media.extract_audio"}
+{"text": "media extract audio mp3", "action": "media.extract_audio"}
+{"text": "media extract audio mp3?", "action": "media.extract_audio"}
+{"text": "извлеки аудио из demo.mp4?", "action": "media.extract_audio"}
+{"text": "сделай mp3 из clip.mov", "action": "media.extract_audio"}
+{"text": "сделай mp3 из clip.mov?", "action": "media.extract_audio"}
+{"text": "Inspect media metadata", "action": "media.probe"}
+{"text": "Inspect media metadata?", "action": "media.probe"}
+{"text": "ffprobe sample.mp4", "action": "media.probe"}
+{"text": "ffprobe sample.mp4?", "action": "media.probe"}
+{"text": "inspect media metadata", "action": "media.probe"}
+{"text": "inspect sample.mp4 metadata", "action": "media.probe"}
+{"text": "inspect sample.mp4 metadata?", "action": "media.probe"}
+{"text": "media inspect metadata", "action": "media.probe"}
+{"text": "media inspect metadata?", "action": "media.probe"}
+{"text": "show codec info for clip.mov", "action": "media.probe"}
+{"text": "show codec info for clip.mov?", "action": "media.probe"}
+{"text": "инфо о видео sample.mp4", "action": "media.probe"}
+{"text": "инфо о видео sample.mp4?", "action": "media.probe"}
+{"text": "информация ffprobe sample.mp4", "action": "media.probe"}
+{"text": "информация ffprobe sample.mp4?", "action": "media.probe"}
+{"text": "какой кодек у clip.mov", "action": "media.probe"}
+{"text": "какой кодек у clip.mov?", "action": "media.probe"}
+{"text": "кодек и метаданные movie.mov", "action": "media.probe"}
+{"text": "кодек и метаданные movie.mov?", "action": "media.probe"}
+{"text": "параметры медиа clip.mp4", "action": "media.probe"}
+{"text": "параметры медиа clip.mp4?", "action": "media.probe"}
+{"text": "характеристики video.mp4", "action": "media.probe"}
+{"text": "характеристики video.mp4?", "action": "media.probe"}
+{"text": "Convert video to MP4", "action": "media.video_mp4"}
+{"text": "Convert video to MP4?", "action": "media.video_mp4"}
+{"text": "convert sample.mov to mp4", "action": "media.video_mp4"}
+{"text": "convert sample.mov to mp4?", "action": "media.video_mp4"}
+{"text": "convert video to mp4", "action": "media.video_mp4"}
+{"text": "convierte sample.mov a mp4", "action": "media.video_mp4"}
+{"text": "convierte sample.mov a mp4?", "action": "media.video_mp4"}
+{"text": "make an mp4 from video.mov", "action": "media.video_mp4"}
+{"text": "make an mp4 from video.mov?", "action": "media.video_mp4"}
+{"text": "media transcode video mp4", "action": "media.video_mp4"}
+{"text": "media transcode video mp4?", "action": "media.video_mp4"}
+{"text": "transcode clip.mkv to mp4", "action": "media.video_mp4"}
+{"text": "transcode clip.mkv to mp4?", "action": "media.video_mp4"}
+{"text": "перекодировать source.mkv в mp4", "action": "media.video_mp4"}
+{"text": "перекодировать source.mkv в mp4?", "action": "media.video_mp4"}
+{"text": "перекодируй clip.mkv в mp4", "action": "media.video_mp4"}
+{"text": "перекодируй clip.mkv в mp4?", "action": "media.video_mp4"}
+{"text": "переконвертируй sample.mov как mp4", "action": "media.video_mp4"}
+{"text": "переконвертируй sample.mov как mp4?", "action": "media.video_mp4"}
+{"text": "сделай mp4 из video.mov", "action": "media.video_mp4"}
+{"text": "сделай mp4 из video.mov?", "action": "media.video_mp4"}
+{"text": "Close TCP port", "action": "net.close_port"}
+{"text": "Close TCP port?", "action": "net.close_port"}
+{"text": "close tcp port", "action": "net.close_port"}
+{"text": "free up port 8080", "action": "net.close_port"}
+{"text": "free up port 8080?", "action": "net.close_port"}
+{"text": "kill whatever owns port 5432", "action": "net.close_port"}
+{"text": "kill whatever owns port 5432?", "action": "net.close_port"}
+{"text": "net stop listener on port", "action": "net.close_port"}
+{"text": "net stop listener on port?", "action": "net.close_port"}
+{"text": "terminate the listener on 3000", "action": "net.close_port"}
+{"text": "terminate the listener on 3000?", "action": "net.close_port"}
+{"text": "заверши то что слушает 3000", "action": "net.close_port"}
+{"text": "заверши то что слушает 3000?", "action": "net.close_port"}
+{"text": "освободи 8080 порт", "action": "net.close_port"}
+{"text": "освободи 8080 порт?", "action": "net.close_port"}
+{"text": "убери процесс с порта 5432", "action": "net.close_port"}
+{"text": "убери процесс с порта 5432?", "action": "net.close_port"}
+{"text": "DNS lookup", "action": "net.dns"}
+{"text": "DNS lookup?", "action": "net.dns"}
+{"text": "dns auflösung example.com", "action": "net.dns"}
+{"text": "dns auflösung example.com?", "action": "net.dns"}
+{"text": "dns lookup", "action": "net.dns"}
+{"text": "dns lookup example.com", "action": "net.dns"}
+{"text": "dns lookup example.com?", "action": "net.dns"}
+{"text": "net resolve dns", "action": "net.dns"}
+{"text": "net resolve dns?", "action": "net.dns"}
+{"text": "resolve example.com", "action": "net.dns"}
+{"text": "resolve example.com?", "action": "net.dns"}
+{"text": "résous le dns de example.com", "action": "net.dns"}
+{"text": "résous le dns de example.com?", "action": "net.dns"}
+{"text": "show dns records for example.com", "action": "net.dns"}
+{"text": "show dns records for example.com?", "action": "net.dns"}
+{"text": "покажи dns записи example.com", "action": "net.dns"}
+{"text": "покажи dns записи example.com?", "action": "net.dns"}
+{"text": "разреши dns example.com", "action": "net.dns"}
+{"text": "разреши dns example.com?", "action": "net.dns"}
+{"text": "узнай ip через dns example.com", "action": "net.dns"}
+{"text": "узнай ip через dns example.com?", "action": "net.dns"}
+{"text": "Find process on TCP port", "action": "net.find_port"}
+{"text": "Find process on TCP port?", "action": "net.find_port"}
+{"text": "find process on tcp port", "action": "net.find_port"}
+{"text": "find the listener on 8080", "action": "net.find_port"}
+{"text": "find the listener on 8080?", "action": "net.find_port"}
+{"text": "net inspect listener on port", "action": "net.find_port"}
+{"text": "net inspect listener on port?", "action": "net.find_port"}
+{"text": "process bound to 5432", "action": "net.find_port"}
+{"text": "process bound to 5432?", "action": "net.find_port"}
+{"text": "qué proceso escucha el puerto 8080", "action": "net.find_port"}
+{"text": "qué proceso escucha el puerto 8080?", "action": "net.find_port"}
+{"text": "welcher prozess lauscht auf port 8080", "action": "net.find_port"}
+{"text": "welcher prozess lauscht auf port 8080?", "action": "net.find_port"}
+{"text": "which app owns port 8080", "action": "net.find_port"}
+{"text": "which app owns port 8080?", "action": "net.find_port"}
+{"text": "кто держит порт 8080", "action": "net.find_port"}
+{"text": "кто держит порт 8080?", "action": "net.find_port"}
+{"text": "процесс на порту 5432", "action": "net.find_port"}
+{"text": "процесс на порту 5432?", "action": "net.find_port"}
+{"text": "что заняло 3000 порт", "action": "net.find_port"}
+{"text": "что заняло 3000 порт?", "action": "net.find_port"}
+{"text": "Show network interfaces", "action": "net.interfaces"}
+{"text": "Show network interfaces?", "action": "net.interfaces"}
+{"text": "net show interfaces", "action": "net.interfaces"}
+{"text": "net show interfaces?", "action": "net.interfaces"}
+{"text": "show network interfaces", "action": "net.interfaces"}
+{"text": "List TCP listeners", "action": "net.list_tcp"}
+{"text": "List TCP listeners?", "action": "net.list_tcp"}
+{"text": "list tcp listeners", "action": "net.list_tcp"}
+{"text": "net list tcp listeners", "action": "net.list_tcp"}
+{"text": "net list tcp listeners?", "action": "net.list_tcp"}
+{"text": "Ping host", "action": "net.ping"}
+{"text": "Ping host?", "action": "net.ping"}
+{"text": "check host reachability example.com", "action": "net.ping"}
+{"text": "check host reachability example.com?", "action": "net.ping"}
+{"text": "haz ping a 8.8.8.8", "action": "net.ping"}
+{"text": "haz ping a 8.8.8.8?", "action": "net.ping"}
+{"text": "net ping host", "action": "net.ping"}
+{"text": "net ping host?", "action": "net.ping"}
+{"text": "ping 8.8.8.8", "action": "net.ping"}
+{"text": "ping 8.8.8.8?", "action": "net.ping"}
+{"text": "ping host", "action": "net.ping"}
+{"text": "test whether 1.1.1.1 is reachable", "action": "net.ping"}
+{"text": "test whether 1.1.1.1 is reachable?", "action": "net.ping"}
+{"text": "teste la connexion vers 1.1.1.1", "action": "net.ping"}
+{"text": "teste la connexion vers 1.1.1.1?", "action": "net.ping"}
+{"text": "есть ли связь с example.com", "action": "net.ping"}
+{"text": "есть ли связь с example.com?", "action": "net.ping"}
+{"text": "проверь доступность 1.1.1.1", "action": "net.ping"}
+{"text": "проверь доступность 1.1.1.1?", "action": "net.ping"}
+{"text": "пропингуй адрес 8.8.8.8?", "action": "net.ping"}
+{"text": "Show routing table", "action": "net.routes"}
+{"text": "Show routing table?", "action": "net.routes"}
+{"text": "display route table", "action": "net.routes"}
+{"text": "display route table?", "action": "net.routes"}
+{"text": "list local routes", "action": "net.routes"}
+{"text": "list local routes?", "action": "net.routes"}
+{"text": "net show routes", "action": "net.routes"}
+{"text": "net show routes?", "action": "net.routes"}
+{"text": "show local routing table", "action": "net.routes"}
+{"text": "show local routing table?", "action": "net.routes"}
+{"text": "show routing table", "action": "net.routes"}
+{"text": "покажи локальные маршруты", "action": "net.routes"}
+{"text": "покажи локальные маршруты?", "action": "net.routes"}
+{"text": "покажи таблицу маршрутизации", "action": "net.routes"}
+{"text": "покажи таблицу маршрутизации?", "action": "net.routes"}
+{"text": "таблица маршрутов системы", "action": "net.routes"}
+{"text": "таблица маршрутов системы?", "action": "net.routes"}
+{"text": "Trace route to host", "action": "net.trace_route"}
+{"text": "Trace route to host?", "action": "net.trace_route"}
+{"text": "net trace route to host", "action": "net.trace_route"}
+{"text": "net trace route to host?", "action": "net.trace_route"}
+{"text": "route zu 8.8.8.8 verfolgen", "action": "net.trace_route"}
+{"text": "route zu 8.8.8.8 verfolgen?", "action": "net.trace_route"}
+{"text": "show hops to 1.1.1.1", "action": "net.trace_route"}
+{"text": "show hops to 1.1.1.1?", "action": "net.trace_route"}
+{"text": "trace network path to example.com", "action": "net.trace_route"}
+{"text": "trace network path to example.com?", "action": "net.trace_route"}
+{"text": "trace route to example.com?", "action": "net.trace_route"}
+{"text": "trace route to host", "action": "net.trace_route"}
+{"text": "traceroute to 8.8.8.8?", "action": "net.trace_route"}
+{"text": "traza la ruta a 8.8.8.8", "action": "net.trace_route"}
+{"text": "traza la ruta a 8.8.8.8?", "action": "net.trace_route"}
+{"text": "покажи путь пакетов до example.com", "action": "net.trace_route"}
+{"text": "покажи путь пакетов до example.com?", "action": "net.trace_route"}
+{"text": "покажи хопы до 1.1.1.1", "action": "net.trace_route"}
+{"text": "покажи хопы до 1.1.1.1?", "action": "net.trace_route"}
+{"text": "трассировка до 8.8.8.8?", "action": "net.trace_route"}
+{"text": "трассируй маршрут до example.com", "action": "net.trace_route"}
+{"text": "трассируй маршрут до example.com?", "action": "net.trace_route"}
+{"text": "docker", "action": "other"}
+{"text": "docker?", "action": "other"}
+{"text": "explain ssh", "action": "other"}
+{"text": "explain ssh?", "action": "other"}
+{"text": "help with networking?", "action": "other"}
+{"text": "ping", "action": "other"}
+{"text": "ping?", "action": "other"}
+{"text": "what is systemd?", "action": "other"}
+{"text": "what is traceroute", "action": "other"}
+{"text": "what is traceroute?", "action": "other"}
+{"text": "why is docker slow?", "action": "other"}
+{"text": "объясни ssh", "action": "other"}
+{"text": "объясни ssh?", "action": "other"}
+{"text": "останови процесс", "action": "other"}
+{"text": "останови процесс?", "action": "other"}
+{"text": "подключись по ssh?", "action": "other"}
+{"text": "помоги с сетью", "action": "other"}
+{"text": "помоги с сетью?", "action": "other"}
+{"text": "почему docker тормозит?", "action": "other"}
+{"text": "трассировка до?", "action": "other"}
+{"text": "что такое systemd", "action": "other"}
+{"text": "что такое systemd?", "action": "other"}
+{"text": "что такое трассировка", "action": "other"}
+{"text": "что такое трассировка?", "action": "other"}
+{"text": "Inspect process by PID", "action": "proc.inspect_pid"}
+{"text": "Inspect process by PID?", "action": "proc.inspect_pid"}
+{"text": "inspect pid 1234?", "action": "proc.inspect_pid"}
+{"text": "inspect process by pid", "action": "proc.inspect_pid"}
+{"text": "proc inspect pid", "action": "proc.inspect_pid"}
+{"text": "proc inspect pid?", "action": "proc.inspect_pid"}
+{"text": "show details for pid 900", "action": "proc.inspect_pid"}
+{"text": "show details for pid 900?", "action": "proc.inspect_pid"}
+{"text": "what is process 4242", "action": "proc.inspect_pid"}
+{"text": "what is process 4242?", "action": "proc.inspect_pid"}
+{"text": "информация pid 900", "action": "proc.inspect_pid"}
+{"text": "информация pid 900?", "action": "proc.inspect_pid"}
+{"text": "покажи процесс 4242", "action": "proc.inspect_pid"}
+{"text": "покажи процесс 4242?", "action": "proc.inspect_pid"}
+{"text": "что за pid 1234", "action": "proc.inspect_pid"}
+{"text": "что за pid 1234?", "action": "proc.inspect_pid"}
+{"text": "Stop process", "action": "proc.stop"}
+{"text": "Stop process?", "action": "proc.stop"}
+{"text": "kill pid 1234", "action": "proc.stop"}
+{"text": "kill pid 1234?", "action": "proc.stop"}
+{"text": "proc stop pid", "action": "proc.stop"}
+{"text": "proc stop pid?", "action": "proc.stop"}
+{"text": "stop process", "action": "proc.stop"}
+{"text": "stop process 4242", "action": "proc.stop"}
+{"text": "stop process 4242?", "action": "proc.stop"}
+{"text": "terminate pid 900", "action": "proc.stop"}
+{"text": "terminate pid 900?", "action": "proc.stop"}
+{"text": "заверши pid 900", "action": "proc.stop"}
+{"text": "заверши pid 900?", "action": "proc.stop"}
+{"text": "останови процесс 4242", "action": "proc.stop"}
+{"text": "останови процесс 4242?", "action": "proc.stop"}
+{"text": "убей pid 1234", "action": "proc.stop"}
+{"text": "убей pid 1234?", "action": "proc.stop"}
+{"text": "Top CPU processes", "action": "proc.top"}
+{"text": "Top CPU processes?", "action": "proc.top"}
+{"text": "proc show top cpu", "action": "proc.top"}
+{"text": "proc show top cpu?", "action": "proc.top"}
+{"text": "show processes by cpu", "action": "proc.top"}
+{"text": "show processes by cpu?", "action": "proc.top"}
+{"text": "top cpu processes", "action": "proc.top"}
+{"text": "top cpu processes?", "action": "proc.top"}
+{"text": "which processes use most cpu", "action": "proc.top"}
+{"text": "which processes use most cpu?", "action": "proc.top"}
+{"text": "какие процессы грузят процессор", "action": "proc.top"}
+{"text": "какие процессы грузят процессор?", "action": "proc.top"}
+{"text": "покажи процессы cpu", "action": "proc.top"}
+{"text": "покажи процессы cpu?", "action": "proc.top"}
+{"text": "процессы по cpu", "action": "proc.top"}
+{"text": "процессы по cpu?", "action": "proc.top"}
+{"text": "Top memory processes", "action": "proc.top_memory"}
+{"text": "Top memory processes?", "action": "proc.top_memory"}
+{"text": "proc show top memory", "action": "proc.top_memory"}
+{"text": "proc show top memory?", "action": "proc.top_memory"}
+{"text": "show processes by ram", "action": "proc.top_memory"}
+{"text": "show processes by ram?", "action": "proc.top_memory"}
+{"text": "top memory processes", "action": "proc.top_memory"}
+{"text": "top memory processes?", "action": "proc.top_memory"}
+{"text": "which processes use most memory", "action": "proc.top_memory"}
+{"text": "which processes use most memory?", "action": "proc.top_memory"}
+{"text": "кто ест оперативную память", "action": "proc.top_memory"}
+{"text": "кто ест оперативную память?", "action": "proc.top_memory"}
+{"text": "покажи процессы по ram", "action": "proc.top_memory"}
+{"text": "покажи процессы по ram?", "action": "proc.top_memory"}
+{"text": "процессы по памяти", "action": "proc.top_memory"}
+{"text": "процессы по памяти?", "action": "proc.top_memory"}
+{"text": "Create Python venv", "action": "python.venv"}
+{"text": "Create Python venv?", "action": "python.venv"}
+{"text": "create python venv", "action": "python.venv"}
+{"text": "python create virtual environment", "action": "python.venv"}
+{"text": "python create virtual environment?", "action": "python.venv"}
+{"text": "Connect over SSH", "action": "remote.ssh_connect"}
+{"text": "Connect over SSH?", "action": "remote.ssh_connect"}
+{"text": "connect over ssh", "action": "remote.ssh_connect"}
+{"text": "connect to 8.8.8.8 using ssh", "action": "remote.ssh_connect"}
+{"text": "connect to 8.8.8.8 using ssh?", "action": "remote.ssh_connect"}
+{"text": "conéctate por ssh a 1.2.3.4", "action": "remote.ssh_connect"}
+{"text": "conéctate por ssh a 1.2.3.4?", "action": "remote.ssh_connect"}
+{"text": "open an ssh session to server.example.com", "action": "remote.ssh_connect"}
+{"text": "open an ssh session to server.example.com?", "action": "remote.ssh_connect"}
+{"text": "remote open ssh session", "action": "remote.ssh_connect"}
+{"text": "remote open ssh session?", "action": "remote.ssh_connect"}
+{"text": "ssh 8.8.8.8", "action": "remote.ssh_connect"}
+{"text": "ssh 8.8.8.8?", "action": "remote.ssh_connect"}
+{"text": "ssh на server.example.com", "action": "remote.ssh_connect"}
+{"text": "ssh на server.example.com?", "action": "remote.ssh_connect"}
+{"text": "verbinde per ssh mit 1.2.3.4", "action": "remote.ssh_connect"}
+{"text": "verbinde per ssh mit 1.2.3.4?", "action": "remote.ssh_connect"}
+{"text": "зайди на сервер 1.2.3.4 по ssh", "action": "remote.ssh_connect"}
+{"text": "зайди на сервер 1.2.3.4 по ssh?", "action": "remote.ssh_connect"}
+{"text": "подключись по ssh к 8.8.8.8?", "action": "remote.ssh_connect"}
+{"text": "Service logs", "action": "service.logs"}
+{"text": "Service logs?", "action": "service.logs"}
+{"text": "service logs", "action": "service.logs"}
+{"text": "service nginx logs", "action": "service.logs"}
+{"text": "service nginx logs?", "action": "service.logs"}
+{"text": "service show logs", "action": "service.logs"}
+{"text": "service show logs?", "action": "service.logs"}
+{"text": "show logs for nginx service", "action": "service.logs"}
+{"text": "show logs for nginx service?", "action": "service.logs"}
+{"text": "tail nginx service logs", "action": "service.logs"}
+{"text": "tail nginx service logs?", "action": "service.logs"}
+{"text": "логи сервиса nginx", "action": "service.logs"}
+{"text": "логи сервиса nginx?", "action": "service.logs"}
+{"text": "покажи логи nginx сервиса", "action": "service.logs"}
+{"text": "покажи логи nginx сервиса?", "action": "service.logs"}
+{"text": "последние логи сервиса nginx", "action": "service.logs"}
+{"text": "последние логи сервиса nginx?", "action": "service.logs"}
+{"text": "Restart service", "action": "service.restart"}
+{"text": "Restart service?", "action": "service.restart"}
+{"text": "restart nginx service", "action": "service.restart"}
+{"text": "restart nginx service?", "action": "service.restart"}
+{"text": "restart service", "action": "service.restart"}
+{"text": "restart service nginx?", "action": "service.restart"}
+{"text": "restart the nginx daemon", "action": "service.restart"}
+{"text": "restart the nginx daemon?", "action": "service.restart"}
+{"text": "service restart unit", "action": "service.restart"}
+{"text": "service restart unit?", "action": "service.restart"}
+{"text": "перезапуск сервиса nginx", "action": "service.restart"}
+{"text": "перезапуск сервиса nginx?", "action": "service.restart"}
+{"text": "перезапусти службу nginx", "action": "service.restart"}
+{"text": "перезапусти службу nginx?", "action": "service.restart"}
+{"text": "перезапустить службу nginx", "action": "service.restart"}
+{"text": "перезапустить службу nginx?", "action": "service.restart"}
+{"text": "рестарт сервиса nginx", "action": "service.restart"}
+{"text": "рестарт сервиса nginx?", "action": "service.restart"}
+{"text": "Start service", "action": "service.start"}
+{"text": "Start service?", "action": "service.start"}
+{"text": "service start unit", "action": "service.start"}
+{"text": "service start unit?", "action": "service.start"}
+{"text": "start nginx service", "action": "service.start"}
+{"text": "start nginx service?", "action": "service.start"}
+{"text": "start service", "action": "service.start"}
+{"text": "start service nginx?", "action": "service.start"}
+{"text": "start the nginx daemon", "action": "service.start"}
+{"text": "start the nginx daemon?", "action": "service.start"}
+{"text": "включи сервис nginx", "action": "service.start"}
+{"text": "включи сервис nginx?", "action": "service.start"}
+{"text": "запусти службу nginx", "action": "service.start"}
+{"text": "запусти службу nginx?", "action": "service.start"}
+{"text": "подними nginx сервис", "action": "service.start"}
+{"text": "подними nginx сервис?", "action": "service.start"}
+{"text": "стартани сервис nginx", "action": "service.start"}
+{"text": "стартани сервис nginx?", "action": "service.start"}
+{"text": "Service status", "action": "service.status"}
+{"text": "Service status?", "action": "service.status"}
+{"text": "check nginx service", "action": "service.status"}
+{"text": "check nginx service?", "action": "service.status"}
+{"text": "is nginx running", "action": "service.status"}
+{"text": "is nginx running?", "action": "service.status"}
+{"text": "service nginx status", "action": "service.status"}
+{"text": "service nginx status?", "action": "service.status"}
+{"text": "service show status", "action": "service.status"}
+{"text": "service show status?", "action": "service.status"}
+{"text": "service status", "action": "service.status"}
+{"text": "проверь nginx сервис", "action": "service.status"}
+{"text": "проверь nginx сервис?", "action": "service.status"}
+{"text": "работает ли сервис nginx", "action": "service.status"}
+{"text": "работает ли сервис nginx?", "action": "service.status"}
+{"text": "статус сервиса nginx", "action": "service.status"}
+{"text": "статус сервиса nginx?", "action": "service.status"}
+{"text": "Stop service", "action": "service.stop"}
+{"text": "Stop service?", "action": "service.stop"}
+{"text": "service stop unit", "action": "service.stop"}
+{"text": "service stop unit?", "action": "service.stop"}
+{"text": "stop nginx service", "action": "service.stop"}
+{"text": "stop nginx service?", "action": "service.stop"}
+{"text": "stop service", "action": "service.stop"}
+{"text": "stop service nginx?", "action": "service.stop"}
+{"text": "stop the nginx daemon", "action": "service.stop"}
+{"text": "stop the nginx daemon?", "action": "service.stop"}
+{"text": "выключи сервис nginx", "action": "service.stop"}
+{"text": "выключи сервис nginx?", "action": "service.stop"}
+{"text": "заверши службу nginx", "action": "service.stop"}
+{"text": "заверши службу nginx?", "action": "service.stop"}
+{"text": "остановить службу nginx", "action": "service.stop"}
+{"text": "остановить службу nginx?", "action": "service.stop"}
+{"text": "Download URL", "action": "web.download"}
+{"text": "Download URL?", "action": "web.download"}
+{"text": "download url", "action": "web.download"}
+{"text": "web download url", "action": "web.download"}
+{"text": "web download url?", "action": "web.download"}
+{"text": "Fetch HTTP headers", "action": "web.headers"}
+{"text": "Fetch HTTP headers?", "action": "web.headers"}
+{"text": "fetch http headers", "action": "web.headers"}
+{"text": "web fetch http headers", "action": "web.headers"}
+{"text": "web fetch http headers?", "action": "web.headers"}

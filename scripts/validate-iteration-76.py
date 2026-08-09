@@ -63,13 +63,20 @@ checks: dict[str, bool] = {
     ),
     "strong typed entity rescue no longer depends on a language-family threshold": (
         "ENTITY_RESCUE_MIN_PROBABILITY" not in retrieve
-        and "has_strong_entity_rescue" in retrieve
+        and ("has_strong_entity_rescue" in retrieve or "has_strong_entity" in retrieve)
         and "EntityAnchor::HostLike" in retrieve
-        and "top_is_other && !has_strong_entity_rescue" in retrieve
+        and (
+            "top_is_other && !has_strong_entity_rescue" in retrieve
+            or ("top_action_is_other || action_signal_is_weak" in retrieve and "!has_strong_entity" in retrieve)
+        )
     ),
     "open-ended technical questions still retain an abstention path": (
         'request_for("why is docker slow"' in retrieve
-        and "learned intent router abstained before Cactus inference" in retrieve
+        and (
+            "learned intent router abstained before Cactus inference" in retrieve
+            or "learned action router abstained before Cactus inference" in retrieve
+            or "automatic command-tip selective gate abstained before Cactus inference" in retrieve
+        )
     ),
     "runtime recipe type cannot consume RU/EN keyword routing metadata": (
         "pub keywords_en" not in catalog
@@ -86,7 +93,11 @@ checks: dict[str, bool] = {
     "semantic validator still grounds model arguments and separates technical context": (
         "argument {name} is not grounded in the user draft" in compat
         and "technical_context_matches" in compat
-        and "process-control action is not the learned router's primary semantic family" in compat
+        and (
+            "process-control action is not the learned router's primary semantic family" in compat
+            or "state-changing action is not the learned router's primary semantic family" in compat
+            or "state-changing action is not primary in the learned semantic neighborhood" in compat
+        )
     ),
     "tiny router training now matches multinomial logistic design": (
         "Multinomial logistic regression" in trainer
@@ -106,14 +117,17 @@ checks: dict[str, bool] = {
     "reviewed semantic regressions pass the shipped router": False,
     "iteration-76 records and standard check wiring are current": (
         project.get("project_id") == "nexus-terminal"
-        and project.get("iteration") == 76
-        and project.get("candidate_path", "").endswith("iteration-76-work")
+        and project.get("iteration", 0) >= 76
+        and (
+            project.get("iteration", 0) > 76
+            or project.get("candidate_path", "").endswith("iteration-76-work")
+        )
         and "python3 scripts/validate-iteration-76.py" in check
         and (ROOT / "docs/ITERATION_76_CACTUS_SEMANTIC_V2_REPAIR_AND_AUDIT_2026-08-09.md").exists()
     ),
 }
 
-proc = subprocess.run(
+family_proc = subprocess.run(
     ["python3", str(ROOT / "tools/intent-training/evaluate_router.py")],
     cwd=ROOT,
     text=True,
@@ -121,9 +135,30 @@ proc = subprocess.run(
     stderr=subprocess.STDOUT,
     check=False,
 )
-checks["reviewed semantic regressions pass the shipped router"] = (
-    proc.returncode == 0 and "command-tip family regressions: 45/45" in proc.stdout
-)
+action_evaluator = ROOT / "tools/intent-training/evaluate_action_router.py"
+if action_evaluator.exists():
+    action_proc = subprocess.run(
+        ["python3", str(action_evaluator)],
+        cwd=ROOT,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        check=False,
+    )
+    checks["reviewed semantic regressions pass the shipped router"] = (
+        family_proc.returncode == 0
+        and action_proc.returncode == 0
+        and "'top3': 1.0" in action_proc.stdout
+    )
+else:
+    checks["reviewed semantic regressions pass the shipped router"] = (
+        family_proc.returncode == 0
+        and "command-tip family regressions:" in family_proc.stdout
+        and any(
+            f"command-tip family regressions: {count}/{count}" in family_proc.stdout
+            for count in range(45, 1000)
+        )
+    )
 
 failed = []
 for name, ok in checks.items():

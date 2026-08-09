@@ -91,8 +91,8 @@ for token in [
     ".cyan(0x7b, 0xad, 0x9b)",
 ]:
     require(token in theme, f"Warp Loguru live palette marker missing: {token}")
-normal_palette = transcript[transcript.index("const NORMAL:"):transcript.index("const BRIGHT:")]
-require("0x17e1dc" in normal_palette and "0x7bad9b" in normal_palette,
+normal_palette = transcript[transcript.index("const NORMAL:"):transcript.index("const BRIGHT:")].replace("_", "")
+require("17e1dc" in normal_palette and "7bad9b" in normal_palette,
         "semantic transcript normal blue/cyan do not match the tuned palette")
 require("standard_ansi_colors_match_the_warp_like_terminal_palette" in transcript,
         "palette synchronization test is missing")

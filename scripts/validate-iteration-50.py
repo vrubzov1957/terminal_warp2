@@ -6,6 +6,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PANE = (ROOT / "crates/nexus-ui/src/pane.rs").read_text()
 GIT = (ROOT / "crates/nexus-intelligence/src/git.rs").read_text()
 TRANSCRIPT = (ROOT / "crates/nexus-terminal/src/transcript.rs").read_text()
+TRANSCRIPT_LITERAL_VIEW = TRANSCRIPT.replace("_", "")
 THEME = (ROOT / "crates/nexus-ui/src/theme.rs").read_text()
 APP = (ROOT / "crates/nexus-app/src/main.rs").read_text()
 APP_CARGO = (ROOT / "crates/nexus-app/Cargo.toml").read_text()
@@ -55,7 +56,7 @@ checks = {
         "Palette::danger()",
     )),
     "path badge removed": "path_decoration_summary(&self.path_decorations)" not in PANE and ".child(path_chip(path_summary))" not in PANE,
-    "ansi color correction": "0x5ee561" in TRANSCRIPT and "0x7bad9b" in TRANSCRIPT,
+    "ansi color correction": "5ee561" in TRANSCRIPT_LITERAL_VIEW and "7bad9b" in TRANSCRIPT_LITERAL_VIEW,
     "terminal palette correction": ".green(0x5e, 0xe5, 0x61)" in THEME and ".cyan(0x7b, 0xad, 0x9b)" in THEME,
     "explicit shell highlight theme": "nexus_shell_highlight_theme" in APP and "Nexus Shell" in APP,
     "existing serde json workspace dependency": "serde_json.workspace = true" in APP_CARGO,

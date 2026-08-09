@@ -8,7 +8,6 @@ pub trait IntentBackend {
         &mut self,
         query: &str,
         candidates: &[&CommandRecipe],
-        tool_rag_top_k: usize,
     ) -> Result<BackendResult, String>;
 }
 
@@ -78,7 +77,6 @@ impl IntentBackend for CactusBackend {
         &mut self,
         query: &str,
         candidates: &[&CommandRecipe],
-        tool_rag_top_k: usize,
     ) -> Result<BackendResult, String> {
         let messages = serde_json::to_string(&[json!({"role":"user", "content":query})])
             .map_err(|error| error.to_string())?;
@@ -93,8 +91,14 @@ impl IntentBackend for CactusBackend {
             "temperature": 0.0,
             "top_p": 0.0,
             "top_k": 0,
+            "min_p": 0.0,
+            "repetition_penalty": 1.0,
             "force_tools": true,
-            "tool_rag_top_k": tool_rag_top_k.min(4),
+            // Nexus already supplies a bounded semantic neighborhood and always appends
+            // `nexus_no_match`. Cactus Tool RAG could remove that abstention tool from its
+            // internal top-k, so production keeps Tool RAG disabled until upstream exposes a
+            // way to pin mandatory tools or our target-device eval proves an equivalent-safe path.
+            "tool_rag_top_k": 0,
             "confidence_threshold": 0.0,
             "auto_handoff": false
         });
@@ -104,7 +108,7 @@ impl IntentBackend for CactusBackend {
             target: "nexus::intent_tip",
             query_bytes = query.len(),
             candidate_tools = candidates.len(),
-            tool_rag_top_k = tool_rag_top_k.min(4),
+            tool_rag_top_k = 0,
             "starting local Cactus/Needle command-tip inference"
         );
         let response = {
@@ -165,7 +169,6 @@ impl IntentBackend for MockBackend {
         &mut self,
         _query: &str,
         _candidates: &[&CommandRecipe],
-        _tool_rag_top_k: usize,
     ) -> Result<BackendResult, String> {
         Ok(BackendResult {
             response: CompletionResponse {

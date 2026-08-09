@@ -20,6 +20,7 @@ use gpui_component::{
     input::{
         Copy as InputCopy, IndentInline, Input, InputEvent, InputState, MoveDown, MoveRight,
         MoveToNextWord, MoveUp, Position, SelectAll as InputSelectAll,
+        SelectToNextWordEnd as InputSelectToNextWordEnd,
     },
 };
 use gpui_terminal::{
@@ -29,7 +30,7 @@ use nexus_ai::{AiContextSnapshot, sanitize_context_fragment};
 use nexus_context::ActiveContextSnapshot;
 use nexus_domain::{
     AppConfig, BlockId, BlockRecord, BlockStatus, ByteRange, ClipboardRequest, CommandSource,
-    HistoryEntryId, InteractionMode, Osc52Policy, PaneKind, ProjectionSnapshot,
+    HistoryEntryId, IntegrationTrust, InteractionMode, Osc52Policy, PaneKind, ProjectionSnapshot,
     RemoteInteractionMode, RequestId, RgbColor, RunningCommandPresentation, SessionId,
     SessionStatus, ShellFamily, StyledLine, StyledRun, TabLineageId, TerminalDimensions,
     TerminalModes, TextStyle,
@@ -61,8 +62,9 @@ use nexus_intelligence::{
     open_local_target_with_system_checked, quoter_for, reveal_local_target, token_at_cursor,
 };
 use nexus_local_intent::{
-    EligibilityDecision, EligibilityInput, IntentTipRequest, IntentTipResult, IntentTipState,
-    IntentTipSuppressReason, TargetPlatform, evaluate_eligibility,
+    ActionRouter, EligibilityDecision, EligibilityInput, IntentTipInvocation, IntentTipRequest,
+    IntentTipResult, IntentTipState, IntentTipSuppressReason, RepositoryContext,
+    STRONG_ACTION_MARGIN, STRONG_ACTION_PROBABILITY, TargetPlatform, evaluate_eligibility,
 };
 use nexus_picker::{OverlayKind, PickerItem, PickerState};
 use nexus_project_workspace::{
@@ -3626,7 +3628,7 @@ impl PaneView {
                             }
                         }
                     }
-                    this.schedule_intent_tip(window, cx);
+                    this.schedule_intent_tip(IntentTipInvocation::Automatic, window, cx);
                     cx.notify();
                 }
                 InputEvent::Focus => {
@@ -3637,7 +3639,8 @@ impl PaneView {
                     this.focused_block = None;
                     this.open_block_menu = None;
                     this.request_git_refresh(window, cx);
-                    this.schedule_intent_tip(window, cx);
+                    // Automatic Cactus tips are input-driven. Merely refocusing a draft must not
+                    // resurrect or recompute a suggestion; explicit RequestIntentTip remains available.
                     cx.notify();
                 }
                 InputEvent::PressEnter { secondary: false } => {
@@ -4266,9 +4269,7 @@ impl PaneView {
             self.status_message = runtime.failed.clone();
             return;
         };
-        match session
-            .queue_submit_with_source(step.command.clone(), CommandSource::WorkspaceBootstrap)
-        {
+        match session.queue_submit_with_source(&step.command, CommandSource::WorkspaceBootstrap) {
             Ok(()) => {
                 runtime.active_step = Some(index);
                 runtime.submitted_at = Some(Instant::now());
@@ -4807,6 +4808,25 @@ impl PaneView {
             .unwrap_or(ShellFamily::Zsh)
     }
 
+    fn intent_tip_shell_family(&self) -> ShellFamily {
+        if matches!(
+            &self.snapshot.pane_kind,
+            PaneKind::Ssh {
+                remote_mode: RemoteInteractionMode::Enhanced,
+                ..
+            }
+        ) {
+            return self
+                .snapshot
+                .shell_integration
+                .shell
+                .as_deref()
+                .map(ShellFamily::from_executable_name)
+                .unwrap_or(ShellFamily::Unknown);
+        }
+        self.shell_family()
+    }
+
     fn insert_dropped_local_paths(
         &mut self,
         paths: &ExternalPaths,
@@ -5106,9 +5126,9 @@ impl PaneView {
             let feedback_command = command.clone();
             let submission =
                 if self.history_incognito && source != CommandSource::WorkspaceBootstrap {
-                    session.queue_submit_private_with_source(command, source)
+                    session.queue_submit_private_with_source(&command, source)
                 } else {
-                    session.queue_submit_with_source(command, source)
+                    session.queue_submit_with_source(&command, source)
                 };
             match submission {
                 Ok(()) => {
@@ -5190,7 +5210,7 @@ impl PaneView {
     }
 
     fn known_shell_command_for_intent_tip(&self) -> bool {
-        self.command_decorations.first().is_some_and(|decoration| {
+        let first_token_is_known = self.command_decorations.first().is_some_and(|decoration| {
             matches!(
                 decoration.state,
                 CommandValidityState::KnownExecutable
@@ -5199,25 +5219,77 @@ impl PaneView {
                     | CommandValidityState::KnownFunction
                     | CommandValidityState::ExistingExecutablePath
             )
-        })
+        });
+        if !first_token_is_known {
+            return false;
+        }
+
+        let text = self.controller.editor_snapshot.text.trim();
+        let mut words = text.split_ascii_whitespace();
+        let _ = words.next();
+        let Some(second) = words.next() else {
+            return true;
+        };
+        if self.services.completion.is_known_static_invocation(text)
+            || shell_operand_is_structural(second)
+        {
+            return true;
+        }
+
+        // A known executable may also be used as a noun/product name in a natural-language
+        // request (`docker processes`). Let only a high-margin learned action decision cross that
+        // boundary. This is language-data driven and keeps ordinary shell commands authoritative.
+        let actions = ActionRouter::global().rank(text, 2);
+        let Some(primary) = actions.first() else {
+            return true;
+        };
+        let margin = primary.probability - actions.get(1).map_or(0.0, |score| score.probability);
+        primary.action_id == "other"
+            || primary.probability < STRONG_ACTION_PROBABILITY
+            || margin < STRONG_ACTION_MARGIN
     }
 
-    fn schedule_intent_tip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn schedule_intent_tip(
+        &mut self,
+        invocation: IntentTipInvocation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(cancellation) = self.intent_tip_cancellation.take() {
             cancellation.cancel();
         }
         drop(self.intent_tip_task.take());
         let config = self.config.ergonomics.autosuggestions.intent_tip.clone();
         let provider_enabled = config.enabled && config.provider.trim() == "cactus-needle";
-        if self.intent_tip_dismissed_until_edit {
+        if self.intent_tip_dismissed_until_edit && !invocation.is_explicit() {
             self.intent_tip_state = IntentTipState::Suppressed(IntentTipSuppressReason::Dismissed);
             return;
         }
+        if invocation.is_explicit() {
+            self.intent_tip_dismissed_until_edit = false;
+        }
         let snapshot = self.controller.editor_snapshot.clone();
+        let projection = &self.snapshot;
+        let remote_platform = projection
+            .shell_integration
+            .remote_platform
+            .as_deref()
+            .and_then(TargetPlatform::from_remote_platform);
+        let remote_supported = matches!(
+            &projection.pane_kind,
+            PaneKind::Ssh {
+                remote_mode: RemoteInteractionMode::Enhanced,
+                ..
+            }
+        ) && projection.shell_integration.detected
+            && projection.shell_integration.session_matches
+            && projection.shell_integration.trust == IntegrationTrust::NexusVerified
+            && remote_platform.is_some();
         let eligibility = evaluate_eligibility(&EligibilityInput {
             enabled: provider_enabled,
             private: self.history_incognito,
             remote: snapshot.remote_context,
+            remote_supported,
             interaction_mode: snapshot.interaction_mode,
             text: &snapshot.text,
             max_input_bytes: config.max_input_bytes,
@@ -5231,46 +5303,81 @@ impl PaneView {
                 || self.mini_app_panel.is_some()
                 || self.git_review_open
                 || self.workspace_search_review.is_some(),
-            ghost_available: self.resolved_suggestion().is_some(),
-            known_command: self.known_shell_command_for_intent_tip(),
+            ghost_available: !invocation.is_explicit() && self.resolved_suggestion().is_some(),
+            known_command: !invocation.is_explicit() && self.known_shell_command_for_intent_tip(),
         });
         if let EligibilityDecision::Suppressed(reason) = eligibility {
             self.intent_tip_state = IntentTipState::Suppressed(reason);
             return;
         }
-        let Some(platform) = TargetPlatform::current() else {
-            self.intent_tip_state =
-                IntentTipState::Suppressed(IntentTipSuppressReason::ModelUnavailable);
-            return;
+        let platform = if snapshot.remote_context {
+            let Some(platform) = remote_platform else {
+                self.intent_tip_state = IntentTipState::Suppressed(IntentTipSuppressReason::Remote);
+                return;
+            };
+            platform
+        } else {
+            let Some(platform) = TargetPlatform::current() else {
+                self.intent_tip_state =
+                    IntentTipState::Suppressed(IntentTipSuppressReason::ModelUnavailable);
+                return;
+            };
+            platform
         };
         let dependencies = self.services.intent_tips.dependencies();
         // This is cache-only. It never scans PATH or touches the filesystem on the input path.
-        let available_commands = self.services.completion.available_commands_for_environment(
-            dependencies.as_slice(),
-            snapshot.shell_family,
-            self.workspace_context
-                .as_ref()
-                .map(|context| context.environment_digest.as_str()),
-        );
+        let environment_digest = self
+            .workspace_context
+            .as_ref()
+            .map(|context| context.environment_digest.as_str());
+        // The local PATH cache is authoritative only for local panes. Enhanced SSH already gives
+        // us a verified remote OS/shell, but until Nexus has a bounded remote executable catalog
+        // we must not use the Mac/Windows host PATH to reject valid Debian/Linux commands.
+        let (command_availability_known, available_commands) = if snapshot.remote_context {
+            (false, HashSet::new())
+        } else {
+            (
+                self.services
+                    .completion
+                    .command_availability_known_for_environment(environment_digest),
+                self.services.completion.available_commands_for_environment(
+                    dependencies.as_slice(),
+                    snapshot.shell_family,
+                    environment_digest,
+                ),
+            )
+        };
         let request = IntentTipRequest {
             generation: snapshot.generation,
             text: Arc::clone(&snapshot.text),
+            invocation,
+            remote_context: snapshot.remote_context,
             platform,
-            shell: snapshot.shell_family,
+            shell: self.intent_tip_shell_family(),
             cwd: snapshot
                 .cwd
                 .clone()
                 .unwrap_or_else(|| Arc::new(self.effective_cwd().to_path_buf())),
-            in_git_repo: snapshot.git_root.is_some(),
+            repository_context: if snapshot.remote_context {
+                RepositoryContext::Unknown
+            } else if snapshot.git_root.is_some() {
+                RepositoryContext::InsideRepository
+            } else {
+                RepositoryContext::OutsideRepository
+            },
             available_commands: Arc::new(available_commands),
+            command_availability_known,
             max_candidate_tools: config.max_candidate_tools,
-            min_confidence: config.min_confidence,
+            min_confidence: if invocation.is_explicit() {
+                config.min_confidence.min(0.60)
+            } else {
+                config.min_confidence
+            },
             process_control_min_confidence: config.process_control_min_confidence,
             slow_deadline_ms: config.slow_deadline_ms,
             max_tip_bytes: config.max_tip_bytes,
             circuit_breaker_failures: config.circuit_breaker_failures,
             circuit_breaker_cooldown_secs: config.circuit_breaker_cooldown_secs,
-            tool_rag_top_k: config.tool_rag_top_k,
         };
         let cancellation = CancellationToken::new();
         self.intent_tip_cancellation = Some(cancellation.clone());
@@ -5281,14 +5388,18 @@ impl PaneView {
         tracing::debug!(
             target: "nexus::intent_tip",
             generation = request.generation,
-            debounce_ms = config.debounce_ms,
+            debounce_ms = if invocation.is_explicit() { 0 } else { config.debounce_ms },
             input_bytes = request.text.len(),
-            "eligible natural-language draft scheduled for local Cactus/Needle tip"
+            invocation = ?invocation,
+            remote = request.remote_context,
+            target_platform = request.platform.as_str(),
+            "eligible natural-language draft scheduled for Cactus/Needle command tip"
         );
         let generation = request.generation;
         let expected_text = Arc::clone(&request.text);
         let task = cx.spawn_in(window, async move |this, cx| {
-            Timer::after(Duration::from_millis(config.debounce_ms)).await;
+            let debounce_ms = if invocation.is_explicit() { 0 } else { config.debounce_ms };
+            Timer::after(Duration::from_millis(debounce_ms)).await;
             if cancellation.is_cancelled() {
                 return;
             }
@@ -5298,9 +5409,9 @@ impl PaneView {
                         || this.controller.editor_generation != generation
                         || this.controller.editor_snapshot.text.as_ref() != expected_text.as_ref()
                         || this.history_incognito
-                        || this.intent_tip_dismissed_until_edit
+                        || (!invocation.is_explicit() && this.intent_tip_dismissed_until_edit)
                         || this.overlay.is_some()
-                        || this.resolved_suggestion().is_some()
+                        || (!invocation.is_explicit() && this.resolved_suggestion().is_some())
                     {
                         return false;
                     }
@@ -8209,6 +8320,17 @@ impl PaneView {
         }
     }
 
+    fn request_intent_tip(
+        &mut self,
+        _: &RequestIntentTip,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_editor_snapshot(window, cx);
+        self.schedule_intent_tip(IntentTipInvocation::Explicit, window, cx);
+        cx.notify();
+    }
+
     fn cancel_overlay(&mut self, _: &CancelOverlay, window: &mut Window, cx: &mut Context<Self>) {
         // Escape always dismisses the top-most transient surface first. The skills picker can
         // coexist with a previous mini-app result panel, so closing the panel before the overlay
@@ -9393,9 +9515,9 @@ impl PaneView {
     fn rerun(&mut self, command: String, cx: &mut Context<Self>) {
         if let Some(session) = &self.session {
             let result = if self.history_incognito {
-                session.queue_submit_private_with_source(command, CommandSource::Rerun)
+                session.queue_submit_private_with_source(&command, CommandSource::Rerun)
             } else {
-                session.queue_submit_with_source(command, CommandSource::Rerun)
+                session.queue_submit_with_source(&command, CommandSource::Rerun)
             };
             if let Err(error) = result {
                 self.status_message = Some(error.to_string());
@@ -11971,6 +12093,54 @@ impl PaneView {
         }
     }
 
+    fn handle_composer_multi_click(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.button != MouseButton::Left || event.click_count < 2 {
+            return;
+        }
+        if event.click_count >= 3 {
+            // gpui-component 0.5.1 has no triple-click branch. Dispatch its native SelectAll
+            // action so InputState remains the sole owner of selection state.
+            window.dispatch_action(Box::new(InputSelectAll), cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        // gpui-component already attempts Unicode word selection on a double click. On the
+        // CodeEditor composer path we have observed a one-character selection on macOS, so
+        // normalize the resulting selection through the same Unicode word-boundary model and
+        // rebuild it using public Input actions rather than reaching into InputState internals.
+        let (text, cursor, selected) = self.composer.update(cx, |input, cx| {
+            let text = input.value().to_string();
+            let cursor = input_cursor_byte(input);
+            let selected =
+                <InputState as EntityInputHandler>::selected_text_range(input, false, window, cx)
+                    .and_then(|selection| {
+                        utf16_range_to_byte_range(&text, selection.range.start, selection.range.end)
+                    });
+            (text, cursor, selected)
+        });
+        let probe = selected
+            .as_ref()
+            .map_or(cursor.saturating_sub(1), |range| range.start);
+        let Some(range) = composer_word_range(&text, probe) else {
+            return;
+        };
+        self.composer.update(cx, |input, cx| {
+            input.set_cursor_position(
+                byte_offset_to_input_position(&text, range.start),
+                window,
+                cx,
+            );
+        });
+        window.dispatch_action(Box::new(InputSelectToNextWordEnd), cx);
+        cx.stop_propagation();
+    }
+
     fn capture_input_select_all(
         &mut self,
         _: &InputSelectAll,
@@ -12411,6 +12581,7 @@ impl PaneView {
                 .on_action(cx.listener(Self::accept_suggestion))
                 .on_action(cx.listener(Self::accept_suggestion_right))
                 .on_action(cx.listener(Self::accept_suggestion_word))
+                .on_action(cx.listener(Self::request_intent_tip))
                 .on_action(cx.listener(Self::cancel_overlay))
                 .on_action(cx.listener(Self::clear_prompt_input))
                 .on_action(cx.listener(Self::submit_prompt))
@@ -12563,6 +12734,10 @@ impl PaneView {
                             }
                         }
                     }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(Self::handle_composer_multi_click),
+                    )
                     .overflow_hidden()
                     .px_0()
                     .child(
@@ -19848,6 +20023,34 @@ fn snapshot_has_meaningful_activity(
     })
 }
 
+fn shell_operand_is_structural(value: &str) -> bool {
+    value.chars().next().is_some_and(|character| {
+        character.is_ascii_digit() || matches!(character, '-' | '~' | '$' | '\'' | '"')
+    }) || value
+        .chars()
+        .any(|character| matches!(character, '/' | '\\' | '.' | ':' | '@' | '='))
+}
+
+fn composer_word_range(text: &str, byte_offset: usize) -> Option<std::ops::Range<usize>> {
+    if text.is_empty() {
+        return None;
+    }
+    let probe = byte_offset.min(text.len().saturating_sub(1));
+    UnicodeSegmentation::split_word_bound_indices(text).find_map(|(start, segment)| {
+        let end = start.saturating_add(segment.len());
+        if start <= probe
+            && probe < end
+            && segment
+                .chars()
+                .any(|character| character.is_alphanumeric() || character == '_')
+        {
+            Some(start..end)
+        } else {
+            None
+        }
+    })
+}
+
 fn input_cursor_byte(input: &InputState) -> usize {
     let value = input.value();
     let position = input.cursor_position();
@@ -22971,5 +23174,24 @@ mod tests {
         assert!(python.iter().any(|range| range.tone == SyntaxTone::Keyword));
         assert!(python.iter().any(|range| range.tone == SyntaxTone::Comment));
         assert!(syntax_highlight_ranges("plain text", BlockSyntaxMode::Text).is_empty());
+    }
+    #[test]
+    fn structural_shell_operand_detection_keeps_product_nouns_eligible_for_semantics() {
+        assert!(super::shell_operand_is_structural("8.8.8.8"));
+        assert!(super::shell_operand_is_structural("./app.log"));
+        assert!(super::shell_operand_is_structural("-p"));
+        assert!(!super::shell_operand_is_structural("processes"));
+        assert!(!super::shell_operand_is_structural("процессы"));
+    }
+
+    #[test]
+    fn composer_word_range_uses_unicode_word_boundaries() {
+        let text = "docker процессы --port 8080";
+        let docker = super::composer_word_range(text, 2).expect("docker word");
+        assert_eq!(&text[docker], "docker");
+        let ru_offset = text.find("процессы").expect("Russian word") + 2;
+        let russian = super::composer_word_range(text, ru_offset).expect("Russian word range");
+        assert_eq!(&text[russian], "процессы");
+        assert!(super::composer_word_range("   ", 1).is_none());
     }
 }

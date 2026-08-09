@@ -43,3 +43,33 @@
 {"query":"почему docker тормозит","expected_action":null,"expected_family":"other","language":"ru","arguments":{}}
 {"query":"help with networking","expected_action":null,"expected_family":"other","language":"en","arguments":{}}
 {"query":"why is docker slow","expected_action":null,"expected_family":"other","language":"en","arguments":{}}
+{"query":"stop docker container api","expected_action":"docker.stop","expected_family":"docker","language":"en","arguments":{"container":"api"}}
+{"query":"останови docker контейнер api","expected_action":"docker.stop","expected_family":"docker","language":"ru","arguments":{"container":"api"}}
+{"query":"restart docker container api","expected_action":"docker.restart","expected_family":"docker","language":"en","arguments":{"container":"api"}}
+{"query":"перезапусти docker контейнер api","expected_action":"docker.restart","expected_family":"docker","language":"ru","arguments":{"container":"api"}}
+{"query":"show service nginx status","expected_action":"service.status","expected_family":"service","language":"en","arguments":{"service":"nginx"}}
+{"query":"покажи статус сервиса nginx","expected_action":"service.status","expected_family":"service","language":"ru","arguments":{"service":"nginx"}}
+{"query":"show service nginx logs","expected_action":"service.logs","expected_family":"logs","language":"en","arguments":{"service":"nginx"}}
+{"query":"покажи логи сервиса nginx","expected_action":"service.logs","expected_family":"logs","language":"ru","arguments":{"service":"nginx"}}
+{"query":"start service nginx","expected_action":"service.start","expected_family":"service","language":"en","arguments":{"service":"nginx"}}
+{"query":"запусти сервис nginx","expected_action":"service.start","expected_family":"service","language":"ru","arguments":{"service":"nginx"}}
+{"query":"stop service nginx","expected_action":"service.stop","expected_family":"service","language":"en","arguments":{"service":"nginx"}}
+{"query":"останови сервис nginx","expected_action":"service.stop","expected_family":"service","language":"ru","arguments":{"service":"nginx"}}
+{"query":"restart service nginx","expected_action":"service.restart","expected_family":"service","language":"en","arguments":{"service":"nginx"}}
+{"query":"перезапусти сервис nginx","expected_action":"service.restart","expected_family":"service","language":"ru","arguments":{"service":"nginx"}}
+{"query":"подключись по ssh к 8.8.8.8","expected_action":"remote.ssh_connect","expected_family":"remote.ssh","language":"ru","arguments":{"host":"8.8.8.8"}}
+{"query":"подключись по ssh","expected_action":null,"expected_family":"other","language":"ru","arguments":{}}
+{"query":"трассировка до 8.8.8.8","expected_action":"net.trace_route","expected_family":"network.connectivity","language":"ru","arguments":{"host":"8.8.8.8"}}
+{"query":"трассировка до","expected_action":null,"expected_family":"other","language":"ru","arguments":{}}
+{"query":"доккер процессы","expected_action":"docker.ps","expected_family":"docker","language":"ru","arguments":{}}
+{"query":"docker процессы","expected_action":"docker.ps","expected_family":"docker","language":"ru","arguments":{}}
+{"query":"traceroute to 8.8.8.8","expected_action":"net.trace_route","expected_family":"network.connectivity","language":"en","arguments":{"host":"8.8.8.8"}}
+{"query":"trace route to example.com","expected_action":"net.trace_route","expected_family":"network.connectivity","language":"en","arguments":{"host":"example.com"}}
+{"query":"сконвертируй demo.mov в mp4","expected_action":"media.video_mp4","expected_family":"media","language":"ru","arguments":{"input":"demo.mov"}}
+{"query":"покажи метаданные demo.mp4","expected_action":"media.probe","expected_family":"media","language":"ru","arguments":{"input":"demo.mp4"}}
+{"query":"уменьши logo.png до 512x512","expected_action":"image.resize","expected_family":"image","language":"ru","arguments":{"input":"logo.png","dimensions":"512x512"}}
+{"query":"покажи параметры logo.png","expected_action":"image.identify","expected_family":"image","language":"ru","arguments":{"input":"logo.png"}}
+{"query":"convert report.md to html","expected_action":"document.convert","expected_family":"data","language":"en","arguments":{"input":"report.md","format":"html"}}
+{"query":"сконвертируй report.md в html","expected_action":"document.convert","expected_family":"data","language":"ru","arguments":{"input":"report.md","format":"html"}}
+{"query":"convert photo.webp to png","expected_action":"image.convert","expected_family":"image","language":"en","arguments":{"input":"photo.webp","format":"png"}}
+{"query":"сконвертируй photo.webp в png","expected_action":"image.convert","expected_family":"image","language":"ru","arguments":{"input":"photo.webp","format":"png"}}

@@ -11,10 +11,6 @@ family = "network.inspect"
 semantic_tool_name = "net_list_tcp_listeners"
 required_anchors = []
 confusable_with = ["net.find_port", "net.close_port"]
-keywords_en = ["list ports", "tcp listeners", "listening ports"]
-keywords_ru = ["покажи порты", "слушающие порты", "список портов"]
-examples_en = ["list listening tcp ports"]
-examples_ru = ["покажи слушающие tcp порты"]
 
 [[recipe.renderer]]
 platform = "macos"
@@ -50,10 +46,6 @@ family = "network.inspect"
 semantic_tool_name = "net_inspect_listener_on_port"
 required_anchors = ["integer"]
 confusable_with = ["net.list_tcp", "net.close_port", "remote.ssh_connect", "proc.stop"]
-keywords_en = ["find port", "who uses port", "process on port"]
-keywords_ru = ["кто слушает порт", "процесс на порту", "найди порт"]
-examples_en = ["show process listening on port 8080"]
-examples_ru = ["покажи процесс который слушает порт 8080"]
 
 [recipe.parameters.port]
 type = "port"
@@ -92,10 +84,6 @@ family = "network.control"
 semantic_tool_name = "net_stop_listener_on_port"
 required_anchors = ["integer"]
 confusable_with = ["net.find_port", "proc.stop"]
-keywords_en = ["close port", "free port", "kill port", "stop listener"]
-keywords_ru = ["закрой порт", "освободи порт", "убей порт", "останови порт"]
-examples_en = ["close port 8080"]
-examples_ru = ["закрой порт 8080"]
 
 [recipe.parameters.port]
 type = "port"
@@ -135,10 +123,6 @@ family = "web.request"
 semantic_tool_name = "web_fetch_http_headers"
 required_anchors = ["url"]
 confusable_with = ["web.download"]
-keywords_en = ["http headers", "show headers", "head request"]
-keywords_ru = ["заголовки сайта", "покажи headers", "http заголовки"]
-examples_en = ["show http headers for https://example.com"]
-examples_ru = ["покажи http заголовки https://example.com"]
 
 [recipe.parameters.url]
 type = "url"
@@ -179,10 +163,6 @@ family = "web.request"
 semantic_tool_name = "web_download_url"
 required_anchors = ["url"]
 confusable_with = ["web.headers"]
-keywords_en = ["download file", "download url", "save url"]
-keywords_ru = ["скачай файл", "скачай ссылку", "сохрани url"]
-examples_en = ["download https://example.com/file.zip to file.zip"]
-examples_ru = ["скачай https://example.com/file.zip в file.zip"]
 
 [recipe.parameters.url]
 type = "url"
@@ -227,11 +207,7 @@ risk = "read_only"
 family = "network.connectivity"
 semantic_tool_name = "net_resolve_dns"
 required_anchors = ["host_like"]
-confusable_with = ["net.ping", "remote.ssh_connect"]
-keywords_en = ["dns lookup", "resolve host", "lookup domain"]
-keywords_ru = ["dns запрос", "разреши домен", "найди dns"]
-examples_en = ["lookup dns for example.com"]
-examples_ru = ["проверь dns example.com"]
+confusable_with = ["net.ping", "net.trace_route", "remote.ssh_connect"]
 
 [recipe.parameters.host]
 type = "hostname"
@@ -271,11 +247,7 @@ risk = "network_request"
 family = "network.connectivity"
 semantic_tool_name = "net_ping_host"
 required_anchors = ["host_like"]
-confusable_with = ["net.dns", "remote.ssh_connect"]
-keywords_en = ["ping host", "ping server", "ping address"]
-keywords_ru = ["пингани хост", "проверь пинг", "пропингуй", "пропингуй адрес", "пропингуй хост", "ping сервер"]
-examples_en = ["ping example.com four times", "ping address 8.8.8.8"]
-examples_ru = ["проверь ping example.com", "пропингуй адрес 8.8.8.8", "пропингуй 8.8.8"]
+confusable_with = ["net.dns", "net.trace_route", "remote.ssh_connect"]
 
 [recipe.parameters.host]
 type = "hostname"
@@ -306,6 +278,47 @@ template = "Test-Connection {{host}} -Count 4"
 requires = []
 
 [[recipe]]
+id = "net.trace_route"
+tool_name = "net_trace_route"
+title = "Trace route to host"
+description = "Trace the network path from this machine to a host. Network diagnostic request; does not show the local routing table, resolve DNS only, ping only, or open an SSH session."
+category = "network"
+risk = "network_request"
+family = "network.connectivity"
+semantic_tool_name = "net_trace_route_to_host"
+required_anchors = ["host_like"]
+confusable_with = ["net.ping", "net.dns", "net.routes", "remote.ssh_connect"]
+
+[recipe.parameters.host]
+type = "hostname"
+required = true
+description = "Destination hostname or IP address explicitly present in the request"
+
+[[recipe.renderer]]
+platform = "macos"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "traceroute"
+args = ["{{host}}"]
+requires = ["traceroute"]
+
+[[recipe.renderer]]
+platform = "linux"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "traceroute"
+args = ["{{host}}"]
+requires = ["traceroute"]
+
+[[recipe.renderer]]
+platform = "windows"
+shells = ["powershell"]
+kind = "argv"
+program = "tracert"
+args = ["{{host}}"]
+requires = ["tracert"]
+
+[[recipe]]
 id = "remote.ssh_connect"
 tool_name = "remote_ssh_connect"
 title = "Connect over SSH"
@@ -315,11 +328,7 @@ risk = "network_request"
 family = "remote.ssh"
 semantic_tool_name = "remote_open_ssh_session"
 required_anchors = ["host_like"]
-confusable_with = ["net.ping", "net.dns", "net.find_port"]
-keywords_en = ["connect ssh", "connect over ssh", "ssh server", "connect to server"]
-keywords_ru = ["подключись по ssh", "подключись к ssh", "ssh сервер", "зайди по ssh", "подключись к серверу"]
-examples_en = ["connect to ssh server 1.2.3.4"]
-examples_ru = ["подключись к ssh серверу 1.2.3.4", "зайди по ssh на example.com"]
+confusable_with = ["net.ping", "net.dns", "net.trace_route", "net.find_port"]
 
 [recipe.parameters.host]
 type = "hostname"
@@ -378,10 +387,6 @@ family = "process.inspect"
 semantic_tool_name = "proc_show_top_cpu"
 required_anchors = []
 confusable_with = ["proc.stop"]
-keywords_en = ["top cpu", "cpu processes", "highest cpu"]
-keywords_ru = ["процессы cpu", "кто грузит cpu", "топ процессов"]
-examples_en = ["show top cpu processes"]
-examples_ru = ["покажи процессы которые грузят cpu"]
 
 [[recipe.renderer]]
 platform = "macos"
@@ -415,10 +420,6 @@ family = "process.control"
 semantic_tool_name = "proc_stop_pid"
 required_anchors = ["integer"]
 confusable_with = ["net.close_port", "proc.top"]
-keywords_en = ["kill pid", "stop pid", "terminate process"]
-keywords_ru = ["убей pid", "останови процесс", "заверши процесс"]
-examples_en = ["stop process pid 1234"]
-examples_ru = ["останови процесс 1234"]
 
 [recipe.parameters.pid]
 type = "pid"
@@ -459,10 +460,6 @@ family = "files.find"
 semantic_tool_name = "fs_find_files"
 required_anchors = []
 confusable_with = ["fs.search_text"]
-keywords_en = ["find files", "find filename", "search files"]
-keywords_ru = ["найди файлы", "найди файл", "поиск файлов"]
-examples_en = ["find all rust files"]
-examples_ru = ["найди все rust файлы"]
 
 [recipe.parameters.pattern]
 type = "glob"
@@ -503,10 +500,6 @@ family = "text.search"
 semantic_tool_name = "fs_search_text"
 required_anchors = []
 confusable_with = ["fs.find_files"]
-keywords_en = ["search text", "find text", "grep text"]
-keywords_ru = ["найди текст", "поиск текста", "найди строку"]
-examples_en = ["find TODO in rust files"]
-examples_ru = ["найди TODO в rust файлах"]
 
 [recipe.parameters.query]
 type = "regex_literal"
@@ -548,10 +541,6 @@ family = "filesystem.inspect"
 semantic_tool_name = "fs_show_directory_sizes"
 required_anchors = []
 confusable_with = []
-keywords_en = ["folder sizes", "directory sizes", "disk usage"]
-keywords_ru = ["размер папок", "размер директорий", "место на диске"]
-examples_en = ["show directory sizes"]
-examples_ru = ["покажи размеры папок"]
 
 [[recipe.renderer]]
 platform = "macos"
@@ -585,10 +574,6 @@ family = "archive"
 semantic_tool_name = "archive_create_zip"
 required_anchors = ["path_like"]
 confusable_with = ["archive.unzip"]
-keywords_en = ["create zip", "zip folder", "compress zip"]
-keywords_ru = ["создай zip", "заархивируй", "сожми в zip"]
-examples_en = ["zip folder into archive.zip"]
-examples_ru = ["заархивируй folder в archive.zip"]
 
 [recipe.parameters.input]
 type = "path"
@@ -634,10 +619,6 @@ family = "archive"
 semantic_tool_name = "archive_extract_zip"
 required_anchors = ["path_like"]
 confusable_with = ["archive.zip"]
-keywords_en = ["extract zip", "unzip archive"]
-keywords_ru = ["распакуй zip", "извлеки архив"]
-examples_en = ["extract archive.zip to output"]
-examples_ru = ["распакуй archive.zip в output"]
 
 [recipe.parameters.input]
 type = "path"
@@ -683,10 +664,6 @@ family = "media"
 semantic_tool_name = "media_transcode_video_mp4"
 required_anchors = ["path_like"]
 confusable_with = ["media.extract_audio"]
-keywords_en = ["convert video", "video to mp4", "mov to mp4"]
-keywords_ru = ["сконвертируй видео", "видео в mp4", "mov в mp4"]
-examples_en = ["convert demo.mov to mp4"]
-examples_ru = ["сконвертируй demo.mov в mp4"]
 
 [recipe.parameters.input]
 type = "path"
@@ -733,10 +710,6 @@ family = "media"
 semantic_tool_name = "media_extract_audio_mp3"
 required_anchors = ["path_like"]
 confusable_with = ["media.video_mp4"]
-keywords_en = ["extract audio", "video to mp3", "audio from video"]
-keywords_ru = ["извлеки аудио", "видео в mp3", "достань звук"]
-examples_en = ["extract mp3 audio from demo.mp4"]
-examples_ru = ["извлеки mp3 аудио из demo.mp4"]
 
 [recipe.parameters.input]
 type = "path"
@@ -783,20 +756,22 @@ family = "image"
 semantic_tool_name = "image_convert_format"
 required_anchors = ["path_like"]
 confusable_with = ["image.resize"]
-keywords_en = ["convert image", "image format", "webp to png", "jpg to png"]
-keywords_ru = ["сконвертируй картинку", "конвертируй изображение", "webp в png"]
-examples_en = ["convert image.webp to image.png"]
-examples_ru = ["сконвертируй image.webp в image.png"]
 
 [recipe.parameters.input]
 type = "path"
 required = true
 description = "Input image path"
 
+[recipe.parameters.format]
+type = "enum"
+required = true
+description = "Requested output image format explicitly present in the request"
+enum = ["png", "jpg", "jpeg", "webp", "gif"]
+
 [recipe.parameters.output]
 type = "output_path"
-required = true
-description = "Output image path"
+required = false
+description = "Optional explicit output image path; otherwise Nexus derives a safe sibling filename"
 
 [[recipe.renderer]]
 platform = "macos"
@@ -833,10 +808,6 @@ family = "image"
 semantic_tool_name = "image_resize"
 required_anchors = ["path_like", "dimensions"]
 confusable_with = ["image.convert"]
-keywords_en = ["resize image", "scale image", "make image 512"]
-keywords_ru = ["измени размер картинки", "уменьши изображение", "сделай 512x512"]
-examples_en = ["resize logo.png to 512x512"]
-examples_ru = ["измени logo.png до 512x512"]
 
 [recipe.parameters.input]
 type = "path"
@@ -845,8 +816,8 @@ description = "Input image path"
 
 [recipe.parameters.output]
 type = "output_path"
-required = true
-description = "Output image path"
+required = false
+description = "Optional explicit output path; otherwise Nexus derives a non-destructive sibling filename"
 
 [recipe.parameters.dimensions]
 type = "dimensions"
@@ -888,10 +859,6 @@ family = "git"
 semantic_tool_name = "git_show_status"
 required_anchors = []
 confusable_with = ["git.diff", "git.log"]
-keywords_en = ["git status", "repository status"]
-keywords_ru = ["статус git", "состояние git"]
-examples_en = ["show git status"]
-examples_ru = ["покажи git status"]
 
 [[recipe.renderer]]
 platform = "macos"
@@ -928,10 +895,6 @@ family = "git"
 semantic_tool_name = "git_show_diff"
 required_anchors = []
 confusable_with = ["git.status", "git.log"]
-keywords_en = ["git diff", "show changes"]
-keywords_ru = ["git diff", "покажи изменения"]
-examples_en = ["show git diff"]
-examples_ru = ["покажи git diff"]
 
 [[recipe.renderer]]
 platform = "macos"
@@ -968,10 +931,6 @@ family = "git"
 semantic_tool_name = "git_show_recent_log"
 required_anchors = []
 confusable_with = ["git.status", "git.diff"]
-keywords_en = ["git log", "recent commits"]
-keywords_ru = ["история git", "последние коммиты"]
-examples_en = ["show recent git commits"]
-examples_ru = ["покажи последние git коммиты"]
 
 [[recipe.renderer]]
 platform = "macos"
@@ -1007,11 +966,7 @@ risk = "read_only"
 family = "docker"
 semantic_tool_name = "docker_list_running_containers"
 required_anchors = []
-confusable_with = ["docker.logs"]
-keywords_en = ["docker containers", "list containers", "docker ps"]
-keywords_ru = ["контейнеры docker", "список контейнеров"]
-examples_en = ["list running docker containers"]
-examples_ru = ["покажи запущенные docker контейнеры"]
+confusable_with = ["docker.logs", "docker.stop", "docker.restart"]
 
 [[recipe.renderer]]
 platform = "macos"
@@ -1047,11 +1002,7 @@ risk = "read_only"
 family = "docker"
 semantic_tool_name = "docker_show_container_logs"
 required_anchors = []
-confusable_with = ["docker.ps"]
-keywords_en = ["docker logs", "container logs", "show logs"]
-keywords_ru = ["логи docker", "логи контейнера", "покажи логи"]
-examples_en = ["show docker logs for api"]
-examples_ru = ["покажи docker логи api"]
+confusable_with = ["docker.ps", "docker.inspect", "docker.stop", "docker.restart"]
 
 [recipe.parameters.container]
 type = "container_name"
@@ -1093,10 +1044,6 @@ family = "python"
 semantic_tool_name = "python_create_virtual_environment"
 required_anchors = ["path_like"]
 confusable_with = []
-keywords_en = ["create venv", "python venv", "virtual environment"]
-keywords_ru = ["создай venv", "виртуальное окружение python"]
-examples_en = ["create python venv .venv"]
-examples_ru = ["создай python venv .venv"]
 
 [recipe.parameters.path]
 type = "output_path"
@@ -1138,10 +1085,6 @@ family = "data"
 semantic_tool_name = "json_pretty_print_file"
 required_anchors = ["path_like"]
 confusable_with = []
-keywords_en = ["pretty json", "format json", "json pretty print"]
-keywords_ru = ["форматируй json", "красивый json", "покажи json"]
-examples_en = ["pretty print input.json"]
-examples_ru = ["красиво отформатируй input.json"]
 
 [recipe.parameters.input]
 type = "path"
@@ -1182,10 +1125,6 @@ family = "network.inspect"
 risk = "read_only"
 required_anchors = []
 confusable_with = ["net.routes", "net.list_tcp"]
-keywords_en = []
-keywords_ru = []
-examples_en = []
-examples_ru = []
 
 [[recipe.renderer]]
 platform = "macos"
@@ -1215,16 +1154,12 @@ id = "net.routes"
 tool_name = "net_routes"
 semantic_tool_name = "net_show_routes"
 title = "Show routing table"
-description = "Show the local network routing table. Read-only; does not change routes."
+description = "Show this machine's local routing table. Read-only; use for routes/table inspection, not for tracing the hop-by-hop path to a remote host."
 category = "network"
 family = "network.inspect"
 risk = "read_only"
 required_anchors = []
-confusable_with = ["net.interfaces"]
-keywords_en = []
-keywords_ru = []
-examples_en = []
-examples_ru = []
+confusable_with = ["net.interfaces", "net.trace_route"]
 
 [[recipe.renderer]]
 platform = "macos"
@@ -1260,10 +1195,6 @@ family = "process.inspect"
 risk = "read_only"
 required_anchors = []
 confusable_with = ["proc.top", "proc.stop"]
-keywords_en = []
-keywords_ru = []
-examples_en = []
-examples_ru = []
 
 [[recipe.renderer]]
 platform = "macos"
@@ -1297,10 +1228,6 @@ family = "process.inspect"
 risk = "read_only"
 required_anchors = ["integer"]
 confusable_with = ["proc.stop", "net.find_port"]
-keywords_en = []
-keywords_ru = []
-examples_en = []
-examples_ru = []
 
 [recipe.parameters.pid]
 type = "pid"
@@ -1341,10 +1268,6 @@ family = "filesystem.inspect"
 risk = "read_only"
 required_anchors = []
 confusable_with = ["fs.disk_usage"]
-keywords_en = []
-keywords_ru = []
-examples_en = []
-examples_ru = []
 
 [[recipe.renderer]]
 platform = "macos"
@@ -1380,10 +1303,6 @@ family = "filesystem.inspect"
 risk = "read_only"
 required_anchors = ["path_like"]
 confusable_with = ["fs.search_text"]
-keywords_en = []
-keywords_ru = []
-examples_en = []
-examples_ru = []
 
 [recipe.parameters.path]
 type = "path"
@@ -1424,10 +1343,6 @@ family = "git"
 risk = "read_only"
 required_anchors = []
 confusable_with = ["git.status", "git.log"]
-keywords_en = []
-keywords_ru = []
-examples_en = []
-examples_ru = []
 
 [[recipe.renderer]]
 platform = "macos"
@@ -1463,11 +1378,7 @@ category = "docker"
 family = "docker"
 risk = "read_only"
 required_anchors = []
-confusable_with = ["docker.logs"]
-keywords_en = []
-keywords_ru = []
-examples_en = []
-examples_ru = []
+confusable_with = ["docker.logs", "docker.stop", "docker.restart"]
 
 [recipe.parameters.container]
 type = "container_name"
@@ -1509,10 +1420,6 @@ family = "logs"
 risk = "read_only"
 required_anchors = []
 confusable_with = ["docker.logs"]
-keywords_en = []
-keywords_ru = []
-examples_en = []
-examples_ru = []
 
 [[recipe.renderer]]
 platform = "macos"
@@ -1547,14 +1454,10 @@ category = "service"
 family = "service"
 risk = "read_only"
 required_anchors = []
-confusable_with = ["service.logs"]
-keywords_en = []
-keywords_ru = []
-examples_en = []
-examples_ru = []
+confusable_with = ["service.logs", "service.start", "service.stop", "service.restart"]
 
 [recipe.parameters.service]
-type = "string"
+type = "service_name"
 required = true
 description = "System service name"
 
@@ -1583,14 +1486,10 @@ category = "service"
 family = "logs"
 risk = "read_only"
 required_anchors = []
-confusable_with = ["service.status", "logs.system"]
-keywords_en = []
-keywords_ru = []
-examples_en = []
-examples_ru = []
+confusable_with = ["service.status", "service.start", "service.stop", "service.restart", "logs.system"]
 
 [recipe.parameters.service]
-type = "string"
+type = "service_name"
 required = true
 description = "System service name"
 
@@ -1608,3 +1507,316 @@ shells = ["powershell"]
 kind = "powershell_template"
 template = "Get-WinEvent -LogName System -MaxEvents 500 | Where-Object ProviderName -eq {{service}} | Select-Object -First 200"
 requires = []
+
+
+[[recipe]]
+id = "docker.stop"
+tool_name = "docker_stop"
+semantic_tool_name = "docker_stop_container"
+title = "Stop Docker container"
+description = "Stop one running Docker container. Process-control side effect; do not use for logs, inspection, or restart requests."
+category = "docker"
+family = "docker"
+risk = "process_control"
+required_anchors = []
+confusable_with = ["docker.ps", "docker.logs", "docker.inspect", "docker.restart"]
+
+[recipe.parameters.container]
+type = "container_name"
+required = true
+description = "Docker container name or ID explicitly present in the request"
+
+[[recipe.renderer]]
+platform = "macos"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "docker"
+args = ["stop", "{{container}}"]
+requires = ["docker"]
+
+[[recipe.renderer]]
+platform = "linux"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "docker"
+args = ["stop", "{{container}}"]
+requires = ["docker"]
+
+[[recipe.renderer]]
+platform = "windows"
+shells = ["powershell"]
+kind = "argv"
+program = "docker"
+args = ["stop", "{{container}}"]
+requires = ["docker"]
+
+[[recipe]]
+id = "docker.restart"
+tool_name = "docker_restart"
+semantic_tool_name = "docker_restart_container"
+title = "Restart Docker container"
+description = "Restart one Docker container. Process-control side effect; do not use for stop-only, logs, or inspection requests."
+category = "docker"
+family = "docker"
+risk = "process_control"
+required_anchors = []
+confusable_with = ["docker.ps", "docker.logs", "docker.inspect", "docker.stop"]
+
+[recipe.parameters.container]
+type = "container_name"
+required = true
+description = "Docker container name or ID explicitly present in the request"
+
+[[recipe.renderer]]
+platform = "macos"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "docker"
+args = ["restart", "{{container}}"]
+requires = ["docker"]
+
+[[recipe.renderer]]
+platform = "linux"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "docker"
+args = ["restart", "{{container}}"]
+requires = ["docker"]
+
+[[recipe.renderer]]
+platform = "windows"
+shells = ["powershell"]
+kind = "argv"
+program = "docker"
+args = ["restart", "{{container}}"]
+requires = ["docker"]
+
+[[recipe]]
+id = "service.start"
+tool_name = "service_start"
+semantic_tool_name = "service_start_unit"
+title = "Start service"
+description = "Start one local system service. Process-control side effect; do not use for status, logs, stop, or restart requests."
+category = "service"
+family = "service"
+risk = "process_control"
+required_anchors = []
+confusable_with = ["service.status", "service.logs", "service.stop", "service.restart"]
+
+[recipe.parameters.service]
+type = "service_name"
+required = true
+description = "System service name explicitly present in the request"
+
+[[recipe.renderer]]
+platform = "linux"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "systemctl"
+args = ["start", "{{service}}"]
+requires = ["systemctl"]
+
+[[recipe.renderer]]
+platform = "windows"
+shells = ["powershell"]
+kind = "powershell_template"
+template = "Start-Service -Name {{service}}"
+requires = []
+
+[[recipe]]
+id = "service.stop"
+tool_name = "service_stop"
+semantic_tool_name = "service_stop_unit"
+title = "Stop service"
+description = "Stop one local system service. Process-control side effect; do not use for status, logs, start, or restart requests."
+category = "service"
+family = "service"
+risk = "process_control"
+required_anchors = []
+confusable_with = ["service.status", "service.logs", "service.start", "service.restart"]
+
+[recipe.parameters.service]
+type = "service_name"
+required = true
+description = "System service name explicitly present in the request"
+
+[[recipe.renderer]]
+platform = "linux"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "systemctl"
+args = ["stop", "{{service}}"]
+requires = ["systemctl"]
+
+[[recipe.renderer]]
+platform = "windows"
+shells = ["powershell"]
+kind = "powershell_template"
+template = "Stop-Service -Name {{service}}"
+requires = []
+
+[[recipe]]
+id = "service.restart"
+tool_name = "service_restart"
+semantic_tool_name = "service_restart_unit"
+title = "Restart service"
+description = "Restart one local system service. Process-control side effect; do not use for status, logs, start-only, or stop-only requests."
+category = "service"
+family = "service"
+risk = "process_control"
+required_anchors = []
+confusable_with = ["service.status", "service.logs", "service.start", "service.stop"]
+
+[recipe.parameters.service]
+type = "service_name"
+required = true
+description = "System service name explicitly present in the request"
+
+[[recipe.renderer]]
+platform = "linux"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "systemctl"
+args = ["restart", "{{service}}"]
+requires = ["systemctl"]
+
+[[recipe.renderer]]
+platform = "windows"
+shells = ["powershell"]
+kind = "powershell_template"
+template = "Restart-Service -Name {{service}}"
+requires = []
+
+[[recipe]]
+id = "media.probe"
+tool_name = "media_probe"
+semantic_tool_name = "media_inspect_metadata"
+title = "Inspect media metadata"
+description = "Inspect a local audio or video file with ffprobe. Read-only; does not transcode or modify the file."
+category = "media"
+family = "media"
+risk = "read_only"
+required_anchors = ["path_like"]
+confusable_with = ["media.video_mp4", "media.extract_audio"]
+
+[recipe.parameters.input]
+type = "path"
+required = true
+description = "Input media path explicitly present in the request"
+
+[[recipe.renderer]]
+platform = "macos"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "ffprobe"
+args = ["-hide_banner", "{{input}}"]
+requires = ["ffprobe"]
+
+[[recipe.renderer]]
+platform = "linux"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "ffprobe"
+args = ["-hide_banner", "{{input}}"]
+requires = ["ffprobe"]
+
+[[recipe.renderer]]
+platform = "windows"
+shells = ["powershell"]
+kind = "argv"
+program = "ffprobe"
+args = ["-hide_banner", "{{input}}"]
+requires = ["ffprobe"]
+
+[[recipe]]
+id = "image.identify"
+tool_name = "image_identify"
+semantic_tool_name = "image_inspect_metadata"
+title = "Inspect image metadata"
+description = "Inspect dimensions, format, and basic metadata of a local image with ImageMagick. Read-only; does not modify the image."
+category = "media"
+family = "image"
+risk = "read_only"
+required_anchors = ["path_like"]
+confusable_with = ["image.convert", "image.resize"]
+
+[recipe.parameters.input]
+type = "path"
+required = true
+description = "Input image path explicitly present in the request"
+
+[[recipe.renderer]]
+platform = "macos"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "magick"
+args = ["identify", "{{input}}"]
+requires = ["magick"]
+
+[[recipe.renderer]]
+platform = "linux"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "magick"
+args = ["identify", "{{input}}"]
+requires = ["magick"]
+
+[[recipe.renderer]]
+platform = "windows"
+shells = ["powershell"]
+kind = "argv"
+program = "magick"
+args = ["identify", "{{input}}"]
+requires = ["magick"]
+
+[[recipe]]
+id = "document.convert"
+tool_name = "document_convert"
+semantic_tool_name = "document_convert_format"
+title = "Convert document format"
+description = "Convert one local document to a requested common output format with pandoc. Local-write action; the input file is preserved."
+category = "document"
+family = "data"
+risk = "local_write"
+required_anchors = ["path_like"]
+confusable_with = ["media.video_mp4", "image.convert"]
+
+[recipe.parameters.input]
+type = "path"
+required = true
+description = "Input document path explicitly present in the request"
+
+[recipe.parameters.format]
+type = "enum"
+required = true
+description = "Requested output format explicitly present in the request"
+enum = ["html", "docx", "markdown", "txt"]
+
+[recipe.parameters.output]
+type = "output_path"
+required = false
+description = "Optional explicit output path; otherwise Nexus derives a sibling filename safely"
+
+[[recipe.renderer]]
+platform = "macos"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "pandoc"
+args = ["{{input}}", "-t", "{{format}}", "-o", "{{output}}"]
+requires = ["pandoc"]
+
+[[recipe.renderer]]
+platform = "linux"
+shells = ["zsh", "bash", "fish"]
+kind = "argv"
+program = "pandoc"
+args = ["{{input}}", "-t", "{{format}}", "-o", "{{output}}"]
+requires = ["pandoc"]
+
+[[recipe.renderer]]
+platform = "windows"
+shells = ["powershell"]
+kind = "argv"
+program = "pandoc"
+args = ["{{input}}", "-t", "{{format}}", "-o", "{{output}}"]
+requires = ["pandoc"]

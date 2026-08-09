@@ -46,12 +46,9 @@ impl ChannelReader {
         if self.disconnected {
             return false;
         }
-        let first = match self.receiver.recv() {
-            Ok(chunk) => chunk,
-            Err(_) => {
-                self.disconnected = true;
-                return false;
-            }
+        let Ok(first) = self.receiver.recv() else {
+            self.disconnected = true;
+            return false;
         };
         self.pending = first;
         self.cursor = 0;
@@ -79,7 +76,7 @@ impl ChannelReader {
                 Ok(chunk) => self.pending.extend_from_slice(&chunk),
                 // Poll the activity flag independently of PTY traffic so switching into a real
                 // capture surface does not wait for the whole passive batch window.
-                Err(flume::RecvTimeoutError::Timeout) => continue,
+                Err(flume::RecvTimeoutError::Timeout) => {}
                 Err(flume::RecvTimeoutError::Disconnected) => {
                     self.disconnected = true;
                     break;

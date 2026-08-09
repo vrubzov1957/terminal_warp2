@@ -63,7 +63,14 @@ checks = {
         RECIPES.get("schema_version") == 1
         and len(recipes) >= 25
         and all(len(r.get("renderer", [])) >= 3 for r in recipes[:26])
-        and all(r.get("examples_en") and r.get("examples_ru") for r in recipes[:26])
+        and (
+            (PROJECT.get("iteration", 0) >= 77 and all(
+                key not in r
+                for r in recipes
+                for key in ("keywords_en", "keywords_ru", "examples_en", "examples_ru")
+            ))
+            or all(r.get("examples_en") and r.get("examples_ru") for r in recipes[:26])
+        )
         and "include_str!(\"../../../assets/intent/command-recipes.toml\")" in CATALOG_RS
         and '"type": "function"' in CATALOG_RS
     ),

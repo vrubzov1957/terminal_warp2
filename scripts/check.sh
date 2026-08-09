@@ -21,7 +21,11 @@ python3 scripts/validate-iteration-73.py
 python3 scripts/validate-iteration-74.py
 python3 scripts/validate-iteration-75.py
 python3 scripts/validate-iteration-76.py
+python3 scripts/validate-iteration-77.py
 python3 tools/intent-training/evaluate_router.py
+python3 tools/intent-training/evaluate_action_router.py
+python3 tools/intent-training/evaluate_tip_policy.py
+python3 scripts/validate-iteration-78.py
 cargo fmt --all -- --check
 cargo check --workspace --all-targets --all-features
 cargo clippy --workspace --all-targets --all-features -- -D warnings

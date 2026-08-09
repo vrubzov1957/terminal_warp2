@@ -101,6 +101,8 @@ require(
     "performance telemetry does not use the requested five-second interval",
 )
 
+transcript_literal_view = transcript.replace("_", "")
+
 # Semantic ANSI colors match the terminal-grid palette used by the UI.
 # Later iterations may retune the palette, but the projection parser must still
 # expose a complete 8+8 ANSI mapping and a synchronization test.
@@ -110,7 +112,7 @@ for color in [
     "0x5ee561", "0xe7d36f", "0x8fb8c9", "0xcba6f7",
     "0x17e1dc", "0xd7dde4",
 ]:
-    require(color in transcript, f"ANSI palette color missing: {color}")
+    require(color.removeprefix("0x") in transcript_literal_view, f"ANSI palette color missing: {color}")
 require("standard_ansi_colors_match_the_warp_like_terminal_palette" in transcript,
         "ANSI palette synchronization test is missing")
 
