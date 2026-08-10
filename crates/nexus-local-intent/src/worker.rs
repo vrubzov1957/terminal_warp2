@@ -192,11 +192,38 @@ fn process_request<B: IntentBackend>(
     catalog: &CommandRecipeCatalog,
     request: &IntentTipRequest,
 ) -> IntentTipResult {
+    tracing::debug!(
+        target: "nexus::intent_tip",
+        generation = request.generation,
+        invocation = ?request.invocation,
+        request_text = %request.text,
+        request_bytes = request.text.len(),
+        platform = request.platform.as_str(),
+        shell = request.shell.as_str(),
+        cwd = %request.cwd.display(),
+        remote_context = request.remote_context,
+        command_availability_known = request.command_availability_known,
+        available_commands = request.available_commands.len(),
+        "Cactus command-tip request entered local semantic routing"
+    );
     let selection = retrieve_candidates(catalog.recipes(), request);
     if selection.candidates.is_empty() {
-        tracing::debug!(
+        let gate_top = selection.gate.first();
+        let family_top = selection.families.first();
+        let action_top = selection.actions.first();
+        tracing::info!(
             target: "nexus::intent_tip",
             generation = request.generation,
+            invocation = ?request.invocation,
+            platform = request.platform.as_str(),
+            shell = request.shell.as_str(),
+            gate_class = ?gate_top.map(|score| score.class),
+            gate_probability = gate_top.map_or(0.0, |score| score.probability),
+            top_family = family_top.map_or("<none>", |score| score.family.as_str()),
+            top_family_probability = family_top.map_or(0.0, |score| score.probability),
+            top_action = action_top.map_or("<none>", |score| score.action_id.as_str()),
+            top_action_probability = action_top.map_or(0.0, |score| score.probability),
+            technical_tokens = selection.parsed.technical_tokens.len(),
             "no local command recipes survived learned routing/entity/context filters"
         );
         return IntentTipResult::NoMatch(IntentTipSuppressReason::NoRecipeCandidates);
@@ -234,13 +261,28 @@ fn process_request<B: IntentBackend>(
         return IntentTipResult::NoMatch(IntentTipSuppressReason::Slow);
     }
     if inference.response.function_calls.len() != 1 {
+        tracing::debug!(
+            target: "nexus::intent_tip",
+            generation = request.generation,
+            function_calls = inference.response.function_calls.len(),
+            "Needle response rejected because exactly one function call is required"
+        );
         return IntentTipResult::NoMatch(IntentTipSuppressReason::InvalidArguments);
     }
     let call = &inference.response.function_calls[0];
+    tracing::debug!(
+        target: "nexus::intent_tip",
+        generation = request.generation,
+        tool = %call.name,
+        arguments = ?call.arguments,
+        needle_confidence = inference.response.confidence,
+        "Needle selected function call before Nexus validation"
+    );
     if call.name == "nexus_no_match" {
         tracing::debug!(
             target: "nexus::intent_tip",
             generation = request.generation,
+            reason = ?call.arguments.get("reason"),
             "Needle explicitly abstained from the current semantic action neighborhood"
         );
         return IntentTipResult::NoMatch(IntentTipSuppressReason::ModelNoMatch);

@@ -58,6 +58,77 @@ def local_dependencies() -> None:
                         fail(f"{manifest.relative_to(ROOT)}: missing local dependency {name} -> {target}")
 
 
+
+def direct_namespace_dependencies() -> None:
+    """Catch direct crate namespace use without the matching Cargo dependency.
+
+    This deliberately covers only namespaces whose Rust path is unambiguous in this
+    repository. Cargo remains the authoritative dependency resolver; this is an early
+    source-archive guard for mistakes such as using `tracing::info!` without declaring
+    `tracing` in that crate.
+    """
+    namespace_to_dependency = {
+        "tracing": "tracing",
+    }
+    for manifest in sorted((ROOT / "crates").glob("*/Cargo.toml")):
+        try:
+            data = tomllib.loads(manifest.read_text())
+        except Exception:
+            continue
+        declared = set()
+        for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+            declared.update(data.get(section, {}).keys())
+        source_dir = manifest.parent / "src"
+        if not source_dir.is_dir():
+            continue
+        source = "\n".join(path.read_text(errors="replace") for path in sorted(source_dir.rglob("*.rs")))
+        for namespace, dependency in namespace_to_dependency.items():
+            if re.search(rf"(?<![A-Za-z0-9_]){re.escape(namespace)}::", source) and dependency not in declared:
+                fail(
+                    f"{manifest.relative_to(ROOT)}: source uses {namespace}:: but Cargo dependency {dependency!r} is missing"
+                )
+
+
+def local_package_lock_dependencies() -> None:
+    """Keep Cargo.lock local-package dependency lists aligned with manifests.
+
+    Cargo will normally refresh these entries, but a source archive intended for
+    `--locked` verification should not ship a manifest/lock mismatch.
+    """
+    lock_path = ROOT / "Cargo.lock"
+    if not lock_path.is_file():
+        return
+    try:
+        lock = tomllib.loads(lock_path.read_text())
+    except Exception as error:  # noqa: BLE001
+        fail(f"Cargo.lock parse failed: {error}")
+        return
+    locked_by_name = {
+        package.get("name"): package
+        for package in lock.get("package", [])
+        if package.get("source") is None
+    }
+    for manifest in sorted((ROOT / "crates").glob("*/Cargo.toml")):
+        try:
+            data = tomllib.loads(manifest.read_text())
+        except Exception:
+            continue
+        package_name = data.get("package", {}).get("name")
+        locked = locked_by_name.get(package_name)
+        if not package_name or locked is None:
+            continue
+        expected = set()
+        for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+            for name, value in data.get(section, {}).items():
+                package = value.get("package", name) if isinstance(value, dict) else name
+                expected.add(package)
+        locked_names = {str(item).split(" ", 1)[0] for item in locked.get("dependencies", [])}
+        missing = sorted(expected - locked_names)
+        if missing:
+            fail(
+                f"Cargo.lock local package {package_name}: missing dependency entries {', '.join(missing)}"
+            )
+
 def rust_source_sanity() -> None:
     unfinished = re.compile(r"\b(?:todo|unimplemented)!\s*\(|panic!\s*\(\s*\"not implemented", re.I)
     rust_paths = [
@@ -485,12 +556,14 @@ def iteration_21_contracts() -> None:
         "OpenAiCompatible",
         "AnthropicMessages",
         "PermissionPolicy",
-        "KEYCHAIN_SERVICE",
         "compose_context",
         "redact_secrets",
     ):
         if marker not in ai:
             fail(f"iteration-21 contract: native AI foundation lost marker {marker!r}")
+    if "KEYCHAIN_SERVICE" not in ai and "CREDENTIAL_STORE_MAGIC" not in ai:
+        fail("iteration-21 contract: native AI credential isolation lost both legacy Keychain and protected local-store markers")
+
     for forbidden in ('Command::new(', "std::fs::write", "tokio::process"):
         if forbidden in ai:
             fail(f"iteration-21 contract: AI MVP must not execute commands or write files ({forbidden!r})")
@@ -521,7 +594,7 @@ def iteration_22_contracts() -> None:
     mascot_asset_path = ROOT / "assets/mascot/nexus-mascot.toml"
 
     for marker in (
-        '.placeholder("Run command")',
+        '.child("Run command")',
         "GitChangesBadge",
         "open_git_review",
         "Palette::pastel_teal()",
@@ -529,6 +602,8 @@ def iteration_22_contracts() -> None:
     ):
         if marker not in pane:
             fail(f"iteration-22 contract: pane UX lost marker {marker!r}")
+    if '.placeholder("Run command")' in pane:
+        fail("iteration-81 contract: Run command must be an overlay, not Input-owned scrollable placeholder text")
 
     for marker in (
         "SettingsSection::General",
@@ -794,6 +869,8 @@ def main() -> int:
     parse_toml()
     parse_plists()
     local_dependencies()
+    direct_namespace_dependencies()
+    local_package_lock_dependencies()
     terminal_core_contract()
     iteration_17_contracts()
     iteration_18_contracts()

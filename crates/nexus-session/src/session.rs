@@ -882,13 +882,22 @@ fn spawn_projection_worker(
 
                     if !integration_timed_out && started_at.elapsed() >= integration_timeout {
                         integration_timed_out = true;
-                        tracing::info!(
-                            %session_id,
-                            timeout_ms = integration_timeout.as_millis(),
-                            elapsed_ms = started_at.elapsed().as_millis(),
-                            "shell integration warm-up reached fallback timeout"
-                        );
-                        snapshot_dirty |= engine.integration_timeout();
+                        let fell_back = engine.integration_timeout();
+                        if fell_back {
+                            tracing::info!(
+                                %session_id,
+                                timeout_ms = integration_timeout.as_millis(),
+                                elapsed_ms = started_at.elapsed().as_millis(),
+                                "shell integration handshake timed out; switched to classic fallback"
+                            );
+                        } else {
+                            tracing::debug!(
+                                %session_id,
+                                elapsed_ms = started_at.elapsed().as_millis(),
+                                "shell integration warm-up deadline elapsed after the session was already ready"
+                            );
+                        }
+                        snapshot_dirty |= fell_back;
                     }
                     if let Some((block_id, submitted_at)) = pending_unconfirmed
                         && submitted_at.elapsed() >= submit_confirmation_timeout

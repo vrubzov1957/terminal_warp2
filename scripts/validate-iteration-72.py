@@ -39,7 +39,7 @@ checks = {
         and "max_candidate_tools: 8" in DOMAIN
         and "process_control_min_confidence: 0.80" in DOMAIN
         and "[ergonomics.autosuggestions.intent_tip]" in EXAMPLE
-        and '"Local command tips"' in WORKSPACE
+        and ('"Local command tips"' in WORKSPACE or '"Cactus command tips"' in WORKSPACE)
     ),
     "eligibility is cheap local and suppresses private remote known-shell modal and hot-input states": (
         "evaluate_eligibility" in ELIG

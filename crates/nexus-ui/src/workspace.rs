@@ -12,8 +12,8 @@ use nexus_ai::{
     AiActivityState, AiEvent, AiMessage, AiMessageRole, AiMode, AiTurnControl, AiTurnRequest,
 };
 use nexus_domain::{
-    AiProviderKind, AppConfig, PaneKind, RunningCommandPresentation, SessionStatus, TabId,
-    TabLineageId,
+    AiProviderProfile, AiProviderProfileKind, AppConfig, PaneKind, RunningCommandPresentation,
+    SessionStatus, TabId, TabLineageId,
 };
 use nexus_history::HistoryClearScope;
 use nexus_intelligence::{TargetLocation, open_local_target};
@@ -183,20 +183,22 @@ enum SettingsSection {
     ShellIntegration,
     Appearance,
     Ergonomics,
-    GitReviewAi,
+    ReviewSearch,
+    Ai,
     HistoryPrivacy,
     KeyboardShortcuts,
     About,
 }
 
 impl SettingsSection {
-    const ALL: [(Self, &'static str); 9] = [
+    const ALL: [(Self, &'static str); 10] = [
         (Self::General, "General"),
         (Self::Terminal, "Terminal"),
         (Self::ShellIntegration, "Shell integration"),
         (Self::Appearance, "Appearance"),
         (Self::Ergonomics, "Ergonomics"),
-        (Self::GitReviewAi, "Git review & AI"),
+        (Self::ReviewSearch, "Review & search"),
+        (Self::Ai, "AI & Cactus"),
         (Self::HistoryPrivacy, "History & privacy"),
         (Self::KeyboardShortcuts, "Keyboard shortcuts"),
         (Self::About, "About"),
@@ -209,7 +211,8 @@ impl SettingsSection {
             Self::ShellIntegration => "Shell integration",
             Self::Appearance => "Appearance",
             Self::Ergonomics => "Ergonomics",
-            Self::GitReviewAi => "Git review & AI",
+            Self::ReviewSearch => "Review & search",
+            Self::Ai => "AI & Cactus",
             Self::HistoryPrivacy => "History & privacy",
             Self::KeyboardShortcuts => "Keyboard shortcuts",
             Self::About => "About",
@@ -386,39 +389,54 @@ const SETTINGS_SEARCH_ENTRIES: &[SettingsSearchEntry] = &[
         keywords: "branch dirty status",
     },
     SettingsSearchEntry {
-        section: SettingsSection::GitReviewAi,
+        section: SettingsSection::ReviewSearch,
         title: "Git Diff Viewer",
         keywords: "review unified split changes",
     },
     SettingsSearchEntry {
-        section: SettingsSection::GitReviewAi,
+        section: SettingsSection::ReviewSearch,
         title: "Word-level differences",
         keywords: "intraline diff highlight",
     },
     SettingsSearchEntry {
-        section: SettingsSection::GitReviewAi,
+        section: SettingsSection::Ai,
         title: "AI assistance",
         keywords: "ask analyze assistant",
     },
     SettingsSearchEntry {
-        section: SettingsSection::GitReviewAi,
+        section: SettingsSection::Ai,
         title: "Provider endpoint",
         keywords: "openai anthropic compatible url",
     },
     SettingsSearchEntry {
-        section: SettingsSection::GitReviewAi,
+        section: SettingsSection::Ai,
         title: "Model / agent preset",
         keywords: "model id agent",
     },
     SettingsSearchEntry {
-        section: SettingsSection::GitReviewAi,
+        section: SettingsSection::Ai,
         title: "System prompt",
         keywords: "ai instructions",
     },
     SettingsSearchEntry {
-        section: SettingsSection::GitReviewAi,
+        section: SettingsSection::Ai,
         title: "API key",
-        keywords: "credential keychain secret",
+        keywords: "credential api key provider secret",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::ReviewSearch,
+        title: "Search file preview",
+        keywords: "workspace search quick open file preview",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Ai,
+        title: "Cactus command tips",
+        keywords: "cactus recommendation ctrl y command tip",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Ai,
+        title: "Cactus online fallback",
+        keywords: "llm fallback provider online network",
     },
     SettingsSearchEntry {
         section: SettingsSection::HistoryPrivacy,
@@ -678,6 +696,9 @@ pub struct WorkspaceView {
     project_workspace_loading: bool,
     project_workspace_notice: Option<String>,
     ai_prompt: Entity<InputState>,
+    ai_provider_name: Entity<InputState>,
+    ai_provider_kind: AiProviderProfileKind,
+    ai_provider_form_open: bool,
     ai_endpoint: Entity<InputState>,
     ai_model: Entity<InputState>,
     ai_system_prompt: Entity<InputState>,
@@ -940,6 +961,8 @@ impl WorkspaceView {
                 .soft_wrap(true)
                 .placeholder("Ask about the active terminal context…")
         });
+        let ai_provider_name =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Provider name"));
         let ai_endpoint = cx.new(|cx| InputState::new(window, cx).placeholder("Provider endpoint"));
         let ai_model = cx.new(|cx| InputState::new(window, cx).placeholder("Model ID"));
         let ai_system_prompt = cx.new(|cx| {
@@ -951,12 +974,10 @@ impl WorkspaceView {
         });
         let ai_api_key = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("API key (stored in Keychain)")
+                .placeholder("API key (encrypted local store)")
                 .masked(true)
                 .clean_on_escape()
         });
-        set_input_value(&ai_endpoint, config.ai.endpoint.clone(), window, cx);
-        set_input_value(&ai_model, config.ai.model.clone(), window, cx);
         set_input_value(
             &ai_system_prompt,
             config.ai.system_prompt.clone(),
@@ -1005,6 +1026,9 @@ impl WorkspaceView {
             project_workspace_loading: false,
             project_workspace_notice: None,
             ai_prompt,
+            ai_provider_name,
+            ai_provider_kind: AiProviderProfileKind::OpenRouter,
+            ai_provider_form_open: false,
             ai_endpoint,
             ai_model,
             ai_system_prompt,
@@ -1491,83 +1515,172 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    fn cycle_ai_provider(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.config.ai.provider = match self.config.ai.provider {
-            AiProviderKind::OpenAiResponses => AiProviderKind::OpenAiCompatible,
-            AiProviderKind::OpenAiCompatible => AiProviderKind::AnthropicMessages,
-            AiProviderKind::AnthropicMessages => AiProviderKind::OpenAiResponses,
+    fn cycle_ai_provider_form_kind(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ai_provider_kind = match self.ai_provider_kind {
+            AiProviderProfileKind::OpenRouter => AiProviderProfileKind::OpenAiCompatible,
+            AiProviderProfileKind::OpenAiCompatible => AiProviderProfileKind::OpenRouter,
         };
-        let endpoint = match self.config.ai.provider {
-            AiProviderKind::OpenAiResponses | AiProviderKind::OpenAiCompatible => {
-                "https://api.openai.com"
-            }
-            AiProviderKind::AnthropicMessages => "https://api.anthropic.com",
-        };
-        set_input_value(&self.ai_endpoint, endpoint, window, cx);
-        self.ai_notice = Some(format!(
-            "Provider changed to {}. Review endpoint and model before saving.",
-            self.config.ai.provider.label()
-        ));
+        if self.ai_provider_kind == AiProviderProfileKind::OpenRouter {
+            clear_input(&self.ai_endpoint, window, cx);
+        }
         cx.notify();
     }
 
-    fn apply_openrouter_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.config.ai.provider = AiProviderKind::OpenAiCompatible;
-        self.config.ai.profile_id = "openrouter".to_owned();
-        set_input_value(
-            &self.ai_endpoint,
-            "https://openrouter.ai/api/v1",
-            window,
-            cx,
-        );
-        self.ai_notice = Some(
-            "OpenRouter preset selected. Review the model route and save; the API key remains in Keychain."
-                .to_owned(),
-        );
+    fn open_ai_provider_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ai_provider_form_open = !self.ai_provider_form_open;
+        self.ai_provider_kind = AiProviderProfileKind::OpenRouter;
+        clear_input(&self.ai_provider_name, window, cx);
+        clear_input(&self.ai_endpoint, window, cx);
+        clear_input(&self.ai_model, window, cx);
+        clear_input(&self.ai_api_key, window, cx);
         cx.notify();
     }
 
-    fn save_ai_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn save_ai_provider(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.ai_provider_name.read(cx).value().trim().to_owned();
         let endpoint = self.ai_endpoint.read(cx).value().trim().to_owned();
         let model = self.ai_model.read(cx).value().trim().to_owned();
-        let system_prompt = self.ai_system_prompt.read(cx).value().trim().to_owned();
-        if endpoint.is_empty() || model.is_empty() {
-            self.ai_notice = Some("Provider endpoint and model ID are required".to_owned());
+        let key = self.ai_api_key.read(cx).value().trim().to_owned();
+        if name.is_empty() || model.is_empty() {
+            self.ai_notice = Some("Provider name and model ID are required".to_owned());
             cx.notify();
             return;
         }
+        if self.ai_provider_kind == AiProviderProfileKind::OpenAiCompatible && endpoint.is_empty() {
+            self.ai_notice = Some("OpenAI-compatible providers require a base endpoint".to_owned());
+            cx.notify();
+            return;
+        }
+        let id = format!("provider-{}", uuid::Uuid::new_v4());
+        let profile = AiProviderProfile {
+            id: id.clone(),
+            name: name.clone(),
+            kind: self.ai_provider_kind,
+            endpoint,
+            model,
+            require_api_key: true,
+        };
         let mut candidate = self.config.ai.clone();
-        candidate.enabled = true;
-        candidate.endpoint = endpoint;
-        candidate.model = model;
-        candidate.system_prompt = system_prompt;
-        if let Err(error) = self.services.ai.validate_profile(&candidate) {
+        candidate.providers.push(profile);
+        let Some(mut runtime) = candidate.runtime_for_profile(&id) else {
+            self.ai_notice = Some("Provider profile is incomplete".to_owned());
+            cx.notify();
+            return;
+        };
+        runtime.enabled = true;
+        if let Err(error) = self.services.ai.validate_profile(&runtime) {
             self.ai_notice = Some(error.to_string());
             cx.notify();
             return;
         }
-        let key = self.ai_api_key.read(cx).value().trim().to_owned();
-        if key.is_empty() && candidate.require_api_key && !self.services.ai.has_api_key(&candidate)
-        {
-            self.ai_notice =
-                Some("Enter an API key before enabling this provider profile".to_owned());
+        if key.is_empty() && runtime.require_api_key {
+            self.ai_notice = Some("Enter an API key for this provider".to_owned());
             cx.notify();
             return;
         }
         if !key.is_empty() {
-            if let Err(error) = self.services.ai.store_api_key(&candidate, &key) {
+            if let Err(error) = self.services.ai.store_api_key(&runtime, &key) {
                 self.ai_notice = Some(error.to_string());
                 cx.notify();
                 return;
             }
-            clear_input(&self.ai_api_key, window, cx);
         }
         self.config.ai = candidate;
+        self.ai_provider_form_open = false;
+        clear_input(&self.ai_provider_name, window, cx);
+        clear_input(&self.ai_endpoint, window, cx);
+        clear_input(&self.ai_model, window, cx);
+        clear_input(&self.ai_api_key, window, cx);
         self.save_config(window, cx);
         self.ai_notice = Some(format!(
-            "{} profile saved. Credentials remain in the OS Keychain.",
-            self.config.ai.provider.label()
+            "Provider '{name}' saved. API key is encrypted in the local credential store."
         ));
+        cx.notify();
+    }
+
+    fn remove_ai_provider(
+        &mut self,
+        provider_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(mut runtime) = self.config.ai.runtime_for_profile(provider_id) {
+            runtime.enabled = true;
+            if let Err(error) = self.services.ai.delete_api_key(&runtime) {
+                tracing::debug!(
+                    %error,
+                    provider_id,
+                    "AI provider credential was not removed from the local credential store"
+                );
+            }
+        }
+        self.config
+            .ai
+            .providers
+            .retain(|profile| profile.id != provider_id);
+        if self.config.ai.chat_provider_id.as_deref() == Some(provider_id) {
+            self.config.ai.chat_provider_id = None;
+        }
+        if self.config.ai.cactus_fallback_provider_id.as_deref() == Some(provider_id) {
+            self.config.ai.cactus_fallback_provider_id = None;
+        }
+        self.save_config(window, cx);
+        self.ai_notice = Some("Provider removed".to_owned());
+        cx.notify();
+    }
+
+    fn set_chat_provider(
+        &mut self,
+        provider_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.config.ai.chat_provider_id = provider_id.filter(|id| {
+            self.config
+                .ai
+                .providers
+                .iter()
+                .any(|profile| profile.id == *id)
+        });
+        self.save_config(window, cx);
+        self.ai_notice = Some(format!(
+            "Main chat provider: {}",
+            ai_provider_selection_label(
+                self.config.ai.chat_provider_id.as_deref(),
+                &self.config.ai.providers,
+            )
+        ));
+        cx.notify();
+    }
+
+    fn set_cactus_provider(
+        &mut self,
+        provider_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.config.ai.cactus_fallback_provider_id = provider_id.filter(|id| {
+            self.config
+                .ai
+                .providers
+                .iter()
+                .any(|profile| profile.id == *id)
+        });
+        self.save_config(window, cx);
+        self.ai_notice = Some(format!(
+            "Cactus fallback provider: {}",
+            ai_provider_selection_label(
+                self.config.ai.cactus_fallback_provider_id.as_deref(),
+                &self.config.ai.providers,
+            )
+        ));
+        cx.notify();
+    }
+
+    fn save_ai_system_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.config.ai.system_prompt = self.ai_system_prompt.read(cx).value().trim().to_owned();
+        self.save_config(window, cx);
+        self.ai_notice = Some("AI system prompt saved".to_owned());
         cx.notify();
     }
 
@@ -1619,12 +1732,21 @@ impl WorkspaceView {
             cx.notify();
             return;
         }
-        if !self.config.ai.enabled || self.config.ai.model.trim().is_empty() {
-            self.settings_section = SettingsSection::GitReviewAi;
+        let Some(runtime_config) = self.config.ai.selected_chat_runtime() else {
+            self.settings_section = SettingsSection::Ai;
             self.settings_tab_open = true;
             self.screen = WorkspaceScreen::Settings;
             self.side_panel_open = false;
-            self.ai_notice = Some("Configure an agent preset before sending a message".to_owned());
+            self.ai_notice = Some("Select an AI provider before sending a message".to_owned());
+            cx.notify();
+            return;
+        };
+        if !self.config.ai.enabled {
+            self.settings_section = SettingsSection::Ai;
+            self.settings_tab_open = true;
+            self.screen = WorkspaceScreen::Settings;
+            self.side_panel_open = false;
+            self.ai_notice = Some("Enable AI assistance before sending a message".to_owned());
             cx.notify();
             return;
         }
@@ -1646,7 +1768,7 @@ impl WorkspaceView {
         clear_input(&self.ai_prompt, window, cx);
         let request = AiTurnRequest::new(
             self.ai_mode,
-            self.config.ai.clone(),
+            runtime_config,
             self.ai_messages
                 .iter()
                 .filter(|message| message.id != assistant_id)
@@ -3930,7 +4052,8 @@ impl WorkspaceView {
     }
 
     fn render_ai_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let configured = self.config.ai.enabled && !self.config.ai.model.trim().is_empty();
+        let chat_runtime = self.config.ai.selected_chat_runtime();
+        let configured = self.config.ai.enabled && chat_runtime.is_some();
         let active = self.ai_active_turn.is_some();
         let mode_label = match self.ai_mode {
             AiMode::Ask => "Ask",
@@ -3950,12 +4073,18 @@ impl WorkspaceView {
                 .map(|cwd| ellipsize_middle(&cwd.display().to_string(), 42))
                 .unwrap_or_else(|| "No active terminal context".to_owned())
         };
-        let preset_label = configured.then(|| {
-            format!(
-                "{} · {}",
-                self.config.ai.provider.label(),
-                self.config.ai.model
-            )
+        let preset_label = chat_runtime.as_ref().map(|runtime| {
+            let name = self
+                .config
+                .ai
+                .chat_provider_id
+                .as_deref()
+                .and_then(|id| self.config.ai.provider_profile(id))
+                .map_or_else(
+                    || runtime.provider.label().to_owned(),
+                    |profile| profile.name.clone(),
+                );
+            format!("{name} · {}", runtime.model)
         });
         let messages = self.ai_messages.clone();
         let usage = match (self.ai_input_tokens, self.ai_output_tokens) {
@@ -4016,7 +4145,7 @@ impl WorkspaceView {
                             .child(assistant_settings_button(
                                 configured,
                                 cx.listener(|this, _, _, cx| {
-                                    this.settings_section = SettingsSection::GitReviewAi;
+                                    this.settings_section = SettingsSection::Ai;
                                     this.side_panel_open = false;
                                     this.open_settings(cx);
                                     this.tab_scroll.scroll_to_item(this.tabs.len());
@@ -5937,7 +6066,7 @@ impl WorkspaceView {
                             .border_color(Palette::border())
                             .hover(|this| this.bg(tab_color.background(true)))
                             .capture_any_mouse_down(cx.listener(
-                                move |this, event: &MouseDownEvent, _, cx| match event.button {
+                                move |this, event: &MouseDownEvent, window, cx| match event.button {
                                     MouseButton::Right => {
                                         cx.stop_propagation();
                                         this.tab_drag = None;
@@ -5949,20 +6078,39 @@ impl WorkspaceView {
                                         cx.notify();
                                     }
                                     MouseButton::Left => {
+                                        // The transparent macOS title bar must not steal this press as
+                                        // a window move. Capture the gesture here, but perform tab
+                                        // selection immediately because GPUI's synthesized Click is
+                                        // intentionally downstream of the stopped mouse-down event.
+                                        cx.stop_propagation();
                                         this.suppress_tab_click = None;
                                         this.tab_drag = Some(TabDragState {
                                             tab_id,
                                             moved: false,
                                         });
+                                        if let Some(index) =
+                                            this.tabs.iter().position(|tab| tab.id == tab_id)
+                                        {
+                                            this.active_tab = index;
+                                            this.screen = WorkspaceScreen::Terminal;
+                                            this.menu_open = false;
+                                            this.tab_menu = None;
+                                            this.tab_scroll.scroll_to_item(index);
+                                            this.activate_persisted_tab(index, window, cx);
+                                            this.focus_active(window, cx);
+                                        }
+                                        cx.notify();
                                     }
                                     _ => {}
                                 },
                             ))
                             .on_mouse_move(cx.listener(
                                 move |this, event: &MouseMoveEvent, _, cx| {
-                                    if !event.dragging()
-                                        || event.pressed_button != Some(MouseButton::Left)
-                                    {
+                                    // `event.dragging()` is not reliable after a captured title-bar
+                                    // press on the pinned GPUI/macOS path. The pressed-button bit is
+                                    // authoritative enough because `tab_drag` only exists after a
+                                    // left press on a tab and is cleared on mouse-up/out.
+                                    if event.pressed_button != Some(MouseButton::Left) {
                                         return;
                                     }
                                     let Some(drag) = this.tab_drag else {
@@ -6199,6 +6347,7 @@ impl WorkspaceView {
                             .flex_1()
                             .min_w(px(24.0))
                             .h_full()
+                            .window_control_area(WindowControlArea::Drag)
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, window, cx| {
@@ -6913,6 +7062,16 @@ impl WorkspaceView {
                 .child(settings_section_description(section)),
         );
 
+        let ai_profiles = self.config.ai.providers.clone();
+        let chat_provider_label =
+            ai_provider_selection_label(self.config.ai.chat_provider_id.as_deref(), &ai_profiles);
+        let cactus_provider_label = ai_provider_selection_label(
+            self.config.ai.cactus_fallback_provider_id.as_deref(),
+            &ai_profiles,
+        );
+        let chat_provider_id = self.config.ai.chat_provider_id.clone();
+        let cactus_provider_id = self.config.ai.cactus_fallback_provider_id.clone();
+
         let page = match section {
             SettingsSection::General => header
                 .child(toggle_row(
@@ -6959,16 +7118,6 @@ impl WorkspaceView {
                     cx.listener(|this, _, window, cx| {
                         this.config.terminal.running_command_presentation =
                             RunningCommandPresentation::WarpLike;
-                        this.save_config(window, cx);
-                    }),
-                ))
-                .child(toggle_row(
-                    "Git Diff Viewer",
-                    "Enable the +− chip above the command editor and read-only change review.",
-                    self.config.git_review.enabled,
-                    "general-git-review-toggle",
-                    cx.listener(|this, _, window, cx| {
-                        this.config.git_review.enabled = !this.config.git_review.enabled;
                         this.save_config(window, cx);
                     }),
                 ))
@@ -7347,17 +7496,6 @@ impl WorkspaceView {
                     }),
                 ))
                 .child(toggle_row(
-                    "Local command tips",
-                    "Use the bundled Cactus Needle model for local natural-language command tips; Tab inserts the validated command without running it.",
-                    self.config.ergonomics.autosuggestions.intent_tip.enabled,
-                    "local-command-tips-toggle",
-                    cx.listener(|this, _, window, cx| {
-                        this.config.ergonomics.autosuggestions.intent_tip.enabled =
-                            !this.config.ergonomics.autosuggestions.intent_tip.enabled;
-                        this.save_config(window, cx);
-                    }),
-                ))
-                .child(toggle_row(
                     "Git context",
                     "Show repository branch and dirty counts above the command editor.",
                     self.config.ergonomics.git.enabled,
@@ -7367,7 +7505,7 @@ impl WorkspaceView {
                         this.save_config(window, cx);
                     }),
                 )),
-            SettingsSection::GitReviewAi => header
+            SettingsSection::ReviewSearch => header
                 .child(toggle_row(
                     "Git Diff Viewer",
                     "Open local staged, unstaged and untracked changes from the +− chip.",
@@ -7389,12 +7527,57 @@ impl WorkspaceView {
                     }),
                 ))
                 .child(toggle_row(
+                    "Search file preview",
+                    "Show the bounded file preview pane after choosing a Workspace Search result.",
+                    self.config.workspace_search.show_preview,
+                    "workspace-search-preview-toggle",
+                    cx.listener(|this, _, window, cx| {
+                        this.config.workspace_search.show_preview =
+                            !this.config.workspace_search.show_preview;
+                        this.save_config(window, cx);
+                    }),
+                )),
+            SettingsSection::Ai => header
+                .child(toggle_row(
                     "AI assistance",
-                    "Enable the native Ask/Analyze panel; no provider request occurs automatically.",
+                    "Enable the native Ask/Analyze panel. Provider requests are still explicit.",
                     self.config.ai.enabled,
                     "ai-toggle",
                     cx.listener(|this, _, window, cx| {
                         this.config.ai.enabled = !this.config.ai.enabled;
+                        this.save_config(window, cx);
+                    }),
+                ))
+                .child(toggle_row(
+                    "Cactus command tips",
+                    "Use the bundled local Cactus/Needle pipeline for non-executing command recommendations.",
+                    self.config.ergonomics.autosuggestions.intent_tip.enabled,
+                    "cactus-tips-toggle",
+                    cx.listener(|this, _, window, cx| {
+                        this.config.ergonomics.autosuggestions.intent_tip.enabled =
+                            !this.config.ergonomics.autosuggestions.intent_tip.enabled;
+                        this.save_config(window, cx);
+                    }),
+                ))
+                .child(toggle_row(
+                    "Show Ctrl+Y Cactus hint",
+                    "Show the explicit Cactus shortcut in the command editor footer.",
+                    self.config.ergonomics.autosuggestions.intent_tip.show_shortcut_hint,
+                    "cactus-shortcut-hint-toggle",
+                    cx.listener(|this, _, window, cx| {
+                        let setting = &mut this.config.ergonomics.autosuggestions.intent_tip;
+                        setting.show_shortcut_hint = !setting.show_shortcut_hint;
+                        this.save_config(window, cx);
+                    }),
+                ))
+                .child(toggle_row(
+                    "Cactus online fallback",
+                    "Only an explicit Ctrl+Y request may use the selected LLM when the local pipeline has no confident command. Automatic tips remain local-only.",
+                    self.config.ergonomics.autosuggestions.intent_tip.online_fallback_enabled,
+                    "cactus-online-fallback-toggle",
+                    cx.listener(|this, _, window, cx| {
+                        let setting = &mut this.config.ergonomics.autosuggestions.intent_tip;
+                        setting.online_fallback_enabled = !setting.online_fallback_enabled;
                         this.save_config(window, cx);
                     }),
                 ))
@@ -7418,59 +7601,260 @@ impl WorkspaceView {
                                     div()
                                         .text_size(px(12.0))
                                         .text_color(Palette::foreground())
-                                        .child("Agent preset and provider"),
+                                        .child("LLM providers"),
+                                )
+                                .child(settings_action_button(
+                                    "settings-add-ai-provider",
+                                    if self.ai_provider_form_open {
+                                        "Cancel"
+                                    } else {
+                                        "Add provider"
+                                    },
+                                    false,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.open_ai_provider_form(window, cx);
+                                    }),
+                                )),
+                        )
+                        .when(ai_profiles.is_empty(), |this| {
+                            this.child(
+                                div()
+                                    .rounded_md()
+                                    .bg(Palette::background())
+                                    .px_3()
+                                    .py_2()
+                                    .text_size(px(9.5))
+                                    .text_color(Palette::muted())
+                                    .child("No providers added. Main chat and online Cactus fallback can remain unselected."),
+                            )
+                        })
+                        .children(ai_profiles.into_iter().enumerate().map(|(index, profile)| {
+                            let provider_id = profile.id.clone();
+                            let provider_id_for_chat = provider_id.clone();
+                            let provider_id_for_cactus = provider_id.clone();
+                            let provider_id_for_remove = provider_id.clone();
+                            let used_for_chat = chat_provider_id.as_deref() == Some(provider_id.as_str());
+                            let used_for_cactus =
+                                cactus_provider_id.as_deref() == Some(provider_id.as_str());
+                            div()
+                                .id(("ai-provider-row", index))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(Palette::border())
+                                .bg(Palette::background())
+                                .px_3()
+                                .py_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(Palette::foreground())
+                                                .child(profile.name),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(8.5))
+                                                .text_color(Palette::muted())
+                                                .child(format!(
+                                                    "{} · {}",
+                                                    profile.kind.label(),
+                                                    profile.model
+                                                )),
+                                        ),
                                 )
                                 .child(
                                     div()
-                                        .id("settings-cycle-ai-provider")
-                                        .cursor_pointer()
-                                        .rounded_md()
-                                        .border_1()
-                                        .border_color(Palette::border())
-                                        .px_2()
-                                        .py_1()
-                                        .text_size(px(9.0))
-                                        .text_color(Palette::accent())
-                                        .child(self.config.ai.provider.label())
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.cycle_ai_provider(window, cx);
-                                        })),
-                                ),
-                        )
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(settings_action_button(
+                                            ("assign-chat-provider", index),
+                                            if used_for_chat { "Main ✓" } else { "Use for Main" },
+                                            false,
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.set_chat_provider(
+                                                    Some(provider_id_for_chat.clone()),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        ))
+                                        .child(settings_action_button(
+                                            ("assign-cactus-provider", index),
+                                            if used_for_cactus {
+                                                "Cactus ✓"
+                                            } else {
+                                                "Use for Cactus"
+                                            },
+                                            false,
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.set_cactus_provider(
+                                                    Some(provider_id_for_cactus.clone()),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        ))
+                                        .child(settings_action_button(
+                                            ("remove-ai-provider", index),
+                                            "Remove",
+                                            false,
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.remove_ai_provider(
+                                                    &provider_id_for_remove,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        )),
+                                )
+                        }))
+                        .when(self.ai_provider_form_open, |this| {
+                            this.child(
+                                div()
+                                    .mt_2()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(Palette::accent())
+                                    .bg(Palette::accent_soft())
+                                    .p_3()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(Palette::foreground())
+                                                    .child("New provider"),
+                                            )
+                                            .child(settings_action_button(
+                                                "settings-cycle-ai-provider-kind",
+                                                self.ai_provider_kind.label(),
+                                                false,
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.cycle_ai_provider_form_kind(window, cx);
+                                                }),
+                                            )),
+                                    )
+                                    .child(form_input("Name", &self.ai_provider_name))
+                                    .child(form_input("Model ID", &self.ai_model))
+                                    .when(
+                                        self.ai_provider_kind
+                                            == AiProviderProfileKind::OpenAiCompatible,
+                                        |this| {
+                                            this.child(form_input(
+                                                "Base endpoint",
+                                                &self.ai_endpoint,
+                                            ))
+                                        },
+                                    )
+                                    .child(form_input(
+                                        "API key · encrypted local store",
+                                        &self.ai_api_key,
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(8.5))
+                                            .text_color(Palette::muted())
+                                            .child("Stored outside config with app-local encryption and private file permissions; no macOS Keychain prompt."),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .justify_end()
+                                            .child(settings_action_button(
+                                                "settings-save-ai-provider",
+                                                "Save provider",
+                                                false,
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.save_ai_provider(window, cx);
+                                                }),
+                                            )),
+                                    ),
+                            )
+                        })
                         .child(
                             div()
+                                .mt_2()
+                                .rounded_md()
+                                .bg(Palette::surface_muted())
+                                .px_3()
+                                .py_2()
                                 .flex()
                                 .items_center()
-                                .gap_2()
-                                .child(settings_action_button(
-                                    "settings-openrouter-preset",
-                                    "Use OpenRouter preset",
-                                    self.config.ai.profile_id == "openrouter",
-                                    cx.listener(|this, _, window, cx| {
-                                        this.apply_openrouter_preset(window, cx);
-                                    }),
-                                ))
+                                .justify_between()
+                                .gap_3()
                                 .child(
                                     div()
-                                        .text_size(px(9.0))
-                                        .text_color(Palette::muted())
-                                        .child("OpenAI-compatible transport · no separate runtime"),
+                                        .flex()
+                                        .flex_col()
+                                        .child("Provider routing")
+                                        .child(
+                                            div()
+                                                .text_size(px(8.5))
+                                                .text_color(Palette::muted())
+                                                .child(format!(
+                                                    "Main: {chat_provider_label} · Cactus: {cactus_provider_label}"
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .when(self.config.ai.chat_provider_id.is_some(), |this| {
+                                            this.child(settings_action_button(
+                                                "clear-chat-provider",
+                                                "Clear Main",
+                                                false,
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.set_chat_provider(None, window, cx);
+                                                }),
+                                            ))
+                                        })
+                                        .when(
+                                            self.config.ai.cactus_fallback_provider_id.is_some(),
+                                            |this| {
+                                                this.child(settings_action_button(
+                                                    "clear-cactus-provider",
+                                                    "Clear Cactus",
+                                                    false,
+                                                    cx.listener(|this, _, window, cx| {
+                                                        this.set_cactus_provider(None, window, cx);
+                                                    }),
+                                                ))
+                                            },
+                                        ),
                                 ),
                         )
-                        .child(form_input("Provider endpoint", &self.ai_endpoint))
-                        .child(form_input("Model / agent preset", &self.ai_model))
-                        .child(form_input("System prompt · optional", &self.ai_system_prompt))
-                        .child(form_input("API key · stored in Keychain", &self.ai_api_key))
+                        .child(form_input(
+                            "System prompt · main assistant only",
+                            &self.ai_system_prompt,
+                        ))
                         .child(
                             div()
                                 .flex()
                                 .justify_end()
                                 .child(settings_action_button(
-                                    "settings-save-ai-profile",
-                                    "Save agent preset",
+                                    "settings-save-ai-system-prompt",
+                                    "Save system prompt",
                                     false,
                                     cx.listener(|this, _, window, cx| {
-                                        this.save_ai_profile(window, cx);
+                                        this.save_ai_system_prompt(window, cx);
                                     }),
                                 )),
                         ),
@@ -8695,6 +9079,12 @@ fn menu_item(
         .on_click(listener)
 }
 
+fn ai_provider_selection_label(current: Option<&str>, providers: &[AiProviderProfile]) -> String {
+    current
+        .and_then(|id| providers.iter().find(|profile| profile.id == id))
+        .map_or_else(|| "None".to_owned(), |profile| profile.name.clone())
+}
+
 fn settings_section_description(section: SettingsSection) -> &'static str {
     match section {
         SettingsSection::General => {
@@ -8712,8 +9102,11 @@ fn settings_section_description(section: SettingsSection) -> &'static str {
         SettingsSection::Ergonomics => {
             "Native history, completion, suggestions, path highlighting and Git context."
         }
-        SettingsSection::GitReviewAi => {
-            "Read-only change review and explicitly enabled native AI assistance."
+        SettingsSection::ReviewSearch => {
+            "Read-only Git review and the presentation of bounded Workspace Search file previews."
+        }
+        SettingsSection::Ai => {
+            "Explicit AI assistance, local Cactus tips, optional online fallback and named provider profiles."
         }
         SettingsSection::HistoryPrivacy => {
             "Local history retention, status and destructive cleanup controls."
@@ -9135,11 +9528,12 @@ fn setting_value_row(title: &'static str, value: String) -> impl IntoElement {
 }
 
 fn settings_action_button(
-    id: &'static str,
-    label: &'static str,
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
     destructive: bool,
     listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
+    let label: SharedString = label.into();
     div()
         .id(id)
         .rounded_md()
@@ -9851,10 +10245,11 @@ fn format_bytes(bytes: u64) -> String {
 mod tests {
     use super::{
         MASCOT_EFFECTIVE_MAX_FPS, SettingsSection, SshTabPresence,
-        WORKSPACE_TOPOLOGY_IDLE_POLL_INTERVAL, WORKSPACE_TOPOLOGY_POLL_INTERVAL, ellipsize_middle,
-        format_bytes, mascot_frame_delay, remote_path_display, settings_section_matches,
-        ssh_presence_status, tail_tab_title,
+        WORKSPACE_TOPOLOGY_IDLE_POLL_INTERVAL, WORKSPACE_TOPOLOGY_POLL_INTERVAL,
+        ai_provider_selection_label, ellipsize_middle, format_bytes, mascot_frame_delay,
+        remote_path_display, settings_section_matches, ssh_presence_status, tail_tab_title,
     };
+    use nexus_domain::AiProviderProfile;
     use nexus_ssh::{ConnectionStatus, RemotePath};
 
     #[test]
@@ -9978,8 +10373,8 @@ mod tests {
             "completion blocks"
         ));
         assert!(settings_section_matches(
-            SettingsSection::GitReviewAi,
-            "Git review & AI",
+            SettingsSection::Ai,
+            "AI & Cactus",
             "provider endpoint"
         ));
         assert!(!settings_section_matches(
@@ -9987,5 +10382,27 @@ mod tests {
             "Terminal",
             "provider endpoint"
         ));
+    }
+
+    #[test]
+    fn ai_provider_selection_label_keeps_none_and_named_routes_explicit() {
+        let providers = vec![
+            AiProviderProfile {
+                id: "one".to_owned(),
+                name: "One".to_owned(),
+                ..AiProviderProfile::default()
+            },
+            AiProviderProfile {
+                id: "two".to_owned(),
+                name: "Two".to_owned(),
+                ..AiProviderProfile::default()
+            },
+        ];
+        assert_eq!(ai_provider_selection_label(None, &providers), "None");
+        assert_eq!(ai_provider_selection_label(Some("two"), &providers), "Two");
+        assert_eq!(
+            ai_provider_selection_label(Some("missing"), &providers),
+            "None"
+        );
     }
 }

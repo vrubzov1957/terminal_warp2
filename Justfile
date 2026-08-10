@@ -85,6 +85,10 @@ intent-ml-eval:
 run:
     ./scripts/run-dev.sh
 
+# Verbose Cactus/LLM fallback diagnostics. Logs request/prompt/structured response, never API keys.
+run-ai-trace:
+    NEXUS_AI_TRACE=1 ./scripts/run-dev.sh
+
 dev:
     ./scripts/dev-macos.sh
 

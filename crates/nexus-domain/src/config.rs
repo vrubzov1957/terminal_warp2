@@ -343,6 +343,12 @@ impl Default for AutosuggestionsConfig {
 #[serde(default)]
 pub struct IntentTipConfig {
     pub enabled: bool,
+    /// Show the explicit Ctrl+Y Cactus affordance in the composer footer.
+    pub show_shortcut_hint: bool,
+    /// Allow an explicit Ctrl+Y request to fall back to the selected network LLM profile
+    /// after the local Cactus/Needle pipeline cannot produce a command. Automatic tips
+    /// are always local-only.
+    pub online_fallback_enabled: bool,
     pub provider: String,
     pub debounce_ms: u64,
     pub max_input_bytes: usize,
@@ -359,6 +365,8 @@ impl Default for IntentTipConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            show_shortcut_hint: true,
+            online_fallback_enabled: false,
             provider: "cactus-needle".to_owned(),
             debounce_ms: 180,
             max_input_bytes: 512,
@@ -579,10 +587,71 @@ impl AiProviderKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiProviderProfileKind {
+    #[default]
+    OpenRouter,
+    OpenAiCompatible,
+}
+
+impl AiProviderProfileKind {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::OpenRouter => "OpenRouter",
+            Self::OpenAiCompatible => "OpenAI-compatible",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiProviderProfile {
+    pub id: String,
+    pub name: String,
+    pub kind: AiProviderProfileKind,
+    /// Empty for `OpenRouter` means the built-in <https://openrouter.ai/api/v1> endpoint.
+    pub endpoint: String,
+    pub model: String,
+    pub require_api_key: bool,
+}
+
+impl Default for AiProviderProfile {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: "Provider".to_owned(),
+            kind: AiProviderProfileKind::OpenRouter,
+            endpoint: String::new(),
+            model: String::new(),
+            require_api_key: true,
+        }
+    }
+}
+
+impl AiProviderProfile {
+    #[must_use]
+    pub fn resolved_endpoint(&self) -> String {
+        match self.kind {
+            AiProviderProfileKind::OpenRouter if self.endpoint.trim().is_empty() => {
+                "https://openrouter.ai/api/v1".to_owned()
+            }
+            _ => self.endpoint.trim().trim_end_matches('/').to_owned(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AiConfig {
     pub enabled: bool,
+    /// Named provider profiles. Credentials stay outside config in the protected local credential store and are keyed by profile id.
+    pub providers: Vec<AiProviderProfile>,
+    /// Selected provider for the main assistant. None is an intentional supported state.
+    pub chat_provider_id: Option<String>,
+    /// Selected provider for explicit Cactus online fallback. None disables that route.
+    pub cactus_fallback_provider_id: Option<String>,
     pub provider: AiProviderKind,
     pub profile_id: String,
     pub endpoint: String,
@@ -599,6 +668,9 @@ impl Default for AiConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            providers: Vec::new(),
+            chat_provider_id: None,
+            cactus_fallback_provider_id: None,
             provider: AiProviderKind::OpenAiResponses,
             profile_id: "default".to_owned(),
             endpoint: "https://api.openai.com".to_owned(),
@@ -610,6 +682,52 @@ impl Default for AiConfig {
             max_context_bytes: 256 * 1024,
             max_output_tokens: 4_096,
         }
+    }
+}
+
+impl AiConfig {
+    #[must_use]
+    pub fn provider_profile(&self, id: &str) -> Option<&AiProviderProfile> {
+        self.providers.iter().find(|profile| profile.id == id)
+    }
+
+    #[must_use]
+    pub fn runtime_for_profile(&self, id: &str) -> Option<Self> {
+        let profile = self.provider_profile(id)?;
+        let endpoint = profile.resolved_endpoint();
+        if profile.id.trim().is_empty() || endpoint.is_empty() || profile.model.trim().is_empty() {
+            return None;
+        }
+        let mut runtime = self.clone();
+        // Both user-facing provider profile kinds deliberately use the already-hardened
+        // OpenAI-compatible Chat Completions transport. OpenRouter is a preset, not a
+        // separate authority/runtime.
+        runtime.provider = AiProviderKind::OpenAiCompatible;
+        runtime.profile_id.clone_from(&profile.id);
+        runtime.endpoint = endpoint;
+        profile.model.trim().clone_into(&mut runtime.model);
+        runtime.require_api_key = profile.require_api_key;
+        Some(runtime)
+    }
+
+    #[must_use]
+    pub fn selected_chat_runtime(&self) -> Option<Self> {
+        if let Some(id) = self.chat_provider_id.as_deref() {
+            return self.runtime_for_profile(id);
+        }
+        // Backward compatibility for pre-profile configs. Once a profile list exists, an
+        // explicit None selector must stay None instead of silently using the legacy fields.
+        if self.providers.is_empty() && !self.model.trim().is_empty() {
+            return Some(self.clone());
+        }
+        None
+    }
+
+    #[must_use]
+    pub fn selected_cactus_fallback_runtime(&self) -> Option<Self> {
+        self.cactus_fallback_provider_id
+            .as_deref()
+            .and_then(|id| self.runtime_for_profile(id))
     }
 }
 
@@ -639,6 +757,7 @@ impl Default for OmniboxConfig {
 #[serde(default)]
 pub struct WorkspaceSearchConfig {
     pub enabled: bool,
+    pub show_preview: bool,
     pub debounce_ms: u64,
     pub max_results: usize,
     pub max_preview_kib: usize,
@@ -653,6 +772,7 @@ impl Default for WorkspaceSearchConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            show_preview: true,
             debounce_ms: 125,
             max_results: 200,
             max_preview_kib: 2_048,
@@ -820,6 +940,22 @@ impl Default for SshConfig {
     }
 }
 
+fn trim_string_in_place(value: &mut String) {
+    let end = value.trim_end().len();
+    value.truncate(end);
+    let start = value.len().saturating_sub(value.trim_start().len());
+    if start > 0 {
+        value.drain(..start);
+    }
+}
+
+fn trim_url_in_place(value: &mut String) {
+    trim_string_in_place(value);
+    while value.ends_with('/') {
+        value.pop();
+    }
+}
+
 impl AppConfig {
     pub fn config_path() -> Result<PathBuf, ConfigError> {
         let dirs = ProjectDirs::from("dev", "nexus", "NexusTerminal")
@@ -968,12 +1104,47 @@ impl AppConfig {
         self.git_review.max_untracked_file_kib =
             self.git_review.max_untracked_file_kib.clamp(16, 8 * 1024);
         self.mascot.max_fps = self.mascot.max_fps.clamp(1, 10);
-        self.ai.profile_id = self.ai.profile_id.trim().to_owned();
+        self.ai.providers.truncate(32);
+        let mut seen_provider_ids = std::collections::HashSet::new();
+        self.ai.providers.retain_mut(|profile| {
+            profile.id = profile.id.trim().chars().take(128).collect();
+            profile.name = profile.name.trim().chars().take(128).collect();
+            profile.endpoint = profile
+                .endpoint
+                .trim()
+                .trim_end_matches('/')
+                .chars()
+                .take(2_048)
+                .collect();
+            profile.model = profile.model.trim().chars().take(256).collect();
+            !profile.id.is_empty()
+                && !profile.name.is_empty()
+                && !profile.model.is_empty()
+                && seen_provider_ids.insert(profile.id.clone())
+        });
+        self.ai.chat_provider_id = self.ai.chat_provider_id.take().and_then(|id| {
+            let id = id.trim().to_owned();
+            self.ai
+                .providers
+                .iter()
+                .any(|profile| profile.id == id)
+                .then_some(id)
+        });
+        self.ai.cactus_fallback_provider_id =
+            self.ai.cactus_fallback_provider_id.take().and_then(|id| {
+                let id = id.trim().to_owned();
+                self.ai
+                    .providers
+                    .iter()
+                    .any(|profile| profile.id == id)
+                    .then_some(id)
+            });
+        trim_string_in_place(&mut self.ai.profile_id);
         if self.ai.profile_id.is_empty() {
             "default".clone_into(&mut self.ai.profile_id);
         }
-        self.ai.endpoint = self.ai.endpoint.trim().trim_end_matches('/').to_owned();
-        self.ai.model = self.ai.model.trim().to_owned();
+        trim_url_in_place(&mut self.ai.endpoint);
+        trim_string_in_place(&mut self.ai.model);
         self.ai.system_prompt = self.ai.system_prompt.trim().chars().take(16_384).collect();
         self.ai.connect_timeout_ms = self.ai.connect_timeout_ms.clamp(1_000, 60_000);
         self.ai.request_timeout_ms = self.ai.request_timeout_ms.clamp(5_000, 600_000);
@@ -989,9 +1160,9 @@ impl AppConfig {
         self.session_archive.retention_days = self.session_archive.retention_days.clamp(1, 3650);
         self.session_archive.max_command_refs =
             self.session_archive.max_command_refs.clamp(1, 1_000);
-        self.skills.catalog_url = self.skills.catalog_url.trim().to_owned();
+        trim_string_in_place(&mut self.skills.catalog_url);
         self.skills.additional_roots.truncate(32);
-        self.mcp.server.profile_id = self.mcp.server.profile_id.trim().to_owned();
+        trim_string_in_place(&mut self.mcp.server.profile_id);
         if self.mcp.server.profile_id.is_empty() {
             "default".clone_into(&mut self.mcp.server.profile_id);
         }
@@ -1053,6 +1224,51 @@ mod tests {
         config.ergonomics.file_picker.max_candidates = usize::MAX;
         let config = config.validated().expect("valid");
         assert_eq!(config.ergonomics.file_picker.max_candidates, 1_000_000);
+    }
+
+    #[test]
+    fn named_ai_profiles_resolve_openrouter_and_keep_selectors_independent() {
+        let mut config = AppConfig::default();
+        config.ai.providers = vec![AiProviderProfile {
+            id: "fallback".to_owned(),
+            name: "OpenRouter fallback".to_owned(),
+            kind: AiProviderProfileKind::OpenRouter,
+            endpoint: String::new(),
+            model: "example/model".to_owned(),
+            require_api_key: true,
+        }];
+        config.ai.cactus_fallback_provider_id = Some("fallback".to_owned());
+        let config = config.validated().expect("valid");
+        assert!(config.ai.chat_provider_id.is_none());
+        let runtime = config
+            .ai
+            .selected_cactus_fallback_runtime()
+            .expect("fallback runtime");
+        assert_eq!(runtime.provider, AiProviderKind::OpenAiCompatible);
+        assert_eq!(runtime.profile_id, "fallback");
+        assert_eq!(runtime.endpoint, "https://openrouter.ai/api/v1");
+        assert_eq!(runtime.model, "example/model");
+    }
+
+    #[test]
+    fn invalid_named_ai_selectors_are_cleared_without_legacy_fallback() {
+        let mut config = AppConfig::default();
+        config.ai.providers = vec![AiProviderProfile {
+            id: "main".to_owned(),
+            name: "Main".to_owned(),
+            kind: AiProviderProfileKind::OpenAiCompatible,
+            endpoint: "https://example.test/v1".to_owned(),
+            model: "model".to_owned(),
+            require_api_key: true,
+        }];
+        config.ai.chat_provider_id = Some("missing".to_owned());
+        config.ai.cactus_fallback_provider_id = Some("missing".to_owned());
+        config.ai.model = "legacy-model".to_owned();
+        let config = config.validated().expect("valid");
+        assert!(config.ai.chat_provider_id.is_none());
+        assert!(config.ai.cactus_fallback_provider_id.is_none());
+        assert!(config.ai.selected_chat_runtime().is_none());
+        assert!(config.ai.selected_cactus_fallback_runtime().is_none());
     }
 
     #[test]

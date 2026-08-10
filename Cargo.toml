@@ -75,6 +75,7 @@ bytes = "1.12.1"
 sha2 = "0.10.9"
 zeroize = { version = "1.9.0", features = ["derive"] }
 keyring = { version = "3.6.3", features = ["apple-native"] }
+ring = "0.17.14"
 http = "1.4.2"
 http-body-util = "0.1.4"
 hyper = { version = "1.11.0", features = ["client", "http1"] }

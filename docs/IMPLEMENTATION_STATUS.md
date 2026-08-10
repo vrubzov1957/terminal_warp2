@@ -201,7 +201,7 @@ The current candidate persists open local, Project Workspace and SSH tab topolog
 
 Workspace Search and Quick Open targets now open through a shared platform-aware local target service and empty Backspace returns to the preserved Shell draft. Remote Edit monitors editor atomic-save patterns and uploads through SFTP after remote-conflict validation. The active SFTP browser accepts bounded Finder drops across its full card, while the OpenSSH broker publishes periodic live Offline events. SSH and Project Workspace inventory views use compact full-width cards and the AI side panel is reduced to chat/preset/context controls; provider, key and optional custom system prompt are configured in Settings.
 
-Cargo formatting/check/Clippy/tests and all live macOS GPUI, editor, OpenSSH/SFTP, Finder drag-and-drop and Keychain checks remain mandatory release gates.
+Cargo formatting/check/Clippy/tests and all live macOS GPUI, editor, OpenSSH/SFTP, Finder drag-and-drop, SSH/MCP Keychain and AI encrypted-local-store checks remain mandatory release gates.
 
 ## Iteration 29 title-bar, search activation and SSH-presence correction
 
@@ -212,3 +212,13 @@ Workspace Search and Quick Open retain selection while a bounded worker checks t
 SSH inventory status now combines managed OpenSSH-master state with actual pane lifecycle. A host is green/connected only while a live SSH terminal exists; an exited channel becomes session ended even when the reusable master remains ready. Existing tabs can be opened, additional channels can be created explicitly, and completed uploads or Remote Edit writes refresh the matching SFTP directory. Structured IP hosts receive pastel-teal address emphasis without regex scanning or terminal-renderer work. Compact icon toolbars and the existing registry-only Project Workspace forget pipeline complete the sidebar pass.
 
 Cargo formatting/check/Clippy/tests and live GPUI/AppKit/OpenSSH/SFTP/Finder validation remain release gates because the assembly environment does not provide the Rust 1.97.1 toolchain or macOS runtime.
+
+## Iteration 83 — target-Mac compile preflight repair
+
+The iteration-82 target run exposed one first-order build blocker before the application could start: `nexus-ai` used the new `tracing::` diagnostics without declaring `tracing` in that crate. The candidate now declares the workspace dependency and synchronizes `Cargo.lock`. Static validation additionally detects the same namespace/dependency mismatch and local manifest/lock drift in future source archives.
+
+The supplied future-incompatibility report for transitive `block 0.1.6` and `proc-macro-error2 2.0.1` is recorded as dependency-stack maintenance debt; this repair does not fork crates or migrate the pinned GPUI stack without native regression evidence. Native `fmt/check/clippy/test` and live macOS launch are still required because the packaging environment has no Rust toolchain or macOS runtime. See `docs/ITERATION_83_COMPILE_PREFLIGHT_2026-08-10.md`.
+
+## Iteration 84 target-Mac Cactus/OpenRouter response repair
+
+`it83run.md` confirms the application launches and explicit online fallback reaches OpenRouter, but the old non-stream response path can receive HTTP 200 with a non-empty JSON body and still emit no assistant text to the Cactus parser. Iteration 84 hardens the one-command OpenRouter request (reasoning off, larger bounded output budget, required structured-parameter support), treats missing structured assistant content as an error, normalizes text-part arrays, and adds correlated response-shape/token/finish diagnostics plus bounded raw payload logging in `just run-ai-trace`. Target-Mac `fmt/check/clippy/test` and one live trace remain the release gates.

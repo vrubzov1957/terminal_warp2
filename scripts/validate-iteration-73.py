@@ -132,7 +132,10 @@ checks = {
             PROJECT.get("iteration") > 73
             or PROJECT.get("candidate_path", "").endswith("iteration-73-work")
         )
-        and "archive_v72.zip" in PROJECT.get("source", "")
+        and (
+            PROJECT.get("iteration") > 73
+            or "archive_v72.zip" in PROJECT.get("source", "")
+        )
         and REPORT.is_file()
         and "## 0.3.73 — 2026-08-09" in CHANGELOG
         and "## Iteration 73 polish and iteration-72 QA repair" in BUILD

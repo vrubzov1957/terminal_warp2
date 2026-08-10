@@ -218,8 +218,11 @@ check(
 )
 check(
     "iteration-80 metadata/report are registered",
-    project.get("iteration") == 80
-    and project.get("candidate_path", "").endswith("iteration-80-work")
+    project.get("iteration", 0) >= 80
+    and (
+        project.get("iteration") != 80
+        or project.get("candidate_path", "").endswith("iteration-80-work")
+    )
     and (ROOT / "docs/iteration_reports/nexus-terminal-iteration-80-report.md").exists(),
 )
 

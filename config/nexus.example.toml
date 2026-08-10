@@ -63,6 +63,8 @@ ignore_patterns = []
 
 [ergonomics.autosuggestions.intent_tip]
 enabled = true
+show_shortcut_hint = true
+online_fallback_enabled = false
 provider = "cactus-needle"
 debounce_ms = 180
 max_input_bytes = 512
@@ -139,8 +141,13 @@ animation = true
 max_fps = 8
 
 [ai]
-# AI remains opt-in. The API key is stored in the OS Keychain, never in this file.
+# AI remains opt-in. Provider API keys stay outside this file in the app-local encrypted credential store.
 enabled = false
+# New named provider profiles are configured below. The two selectors intentionally
+# support an unselected state. Existing provider/profile_id/endpoint/model fields are
+# retained as a migration-compatible legacy main-chat profile only while providers = [].
+# chat_provider_id = "openrouter-main"
+# cactus_fallback_provider_id = "openrouter-main"
 provider = "open_ai_responses"
 profile_id = "default"
 endpoint = "https://api.openai.com"
@@ -151,6 +158,22 @@ connect_timeout_ms = 10000
 request_timeout_ms = 120000
 max_context_bytes = 262144
 max_output_tokens = 4096
+
+# [[ai.providers]]
+# id = "openrouter-main"
+# name = "OpenRouter"
+# kind = "open_router"
+# endpoint = "" # uses https://openrouter.ai/api/v1
+# model = "openai/gpt-4.1-mini"
+# require_api_key = true
+
+# [[ai.providers]]
+# id = "local-compatible"
+# name = "Local compatible"
+# kind = "open_ai_compatible"
+# endpoint = "http://127.0.0.1:1234/v1"
+# model = "my-model"
+# require_api_key = false
 
 [skills]
 enabled = true
@@ -186,6 +209,7 @@ at_prefix_ai = false
 
 [workspace_search]
 enabled = true
+show_preview = true
 debounce_ms = 125
 max_results = 200
 max_preview_kib = 2048

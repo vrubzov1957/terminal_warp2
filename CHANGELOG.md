@@ -1,3 +1,35 @@
+## 0.3.84 — 2026-08-10
+
+- Repaired the Cactus/OpenRouter non-stream fallback path exposed by `it83run.md`: repeated HTTP 200 responses used the full old 128-token output budget but produced no normalized assistant content, leaving the UI parser with `response_bytes=0`.
+- The one-command OpenRouter fallback now disables reasoning, uses a still-bounded 512–1024 token output budget, requires structured-output parameter support, and uses explicit 10 s response-header / 20 s body deadlines.
+- Added correlated end-to-end diagnostics for local routing/abstention, provider request shape, resolved response model, finish reason, content kind/bytes, reasoning/completion tokens, provider errors, bounded raw JSON in trace mode, TextDelta accumulation and exact strict-parser rejection reason.
+- Structured provider responses with missing/null assistant content now fail causally instead of silently completing; OpenAI-compatible non-stream content arrays are normalized alongside ordinary string content.
+
+## 0.3.83 — 2026-08-10
+
+- Repaired the iteration-82 target-Mac compile blocker: `nexus-ai` now declares the direct workspace `tracing` dependency required by its Cactus/provider diagnostics, and the local package entry in `Cargo.lock` is synchronized.
+- Strengthened dependency-free source-package validation so direct `tracing::` use without a crate dependency and local manifest/lock dependency drift fail before native Cargo gates.
+- Added iteration-83 compile preflight documentation and validation wiring. The target-reported `block 0.1.6` / `proc-macro-error2 2.0.1` future-incompatibility warnings remain explicitly tracked transitive dependency debt rather than being hidden behind an unverified fork or opportunistic GPUI migration.
+
+## 0.3.82 — 2026-08-10
+
+- Repaired the target-Mac iteration-81 compile/test blockers in `nexus-ui` tests and every first-party Clippy diagnostic captured in `it81run.md`; the misleading shell-integration warm-up timeout INFO line is now emitted only on a real fallback transition.
+- Made Cactus fallback diagnosable end to end: local rejection reasons, correlated generation/turn IDs, provider/model/endpoint, verified platform/shell/CWD, HTTP transport status, response size, parser outcome, timeout/failure/cancel and channel closure are logged; `just run-ai-trace` adds the exact safe prompt/request/structured response without credentials.
+- Tightened the online command contract to one non-streamed JSON command, 5 s connect / 15 s total / 128-token bounds, literal macOS-vs-Linux guidance and strict OpenRouter JSON Schema where supported.
+- Simplified AI provider routing with direct `Use for Main` / `Use for Cactus` actions, selected-state labels and explicit clear controls instead of cycling hidden selector state.
+- Moved AI provider API keys out of macOS Keychain into an app-local AES-256-GCM credential store with atomic writes and private Unix permissions; config/logs remain secret-free. This intentionally provides basic at-rest protection rather than same-user isolation.
+- Repaired tab interaction ownership: capture-phase left press selects the tab immediately while suppressing native titlebar drag, and reorder uses held-left-button plus tab drag state instead of GPUI's unreliable titlebar `dragging()` bit. Blank titlebar regions remain native drag surfaces.
+
+## 0.3.81 — 2026-08-10
+
+- Fixed command-composer polish from the iteration-80 screenshot: `Run command` is now an overlay that cannot overlap zero-state Next Command/Cactus text, a bounds-scoped GPUI capture listener prevents fitted CodeEditor wheel drift before Input consumes it, and the prompt marker uses the editor font/line-height geometry.
+- Audited complex emoji width against the existing iteration-70 grapheme-cell model and kept exact multi-ZWJ/skin-tone regression coverage; no scalar-count terminal width path was introduced.
+- Completed the tab/window drag ownership boundary: tab left-drag stops transparent-titlebar propagation for reorder, while blank header regions remain native `WindowControlArea::Drag` surfaces.
+- Added an explicit-only local-first Cactus online fallback: `Ctrl+Y` tries local Cactus/Needle first, then an optional selected LLM provider; local result-channel closure is treated as model unavailability, waiting shows `Cactusing...`, failure/timeout/empty output fails closed, and `Tab` only inserts a valid returned command.
+- Added a bounded structured command-generation contract with platform/shell/CWD context, one-command JSON parsing, OpenRouter JSON Schema mode, cancellation/stale-generation protection, 20 s maximum request timeout and 128-token output cap.
+- Added named OpenRouter/OpenAI-compatible provider profiles backed by OS Keychain credentials plus independent optional selectors for main chat and Cactus fallback.
+- Split settings into `Review & search` and `AI & Cactus`, added Git/search-preview controls, Cactus enable/hint/fallback toggles, provider list/add/remove UI and main/Cactus provider selectors.
+
 ## 0.3.80 — 2026-08-10
 
 - Исправлены все warning/Clippy-проблемы, показанные target-Mac `it79check.md`: `nexus-local-intent`, `nexus-session`, `nexus-workspace-search`; смежные semantic tests сделаны устойчивыми к тому, на каком именно эшелоне precision-first pipeline происходит abstention.

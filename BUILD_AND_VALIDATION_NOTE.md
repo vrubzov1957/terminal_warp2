@@ -792,3 +792,62 @@ just intent-ml-eval
 ```
 
 Если external candidate не проходит quality gates, это штатный rejected experiment: release `.bin` должны остаться прежними. Для CI используется `just intent-ml-train-external-strict`.
+
+## Iteration 81 — Cactus online fallback and input/tab/settings polish
+
+Iteration 81 is based on `archive_v80.zip`. It adds an explicit-only, local-first online Cactus fallback, named AI provider profiles, independent main-chat/Cactus selectors, settings separation, composer placeholder/wheel/alignment fixes and tab-vs-window drag ownership. The wheel repair follows an audit of pinned `gpui-component 0.5.1`: CodeEditor includes a bottom scroll margin, so Nexus uses a bounds-scoped GPUI capture listener to stop fitted-editor wheel events before Input can change its internal offset. The terminal-side complex-emoji width implementation is intentionally unchanged because iteration 70 already measures composed graphemes in terminal cells and carries exact multi-emoji regressions.
+
+Dependency-free gates for this iteration:
+
+```bash
+python3 scripts/static-validate.py
+python3 scripts/validate-iteration-81.py
+python3 -m compileall -q scripts tools/intent-training
+bash -n scripts/setup-cactus-needle.sh
+bash -n scripts/prepare-cactus-needle.sh
+bash -n scripts/run-dev.sh
+bash -n scripts/dev-macos.sh
+bash -n scripts/package-macos.sh
+```
+
+Mandatory native target gates:
+
+```bash
+cargo fmt --all -- --check
+cargo check --workspace --all-targets --all-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
+zsh -n assets/shell-integration/nexus-zsh-integration.zsh
+just run
+```
+
+Manual macOS acceptance must include: wheel over an empty/one-line composer; simultaneous empty-buffer Next Command vs placeholder; visual prompt/text centering; dragging a tab across siblings vs dragging blank titlebar space; explicit local Cactus success; explicit local abstention with online fallback success/failure/timeout; `Tab` insertion without execution; provider add/remove/select; search preview off/on; and the existing composed-emoji fixtures in a real PTY application.
+## Iteration 82 target-log repair and diagnosable Cactus fallback
+
+Iteration 82 uses the exact iteration-81 result package plus the user's `it81run.md` as target-Mac evidence. It repairs the test-scope compile failures and Clippy warnings shown there, makes local-Cactus rejection and the complete optional provider transport observable, replaces AI Keychain storage with a deliberately weaker but prompt-free encrypted local store, and repairs the tab selection/reorder gesture ownership introduced by the transparent macOS titlebar. Architectural details are in `docs/ITERATION_82_CACTUS_TRACE_PROVIDER_ROUTING_TABS_CREDENTIALS_2026-08-10.md` and ADR 0025.
+
+The diagnostic launch command for the next target-Mac Cactus test is:
+
+```bash
+just run-ai-trace
+```
+
+Normal INFO logs show safe routing/transport metadata. The trace mode additionally logs the exact Cactus online system instruction, structured request and returned structured text under `nexus::ai_payload=debug`; credentials are never logged.
+
+The packaging environment still has no Rust toolchain/`just`/`zsh` or macOS GPUI runtime, so native fmt/check/Clippy/test and live AppKit interaction remain release gates rather than inferred successes.
+
+## Iteration 83 target-Mac compile preflight
+
+The iteration-82 target log stops in `nexus-ai` because its new `tracing::` diagnostics were shipped without a direct `tracing` manifest dependency. Iteration 83 repairs the crate manifest and local lock entry and adds dependency-free guards for this class of archive defect. Re-run all native gates on macOS; the packaging environment cannot execute Cargo. The same target log also records transitive future-incompatibility warnings for `block 0.1.6` and `proc-macro-error2 2.0.1`; these require deliberate dependency-stack maintenance rather than an unverified source patch.
+
+## Iteration 84 — Cactus/OpenRouter target trace gate
+
+Target `it83run.md` reaches OpenRouter and receives 200 responses, but the previous normalizer produces no `TextDelta` and the tip parser sees `response_bytes=0`. The old 128-token cap is fully consumed in repeated requests and one request also misses the old 5 s response-header deadline. Iteration 84 disables reasoning for the OpenRouter one-command fallback, raises the bounded command-output allowance to 512–1024 tokens, requires supported structured-output parameters and logs response shape/token accounting/finish reasons before parsing.
+
+After native gates pass, reproduce with:
+
+```bash
+just run-ai-trace
+```
+
+For a single explicit `Ctrl+Y` request, preserve the correlated lines for local routing, online preparation, provider payload, HTTP headers/body, `AI provider non-stream response shape decoded`, assistant-content extraction, parser outcome and final Cactus state. API credentials must never appear in the log.

@@ -71,7 +71,7 @@ checks: dict[str, bool] = {
         )
     ),
     "open-ended technical questions still retain an abstention path": (
-        'request_for("why is docker slow"' in retrieve
+        '"why is docker slow"' in retrieve
         and (
             "learned intent router abstained before Cactus inference" in retrieve
             or "learned action router abstained before Cactus inference" in retrieve

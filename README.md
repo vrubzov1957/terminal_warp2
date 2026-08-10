@@ -25,7 +25,7 @@ The workspace contains:
 - ghost suggestions, conservative syntax decoration, safe path validation and Git context;
 - a read-only Git Review surface opened from the explicit `+−` changes chip, with staged/unstaged/all-local modes, untracked files, rename/binary handling, bounded parsing, word-level change emphasis and fixed-row GPUI virtualization and native wheel/trackpad scrolling for large patches;
 - an optional fixed-width compact mascot in the top bar with TOML-authored breathing/emotion frames that projects terminal and AI activity without owning business state or shifting adjacent controls;
-- an opt-in native Rust AI Ask/Analyze foundation with OpenAI Responses, OpenAI-compatible and Anthropic adapters, streaming cancellation, OS Keychain credentials, bounded/redacted context, opt-in latest-block inclusion and no hidden shell or file writes;
+- an opt-in native Rust AI Ask/Analyze foundation with OpenAI Responses, OpenAI-compatible and Anthropic adapters, streaming cancellation, app-local encrypted AI credentials, bounded/redacted context, opt-in latest-block inclusion and no hidden shell or file writes;
 - an explicit Context Omnibox foundation with separate Shell and Workspace Search drafts, `Cmd+Shift+F` live content search, `Cmd+P` quick open, bounded `ripgrep`/`ignore` providers and no heuristic intent guessing;
 - actionable Workspace Search/Quick Open results that open files, source locations and directories through one platform-aware adapter, plus empty-Backspace return to the preserved Shell draft;
 - bounded durable open-tab topology: local and Project Workspace tabs restore drafts/history and automatically create a new process when active/selected; SSH placeholders remain policy-gated and no old process is represented as live;

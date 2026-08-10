@@ -170,11 +170,19 @@ fn init_tracing() {
             "nexus_app=info,nexus_session=info,nexus_terminal=info,nexus_ssh=info,nexus_ui=info,nexus::cactus=info,nexus::intent_tip=info",
         )
     });
-    let _ = tracing_subscriber::fmt()
+    let formatter = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(true)
-        .compact()
-        .try_init();
+        .compact();
+    if matches!(std::env::var("NEXUS_AI_TRACE").as_deref(), Ok("1")) {
+        let _ = formatter
+            .with_file(true)
+            .with_line_number(true)
+            .with_thread_names(true)
+            .try_init();
+    } else {
+        let _ = formatter.try_init();
+    }
 }
 
 #[cfg(test)]

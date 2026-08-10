@@ -12,5 +12,13 @@ if ! "$ROOT/scripts/prepare-cactus-needle.sh"; then
 fi
 
 export NEXUS_INITIAL_CWD="${NEXUS_INITIAL_CWD:-$ROOT}"
-export RUST_LOG="${RUST_LOG:-nexus=info}"
+if [[ "${NEXUS_AI_TRACE:-0}" == "1" && -z "${RUST_LOG:-}" ]]; then
+  # Diagnostic mode for Cactus online fallback. This includes the user request, platform, shell,
+  # cwd, generated instruction and bounded raw structured model response, but never
+  # Authorization/API keys. The Rust logger also adds source file/line and thread names.
+  export RUST_LOG="nexus=info,nexus::intent_tip=debug,nexus::ai_provider=debug,nexus::ai_payload=debug"
+  echo "[nexus-ai] verbose Cactus/LLM pipeline trace enabled; API credentials remain redacted" >&2
+else
+  export RUST_LOG="${RUST_LOG:-nexus=info}"
+fi
 exec cargo run -p nexus-app

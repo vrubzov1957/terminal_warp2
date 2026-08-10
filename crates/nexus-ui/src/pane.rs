@@ -6,9 +6,9 @@ use crate::{
 };
 use alacritty_terminal::term::TermMode;
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Edges, Entity, EntityInputHandler, ExternalPaths,
-    FocusHandle, FontId, FontWeight, GlyphId, Hsla, IntoElement, KeyDownEvent, Keystroke,
-    ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
+    AnyElement, App, ClipboardItem, Context, DispatchPhase, Edges, Entity, EntityInputHandler,
+    ExternalPaths, FocusHandle, FontId, FontWeight, GlyphId, Hsla, IntoElement, KeyDownEvent,
+    Keystroke, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, Pixels, Point, Render, ScrollHandle, ScrollWheelEvent, SharedString,
     Subscription, Task, TextRun, Timer, UniformListScrollHandle, Window, bounds, canvas, deferred,
     div, fill, font, list, point, prelude::*, px, size, uniform_list,
@@ -26,7 +26,10 @@ use gpui_component::{
 use gpui_terminal::{
     TerminalConfig as GpuiTerminalConfig, TerminalView, input::keystroke_to_bytes,
 };
-use nexus_ai::{AiContextSnapshot, sanitize_context_fragment};
+use nexus_ai::{
+    AiContextSnapshot, AiEvent, AiTurnControl, AiTurnRequest, parse_command_suggestion_json_result,
+    sanitize_context_fragment,
+};
 use nexus_context::ActiveContextSnapshot;
 use nexus_domain::{
     AppConfig, BlockId, BlockRecord, BlockStatus, ByteRange, ClipboardRequest, CommandSource,
@@ -129,6 +132,22 @@ const INTERNAL_COMMANDS: [InternalCommandSummary; 1] = [InternalCommandSummary {
     description: "Run, inspect, or manage a trusted-local skill or mini-app",
     insertion: "/skill ",
 }];
+
+#[derive(Clone, Debug, Default)]
+enum OnlineCactusState {
+    #[default]
+    Idle,
+    InFlight {
+        generation: u64,
+    },
+    Ready {
+        generation: u64,
+        command: String,
+    },
+    Failed {
+        generation: u64,
+    },
+}
 
 #[derive(Clone, Debug)]
 pub struct RestoredSessionContext {
@@ -2977,6 +2996,9 @@ pub struct PaneView {
     intent_tip_dismissed_until_edit: bool,
     intent_tip_cancellation: Option<CancellationToken>,
     intent_tip_task: Option<Task<()>>,
+    online_cactus_state: OnlineCactusState,
+    online_cactus_control: Option<AiTurnControl>,
+    online_cactus_task: Option<Task<()>>,
     session_bootstrap_phase: SessionBootstrapPhase,
     session_bootstrap_started_at: Instant,
     session_runtime_attached_at: Option<Instant>,
@@ -3218,7 +3240,6 @@ impl PaneView {
                 .multi_line(true)
                 .rows(COMPOSER_MAX_ROWS)
                 .soft_wrap(true)
-                .placeholder("Run command")
         });
         let foreground_input_focus = cx.focus_handle();
         let overlay_query = cx.new(|cx| InputState::new(window, cx).placeholder("Filter results"));
@@ -3361,6 +3382,9 @@ impl PaneView {
             intent_tip_dismissed_until_edit: false,
             intent_tip_cancellation: None,
             intent_tip_task: None,
+            online_cactus_state: OnlineCactusState::Idle,
+            online_cactus_control: None,
+            online_cactus_task: None,
             session_bootstrap_phase: if spawn_session {
                 SessionBootstrapPhase::Spawning
             } else {
@@ -3710,7 +3734,6 @@ impl PaneView {
                     .searchable(false)
                     .rows(COMPOSER_MAX_ROWS)
                     .soft_wrap(true)
-                    .placeholder("Run command")
             })
         };
         Self::subscribe_composer(&enhanced, window, cx);
@@ -5175,15 +5198,50 @@ impl PaneView {
             cancellation.cancel();
         }
         drop(self.intent_tip_task.take());
+        if let Some(control) = self.online_cactus_control.take() {
+            control.cancel();
+        }
+        drop(self.online_cactus_task.take());
+        self.online_cactus_state = OnlineCactusState::Idle;
         if !matches!(self.intent_tip_state, IntentTipState::Idle) {
             tracing::debug!(
                 target: "nexus::intent_tip",
                 ?reason,
                 generation = self.controller.editor_generation,
-                "local command tip invalidated"
+                "Cactus command tip invalidated"
             );
         }
         self.intent_tip_state = IntentTipState::Suppressed(reason);
+    }
+
+    fn current_online_cactus_command(&self) -> Option<&str> {
+        match &self.online_cactus_state {
+            OnlineCactusState::Ready {
+                generation,
+                command,
+            } if *generation == self.controller.editor_generation
+                && self.composer_focused
+                && self.overlay.is_none()
+                && self.resolved_suggestion().is_none() =>
+            {
+                Some(command.as_str())
+            }
+            _ => None,
+        }
+    }
+
+    fn online_cactus_visible(&self) -> bool {
+        match &self.online_cactus_state {
+            OnlineCactusState::InFlight { generation }
+            | OnlineCactusState::Failed { generation }
+            | OnlineCactusState::Ready { generation, .. } => {
+                *generation == self.controller.editor_generation
+                    && self.composer_focused
+                    && self.overlay.is_none()
+                    && self.resolved_suggestion().is_none()
+            }
+            OnlineCactusState::Idle => false,
+        }
     }
 
     fn current_intent_tip(&self) -> Option<&nexus_local_intent::CommandTip> {
@@ -5397,6 +5455,10 @@ impl PaneView {
         );
         let generation = request.generation;
         let expected_text = Arc::clone(&request.text);
+        let fallback_platform = request.platform.as_str().to_owned();
+        let fallback_shell = request.shell.as_str().to_owned();
+        let fallback_cwd = request.cwd.display().to_string();
+        let fallback_allowed_for_invocation = invocation.is_explicit();
         let task = cx.spawn_in(window, async move |this, cx| {
             let debounce_ms = if invocation.is_explicit() { 0 } else { config.debounce_ms };
             Timer::after(Duration::from_millis(debounce_ms)).await;
@@ -5432,11 +5494,22 @@ impl PaneView {
                 Ok(receiver) => receiver,
                 Err(error) => {
                     tracing::warn!(target: "nexus::intent_tip", %error, "local command-tip worker rejected request");
-                    let _ = this.update_in(cx, |this, _, cx| {
+                    let _ = this.update_in(cx, |this, window, cx| {
                         if this.controller.editor_generation == generation {
                             this.intent_tip_state = IntentTipState::Suppressed(
                                 IntentTipSuppressReason::ModelUnavailable,
                             );
+                            if fallback_allowed_for_invocation {
+                                this.schedule_online_cactus_fallback(
+                                    generation,
+                                    Arc::clone(&expected_text),
+                                    fallback_platform.clone(),
+                                    fallback_shell.clone(),
+                                    fallback_cwd.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }
                             cx.notify();
                         }
                     });
@@ -5444,12 +5517,37 @@ impl PaneView {
                 }
             };
             let Ok(result) = receiver.recv_async().await else {
+                if cancellation.is_cancelled() {
+                    return;
+                }
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if this.controller.editor_generation == generation
+                        && this.controller.editor_snapshot.text.as_ref() == expected_text.as_ref()
+                        && !this.intent_tip_dismissed_until_edit
+                    {
+                        this.intent_tip_state = IntentTipState::Suppressed(
+                            IntentTipSuppressReason::ModelUnavailable,
+                        );
+                        if fallback_allowed_for_invocation {
+                            this.schedule_online_cactus_fallback(
+                                generation,
+                                Arc::clone(&expected_text),
+                                fallback_platform.clone(),
+                                fallback_shell.clone(),
+                                fallback_cwd.clone(),
+                                window,
+                                cx,
+                            );
+                        }
+                        cx.notify();
+                    }
+                });
                 return;
             };
             if cancellation.is_cancelled() {
                 return;
             }
-            let _ = this.update_in(cx, |this, _, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 if cancellation.is_cancelled()
                     || this.controller.editor_generation != generation
                     || this.controller.editor_snapshot.text.as_ref() != expected_text.as_ref()
@@ -5462,6 +5560,29 @@ impl PaneView {
                     );
                     return;
                 }
+                let should_fallback = fallback_allowed_for_invocation
+                    && !matches!(&result, IntentTipResult::Suggestion(_));
+                if fallback_allowed_for_invocation {
+                    match &result {
+                        IntentTipResult::Suggestion(tip) => tracing::info!(
+                            target: "nexus::intent_tip",
+                            generation,
+                            command_bytes = tip.command.len(),
+                            "explicit local Cactus request produced a validated command"
+                        ),
+                        IntentTipResult::NoMatch(reason) => tracing::info!(
+                            target: "nexus::intent_tip",
+                            generation,
+                            reason = ?reason,
+                            "explicit local Cactus request produced no usable command"
+                        ),
+                        IntentTipResult::Unavailable => tracing::info!(
+                            target: "nexus::intent_tip",
+                            generation,
+                            "explicit local Cactus request was unavailable"
+                        ),
+                    }
+                }
                 this.intent_tip_state = match result {
                     IntentTipResult::Suggestion(tip) => IntentTipState::Ready(tip),
                     IntentTipResult::NoMatch(reason) => IntentTipState::Suppressed(reason),
@@ -5469,24 +5590,306 @@ impl PaneView {
                         IntentTipSuppressReason::ModelUnavailable,
                     ),
                 };
+                if should_fallback {
+                    this.schedule_online_cactus_fallback(
+                        generation,
+                        Arc::clone(&expected_text),
+                        fallback_platform.clone(),
+                        fallback_shell.clone(),
+                        fallback_cwd.clone(),
+                        window,
+                        cx,
+                    );
+                }
                 cx.notify();
             });
         });
         self.intent_tip_task = Some(task);
     }
 
-    fn accept_intent_tip(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(tip) = self.current_intent_tip().cloned() else {
-            return false;
+    fn schedule_online_cactus_fallback(
+        &mut self,
+        generation: u64,
+        expected_text: Arc<str>,
+        platform: String,
+        shell: String,
+        cwd: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tip_config = &self.config.ergonomics.autosuggestions.intent_tip;
+        if !tip_config.online_fallback_enabled {
+            tracing::info!(
+                target: "nexus::intent_tip",
+                generation,
+                "explicit local Cactus no-match will not use online fallback because it is disabled"
+            );
+            return;
+        }
+        let Some(mut runtime) = self.config.ai.selected_cactus_fallback_runtime() else {
+            tracing::warn!(
+                target: "nexus::intent_tip",
+                generation,
+                "Cactus online fallback is enabled but no complete fallback provider is selected"
+            );
+            self.online_cactus_state = OnlineCactusState::Failed { generation };
+            cx.notify();
+            return;
         };
-        let command = tip.command.to_string();
+        let provider_profile = runtime.profile_id.clone();
+        let provider_model = runtime.model.clone();
+        let provider_endpoint = runtime.endpoint.clone();
+        runtime.enabled = true;
+        if let Some(control) = self.online_cactus_control.take() {
+            control.cancel();
+        }
+        drop(self.online_cactus_task.take());
+        let request = AiTurnRequest::command_suggestion(
+            runtime,
+            expected_text.as_ref(),
+            &platform,
+            &shell,
+            &cwd,
+        );
+        let turn_id = request.turn_id;
+        let output_format = request.output_format;
         tracing::info!(
             target: "nexus::intent_tip",
-            action = %tip.action_id,
-            confidence = tip.confidence,
-            inference_ms = tip.inference_ms,
+            generation,
+            %turn_id,
+            provider_profile = %provider_profile,
+            model = %provider_model,
+            endpoint = %provider_endpoint,
+            platform = %platform,
+            shell = %shell,
+            cwd = %cwd,
+            request_bytes = expected_text.len(),
+            output_format = ?output_format,
+            max_output_tokens = request.config.max_output_tokens,
+            instruction_version = "cactus-online-v3",
+            response_contract = "single-line-command-json",
+            "prepared Cactus online fallback request"
+        );
+        tracing::debug!(
+            target: "nexus::ai_payload",
+            generation,
+            %turn_id,
+            user_request = %expected_text,
+            platform = %platform,
+            shell = %shell,
+            cwd = %cwd,
+            "Cactus online fallback input before structured provider request"
+        );
+        let handle = match self.services.ai.start_turn(request) {
+            Ok(handle) => handle,
+            Err(error) => {
+                tracing::warn!(
+                    target: "nexus::intent_tip",
+                    %error,
+                    "Cactus online fallback could not start"
+                );
+                self.online_cactus_state = OnlineCactusState::Failed { generation };
+                cx.notify();
+                return;
+            }
+        };
+        self.online_cactus_state = OnlineCactusState::InFlight { generation };
+        self.online_cactus_control = Some(handle.control.clone());
+        tracing::info!(
+            target: "nexus::intent_tip",
+            generation,
+            %turn_id,
+            provider_profile = %provider_profile,
+            platform = %platform,
+            shell = %shell,
+            "local Cactus had no confident answer; explicit request dispatched to configured online fallback"
+        );
+        cx.notify();
+        let events = handle.events;
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let mut response = String::new();
+            let mut terminal_event = false;
+            while let Ok(event) = events.recv_async().await {
+                match event {
+                    AiEvent::TextDelta { delta, .. } => {
+                        if response.len().saturating_add(delta.len()) <= 8 * 1024 {
+                            response.push_str(&delta);
+                            tracing::debug!(
+                                target: "nexus::intent_tip",
+                                generation,
+                                %turn_id,
+                                delta_bytes = delta.len(),
+                                accumulated_response_bytes = response.len(),
+                                "Cactus online fallback received assistant content chunk"
+                            );
+                        } else {
+                            tracing::warn!(
+                                target: "nexus::intent_tip",
+                                generation,
+                                %turn_id,
+                                delta_bytes = delta.len(),
+                                accumulated_response_bytes = response.len(),
+                                response_limit_bytes = 8 * 1024,
+                                "Cactus online fallback assistant content exceeded the bounded response buffer"
+                            );
+                        }
+                    }
+                    AiEvent::Completed { .. } => {
+                        terminal_event = true;
+                        let parsed = parse_command_suggestion_json_result(&response);
+                        let command = parsed.as_ref().ok().cloned();
+                        tracing::info!(
+                            target: "nexus::intent_tip",
+                            generation,
+                            %turn_id,
+                            response_bytes = response.len(),
+                            parsed_command = command.is_some(),
+                            "Cactus online fallback provider completed"
+                        );
+                        tracing::debug!(
+                            target: "nexus::ai_payload",
+                            generation,
+                            %turn_id,
+                            response = %response,
+                            "Cactus online fallback raw structured response"
+                        );
+                        if let Err(error) = &parsed {
+                            tracing::warn!(
+                                target: "nexus::intent_tip",
+                                generation,
+                                %turn_id,
+                                response_bytes = response.len(),
+                                parse_error = %error,
+                                "Cactus online fallback response did not match the one-command JSON contract"
+                            );
+                        }
+                        let _ = this.update_in(cx, |this, _, cx| {
+                            if this.controller.editor_generation != generation
+                                || this.controller.editor_snapshot.text.as_ref()
+                                    != expected_text.as_ref()
+                                || this.intent_tip_dismissed_until_edit
+                            {
+                                return;
+                            }
+                            this.online_cactus_control = None;
+                            this.online_cactus_state = command.map_or(
+                                OnlineCactusState::Failed { generation },
+                                |command| OnlineCactusState::Ready { generation, command },
+                            );
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    AiEvent::Failed { message, .. } => {
+                        terminal_event = true;
+                        tracing::warn!(
+                            target: "nexus::intent_tip",
+                            %message,
+                            "Cactus online fallback failed"
+                        );
+                        let _ = this.update_in(cx, |this, _, cx| {
+                            if this.controller.editor_generation == generation
+                                && this.controller.editor_snapshot.text.as_ref()
+                                    == expected_text.as_ref()
+                            {
+                                this.online_cactus_control = None;
+                                this.online_cactus_state = OnlineCactusState::Failed { generation };
+                                cx.notify();
+                            }
+                        });
+                        break;
+                    }
+                    AiEvent::Canceled { .. } => {
+                        terminal_event = true;
+                        tracing::info!(
+                            target: "nexus::intent_tip",
+                            generation,
+                            %turn_id,
+                            "Cactus online fallback was canceled"
+                        );
+                        let _ = this.update_in(cx, |this, _, cx| {
+                            if matches!(
+                                &this.online_cactus_state,
+                                OnlineCactusState::InFlight {
+                                    generation: active_generation
+                                } if *active_generation == generation
+                            ) {
+                                this.online_cactus_control = None;
+                                this.online_cactus_state = OnlineCactusState::Idle;
+                                cx.notify();
+                            }
+                        });
+                        break;
+                    }
+                    AiEvent::Started { .. } => tracing::info!(
+                        target: "nexus::intent_tip",
+                        generation,
+                        %turn_id,
+                        "Cactus online fallback worker started provider request"
+                    ),
+                    AiEvent::Usage {
+                        input_tokens,
+                        output_tokens,
+                        ..
+                    } => tracing::info!(
+                        target: "nexus::intent_tip",
+                        generation,
+                        %turn_id,
+                        ?input_tokens,
+                        ?output_tokens,
+                        "Cactus online fallback token usage"
+                    ),
+                }
+            }
+            if !terminal_event {
+                tracing::warn!(
+                    target: "nexus::intent_tip",
+                    generation,
+                    %turn_id,
+                    response_bytes = response.len(),
+                    "Cactus online fallback event channel closed without a terminal event"
+                );
+                let _ = this.update_in(cx, |this, _, cx| {
+                    if this.controller.editor_generation == generation
+                        && this.controller.editor_snapshot.text.as_ref() == expected_text.as_ref()
+                        && matches!(
+                            &this.online_cactus_state,
+                            OnlineCactusState::InFlight {
+                                generation: active_generation
+                            } if *active_generation == generation
+                        )
+                    {
+                        this.online_cactus_control = None;
+                        this.online_cactus_state = OnlineCactusState::Failed { generation };
+                        cx.notify();
+                    }
+                });
+            }
+        });
+        self.online_cactus_task = Some(task);
+    }
+
+    fn accept_intent_tip(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let (command, source) = if let Some(tip) = self.current_intent_tip().cloned() {
+            tracing::info!(
+                target: "nexus::intent_tip",
+                action = %tip.action_id,
+                confidence = tip.confidence,
+                inference_ms = tip.inference_ms,
+                command_bytes = tip.command.len(),
+                "local Cactus/Needle command tip accepted into composer draft; command is not submitted"
+            );
+            (tip.command.to_string(), "local")
+        } else if let Some(command) = self.current_online_cactus_command() {
+            (command.to_owned(), "online-fallback")
+        } else {
+            return false;
+        };
+        tracing::info!(
+            target: "nexus::intent_tip",
+            source,
             command_bytes = command.len(),
-            "local Cactus/Needle command tip accepted into composer draft; command is not submitted"
+            "Cactus command suggestion accepted into draft; command is not submitted"
         );
         self.invalidate_intent_tip(IntentTipSuppressReason::Stale);
         self.composer
@@ -7811,6 +8214,14 @@ impl PaneView {
         }
         review.selected_index = selected_index.min(review.entries.len().saturating_sub(1));
         review.preview_generation = review.preview_generation.saturating_add(1);
+        if !self.config.workspace_search.show_preview {
+            review.preview_loading = false;
+            review.preview = None;
+            review.preview_error = None;
+            review.content_scroll = ScrollHandle::new();
+            cx.notify();
+            return;
+        }
         review.preview_loading = true;
         review.preview = None;
         review.preview_error = None;
@@ -8327,6 +8738,12 @@ impl PaneView {
         cx: &mut Context<Self>,
     ) {
         self.update_editor_snapshot(window, cx);
+        // An explicit Cactus request is stronger user intent than a passive history/next-command
+        // ghost. Hide the passive suggestion for this editor generation so the request progress
+        // and result are never visually masked by an existing inline ghost. Editing the draft
+        // advances the generation and naturally makes passive suggestions eligible again.
+        self.fallback_suggestion_hidden_generation = Some(self.controller.editor_generation);
+        self.controller.hide_suggestion();
         self.schedule_intent_tip(IntentTipInvocation::Explicit, window, cx);
         cx.notify();
     }
@@ -8357,6 +8774,7 @@ impl PaneView {
             return;
         }
         if self.current_intent_tip().is_some()
+            || self.online_cactus_visible()
             || matches!(
                 self.intent_tip_state,
                 IntentTipState::Debouncing { .. } | IntentTipState::InFlight { .. }
@@ -12473,6 +12891,23 @@ impl PaneView {
         } else {
             None
         };
+        let online_cactus_tip =
+            if interactive && inline_ghost.is_none() && self.online_cactus_visible() {
+                match &self.online_cactus_state {
+                    OnlineCactusState::InFlight { .. } => Some(("Cactusing...".to_owned(), false)),
+                    OnlineCactusState::Ready { command, .. } => Some((command.clone(), true)),
+                    OnlineCactusState::Failed { .. } => {
+                        Some(("Cactus couldn't find a command.".to_owned(), false))
+                    }
+                    OnlineCactusState::Idle => None,
+                }
+            } else {
+                None
+            };
+        let cactus_tip = command_tip
+            .as_ref()
+            .map(|tip| (tip.command.to_string(), true))
+            .or(online_cactus_tip);
         let workspace_search_active = self
             .overlay
             .as_ref()
@@ -12485,6 +12920,18 @@ impl PaneView {
                 WorkspaceSearchMode::Path => "Quick Open",
                 WorkspaceSearchMode::Content | WorkspaceSearchMode::Combined => "Search",
             });
+        let show_run_command_placeholder = interactive
+            && editor_text.is_empty()
+            && inline_ghost.is_none()
+            && cactus_tip.is_none()
+            && !workspace_search_active;
+        let show_cactus_shortcut_hint = self.config.ergonomics.autosuggestions.intent_tip.enabled
+            && self
+                .config
+                .ergonomics
+                .autosuggestions
+                .intent_tip
+                .show_shortcut_hint;
         let overlay_at_exit_boundary = self.overlay_exit_boundary(cx);
         let prompt_context = if !interactive {
             "NexusBusyPrompt"
@@ -12538,10 +12985,17 @@ impl PaneView {
         } else if workspace_search_active {
             "Live workspace search · Enter opens · Esc or empty Backspace returns to Shell"
                 .to_owned()
-        } else if command_tip.is_some() {
-            "Tab use local command tip · Esc dismiss · ⌃Y ask Cactus · → accept history hint · ⌃R history".to_owned()
-        } else {
+        } else if cactus_tip.is_some() {
+            if show_cactus_shortcut_hint {
+                "Tab use Cactus command tip · Esc dismiss · ⌃Y ask Cactus · → accept history hint · ⌃R history".to_owned()
+            } else {
+                "Tab use Cactus command tip · Esc dismiss · → accept history hint · ⌃R history"
+                    .to_owned()
+            }
+        } else if show_cactus_shortcut_hint {
             "Tab complete · → accept hint · ⌃Y ask Cactus · ⌃R history · ⌃T path".to_owned()
+        } else {
+            "Tab complete · → accept hint · ⌃R history · ⌃T path".to_owned()
         };
 
         let composer_height = if warp_running {
@@ -12722,6 +13176,32 @@ impl PaneView {
                     .flex()
                     .relative()
                     .h(px(metrics.editor_height))
+                    .child(
+                        // gpui-component's CodeEditor deliberately adds a bottom scroll margin,
+                        // which makes even an empty/one-line editor internally scrollable. A
+                        // bubble-phase parent handler cannot reliably undo that because Input can
+                        // consume the wheel first. Register a bounds-scoped capture listener before
+                        // the Input paints instead: fitted composers stay pinned, while drafts that
+                        // exceed the visible row budget keep native editor scrolling.
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, _, window, _cx| {
+                                if editor_line_count <= COMPOSER_MAX_ROWS {
+                                    window.on_mouse_event(
+                                        move |event: &ScrollWheelEvent, phase, _, cx| {
+                                            if phase == DispatchPhase::Capture
+                                                && bounds.contains(&event.position)
+                                            {
+                                                cx.stop_propagation();
+                                            }
+                                        },
+                                    );
+                                }
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
                     .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, cx| {
                         if event.button == MouseButton::Left {
                             let changed = !this.composer_focused
@@ -12745,12 +13225,13 @@ impl PaneView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .min_h(px(metrics.editor_height - 2.0))
-                            .h_auto()
+                            .h(px(metrics.editor_height - 2.0))
                             .w(px(COMPOSER_PROMPT_COLUMN_WIDTH))
                             .flex_shrink_0()
                             .text_color(Palette::accent())
                             .font_family(font_family.clone())
+                            .text_size(px(self.config.terminal.font_size))
+                            .line_height(input_line_height)
                             .child(if workspace_search_active {
                                 "⌕"
                             } else {
@@ -12787,6 +13268,22 @@ impl PaneView {
                             .text_size(px(self.config.terminal.font_size))
                             .line_height(input_line_height)
                             .text_color(input_color)
+                            .when(show_run_command_placeholder, |this| {
+                                this.child(
+                                    div()
+                                        .absolute()
+                                        .left_0()
+                                        .top_0()
+                                        .bottom_0()
+                                        .flex()
+                                        .items_center()
+                                        .font_family(font_family.clone())
+                                        .text_size(px(self.config.terminal.font_size))
+                                        .line_height(input_line_height)
+                                        .text_color(Palette::faint())
+                                        .child("Run command"),
+                                )
+                            })
                             .when_some(inline_ghost.clone(), |this, suffix| {
                                 this.child(
                                     div()
@@ -12927,7 +13424,7 @@ impl PaneView {
                     .flex_shrink_0()
                     .w_full()
                     .h(px(metrics.editor_height))
-                    .when_some(command_tip.clone(), |this, tip| {
+                    .when_some(cactus_tip.clone(), |this, (tip_text, accept_with_tab)| {
                         this.child(
                             div()
                                 .absolute()
@@ -12957,18 +13454,20 @@ impl PaneView {
                                         .overflow_hidden()
                                         .whitespace_nowrap()
                                         .text_ellipsis()
-                                        .child(tip.command.to_string()),
+                                        .child(tip_text),
                                 )
-                                .child(
-                                    div()
-                                        .ml_2()
-                                        .flex_shrink_0()
-                                        .px_1()
-                                        .rounded_sm()
-                                        .bg(Palette::accent_soft())
-                                        .text_color(Palette::accent())
-                                        .child("TAB"),
-                                ),
+                                .when(accept_with_tab, |this| {
+                                    this.child(
+                                        div()
+                                            .ml_2()
+                                            .flex_shrink_0()
+                                            .px_1()
+                                            .rounded_sm()
+                                            .bg(Palette::accent_soft())
+                                            .text_color(Palette::accent())
+                                            .child("TAB"),
+                                    )
+                                }),
                         )
                     })
                     .child(editor_surface),
@@ -14142,7 +14641,18 @@ impl PaneView {
             .map(|entry| entry.relative_path.display().to_string())
             .unwrap_or_else(|| "Search result".to_owned());
 
-        let preview_body: AnyElement = if preview_loading {
+        let preview_body: AnyElement = if !self.config.workspace_search.show_preview {
+            div()
+                .flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .p_8()
+                .text_size(px(11.0))
+                .text_color(Palette::muted())
+                .child("File preview is disabled in Review & search settings")
+                .into_any_element()
+        } else if preview_loading {
             div()
                 .flex()
                 .flex_1()

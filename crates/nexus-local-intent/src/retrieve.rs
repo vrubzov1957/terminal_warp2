@@ -77,9 +77,10 @@ pub fn retrieve_candidates<'a>(
         && TipGate::global().explicit_hard_rejects(&gate)
         && !has_strong_entity
     {
-        tracing::debug!(
+        tracing::info!(
             target: "nexus::intent_tip",
             generation = request.generation,
+            abstain_reason = "tip_gate_hard_reject",
             gate_probability = gate_top.map_or(0.0, |score| score.probability),
             gate_margin,
             "explicit command-tip request classified as high-confidence no-tip chatter"
@@ -157,9 +158,10 @@ pub fn retrieve_candidates<'a>(
         // Explicit invocation is intentionally broader, but completely ungrounded conversational
         // text still should not become a random command. Technical product tokens or typed
         // entities provide a bounded rescue path without language-specific runtime rules.
-        tracing::debug!(
+        tracing::info!(
             target: "nexus::intent_tip",
             generation = request.generation,
+            abstain_reason = "no_technical_semantic_signal",
             action = top_action.map_or("none", |score| score.action_id.as_str()),
             probability = top_action.map_or(0.0, |score| score.probability),
             "explicit command-tip request has no technical semantic signal; abstaining"
@@ -182,9 +184,10 @@ pub fn retrieve_candidates<'a>(
         && let Some(recipe) = recipes.iter().find(|recipe| recipe.id == likely.action_id)
         && !anchors_compatible(recipe, &parsed)
     {
-        tracing::debug!(
+        tracing::info!(
             target: "nexus::intent_tip",
             generation = request.generation,
+            abstain_reason = "required_entity_missing",
             action = %recipe.id,
             probability = likely.probability,
             "explicit command-tip intent is recognizable but missing a required technical entity; abstaining"
@@ -215,9 +218,10 @@ pub fn retrieve_candidates<'a>(
         && let Some(recipe) = recipes.iter().find(|recipe| recipe.id == score.action_id)
         && (!anchors_compatible(recipe, &parsed) || !runtime_possible(recipe, request))
     {
-        tracing::debug!(
+        tracing::info!(
             target: "nexus::intent_tip",
             generation = request.generation,
+            abstain_reason = "entity_or_runtime_precondition",
             action = %recipe.id,
             probability = score.probability,
             anchor_compatible = anchors_compatible(recipe, &parsed),
