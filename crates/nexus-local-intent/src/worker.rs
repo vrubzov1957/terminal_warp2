@@ -257,7 +257,21 @@ fn process_request<B: IntentBackend>(
         }
     };
     if u64::from(inference.elapsed_ms) > request.slow_deadline_ms {
-        tracing::debug!(target: "nexus::intent_tip", elapsed_ms = inference.elapsed_ms, "discarding command tip because inference missed the UI display deadline");
+        tracing::info!(
+            target: "nexus::intent_tip",
+            generation = request.generation,
+            invocation = ?request.invocation,
+            elapsed_ms = inference.elapsed_ms,
+            deadline_ms = request.slow_deadline_ms,
+            function_calls = inference.response.function_calls.len(),
+            first_tool = inference
+                .response
+                .function_calls
+                .first()
+                .map_or("<none>", |call| call.name.as_str()),
+            needle_confidence = inference.response.confidence,
+            "discarding otherwise-completed local Cactus result because it missed the UI display deadline"
+        );
         return IntentTipResult::NoMatch(IntentTipSuppressReason::Slow);
     }
     if inference.response.function_calls.len() != 1 {

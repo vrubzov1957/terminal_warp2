@@ -32,9 +32,10 @@ pub struct ProjectWorkspaceService {
 impl ProjectWorkspaceService {
     #[must_use]
     pub fn open_default() -> Self {
-        let registry_path = ProjectDirs::from("dev", "nexus", "NexusTerminal")
-            .map(|dirs| dirs.data_local_dir().join("project-workspaces.sqlite3"))
-            .unwrap_or_else(|| std::env::temp_dir().join("nexus-project-workspaces.sqlite3"));
+        let registry_path = ProjectDirs::from("dev", "nexus", "NexusTerminal").map_or_else(
+            || std::env::temp_dir().join("nexus-project-workspaces.sqlite3"),
+            |dirs| dirs.data_local_dir().join("project-workspaces.sqlite3"),
+        );
         Self {
             registry: WorkspaceRegistry::new(registry_path),
         }
@@ -82,7 +83,7 @@ impl ProjectWorkspaceService {
         if file.workspace_id != Some(workspace_id) {
             anyhow::bail!("workspace config identity does not match the registry entry");
         }
-        file.name = name.to_owned();
+        name.clone_into(&mut file.name);
         atomic_write_toml(&summary.config_path, &file)?;
         self.open_folder(summary.root)
     }
@@ -150,13 +151,15 @@ impl ProjectWorkspaceService {
             .and_then(|value| value.to_str())
             .filter(|value| !value.trim().is_empty())
             .unwrap_or("Project Workspace");
-        let mut file = WorkspaceFile::default();
-        file.workspace_id = Some(ProjectWorkspaceId::new());
-        file.name = name
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .unwrap_or(default_name)
-            .to_owned();
+        let mut file = WorkspaceFile {
+            workspace_id: Some(ProjectWorkspaceId::new()),
+            name: name
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or(default_name)
+                .to_owned(),
+            ..WorkspaceFile::default()
+        };
         file.sessions.push(SessionTemplateConfig::default());
         atomic_write_toml(&config_path, &file)?;
         self.open_folder(root)

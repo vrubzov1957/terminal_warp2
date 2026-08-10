@@ -1,5 +1,5 @@
 //! File-backed Project Workspace definitions, trust, environment resolution and
-//! session planning. Workspace files are the source of truth; the SQLite registry
+//! session planning. Workspace files are the source of truth; the `SQLite` registry
 //! is a rebuildable convenience index and never stores executable configuration.
 
 mod environment;

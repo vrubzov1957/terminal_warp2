@@ -851,3 +851,39 @@ just run-ai-trace
 ```
 
 For a single explicit `Ctrl+Y` request, preserve the correlated lines for local routing, online preparation, provider payload, HTTP headers/body, `AI provider non-stream response shape decoded`, assistant-content extraction, parser outcome and final Cactus state. API credentials must never appear in the log.
+
+# Iteration 85 validation note
+
+The iteration-84 target log shows the app and structured OpenRouter fallback working. Iteration 85 is a source candidate that optimizes the proven path and replaces tab drag with GPUI 0.2.2 native DnD. The packaging host still has no Rust toolchain or macOS runtime, so the authoritative target sequence remains:
+
+```bash
+cargo fmt --all -- --check
+cargo check --workspace --all-targets --all-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
+just run-ai-trace
+```
+
+Dependency-free validators and archive integrity are run on the packaging host. `/workspace/projects/nexus-terminal/current` must not be replaced until the native sequence succeeds.
+
+# Iteration 86 validation note
+
+The iteration-85 target Mac reaches a concrete GPUI compile error before startup and reports a broad Clippy inventory. Iteration 86 repairs the supplied `E0282` and every Clippy diagnostic present in `it85compile.md` while keeping the workspace pedantic lint policy enabled. The packaging host still has no Rust toolchain or macOS runtime, so the authoritative target sequence is:
+
+```bash
+cargo fmt --all -- --check
+cargo check --workspace --all-targets --all-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
+just run-ai-trace
+```
+
+The supplied Clippy run aborted while dependency crates still had errors, so a fresh full run is required to expose any later crate that was not reached previously. `/workspace/projects/nexus-terminal/current` must not be replaced until the native sequence succeeds.
+
+## Iteration 87 — 2026-08-10
+
+Target-Mac `it86compile.md` exposed one compile blocker in `nexus-context` and a second small Clippy layer in `nexus-ergonomics`/`nexus-ssh`. Iteration 87 fixes the supplied inventory and adds a repository-wide same-class static audit. Native Rust/macOS gates remain unavailable on the packaging host; rerun the full target matrix before promotion.
+
+# Iteration 88 validation note
+
+The iteration-87 target log reports a single GPUI `on_drop` type-inference compile blocker and four `nexus-context` Clippy findings. Iteration 88 repairs that complete supplied inventory without weakening the lint policy. The packaging host has no Rust toolchain or macOS runtime, so the authoritative target sequence remains `fmt -> check(all targets/features) -> clippy -D warnings -> test(all features) -> just run-ai-trace`. `/workspace/projects/nexus-terminal/current` must not be replaced until that sequence succeeds.

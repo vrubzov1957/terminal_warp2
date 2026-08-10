@@ -215,7 +215,6 @@ impl RemotePath {
         &self.0
     }
 
-    #[must_use]
     pub fn join(&self, child: &str) -> Result<Self, String> {
         if child.is_empty() || child == "." || child == ".." || child.contains('/') {
             return Err("remote child name is not a single safe path component".to_owned());
@@ -486,7 +485,8 @@ impl PasswordReference {
 
 #[must_use]
 pub fn local_file_name(path: &Path) -> String {
-    path.file_name()
-        .map(|value| value.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "transfer".to_owned())
+    path.file_name().map_or_else(
+        || "transfer".to_owned(),
+        |value| value.to_string_lossy().into_owned(),
+    )
 }

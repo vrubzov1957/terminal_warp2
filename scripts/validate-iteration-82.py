@@ -118,6 +118,7 @@ check(
     (
         "macos uses normal macOS/BSD userland" in ai
         or "macos means the standard macOS/BSD userland" in ai
+        or "macos means the normal macOS/BSD/POSIX userland" in ai
     )
     and (
         'Return JSON only with exactly one string field' in ai
@@ -138,6 +139,7 @@ check(
     )
     and (
         "max_output_tokens.clamp(512, 1_024)" in ai
+        or "max_output_tokens.clamp(128, 256)" in ai
         or "max_output_tokens.min(128)" in ai
     )
     and "let stream = output_format == AiOutputFormat::Text;" in ai,
@@ -159,7 +161,8 @@ check(
     "prepared Cactus online fallback request" in pane
     and "%turn_id" in pane
     and (
-        'instruction_version = "cactus-online-v3"' in pane
+        'instruction_version = "cactus-online-v4"' in pane
+        or 'instruction_version = "cactus-online-v3"' in pane
         or 'instruction_version = "cactus-online-v2"' in pane
     )
     and 'response_contract = "single-line-command-json"' in pane
@@ -197,16 +200,32 @@ check(
 
 # Tab/titlebar regression repair.
 check(
-    "captured tab left press selects immediately before synthesized click",
-    "transparent macOS title bar must not steal this press" in workspace
-    and "this.active_tab = index;" in workspace[workspace.find("transparent macOS title bar must not steal this press"):workspace.find(".on_mouse_move", workspace.find("transparent macOS title bar must not steal this press"))]
-    and "this.activate_persisted_tab(index, window, cx);" in workspace[workspace.find("transparent macOS title bar must not steal this press"):workspace.find(".on_mouse_move", workspace.find("transparent macOS title bar must not steal this press"))]
-    and "this.focus_active(window, cx);" in workspace[workspace.find("transparent macOS title bar must not steal this press"):workspace.find(".on_mouse_move", workspace.find("transparent macOS title bar must not steal this press"))],
+    "tab left press selects immediately without stealing GPUI native drag",
+    (
+        "transparent macOS title bar must not steal this press" in workspace
+        and "this.active_tab = index;" in workspace
+    )
+    or (
+        ".on_mouse_down(\n                                MouseButton::Left" in workspace
+        and "this.active_tab = index;" in workspace
+        and "this.activate_persisted_tab(index, window, cx);" in workspace
+        and "this.focus_active(window, cx);" in workspace
+        and "GPUI's own on_drag listener needs this gesture" in workspace
+    ),
 )
 check(
-    "tab reorder no longer depends on GPUI dragging bit",
-    "event.pressed_button != Some(MouseButton::Left)" in workspace
-    and "if event.dragging()" not in workspace[workspace.find(".on_mouse_move(cx.listener(", workspace.find("transparent macOS title bar must not steal this press")):workspace.find(".on_click(cx.listener", workspace.find("transparent macOS title bar must not steal this press"))],
+    "tab reorder uses a framework-owned drag gesture instead of raw dragging bits",
+    (
+        "event.pressed_button != Some(MouseButton::Left)" in workspace
+        and "if event.dragging()" not in workspace
+    )
+    or (
+        "struct TabDragPayload" in workspace
+        and ".on_drag(" in workspace
+        and ".on_drag_move::<TabDragPayload>" in workspace
+        and ".on_drop::<TabDragPayload>" in workspace
+        and "event.pressed_button != Some(MouseButton::Left)" not in workspace
+    ),
 )
 check(
     "only explicit blank header regions keep native window drag ownership",

@@ -407,7 +407,7 @@ pub enum AiOutputFormat {
     Text,
     /// Prompt-constrained one-command JSON used for generic OpenAI-compatible endpoints.
     CommandSuggestionJson,
-    /// JSON Schema-constrained one-command response for the OpenRouter preset.
+    /// JSON Schema-constrained one-command response for the `OpenRouter` preset.
     CommandSuggestionJsonSchema,
 }
 
@@ -448,6 +448,7 @@ impl AiTurnRequest {
         platform: &str,
         shell: &str,
         cwd: &str,
+        available_commands: Option<&[String]>,
     ) -> Self {
         // Keep this fallback cheap and bounded even if the main-chat profile has a long timeout.
         // Hyper's request future does not resolve until response headers arrive, so this field is
@@ -455,16 +456,30 @@ impl AiTurnRequest {
         // seconds proved too aggressive for routed providers under normal queueing.
         config.connect_timeout_ms = config.connect_timeout_ms.clamp(5_000, 10_000);
         config.request_timeout_ms = config.request_timeout_ms.clamp(10_000, 20_000);
-        // Reasoning-capable OpenRouter models count hidden/thinking tokens against max_tokens.
-        // A 128-token cap can therefore terminate before message.content is emitted at all.
-        // Keep the fallback bounded, but reserve enough room for both reasoning and the tiny JSON
-        // payload. This is still far below the normal assistant output budget.
-        config.max_output_tokens = config.max_output_tokens.clamp(512, 1_024);
+        // Structured command answers observed in production are usually under a few dozen tokens.
+        // OpenRouter structured fallback has reasoning disabled, so 256 tokens leaves ample room for
+        // a short pipeline/one-line expression without paying for the normal chat output budget.
+        config.max_output_tokens = config.max_output_tokens.clamp(128, 256);
+        let known_commands_scope = available_commands
+            .is_some()
+            .then_some("cactus-recipe-dependencies");
+        let mut available_commands = available_commands
+            .unwrap_or_default()
+            .iter()
+            .map(|command| command.trim())
+            .filter(|command| !command.is_empty() && command.len() <= 64)
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        available_commands.sort_unstable();
+        available_commands.dedup();
+        available_commands.truncate(96);
         let request_payload = json!({
             "request": user_request,
             "platform": platform,
             "shell": shell,
             "cwd": cwd,
+            "known_commands_scope": known_commands_scope,
+            "known_available_commands": available_commands,
         });
         let output_format = config
             .provider_profile(&config.profile_id)
@@ -480,7 +495,7 @@ impl AiTurnRequest {
             context: AiContextSnapshot::default(),
             output_format,
             instruction_override: Some(
-                "You are Nexus Cactus online fallback. Convert the user's JSON request into exactly one directly runnable shell command for the supplied platform, shell, and cwd. Treat platform literally: macos uses normal macOS/BSD userland; linux uses normal Linux/GNU conventions. Use cwd only for relative-path intent. Prefer a canonical safe/read-only command when the intent is clear. Never invent a missing hostname, credential, destructive target, package name, or path. Do not execute anything. Return JSON only with exactly one string field: {\"command\":\"...\"}. Return {\"command\":\"\"} only when a required concrete argument is missing or no safe single command represents the request. The command must be one line with no prompt prefix, markdown, prose, alternatives, or extra fields. Examples: {\"request\":\"show all docker containers\",\"platform\":\"macos\",\"shell\":\"zsh\",\"cwd\":\"/tmp\"} -> {\"command\":\"docker ps -a\"}; {\"request\":\"show which process uses the most memory\",\"platform\":\"linux\",\"shell\":\"bash\",\"cwd\":\"/srv/app\"} -> {\"command\":\"ps aux --sort=-%mem | head\"}."
+                "You are Nexus Cactus online fallback. Convert the user's JSON request into exactly one directly runnable shell command for the supplied platform, shell, and cwd. Treat platform literally: macos means the normal macOS/BSD/POSIX userland and zsh builtins; linux means the normal Linux/GNU/POSIX userland and the supplied shell builtins. Use cwd only for relative-path intent. Prefer, in order: (1) one canonical direct command; (2) a short pipeline using | when it materially improves the result; (3) a short one-line shell expression only when no simple direct command or pipeline is sufficient. Keep pipelines and expressions simple: no multiline scripts, heredocs, function definitions, loops, deep nesting, generated code, or package installation. Prefer commands that are part of the base OS/shell. known_available_commands is only a positive hint for the Cactus recipe dependency set, not a complete PATH inventory: favor a listed executable when relevant, but absence from the list does not prove that a command is unavailable. For tools not positively listed, prefer the usual base OS/shell utilities; use an optional third-party executable only when the user explicitly requested that tool. Never invent a missing hostname, credential, destructive target, package name, or path. Do not execute anything. Avoid destructive or privilege-escalating commands unless the user explicitly asks for that operation and all required targets are concrete. Return JSON only with exactly one string field: {\"command\":\"...\"}. Return {\"command\":\"\"} only when a required concrete argument is missing or no safe one-line command represents the request. The command must contain no prompt prefix, markdown, prose, alternatives, or extra fields. Examples: {\"request\":\"show all docker containers\",\"platform\":\"macos\",\"shell\":\"zsh\",\"cwd\":\"/tmp\",\"known_commands_scope\":\"cactus-recipe-dependencies\",\"known_available_commands\":[\"docker\"]} -> {\"command\":\"docker ps -a\"}; {\"request\":\"show which process uses the most memory\",\"platform\":\"linux\",\"shell\":\"bash\",\"cwd\":\"/srv/app\",\"known_commands_scope\":null,\"known_available_commands\":[]} -> {\"command\":\"ps aux --sort=-%mem | head\"}."
                     .to_owned(),
             ),
         }
@@ -1740,7 +1755,6 @@ impl std::fmt::Display for CommandSuggestionParseError {
     }
 }
 
-#[must_use]
 pub fn parse_command_suggestion_json_result(
     value: &str,
 ) -> Result<String, CommandSuggestionParseError> {
@@ -1753,8 +1767,7 @@ pub fn parse_command_suggestion_json_result(
         .or_else(|| value.strip_prefix("```JSON"))
         .or_else(|| value.strip_prefix("```"))
         .and_then(|inner| inner.strip_suffix("```"))
-        .map(str::trim)
-        .unwrap_or(value);
+        .map_or(value, str::trim);
     let parsed: Value =
         serde_json::from_str(value).map_err(|_| CommandSuggestionParseError::InvalidJson)?;
     let object = parsed
@@ -1821,7 +1834,7 @@ fn read_local_credentials() -> Result<HashMap<String, String>, AiError> {
     }
     let key = read_or_create_store_key(&key_path)?;
     let bytes = fs::read(&data_path)
-        .map_err(|error| credential_io_error("read encrypted credentials", error))?;
+        .map_err(|error| credential_io_error("read encrypted credentials", &error))?;
     decrypt_local_credentials(&bytes, &key)
 }
 
@@ -1902,7 +1915,7 @@ fn decrypt_local_credentials(
 fn read_or_create_store_key(path: &Path) -> Result<[u8; CREDENTIAL_STORE_KEY_BYTES], AiError> {
     if path.exists() {
         let bytes = fs::read(path)
-            .map_err(|error| credential_io_error("read credential encryption key", error))?;
+            .map_err(|error| credential_io_error("read credential encryption key", &error))?;
         return bytes.try_into().map_err(|_| {
             AiError::CredentialStore("credential encryption key has an invalid length".to_owned())
         });
@@ -1918,7 +1931,7 @@ fn read_or_create_store_key(path: &Path) -> Result<[u8; CREDENTIAL_STORE_KEY_BYT
 
 fn ensure_private_directory(path: &Path) -> Result<(), AiError> {
     fs::create_dir_all(path)
-        .map_err(|error| credential_io_error("create credential directory", error))?;
+        .map_err(|error| credential_io_error("create credential directory", &error))?;
     set_private_directory_permissions(path)
 }
 
@@ -1933,13 +1946,13 @@ fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), AiError> {
     }
     let mut file = options
         .open(&temporary)
-        .map_err(|error| credential_io_error("open temporary credential file", error))?;
+        .map_err(|error| credential_io_error("open temporary credential file", &error))?;
     file.write_all(bytes)
         .and_then(|()| file.sync_all())
-        .map_err(|error| credential_io_error("write credential file", error))?;
+        .map_err(|error| credential_io_error("write credential file", &error))?;
     set_private_file_permissions(&temporary)?;
     fs::rename(&temporary, path)
-        .map_err(|error| credential_io_error("replace credential file", error))?;
+        .map_err(|error| credential_io_error("replace credential file", &error))?;
     set_private_file_permissions(path)
 }
 
@@ -1947,7 +1960,7 @@ fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), AiError> {
 fn set_private_directory_permissions(path: &Path) -> Result<(), AiError> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-        .map_err(|error| credential_io_error("protect credential directory", error))
+        .map_err(|error| credential_io_error("protect credential directory", &error))
 }
 
 #[cfg(not(unix))]
@@ -1959,7 +1972,7 @@ fn set_private_directory_permissions(_: &Path) -> Result<(), AiError> {
 fn set_private_file_permissions(path: &Path) -> Result<(), AiError> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-        .map_err(|error| credential_io_error("protect credential file", error))
+        .map_err(|error| credential_io_error("protect credential file", &error))
 }
 
 #[cfg(not(unix))]
@@ -1967,7 +1980,7 @@ fn set_private_file_permissions(_: &Path) -> Result<(), AiError> {
     Ok(())
 }
 
-fn credential_io_error(action: &str, error: std::io::Error) -> AiError {
+fn credential_io_error(action: &str, error: &std::io::Error) -> AiError {
     AiError::CredentialStore(format!("{action}: {error}"))
 }
 
@@ -2073,6 +2086,7 @@ mod tests {
             "linux",
             "zsh",
             "/srv/app",
+            Some(&["head".to_owned(), "ss".to_owned(), "ps".to_owned()]),
         );
         assert_eq!(
             request.output_format,
@@ -2080,17 +2094,26 @@ mod tests {
         );
         assert_eq!(request.config.request_timeout_ms, 20_000);
         assert_eq!(request.config.connect_timeout_ms, 10_000);
-        assert_eq!(request.config.max_output_tokens, 1_024);
+        assert_eq!(request.config.max_output_tokens, 256);
         assert!(
-            request.instruction_override.as_deref().is_some_and(
-                |instruction| instruction.contains("macos uses normal macOS/BSD userland")
-            )
+            request
+                .instruction_override
+                .as_deref()
+                .is_some_and(|instruction| instruction.contains("short pipeline using |"))
         );
         let payload: Value = serde_json::from_str(&request.messages[0].content).expect("payload");
         assert_eq!(payload["platform"], "linux");
         assert_eq!(payload["shell"], "zsh");
         assert_eq!(payload["cwd"], "/srv/app");
         assert_eq!(payload["request"], "show listening tcp ports");
+        assert_eq!(
+            payload["known_commands_scope"],
+            "cactus-recipe-dependencies"
+        );
+        assert_eq!(
+            payload["known_available_commands"],
+            json!(["head", "ps", "ss"])
+        );
     }
 
     #[test]
@@ -2132,6 +2155,14 @@ mod tests {
         assert_eq!(
             parse_command_suggestion_json(r#"{"command":"git status --short"}"#).as_deref(),
             Some("git status --short")
+        );
+        assert_eq!(
+            parse_command_suggestion_json(r#"{"command":"ps aux | head -n 5"}"#).as_deref(),
+            Some("ps aux | head -n 5")
+        );
+        assert_eq!(
+            parse_command_suggestion_json(r#"{"command":"printf '%s\\n' \"$SHELL\""}"#).as_deref(),
+            Some("printf '%s\\n' \"$SHELL\"")
         );
         assert_eq!(
             parse_command_suggestion_json("```json\n{\"command\":\"pwd\"}\n```").as_deref(),

@@ -20,7 +20,7 @@ use std::{
 use tempfile::TempDir;
 use zeroize::Zeroizing;
 
-const ASKPASS_TIMEOUT: Duration = Duration::from_secs(120);
+const ASKPASS_TIMEOUT: Duration = Duration::from_mins(2);
 
 #[derive(Debug)]
 struct PromptResponse {
@@ -60,9 +60,9 @@ impl PromptRouter {
 impl AskpassBroker {
     pub fn start(
         host_id: SshHostId,
-        password_reference: PasswordReference,
+        password_reference: &PasswordReference,
         event_tx: Sender<SshEvent>,
-        prompt_router: Arc<PromptRouter>,
+        prompt_router: &Arc<PromptRouter>,
     ) -> anyhow::Result<Self> {
         #[cfg(unix)]
         {
@@ -73,7 +73,7 @@ impl AskpassBroker {
             validate_unix_socket_path(&socket_path)?;
             let listener = UnixListener::bind(&socket_path)?;
             listener.set_nonblocking(false)?;
-            let pending_for_thread = Arc::clone(&prompt_router);
+            let pending_for_thread = Arc::clone(prompt_router);
             let reference_for_thread = password_reference.clone();
             let running = Arc::new(AtomicBool::new(true));
             let running_for_thread = Arc::clone(&running);
@@ -304,14 +304,15 @@ mod tests {
     fn dropping_broker_stops_worker_and_removes_socket() {
         let (event_tx, _event_rx) = flume::bounded(1);
         let prompt_router = Arc::new(PromptRouter::default());
+        let password_reference = PasswordReference {
+            service: "dev.nexus.test".to_owned(),
+            account: "askpass-drop".to_owned(),
+        };
         let broker = AskpassBroker::start(
             SshHostId::new(),
-            PasswordReference {
-                service: "dev.nexus.test".to_owned(),
-                account: "askpass-drop".to_owned(),
-            },
+            &password_reference,
             event_tx,
-            prompt_router,
+            &prompt_router,
         )
         .expect("start askpass broker");
         let socket_path = broker.socket_path().to_path_buf();

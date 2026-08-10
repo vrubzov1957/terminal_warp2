@@ -1,6 +1,6 @@
 //! Shared bounded context gateway used by Nexus UI, AI, MCP, and future
 //! platform plugins. The gateway exposes immutable snapshots and typed search
-//! requests; it never exposes GPUI entities, PTY handles, or SQLite connections.
+//! requests; it never exposes `GPUI` entities, `PTY` handles, or `SQLite` connections.
 
 use nexus_domain::{PaneKind, SessionId, TabLineageId};
 use nexus_history::{
@@ -15,7 +15,11 @@ use nexus_workspace_search::{
 };
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 use thiserror::Error;
 use time::OffsetDateTime;
 
@@ -70,7 +74,7 @@ pub struct ActiveContextSnapshot {
     pub generation: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct ContextLimits {
     pub max_items: usize,
     pub max_bytes: usize,
@@ -168,7 +172,6 @@ impl ContextGateway {
         }
     }
 
-    #[must_use]
     pub fn active_context(
         &self,
         actor: ActorKind,
@@ -199,8 +202,8 @@ impl ContextGateway {
                 ..
             }) = snapshot.pane_kind.as_mut()
         {
-            *host_id = "redacted".to_owned();
-            *connection_id = "redacted".to_owned();
+            "redacted".clone_into(host_id);
+            "redacted".clone_into(connection_id);
             host_redacted = true;
         }
         if !disclose_absolute_paths {
@@ -214,7 +217,7 @@ impl ContextGateway {
                     .ok()
                     .map(|relative| {
                         display_root
-                            .clone()
+                            .as_deref()
                             .map_or_else(|| relative.to_path_buf(), |base| base.join(relative))
                     })
                     .or_else(|| cwd.file_name().map(PathBuf::from)),
@@ -259,7 +262,9 @@ impl ContextGateway {
                 history_request.tab_lineage_id = active.tab_lineage_id;
             }
             HistoryScope::ActiveWorkspace => {
-                history_request.project_workspace_id = active.workspace_id.clone();
+                history_request
+                    .project_workspace_id
+                    .clone_from(&active.workspace_id);
             }
         }
         let result = self
@@ -267,7 +272,7 @@ impl ContextGateway {
             .search(history_request)
             .recv_timeout(request.limits.timeout)
             .map_err(|_| ContextError::Timeout)?
-            .map_err(map_history_error)?;
+            .map_err(|error| map_history_error(&error))?;
         let mut bytes = 0_usize;
         let mut truncated = false;
         let mut redacted = false;
@@ -280,9 +285,9 @@ impl ContextGateway {
             redacted |= entry.privacy_class != HistoryPrivacyClass::Normal;
             if !request.disclose_absolute_paths {
                 entry.cwd = redact_context_path(
-                    entry.cwd.as_ref(),
-                    active.workspace_root.as_ref(),
-                    display_root.as_ref(),
+                    entry.cwd.as_deref(),
+                    active.workspace_root.as_deref(),
+                    display_root.as_deref(),
                 );
             }
             let estimate =
@@ -399,9 +404,9 @@ fn append_search_batch(items: &mut Vec<WorkspaceSearchItem>, batch: &WorkspaceSe
 }
 
 fn redact_context_path(
-    path: Option<&PathBuf>,
-    workspace_root: Option<&PathBuf>,
-    display_root: Option<&PathBuf>,
+    path: Option<&Path>,
+    workspace_root: Option<&Path>,
+    display_root: Option<&Path>,
 ) -> Option<PathBuf> {
     let path = path?;
     if let Some(root) = workspace_root
@@ -409,7 +414,7 @@ fn redact_context_path(
     {
         return Some(
             display_root
-                .cloned()
+                .map(Path::to_path_buf)
                 .map_or_else(|| relative.to_path_buf(), |base| base.join(relative)),
         );
     }
@@ -422,7 +427,7 @@ fn history_item(entry: HistoryEntry) -> HistoryItem {
         cwd: entry.cwd,
         exit_code: entry.exit_code,
         duration_ms: entry.duration_ms,
-        occurred_at_ms: entry.last_seen_at.unix_timestamp_nanos() as i64 / 1_000_000,
+        occurred_at_ms: timestamp_millis(entry.last_seen_at),
         workspace_id: entry.project_workspace_id,
     }
 }
@@ -431,11 +436,18 @@ fn provenance(source: &str, workspace_id: Option<String>) -> ContextProvenance {
     ContextProvenance {
         source: source.to_owned(),
         workspace_id,
-        generated_at_ms: OffsetDateTime::now_utc().unix_timestamp_nanos() as i64 / 1_000_000,
+        generated_at_ms: timestamp_millis(OffsetDateTime::now_utc()),
     }
 }
 
-fn map_history_error(error: HistoryError) -> ContextError {
+fn timestamp_millis(value: OffsetDateTime) -> i64 {
+    value
+        .unix_timestamp()
+        .saturating_mul(1_000)
+        .saturating_add(i64::from(value.millisecond()))
+}
+
+fn map_history_error(error: &HistoryError) -> ContextError {
     ContextError::History(error.to_string())
 }
 

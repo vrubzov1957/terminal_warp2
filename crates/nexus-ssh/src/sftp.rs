@@ -47,10 +47,10 @@ const SSH_FILEXFER_ATTR_PERMISSIONS: u32 = 0x0000_0004;
 const SSH_FILEXFER_ATTR_ACMODTIME: u32 = 0x0000_0008;
 const SSH_FILEXFER_ATTR_EXTENDED: u32 = 0x8000_0000;
 
-const S_IFMT: u32 = 0o170000;
-const S_IFDIR: u32 = 0o040000;
-const S_IFREG: u32 = 0o100000;
-const S_IFLNK: u32 = 0o120000;
+const S_IFMT: u32 = 0o170_000;
+const S_IFDIR: u32 = 0o040_000;
+const S_IFREG: u32 = 0o100_000;
+const S_IFLNK: u32 = 0o120_000;
 
 #[derive(Debug)]
 pub(crate) struct SftpClient {
@@ -137,8 +137,7 @@ impl SftpClient {
         let close_result = self.close_handle(&handle);
         match (result, close_result) {
             (Ok(output), Ok(())) => Ok(output),
-            (Err(error), _) => Err(error),
-            (Ok(_), Err(error)) => Err(error),
+            (Err(error), _) | (Ok(_), Err(error)) => Err(error),
         }
     }
 
@@ -506,7 +505,7 @@ impl SftpClient {
         put_u32(&mut payload, request_id);
         put_string(&mut payload, handle)?;
         put_u64(&mut payload, offset);
-        put_u32(&mut payload, length.min(u32::MAX as usize) as u32);
+        put_u32(&mut payload, u32::try_from(length).unwrap_or(u32::MAX));
         self.send_packet(&payload)?;
         let packet = self.read_packet()?;
         let mut cursor = Cursor::new(&packet);
@@ -579,8 +578,9 @@ impl SftpClient {
         if payload.len() > 16 * 1024 * 1024 {
             anyhow::bail!("SFTP packet exceeds the safety limit")
         }
-        self.input
-            .write_all(&(payload.len() as u32).to_be_bytes())?;
+        let payload_len = u32::try_from(payload.len())
+            .map_err(|_| anyhow::anyhow!("SFTP packet length exceeds the protocol limit"))?;
+        self.input.write_all(&payload_len.to_be_bytes())?;
         self.input.write_all(payload)?;
         self.input.flush()?;
         Ok(())
@@ -606,6 +606,9 @@ impl Drop for SftpClient {
     }
 }
 
+// Transfer-rate telemetry is approximate by design; this leaf constructor mirrors the
+// snapshot fields.
+#[allow(clippy::too_many_arguments, clippy::cast_precision_loss)]
 fn snapshot(
     id: TransferId,
     host: &SshHost,
@@ -641,10 +644,10 @@ fn snapshot(
 
 fn unique_local_path(original: &Path) -> PathBuf {
     let parent = original.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = original
-        .file_name()
-        .map(|value| value.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "download".to_owned());
+    let file_name = original.file_name().map_or_else(
+        || "download".to_owned(),
+        |value| value.to_string_lossy().into_owned(),
+    );
     for index in 1..=10_000_u32 {
         let candidate = parent.join(format!("{file_name}.copy-{index}"));
         if !candidate.exists() {
@@ -655,10 +658,10 @@ fn unique_local_path(original: &Path) -> PathBuf {
 }
 
 fn local_part_path(path: &Path, id: TransferId) -> PathBuf {
-    let file_name = path
-        .file_name()
-        .map(|value| value.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "download".to_owned());
+    let file_name = path.file_name().map_or_else(
+        || "download".to_owned(),
+        |value| value.to_string_lossy().into_owned(),
+    );
     path.with_file_name(format!(".{file_name}.nexus-part-{id}"))
 }
 
@@ -737,11 +740,10 @@ fn display_remote_name(bytes: &[u8]) -> (String, bool) {
 }
 
 fn status_error(code: u32, cursor: &mut Cursor<'_>) -> anyhow::Error {
-    let message = cursor
-        .string()
-        .ok()
-        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-        .unwrap_or_else(|| "unknown SFTP error".to_owned());
+    let message = cursor.string().ok().map_or_else(
+        || "unknown SFTP error".to_owned(),
+        |bytes| String::from_utf8_lossy(&bytes).into_owned(),
+    );
     let _language = cursor.string();
     anyhow::anyhow!("SFTP status {code}: {message}")
 }

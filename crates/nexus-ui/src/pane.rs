@@ -3217,7 +3217,7 @@ impl PaneView {
         {
             services
                 .completion
-                .refresh_environment_path_cache(context.environment_digest.clone(), path);
+                .refresh_environment_path_cache(context.environment_digest.as_str(), path);
         }
         let session_bootstrap_started_at = Instant::now();
         let session_start_cwd = session_command
@@ -3257,10 +3257,10 @@ impl PaneView {
             .as_ref()
             .map(|(_, draft)| draft.clone())
             .unwrap_or_default();
-        let initial_snapshot = archived_state
-            .as_ref()
-            .map(|(snapshot, _)| snapshot.clone())
-            .unwrap_or_else(|| ProjectionSnapshot::empty(nexus_domain::PaneId::new()));
+        let initial_snapshot = archived_state.as_ref().map_or_else(
+            || ProjectionSnapshot::empty(nexus_domain::PaneId::new()),
+            |(snapshot, _)| snapshot.clone(),
+        );
         let archived_block_ids = initial_snapshot
             .blocks
             .iter()
@@ -3610,7 +3610,7 @@ impl PaneView {
                         this.paste_suppressed_until =
                             Some(Instant::now() + Duration::from_millis(180));
                     }
-                    this.last_editor_text = new_text.clone();
+                    this.last_editor_text.clone_from(&new_text);
                     this.update_editor_snapshot(window, cx);
                     if !programmatic_change {
                         match active_composer_overlay {
@@ -3737,7 +3737,7 @@ impl PaneView {
             })
         };
         Self::subscribe_composer(&enhanced, window, cx);
-        self.composer = enhanced.clone();
+        self.composer.clone_from(&enhanced);
         self.composer_enhanced = true;
         enhanced.update(cx, |input, cx| {
             input.set_value(value.clone(), window, cx);
@@ -3853,7 +3853,7 @@ impl PaneView {
         self.snapshot = ProjectionSnapshot::empty(pane_id);
         self.snapshot.interaction_mode = InteractionMode::NativePrompt;
         if !self.restored_blocks.is_empty() {
-            self.snapshot.blocks = self.restored_blocks.clone();
+            self.snapshot.blocks.clone_from(&self.restored_blocks);
             self.snapshot.cwd = Some(self.session_start_cwd.clone());
         }
         self.session = Some(handle.clone());
@@ -4179,7 +4179,7 @@ impl PaneView {
         if matches!(self.session_bootstrap_phase, SessionBootstrapPhase::Failed) {
             runtime.failed =
                 Some("Workspace startup was not run because the shell session failed".to_owned());
-            self.status_message = runtime.failed.clone();
+            self.status_message.clone_from(&runtime.failed);
             cx.notify();
             return;
         }
@@ -4193,7 +4193,7 @@ impl PaneView {
                 "Workspace startup is pending because verified shell integration is unavailable; run the steps manually or enable integration"
                     .to_owned(),
             );
-            self.status_message = runtime.failed.clone();
+            self.status_message.clone_from(&runtime.failed);
             cx.notify();
             return;
         }
@@ -4231,7 +4231,7 @@ impl PaneView {
                             step.label,
                             step.timeout.as_secs()
                         ));
-                        self.status_message = runtime.failed.clone();
+                        self.status_message.clone_from(&runtime.failed);
                     }
                     return;
                 }
@@ -4246,7 +4246,7 @@ impl PaneView {
                     let Some(step) = step else {
                         runtime.failed =
                             Some("Workspace startup state became inconsistent".to_owned());
-                        self.status_message = runtime.failed.clone();
+                        self.status_message.clone_from(&runtime.failed);
                         return;
                     };
                     match step.failure {
@@ -4262,7 +4262,7 @@ impl PaneView {
                                 step.label,
                                 block.exit_code.unwrap_or(-1)
                             ));
-                            self.status_message = runtime.failed.clone();
+                            self.status_message.clone_from(&runtime.failed);
                             return;
                         }
                     }
@@ -4289,7 +4289,7 @@ impl PaneView {
         let index = runtime.next_step;
         let Some(step) = runtime.steps.get(index) else {
             runtime.failed = Some("Workspace startup plan is invalid".to_owned());
-            self.status_message = runtime.failed.clone();
+            self.status_message.clone_from(&runtime.failed);
             return;
         };
         match session.queue_submit_with_source(&step.command, CommandSource::WorkspaceBootstrap) {
@@ -4304,7 +4304,7 @@ impl PaneView {
                     "Could not submit workspace startup step '{}': {error}",
                     step.label
                 ));
-                self.status_message = runtime.failed.clone();
+                self.status_message.clone_from(&runtime.failed);
             }
         }
         cx.notify();
@@ -4412,8 +4412,7 @@ impl PaneView {
             .file_name()
             .and_then(|name| name.to_str())
             .filter(|value| !value.trim().is_empty())
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| self.title())
+            .map_or_else(|| self.title(), ToOwned::to_owned)
     }
 
     #[must_use]
@@ -4550,16 +4549,20 @@ impl PaneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.restored_blocks = snapshot.blocks.clone();
+        self.restored_blocks.clone_from(&snapshot.blocks);
         if self.snapshot.blocks.is_empty() {
-            self.snapshot.blocks = snapshot.blocks.clone();
-            self.snapshot.startup_lines = snapshot.startup_lines.clone();
+            self.snapshot.blocks.clone_from(&snapshot.blocks);
+            self.snapshot
+                .startup_lines
+                .clone_from(&snapshot.startup_lines);
             self.snapshot.cwd = snapshot
                 .cwd
                 .clone()
                 .or_else(|| Some(self.session_start_cwd.clone()));
             self.snapshot.cwd_is_remote = snapshot.cwd_is_remote;
-            self.snapshot.shell_integration = snapshot.shell_integration.clone();
+            self.snapshot
+                .shell_integration
+                .clone_from(&snapshot.shell_integration);
         }
         self.history_recorded
             .extend(self.restored_blocks.iter().map(|block| block.id));
@@ -4827,8 +4830,7 @@ impl PaneView {
             .as_ref()
             .and_then(|path| path.file_name())
             .and_then(|name| name.to_str())
-            .map(ShellFamily::from_executable_name)
-            .unwrap_or(ShellFamily::Zsh)
+            .map_or(ShellFamily::Zsh, ShellFamily::from_executable_name)
     }
 
     fn intent_tip_shell_family(&self) -> ShellFamily {
@@ -4844,8 +4846,7 @@ impl PaneView {
                 .shell_integration
                 .shell
                 .as_deref()
-                .map(ShellFamily::from_executable_name)
-                .unwrap_or(ShellFamily::Unknown);
+                .map_or(ShellFamily::Unknown, ShellFamily::from_executable_name);
         }
         self.shell_family()
     }
@@ -5405,6 +5406,20 @@ impl PaneView {
                 ),
             )
         };
+        let effective_slow_deadline_ms = if invocation.is_explicit() {
+            // Ctrl+Y is an explicit user action. Let a cold local Needle model finish before
+            // paying network latency/cost; automatic tips keep the configured strict deadline.
+            config.slow_deadline_ms.max(2_000)
+        } else {
+            config.slow_deadline_ms
+        };
+        let fallback_available_commands = command_availability_known.then(|| {
+            let mut commands = available_commands.iter().cloned().collect::<Vec<_>>();
+            commands.sort_unstable();
+            commands.dedup();
+            commands.truncate(96);
+            Arc::new(commands)
+        });
         let request = IntentTipRequest {
             generation: snapshot.generation,
             text: Arc::clone(&snapshot.text),
@@ -5432,7 +5447,7 @@ impl PaneView {
                 config.min_confidence
             },
             process_control_min_confidence: config.process_control_min_confidence,
-            slow_deadline_ms: config.slow_deadline_ms,
+            slow_deadline_ms: effective_slow_deadline_ms,
             max_tip_bytes: config.max_tip_bytes,
             circuit_breaker_failures: config.circuit_breaker_failures,
             circuit_breaker_cooldown_secs: config.circuit_breaker_cooldown_secs,
@@ -5451,6 +5466,9 @@ impl PaneView {
             invocation = ?invocation,
             remote = request.remote_context,
             target_platform = request.platform.as_str(),
+            local_slow_deadline_ms = request.slow_deadline_ms,
+            command_availability_known = request.command_availability_known,
+            available_commands = request.available_commands.len(),
             "eligible natural-language draft scheduled for Cactus/Needle command tip"
         );
         let generation = request.generation;
@@ -5458,6 +5476,7 @@ impl PaneView {
         let fallback_platform = request.platform.as_str().to_owned();
         let fallback_shell = request.shell.as_str().to_owned();
         let fallback_cwd = request.cwd.display().to_string();
+        let fallback_available_commands_for_task = fallback_available_commands;
         let fallback_allowed_for_invocation = invocation.is_explicit();
         let task = cx.spawn_in(window, async move |this, cx| {
             let debounce_ms = if invocation.is_explicit() { 0 } else { config.debounce_ms };
@@ -5506,6 +5525,8 @@ impl PaneView {
                                     fallback_platform.clone(),
                                     fallback_shell.clone(),
                                     fallback_cwd.clone(),
+                                    "local-worker-rejected".to_owned(),
+                                    fallback_available_commands_for_task.clone(),
                                     window,
                                     cx,
                                 );
@@ -5535,6 +5556,8 @@ impl PaneView {
                                 fallback_platform.clone(),
                                 fallback_shell.clone(),
                                 fallback_cwd.clone(),
+                                "local-worker-channel-closed".to_owned(),
+                                fallback_available_commands_for_task.clone(),
                                 window,
                                 cx,
                             );
@@ -5560,8 +5583,14 @@ impl PaneView {
                     );
                     return;
                 }
-                let should_fallback = fallback_allowed_for_invocation
-                    && !matches!(&result, IntentTipResult::Suggestion(_));
+                let fallback_trigger = match &result {
+                    IntentTipResult::Suggestion(_) => None,
+                    IntentTipResult::NoMatch(reason) => {
+                        Some(format!("local-no-match:{reason:?}"))
+                    }
+                    IntentTipResult::Unavailable => Some("local-unavailable".to_owned()),
+                };
+                let should_fallback = fallback_allowed_for_invocation && fallback_trigger.is_some();
                 if fallback_allowed_for_invocation {
                     match &result {
                         IntentTipResult::Suggestion(tip) => tracing::info!(
@@ -5597,6 +5626,8 @@ impl PaneView {
                         fallback_platform.clone(),
                         fallback_shell.clone(),
                         fallback_cwd.clone(),
+                        fallback_trigger.unwrap_or_else(|| "local-no-match".to_owned()),
+                        fallback_available_commands_for_task.clone(),
                         window,
                         cx,
                     );
@@ -5614,6 +5645,8 @@ impl PaneView {
         platform: String,
         shell: String,
         cwd: String,
+        fallback_trigger: String,
+        available_commands: Option<Arc<Vec<String>>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -5650,6 +5683,7 @@ impl PaneView {
             &platform,
             &shell,
             &cwd,
+            available_commands.as_deref().map(Vec::as_slice),
         );
         let turn_id = request.turn_id;
         let output_format = request.output_format;
@@ -5663,10 +5697,13 @@ impl PaneView {
             platform = %platform,
             shell = %shell,
             cwd = %cwd,
+            fallback_trigger = %fallback_trigger,
             request_bytes = expected_text.len(),
             output_format = ?output_format,
             max_output_tokens = request.config.max_output_tokens,
-            instruction_version = "cactus-online-v3",
+            command_availability_known = available_commands.is_some(),
+            available_commands = available_commands.as_deref().map_or(0, Vec::len),
+            instruction_version = "cactus-online-v4",
             response_contract = "single-line-command-json",
             "prepared Cactus online fallback request"
         );
@@ -5678,6 +5715,8 @@ impl PaneView {
             platform = %platform,
             shell = %shell,
             cwd = %cwd,
+            command_availability_known = available_commands.is_some(),
+            available_commands = ?available_commands.as_deref().map(Vec::as_slice),
             "Cactus online fallback input before structured provider request"
         );
         let handle = match self.services.ai.start_turn(request) {
@@ -5702,6 +5741,7 @@ impl PaneView {
             provider_profile = %provider_profile,
             platform = %platform,
             shell = %shell,
+            fallback_trigger = %fallback_trigger,
             "local Cactus had no confident answer; explicit request dispatched to configured online fallback"
         );
         cx.notify();
@@ -5922,7 +5962,7 @@ impl PaneView {
         if !paste_active {
             self.paste_suppressed_until = None;
         }
-        self.last_editor_text = text.clone();
+        self.last_editor_text.clone_from(&text);
         let password_like = likely_sensitive_draft(&text);
         let snapshot = EditorSnapshot {
             session_id: self.session_id,
@@ -6350,8 +6390,10 @@ impl PaneView {
             .git_review_snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.files.get(self.git_review_selected_file))
-            .map(|file| git_review_render_rows(file, self.git_review_layout))
-            .unwrap_or_else(|| Arc::from(Vec::<GitReviewRenderRow>::new()));
+            .map_or_else(
+                || Arc::from(Vec::<GitReviewRenderRow>::new()),
+                |file| git_review_render_rows(file, self.git_review_layout),
+            );
         self.git_review_unified_scroll = ScrollHandle::new();
         self.git_review_horizontal_scroll = ScrollHandle::new();
         self.git_review_diff_scroll = UniformListScrollHandle::new();
@@ -7452,7 +7494,7 @@ impl PaneView {
                             set_input_value(input, "/skill ", window, cx);
                             input.focus(window, cx);
                         });
-                        this.last_editor_text = "/skill ".to_owned();
+                        "/skill ".clone_into(&mut this.last_editor_text);
                         this.open_skills_from_composer(window, cx);
                     }
                     Ok(Ok(SkillCommandOutcome::Prepared(prepared))) => {
@@ -7998,7 +8040,7 @@ impl PaneView {
             set_input_value(input, &search_draft, window, cx);
             input.focus(window, cx);
         });
-        self.last_editor_text = search_draft.clone();
+        self.last_editor_text.clone_from(&search_draft);
         self.refresh_workspace_search(search_draft, window, cx);
         cx.notify();
     }
@@ -8022,7 +8064,7 @@ impl PaneView {
         else {
             return;
         };
-        self.workspace_search_draft = query.clone();
+        self.workspace_search_draft.clone_from(&query);
         self.workspace_search_matches.clear();
         if let Some(token) = self.workspace_search_cancellation.take() {
             token.cancel();
@@ -8065,7 +8107,7 @@ impl PaneView {
             request.timeout = Duration::from_millis(config.timeout_ms);
             request.respect_gitignore = config.respect_gitignore;
             request.include_hidden = config.include_hidden;
-            request.cancellation = cancellation.clone();
+            request.cancellation.clone_from(&cancellation);
             let receiver = match service.search(request) {
                 Ok(receiver) => receiver,
                 Err(error) => {
@@ -8292,7 +8334,7 @@ impl PaneView {
             review.return_overlay.picker.selected_id =
                 Some(workspace_search_path_key(&selected.relative_path));
         }
-        self.workspace_search_draft = review.query.clone();
+        self.workspace_search_draft.clone_from(&review.query);
         self.overlay = Some(review.return_overlay);
         self.composer
             .update(cx, |input, cx| input.focus(window, cx));
@@ -8317,8 +8359,10 @@ impl PaneView {
             } else {
                 open_target_local(&target, location)
             }
-            .map(|()| format!("Opening {}", found.relative_path.display()))
-            .unwrap_or_else(|error| error),
+            .map_or_else(
+                |error| error,
+                |()| format!("Opening {}", found.relative_path.display()),
+            ),
         );
         cx.notify();
     }
@@ -8331,11 +8375,10 @@ impl PaneView {
             return;
         };
         let target = review.root.join(&found.relative_path);
-        self.status_message = Some(
-            reveal_local_target(&target)
-                .map(|()| format!("Revealing {}", found.relative_path.display()))
-                .unwrap_or_else(|error| error),
-        );
+        self.status_message = Some(reveal_local_target(&target).map_or_else(
+            |error| error,
+            |()| format!("Revealing {}", found.relative_path.display()),
+        ));
         cx.notify();
     }
 
@@ -8738,6 +8781,18 @@ impl PaneView {
         cx: &mut Context<Self>,
     ) {
         self.update_editor_snapshot(window, cx);
+        if matches!(
+            &self.online_cactus_state,
+            OnlineCactusState::InFlight { generation }
+                if *generation == self.controller.editor_generation
+        ) {
+            tracing::debug!(
+                target: "nexus::intent_tip",
+                generation = self.controller.editor_generation,
+                "duplicate explicit Cactus request ignored while the same online fallback is in flight"
+            );
+            return;
+        }
         // An explicit Cactus request is stronger user intent than a passive history/next-command
         // ghost. Hide the passive suggestion for this editor generation so the request progress
         // and result are never visually masked by an existing inline ghost. Editing the draft
@@ -9075,7 +9130,7 @@ impl PaneView {
             self.composer.update(cx, |input, cx| {
                 set_input_value(input, command.insertion, window, cx);
             });
-            self.last_editor_text = command.insertion.to_owned();
+            command.insertion.clone_into(&mut self.last_editor_text);
             self.reset_prompt_history_navigation();
             self.update_editor_snapshot(window, cx);
             if command.name == "/skill" {
@@ -10044,14 +10099,14 @@ impl PaneView {
             .snapshot
             .active_block
             .and_then(|id| self.snapshot.blocks.iter().find(|block| block.id == id));
-        let command = block
-            .map(|block| block.command.clone())
-            .unwrap_or_else(|| "interactive command".to_owned());
+        let command = block.map_or_else(
+            || "interactive command".to_owned(),
+            |block| block.command.clone(),
+        );
         let cwd = block
             .and_then(|block| block.cwd_before.as_ref())
             .or(self.snapshot.cwd.as_ref())
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|| "~".to_owned());
+            .map_or_else(|| "~".to_owned(), |path| path.display().to_string());
         let font_family: SharedString = self
             .config
             .terminal
@@ -11288,8 +11343,10 @@ impl PaneView {
                         let previous_cwd = restored
                             .previous_cwd
                             .as_ref()
-                            .map(|path| path.display().to_string())
-                            .unwrap_or_else(|| "not available".to_owned());
+                            .map_or_else(
+                                || "not available".to_owned(),
+                                |path| path.display().to_string(),
+                            );
                         this.child(
                             div()
                                 .w_full()
@@ -11472,13 +11529,11 @@ impl PaneView {
         };
         let duration = block
             .duration_ms
-            .map(format_duration)
-            .unwrap_or_else(|| "running".to_owned());
+            .map_or_else(|| "running".to_owned(), format_duration);
         let cwd = block
             .cwd_before
             .as_ref()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|| "~".to_owned());
+            .map_or_else(|| "~".to_owned(), |path| path.display().to_string());
         let output_len = block.output.len();
         let visible_start =
             output_len.saturating_sub(self.effective_materialized_line_limit(block));
@@ -14636,10 +14691,10 @@ impl PaneView {
         let query = review.query.clone();
         let root_label = review.root.display().to_string();
         let selected = entries.get(selected_index).cloned();
-        let selected_label = selected
-            .as_ref()
-            .map(|entry| entry.relative_path.display().to_string())
-            .unwrap_or_else(|| "Search result".to_owned());
+        let selected_label = selected.as_ref().map_or_else(
+            || "Search result".to_owned(),
+            |entry| entry.relative_path.display().to_string(),
+        );
 
         let preview_body: AnyElement = if !self.config.workspace_search.show_preview {
             div()
@@ -15255,8 +15310,10 @@ impl PaneView {
                                 this.status_message = Some(match path {
                                     Some(path) => {
                                         open_target_local(&path, TargetLocation::default())
-                                            .map(|()| "Opening changed file".to_owned())
-                                            .unwrap_or_else(|error| error)
+                                            .map_or_else(
+                                                |error| error,
+                                                |()| "Opening changed file".to_owned(),
+                                            )
                                     }
                                     None => "Repository root is unavailable".to_owned(),
                                 });
@@ -15689,11 +15746,10 @@ fn render_timeline_virtual_item(
 ) -> AnyElement {
     match item {
         TimelineVirtualItem::Restored(restored) => {
-            let previous_cwd = restored
-                .previous_cwd
-                .as_ref()
-                .map(|path| path.display().to_string())
-                .unwrap_or_else(|| "not available".to_owned());
+            let previous_cwd = restored.previous_cwd.as_ref().map_or_else(
+                || "not available".to_owned(),
+                |path| path.display().to_string(),
+            );
             div()
                 .w_full()
                 .mt_3()
@@ -15793,13 +15849,11 @@ fn render_timeline_virtual_block_header(
     let status_text = virtual_block_status_text(record);
     let duration = record
         .duration_ms
-        .map(format_duration)
-        .unwrap_or_else(|| "running".to_owned());
+        .map_or_else(|| "running".to_owned(), format_duration);
     let cwd = record
         .cwd_before
         .as_ref()
-        .map(|path| path.display().to_string())
-        .unwrap_or_else(|| "~".to_owned());
+        .map_or_else(|| "~".to_owned(), |path| path.display().to_string());
     let search_open = state.active_search_block == Some(id);
     let filter_query = state
         .search_queries
@@ -16499,13 +16553,11 @@ fn render_timeline_virtual_display_line(
                     let foreground = if run.style.inverse {
                         run.style
                             .background
-                            .map(domain_color)
-                            .unwrap_or(Palette::background())
+                            .map_or(Palette::background(), domain_color)
                     } else {
                         run.style
                             .foreground
-                            .map(domain_color)
-                            .unwrap_or(Palette::terminal_foreground())
+                            .map_or(Palette::terminal_foreground(), domain_color)
                     };
                     let background = if run.style.inverse {
                         run.style
@@ -17495,10 +17547,7 @@ fn render_timeline_virtual_transcript_row(
             let color = if is_ip_address {
                 Palette::ip_address()
             } else if style.inverse {
-                style
-                    .background
-                    .map(domain_color)
-                    .unwrap_or(Palette::background())
+                style.background.map_or(Palette::background(), domain_color)
             } else if let Some(syntax_color) = syntax_color {
                 syntax_color
             } else {
@@ -18107,14 +18156,16 @@ fn render_git_review_row_wrapped(
             .hunks
             .get(hunk_index)
             .and_then(|hunk| hunk.lines.get(line_index))
-            .map(|line| render_git_diff_line_wrapped(line, index, font_family))
-            .unwrap_or_else(|| {
-                div()
-                    .id(("git-review-wrapped-missing-row", index))
-                    .min_h(px(GIT_DIFF_ROW_HEIGHT))
-                    .bg(Palette::surface_muted())
-                    .into_any_element()
-            }),
+            .map_or_else(
+                || {
+                    div()
+                        .id(("git-review-wrapped-missing-row", index))
+                        .min_h(px(GIT_DIFF_ROW_HEIGHT))
+                        .bg(Palette::surface_muted())
+                        .into_any_element()
+                },
+                |line| render_git_diff_line_wrapped(line, index, font_family),
+            ),
         GitReviewRenderRow::TruncationNotice { shown, total } => div()
             .id(("git-review-wrapped-truncation-row", index))
             .flex()
@@ -18307,16 +18358,18 @@ fn render_git_review_row(
             .hunks
             .get(hunk_index)
             .and_then(|hunk| hunk.lines.get(line_index))
-            .map(|line| render_git_diff_line(line, index, font_family).into_any_element())
-            .unwrap_or_else(|| {
-                div()
-                    .id(("git-review-missing-row", index))
-                    .h(px(GIT_DIFF_ROW_HEIGHT))
-                    .min_h(px(GIT_DIFF_ROW_HEIGHT))
-                    .max_h(px(GIT_DIFF_ROW_HEIGHT))
-                    .bg(Palette::surface_muted())
-                    .into_any_element()
-            }),
+            .map_or_else(
+                || {
+                    div()
+                        .id(("git-review-missing-row", index))
+                        .h(px(GIT_DIFF_ROW_HEIGHT))
+                        .min_h(px(GIT_DIFF_ROW_HEIGHT))
+                        .max_h(px(GIT_DIFF_ROW_HEIGHT))
+                        .bg(Palette::surface_muted())
+                        .into_any_element()
+                },
+                |line| render_git_diff_line(line, index, font_family).into_any_element(),
+            ),
         GitReviewRenderRow::SplitLine {
             hunk_index,
             left_line_index,
@@ -18822,11 +18875,10 @@ fn render_shell_command_preview(command: String, font_family: SharedString) -> i
 fn history_item(entry: HistoryEntry) -> OverlayItem {
     let secondary = format!(
         "{} · {} · {} ms · {}×",
-        entry
-            .cwd
-            .as_ref()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|| "unknown CWD".to_owned()),
+        entry.cwd.as_ref().map_or_else(
+            || "unknown CWD".to_owned(),
+            |path| path.display().to_string(),
+        ),
         entry
             .git_branch
             .clone()
@@ -19861,10 +19913,7 @@ impl PaneView {
                 let color = if is_ip_address {
                     Palette::ip_address()
                 } else if style.inverse {
-                    style
-                        .background
-                        .map(domain_color)
-                        .unwrap_or(Palette::background())
+                    style.background.map_or(Palette::background(), domain_color)
                 } else if let Some(syntax_color) = syntax_color {
                     syntax_color
                 } else {
@@ -20415,7 +20464,7 @@ fn register_semantic_shell_language(language: &SharedString, tokens: &[String]) 
         tracing::warn!(language = %language_name, "Bash Tree-sitter language is unavailable");
         return false;
     };
-    config.name = language.clone();
+    config.name.clone_from(language);
     let semantic_query = semantic_shell_highlight_query(tokens);
     if !semantic_query.is_empty() {
         config.highlights = format!("{}{}", config.highlights, semantic_query).into();
@@ -20965,8 +21014,7 @@ impl BlockFilterMatcher {
             return RegexBuilder::new(query)
                 .case_insensitive(!case_sensitive)
                 .build()
-                .map(Self::Regex)
-                .unwrap_or(Self::InvalidRegex);
+                .map_or(Self::InvalidRegex, Self::Regex);
         }
         if case_sensitive {
             Self::LiteralSensitive(query.to_owned())
@@ -21416,8 +21464,7 @@ fn render_output_line(
                     let foreground = if run.style.inverse {
                         run.style
                             .background
-                            .map(domain_color)
-                            .unwrap_or(Palette::background())
+                            .map_or(Palette::background(), domain_color)
                     } else if linked {
                         Palette::accent()
                     } else {
@@ -21625,8 +21672,7 @@ fn directory_change_command(shell: ShellFamily, current: &Path, target: &Path) -
     } else if target.parent().is_some_and(|parent| parent == current) {
         target
             .file_name()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| target.to_path_buf())
+            .map_or_else(|| target.to_path_buf(), PathBuf::from)
     } else {
         target.to_path_buf()
     };

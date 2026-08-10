@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     ffi::OsString,
+    fmt::Write as _,
     fs,
     io::Read,
     path::{Path, PathBuf},
@@ -338,8 +339,8 @@ impl ConnectionBroker {
         self.capabilities.clone()
     }
 
-    pub fn connect(&mut self, host: SshHost) -> anyhow::Result<Arc<MasterConnection>> {
-        let key = connection_key(&host);
+    pub fn connect(&mut self, host: &SshHost) -> anyhow::Result<Arc<MasterConnection>> {
+        let key = connection_key(host);
         if let Some(connection) = self.connections.get(&key) {
             if connection.host.remote_mode == host.remote_mode && self.check(connection) {
                 return Ok(Arc::clone(connection));
@@ -369,9 +370,9 @@ impl ConnectionBroker {
         let _ = fs::remove_file(&socket_path);
         let askpass = AskpassBroker::start(
             host.id,
-            PasswordReference::for_host(&host),
+            &PasswordReference::for_host(host),
             self.event_tx.clone(),
-            Arc::clone(&self.prompt_router),
+            &self.prompt_router,
         )?;
         let _ = self.event_tx.try_send(SshEvent::ConnectionStatus {
             host_id: host.id,
@@ -384,7 +385,7 @@ impl ConnectionBroker {
         let mut command = Command::new(&self.capabilities.executable);
         command
             .args(["-M", "-N"])
-            .args(master_args(&host, &socket_path, &self.config))
+            .args(master_args(host, &socket_path, &self.config))
             .arg(host.target())
             .env("SSH_ASKPASS", std::env::current_exe()?)
             .env("SSH_ASKPASS_REQUIRE", "force")
@@ -417,7 +418,7 @@ impl ConnectionBroker {
                         ),
                     });
                 }
-                if self.check_socket(&socket_path, &host) {
+                if self.check_socket(&socket_path, host) {
                     break;
                 }
             }
@@ -496,14 +497,15 @@ impl ConnectionBroker {
         true
     }
 
-    /// Probe existing ControlMaster sockets and publish status changes without
+    /// Probe existing `ControlMaster` sockets and publish status changes without
     /// waiting for the next user action. Network loss, server shutdown, and a
     /// remotely terminated master therefore become visible in the host panel.
     pub fn poll_connections(&mut self) {
         let dead = self
             .connections
             .iter()
-            .filter_map(|(key, connection)| (!self.check(connection)).then(|| key.clone()))
+            .filter(|(_, connection)| !self.check(connection))
+            .map(|(key, _)| key.clone())
             .collect::<Vec<_>>();
         for key in dead {
             if let Some(connection) = self.connections.remove(&key) {
@@ -522,7 +524,7 @@ impl ConnectionBroker {
         }
     }
 
-    pub fn start_forward(&mut self, spec: ForwardSpec) -> anyhow::Result<()> {
+    pub fn start_forward(&mut self, spec: &ForwardSpec) -> anyhow::Result<()> {
         let connection = self
             .connection_for_host(spec.host_id)
             .ok_or_else(|| anyhow::anyhow!("host is not connected"))?;
@@ -532,7 +534,7 @@ impl ConnectionBroker {
                 spec.id, spec.bind_address
             )));
         }
-        let forwarding = forwarding_argument(&spec)?;
+        let forwarding = forwarding_argument(spec)?;
         let mut command = Command::new(&self.capabilities.executable);
         command
             .arg("-N")
@@ -714,7 +716,7 @@ fn spawn_stderr_drain(
                         let remaining = ERROR_CAPTURE_LIMIT.saturating_sub(stored.len());
                         stored.extend_from_slice(&buffer[..amount.min(remaining)]);
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                     Err(_) => break,
                 }
             }
@@ -750,10 +752,10 @@ fn control_socket_name(key: &ConnectionKey) -> String {
     }
     hasher.update([key.host_key_policy as u8]);
     let digest = hasher.finalize();
-    let short = digest[..12]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
+    let mut short = String::with_capacity(24);
+    for byte in &digest[..12] {
+        let _ = write!(&mut short, "{byte:02x}");
+    }
     format!("{short}.sock")
 }
 

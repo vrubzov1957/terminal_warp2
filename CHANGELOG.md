@@ -1,3 +1,33 @@
+## 0.3.88 — 2026-08-10
+
+- Repaired the iteration-87 target-Mac GPUI compile blocker by explicitly typing the native tab `on_drop` payload as `&TabDragPayload`, matching GPUI 0.2.2's `on_drop<T>(Fn(&T, ...))` contract.
+- Repaired every remaining Clippy finding present in `it87compile.md`: context redaction now reuses allocations with `clone_into`, workspace-id assignment uses `clone_from`, and the small `ContextLimits` policy snapshot derives `Copy`.
+- Removed an adjacent unnecessary `PathBuf` clone in context path redaction and added repository-wide validation for the same nested generic GPUI listener inference hazard.
+- Kept GPUI-native tab DnD, Cactus/LLM behavior, SSH semantics and workspace `clippy::all + clippy::pedantic` policy unchanged.
+
+## 0.3.87 — 2026-08-10
+
+- Repaired the iteration-86 target-Mac compile blocker in context path redaction: borrowed `Path` values are now explicitly materialized as `PathBuf` instead of using an invalid `.cloned()` call.
+- Repaired the complete new Rust 1.97.1 Clippy inventory from `it86compile.md`: named the environment PATH cache type, borrowed the digest at the refresh boundary, and normalized SFTP octal mode literals with separators.
+- Audited the same defect classes repository-wide and added an iteration-87 source contract so these exact compile/lint regressions are caught before native Cargo gates.
+- Kept the prior Cactus/LLM pipeline, GPUI tab DnD behavior, SSH semantics, and strict workspace lint policy unchanged.
+
+# Iteration 86 — 2026-08-10
+
+- Repaired the iteration-85 target-Mac GPUI compile blocker by giving the typed tab `on_drag_move` listener the concrete `DragMoveEvent<TabDragPayload>` parameter required by GPUI 0.2.2.
+- Addressed the complete Clippy inventory supplied in `it85compile.md` across context, ergonomics, project-workspace, AI and SSH without weakening workspace `clippy::all`/`clippy::pedantic`.
+- Replaced unsafe/truncating timestamp and packet/index/port conversions with checked or bounded forms; repaired ownership, Option/map, duration, enum-size, stack-allocation and API-result lints.
+- Preserved typed GPUI tab DnD, Cactus/provider behavior, encrypted local AI credentials and existing SSH/runtime architecture.
+- Added iteration-86 source validation and target-Mac repair documentation; historical iteration-85 metadata validation is forward-compatible.
+
+# Iteration 85 — 2026-08-10
+
+- Optimized explicit Cactus fallback using target-Mac trace evidence: cold local model gets a 2 s explicit-only deadline, duplicate in-flight Ctrl+Y requests are suppressed, and the online structured output budget is reduced to 128–256 tokens.
+- Updated Cactus online prompt to v4: direct command first, short pipeline second, simple one-line shell expression only when necessary; base OS/shell utilities preferred and complex scripts/package installation prohibited.
+- Added bounded positive recipe-dependency availability hints and causal slow/fallback diagnostics.
+- Removed padded thread-name trace column while keeping source/target/generation/turn correlation.
+- Replaced manual tab-drag workaround with GPUI 0.2.2 native typed drag/drop, drag preview, live reorder and drag-over feedback.
+
 ## 0.3.84 — 2026-08-10
 
 - Repaired the Cactus/OpenRouter non-stream fallback path exposed by `it83run.md`: repeated HTTP 200 responses used the full old 128-token output budget but produced no normalized assistant content, leaving the UI parser with `response_bytes=0`.

@@ -20,13 +20,20 @@ const WORKSPACE_SCHEMA_VERSION: u32 = 1;
 const MANIFEST_NAME: &str = "nexus.workspace.toml";
 const DEFAULT_WORKSPACE_NAME: &str = "Nexus SSH Hosts";
 
+#[derive(Clone, Copy, Debug)]
+enum RuntimeBeforeDelete {
+    Missing,
+    Present(Option<i64>),
+}
+
 pub fn default_infrastructure_workspace_root() -> anyhow::Result<PathBuf> {
     let dirs = ProjectDirs::from("dev", "nexus", "NexusTerminal")
         .ok_or_else(|| anyhow::anyhow!("unable to determine Nexus data directory"))?;
     let data_directory = dirs.data_local_dir();
-    Ok(std::env::var_os("NEXUS_INFRA_WORKSPACE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| data_directory.join("infrastructure").join("default")))
+    Ok(std::env::var_os("NEXUS_INFRA_WORKSPACE").map_or_else(
+        || data_directory.join("infrastructure").join("default"),
+        PathBuf::from,
+    ))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -286,7 +293,7 @@ impl HostStore {
         let existing = self.find_host_path(id)?;
         let created_at = existing
             .as_ref()
-            .and_then(|path| self.read_host_file_raw(path).ok())
+            .and_then(|path| Self::read_host_file_raw(path).ok())
             .map_or_else(OffsetDateTime::now_utc, |host| host.created_at);
         let requested_folder = validate_optional_folder(draft.folder.as_deref())?;
         let keychain_ref = normalized_optional(draft.keychain_ref.clone());
@@ -344,14 +351,18 @@ impl HostStore {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
         };
-        let runtime_before = self
+        let runtime_before = match self
             .runtime
             .query_row(
                 "SELECT last_connected_at FROM ssh_host_runtime WHERE host_id = ?1",
                 [id.to_string()],
                 |row| row.get::<_, Option<i64>>(0),
             )
-            .optional()?;
+            .optional()?
+        {
+            Some(timestamp) => RuntimeBeforeDelete::Present(timestamp),
+            None => RuntimeBeforeDelete::Missing,
+        };
         let parent = path
             .parent()
             .ok_or_else(|| anyhow::anyhow!("SSH host path has no parent"))?;
@@ -416,7 +427,7 @@ impl HostStore {
         Ok(true)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
     fn delete_failure(
         &mut self,
         operation: &str,
@@ -425,7 +436,7 @@ impl HostStore {
         tombstone: &Path,
         host_contents: &[u8],
         bindings_before: Option<&[u8]>,
-        runtime_before: Option<Option<i64>>,
+        runtime_before: RuntimeBeforeDelete,
         id: SshHostId,
     ) -> anyhow::Error {
         let rollback = self.rollback_host_delete(
@@ -452,7 +463,7 @@ impl HostStore {
         tombstone: &Path,
         host_contents: &[u8],
         bindings_before: Option<&[u8]>,
-        runtime_before: Option<Option<i64>>,
+        runtime_before: RuntimeBeforeDelete,
         id: SshHostId,
     ) -> Vec<String> {
         let mut errors = Vec::new();
@@ -475,12 +486,12 @@ impl HostStore {
             errors.push(format!("restore device bindings: {error}"));
         }
         let runtime_result = match runtime_before {
-            Some(timestamp) => self.runtime.execute(
+            RuntimeBeforeDelete::Present(timestamp) => self.runtime.execute(
                 "INSERT INTO ssh_host_runtime(host_id, last_connected_at) VALUES(?1, ?2)
                  ON CONFLICT(host_id) DO UPDATE SET last_connected_at=excluded.last_connected_at",
                 params![id.to_string(), timestamp],
             ),
-            None => self.runtime.execute(
+            RuntimeBeforeDelete::Missing => self.runtime.execute(
                 "DELETE FROM ssh_host_runtime WHERE host_id = ?1",
                 [id.to_string()],
             ),
@@ -510,7 +521,7 @@ impl HostStore {
         runtime: &HashMap<SshHostId, OffsetDateTime>,
         bindings: &HashMap<SshHostId, String>,
     ) -> anyhow::Result<SshHost> {
-        let file = self.read_host_file_raw(path)?;
+        let file = Self::read_host_file_raw(path)?;
         let folder = path
             .parent()
             .and_then(|parent| parent.strip_prefix(&self.hosts_root).ok())
@@ -521,7 +532,7 @@ impl HostStore {
         Ok(file.into_host(folder, last_connected_at, keychain_ref))
     }
 
-    fn read_host_file_raw(&self, path: &Path) -> anyhow::Result<HostFile> {
+    fn read_host_file_raw(path: &Path) -> anyhow::Result<HostFile> {
         let content = fs::read_to_string(path)?;
         if content.contains("<<<<<<<") || content.contains("=======") || content.contains(">>>>>>>")
         {
@@ -618,10 +629,7 @@ impl HostStore {
 
     fn find_host_path(&self, id: SshHostId) -> anyhow::Result<Option<PathBuf>> {
         for path in collect_host_files(&self.hosts_root)? {
-            if self
-                .read_host_file_raw(&path)
-                .is_ok_and(|host| host.id == id)
-            {
+            if Self::read_host_file_raw(&path).is_ok_and(|host| host.id == id) {
                 return Ok(Some(path));
             }
         }
@@ -787,7 +795,7 @@ fn collect_host_files(root: &Path) -> io::Result<Vec<PathBuf>> {
     let mut pending = vec![root.to_path_buf()];
     while let Some(directory) = pending.pop() {
         let mut entries = fs::read_dir(&directory)?.collect::<Result<Vec<_>, _>>()?;
-        entries.sort_by_key(|entry| entry.file_name());
+        entries.sort_by_key(std::fs::DirEntry::file_name);
         for entry in entries {
             let path = entry.path();
             let file_type = entry.file_type()?;
@@ -926,11 +934,13 @@ fn read_legacy_host(
         .ok()
         .and_then(timestamp_from_seconds)
         .unwrap_or(created_at);
+    let port_value = row.get::<_, i64>(3)?.clamp(1, 65_535);
+    let port = u16::try_from(port_value).unwrap_or(22);
     let draft = SshHostDraft {
         id: Uuid::parse_str(&id).ok().map(SshHostId),
         label: row.get(1)?,
         hostname: row.get(2)?,
-        port: row.get::<_, i64>(3)?.clamp(1, 65_535) as u16,
+        port,
         username: row.get(4)?,
         ssh_config_alias: row.get(5)?,
         folder: row.get(6)?,

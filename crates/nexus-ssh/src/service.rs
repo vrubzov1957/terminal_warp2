@@ -37,7 +37,7 @@ type RemoteEditMap = HashMap<(SshHostId, String), RemoteEditSnapshot>;
 #[derive(Debug)]
 enum ServiceCommand {
     ListHosts(flume::Sender<anyhow::Result<Vec<SshHost>>>),
-    SaveHost(SshHostDraft, flume::Sender<anyhow::Result<SshHost>>),
+    SaveHost(Box<SshHostDraft>, flume::Sender<anyhow::Result<SshHost>>),
     DeleteHost(SshHostId, flume::Sender<anyhow::Result<bool>>),
     ImportSshConfig(PathBuf, flume::Sender<anyhow::Result<usize>>),
     OpenTerminal(SshHostId, flume::Sender<anyhow::Result<SshTerminalSpec>>),
@@ -173,7 +173,7 @@ impl SshService {
         &self,
         draft: SshHostDraft,
     ) -> anyhow::Result<flume::Receiver<anyhow::Result<SshHost>>> {
-        self.request(|reply| ServiceCommand::SaveHost(draft, reply))
+        self.request(|reply| ServiceCommand::SaveHost(Box::new(draft), reply))
     }
 
     pub fn delete_host(
@@ -234,7 +234,7 @@ impl SshService {
         let id = request.id;
         self.command_tx
             .try_send(ServiceCommand::StartTransfer(request))
-            .map_err(map_try_send)?;
+            .map_err(|error| map_try_send(&error))?;
         Ok(id)
     }
 
@@ -269,23 +269,22 @@ impl SshService {
             state: RemoteEditState::Preparing,
             error: None,
         };
+        let rollback_key = key.clone();
         self.remote_edits.lock().insert(key, snapshot.clone());
         let _ = self
             .event_tx
             .try_send(SshEvent::RemoteEditUpdated(snapshot));
-        if let Err(error) = self.command_tx.try_send(ServiceCommand::StartRemoteEdit {
-            id,
-            host_id,
-            path: path.clone(),
-        }) {
-            self.remote_edits
-                .lock()
-                .remove(&(host_id, path.as_str().to_owned()));
-            return Err(map_try_send(error));
+        if let Err(error) =
+            self.command_tx
+                .try_send(ServiceCommand::StartRemoteEdit { id, host_id, path })
+        {
+            self.remote_edits.lock().remove(&rollback_key);
+            return Err(map_try_send(&error));
         }
         Ok(id)
     }
 
+    #[must_use]
     pub fn cancel_transfer(&self, id: TransferId) -> bool {
         self.cancellations
             .lock()
@@ -316,6 +315,7 @@ impl SshService {
         self.request(ServiceCommand::Capabilities)
     }
 
+    #[must_use]
     pub fn respond_to_prompt(
         &self,
         prompt_id: PromptId,
@@ -332,11 +332,13 @@ impl SshService {
         let (reply_tx, reply_rx) = flume::bounded(1);
         self.command_tx
             .try_send(build(reply_tx))
-            .map_err(map_try_send)?;
+            .map_err(|error| map_try_send(&error))?;
         Ok(reply_rx)
     }
 }
 
+// Worker entrypoint intentionally owns all thread-lifetime resources.
+#[allow(clippy::needless_pass_by_value)]
 fn run_worker(
     config: SshConfig,
     command_rx: flume::Receiver<ServiceCommand>,
@@ -413,7 +415,7 @@ fn run_worker(
                 let result = store
                     .as_mut()
                     .ok_or_else(|| anyhow::anyhow!("SSH host workspace is unavailable"))
-                    .and_then(|store| store.upsert(draft));
+                    .and_then(|store| store.upsert(*draft));
                 if result.is_ok()
                     && let Some(store) = store.as_mut()
                     && let Ok(hosts) = store.list_hosts()
@@ -464,7 +466,7 @@ fn run_worker(
                     let connection = broker
                         .as_mut()
                         .ok_or_else(|| anyhow::anyhow!("SSH runtime is unavailable"))?
-                        .connect(host)?;
+                        .connect(&host)?;
                     if let Some(store) = store.as_mut() {
                         let _ = store.mark_connected(id);
                     }
@@ -693,7 +695,7 @@ fn run_worker(
                 let result = broker
                     .as_mut()
                     .ok_or_else(|| anyhow::anyhow!("SSH runtime is unavailable"))
-                    .and_then(|broker| broker.start_forward(spec));
+                    .and_then(|broker| broker.start_forward(&spec));
                 let _ = reply.send(result);
             }
             ServiceCommand::StopForward(id, reply) => {
@@ -714,6 +716,8 @@ fn run_worker(
     }
 }
 
+// Remote-edit worker owns its path, sender, and shared state for the thread lifetime.
+#[allow(clippy::needless_pass_by_value)]
 fn run_remote_edit(
     id: RemoteEditId,
     host_id: SshHostId,
@@ -797,7 +801,7 @@ fn run_remote_edit(
         // in-place and atomic-save workflows without rereading the file twice a second.
         let initial_stamp = local_file_stamp(&local_path)?;
         let mut local_fingerprint = local_file_fingerprint(&local_path, initial_stamp)?;
-        let expires_at = std::time::Instant::now() + Duration::from_secs(12 * 60 * 60);
+        let expires_at = std::time::Instant::now() + Duration::from_hours(12);
         let mut closed = false;
         let mut missing_polls = 0_u8;
         while std::time::Instant::now() < expires_at {
@@ -1064,7 +1068,7 @@ fn local_file_fingerprint(
 ) -> anyhow::Result<LocalFileFingerprint> {
     let mut file = fs::File::open(path)?;
     let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
+    let mut buffer = vec![0_u8; 64 * 1024];
     loop {
         let amount = file.read(&mut buffer)?;
         if amount == 0 {
@@ -1113,7 +1117,7 @@ fn failed_transfer(request: &TransferRequest, message: &str) -> TransferSnapshot
     snapshot
 }
 
-fn map_try_send(error: flume::TrySendError<ServiceCommand>) -> anyhow::Error {
+fn map_try_send(error: &flume::TrySendError<ServiceCommand>) -> anyhow::Error {
     match error {
         flume::TrySendError::Full(_) => anyhow::anyhow!("SSH service queue is busy"),
         flume::TrySendError::Disconnected(_) => anyhow::anyhow!("SSH service is closed"),

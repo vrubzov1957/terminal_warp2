@@ -48,8 +48,9 @@ pub enum NextCommandSuppressReason {
     Stale,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub enum NextCommandState {
+    #[default]
     Idle,
     Pending {
         generation: u64,
@@ -60,12 +61,6 @@ pub enum NextCommandState {
         generation: u64,
         reason: NextCommandSuppressReason,
     },
-}
-
-impl Default for NextCommandState {
-    fn default() -> Self {
-        Self::Idle
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -174,18 +169,10 @@ impl ZeroStatePredictionContext {
                     .is_none_or(|excluded| !excluded.contains(candidate.command.as_ref()))
             })
             .find(|candidate| {
-                let confidence = if total == 0 {
-                    0.0
-                } else {
-                    candidate.observations as f32 / total as f32
-                };
+                let confidence = observation_ratio(candidate.observations, total);
                 candidate.observations >= minimum_observations && confidence >= minimum_probability
             })?;
-        let confidence = if total == 0 {
-            0.0
-        } else {
-            candidate.observations as f32 / total as f32
-        };
+        let confidence = observation_ratio(candidate.observations, total);
         Some(NextCommandCandidate {
             generation: self.generation,
             command: Arc::clone(&candidate.command),
@@ -194,6 +181,18 @@ impl ZeroStatePredictionContext {
             observations: candidate.observations,
             context_score: candidate.weighted_context_score,
         })
+    }
+}
+
+// Transition counts can exceed f32's exact integer range, but this value is a bounded
+// statistical probability rather than an identity/count. Keep the existing f32 public
+// contract and localize the intentional precision loss to this conversion boundary.
+#[allow(clippy::cast_precision_loss)]
+fn observation_ratio(observations: u32, total: u32) -> f32 {
+    if total == 0 {
+        0.0
+    } else {
+        observations as f32 / total as f32
     }
 }
 

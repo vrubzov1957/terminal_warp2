@@ -23,7 +23,7 @@ use nexus_intelligence::{
 use parking_lot::RwLock;
 use smallvec::SmallVec;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     env,
     ffi::OsString,
     path::{Path, PathBuf},
@@ -81,6 +81,8 @@ impl ErgonomicsMode {
     }
 }
 
+// These flags are independent snapshots of editor/input state, not a single state machine.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug)]
 pub struct EditorSnapshot {
     pub session_id: SessionId,
@@ -315,12 +317,16 @@ pub struct StaticCommandSpec {
     pub subcommands: Vec<(String, String)>,
 }
 
+type EnvironmentPathCatalog = Option<Vec<String>>;
+type EnvironmentPathCacheMap = HashMap<String, EnvironmentPathCatalog>;
+type EnvironmentPathCaches = Arc<RwLock<EnvironmentPathCacheMap>>;
+
 #[derive(Clone)]
 pub struct CompletionBroker {
     sender: Sender<CompletionJob>,
     catalog: Arc<RwLock<ShellCatalog>>,
     path_cache: Arc<RwLock<Vec<String>>>,
-    environment_path_caches: Arc<RwLock<HashMap<String, Option<Vec<String>>>>>,
+    environment_path_caches: EnvironmentPathCaches,
     specs: Arc<Vec<StaticCommandSpec>>,
 }
 
@@ -399,10 +405,10 @@ impl CompletionBroker {
         spawn_path_cache_refresh(&self.path_cache);
     }
 
-    pub fn refresh_environment_path_cache(&self, digest: String, path: OsString) {
+    pub fn refresh_environment_path_cache(&self, digest: &str, path: OsString) {
         {
             let mut caches = self.environment_path_caches.write();
-            if caches.contains_key(&digest) {
+            if caches.contains_key(digest) {
                 return;
             }
             if caches.len() >= MAX_ENVIRONMENT_PATH_CACHES {
@@ -412,13 +418,9 @@ impl CompletionBroker {
                 );
                 return;
             }
-            caches.insert(digest.clone(), None);
+            caches.insert(digest.to_owned(), None);
         }
-        spawn_environment_path_cache_refresh(
-            Arc::clone(&self.environment_path_caches),
-            digest,
-            path,
-        );
+        spawn_environment_path_cache_refresh(&self.environment_path_caches, digest, path);
     }
 
     /// Returns true when a known static CLI specification confirms that the current buffer is
@@ -667,12 +669,12 @@ fn spawn_path_cache_refresh(path_cache: &Arc<RwLock<Vec<String>>>) {
 }
 
 fn spawn_environment_path_cache_refresh(
-    caches: Arc<RwLock<HashMap<String, Option<Vec<String>>>>>,
-    digest: String,
+    caches: &EnvironmentPathCaches,
+    digest: &str,
     path: OsString,
 ) {
-    let worker_caches = Arc::clone(&caches);
-    let worker_digest = digest.clone();
+    let worker_caches = Arc::clone(caches);
+    let worker_digest = digest.to_owned();
     if let Err(error) = thread::Builder::new()
         .name("nexus-workspace-path-catalog".to_owned())
         .spawn(move || {
@@ -680,7 +682,7 @@ fn spawn_environment_path_cache_refresh(
             worker_caches.write().insert(worker_digest, Some(values));
         })
     {
-        caches.write().remove(&digest);
+        caches.write().remove(digest);
         tracing::warn!(%error, "failed to spawn workspace PATH catalog refresh");
     }
 }
@@ -1164,7 +1166,7 @@ fn completion_worker(receiver: &Receiver<CompletionJob>, context: &Arc<ProviderC
                 Err(()) => degraded.push(CompletionSource::Filesystem),
             }
         }
-        if Instant::now() < job.request.deadline && token.command_position == false {
+        if Instant::now() < job.request.deadline && !token.command_position {
             match git_candidates(context, &job.request, &token) {
                 Ok(mut values) => candidates.append(&mut values),
                 Err(()) => degraded.push(CompletionSource::Git),
@@ -1238,14 +1240,14 @@ fn history_candidates(
         .history
         .hot_candidates_scoped(&token.query, 100, Some(request.remote_context))
         .into_iter()
-        .filter_map(|entry| candidate_from_history(request, token, entry))
+        .filter_map(|entry| candidate_from_history(request, token, &entry))
         .collect()
 }
 
 fn candidate_from_history(
     request: &CompletionRequest,
     _token: &TokenContext,
-    entry: HistoryEntry,
+    entry: &HistoryEntry,
 ) -> Option<CompletionCandidate> {
     if entry.command.chars().any(char::is_control) {
         return None;
@@ -1257,6 +1259,7 @@ fn candidate_from_history(
         .exit_code
         .filter(|code| *code != 0)
         .map_or(0.0, |_| 15.0);
+    let repetition_bonus = f32::from(u16::try_from(entry.repeated_count.min(20)).unwrap_or(20));
     Some(make_candidate(
         replacement,
         &entry.command,
@@ -1264,7 +1267,7 @@ fn candidate_from_history(
         CompletionKind::History,
         CompletionGroup::History,
         CompletionSource::History,
-        45.0 + entry.repeated_count.min(20) as f32 - failure_penalty,
+        45.0 + repetition_bonus - failure_penalty,
         false,
         false,
         None,
@@ -1624,7 +1627,7 @@ fn conservative_target_lines(path: &Path, make: bool) -> Vec<String> {
     let Ok(text) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
-    let mut values = BTreeMap::<String, ()>::new();
+    let mut values = BTreeSet::<String>::new();
     for line in text.lines().take(20_000) {
         if line.chars().next().is_some_and(char::is_whitespace) || line.starts_with('#') {
             continue;
@@ -1648,10 +1651,10 @@ fn conservative_target_lines(path: &Path, make: bool) -> Vec<String> {
             if make && matches!(candidate, "include" | "define" | "override") {
                 continue;
             }
-            values.insert(candidate.to_owned(), ());
+            values.insert(candidate.to_owned());
         }
     }
-    values.into_keys().take(200).collect()
+    values.into_iter().take(200).collect()
 }
 
 fn filesystem_candidates(
@@ -1805,7 +1808,6 @@ fn git_candidates(
         .collect())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn stable_candidate_id(
     replacement: ByteRange,
     insert_text: &str,
@@ -1818,6 +1820,9 @@ fn stable_candidate_id(
     CandidateId::from_stable_bytes(key.as_bytes())
 }
 
+// This leaf constructor mirrors the CompletionCandidate fields at call sites; keeping the
+// arguments explicit prevents opaque builder state while preserving ranking semantics.
+#[allow(clippy::too_many_arguments)]
 fn make_candidate(
     replacement: ByteRange,
     value: &str,
@@ -1851,13 +1856,17 @@ fn make_candidate(
         match_positions: positions
             .iter()
             .copied()
-            .map(|value| value as u32)
+            .map(saturating_u32_index)
             .collect(),
         score: base_score + exact + fuzzy_score(&positions),
         append_space,
         append_separator,
         path_metadata,
     }
+}
+
+fn saturating_u32_index(index: usize) -> u32 {
+    u32::try_from(index).unwrap_or(u32::MAX)
 }
 
 fn rank_and_dedupe(mut values: Vec<CompletionCandidate>, query: &str) -> Vec<CompletionCandidate> {
@@ -1874,7 +1883,7 @@ fn rank_and_dedupe(mut values: Vec<CompletionCandidate>, query: &str) -> Vec<Com
             let Some(positions) = fuzzy_positions(&value.display_text, query) else {
                 continue;
             };
-            value.match_positions = positions.into_iter().map(|index| index as u32).collect();
+            value.match_positions = positions.into_iter().map(saturating_u32_index).collect();
         }
         let key = (
             value.replacement.start,
@@ -1940,15 +1949,15 @@ fn fuzzy_score(positions: &[usize]) -> f32 {
         .windows(2)
         .map(|pair| pair[1].saturating_sub(pair[0] + 1))
         .sum::<usize>();
-    12.0 - gaps.min(12) as f32
+    12.0 - f32::from(u8::try_from(gaps.min(12)).unwrap_or(12))
 }
 
 fn path_search_root(cwd: &Path, query: &str) -> PathBuf {
     let expanded = if query == "~" || query.starts_with("~/") {
-        env::var_os("HOME")
-            .map(PathBuf::from)
-            .map(|home| home.join(query.trim_start_matches("~/")))
-            .unwrap_or_else(|| cwd.join(query))
+        env::var_os("HOME").map(PathBuf::from).map_or_else(
+            || cwd.join(query),
+            |home| home.join(query.trim_start_matches("~/")),
+        )
     } else {
         let path = PathBuf::from(query);
         if path.is_absolute() {
@@ -2008,10 +2017,11 @@ fn read_path_executables_from(path: &OsString) -> Vec<String> {
             let Ok(metadata) = std::fs::metadata(&path) else {
                 continue;
             };
-            if metadata.is_file() && metadata_is_executable(&metadata) {
-                if let Some(name) = path.file_name().and_then(|value| value.to_str()) {
-                    values.insert(name.to_owned());
-                }
+            if metadata.is_file()
+                && metadata_is_executable(&metadata)
+                && let Some(name) = path.file_name().and_then(|value| value.to_str())
+            {
+                values.insert(name.to_owned());
             }
         }
     }
@@ -2632,7 +2642,7 @@ mod tests {
             last_seen_at: now,
             privacy_class: nexus_history::HistoryPrivacyClass::Normal,
         };
-        let candidate = candidate_from_history(&request, &token, entry).expect("candidate");
+        let candidate = candidate_from_history(&request, &token, &entry).expect("candidate");
         assert_eq!(candidate.replacement, ByteRange::new(0, 6));
         assert_eq!(
             candidate.apply("git ch"),

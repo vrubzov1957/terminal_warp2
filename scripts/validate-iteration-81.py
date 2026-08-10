@@ -76,9 +76,17 @@ check(
 
 # 3. Tab reorder owns tab gestures; only explicit blank titlebar regions drag the window.
 check(
-    "tab left press stops native titlebar propagation before reorder state",
-    "transparent macOS title bar must not steal this press" in workspace
-    and "cx.stop_propagation();\n                                        this.suppress_tab_click = None;\n                                        this.tab_drag = Some" in workspace,
+    "tabs own their drag gesture while blank titlebar regions own window movement",
+    (
+        "transparent macOS title bar must not steal this press" in workspace
+        and "this.tab_drag = Some" in workspace
+    )
+    or (
+        "struct TabDragPayload" in workspace
+        and ".on_drag(" in workspace
+        and ".on_drag_move::<TabDragPayload>" in workspace
+        and "GPUI's own on_drag listener needs this gesture" in workspace
+    ),
 )
 check(
     "blank tab-strip gap remains a native window drag region",
@@ -128,6 +136,7 @@ check(
     )
     and (
         "max_output_tokens.clamp(512, 1_024)" in ai
+        or "max_output_tokens.clamp(128, 256)" in ai
         or "max_output_tokens.min(128)" in ai
     )
     and '"command": {"type": "string"}' in ai

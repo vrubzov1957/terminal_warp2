@@ -327,6 +327,8 @@ pub struct WorkspaceDiagnostic {
     pub blocking: bool,
 }
 
+// Independent file/executable probes intentionally form a capability matrix.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug)]
 pub struct ActivationDetection {
     pub direnv_file: bool,

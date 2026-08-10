@@ -1,8 +1,8 @@
 use crate::{PaneView, RestoredSessionContext, actions::*, services::AppServices, theme::Palette};
 use gpui::{
-    AnyElement, ClipboardItem, Context, Entity, ExternalPaths, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle,
-    SharedString, Task, Timer, Window, WindowControlArea, div, prelude::*, px,
+    AnyElement, ClipboardItem, Context, DragMoveEvent, Entity, ExternalPaths, IntoElement,
+    MouseButton, MouseDownEvent, Pixels, Point, Render, ScrollHandle, SharedString, Task, Timer,
+    Window, WindowControlArea, div, prelude::*, px,
 };
 use gpui_component::input::{Input, InputState};
 use gpui_component::scroll::ScrollableElement;
@@ -599,10 +599,37 @@ impl TabColor {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct TabDragState {
+#[derive(Clone, Debug)]
+struct TabDragPayload {
     tab_id: TabId,
-    moved: bool,
+    title: String,
+    color: TabColor,
+}
+
+struct TabDragPreview {
+    title: String,
+    color: TabColor,
+}
+
+impl Render for TabDragPreview {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .items_center()
+            .w(px(188.0))
+            .h(px(34.0))
+            .px_3()
+            .rounded_md()
+            .border_1()
+            .border_color(Palette::accent())
+            .bg(rgba_opacity(self.color.background(true), 0.96))
+            .text_size(px(11.0))
+            .text_color(Palette::foreground())
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .child(self.title.clone())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -668,8 +695,6 @@ pub struct WorkspaceView {
     background_metrics: WorkspaceBackgroundMetrics,
     tab_scroll: ScrollHandle,
     tab_menu: Option<TabMenuState>,
-    tab_drag: Option<TabDragState>,
-    suppress_tab_click: Option<TabId>,
     last_tab_gap_click: Option<Instant>,
     screen: WorkspaceScreen,
     settings_tab_open: bool,
@@ -766,19 +791,17 @@ impl std::fmt::Debug for WorkspaceView {
 }
 
 impl WorkspaceView {
-    fn reorder_tab(&mut self, source_id: TabId, target_id: TabId) -> bool {
+    fn move_tab_to_index(&mut self, source_id: TabId, target_index: usize) -> bool {
         let Some(from) = self.tabs.iter().position(|tab| tab.id == source_id) else {
             return false;
         };
-        let Some(to) = self.tabs.iter().position(|tab| tab.id == target_id) else {
-            return false;
-        };
-        if from == to {
+        let target_index = target_index.min(self.tabs.len().saturating_sub(1));
+        if from == target_index {
             return false;
         }
         let active_id = self.tabs.get(self.active_tab).map(|tab| tab.id);
         let tab = self.tabs.remove(from);
-        let destination = to.min(self.tabs.len());
+        let destination = target_index.min(self.tabs.len());
         self.tabs.insert(destination, tab);
         if let Some(active_id) = active_id
             && let Some(index) = self.tabs.iter().position(|tab| tab.id == active_id)
@@ -998,8 +1021,6 @@ impl WorkspaceView {
             background_metrics: WorkspaceBackgroundMetrics::default(),
             tab_scroll: ScrollHandle::new(),
             tab_menu: None,
-            tab_drag: None,
-            suppress_tab_click: None,
             last_tab_gap_click: None,
             screen: WorkspaceScreen::Terminal,
             settings_tab_open: false,
@@ -1275,7 +1296,7 @@ impl WorkspaceView {
                     let mut state = dormant.clone();
                     state.tab_id = tab.id;
                     state.pinned = tab.pinned;
-                    state.color = tab.color.storage_name().to_owned();
+                    tab.color.storage_name().clone_into(&mut state.color);
                     state.snapshot = tab
                         .pane
                         .read(cx)
@@ -1291,8 +1312,7 @@ impl WorkspaceView {
                     PersistedPaneKind::Project {
                         root: pane
                             .project_workspace_root()
-                            .map(ToOwned::to_owned)
-                            .unwrap_or_else(|| pane.current_cwd()),
+                            .map_or_else(|| pane.current_cwd(), ToOwned::to_owned),
                     }
                 } else {
                     PersistedPaneKind::Local {
@@ -1678,7 +1698,11 @@ impl WorkspaceView {
     }
 
     fn save_ai_system_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.config.ai.system_prompt = self.ai_system_prompt.read(cx).value().trim().to_owned();
+        self.ai_system_prompt
+            .read(cx)
+            .value()
+            .trim()
+            .clone_into(&mut self.config.ai.system_prompt);
         self.save_config(window, cx);
         self.ai_notice = Some("AI system prompt saved".to_owned());
         cx.notify();
@@ -1972,8 +1996,7 @@ impl WorkspaceView {
         }
         let expanded = if let Some(rest) = value.strip_prefix("~/") {
             std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("/"))
+                .map_or_else(|| PathBuf::from("/"), PathBuf::from)
                 .join(rest)
         } else {
             PathBuf::from(value)
@@ -2393,8 +2416,7 @@ impl WorkspaceView {
         self.ssh_hosts
             .iter()
             .find(|host| host.id == host_id)
-            .map(|host| format!("SSH · {}", host.label))
-            .unwrap_or_else(|| "SSH".to_owned())
+            .map_or_else(|| "SSH".to_owned(), |host| format!("SSH · {}", host.label))
     }
 
     fn push_ssh_log(&mut self, host_id: SshHostId, message: impl Into<String>) {
@@ -2942,8 +2964,7 @@ impl WorkspaceView {
 
     fn import_ssh_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let path = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."))
+            .map_or_else(|| PathBuf::from("."), PathBuf::from)
             .join(".ssh/config");
         let receiver = match self.services.ssh.import_ssh_config(path) {
             Ok(receiver) => receiver,
@@ -3146,8 +3167,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let downloads = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."))
+            .map_or_else(|| PathBuf::from("."), PathBuf::from)
             .join("Downloads");
         let local_path = downloads.join(file_name);
         let (detail, level) = match self.services.ssh.start_transfer(TransferRequest::download(
@@ -3894,7 +3914,7 @@ impl WorkspaceView {
         self.settings_notice = Some(match self.config.clone().validated() {
             Ok(value) => match value.save() {
                 Ok(path) => {
-                    self.config = value.clone();
+                    self.config.clone_from(&value);
                     let panes = self
                         .tabs
                         .iter()
@@ -4067,11 +4087,10 @@ impl WorkspaceView {
         let context_label = if context.remote {
             "Remote metadata only; output remains local unless explicitly included".to_owned()
         } else {
-            context
-                .current_directory
-                .as_ref()
-                .map(|cwd| ellipsize_middle(&cwd.display().to_string(), 42))
-                .unwrap_or_else(|| "No active terminal context".to_owned())
+            context.current_directory.as_ref().map_or_else(
+                || "No active terminal context".to_owned(),
+                |cwd| ellipsize_middle(&cwd.display().to_string(), 42),
+            )
         };
         let preset_label = chat_runtime.as_ref().map(|runtime| {
             let name = self
@@ -4980,8 +4999,7 @@ impl WorkspaceView {
                                                                     .text_color(Palette::accent())
                                                                     .child(Spinner::new())
                                                                     .child(file_transfer_state
-                                                                        .map(transfer_state_label)
-                                                                        .unwrap_or("working")),
+                                                                        .map_or("working", transfer_state_label)),
                                                             )
                                                         })
                                                         .when(
@@ -5569,8 +5587,10 @@ impl WorkspaceView {
             .ssh_hosts
             .iter()
             .find(|host| host.id == host_id)
-            .map(|host| format!("{} · {}", host.label, host.display_address()))
-            .unwrap_or_else(|| "SSH session".to_owned());
+            .map_or_else(
+                || "SSH session".to_owned(),
+                |host| format!("{} · {}", host.label, host.display_address()),
+            );
         let detail = if disconnected && !connecting {
             "Interactive SSH channel exited. Press any key to reconnect.".to_owned()
         } else {
@@ -5959,27 +5979,6 @@ impl WorkspaceView {
             .bg(Palette::surface_muted())
             .border_b_1()
             .border_color(Palette::border())
-            .capture_any_mouse_up(cx.listener(|this, event: &MouseUpEvent, _, cx| {
-                if event.button == MouseButton::Left
-                    && let Some(drag) = this.tab_drag.take()
-                {
-                    if drag.moved {
-                        this.suppress_tab_click = Some(drag.tab_id);
-                    }
-                    cx.notify();
-                }
-            }))
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    if let Some(drag) = this.tab_drag.take() {
-                        if drag.moved {
-                            this.suppress_tab_click = Some(drag.tab_id);
-                        }
-                        cx.notify();
-                    }
-                }),
-            )
             .child(
                 div()
                     .id("window-drag-area")
@@ -5996,6 +5995,58 @@ impl WorkspaceView {
                     .min_w_0()
                     .h_full()
                     .overflow_hidden()
+                    .on_drag_move::<TabDragPayload>(cx.listener(
+                        move |this, event: &DragMoveEvent<TabDragPayload>, _, cx| {
+                            if this.tabs.len() < 2 {
+                                return;
+                            }
+                            let pointer_x = event.event.position.x;
+                            let mut terminal_right = event.bounds.origin.x;
+                            for _ in 0..this.tabs.len() {
+                                terminal_right += tab_width;
+                            }
+                            if pointer_x < event.bounds.origin.x || pointer_x >= terminal_right {
+                                return;
+                            }
+                            let dragged = event.drag(cx);
+                            let mut target_index = 0usize;
+                            let mut boundary = event.bounds.origin.x + tab_width;
+                            while target_index + 1 < this.tabs.len() && pointer_x >= boundary {
+                                target_index += 1;
+                                boundary += tab_width;
+                            }
+                            let from = this.tabs.iter().position(|tab| tab.id == dragged.tab_id);
+                            if this.move_tab_to_index(dragged.tab_id, target_index) {
+                                tracing::debug!(
+                                    target: "nexus::tab_drag",
+                                    tab_id = %dragged.tab_id,
+                                    from_index = ?from,
+                                    to_index = target_index,
+                                    "GPUI native tab drag moved tab to a new slot"
+                                );
+                                if let Some(index) =
+                                    this.tabs.iter().position(|tab| tab.id == dragged.tab_id)
+                                {
+                                    this.tab_scroll.scroll_to_item(index);
+                                }
+                                cx.notify();
+                            }
+                        },
+                    ))
+                    .on_drop::<TabDragPayload>(cx.listener(
+                        |this, dragged: &TabDragPayload, _, cx| {
+                            tracing::info!(
+                                target: "nexus::tab_drag",
+                                tab_id = %dragged.tab_id,
+                                final_index = ?this
+                                    .tabs
+                                    .iter()
+                                    .position(|tab| tab.id == dragged.tab_id),
+                                "GPUI native tab drag completed"
+                            );
+                            cx.notify();
+                        },
+                    ))
                     .children(self.tabs.iter().enumerate().map(|(index, tab)| {
                         let selected =
                             self.screen == WorkspaceScreen::Terminal && index == active_tab;
@@ -6065,92 +6116,63 @@ impl WorkspaceView {
                             .border_r_1()
                             .border_color(Palette::border())
                             .hover(|this| this.bg(tab_color.background(true)))
-                            .capture_any_mouse_down(cx.listener(
-                                move |this, event: &MouseDownEvent, window, cx| match event.button {
-                                    MouseButton::Right => {
-                                        cx.stop_propagation();
-                                        this.tab_drag = None;
-                                        this.tab_menu = Some(TabMenuState {
-                                            tab_id,
-                                            anchor: event.position,
-                                            color_submenu_open: false,
-                                        });
-                                        cx.notify();
-                                    }
-                                    MouseButton::Left => {
-                                        // The transparent macOS title bar must not steal this press as
-                                        // a window move. Capture the gesture here, but perform tab
-                                        // selection immediately because GPUI's synthesized Click is
-                                        // intentionally downstream of the stopped mouse-down event.
-                                        cx.stop_propagation();
-                                        this.suppress_tab_click = None;
-                                        this.tab_drag = Some(TabDragState {
-                                            tab_id,
-                                            moved: false,
-                                        });
-                                        if let Some(index) =
-                                            this.tabs.iter().position(|tab| tab.id == tab_id)
-                                        {
-                                            this.active_tab = index;
-                                            this.screen = WorkspaceScreen::Terminal;
-                                            this.menu_open = false;
-                                            this.tab_menu = None;
-                                            this.tab_scroll.scroll_to_item(index);
-                                            this.activate_persisted_tab(index, window, cx);
-                                            this.focus_active(window, cx);
-                                        }
-                                        cx.notify();
-                                    }
-                                    _ => {}
-                                },
-                            ))
-                            .on_mouse_move(cx.listener(
-                                move |this, event: &MouseMoveEvent, _, cx| {
-                                    // `event.dragging()` is not reliable after a captured title-bar
-                                    // press on the pinned GPUI/macOS path. The pressed-button bit is
-                                    // authoritative enough because `tab_drag` only exists after a
-                                    // left press on a tab and is cleared on mouse-up/out.
-                                    if event.pressed_button != Some(MouseButton::Left) {
-                                        return;
-                                    }
-                                    let Some(drag) = this.tab_drag else {
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.tab_menu = Some(TabMenuState {
+                                        tab_id,
+                                        anchor: event.position,
+                                        color_submenu_open: false,
+                                    });
+                                    cx.notify();
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    // Select on press like native browser tabs. Do not stop
+                                    // propagation: GPUI's own on_drag listener needs this gesture.
+                                    let Some(index) =
+                                        this.tabs.iter().position(|tab| tab.id == tab_id)
+                                    else {
                                         return;
                                     };
-                                    if drag.tab_id == tab_id {
-                                        return;
-                                    }
-                                    if this.reorder_tab(drag.tab_id, tab_id) {
-                                        if let Some(state) = this.tab_drag.as_mut() {
-                                            state.moved = true;
-                                        }
-                                        if let Some(active) =
-                                            this.tabs.iter().position(|tab| tab.id == drag.tab_id)
-                                        {
-                                            this.tab_scroll.scroll_to_item(active);
-                                        }
-                                        cx.notify();
-                                    }
-                                },
-                            ))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if this.suppress_tab_click.take() == Some(tab_id) {
-                                    cx.stop_propagation();
+                                    this.active_tab = index;
+                                    this.screen = WorkspaceScreen::Terminal;
+                                    this.menu_open = false;
+                                    this.tab_menu = None;
+                                    this.tab_scroll.scroll_to_item(index);
+                                    this.activate_persisted_tab(index, window, cx);
+                                    this.focus_active(window, cx);
                                     cx.notify();
-                                    return;
+                                }),
+                            )
+                            .on_drag(
+                                TabDragPayload {
+                                    tab_id,
+                                    title: title.clone(),
+                                    color: tab_color,
+                                },
+                                |dragged, _, _, cx| {
+                                    tracing::debug!(
+                                        target: "nexus::tab_drag",
+                                        tab_id = %dragged.tab_id,
+                                        "GPUI native tab drag started"
+                                    );
+                                    cx.new(|_| TabDragPreview {
+                                        title: dragged.title.clone(),
+                                        color: dragged.color,
+                                    })
+                                },
+                            )
+                            .drag_over::<TabDragPayload>(move |style, dragged, _, _| {
+                                if dragged.tab_id == tab_id {
+                                    style
+                                } else {
+                                    style.bg(rgba_opacity(Palette::accent(), 0.18))
                                 }
-                                let Some(index) = this.tabs.iter().position(|tab| tab.id == tab_id)
-                                else {
-                                    return;
-                                };
-                                this.active_tab = index;
-                                this.screen = WorkspaceScreen::Terminal;
-                                this.menu_open = false;
-                                this.tab_menu = None;
-                                this.tab_scroll.scroll_to_item(index);
-                                this.activate_persisted_tab(index, window, cx);
-                                this.focus_active(window, cx);
-                                cx.notify();
-                            }))
+                            })
                             .child(
                                 div()
                                     .id(("select-tab", index))
@@ -8059,8 +8081,7 @@ impl WorkspaceView {
             .to_owned();
         let expanded = if let Some(rest) = raw.strip_prefix("~/") {
             std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("/"))
+                .map_or_else(|| PathBuf::from("/"), PathBuf::from)
                 .join(rest)
         } else {
             PathBuf::from(raw)
@@ -10146,15 +10167,19 @@ fn transfer_display_name(transfer: &TransferSnapshot) -> String {
             .local_path
             .file_name()
             .and_then(|name| name.to_str())
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| transfer.local_path.display().to_string()),
+            .map_or_else(
+                || transfer.local_path.display().to_string(),
+                ToOwned::to_owned,
+            ),
         TransferDirection::Download => transfer
             .remote_path
             .as_str()
             .rsplit('/')
             .find(|component| !component.is_empty())
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| transfer.remote_path.as_str().to_owned()),
+            .map_or_else(
+                || transfer.remote_path.as_str().to_owned(),
+                ToOwned::to_owned,
+            ),
     }
 }
 

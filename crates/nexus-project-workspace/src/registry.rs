@@ -106,11 +106,7 @@ impl WorkspaceRegistry {
                 trust_name(definition.trust),
                 definition.execution_digest,
                 now_millis(),
-                if definition.diagnostics.iter().any(|item| item.blocking) {
-                    1_i64
-                } else {
-                    0_i64
-                },
+                i64::from(definition.diagnostics.iter().any(|item| item.blocking)),
             ],
         )?;
         Ok(())
@@ -191,9 +187,10 @@ impl WorkspaceRegistry {
 }
 
 fn now_millis() -> i64 {
-    OffsetDateTime::now_utc()
-        .unix_timestamp_nanos()
-        .div_euclid(1_000_000) as i64
+    let now = OffsetDateTime::now_utc();
+    now.unix_timestamp()
+        .saturating_mul(1_000)
+        .saturating_add(i64::from(now.millisecond()))
 }
 
 fn trust_name(state: WorkspaceTrustState) -> &'static str {

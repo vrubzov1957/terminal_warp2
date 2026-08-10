@@ -175,11 +175,10 @@ fn init_tracing() {
         .with_target(true)
         .compact();
     if matches!(std::env::var("NEXUS_AI_TRACE").as_deref(), Ok("1")) {
-        let _ = formatter
-            .with_file(true)
-            .with_line_number(true)
-            .with_thread_names(true)
-            .try_init();
+        // File/line + tracing targets + generation/turn IDs already identify the AI/Cactus
+        // pipeline. Thread-name formatting pads to the longest worker name (for example a
+        // projection UUID), creating large runs of spaces that make trace logs harder to scan.
+        let _ = formatter.with_file(true).with_line_number(true).try_init();
     } else {
         let _ = formatter.try_init();
     }
