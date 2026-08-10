@@ -1,3 +1,34 @@
+# Итерация 89 — 2026-08-10
+
+- Target Mac для iteration 88: `cargo check --workspace --all-targets --all-features` прошёл; `cargo clippy ... -D warnings` остановился на 7 diagnostics в `nexus-mcp`; `cargo test --workspace --all-features` собрал workspace и выявил только 2 показанных regression-теста `nexus-local-intent`.
+- В iteration 89 исправлен весь этот target-инвентарь и переработан DnD вкладок по живому скриншоту Nexus и референсу Warp: exact-size drag preview, прозрачный insertion placeholder, live reflow и временное отключение native window-drag зон во время tab drag.
+- Отчёты iteration 87 и 88 переписаны на русском; новый iteration-89 report также русскоязычный.
+- Статус остаётся PARTIAL до повторного `fmt/check/clippy/test` и live GPUI DnD acceptance на целевом Mac; `current` не продвигается.
+
+## Iteration 88 — target compile/Clippy follow-up
+
+The iteration-87 target-Mac run reaches `nexus-ui` and exposes one GPUI typed-drop inference blocker plus four remaining `nexus-context` Clippy findings. Iteration 88 pins the `on_drop` payload type to `&TabDragPayload`, makes the small `ContextLimits` policy snapshot `Copy`, repairs the target-reported assignment-clone patterns, and audits the same nested generic GPUI listener hazard repository-wide.
+
+No Cactus/LLM, SSH protocol or tab-DnD architecture was changed. The packaging host still lacks Rust/macOS, so the full target `fmt/check/clippy/test` matrix remains mandatory before promotion. See `docs/ITERATION_88_NATIVE_COMPILE_CLIPPY_REPAIR_2026-08-10.md`.
+
+## Iteration 87 — target compile/Clippy follow-up
+
+The iteration-86 target-Mac run exposed one compile blocker in `nexus-context` (`Option<&Path>.cloned()` attempted to clone unsized `Path`) plus a second Clippy layer in `nexus-ergonomics` and `nexus-ssh`. Iteration 87 converts borrowed paths explicitly to `PathBuf`, names the environment-PATH cache type, borrows the digest at the refresh boundary, and fixes all four unreadable SFTP octal literals without changing their values.
+
+The same defect classes are audited repository-wide by a new dependency-free validator. The packaging host still has no Rust toolchain, so a fresh target-Mac `fmt/check/clippy/test` matrix remains required before promotion. See `docs/ITERATION_87_NATIVE_COMPILE_CLIPPY_REPAIR_2026-08-10.md`.
+
+## Iteration 86 — target compile and Clippy repair
+
+The iteration-85 target-Mac run is blocked before startup by a concrete GPUI 0.2.2 type-inference error in the typed tab drag-move listener and then exposes a large `clippy::pedantic` inventory across context, ergonomics, project-workspace, AI and SSH crates. Iteration 86 types the drag callback explicitly, repairs the complete supplied lint inventory, keeps the workspace `all` + `pedantic` policy enabled, and adds dependency-free regression coverage for those exact failure classes.
+
+The supplied Clippy run aborted while dependencies still had hard errors, so it does not prove later crates were reached. Native `fmt/check/clippy/test` plus macOS launch/tab-drag verification remain required before promotion. See `docs/ITERATION_86_NATIVE_COMPILE_CLIPPY_REPAIR_2026-08-10.md`.
+
+## Iteration 83 — target-Mac compile preflight repair
+
+The iteration-82 target run exposed one first-order build blocker before the application could start: `nexus-ai` used the new `tracing::` diagnostics without declaring `tracing` in that crate. The candidate now declares the workspace dependency and synchronizes `Cargo.lock`. Static validation additionally detects the same namespace/dependency mismatch and local manifest/lock drift in future source archives.
+
+The supplied future-incompatibility report for transitive `block 0.1.6` and `proc-macro-error2 2.0.1` is recorded as dependency-stack maintenance debt; this repair does not fork crates or migrate the pinned GPUI stack without native regression evidence. Native `fmt/check/clippy/test` and live macOS launch are still required because the packaging environment has no Rust toolchain or macOS runtime. See `docs/ITERATION_83_COMPILE_PREFLIGHT_2026-08-10.md`.
+
 # Implementation status
 
 ## Source-complete release scope
@@ -213,12 +244,6 @@ SSH inventory status now combines managed OpenSSH-master state with actual pane 
 
 Cargo formatting/check/Clippy/tests and live GPUI/AppKit/OpenSSH/SFTP/Finder validation remain release gates because the assembly environment does not provide the Rust 1.97.1 toolchain or macOS runtime.
 
-## Iteration 83 — target-Mac compile preflight repair
-
-The iteration-82 target run exposed one first-order build blocker before the application could start: `nexus-ai` used the new `tracing::` diagnostics without declaring `tracing` in that crate. The candidate now declares the workspace dependency and synchronizes `Cargo.lock`. Static validation additionally detects the same namespace/dependency mismatch and local manifest/lock drift in future source archives.
-
-The supplied future-incompatibility report for transitive `block 0.1.6` and `proc-macro-error2 2.0.1` is recorded as dependency-stack maintenance debt; this repair does not fork crates or migrate the pinned GPUI stack without native regression evidence. Native `fmt/check/clippy/test` and live macOS launch are still required because the packaging environment has no Rust toolchain or macOS runtime. See `docs/ITERATION_83_COMPILE_PREFLIGHT_2026-08-10.md`.
-
 ## Iteration 84 target-Mac Cactus/OpenRouter response repair
 
 `it83run.md` confirms the application launches and explicit online fallback reaches OpenRouter, but the old non-stream response path can receive HTTP 200 with a non-empty JSON body and still emit no assistant text to the Cactus parser. Iteration 84 hardens the one-command OpenRouter request (reasoning off, larger bounded output budget, required structured-parameter support), treats missing structured assistant content as an error, normalizes text-part arrays, and adds correlated response-shape/token/finish diagnostics plus bounded raw payload logging in `just run-ai-trace`. Target-Mac `fmt/check/clippy/test` and one live trace remain the release gates.
@@ -227,20 +252,3 @@ The supplied future-incompatibility report for transitive `block 0.1.6` and `pro
 
 Target iteration-84 trace proves the online command path is healthy and explicit-only: three external turns, three structured provider completions, and no automatic network fallback. One traceroute request unnecessarily escalated because a valid cold local Needle result took 1421 ms and exceeded the old 250 ms display deadline. The candidate now gives explicit Ctrl+Y a 2 s local budget while keeping automatic tips strict, suppresses duplicate in-flight provider turns, reduces reasoning-disabled structured output to 128–256 tokens, and expands prompt v4 to allow only short pipes/simple one-line expressions after direct commands. Trace thread-name padding is removed. Tab reorder now uses GPUI 0.2.2 typed `on_drag`/`on_drag_move`/`drag_over`/`on_drop` with a preview and live slot movement; blank header areas alone remain native window-drag regions. Native target-Mac fmt/check/clippy/test and live drag acceptance remain release gates.
 
-## Iteration 86 — target compile and Clippy repair
-
-The iteration-85 target-Mac run is blocked before startup by a concrete GPUI 0.2.2 type-inference error in the typed tab drag-move listener and then exposes a large `clippy::pedantic` inventory across context, ergonomics, project-workspace, AI and SSH crates. Iteration 86 types the drag callback explicitly, repairs the complete supplied lint inventory, keeps the workspace `all` + `pedantic` policy enabled, and adds dependency-free regression coverage for those exact failure classes.
-
-The supplied Clippy run aborted while dependencies still had hard errors, so it does not prove later crates were reached. Native `fmt/check/clippy/test` plus macOS launch/tab-drag verification remain required before promotion. See `docs/ITERATION_86_NATIVE_COMPILE_CLIPPY_REPAIR_2026-08-10.md`.
-
-## Iteration 87 — target compile/Clippy follow-up
-
-The iteration-86 target-Mac run exposed one compile blocker in `nexus-context` (`Option<&Path>.cloned()` attempted to clone unsized `Path`) plus a second Clippy layer in `nexus-ergonomics` and `nexus-ssh`. Iteration 87 converts borrowed paths explicitly to `PathBuf`, names the environment-PATH cache type, borrows the digest at the refresh boundary, and fixes all four unreadable SFTP octal literals without changing their values.
-
-The same defect classes are audited repository-wide by a new dependency-free validator. The packaging host still has no Rust toolchain, so a fresh target-Mac `fmt/check/clippy/test` matrix remains required before promotion. See `docs/ITERATION_87_NATIVE_COMPILE_CLIPPY_REPAIR_2026-08-10.md`.
-
-## Iteration 88 — target compile/Clippy follow-up
-
-The iteration-87 target-Mac run reaches `nexus-ui` and exposes one GPUI typed-drop inference blocker plus four remaining `nexus-context` Clippy findings. Iteration 88 pins the `on_drop` payload type to `&TabDragPayload`, makes the small `ContextLimits` policy snapshot `Copy`, repairs the target-reported assignment-clone patterns, and audits the same nested generic GPUI listener hazard repository-wide.
-
-No Cactus/LLM, SSH protocol or tab-DnD architecture was changed. The packaging host still lacks Rust/macOS, so the full target `fmt/check/clippy/test` matrix remains mandatory before promotion. See `docs/ITERATION_88_NATIVE_COMPILE_CLIPPY_REPAIR_2026-08-10.md`.

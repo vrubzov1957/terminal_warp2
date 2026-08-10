@@ -137,13 +137,22 @@ check(
     ".on_drag_move::<TabDragPayload>" in workspace
     and "event.drag(cx)" in workspace
     and "move_tab_to_index" in workspace
-    and "GPUI native tab drag moved tab to a new slot" in workspace,
+    and (
+        "GPUI native tab drag moved tab to a new slot" in workspace
+        or "tab placeholder moved; neighboring tabs reflowed around it" in workspace
+    ),
 )
 check(
-    "drop targets provide native drag-over feedback and a typed drop completion path",
-    ".drag_over::<TabDragPayload>" in workspace
-    and ".on_drop::<TabDragPayload>" in workspace
-    and "GPUI native tab drag completed" in workspace,
+    "drop path remains typed and later placeholder UX may replace drag-over highlighting",
+    ".on_drop::<TabDragPayload>" in workspace
+    and (
+        ".drag_over::<TabDragPayload>" in workspace
+        or ".when(dragging_source, |this| this.opacity(0.0))" in workspace
+    )
+    and (
+        "GPUI native tab drag completed" in workspace
+        or "tab drag completed in the tab strip" in workspace
+    ),
 )
 check(
     "tab left press selects without stopping propagation needed by GPUI on_drag",
@@ -153,9 +162,16 @@ check(
 )
 check(
     "old raw pressed-button/manual tab-drag workaround is removed",
-    "struct TabDragState" not in workspace
-    and "suppress_tab_click" not in workspace
-    and "event.pressed_button != Some(MouseButton::Left)" not in workspace,
+    "suppress_tab_click" not in workspace
+    and "event.pressed_button != Some(MouseButton::Left)" not in workspace
+    and (
+        "struct TabDragState" not in workspace
+        or (
+            "event.drag(cx)" in workspace
+            and "tab_drag: Option<TabDragState>" in workspace
+            and "pressed_button" not in workspace[workspace.find("fn render_top_bar"):workspace.find("fn render_top_bar") + 22000]
+        )
+    ),
 )
 check(
     "only explicit blank top-bar areas retain WindowControlArea::Drag",

@@ -138,9 +138,12 @@ check(
     and check_sh.find("validate-iteration-88.py") < check_sh.find("cargo fmt --all"),
 )
 check(
-    "iteration metadata names the iteration-88 candidate",
-    project.get("iteration") == 88
-    and project.get("candidate_path", "").endswith("iteration-88-work"),
+    "iteration metadata remains at or beyond the iteration-88 candidate",
+    project.get("iteration", 0) >= 88
+    and (
+        project.get("candidate_path", "").endswith("iteration-88-work")
+        or project.get("iteration", 0) > 88
+    ),
 )
 check(
     "iteration-88 repair documentation is present",

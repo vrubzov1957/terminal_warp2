@@ -1,8 +1,8 @@
 use crate::{PaneView, RestoredSessionContext, actions::*, services::AppServices, theme::Palette};
 use gpui::{
     AnyElement, ClipboardItem, Context, DragMoveEvent, Entity, ExternalPaths, IntoElement,
-    MouseButton, MouseDownEvent, Pixels, Point, Render, ScrollHandle, SharedString, Task, Timer,
-    Window, WindowControlArea, div, prelude::*, px,
+    MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle, SharedString,
+    Task, Timer, Window, WindowControlArea, div, prelude::*, px,
 };
 use gpui_component::input::{Input, InputState};
 use gpui_component::scroll::ScrollableElement;
@@ -604,31 +604,70 @@ struct TabDragPayload {
     tab_id: TabId,
     title: String,
     color: TabColor,
+    width: Pixels,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TabDragState {
+    tab_id: TabId,
+    origin_index: usize,
+    target_index: usize,
 }
 
 struct TabDragPreview {
     title: String,
     color: TabColor,
+    width: Pixels,
 }
 
 impl Render for TabDragPreview {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        // GPUI preserves the cursor offset from the original hitbox when it positions a drag
+        // view.  Keep this preview pixel-for-pixel compatible with the source tab geometry so
+        // the tab appears to lift out of the strip instead of jumping into a detached card.
         div()
+            .relative()
             .flex()
             .items_center()
-            .w(px(188.0))
-            .h(px(34.0))
-            .px_3()
-            .rounded_md()
-            .border_1()
-            .border_color(Palette::accent())
-            .bg(rgba_opacity(self.color.background(true), 0.96))
+            .w(self.width)
+            .min_w(self.width)
+            .max_w(self.width)
+            .h(px(42.0))
+            .flex_shrink_0()
+            .overflow_hidden()
+            .bg(self.color.background(true))
+            .border_r_1()
+            .border_color(Palette::border())
             .text_size(px(11.0))
             .text_color(Palette::foreground())
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .text_ellipsis()
-            .child(self.title.clone())
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .pl(px(52.0))
+                    .pr(px(48.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(self.title.clone()),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(52.0))
+                    .text_size(px(9.5))
+                    .text_color(Palette::muted())
+                    .child(">_"),
+            )
     }
 }
 
@@ -695,6 +734,7 @@ pub struct WorkspaceView {
     background_metrics: WorkspaceBackgroundMetrics,
     tab_scroll: ScrollHandle,
     tab_menu: Option<TabMenuState>,
+    tab_drag: Option<TabDragState>,
     last_tab_gap_click: Option<Instant>,
     screen: WorkspaceScreen,
     settings_tab_open: bool,
@@ -1021,6 +1061,7 @@ impl WorkspaceView {
             background_metrics: WorkspaceBackgroundMetrics::default(),
             tab_scroll: ScrollHandle::new(),
             tab_menu: None,
+            tab_drag: None,
             last_tab_gap_click: None,
             screen: WorkspaceScreen::Terminal,
             settings_tab_open: false,
@@ -5970,6 +6011,7 @@ impl WorkspaceView {
                 px(244.0),
             )
         };
+        let tab_drag_active = self.tab_drag.is_some();
         div()
             .id("workspace-tab-list")
             .relative()
@@ -5979,13 +6021,36 @@ impl WorkspaceView {
             .bg(Palette::surface_muted())
             .border_b_1()
             .border_color(Palette::border())
+            .capture_any_mouse_up(cx.listener(|this, event: &MouseUpEvent, _, cx| {
+                if event.button == MouseButton::Left && this.tab_drag.take().is_some() {
+                    tracing::debug!(
+                        target: "nexus::tab_drag",
+                        "tab drag state cleared on pointer release"
+                    );
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.tab_drag.take().is_some() {
+                        tracing::debug!(
+                            target: "nexus::tab_drag",
+                            "tab drag state cleared after pointer release outside tab bar"
+                        );
+                        cx.notify();
+                    }
+                }),
+            )
             .child(
                 div()
                     .id("window-drag-area")
                     .w(px(92.0))
                     .h_full()
                     .flex_shrink_0()
-                    .window_control_area(WindowControlArea::Drag),
+                    .when(!tab_drag_active, |this| {
+                        this.window_control_area(WindowControlArea::Drag)
+                    }),
             )
             .child(
                 div()
@@ -5997,35 +6062,77 @@ impl WorkspaceView {
                     .overflow_hidden()
                     .on_drag_move::<TabDragPayload>(cx.listener(
                         move |this, event: &DragMoveEvent<TabDragPayload>, _, cx| {
+                            let (dragged_tab_id, dragged_width) = {
+                                let dragged = event.drag(cx);
+                                (dragged.tab_id, dragged.width)
+                            };
+                            let Some(current_index) =
+                                this.tabs.iter().position(|tab| tab.id == dragged_tab_id)
+                            else {
+                                this.tab_drag = None;
+                                cx.notify();
+                                return;
+                            };
+
+                            if this.tab_drag.is_none() {
+                                this.tab_drag = Some(TabDragState {
+                                    tab_id: dragged_tab_id,
+                                    origin_index: current_index,
+                                    target_index: current_index,
+                                });
+                                tracing::debug!(
+                                    target: "nexus::tab_drag",
+                                    tab_id = %dragged_tab_id,
+                                    origin_index = current_index,
+                                    tab_width = ?dragged_width,
+                                    "tab drag entered strip-reorder mode; source slot is now a placeholder"
+                                );
+                                cx.notify();
+                            }
+
                             if this.tabs.len() < 2 {
                                 return;
                             }
+
                             let pointer_x = event.event.position.x;
-                            let mut terminal_right = event.bounds.origin.x;
+                            let strip_left = event.bounds.origin.x;
+                            let mut terminal_right = strip_left;
                             for _ in 0..this.tabs.len() {
                                 terminal_right += tab_width;
                             }
-                            if pointer_x < event.bounds.origin.x || pointer_x >= terminal_right {
-                                return;
-                            }
-                            let dragged = event.drag(cx);
-                            let mut target_index = 0usize;
-                            let mut boundary = event.bounds.origin.x + tab_width;
-                            while target_index + 1 < this.tabs.len() && pointer_x >= boundary {
-                                target_index += 1;
-                                boundary += tab_width;
-                            }
-                            let from = this.tabs.iter().position(|tab| tab.id == dragged.tab_id);
-                            if this.move_tab_to_index(dragged.tab_id, target_index) {
+
+                            // Clamp to the first/last terminal-tab slot so dragging slightly past
+                            // the strip edge still gives the familiar browser-style end insertion.
+                            let target_index = if pointer_x < strip_left {
+                                0
+                            } else if pointer_x >= terminal_right {
+                                this.tabs.len().saturating_sub(1)
+                            } else {
+                                let mut target_index = 0usize;
+                                let mut boundary = strip_left + tab_width;
+                                while target_index + 1 < this.tabs.len()
+                                    && pointer_x >= boundary
+                                {
+                                    target_index += 1;
+                                    boundary += tab_width;
+                                }
+                                target_index
+                            };
+
+                            let from = this.tabs.iter().position(|tab| tab.id == dragged_tab_id);
+                            if this.move_tab_to_index(dragged_tab_id, target_index) {
+                                if let Some(state) = this.tab_drag.as_mut() {
+                                    state.target_index = target_index;
+                                }
                                 tracing::debug!(
                                     target: "nexus::tab_drag",
-                                    tab_id = %dragged.tab_id,
+                                    tab_id = %dragged_tab_id,
                                     from_index = ?from,
                                     to_index = target_index,
-                                    "GPUI native tab drag moved tab to a new slot"
+                                    "tab placeholder moved; neighboring tabs reflowed around it"
                                 );
                                 if let Some(index) =
-                                    this.tabs.iter().position(|tab| tab.id == dragged.tab_id)
+                                    this.tabs.iter().position(|tab| tab.id == dragged_tab_id)
                                 {
                                     this.tab_scroll.scroll_to_item(index);
                                 }
@@ -6035,14 +6142,18 @@ impl WorkspaceView {
                     ))
                     .on_drop::<TabDragPayload>(cx.listener(
                         |this, dragged: &TabDragPayload, _, cx| {
+                            let final_index = this
+                                .tabs
+                                .iter()
+                                .position(|tab| tab.id == dragged.tab_id);
+                            let drag_state = this.tab_drag.take();
                             tracing::info!(
                                 target: "nexus::tab_drag",
                                 tab_id = %dragged.tab_id,
-                                final_index = ?this
-                                    .tabs
-                                    .iter()
-                                    .position(|tab| tab.id == dragged.tab_id),
-                                "GPUI native tab drag completed"
+                                origin_index = ?drag_state.map(|state| state.origin_index),
+                                target_index = ?drag_state.map(|state| state.target_index),
+                                final_index = ?final_index,
+                                "tab drag completed in the tab strip"
                             );
                             cx.notify();
                         },
@@ -6092,6 +6203,9 @@ impl WorkspaceView {
                         let tab_group: SharedString = format!("tab-hover-{index}").into();
                         let tab_color = tab.color;
                         let tab_id = tab.id;
+                        let dragging_source = self
+                            .tab_drag
+                            .is_some_and(|state| state.tab_id == tab_id);
 
                         div()
                             .id(SharedString::from(tab.id.to_string()))
@@ -6115,6 +6229,7 @@ impl WorkspaceView {
                             .bg(tab_color.background(selected))
                             .border_r_1()
                             .border_color(Palette::border())
+                            .when(dragging_source, |this| this.opacity(0.0))
                             .hover(|this| this.bg(tab_color.background(true)))
                             .on_mouse_down(
                                 MouseButton::Right,
@@ -6153,26 +6268,24 @@ impl WorkspaceView {
                                     tab_id,
                                     title: title.clone(),
                                     color: tab_color,
+                                    width: tab_width,
                                 },
-                                |dragged, _, _, cx| {
+                                |dragged, cursor_offset, _, cx| {
                                     tracing::debug!(
                                         target: "nexus::tab_drag",
                                         tab_id = %dragged.tab_id,
-                                        "GPUI native tab drag started"
+                                        cursor_offset_x = ?cursor_offset.x,
+                                        cursor_offset_y = ?cursor_offset.y,
+                                        tab_width = ?dragged.width,
+                                        "GPUI native tab drag started with source-relative cursor offset"
                                     );
                                     cx.new(|_| TabDragPreview {
                                         title: dragged.title.clone(),
                                         color: dragged.color,
+                                        width: dragged.width,
                                     })
                                 },
                             )
-                            .drag_over::<TabDragPayload>(move |style, dragged, _, _| {
-                                if dragged.tab_id == tab_id {
-                                    style
-                                } else {
-                                    style.bg(rgba_opacity(Palette::accent(), 0.18))
-                                }
-                            })
                             .child(
                                 div()
                                     .id(("select-tab", index))
@@ -6369,7 +6482,9 @@ impl WorkspaceView {
                             .flex_1()
                             .min_w(px(24.0))
                             .h_full()
-                            .window_control_area(WindowControlArea::Drag)
+                            .when(!tab_drag_active, |this| {
+                                this.window_control_area(WindowControlArea::Drag)
+                            })
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, window, cx| {

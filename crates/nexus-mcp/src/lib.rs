@@ -2,7 +2,7 @@
 //!
 //! The application process owns the [`ContextGateway`]. External MCP hosts
 //! launch `nexus-mcp-stdio`, which forwards protocol messages over a protected
-//! local Unix socket. No SQLite connection or GPUI entity crosses this boundary.
+//! local Unix socket. No `SQLite` connection or GPUI entity crosses this boundary.
 
 use directories::ProjectDirs;
 use keyring::Entry;
@@ -75,21 +75,21 @@ impl McpServer {
     }
 
     #[must_use]
-    pub fn handle(&self, request: Value) -> Value {
+    pub fn handle(&self, request: &Value) -> Value {
         let notification = request.get("id").is_none();
         let id = request.get("id").cloned().unwrap_or(Value::Null);
         if request.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
             return if notification {
                 Value::Null
             } else {
-                rpc_error(id, -32600, "Invalid Request")
+                rpc_error(&id, -32600, "Invalid Request")
             };
         }
         let Some(method) = request.get("method").and_then(Value::as_str) else {
             return if notification {
                 Value::Null
             } else {
-                rpc_error(id, -32600, "Invalid Request")
+                rpc_error(&id, -32600, "Invalid Request")
             };
         };
         let result = match method {
@@ -117,7 +117,7 @@ impl McpServer {
         }
         match result {
             Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
-            Err((code, message)) => rpc_error(id, code, &message),
+            Err((code, message)) => rpc_error(&id, code, &message),
         }
     }
 
@@ -148,14 +148,14 @@ impl McpServer {
             tools.push(tool(
                 "nexus_get_active_context",
                 "Get active Nexus context",
-                json!({"type": "object", "properties": {}, "additionalProperties": false}),
+                &json!({"type": "object", "properties": {}, "additionalProperties": false}),
             ));
         }
         if self.config.allow_command_history {
             tools.push(tool(
                 "nexus_get_recent_history",
                 "Get bounded recent user commands from the active session or workspace",
-                json!({
+                &json!({
                     "type": "object",
                     "properties": {
                         "scope": {"type": "string", "enum": ["active_session", "active_tab", "workspace"]},
@@ -168,7 +168,7 @@ impl McpServer {
             tools.push(tool(
                 "nexus_search_history",
                 "Search bounded Nexus command history",
-                json!({
+                &json!({
                     "type": "object",
                     "required": ["query"],
                     "properties": {
@@ -185,7 +185,7 @@ impl McpServer {
             tools.push(tool(
                 "nexus_search_workspace",
                 "Search text and paths inside the active Project Workspace",
-                json!({
+                &json!({
                     "type": "object",
                     "required": ["query"],
                     "properties": {
@@ -201,7 +201,7 @@ impl McpServer {
             tools.push(tool(
                 "nexus_get_last_failure",
                 "Get the most recent failed user command in the active session",
-                json!({"type": "object", "properties": {}, "additionalProperties": false}),
+                &json!({"type": "object", "properties": {}, "additionalProperties": false}),
             ));
         }
         tools
@@ -223,7 +223,7 @@ impl McpServer {
                         self.config.disclose_absolute_paths,
                         self.config.disclose_host_labels,
                     )
-                    .map_err(context_rpc_error)?,
+                    .map_err(|error| context_rpc_error(&error))?,
             )
             .map_err(|error| (-32603, error.to_string()))?,
             "nexus://context/history/recent" if self.config.allow_command_history => {
@@ -263,7 +263,7 @@ impl McpServer {
                             self.config.disclose_absolute_paths,
                             self.config.disclose_host_labels,
                         )
-                        .map_err(context_rpc_error)?,
+                        .map_err(|error| context_rpc_error(&error))?,
                 )
             }
             "nexus_get_recent_history" if self.config.allow_command_history => {
@@ -304,7 +304,7 @@ impl McpServer {
                                 timeout: Duration::from_secs(2),
                             },
                         )
-                        .map_err(context_rpc_error)?,
+                        .map_err(|error| context_rpc_error(&error))?,
                 )
             }
             "nexus_get_last_failure" if self.config.allow_failure_summary => {
@@ -354,11 +354,11 @@ impl McpServer {
                 grants: self.grants.clone(),
                 disclose_absolute_paths: self.config.disclose_absolute_paths,
             })
-            .map_err(context_rpc_error)
+            .map_err(|error| context_rpc_error(&error))
     }
 }
 
-fn tool(name: &str, description: &str, input_schema: Value) -> Value {
+fn tool(name: &str, description: &str, input_schema: &Value) -> Value {
     json!({
         "name": name,
         "description": description,
@@ -477,7 +477,7 @@ fn bool_arg(arguments: &Value, key: &str) -> Result<Option<bool>, (i64, String)>
     }
 }
 
-fn context_rpc_error(error: ContextError) -> (i64, String) {
+fn context_rpc_error(error: &ContextError) -> (i64, String) {
     match error {
         ContextError::PermissionDenied => (-32003, error.to_string()),
         ContextError::NoActiveContext => (-32004, error.to_string()),
@@ -486,7 +486,7 @@ fn context_rpc_error(error: ContextError) -> (i64, String) {
     }
 }
 
-fn rpc_error(id: Value, code: i64, message: &str) -> Value {
+fn rpc_error(id: &Value, code: i64, message: &str) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -596,9 +596,8 @@ fn start_unix_server(
 
 #[cfg(unix)]
 fn handle_ipc_stream(stream: std::os::unix::net::UnixStream, token: &str, server: &McpServer) {
-    let mut writer = match stream.try_clone() {
-        Ok(writer) => writer,
-        Err(_) => return,
+    let Ok(mut writer) = stream.try_clone() else {
+        return;
     };
     let reader = BufReader::new(stream);
     let mut line = String::new();
@@ -612,11 +611,11 @@ fn handle_ipc_stream(stream: std::os::unix::net::UnixStream, token: &str, server
     }
     let response = match serde_json::from_str::<IpcRequest>(&line) {
         Ok(request) if constant_time_eq(request.token.as_bytes(), token.as_bytes()) => {
-            server.handle(request.message)
+            server.handle(&request.message)
         }
-        Ok(_) => rpc_error(Value::Null, -32003, "Invalid MCP integration capability"),
+        Ok(_) => rpc_error(&Value::Null, -32003, "Invalid MCP integration capability"),
         Err(error) => rpc_error(
-            Value::Null,
+            &Value::Null,
             -32700,
             &format!("Invalid IPC message: {error}"),
         ),
@@ -687,17 +686,16 @@ fn socket_path(profile_id: &str) -> Result<PathBuf, McpError> {
 }
 
 fn load_or_create_token(profile_id: &str) -> Result<String, McpError> {
-    match load_token(profile_id) {
-        Ok(token) => Ok(token),
-        Err(_) => {
-            let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-            let entry = Entry::new(KEYCHAIN_SERVICE, profile_id)
-                .map_err(|error| McpError::Keychain(error.to_string()))?;
-            entry
-                .set_password(&token)
-                .map_err(|error| McpError::Keychain(error.to_string()))?;
-            Ok(token)
-        }
+    if let Ok(token) = load_token(profile_id) {
+        Ok(token)
+    } else {
+        let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let entry = Entry::new(KEYCHAIN_SERVICE, profile_id)
+            .map_err(|error| McpError::Keychain(error.to_string()))?;
+        entry
+            .set_password(&token)
+            .map_err(|error| McpError::Keychain(error.to_string()))?;
+        Ok(token)
     }
 }
 
@@ -767,7 +765,7 @@ mod tests {
 
     #[test]
     fn initialize_declares_only_read_only_resources_and_tools() {
-        let response = server().handle(json!({
+        let response = server().handle(&json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": "initialize",
@@ -779,7 +777,7 @@ mod tests {
 
     #[test]
     fn unknown_mutating_tool_is_denied() {
-        let response = server().handle(json!({
+        let response = server().handle(&json!({
             "jsonrpc": "2.0",
             "id": 2,
             "method": "tools/call",
@@ -790,7 +788,7 @@ mod tests {
 
     #[test]
     fn notifications_do_not_produce_protocol_responses() {
-        let response = server().handle(json!({
+        let response = server().handle(&json!({
             "jsonrpc": "2.0",
             "method": "notifications/initialized"
         }));
@@ -799,7 +797,7 @@ mod tests {
 
     #[test]
     fn tool_arguments_are_validated_locally_before_dispatch() {
-        let response = server().handle(json!({
+        let response = server().handle(&json!({
             "jsonrpc": "2.0",
             "id": 3,
             "method": "tools/call",

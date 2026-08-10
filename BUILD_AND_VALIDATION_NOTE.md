@@ -887,3 +887,11 @@ Target-Mac `it86compile.md` exposed one compile blocker in `nexus-context` and a
 # Iteration 88 validation note
 
 The iteration-87 target log reports a single GPUI `on_drop` type-inference compile blocker and four `nexus-context` Clippy findings. Iteration 88 repairs that complete supplied inventory without weakening the lint policy. The packaging host has no Rust toolchain or macOS runtime, so the authoritative target sequence remains `fmt -> check(all targets/features) -> clippy -D warnings -> test(all features) -> just run-ai-trace`. `/workspace/projects/nexus-terminal/current` must not be replaced until that sequence succeeds.
+
+# Iteration 89 — target-Mac tab DnD / MCP / intent validation note
+
+`it88test.md` establishes that iteration 88 passes full workspace `cargo check`, while Clippy reaches `nexus-mcp` and reports seven first-party diagnostics, and the test matrix reaches runtime tests with two `nexus-local-intent` failures for incomplete SSH/traceroute intents. Iteration 89 repairs exactly that supplied native inventory.
+
+The live tab issue is treated as a GPUI presentation/ownership problem rather than a reason to abandon native typed DnD. The fixed `188×34` drag card is replaced by a preview matching the dynamic source width and 42 px height. A GPUI-event-driven presentation state hides the source as an in-flow placeholder and moves that placeholder through the strip, so neighboring tabs reflow around the intended insertion point. Raw `pressed_button` polling remains forbidden. Blank `WindowControlArea::Drag` zones are disabled only while the tab drag is active.
+
+Packaging-host validation remains dependency-free because this environment has no Rust toolchain or macOS runtime. Promotion requires a fresh target-Mac `fmt -> check -> clippy -D warnings -> test -> live DnD` pass.

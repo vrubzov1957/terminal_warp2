@@ -53,10 +53,10 @@ check(
     and "event.drag(cx)" in workspace,
 )
 check(
-    "typed GPUI tab drag still has one drop path and no manual drag-state fallback",
+    "typed GPUI tab drag keeps one framework drop path without raw pressed-button fallback",
     ".on_drop::<TabDragPayload>" in workspace
-    and "struct TabDragState" not in workspace
-    and "pressed_button" not in workspace[workspace.find("fn render_top_bar"):workspace.find("fn render_top_bar") + 20000],
+    and "event.drag(cx)" in workspace
+    and "pressed_button" not in workspace[workspace.find("fn render_top_bar"):workspace.find("fn render_top_bar") + 22000],
 )
 
 # nexus-context: all nine hidden/visible pedantic findings represented by the supplied run are

@@ -123,6 +123,19 @@ pub fn retrieve_candidates<'a>(
             .find(|recipe| recipe.id == score.action_id)
             .map(|recipe| (score, recipe))
     });
+    let mut non_other_actions = actions.iter().filter(|score| score.action_id != "other");
+    let leading_non_other_action = non_other_actions.next();
+    let second_non_other_probability = non_other_actions
+        .next()
+        .map_or(0.0, |score| score.probability);
+    // When "other" wins, a clearly separated secondary action is still useful as an abstention
+    // signal.  We never promote it into a command here; it can only prevent an unrelated
+    // anchor-free recipe from leaking through when the recognizable intent is incomplete.
+    let leading_non_other_is_distinct = leading_non_other_action.is_some_and(|score| {
+        score.probability >= 0.03
+            && (second_non_other_probability <= f32::EPSILON
+                || score.probability >= second_non_other_probability * 2.0)
+    });
 
     // Automatic tips are selective predictions: a wrong command is much more annoying than no
     // command. Require a strong, well-separated exact action before Cactus is even called.
@@ -175,12 +188,36 @@ pub fn retrieve_candidates<'a>(
         };
     }
 
+    // A recognizable explicit intent with a mandatory entity must fail closed when that entity
+    // is absent. Without this guard an incomplete request such as "ssh connect" can leak into
+    // unrelated anchor-free actions from the same broad semantic neighborhood.
+    if request.invocation.is_explicit()
+        && let Some((score, recipe)) = top_recipe
+        && score.action_id != "other"
+        && score.probability >= MIN_ACTION_SIGNAL_PROBABILITY
+        && !anchors_compatible(recipe, &parsed)
+    {
+        tracing::info!(
+            target: "nexus::intent_tip",
+            generation = request.generation,
+            abstain_reason = "required_entity_missing",
+            action = %recipe.id,
+            probability = score.probability,
+            "explicit command-tip intent is recognizable but missing a required technical entity; abstaining before neighborhood fallback"
+        );
+        return CandidateSelection {
+            parsed,
+            gate,
+            families,
+            actions,
+            candidates: Vec::new(),
+        };
+    }
+
     if request.invocation.is_explicit()
         && top_action_is_other
-        && let Some(likely) = actions
-            .iter()
-            .skip(1)
-            .find(|score| score.action_id != "other" && score.probability >= 0.20)
+        && leading_non_other_is_distinct
+        && let Some(likely) = leading_non_other_action
         && let Some(recipe) = recipes.iter().find(|recipe| recipe.id == likely.action_id)
         && !anchors_compatible(recipe, &parsed)
     {

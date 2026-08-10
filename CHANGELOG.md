@@ -1,3 +1,10 @@
+## 0.3.89 — 2026-08-10
+
+- Reworked GPUI tab dragging to browser/Warp-style in-strip reordering: the drag preview now matches the source tab geometry, the dragged source becomes a transparent placeholder, adjacent tabs reflow around the insertion slot, and titlebar window-drag zones are disabled while a tab drag is active.
+- Fixed all seven `nexus-mcp` Clippy diagnostics reported by the iteration-88 target run without weakening workspace lint policy.
+- Fixed the two `nexus-local-intent` regressions where recognizable but incomplete SSH/traceroute requests could fall through to unrelated anchor-free command recipes; incomplete explicit intents now fail closed.
+- Rewrote the iteration-87 and iteration-88 repository reports fully in Russian and added an iteration-89 Russian implementation/report contract.
+
 ## 0.3.88 — 2026-08-10
 
 - Repaired the iteration-87 target-Mac GPUI compile blocker by explicitly typing the native tab `on_drop` payload as `&TabDragPayload`, matching GPUI 0.2.2's `on_drop<T>(Fn(&T, ...))` contract.

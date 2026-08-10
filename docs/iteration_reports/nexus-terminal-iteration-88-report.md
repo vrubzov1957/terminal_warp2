@@ -1,25 +1,25 @@
-# Nexus Terminal — Iteration 88 report
+# Nexus Terminal — отчёт по итерации 88
 
 ## Статус: PARTIAL
 
-Iteration 88 repairs the complete native failure inventory supplied in `it87compile.md`: one blocking GPUI 0.2.2 type-inference error in tab `on_drop` plus four remaining Rust 1.97.1 Clippy findings in `nexus-context`. Dependency-free validation is green, but the packaging host still has no Rust toolchain/macOS runtime, so native compilation/Clippy/tests and live GPUI behavior remain release gates.
+Итерация 88 устраняет полный набор нативных проблем из `it87compile.md`: блокирующую ошибку вывода типа GPUI 0.2.2 в обработчике `on_drop` вкладок и четыре оставшихся замечания Rust 1.97.1 Clippy в `nexus-context`. Проверки, не требующие Rust toolchain, проходят. Нативная сборка/Clippy/тесты и живая проверка GPUI на упаковочной машине недоступны, поэтому они остаются release gates.
 
-## Что найдено
+## Что было исправлено
 
-- `nexus-ui/workspace.rs`: `on_drop::<TabDragPayload>(cx.listener(|this, dragged, ...|))` did not give `Context::listener` enough information to infer its event generic. GPUI's drop payload is `&T`, so the callback now explicitly receives `dragged: &TabDragPayload`.
-- `nexus-context`: two redaction assignments allocated fresh `String`s even though the destination strings already existed; they now use `clone_into`.
-- `nexus-context`: active workspace id assignment now uses `clone_from`.
-- `nexus-context`: `ContextLimits` is a small policy snapshot made entirely of copy types, so it derives `Copy` and can remain an ergonomic by-value argument without triggering `needless_pass_by_value`.
-- Adjacent path-redaction code now borrows the display-root `PathBuf` while deriving the relative cwd instead of cloning it.
-- Because the supplied Clippy run aborted in `nexus-context` before it could lint `nexus-ui`, iteration 88 also performs a proactive UI pass over the same high-confidence Rust 1.97 pedantic patterns: direct assignment clones were converted to `clone_from`/`clone_into`, and non-default `map(...).unwrap_or(_else)` fallbacks were normalized to `map_or`/`map_or_else`. This does not relax the workspace lint policy.
+- В `nexus-ui/workspace.rs` callback `on_drop::<TabDragPayload>(cx.listener(...))` теперь явно принимает `dragged: &TabDragPayload`. Это соответствует контракту GPUI 0.2.2 и устраняет `E0282`, который возникал из-за независимого generic-параметра `Context::listener`.
+- В `nexus-context` две операции redaction больше не создают новые `String` поверх уже выделенной памяти: используется `clone_into`.
+- Присваивание идентификатора активного Project Workspace переведено на `clone_from`.
+- `ContextLimits` — небольшой policy snapshot, полностью состоящий из copy-типов; он теперь реализует `Copy`, поэтому удобный by-value API сохраняется без `needless_pass_by_value`.
+- Соседний код редактирования путей больше не клонирует `PathBuf` только ради вычисления относительного `cwd`.
+- Поскольку предоставленный Clippy-запуск оборвался в `nexus-context`, выполнена дополнительная статическая ревизия `nexus-ui` по тем же высоковероятным pedantic-паттернам: assignment-clone и `map(...).unwrap_or(_else)` с недефолтными fallback приведены к актуальным формам без ослабления lint policy.
 
-## Перепроверка того же класса ошибок
+## Защита от повторения ошибки
 
-The new iteration-88 validator scans the Rust tree for the exact nested generic GPUI listener inference hazard (`on_drop::<T>(cx.listener(...))` / `on_drag_move::<T>(cx.listener(...))` with an untyped event parameter), verifies the target-reported context assignment-clone spellings are absent, checks the proactive `nexus-ui` assignment-clone / non-default map-fallback cleanup, and confirms the workspace `all + pedantic` lint contract was not weakened.
+Валидатор итерации 88 сканирует Rust-дерево на вложенные generic GPUI listeners вида `on_drop::<T>(cx.listener(...))` и `on_drag_move::<T>(cx.listener(...))` с нетипизированным event/payload-параметром. Также он проверяет отсутствие точных assignment-clone шаблонов из target-лога и подтверждает, что `clippy::all + clippy::pedantic` остаются включёнными.
 
-Historical iteration-87 metadata validation was made forward-compatible with later candidate numbers.
+Исторический валидатор итерации 87 сделан совместимым с последующими номерами candidate, чтобы он проверял смысловой контракт, а не фиксировал конкретный путь старой итерации.
 
-## Изменённые/новые файлы
+## Основные изменённые файлы
 
 - `crates/nexus-ui/src/workspace.rs`
 - `crates/nexus-ui/src/pane.rs`
@@ -36,23 +36,17 @@ Historical iteration-87 metadata validation was made forward-compatible with lat
 - `docs/iteration_reports/nexus-terminal-iteration-88-report.md`
 - `MANIFEST.sha256`
 
-## Проверки
+## Проверки на упаковочной машине
 
-Packaging-host checks are dependency-free only because `cargo`, `rustc`, `rustfmt`, `clippy-driver`, `just` and `zsh` are unavailable here.
+- `python3 scripts/static-validate.py` — PASS.
+- Dependency-free валидаторы до итерации 88 — PASS; итерация 87 — **14/14**, итерация 88 — **15/15**.
+- Router / Action Router / TipGate / tip-policy / model-bundle gates из `scripts/check.sh` — PASS до нативной стадии.
+- Python compile, Bash syntax, JSON и TOML parsing — PASS.
+- В изменённых исходниках и отчётах нет trailing whitespace.
+- `bash scripts/check.sh` доходит до первого Cargo gate и останавливается с `cargo: command not found` (`127`). Это ограничение среды, а не заявленный нативный PASS.
+- Финальный `MANIFEST.sha256` и чистая распаковка ZIP перепроверялись при упаковке.
 
-Executed packaging-host checks:
-
-- `python3 scripts/static-validate.py` → PASS (`537` files before final manifest regeneration).
-- dependency-free iteration validators through 88 → PASS; iteration 87 `14/14`, iteration 88 `15/15`.
-- router/action-router/TipGate/tip-policy/model-bundle gates invoked by `scripts/check.sh` → PASS before the native stage.
-- Python compile, Bash syntax, JSON (`11`) and TOML (`40`) parsing → PASS.
-- changed source/report files contain no trailing whitespace. Historical documentation whitespace was not rewritten as part of this repair.
-- `bash scripts/check.sh` reaches the first native gate and stops with `cargo: command not found` (`127`).
-- final `MANIFEST.sha256` and clean ZIP extraction are regenerated and verified during packaging.
-
-The Cargo stop is an environment limitation, not a claimed native pass.
-
-## Что обязательно проверить на target Mac
+## Что оставалось проверить на целевом Mac
 
 ```bash
 cargo fmt --all -- --check
@@ -62,4 +56,4 @@ cargo test --workspace --all-features
 just run-ai-trace
 ```
 
-The previous Clippy run did not prove `nexus-ui` and every later target lint-clean because hard errors aborted the graph. `current` therefore must not be promoted until the target-Mac matrix is green.
+Target-запуск Clippy до итерации 88 ещё не доказывал чистоту `nexus-ui` и последующих crate, поскольку граф был прерван более ранними hard errors. До полной зелёной матрицы `current` не продвигается.

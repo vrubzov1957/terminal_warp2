@@ -1,23 +1,23 @@
-# Nexus Terminal — Iteration 87 report
+# Nexus Terminal — отчёт по итерации 87
 
 ## Статус: PARTIAL
 
-Iteration 87 repairs the complete native failure inventory supplied in `it86compile.md`. The target run exposed one Rust compile blocker in `nexus-context` and six actionable Clippy diagnostics: four unreadable SFTP octal literals plus `needless_pass_by_value` and `type_complexity` in the environment-specific PATH cache. All supplied findings are repaired. Dependency-free validation is green, but the packaging host has no Rust toolchain/macOS runtime, so native compilation/Clippy/tests and live GPUI behavior are still release gates.
+Итерация 87 устраняет полный набор нативных ошибок, зафиксированных в `it86compile.md`. На целевом Mac был обнаружен один блокирующий compile-error в `nexus-context` и шесть новых замечаний Clippy: четыре нечитаемых восьмеричных литерала SFTP, а также `needless_pass_by_value` и `type_complexity` в кэше `PATH`. Все замечания из предоставленного запуска исправлены. Проверки, не требующие Rust toolchain, проходят, однако на упаковочной машине нет `cargo`/`rustc` и macOS/GPUI runtime, поэтому нативная сборка, Clippy, тесты и интерактивная проверка интерфейса остаются обязательными release gates.
 
-## Что найдено по логам
+## Что было исправлено
 
-- `nexus-context`: `display_root` has type `Option<&Path>`. Calling `.cloned()` here tries to produce an owned `Path`, which is not the correct owned path type and fails on the target compiler. The code now uses `Path::to_path_buf` explicitly.
-- `nexus-ergonomics`: `refresh_environment_path_cache` unnecessarily owned a `String`; it now borrows `&str`. The nested `Arc<RwLock<HashMap<String, Option<Vec<String>>>>>` cache type is named once as `EnvironmentPathCaches`.
-- `nexus-ui`: the workspace environment digest is passed as `as_str()` and is no longer cloned just to refresh the executable cache.
-- `nexus-ssh`: the four POSIX mode masks retain exactly the same octal values but use readable digit separators required by the active pedantic lint set.
+- В `nexus-context` значение `display_root` имеет тип `Option<&Path>`. Некорректный вызов `.cloned()` заменён на явное создание `PathBuf` через `Path::to_path_buf`.
+- В `nexus-ergonomics` `refresh_environment_path_cache` больше не забирает `String` без необходимости: digest передаётся как `&str`. Сложный тип кэша `Arc<RwLock<HashMap<String, Option<Vec<String>>>>>` вынесен в именованный alias `EnvironmentPathCaches`.
+- В `nexus-ui` digest окружения передаётся через `as_str()` и не клонируется только ради обновления кэша исполняемых файлов.
+- В `nexus-ssh` четыре POSIX-маски файлов сохраняют прежние численные значения, но записаны с разделителями разрядов, требуемыми текущим pedantic-набором Clippy.
 
 ## Дополнительная перепроверка
 
-The iteration-87 validator scans all Rust sources under `crates/` and `tools/` for long unseparated octal literals of the same class, not only the four reported lines. The exact invalid `display_root.cloned()` spelling is also guarded. Historical iteration-86 validation was made forward-compatible with the named cache alias instead of freezing the old nested type spelling.
+Валидатор итерации 87 сканирует все Rust-файлы в `crates/` и `tools/` на тот же класс длинных восьмеричных литералов без разделителей, а не только четыре строки из лога. Отдельно запрещён возврат точного ошибочного шаблона `display_root.cloned()`. Исторический валидатор итерации 86 сделан совместимым с последующими эквивалентными рефакторингами, чтобы именованный alias кэша не считался регрессией.
 
-No Cactus/LLM behavior, SSH protocol semantics, GPUI tab DnD behavior, Cargo dependency versions, or workspace `clippy::all + clippy::pedantic` policy was loosened.
+Поведение Cactus/LLM, SSH-протокол, UX вкладок GPUI, версии Cargo-зависимостей и политика `clippy::all + clippy::pedantic` в этой итерации не ослаблялись и не менялись.
 
-## Изменённые/новые файлы
+## Основные изменённые файлы
 
 - `crates/nexus-context/src/lib.rs`
 - `crates/nexus-ergonomics/src/lib.rs`
@@ -35,17 +35,17 @@ No Cactus/LLM behavior, SSH protocol semantics, GPUI tab DnD behavior, Cargo dep
 - `docs/iteration_reports/nexus-terminal-iteration-87-report.md`
 - `MANIFEST.sha256`
 
-## Проверки
+## Проверки на упаковочной машине
 
-- `python3 scripts/static-validate.py` → PASS.
-- historical iteration validators through 86 → PASS.
-- `python3 scripts/validate-iteration-87.py` → **14/14 PASS**.
-- Family Router / Action Router / TipGate / tip-policy / model-bundle gates through `scripts/check.sh` → PASS before native stage.
-- `bash scripts/check.sh` → reaches the native gate and stops only because `cargo` is unavailable on the packaging host (`exit 127`).
-- Python/Bash/JSON/TOML/source-whitespace checks → PASS in the packaging pass.
-- `MANIFEST.sha256` and clean-extraction ZIP verification → regenerated and verified during final packaging.
+- `python3 scripts/static-validate.py` — PASS.
+- Исторические валидаторы до итерации 86 включительно — PASS.
+- `python3 scripts/validate-iteration-87.py` — **14/14 PASS**.
+- Family Router, Action Router, TipGate, tip-policy и model-bundle gates через `scripts/check.sh` — PASS до нативной стадии.
+- `bash scripts/check.sh` доходит до нативного этапа и останавливается только из-за отсутствия `cargo` на упаковочной машине (`exit 127`).
+- Python/Bash/JSON/TOML и проверки пробелов в изменённых исходниках — PASS.
+- `MANIFEST.sha256` и чистая распаковка ZIP были перепроверены при финальной упаковке.
 
-## Что ещё обязательно проверить на target Mac
+## Что оставалось проверить на целевом Mac
 
 ```bash
 cargo fmt --all -- --check
@@ -55,10 +55,10 @@ cargo test --workspace --all-features
 just run-ai-trace
 ```
 
-The previous Clippy run stopped while hard errors still existed, so only a fresh complete run can prove that no additional downstream diagnostics were hidden behind them.
+Предыдущий запуск Clippy завершился на hard errors, поэтому только новый полный запуск мог показать, не скрывались ли дополнительные diagnostics в более поздних crate.
 
 ## Известные ограничения
 
-- No Rust/Cargo/Clippy/rustfmt or macOS GPUI runtime is available on the packaging host.
-- Transitive future-Rust warnings for `block 0.1.6` and `proc-macro-error2 2.0.1` remain tracked dependency debt and are intentionally not patched in this narrow repair iteration.
-- `current` must not be promoted until the target-Mac native matrix is green.
+- На упаковочной машине отсутствуют Rust/Cargo/Clippy/rustfmt и macOS GPUI runtime.
+- Транзитивные future-Rust предупреждения для `block 0.1.6` и `proc-macro-error2 2.0.1` остаются отдельно отслеживаемым dependency debt и намеренно не маскируются локальными fork/patch в узкой compile-repair итерации.
+- `current` не должен продвигаться до зелёной нативной матрицы на целевом Mac.
