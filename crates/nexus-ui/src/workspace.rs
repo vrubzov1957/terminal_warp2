@@ -559,12 +559,12 @@ impl TabColor {
     fn swatch(self) -> gpui::Rgba {
         match self {
             Self::Standard => Palette::surface(),
-            Self::Ocean => gpui::rgb(0x365b7d),
-            Self::Teal => gpui::rgb(0x356c6a),
-            Self::Violet => gpui::rgb(0x5b537d),
-            Self::Rose => gpui::rgb(0x744f65),
-            Self::Amber => gpui::rgb(0x715d3e),
-            Self::Moss => gpui::rgb(0x4f684c),
+            Self::Ocean => gpui::rgb(0x0036_5b7d),
+            Self::Teal => gpui::rgb(0x0035_6c6a),
+            Self::Violet => gpui::rgb(0x005b_537d),
+            Self::Rose => gpui::rgb(0x0074_4f65),
+            Self::Amber => gpui::rgb(0x0071_5d3e),
+            Self::Moss => gpui::rgb(0x004f_684c),
         }
     }
 
@@ -4300,7 +4300,7 @@ impl WorkspaceView {
                     })
                     .children(messages.into_iter().enumerate().map(|(index, message)| {
                         let user = message.role == AiMessageRole::User;
-                        let content = if message.content.is_empty() {
+                        let message_body = if message.content.is_empty() {
                             "…".to_owned()
                         } else {
                             message.content
@@ -4338,7 +4338,7 @@ impl WorkspaceView {
                                     .text_size(px(10.0))
                                     .line_height(px(15.0))
                                     .text_color(Palette::foreground())
-                                    .child(content),
+                                    .child(message_body),
                             )
                     })),
             )
@@ -5515,7 +5515,7 @@ impl WorkspaceView {
             .flex()
             .items_center()
             .justify_center()
-            .bg(gpui::rgba(0x000000aa))
+            .bg(gpui::rgba(0x0000_00aa))
             .child(
                 div()
                     .w(px(470.0))
@@ -8853,7 +8853,7 @@ impl WorkspaceView {
             .flex()
             .items_center()
             .justify_center()
-            .bg(gpui::rgba(0x000000aa))
+            .bg(gpui::rgba(0x0000_00aa))
             .when_some(definition, |this, definition| {
                 let startup = definition
                     .startup
@@ -8966,7 +8966,7 @@ impl WorkspaceView {
             .flex()
             .items_center()
             .justify_center()
-            .bg(gpui::rgba(0x00000099))
+            .bg(gpui::rgba(0x0000_0099))
             .child(
                 div()
                     .w(px(430.0))

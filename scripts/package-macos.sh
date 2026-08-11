@@ -16,7 +16,7 @@ if ! "$ROOT/scripts/prepare-cactus-needle.sh"; then
   echo "[nexus-cactus] packaging without local command tips" >&2
 fi
 python3 scripts/generate-icons.py
-cargo build -p nexus-app --release
+"$ROOT/scripts/cargo-nexus.sh" build -p nexus-app --release
 
 rm -rf "$BUNDLE"
 mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources"

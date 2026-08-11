@@ -1,79 +1,79 @@
-# Nexus Terminal — Iteration 86 report
+# Nexus Terminal — Отчет об итерации 86
 
 ## Статус: PARTIAL
 
-Iteration 86 repairs the target-Mac compile blocker and the full visible Clippy inventory supplied in `it85compile.md`; the file itself truncates the beginning of the `nexus-context` diagnostics, so related context lint sites were audited and repaired proactively. Dependency-free checks are available on the packaging host, but the native Rust/GPUI matrix cannot be executed here because `cargo`, `rustc`, `rustfmt`, Clippy, `just`, `zsh`, and macOS GPUI/AppKit runtime are absent. The candidate therefore is not promoted to `current` until target-Mac validation succeeds.
+Итерация 86 устраняет ошибку компиляции на целевом Mac и весь видимый список предупреждений Clippy, предоставленный в `it85compile.md`; сам файл обрывает начало диагностики `nexus-context`, поэтому связанные места предупреждений контекста были проверены и исправлены упреждающе. Проверки без внешних зависимостей доступны на сборочном хосте, но матрица нативных проверок Rust/GPUI не может быть выполнена здесь из-за отсутствия `cargo`, `rustc`, `rustfmt`, Clippy, `just`, `zsh` и среды выполнения macOS GPUI/AppKit. Таким образом, кандидат не продвигается в `current` до успешной проверки на целевом Mac.
 
 ## Что сделано
 
-- Исправлен `E0282` в GPUI tab drag: `on_drag_move::<TabDragPayload>` теперь имеет concrete `DragMoveEvent<TabDragPayload>` callback type matching the pinned GPUI 0.2.2 API.
-- Сохранён framework-owned typed tab DnD; ручной mouse drag-state не возвращался.
-- Исправлен весь показанный Clippy inventory в `nexus-context`: docs, duplicate `must_use`, `Path` API, безопасные timestamps, borrowed error mapping.
-- Исправлен весь показанный inventory в `nexus-ergonomics`: derived default, probability precision, ownership, bool idiom, set instead of zero-sized map, bounded index conversions, Option/if idioms; structural exceptions kept local and documented.
-- Исправлен весь показанный inventory в `nexus-project-workspace`: docs, bool/int and timestamp conversions, `map_or_else`, clone/default initialization patterns, local capability-matrix rationale.
-- Исправлен весь показанный inventory в `nexus-ai`: docs, duplicate `must_use`, `map_or`, borrowed credential-store I/O errors.
-- Исправлен весь показанный inventory в `nexus-ssh`: ownership signatures, readable durations, large enum payload, must-use APIs, packet/port conversions, heap transfer buffer, map/filter/match idioms, tri-state rollback, unused receiver, and bounded telemetry rationale.
-- Сохранены workspace `clippy::all` + `clippy::pedantic`; ошибки не скрыты ослаблением глобальной lint policy.
-- Historical iteration-85 validator сделан forward-compatible с более новыми metadata, не меняя его iteration-85 functional invariants.
-- Добавлен iteration-86 dependency-free validator, который проверяет concrete compile repair и все классы ошибок из target log до native Cargo gates.
+- Исправлена ошибка `E0282` при перетаскивании вкладок GPUI: `on_drag_move::<TabDragPayload>` теперь имеет конкретный тип колбэка `DragMoveEvent<TabDragPayload>`, соответствующий зафиксированному API GPUI 0.2.2.
+- Сохранен типизированный механизмом фреймворка tab DnD; ручное состояние перетаскивания мышью не возвращалось.
+- Исправлен весь показанный список Clippy в `nexus-context`: документация, дублирующийся `must_use`, API `Path`, безопасные метки времени (timestamps), маппинг заимствованных ошибок.
+- Исправлен весь показанный список в `nexus-ergonomics`: производный default (derived default), точность вероятности, владение (ownership), идиомы bool, set вместо map нулевого размера, ограниченные преобразования индексов, идиомы Option/if; структурные исключения сохранены локально и задокументированы.
+- Исправлен весь показанный список в `nexus-project-workspace`: документация, преобразования bool/int и меток времени, `map_or_else`, паттерны инициализации clone/default, обоснование локальной матрицы возможностей.
+- Исправлен весь показанный список в `nexus-ai`: документация, дублирующийся `must_use`, `map_or`, заимствованные ошибки ввода-вывода хранилища учетных данных.
+- Исправлен весь показанный список в `nexus-ssh`: сигнатуры владения, читаемые длительности (durations), большая полезная нагрузка enum, API must-use, преобразования пакетов/портов, буфер передачи в куче, идиомы map/filter/match, трехпозиционный откат (tri-state rollback), неиспользуемый получатель (receiver) и обоснование ограниченной телеметрии.
+- Сохранены настройки workspace `clippy::all` + `clippy::pedantic`; ошибки не скрыты ослаблением глобальной политики предупреждений (lint policy).
+- Валидатор исторической итерации 85 сделан совместимым с более новыми метаданными без изменения его функциональных инвариантов итерации 85.
+- Добавлен валидатор итерации 86 без внешних зависимостей, который проверяет конкретное исправление компиляции и все классы ошибок из лога целевой системы до выполнения нативных проверок Cargo.
 
 ## Изменённые/новые файлы
 
-- `crates/nexus-ui/src/workspace.rs` → concrete GPUI drag-move event typing; minor compile-safe cleanup.
-- `crates/nexus-context/src/lib.rs` → context Clippy/type-safety repair.
-- `crates/nexus-ergonomics/src/next_command.rs` → derived default and localized `f32` count-to-probability conversion without changing the public confidence contract.
-- `crates/nexus-ergonomics/src/lib.rs` → ownership/collection/conversion/idiom Clippy repair.
-- `crates/nexus-project-workspace/src/lib.rs` → documentation lint repair.
-- `crates/nexus-project-workspace/src/model.rs` → local documented capability-matrix lint rationale.
-- `crates/nexus-project-workspace/src/registry.rs` → bool/timestamp conversion repair.
-- `crates/nexus-project-workspace/src/service.rs` → Option/clone/default initialization repair.
-- `crates/nexus-ai/src/lib.rs` → parser/docs/credential error-mapping Clippy repair.
-- `crates/nexus-ssh/src/askpass.rs` → duration and ownership repair.
-- `crates/nexus-ssh/src/model.rs` → `must_use`/Option fallback repair.
-- `crates/nexus-ssh/src/openssh.rs` → borrowed broker inputs, filter/read/hash idiom repair.
-- `crates/nexus-ssh/src/service.rs` → queue payload, ownership, must-use, duration/buffer/error-map repair.
-- `crates/nexus-ssh/src/sftp.rs` → checked packet lengths, match/Option repair, local telemetry rationale.
-- `crates/nexus-ssh/src/store.rs` → rollback-state enum, associated parser, sorting and port conversion repair.
-- `scripts/validate-iteration-85.py` → metadata check made forward-compatible.
-- `scripts/validate-iteration-86.py` → new compile/Clippy source contract.
-- `scripts/check.sh` → iteration-86 validator wired before native Cargo gates.
-- `docs/ITERATION_86_NATIVE_COMPILE_CLIPPY_REPAIR_2026-08-10.md` → repair rationale and target acceptance steps.
-- `docs/iteration_reports/nexus-terminal-iteration-86-report.md` → repository copy of this report.
-- `docs/IMPLEMENTATION_STATUS.md` → iteration-86 candidate status.
-- `.llm/project.json` → iteration 86 lineage/commands/limitations.
-- `.llm/decisions.md` → persistent repair decisions.
-- `CHANGELOG.md` → iteration-86 summary.
-- `BUILD_AND_VALIDATION_NOTE.md` → current target-Mac validation state.
-- `MANIFEST.sha256` → regenerated after final repository assembly.
+- `crates/nexus-ui/src/workspace.rs` → конкретная типизация события drag-move GPUI; небольшая очистка с сохранением компилируемости.
+- `crates/nexus-context/src/lib.rs` → исправление Clippy и безопасности типов в context.
+- `crates/nexus-ergonomics/src/next_command.rs` → производный default и локализованное преобразование количества в вероятность для `f32` без изменения публичного контракта уверенности.
+- `crates/nexus-ergonomics/src/lib.rs` → исправление владения/коллекций/преобразований/идиом Clippy.
+- `crates/nexus-project-workspace/src/lib.rs` → исправление предупреждений документации.
+- `crates/nexus-project-workspace/src/model.rs` → обоснование локальных предупреждений матрицы возможностей.
+- `crates/nexus-project-workspace/src/registry.rs` → исправление преобразований bool/timestamp.
+- `crates/nexus-project-workspace/src/service.rs` → исправление инициализации Option/clone/default.
+- `crates/nexus-ai/src/lib.rs` → исправление парсера/документации/маппинга ошибок учетных данных для Clippy.
+- `crates/nexus-ssh/src/askpass.rs` → исправление длительностей и владения.
+- `crates/nexus-ssh/src/model.rs` → исправление `must_use`/резервных вариантов Option.
+- `crates/nexus-ssh/src/openssh.rs` → заимствованные входные данные брокера, исправление идиом filter/read/hash.
+- `crates/nexus-ssh/src/service.rs` → полезная нагрузка очереди, владение, must-use, длительности/буфер/маппинг ошибок.
+- `crates/nexus-ssh/src/sftp.rs` → проверенная длина пакетов, исправление match/Option, обоснование локальной телеметрии.
+- `crates/nexus-ssh/src/store.rs` → enum состояния отката, связанный парсер, сортировка и исправление преобразования портов.
+- `scripts/validate-iteration-85.py` → проверка метаданных сделана совместимой с будущими версиями.
+- `scripts/validate-iteration-86.py` → новый контракт исходного кода компиляции/Clippy.
+- `scripts/check.sh` → валидатор итерации 86 подключен перед нативными проверками Cargo.
+- `docs/ITERATION_86_NATIVE_COMPILE_CLIPPY_REPAIR_2026-08-10.md` → обоснование исправлений и шаги приемки на целевой системе.
+- `docs/iteration_reports/nexus-terminal-iteration-86-report.md` → копия данного отчета в репозитории.
+- `docs/IMPLEMENTATION_STATUS.md` → статус кандидата итерации 86.
+- `.llm/project.json` → происхождение/команды/ограничения итерации 86.
+- `.llm/decisions.md` → решения по персистентным исправлениям.
+- `CHANGELOG.md` → сводка итерации 86.
+- `BUILD_AND_VALIDATION_NOTE.md` → текущее состояние проверки на целевом Mac.
+- `MANIFEST.sha256` → перегенерирован после финальной сборки репозитория.
 
 ## Архитектурные решения, важные для следующих итераций
 
-- GPUI typed DnD remains the tab-reorder owner. Compile repair must follow the pinned API instead of adding a second gesture system.
-- Workspace `clippy::all` and `clippy::pedantic` remain enabled. Structural exceptions are local and require rationale; correctness/conversion findings are fixed directly.
-- Timestamp conversion avoids `i128 -> i64` nanosecond casts and uses seconds + millisecond remainder.
-- Next-command statistical confidence keeps its established `f32` API; the unavoidable count-to-probability precision conversion is isolated in one documented helper so ranking thresholds and public types remain stable.
-- SSH delete rollback's three states are explicit (`missing runtime row`, `present NULL`, `present timestamp`) rather than nested `Option`.
-- Thread entrypoints intentionally own resources; they should not be rewritten to borrowed lifetimes solely for a style lint.
-- A target Clippy run that aborts in dependencies is not evidence that downstream crates are lint-clean. Fresh full target output remains mandatory after blocker repair.
+- Типизированный DnD GPUI остается владельцем изменения порядка вкладок (tab-reorder). Исправление компиляции должно следовать зафиксированному API вместо добавления второй системы жестов.
+- Включение `clippy::all` и `clippy::pedantic` для workspace сохранено. Структурные исключения являются локальными и требуют обоснования; ошибки корректности/преобразований исправляются напрямую.
+- Преобразование меток времени избегает приведения наносекунд `i128 -> i64` и использует секунды + остаток в миллисекундах.
+- Статистическая уверенность Next-command сохраняет свой установленный API `f32`; неизбежное преобразование точности из количества в вероятность изолировано в одном задокументированном помощнике, поэтому пороги ранжирования и публичные типы остаются стабильными.
+- Три состояния отката удаления SSH явные (`missing runtime row`, `present NULL`, `present timestamp`), а не вложенные `Option`.
+- Точки входа потоков намеренно владеют ресурсами; их не следует переписывать на заимствованные времена жизни (lifetimes) исключительно ради стилевого предупреждения.
+- Запуск Clippy на целевой системе, прервавшийся на зависимостях, не является доказательством отсутствия предупреждений в последующих крейтах. Свежий полный запуск на целевой системе остается обязательным после устранения блокировок.
 
 ## Проверки
 
-- `bash scripts/check.sh` → **failed at native Cargo gate only** (`exit 127`): all dependency-free checks before Cargo passed, then `scripts/check.sh: line 39: cargo: command not found`.
-- `python3 scripts/static-validate.py` (через `scripts/check.sh`) → **passed**, `531 files`, workspace manifest `9ce509531c0b`.
-- historical iteration validators 58–85 (через `scripts/check.sh`) → **passed**; iteration 85 remains `22/22`.
-- `python3 scripts/validate-iteration-86.py` → **passed, 40/40**.
-- Family Router / Action Router / TipGate / tip-policy / pre-Cactus model-bundle gates (через `scripts/check.sh`) → **passed**.
-- Python source parse (`ast.parse`) → **passed, 80 files**.
-- Bash syntax (`bash -n` for Bash/sh scripts under `scripts/`) → **passed, 8 files**.
-- JSON parse → **passed, 11 files**.
-- TOML parse → **passed, 40 files**.
-- source/config trailing-whitespace scan (`.rs/.py/.sh/.toml/.json/.yml/.yaml`) → **passed, 0 findings**.
-- `cargo fmt --all -- --check` → **not-run on packaging host**: `cargo`/Rust toolchain absent.
-- `cargo check --workspace --all-targets --all-features` → **not-run on packaging host**: `cargo`/Rust toolchain absent.
-- `cargo clippy --workspace --all-targets --all-features -- -D warnings` → **not-run on packaging host**: Cargo/Clippy absent. The target log stopped before every downstream crate could be linted, so a fresh full target run is still required.
-- `cargo test --workspace --all-features` → **not-run on packaging host**: `cargo`/Rust toolchain absent.
-- `sha256sum -c MANIFEST.sha256` → **passed, 530/530 repository files** (manifest excludes itself and caches/build outputs).
-- `unzip -t nexus-terminal-iteration-86-result.zip` → **passed**; a clean extraction also passed `sha256sum -c MANIFEST.sha256`, **530/530**.
+- `bash scripts/check.sh` → **сбой только на нативной стадии Cargo** (`exit 127`): все проверки без внешних зависимостей перед Cargo пройдены, затем `scripts/check.sh: line 39: cargo: command not found`.
+- `python3 scripts/static-validate.py` (через `scripts/check.sh`) → **успешно**, `531 файлов`, манифест workspace `9ce509531c0b`.
+- исторические валидаторы итераций 58–85 (через `scripts/check.sh`) → **успешно**; итерация 85 остается `22/22`.
+- `python3 scripts/validate-iteration-86.py` → **успешно, 40/40**.
+- проверки Family Router / Action Router / TipGate / tip-policy / комплекта моделей перед Cactus (через `scripts/check.sh`) → **успешно**.
+- разбор исходного кода Python (`ast.parse`) → **успешно, 80 файлов**.
+- синтаксис Bash (`bash -n` для скриптов Bash/sh в `scripts/`) → **успешно, 8 файлов**.
+- разбор JSON → **успешно, 11 файлов**.
+- разбор TOML → **успешно, 40 файлов**.
+- сканирование на концевые пробелы в исходниках/конфигах (`.rs/.py/.sh/.toml/.json/.yml/.yaml`) → **успешно, 0 замечаний**.
+- `cargo fmt --all -- --check` → **не запускалось на сборочном хосте**: отсутствует `cargo`/инструментарий Rust.
+- `cargo check --workspace --all-targets --all-features` → **не запускалось на сборочном хосте**: отсутствует `cargo`/инструментарий Rust.
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings` → **не запускалось на сборочном хосте**: отсутствуют Cargo/Clippy. Лог целевой системы остановился до того, как каждый последующий крейт мог быть проверен, поэтому свежий полный запуск на целевой системе по-прежнему требуется.
+- `cargo test --workspace --all-features` → **не запускалось на сборочном хосте**: отсутствует `cargo`/инструментарий Rust.
+- `sha256sum -c MANIFEST.sha256` → **успешно, 530/530 файлов репозитория** (манифест исключает сам себя и кэши/выходные данные сборки).
+- `unzip -t nexus-terminal-iteration-86-result.zip` → **успешно**; чистая распаковка также прошла `sha256sum -c MANIFEST.sha256`, **530/530**.
 
 ## Как собрать / запустить / проверить вручную
 
@@ -86,7 +86,7 @@ cargo test --workspace --all-features
 just run-ai-trace
 ```
 
-После успешной native matrix обычный запуск:
+После успешного прохождения нативной матрицы обычный запуск:
 
 ```bash
 just run
@@ -94,13 +94,13 @@ just run
 
 ## Известные ограничения
 
-- Packaging host не может подтвердить Rust compilation, rustfmt, Clippy, tests или live macOS GPUI behavior.
-- Supplied Clippy output завершился на crates с hard errors и поэтому мог не дойти до более поздних crates; любой новый downstream diagnostic из следующего полного target run не следует считать уже проверенным.
-- `block 0.1.6` и `proc-macro-error2 2.0.1` остаются transitive future-Rust compatibility debt и не патчатся в repair iteration без отдельного dependency regression pass.
-- Cactus/App-local encrypted AI credentials and explicit-only online fallback behavior from iterations 82–85 are intentionally unchanged.
+- Сборочный хост не может подтвердить компиляцию Rust, rustfmt, Clippy, тесты или живое поведение macOS GPUI.
+- Предоставленный вывод Clippy завершился на крейтах с критическими ошибками компиляции (hard errors) и поэтому мог не дойти до более поздних крейтов; любые новые диагностики из следующего полного запуска на целевой системе не следует считать заранее проверенными.
+- `block 0.1.6` и `proc-macro-error2 2.0.1` остаются транзитивным долгом совместимости с будущими версиями Rust и не пропатчиваются в итерации исправлений без отдельного прохода регрессии зависимостей.
+- Cactus/локальные зашифрованные ИИ-учетные данные приложения и поведение оффлайн-резервирования исключительно по запросу из итераций 82–85 намеренно сохранены без изменений.
 
 ## Что важно для следующей итерации
 
-- Сначала прислать полный вывод `fmt/check/clippy/test` iteration 86; если всё green — только после этого продвигать candidate.
-- Если Clippy теперь доходит до ранее скрытого downstream crate и выдаёт новый inventory, прислать полный output без `...`, чтобы repair был точным.
-- После native green проверить tab click/reorder/window-drag и `just run-ai-trace`; compile repair не должен менять Cactus provider behavior.
+- Сначала прислать полный вывод `fmt/check/clippy/test` итерации 86; если всё зеленое — только после этого продвигать кандидат.
+- Если Clippy теперь доходит до ранее скрытого downstream-крейта и выдает новый список замечаний, прислать полный вывод без `...`, чтобы исправление было точным.
+- После успешных нативных проверок проверить клики по вкладкам/изменение порядка/перетаскивание окна и `just run-ai-trace`; исправление компиляции не должно менять поведение провайдера Cactus.

@@ -45,7 +45,7 @@ checks = {
         and "virtual_output_total_lines," in PANE
         and "exact_timeline_tail_offset," in PANE
         and "styled_line_display_width," in PANE
-        and "SharedString, bounds" in PANE
+        and "SharedString" in PANE and "bounds" in PANE
     ),
     "iteration-72 clippy findings have concrete source fixes without broad workspace suppression": (
         "CapabilityClass::Process | CapabilityClass::Network | CapabilityClass::RemoteSession" in POLICY

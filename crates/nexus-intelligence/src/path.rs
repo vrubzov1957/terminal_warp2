@@ -118,19 +118,19 @@ pub fn quoter_for(shell: ShellFamily) -> Option<Box<dyn ShellQuoter>> {
     }
 }
 
-#[must_use]
-pub fn extract_path_tokens(
+fn extract_path_tokens_with_cursor_policy(
     buffer: &str,
     cursor_byte: usize,
     cwd: Option<&Path>,
     safe_env_expansion: bool,
+    include_cursor_token: bool,
 ) -> Vec<PathToken> {
     tokenize_shell_like(buffer)
         .into_iter()
         .filter_map(|range| {
             let raw = buffer.get(range.start..range.end)?.to_owned();
-            let probable =
-                looks_like_path(&raw) || range.start <= cursor_byte && cursor_byte <= range.end;
+            let probable = looks_like_path(&raw)
+                || include_cursor_token && range.start <= cursor_byte && cursor_byte <= range.end;
             if !probable {
                 return None;
             }
@@ -145,6 +145,35 @@ pub fn extract_path_tokens(
             })
         })
         .collect()
+}
+
+/// Extract path candidates for cursor-driven completion/navigation.
+///
+/// The token under the cursor is intentionally returned even before it looks path-like so
+/// completion can offer files while the user is still typing a bare relative name. Semantic
+/// path highlighting must use [`extract_path_highlight_tokens`] instead.
+#[must_use]
+pub fn extract_path_tokens(
+    buffer: &str,
+    cursor_byte: usize,
+    cwd: Option<&Path>,
+    safe_env_expansion: bool,
+) -> Vec<PathToken> {
+    extract_path_tokens_with_cursor_policy(buffer, cursor_byte, cwd, safe_env_expansion, true)
+}
+
+/// Extract only lexically path-like tokens for semantic foreground validation.
+///
+/// Unlike completion, highlighting must never reinterpret the active command/argument merely
+/// because the cursor sits inside it. That would schedule filesystem work for every keypress and
+/// could let a `NotFound` path result override an otherwise valid command prefix.
+#[must_use]
+pub fn extract_path_highlight_tokens(
+    buffer: &str,
+    cwd: Option<&Path>,
+    safe_env_expansion: bool,
+) -> Vec<PathToken> {
+    extract_path_tokens_with_cursor_policy(buffer, usize::MAX, cwd, safe_env_expansion, false)
 }
 
 #[must_use]
@@ -400,6 +429,50 @@ mod tests {
     #[test]
     fn command_substitution_is_never_expanded() {
         assert!(expand_safe_path("$(pwd)/secret", Some(Path::new("/tmp")), true).is_none());
+    }
+
+    #[test]
+    fn semantic_path_extraction_ignores_plain_cursor_token() {
+        let completion = extract_path_tokens("freebuff", 8, Some(Path::new("/tmp")), true);
+        assert_eq!(completion.len(), 1);
+        assert_eq!(completion[0].raw, "freebuff");
+
+        let semantic = extract_path_highlight_tokens("freebuff", Some(Path::new("/tmp")), true);
+        assert!(semantic.is_empty());
+    }
+
+    #[test]
+    fn semantic_path_extraction_keeps_explicit_paths_only() {
+        let tokens = extract_path_highlight_tokens(
+            "uv run summaries ./subtitles/ --modes default#mistral",
+            Some(Path::new("/repo")),
+            true,
+        );
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens[0].raw, "./subtitles/");
+        assert_eq!(tokens[0].expanded, Some(PathBuf::from("/repo/subtitles")));
+    }
+
+    #[test]
+    fn semantic_path_validation_reports_existing_directory() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after Unix epoch")
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "nexus-semantic-path-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&directory).expect("create semantic path fixture");
+
+        let buffer = directory.to_string_lossy().into_owned();
+        let tokens = extract_path_highlight_tokens(&buffer, None, true);
+        assert_eq!(tokens.len(), 1);
+        let decorations = validate_tokens(&tokens, Duration::from_millis(100));
+        assert_eq!(decorations.len(), 1);
+        assert_eq!(decorations[0].state, PathValidationState::ExistingDirectory);
+
+        fs::remove_dir_all(directory).expect("remove semantic path fixture");
     }
 
     #[test]

@@ -12,13 +12,25 @@ if ! "$ROOT/scripts/prepare-cactus-needle.sh"; then
 fi
 
 export NEXUS_INITIAL_CWD="${NEXUS_INITIAL_CWD:-$ROOT}"
-if [[ "${NEXUS_AI_TRACE:-0}" == "1" && -z "${RUST_LOG:-}" ]]; then
-  # Diagnostic mode for Cactus online fallback. This includes the user request, platform, shell,
-  # cwd, generated instruction and bounded raw structured model response, but never
-  # Authorization/API keys. The Rust logger also adds source file/line and thread names.
-  export RUST_LOG="nexus=info,nexus::intent_tip=debug,nexus::ai_provider=debug,nexus::ai_payload=debug"
-  echo "[nexus-ai] verbose Cactus/LLM pipeline trace enabled; API credentials remain redacted" >&2
-else
-  export RUST_LOG="${RUST_LOG:-nexus=info}"
+if [[ -z "${RUST_LOG:-}" ]]; then
+  TRACE_FILTER="nexus=info"
+  SEMANTIC_TRACE="${NEXUS_SEMANTIC_TRACE:-0}"
+  SEMANTIC_PAINT_TRACE="${NEXUS_SEMANTIC_PAINT_TRACE:-0}"
+  if [[ "${NEXUS_AI_TRACE:-0}" == "1" ]]; then
+    TRACE_FILTER+=",nexus::intent_tip=debug,nexus::ai_provider=debug,nexus::ai_payload=debug"
+    # Keep the established AI-trace command useful for composer triage as well. Iteration 94
+    # logs were missing semantic evidence because this target was not enabled.
+    SEMANTIC_TRACE=1
+    echo "[nexus-ai] verbose Cactus/LLM pipeline trace enabled; API credentials remain redacted" >&2
+  fi
+  if [[ "$SEMANTIC_TRACE" == "1" ]]; then
+    TRACE_FILTER+=",nexus::composer_semantics=debug"
+    echo "[nexus-semantic-input] change-driven input/classification/range trace enabled" >&2
+  fi
+  if [[ "$SEMANTIC_PAINT_TRACE" == "1" ]]; then
+    TRACE_FILTER+=",nexus::composer_semantic_paint=trace"
+    echo "[nexus-semantic-input] per-frame semantic paint TRACE enabled; do not use this mode for latency measurements" >&2
+  fi
+  export RUST_LOG="$TRACE_FILTER"
 fi
-exec cargo run -p nexus-app
+exec "$ROOT/scripts/cargo-nexus.sh" run -p nexus-app

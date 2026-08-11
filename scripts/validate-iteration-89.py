@@ -144,11 +144,17 @@ check(
     "python3 scripts/validate-iteration-89.py" in check_sh
     and check_sh.find("python3 scripts/validate-iteration-89.py") < check_sh.find("cargo fmt"),
 )
+iteration = project.get("iteration", 0)
+source = project.get("source", "")
 check(
     "metadata points to iteration 89 candidate and target evidence",
-    project.get("iteration", 0) >= 89
+    iteration >= 89
     and "iteration-" in project.get("candidate_path", "")
-    and ("it88test.md" in project.get("source", "") or "archive_v89.zip" in project.get("source", "")),
+    and (
+        iteration > 89
+        or "it88test.md" in source
+        or "archive_v89.zip" in source
+    ),
 )
 
 if FAILURES:

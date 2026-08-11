@@ -52,8 +52,13 @@ check(
     and "trim_url_in_place(&mut self.ai.endpoint);" in config,
 )
 check(
-    "recorded pane unused-context warning is repaired",
-    "move |bounds, _, window, _cx|" in pane,
+    "recorded pane unused-context warning is repaired or superseded with removed wheel canvas",
+    "move |bounds, _, window, _cx|" in pane
+    or (
+        project.get("iteration", 0) >= 97
+        and ".auto_grow(" in pane and "composer_auto_grow_max_rows(" in pane
+        and "editor_line_count <= COMPOSER_MAX_ROWS" not in pane
+    ),
 )
 
 # Protected local AI credential store; no AI Keychain dependency.

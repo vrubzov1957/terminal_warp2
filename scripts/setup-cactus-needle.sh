@@ -124,5 +124,5 @@ cat <<MSG
   cached model:   $cache_model
   cached runtime: $cache_runtime
 Run with detailed local inference logs:
-  RUST_LOG='nexus=info,nexus::cactus=debug,nexus::intent_tip=debug' cargo run -p nexus-app
+  RUST_LOG='nexus=info,nexus::cactus=debug,nexus::intent_tip=debug' "$ROOT/scripts/cargo-nexus.sh" run -p nexus-app
 MSG

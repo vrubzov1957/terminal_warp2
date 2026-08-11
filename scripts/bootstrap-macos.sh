@@ -32,7 +32,8 @@ else
 fi
 
 python3 scripts/generate-icons.py
-cargo fetch
+./scripts/prepare-gpui-component-semantic-patch.sh >/dev/null
+./scripts/verify-gpui-component-resolution.sh
 
-echo "Nexus Terminal development environment is ready."
+echo "Nexus Terminal development environment is ready (exact gpui-component patch prepared and resolution verified)."
 

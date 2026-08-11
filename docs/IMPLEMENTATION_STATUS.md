@@ -1,3 +1,73 @@
+# Implementation status
+## 0.3.99 — 2026-08-11
+
+- `archive_v98.zip` is the authoritative current snapshot; its formatting and other-developer changes are preserved.
+- Target-Mac `it98compile(1).md` shows one remaining blocker class: `nexus-ui` calls the intended Nexus `InputState` extension API, but Cargo resolved an unpatched `gpui-component 0.5.1`, producing nine `E0599` missing-method errors.
+- Restored checked-in `.cargo/config.toml` path patch for ordinary Cargo after preparation and restored the iteration-96/97 target-proven generated absolute-path `--config` inside `scripts/cargo-nexus.sh`, so canonical run/check/clippy/test/build cannot silently select registry `InputState`.
+- Added Cargo-metadata graph verification for both raw Cargo and wrapper paths. Bootstrap and native Rust gates now fail before compiling `nexus-ui` unless exactly one `gpui-component 0.5.1` resolves to `target/nexus-third-party/gpui-component-0.5.1`.
+- No semantic highlighting, AutoGrow, half-window cap, path-cache or UTF-8 runtime behavior was replaced with stubs.
+- Packaging status remains PARTIAL because this Linux host lacks Cargo/Rust/macOS GPUI; post-fix target-Mac native compilation and live acceptance remain required.
+
+## 0.3.98 — 2026-08-11
+
+- Target-Mac iteration-97 compile evidence identified five `Pixels::as_f32()` failures plus a stale `DispatchPhase` import; `PixelsExt` is now explicitly imported and the unused import removed.
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings` additionally exposed real Clippy findings plus test-only missing names. The source now fixes all findings present in the supplied log without broad lint suppression.
+- Raw Cargo previously selected the crates.io `gpui-component 0.5.1` while `just run-*` selected Nexus' patched target-local copy, producing misleading missing-method errors. Checked-in Cargo config now makes both entry paths resolve one prepared patch graph and target-local lockfile after bootstrap.
+- Iteration-97 semantic highlighting, AutoGrow, half-window cap, path-cache optimization, and UTF-8 integrity paths remain unchanged functionally.
+- Packaging status remains PARTIAL because this host has no Rust/Cargo/zsh/macOS runtime; target Mac must rerun the native gate set on the post-fix archive.
+
+## 0.3.97 — 2026-08-11
+
+- Replaced the fixed three-row composer layout with one lifetime-long native `InputState` AutoGrow editor. Soft-wrap and hard-line visual rows grow the composer and push the timeline upward; the complete composer is capped at 50% of the viewport and overflow remains internally scrollable by the native input.
+- Added dynamic AutoGrow `max_rows` synchronization on window resize and terminal font/line-height changes so the half-window limit participates in the input widget's own layout/scroll calculations rather than relying on parent clipping.
+- Kept Up/Down inside the editor whenever the draft spans multiple wrapped visual rows; session-local prompt history only intercepts vertical movement for a truly single-visual-row draft.
+- Added a short exact semantic-path validation cache so continuing to type after an already-validated path does not repeat filesystem work and a second semantic publication on every unrelated keypress.
+- Isolated per-frame semantic paint evidence on a dedicated explicit TRACE target and made the local patched-dependency stamp depend on the Nexus patcher itself, preventing stale DEBUG-instrumented prepared copies.
+- Audited the command path as Rust `String` → raw UTF-8 PTY bytes / SQLite text and added byte-exact Cyrillic+emoji regressions across command preparation, submission transport, block projection and SQLite history. The supplied iteration-96 trace contains correct `Валом`; the older corruption cause remains unproven.
+- Native Rust/macOS gates remain required before promotion because the packaging host has no Rust toolchain, `zsh`, `just`, or macOS GPUI runtime.
+
+# Iteration 96 status — semantic input stability / performance repair (2026-08-11)
+
+**Packaging status: PARTIAL until native target-Mac gates and live GPUI acceptance.**
+
+Iteration 95 established direct byte-range foreground rendering. Target-Mac traces then showed that the remaining flicker was upstream of paint: cursor-oriented path discovery classified every active plain token as a path candidate, and async `NotFound` path truth overwrote correct `KnownPrefix` / `KnownExecutable` command truth. Iteration 96 separates semantic path extraction from completion extraction, enforces path-shaped-only command override, commits incomplete prefixes to `Missing` after whitespace, clears stale path ranges before sync merge, removes redundant async repaint notification, and moves per-frame renderer diagnostics to TRACE.
+
+Expected acceptance: live command prefixes/exact commands remain stable green without red/green oscillation; committed incomplete prefix becomes red; existing path arguments become pale green only after positive generation-matched filesystem truth; ordinary args/options remain neutral; semantic DEBUG produces change-driven events rather than per-frame paint spam.
+
+See `docs/ITERATION_96_SEMANTIC_INPUT_STABILITY_PERFORMANCE_2026-08-11.md` for root cause and target-Mac validation.
+
+---
+
+# Итерация 95 — 2026-08-11
+
+Semantic foreground composer переведён с dynamic Tree-sitter literal bridge на прямые UTF-8 byte-range styles в том же `gpui-component::InputState`. Это соответствует архитектуре research/TZ: classifier/completion/path services формируют semantic ranges, а renderer больше не пытается восстановить их через literal query. Composer использует neutral `text` base, поэтому обычные args/options остаются foreground, а Nexus semantic roles наносятся только на собственные ranges.
+
+Для отсутствующего в pinned `gpui-component 0.5.1` public seam добавлен узкий идемпотентный exact-version source patch, материализуемый в `target/` через `scripts/cargo-nexus.sh`. Patch не меняет text/caret/selection/IME/undo; repository/global Cargo source не мутируются. `NEXUS_SEMANTIC_TRACE=1` теперь трассирует pipeline до фактического `TextElement` paint range. Native Rust и live macOS gates остаются обязательными до продвижения `current`.
+
+# Итерация 94 — 2026-08-11
+
+После live-feedback к iteration 93 внесено именно runtime Rust-исправление. `PaneView` больше не ограничивается `set_highlighter()`: при изменении semantic token set он регистрирует semantic-only query и, если composer сфокусирован, нет active selection и IME, повторно задаёт **тот же самый** draft через `InputState::set_value`, восстанавливает cursor и тем самым гарантированно выставляет внутренний pending highlighter rebuild `gpui-component 0.5.1` до следующего paint. Синтетический same-text `InputEvent::Change` поглощается до editor generation/completion/path/Cactus/AI, поэтому semantic repaint не становится новым пользовательским edit. Desired/applied token sets разделены; при blur/selection/IME обновление откладывается без сброса текущего highlighter в белый.
+
+Добавлен DEBUG target `nexus::composer_semantics`: input snapshot (с redaction чувствительных draft), command validity, semantic byte ranges, path states, semantic capture (`variable.special`/`constant.special`/`function`/`string.special`), query registration, defer/apply/rebuild и palette. Для живого теста: `RUST_LOG=nexus::composer_semantics=debug,nexus_ui=info cargo run -p nexus-app`. Long-term arbitrary byte-range renderer seam остаётся желательным, но текущий pinned lifecycle теперь имеет рабочий compatibility path. Packaging host по-прежнему без Rust toolchain/macOS GPUI runtime, поэтому native compile/live acceptance остаются обязательными и `current` здесь не продвигается.
+
+# Итерация 93 — 2026-08-11
+
+Live-симптом iteration 92 «composer почти постоянно белый» локализован в presentation lifecycle. После обычного text edit `gpui-component 0.5.1` уже обновляет текущий syntax highlighter, но Nexus затем в semantic callback вызывает `InputState::set_highlighter` для нового dynamic query. Этот API очищает live highlighter и не ставит полный pending rebuild, поэтому semantic truth может быть правильной (`github-backup` уже `KnownAlias → CommandExact`), а следующий render всё равно падает в базовый `editor.foreground`.
+
+Classifier iteration 91–92 не менялся. Text-mutation repaint, mirrored editor и дальнейшее расширение literal Tree-sitter query отвергнуты. Production fix требует узкого local-vendor/backport presentation-only UTF-8 byte-range decoration seam в exact `gpui-component 0.5.1`/GPUI 0.2.2 line, после чего command/subcommand/path spans должны применяться напрямую без per-edit `set_highlighter`. На packaging host нет Rust toolchain и source fork зависимости, поэтому iteration 93 остаётся PARTIAL и `current` не продвигается. См. `docs/ITERATION_93_SEMANTIC_HIGHLIGHT_RENDERER_LIFECYCLE_AUDIT_2026-08-11.md`.
+
+# Итерация 92 — 2026-08-11
+
+После live-теста iteration 91 устранены две причины нестабильного foreground composer. Во-первых, Nexus больше не добавляет semantic captures поверх стандартного Bash highlight query: per-pane language config сохраняет Bash grammar только как structural parser и содержит semantic-only query, поэтому generic Bash syntax больше не конкурирует с `CommandExact`/`CommandPrefix`/`CommandMissing`/`Subcommand`/`ExistingPath`. Обычный текст вообще не получает semantic capture и стабильно падает в один `editor.foreground`.
+
+Во-вторых, изменение shell-integration `catalog_generation` теперь немедленно пересчитывает семантику уже введённого неизменённого draft после обновления aliases/functions/builtins. Regression-кейс `github-backup` фиксирует `KnownAlias -> CommandExact -> green`. Командные captures дополнительно ограничены AST `command_name`, поэтому одинаковый literal в позиции обычного аргумента (`echo echo`) не наследует command color. Ghost/Next Command/completion/Cactus/InputState ownership не менялись. Pinned `gpui-component 0.5.1` всё ещё не предоставляет arbitrary byte-range foreground API; оставшееся identical-literal ограничение относится только к non-command renderer adapter и требует target-Mac compile/live verification.
+
+# Итерация 91 — 2026-08-11
+
+Добавлен generation-bound semantic composer pipeline поверх единственного `gpui-component::InputState`: exact/prefix-known команды получают зелёную роль, definitive local miss — красную, известные subcommands из существующего static completion corpus — бирюзовую, exact positively validated paths — приглушённо-зелёную, а обычные positional/options остаются нейтральными. Command positions и argument ranges теперь берутся из общего `nexus-intelligence::command_segments`; `command_tokens` выведен из той же модели, поэтому UI не содержит отдельного shell tokenizer. PATH prefix lookup выполняется по уже загруженному in-memory catalog без subprocess/directory scan на keypress; dynamic/loading/remote-unresolved состояния fail-neutral.
+
+Ghost/Next Command/Cactus/completion ownership не менялся: semantic analysis читает только реальный buffer editor, path truth остаётся async и generation-gated. Из-за отсутствия публичного arbitrary foreground-range API в pinned `gpui-component 0.5.1` presentation пока использует изолированный exact-leaf Tree-sitter bridge; domain snapshot остаётся byte-range correct, но одинаковый literal в разных semantic roles в одном draft имеет renderer-ограничение. Packaging host не содержит Cargo/Rustfmt/Clippy/Zsh, поэтому candidate не продвигается в `current` до target-Mac native gates и живой визуальной проверки.
+
 # Итерация 90 — 2026-08-10
 
 Browser/Warp-style tab reorder из итерации 89 сохранён без второй drag state machine. Исправлена граница владения жестом macOS transparent titlebar: любой левый press внутри topbar по умолчанию временно запрещает native `NSWindow` movement, а только две явные пустые drag-зоны возвращают его для этого press. Mouse-up, mouse-up-out и drop восстанавливают movability. На других платформах новый helper — no-op, а существующий `WindowControlArea::Drag` остаётся прежним. Workspace `unsafe_code = "forbid"` не ослаблен; platform bridge использует safe `objc2` AppKit bindings.

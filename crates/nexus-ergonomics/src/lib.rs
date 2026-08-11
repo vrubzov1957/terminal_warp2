@@ -17,8 +17,8 @@ use nexus_history::{HistoryEntry, HistoryService, HistoryTransitionResult};
 use nexus_intelligence::{
     CancellationToken, CommandTokenState, FileCandidate, FileScanOptions, FileScanRequest,
     FileScanner, GitContext, GitContextService, GitRefRequest, QuoteContext, ShellCatalog,
-    ShellSymbolKind, SyntaxAnalysis, analyze_shell, command_tokens, extract_path_tokens,
-    quoter_for,
+    ShellSymbolKind, SyntaxAnalysis, analyze_shell, command_segments, command_tokens,
+    extract_path_highlight_tokens, quoter_for,
 };
 use parking_lot::RwLock;
 use smallvec::SmallVec;
@@ -202,6 +202,9 @@ pub enum CommandValidityState {
     KnownBuiltin,
     KnownAlias,
     KnownFunction,
+    /// The typed command is not exact yet, but at least one command available
+    /// in the current environment starts with this prefix.
+    KnownPrefix,
     ExistingExecutablePath,
     Missing,
     NotExecutablePath,
@@ -215,6 +218,33 @@ pub struct CommandDecoration {
     pub range: ByteRange,
     pub state: CommandValidityState,
     pub detail: Option<Arc<str>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum InputSemanticKind {
+    CommandExact,
+    CommandPrefix,
+    CommandMissing,
+    Subcommand,
+    PlainText,
+    ExistingPath,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InputSemanticSpan {
+    pub range: ByteRange,
+    pub kind: InputSemanticKind,
+}
+
+/// Immutable, generation-bound presentation snapshot for composer semantics.
+///
+/// The snapshot intentionally contains no editor or completion UI state. It is
+/// safe to discard wholesale when a newer editor generation is available.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SemanticDecorationSnapshot {
+    pub generation: u64,
+    pub text: Arc<str>,
+    pub spans: Vec<InputSemanticSpan>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -551,9 +581,17 @@ impl CompletionBroker {
                 if command.is_empty() {
                     return None;
                 }
-                let executable_known = executables
-                    .binary_search_by(|candidate| candidate.as_str().cmp(command))
-                    .is_ok();
+                let executable_known = sorted_catalog_contains(executables, command);
+                let prefix_known = aliases
+                    .iter()
+                    .any(|candidate| candidate.starts_with(command))
+                    || functions
+                        .iter()
+                        .any(|candidate| candidate.starts_with(command))
+                    || builtins
+                        .iter()
+                        .any(|candidate| candidate.starts_with(command))
+                    || sorted_catalog_has_prefix(executables, command);
                 let (state, detail) = if command.contains('/') || command.starts_with('~') {
                     (
                         CommandValidityState::Unknown,
@@ -581,6 +619,13 @@ impl CompletionBroker {
                         CommandValidityState::KnownExecutable,
                         Some(Arc::from("Executable from current PATH")),
                     )
+                } else if prefix_known && command_prefix_is_live(&snapshot.text, token.range) {
+                    (
+                        CommandValidityState::KnownPrefix,
+                        Some(Arc::from(
+                            "At least one command in the current environment matches this prefix while the token is live",
+                        )),
+                    )
                 } else if snapshot.remote_context || catalog_loading {
                     (
                         CommandValidityState::Unknown,
@@ -604,6 +649,142 @@ impl CompletionBroker {
             })
             .collect()
     }
+
+    /// Build the semantic presentation model for the current editor snapshot.
+    ///
+    /// This method is intentionally in-memory only. It reuses the already
+    /// loaded command catalog and static completion signatures; filesystem
+    /// path truth is merged later by the existing async path-validation service.
+    #[must_use]
+    pub fn semantic_decorations_for_environment(
+        &self,
+        snapshot: &EditorSnapshot,
+        environment_digest: Option<&str>,
+    ) -> SemanticDecorationSnapshot {
+        let command_decorations =
+            self.command_decorations_for_environment(snapshot, environment_digest);
+        self.semantic_decorations_from_commands(snapshot, &command_decorations)
+    }
+
+    /// Build composer semantics from command validity that was already computed
+    /// for the same editor snapshot. UI callers use this variant to avoid doing
+    /// the command-catalog lookup twice on every edit.
+    #[must_use]
+    pub fn semantic_decorations_from_commands(
+        &self,
+        snapshot: &EditorSnapshot,
+        command_decorations: &[CommandDecoration],
+    ) -> SemanticDecorationSnapshot {
+        let mut spans = command_decorations
+            .iter()
+            .filter_map(|decoration| {
+                let kind = match decoration.state {
+                    CommandValidityState::KnownExecutable
+                    | CommandValidityState::KnownBuiltin
+                    | CommandValidityState::KnownAlias
+                    | CommandValidityState::KnownFunction
+                    | CommandValidityState::ExistingExecutablePath => {
+                        InputSemanticKind::CommandExact
+                    }
+                    CommandValidityState::KnownPrefix => InputSemanticKind::CommandPrefix,
+                    CommandValidityState::Missing
+                    | CommandValidityState::NotExecutablePath
+                    | CommandValidityState::PermissionDenied => InputSemanticKind::CommandMissing,
+                    CommandValidityState::Dynamic | CommandValidityState::Unknown => return None,
+                };
+                Some(InputSemanticSpan {
+                    range: decoration.range,
+                    kind,
+                })
+            })
+            .collect::<Vec<_>>();
+
+        for segment in command_segments(&snapshot.text) {
+            let Some(command_token) = segment.commands.last() else {
+                continue;
+            };
+            let Some(raw_command) = snapshot
+                .text
+                .get(command_token.range.start..command_token.range.end)
+            else {
+                continue;
+            };
+            let command = strip_command_quotes(raw_command);
+            let command_is_resolved = command_decorations.iter().any(|decoration| {
+                decoration.range == command_token.range
+                    && matches!(
+                        decoration.state,
+                        CommandValidityState::KnownExecutable
+                            | CommandValidityState::KnownBuiltin
+                            | CommandValidityState::KnownAlias
+                            | CommandValidityState::KnownFunction
+                            | CommandValidityState::ExistingExecutablePath
+                    )
+            });
+            let spec = if command_is_resolved {
+                self.specs.iter().find(|spec| spec.command == command)
+            } else {
+                None
+            };
+            let mut semantic_subcommand = None;
+            if let (Some(spec), Some(argument)) = (spec, segment.arguments.first())
+                && let Some(raw_argument) = snapshot.text.get(argument.start..argument.end)
+            {
+                let argument_text = strip_command_quotes(raw_argument);
+                if !argument_text.is_empty()
+                    && !argument_text.starts_with('-')
+                    && spec
+                        .subcommands
+                        .iter()
+                        .any(|(candidate, _)| candidate.starts_with(argument_text))
+                {
+                    semantic_subcommand = Some(*argument);
+                }
+            }
+
+            for argument in segment.arguments {
+                spans.push(InputSemanticSpan {
+                    range: argument,
+                    kind: if Some(argument) == semantic_subcommand {
+                        InputSemanticKind::Subcommand
+                    } else {
+                        InputSemanticKind::PlainText
+                    },
+                });
+            }
+        }
+
+        spans.sort_by_key(|span| (span.range.start, span.range.end, span.kind));
+        spans.dedup();
+        SemanticDecorationSnapshot {
+            generation: snapshot.generation,
+            text: snapshot.text.clone(),
+            spans,
+        }
+    }
+}
+
+fn command_prefix_is_live(buffer: &str, range: ByteRange) -> bool {
+    // Prefix coloring is an editing affordance, not permission to treat a completed shell token
+    // as executable. Once whitespace/operator/text follows the token, only an exact command may
+    // stay green. This makes `freeb` green while typing `freebuff`, but `freeb ` red.
+    range.start < range.end && range.end == buffer.len()
+}
+
+fn sorted_catalog_contains(catalog: &[String], needle: &str) -> bool {
+    catalog
+        .binary_search_by(|candidate| candidate.as_str().cmp(needle))
+        .is_ok()
+}
+
+fn sorted_catalog_has_prefix(catalog: &[String], prefix: &str) -> bool {
+    if prefix.is_empty() || catalog.is_empty() {
+        return false;
+    }
+    let index = catalog.partition_point(|candidate| candidate.as_str() < prefix);
+    catalog
+        .get(index)
+        .is_some_and(|candidate| candidate.starts_with(prefix))
 }
 
 fn strip_command_quotes(value: &str) -> &str {
@@ -2056,6 +2237,7 @@ fn default_specs() -> Vec<StaticCommandSpec> {
         }
     }
     vec![
+        spec("uv", &["run"], &["--help", "--version"]),
         spec(
             "git",
             &[
@@ -2495,9 +2677,8 @@ pub fn likely_path_decorations(snapshot: &EditorSnapshot) -> Vec<nexus_intellige
     {
         return Vec::new();
     }
-    extract_path_tokens(
+    extract_path_highlight_tokens(
         &snapshot.text,
-        snapshot.valid_cursor(),
         snapshot.cwd.as_deref().map(PathBuf::as_path),
         true,
     )
@@ -2512,6 +2693,166 @@ pub fn completion_config_enabled(config: &CompletionConfig, mode: ErgonomicsMode
 mod tests {
     use super::*;
     use nexus_domain::HistoryConfig;
+
+    fn semantic_test_broker(commands: &[&str]) -> CompletionBroker {
+        let history = HistoryService::open(HistoryConfig::default());
+        let broker = CompletionBroker::new(history, FileScanner::new(1), GitContextService::new(1));
+        let mut commands = commands
+            .iter()
+            .map(|value| (*value).to_owned())
+            .collect::<Vec<_>>();
+        commands.sort();
+        broker
+            .environment_path_caches
+            .write()
+            .insert("semantic-test".to_owned(), Some(commands));
+        broker
+    }
+
+    fn semantic_test_snapshot(text: &str) -> EditorSnapshot {
+        EditorSnapshot {
+            session_id: SessionId::new(),
+            generation: 17,
+            text: Arc::from(text),
+            cursor_byte: text.len(),
+            selection: None,
+            cwd: Some(Arc::new(PathBuf::from("/tmp"))),
+            git_root: None,
+            shell_family: ShellFamily::Zsh,
+            prompt_confirmed: true,
+            interaction_mode: InteractionMode::NativePrompt,
+            ime_active: false,
+            paste_active: false,
+            password_like: false,
+            remote_context: false,
+        }
+    }
+
+    #[test]
+    fn command_validity_distinguishes_exact_prefix_and_missing_without_process_spawn() {
+        let broker = semantic_test_broker(&["git", "uname", "unzip", "uv"]);
+        let exact = broker.command_decorations_for_environment(
+            &semantic_test_snapshot("uv"),
+            Some("semantic-test"),
+        );
+        assert_eq!(exact[0].state, CommandValidityState::KnownExecutable);
+
+        let prefix = broker.command_decorations_for_environment(
+            &semantic_test_snapshot("u"),
+            Some("semantic-test"),
+        );
+        assert_eq!(prefix[0].state, CommandValidityState::KnownPrefix);
+
+        let missing = broker.command_decorations_for_environment(
+            &semantic_test_snapshot("ds"),
+            Some("semantic-test"),
+        );
+        assert_eq!(missing[0].state, CommandValidityState::Missing);
+    }
+
+    #[test]
+    fn command_prefix_turns_missing_after_shell_token_is_committed() {
+        let broker = semantic_test_broker(&["freebuff"]);
+
+        let live = broker.command_decorations_for_environment(
+            &semantic_test_snapshot("freeb"),
+            Some("semantic-test"),
+        );
+        assert_eq!(live[0].state, CommandValidityState::KnownPrefix);
+
+        let committed = broker.command_decorations_for_environment(
+            &semantic_test_snapshot("freeb "),
+            Some("semantic-test"),
+        );
+        assert_eq!(committed[0].state, CommandValidityState::Missing);
+
+        let exact_live = broker.command_decorations_for_environment(
+            &semantic_test_snapshot("freebuff"),
+            Some("semantic-test"),
+        );
+        assert_eq!(exact_live[0].state, CommandValidityState::KnownExecutable);
+
+        let exact_committed = broker.command_decorations_for_environment(
+            &semantic_test_snapshot("freebuff "),
+            Some("semantic-test"),
+        );
+        assert_eq!(
+            exact_committed[0].state,
+            CommandValidityState::KnownExecutable
+        );
+    }
+
+    #[test]
+    fn semantic_path_candidates_do_not_include_plain_command_or_argument_tokens() {
+        let snapshot = semantic_test_snapshot(
+            "uv run summaries /Users/user/Desktop/subtitles/ --modes default#mistral",
+        );
+        let tokens = likely_path_decorations(&snapshot);
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens[0].raw, "/Users/user/Desktop/subtitles/");
+    }
+
+    #[test]
+    fn shell_alias_is_exact_command_semantic_and_not_a_subcommand() {
+        let broker = semantic_test_broker(&[]);
+        broker.update_shell_catalog(ShellCatalog::from_lists(
+            ShellFamily::Zsh,
+            Some("test".to_owned()),
+            ["github-backup".to_owned()],
+            Vec::<String>::new(),
+            Vec::<String>::new(),
+            Vec::<String>::new(),
+            Vec::<String>::new(),
+        ));
+        let editor = semantic_test_snapshot("github-backup");
+        let decorations =
+            broker.command_decorations_for_environment(&editor, Some("semantic-test"));
+        assert_eq!(decorations.len(), 1);
+        assert_eq!(decorations[0].state, CommandValidityState::KnownAlias);
+
+        let semantic = broker.semantic_decorations_from_commands(&editor, &decorations);
+        assert_eq!(semantic.spans.len(), 1);
+        assert_eq!(semantic.spans[0].kind, InputSemanticKind::CommandExact);
+    }
+
+    #[test]
+    fn semantic_snapshot_matches_uv_acceptance_contract() {
+        let broker = semantic_test_broker(&["uv"]);
+        let text = "uv run summaries /Users/user/Desktop/subtitles/ --modes default#mistral";
+        let snapshot = broker.semantic_decorations_for_environment(
+            &semantic_test_snapshot(text),
+            Some("semantic-test"),
+        );
+        let semantic = snapshot
+            .spans
+            .iter()
+            .filter_map(|span| {
+                text.get(span.range.start..span.range.end)
+                    .map(|token| (token, span.kind))
+            })
+            .collect::<Vec<_>>();
+        assert!(semantic.contains(&("uv", InputSemanticKind::CommandExact)));
+        assert!(semantic.contains(&("run", InputSemanticKind::Subcommand)));
+        assert!(semantic.contains(&("summaries", InputSemanticKind::PlainText)));
+        assert!(semantic.contains(&(
+            "/Users/user/Desktop/subtitles/",
+            InputSemanticKind::PlainText,
+        )));
+        assert!(semantic.contains(&("--modes", InputSemanticKind::PlainText)));
+        assert!(semantic.contains(&("default#mistral", InputSemanticKind::PlainText)));
+    }
+
+    #[test]
+    fn unknown_remote_command_is_neutral_instead_of_false_missing() {
+        let broker = semantic_test_broker(&[]);
+        let mut editor = semantic_test_snapshot("ds");
+        editor.remote_context = true;
+        let decorations =
+            broker.command_decorations_for_environment(&editor, Some("remote-missing"));
+        assert_eq!(decorations[0].state, CommandValidityState::Unknown);
+        let semantic = broker.semantic_decorations_for_environment(&editor, Some("remote-missing"));
+        assert!(semantic.spans.is_empty());
+    }
 
     #[test]
     fn replacement_range_replaces_token_instead_of_appending() {

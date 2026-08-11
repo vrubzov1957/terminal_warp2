@@ -185,6 +185,14 @@ mod tests {
     }
 
     #[test]
+    fn prepared_command_preserves_utf8_payload_byte_for_byte() {
+        let raw = "uv run summaries /Users/user/Desktop/Валом/subtitles/ --label=тест-😀";
+        let command = PreparedCommand::prepare(raw, CommandSource::Typed).unwrap();
+        assert_eq!(command.text(), raw);
+        assert_eq!(command.text().as_bytes(), raw.as_bytes());
+    }
+
+    #[test]
     fn syntax_warnings_do_not_reject_a_command() {
         let command = PreparedCommand::prepare("echo 'unfinished", CommandSource::Typed).unwrap();
         assert_eq!(command.warnings(), &[CommandWarning::UnclosedSingleQuote]);

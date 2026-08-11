@@ -6,6 +6,9 @@ _default:
 bootstrap:
     ./scripts/bootstrap-macos.sh
 
+verify-gpui-patch:
+    ./scripts/verify-gpui-component-resolution.sh
+
 setup-cactus:
     ./scripts/prepare-cactus-needle.sh
 
@@ -22,16 +25,24 @@ fmt-check:
     cargo fmt --all -- --check
 
 check:
-    cargo check --workspace --all-targets --all-features
+    # cargo check --workspace --all-targets --all-features
+    ./scripts/cargo-nexus.sh check --workspace --all-targets --all-features
 
 test:
-    cargo test --workspace --all-features
+    # cargo test --workspace --all-features
+    ./scripts/cargo-nexus.sh test --workspace --all-features
 
 clippy:
-    cargo clippy --workspace --all-targets --all-features -- -D warnings
+    # cargo clippy --workspace --all-targets --all-features -- -D warnings
+    ./scripts/cargo-nexus.sh clippy --workspace --all-targets --all-features -- -D warnings
 
 qa:
     ./scripts/check.sh
+
+# Canonical target-machine Rust gate set. Dependency-resolving commands must use the Nexus
+# wrapper so they compile against the same exact patched gpui-component graph as runtime.
+native-rust:
+    ./scripts/native-rust-gates.sh
 
 # Safe default clean: removes only artifacts produced by Nexus workspace packages.
 # Third-party dependency artifacts remain cached, so the next build is not a full rebuild.
@@ -87,13 +98,22 @@ run:
 
 # Verbose Cactus/LLM fallback diagnostics. Logs request/prompt/structured response, never API keys.
 run-ai-trace:
-    NEXUS_AI_TRACE=1 ./scripts/run-dev.sh
+    NEXUS_AI_TRACE=1 NEXUS_SEMANTIC_TRACE=1 ./scripts/run-dev.sh
+
+# Composer semantic DEBUG: change-driven input snapshot -> classification -> byte ranges.
+# Per-frame GPUI paint evidence is intentionally excluded so diagnostics do not skew typing latency.
+run-semantic-trace:
+    NEXUS_SEMANTIC_TRACE=1 ./scripts/run-dev.sh
+
+# Deep renderer proof only. This enables per-frame paint TRACE and should not be used for latency measurements.
+run-semantic-paint-trace:
+    NEXUS_SEMANTIC_TRACE=1 NEXUS_SEMANTIC_PAINT_TRACE=1 ./scripts/run-dev.sh
 
 dev:
     ./scripts/dev-macos.sh
 
 release:
-    cargo build -p nexus-app --release
+    ./scripts/cargo-nexus.sh build -p nexus-app --release
 
 package-macos:
     ./scripts/package-macos.sh

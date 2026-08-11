@@ -1,3 +1,76 @@
+# Changelog
+
+## 0.3.99
+
+- Repaired the `archive_v98` Cargo graph regression that produced nine `E0599` missing-method errors for Nexus `gpui-component::InputState` semantic/AutoGrow extensions.
+- Restored checked-in exact `gpui-component 0.5.1` path resolution and restored the target-Mac-proven explicit generated `--config` path in `scripts/cargo-nexus.sh`.
+- Added Cargo-metadata verification for both ordinary Cargo and wrapper graphs before native release gates.
+- Preserved the formatted current Rust snapshot; no semantic-highlighting or composer behavior was replaced with compatibility stubs.
+
+## 0.3.98 - 2026-08-11
+
+- Repaired the target-Mac Rust 1.97.1 compile blockers from iteration 97: imported `PixelsExt` for viewport pixel conversion and restored explicit semantic/AutoGrow imports inside the pane test module.
+- Cleared all reported Clippy `-D warnings` source findings without lint suppression: unused imports, similar local names, unnested or-patterns, and unreadable long hex literals.
+- Unified ordinary Cargo and Nexus wrapper dependency resolution through checked-in Cargo config, so `cargo check/clippy/test/run/build` use the same prepared exact `gpui-component 0.5.1` source graph after bootstrap instead of silently falling back to the registry crate.
+- Hardened first-run patch preparation and target-local lock reuse, added `just native-rust` / `scripts/native-rust-gates.sh`, and repaired the previously truncated/stale README run instructions.
+
+## 0.3.97 - 2026-08-11
+
+- Native composer AutoGrow now follows soft-wrapped and explicit lines, pushes the terminal timeline upward, caps the full composer at half the window, and delegates overflow wheel/cursor scrolling to the existing `InputState`.
+- Prompt-history Up/Down no longer steals navigation from visually multiline soft-wrapped drafts.
+- Repeated semantic validation of an unchanged existing path is short-term cached; per-frame paint logging is isolated on explicit TRACE and prepared gpui-component patches invalidate when the Nexus patcher changes.
+- Added end-to-end UTF-8 regressions for Cyrillic/emoji through command preparation, PTY submission, terminal block projection and SQLite history.
+
+## 0.3.96 — 2026-08-11
+
+- Fixed semantic command flicker by separating cursor-oriented completion path discovery from strict semantic path extraction; ordinary command/argument tokens no longer trigger async filesystem validation on every keypress.
+- Prevented path `NotFound` results from overriding command exact/prefix semantics unless the command token itself is path-shaped, while preserving direct executable-path truth and positive existing-path pale-green highlighting.
+- Made command prefixes green only while the token is still live: `freeb` may match `freebuff`, but `freeb ` is a committed missing command; exact `freebuff` remains green with or without following whitespace.
+- Cleared previous-generation path decorations before synchronous semantic tracing/merge and removed the redundant unconditional pane repaint after generation-matched path results.
+- Moved per-frame gpui-component semantic paint diagnostics from DEBUG to TRACE; normal semantic DEBUG is now change-driven so tracing does not itself create high-rate input-path I/O.
+- Added regression/source contracts for the target-Mac iteration-95 failures and documented the exact target acceptance matrix.
+
+## 0.3.95 — 2026-08-11
+
+- Replaced the semantic composer’s dynamic Tree-sitter literal/query bridge with direct UTF-8 byte-range `HighlightStyle` spans in the same native `InputState` text layout; duplicate literals retain independent positions/roles and semantic foreground no longer depends on reparsing literals.
+- Added a narrow, reproducible exact-`gpui-component 0.5.1` source patch exposing presentation-only custom ranges. It does not mutate draft text, caret, selection, IME or undo state, and stale ranges are cleared on real edits.
+- Switched the composer’s base code-editor language to neutral `text`, so ordinary args/options/values remain default foreground while exact/prefix commands are green, definitive misses red, known subcommands turquoise and positively validated paths pale green.
+- Removed the iteration-94 `set_highlighter`/same-value `set_value` rebuild path and its synthetic-Change machinery from production semantic foreground.
+- Added `NEXUS_SEMANTIC_TRACE=1` / `just run-semantic-trace` with end-to-end snapshot, classifier, published-range, InputState-setter and actual TextElement paint diagnostics; sensitive drafts remain redacted.
+- Added repo-local Cargo patch preparation/wrapper scripts. The global registry source and repository `Cargo.lock` are not modified; Cargo 1.97.1 resolves the local path patch through a target-local lockfile.
+
+## 0.3.94 — 2026-08-11
+
+- Fixed the live semantic composer lifecycle in Rust: after a changed semantic-only Tree-sitter query is installed, the pinned `gpui-component 0.5.1` `InputState` is re-seeded with the identical draft so its pending highlighter rebuild is armed before paint instead of falling back to `editor.foreground`.
+- Guarded that rebuild to focused, collapsed-selection, non-IME input and consume its synthetic same-text `InputEvent::Change` before editor-generation, completion, path, Cactus or AI work; desired and applied semantic token sets are tracked separately so deferred updates do not clear the current colors.
+- Added DEBUG pipeline tracing under `nexus::composer_semantics` for input snapshot, command state (`KnownAlias`/prefix/missing/etc.), semantic byte ranges, path validation, Tree-sitter captures/query registration, rebuild/defer decisions and the actual Nexus semantic palette. Password/token-like drafts are redacted.
+- Kept the iteration-91/92 semantic model unchanged: exact/prefix commands map green, definitive missing commands red, known subcommands turquoise, positive existing paths pale green and ordinary text neutral.
+- Kept the exact-range renderer seam as the long-term cleanup path; iteration 94 is the narrow compatibility fix for the currently pinned framework rather than a GPUI dependency migration.
+
+## 0.3.93 — 2026-08-11
+
+- Traced the remaining mostly-white semantic composer to the renderer lifecycle boundary rather than command classification: the dynamic adapter calls `InputState::set_highlighter` after text-change highlighting, while pinned `gpui-component 0.5.1` clears the live highlighter without scheduling an immediate full rebuild.
+- Added a reproducible dependency-source lifecycle audit and an iteration-93 safety contract that rejects text-mutation repaint tricks, mirrored editors and another round of literal Tree-sitter expansion.
+- Preserved iteration-91/92 command/alias/prefix/path semantics unchanged; `github-backup` remains a domain-level exact alias and the unresolved bug is explicitly presentation-only.
+- Defined the next production step as an exact-version GPUI-0.2.2-compatible backport of presentation-only UTF-8 byte-range text decorations, followed by removal of per-edit dynamic language/highlighter churn.
+- Kept the candidate PARTIAL and did not promote `current` because the packaging host lacks the Rust toolchain and the dependency source required for a compile-verified renderer backport.
+
+## 0.3.92 — 2026-08-11
+
+- Stabilized semantic composer foreground ownership after live iteration-91 feedback: per-pane highlighting now uses a semantic-only Bash parser query instead of appending Nexus roles to the stock Bash syntax palette.
+- Re-resolve the unchanged draft immediately when shell-integration catalog generation changes, so newly learned aliases/functions/builtins such as `github-backup` cannot remain stale until the next keystroke.
+- Scope command exact/prefix/missing captures to the Bash AST `command_name` node, preventing an identical ordinary argument such as the second `echo` in `echo echo` from inheriting command color.
+- Plain arguments/options no longer receive a semantic foreground capture; they consistently fall through to the editor foreground while valid/prefix commands remain green, definitive misses red, known subcommands turquoise and exact existing paths pale green.
+- Preserve single-`InputState` ownership, generation-bound stale rejection, async path truth, ghost/Next Command, completion and Cactus state machines.
+
+## 0.3.91 — 2026-08-11
+
+- Added generation-bound semantic composer highlighting: exact/prefix-known commands are green, definitive local command misses are red, known subcommands are turquoise, exact existing paths are muted green, and ordinary arguments/options stay on the normal foreground.
+- Added a shared shell command-segment model for wrappers/pipelines and reused the existing command catalog/completion specs instead of spawning shell probes per keypress; the initial acceptance corpus includes `uv run`.
+- Kept asynchronous path validation generation-safe and made synchronous command/subcommand semantics repaint immediately while a path is pending.
+- Preserved one `gpui-component::InputState` as the sole editor owner; ghost/next-command suggestions, completion and Cactus tips remain separate state/render paths.
+- Isolated the pinned `gpui-component 0.5.1` rendering limitation behind an exact-leaf semantic adapter and documented its identical-literal limitation instead of introducing a mirrored editor or an unverified framework fork.
+
 ## 0.3.90 — 2026-08-10
 
 - Fixed macOS tab/window gesture ownership without replacing the GPUI typed DnD model: session-tab hover pre-arms native `NSWindow` as non-movable before mouse-down, topbar capture reinforces that ownership on press, and the two explicit blank header regions pre-arm/confirm normal window dragging.
