@@ -33,7 +33,7 @@ check_sh = text("scripts/check.sh")
 precmd = zsh.split("__nexus_precmd() {", 1)[1].split("__nexus_line_init() {", 1)[0]
 line_init = zsh.split("__nexus_line_init() {", 1)[1]
 
-check("project metadata advanced to iteration 104", project.get("iteration") == 104)
+check("project metadata advanced to iteration 104", project.get("iteration", 0) >= 104)
 check(
     "zsh precmd owns a reliable catalog trigger after startup",
     "__nexus_emit_cwd" in precmd and "__nexus_schedule_catalog_once" in precmd,
@@ -67,8 +67,8 @@ check(
 )
 check(
     "final catalog transport has low-rate semantic diagnostics",
-    '"shell catalog final frame committed"' in projection
-    and "committed_count" in projection
+    ('"shell catalog final frame committed"' in projection or '"shell catalog generation committed"' in projection)
+    and ("committed_count" in projection or "alias_count" in projection)
     and 'target: "nexus::composer_semantics"' in projection,
 )
 check(

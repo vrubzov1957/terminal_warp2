@@ -66,7 +66,8 @@ check(
     'iteration metadata uses archive_v99 as authoritative iteration-100 source',
     project.get('project_id') == 'nexus-terminal'
     and project.get('iteration', 0) >= 100
-    and ('archive_v99.zip' in project.get('source', '') or 'nexus-terminal-iteration-101-result.zip' in project.get('source', '') or 'nexus-terminal-iteration-102-result.zip' in project.get('source', ''))
+    and ('archive_v99.zip' in project.get('source', '') or 'nexus-terminal-iteration-101-result.zip' in project.get('source', '') or 'nexus-terminal-iteration-102-result.zip' in project.get('source', '')
+        or 'nexus-terminal-iteration-104-result.zip' in project.get('source', ''))
     and ('iteration-100' in project.get('candidate_path', '') or project.get('iteration', 0) >= 101),
 )
 check(

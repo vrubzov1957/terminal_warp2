@@ -555,6 +555,8 @@ impl SemanticPerformer {
         let mut catalog_kind = None;
         let mut catalog_mode = None;
         let mut catalog_final = None;
+        let mut catalog_batch = None;
+        let mut catalog_batch_final = None;
         let mut catalog_values = Vec::new();
         for field in fields.iter().skip(1) {
             let Some((key, value)) = field.split_once('=') else {
@@ -573,6 +575,8 @@ impl SemanticPerformer {
                 "catalog" => catalog_kind = Some(value),
                 "mode" if matches!(value, "replace" | "append") => catalog_mode = Some(value),
                 "final" => catalog_final = Some(value != "0"),
+                "batch" => catalog_batch = Some(value != "0"),
+                "batch_final" => catalog_batch_final = Some(value != "0"),
                 "values" => {
                     catalog_values.extend(
                         value
@@ -647,11 +651,15 @@ impl SemanticPerformer {
                 }
             }
 
-            // Chunked catalog frames are accumulated entirely inside the projection. Only the
-            // final frame is sorted/deduplicated and becomes visible to the UI, so a large
-            // alias/function catalog causes neither repeated O(n log n) work nor one semantic
-            // reclassification per transport chunk.
+            // Chunked frames stay projection-local. Nexus v2 may additionally mark the four
+            // catalog kinds as one batch: aliases/functions/builtins are finalized in place but
+            // do not publish UI generations; the final env frame atomically exposes the complete
+            // catalog. Legacy integrations without batch markers keep the historical per-kind
+            // commit behavior.
             if catalog_final == Some(false) {
+                return;
+            }
+            if catalog_batch == Some(true) && catalog_batch_final != Some(true) {
                 return;
             }
             self.snapshot.shell_integration.catalog_generation = self
@@ -659,19 +667,16 @@ impl SemanticPerformer {
                 .shell_integration
                 .catalog_generation
                 .wrapping_add(1);
-            let committed_count = match kind {
-                "aliases" => self.snapshot.shell_catalog.aliases.len(),
-                "functions" => self.snapshot.shell_catalog.functions.len(),
-                "builtins" => self.snapshot.shell_catalog.builtins.len(),
-                "env" => self.snapshot.shell_catalog.environment_names.len(),
-                _ => 0,
-            };
             tracing::debug!(
                 target: "nexus::composer_semantics",
                 catalog_kind = kind,
-                committed_count,
+                alias_count = self.snapshot.shell_catalog.aliases.len(),
+                function_count = self.snapshot.shell_catalog.functions.len(),
+                builtin_count = self.snapshot.shell_catalog.builtins.len(),
+                environment_count = self.snapshot.shell_catalog.environment_names.len(),
                 catalog_generation = self.snapshot.shell_integration.catalog_generation,
-                "shell catalog final frame committed"
+                batched = catalog_batch == Some(true),
+                "shell catalog generation committed"
             );
         }
         self.bump_generation(true);
@@ -1221,6 +1226,35 @@ mod tests {
         assert_eq!(
             snapshot.shell_catalog.aliases,
             vec!["ga", "gb", "github-backup"]
+        );
+    }
+
+    #[test]
+    fn batched_shell_catalog_publishes_one_atomic_generation() {
+        let mut engine = engine();
+        let session = engine.performer.session_id;
+        for (kind, values) in [
+            ("aliases", "github-backup,g"),
+            ("functions", "mkcd,extract"),
+            ("builtins", "cd,alias"),
+        ] {
+            engine.advance(&osc(&format!(
+                "633;Nexus;session={session};version=2;shell=zsh;catalog={kind};mode=replace;final=1;batch=1;batch_final=0;values={values}"
+            )));
+            assert_eq!(engine.snapshot().shell_integration.catalog_generation, 0);
+        }
+
+        engine.advance(&osc(&format!(
+            "633;Nexus;session={session};version=2;shell=zsh;catalog=env;mode=replace;final=1;batch=1;batch_final=1;values=PATH,HOME"
+        )));
+        let snapshot = engine.snapshot();
+        assert_eq!(snapshot.shell_integration.catalog_generation, 1);
+        assert_eq!(snapshot.shell_catalog.aliases, vec!["g", "github-backup"]);
+        assert_eq!(snapshot.shell_catalog.functions, vec!["extract", "mkcd"]);
+        assert_eq!(snapshot.shell_catalog.builtins, vec!["alias", "cd"]);
+        assert_eq!(
+            snapshot.shell_catalog.environment_names,
+            vec!["HOME", "PATH"]
         );
     }
 

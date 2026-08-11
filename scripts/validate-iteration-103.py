@@ -39,8 +39,8 @@ check(
 )
 check(
     'bash alias/function catalogs are bounded but no longer hard-capped at 500',
-    '__nexus_emit_catalog_kind aliases 4096 -a' in bash
-    and '__nexus_emit_catalog_kind functions 4096 -A function' in bash
+    ('__nexus_emit_catalog_kind aliases 4096 -a' in bash or '__nexus_emit_catalog_kind aliases 4096 0 -a' in bash)
+    and ('__nexus_emit_catalog_kind functions 4096 -A function' in bash or '__nexus_emit_catalog_kind functions 4096 0 -A function' in bash)
     and 'count >= 500' not in bash,
 )
 check(

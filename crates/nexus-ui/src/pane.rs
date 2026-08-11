@@ -6296,7 +6296,9 @@ impl PaneView {
     fn recompute_command_semantics(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).value().to_string();
         if text.trim().is_empty() || !self.composer_uses_shell_diagnostics(&text) {
-            self.refresh_editor_semantics(window, cx);
+            // Catalog arrival cannot change semantic paint when there is no shell-diagnostic
+            // draft. Updating the completion catalog is sufficient; avoid publishing identical
+            // empty/custom highlight sets during startup.
             return;
         }
         let environment_digest = self

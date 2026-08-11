@@ -1,3 +1,11 @@
+# Iteration 105 — startup/catalog batching audit
+
+**Status: PARTIAL (2026-08-12).** `it104run.md` confirms the alias repair is working: `github-backup` resolves as `KnownAlias` and paints `CommandExact`. Hot-path performance samples remain sub-millisecond. The PTY/backend path is also fast (~6 ms backend, ~162 ms first terminal snapshot), but bootstrap reaches `Ready` at ~2.403 s. The log has no timestamp at the start of `precmd`, so the 2.2 s gap before catalog frames cannot yet be assigned to user `.zshrc` startup versus pre-catalog integration lifecycle. Iteration 105 adds one startup-only `bootstrap-precmd-ready` marker to make that split observable.
+
+The four catalog kinds are now one optional atomic generation, eliminating three redundant completion-catalog rebuilds and catalog-driven snapshot/semantic refresh cycles. Empty/non-diagnostic composers do not republish semantic highlights on catalog arrival. No keypress-time lookup, debounce, subprocess or path work was added. Native target-Mac verification remains required.
+
+---
+
 # Iteration 104 — zsh alias catalog lifecycle repair
 
 **Status: PARTIAL (2026-08-12).** Target-Mac `it103run.md` contains two definitive `github-backup -> Missing` classifications and zero `composer shell catalog refreshed` / zero final catalog-frame events. The failure is therefore before alias resolution. Nexus sources its zsh integration from the managed `.zshenv` before user `.zshrc`; iteration 103 scheduled catalog discovery only from ZLE `line-init`, which can be replaced later by Oh My Zsh/plugins. Iteration 104 schedules the same guarded one-shot background catalog from `precmd`, which runs after startup configuration and sees the final alias/function tables. `line-init` remains a secondary trigger.

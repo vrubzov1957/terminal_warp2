@@ -1129,3 +1129,30 @@ Expected startup evidence after the first prompt:
 4. there must be no catalog enumeration tied to individual keypresses.
 
 If step 1 is missing, investigate shell integration/hook execution. If step 1 exists but step 2 is missing, investigate snapshot generation propagation. If steps 1–2 exist but `github-backup` is still `Missing`, the next diagnostic target is catalog contents/alias-name transport rather than renderer paint.
+
+## Iteration 105 target-Mac acceptance — startup/catalog batching
+
+`it104run.md` confirms alias recognition is now correct and hot-path render/model telemetry is already sub-millisecond. The observed bootstrap reaches Ready at about 2.403 s, while PTY/backend startup and first snapshot remain fast. The supplied trace does not identify when the first zsh `precmd` starts, so iteration 105 adds one startup-only timing marker and removes proven catalog-refresh duplication rather than guessing at the remaining startup interval.
+
+Run after clean extraction:
+
+```bash
+./scripts/bootstrap-macos.sh
+just verify-gpui-patch
+cargo fmt --all -- --check
+./scripts/cargo-nexus.sh check --workspace --all-targets --all-features
+./scripts/cargo-nexus.sh clippy --workspace --all-targets --all-features -- -D warnings
+./scripts/cargo-nexus.sh test --workspace --all-features
+zsh -n assets/shell-integration/nexus-zsh-integration.zsh
+NEXUS_SEMANTIC_TRACE=1 ./scripts/run-dev.sh
+```
+
+Expected startup evidence:
+
+1. one `bootstrap-precmd-ready` marker on the first prompt;
+2. one `shell catalog generation committed ... batched=true` containing final alias/function/builtin/environment counts;
+3. one `composer shell catalog refreshed` for that generation, not four sequential refreshes;
+4. no catalog-driven empty semantic-range publication while the composer is empty;
+5. `github-backup` remains `KnownAlias -> CommandExact` and a live prefix remains green.
+
+For actual latency measurements, do not set `NEXUS_SEMANTIC_PAINT_TRACE`; that deep mode intentionally logs every paint pass/caret redraw.

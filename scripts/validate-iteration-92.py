@@ -165,6 +165,7 @@ check(
         or "archive_v99.zip" in project.get("source", "")
         or "nexus-terminal-iteration-101-result.zip" in project.get("source", "")
         or "nexus-terminal-iteration-102-result.zip" in project.get("source", "")
+        or "nexus-terminal-iteration-104-result.zip" in project.get("source", "")
     )
     and (
         "nexus-terminal-semantic-input-highlighting-research-tz.md" in project.get("source", "")

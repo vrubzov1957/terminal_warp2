@@ -269,6 +269,25 @@ mod tests {
     }
 
     #[test]
+    fn zsh_first_precmd_has_startup_timing_marker_before_catalog_work() {
+        let precmd = ZSH_INTEGRATION
+            .split_once("__nexus_precmd() {")
+            .expect("zsh precmd")
+            .1
+            .split_once("__nexus_line_init() {")
+            .expect("zsh line-init follows precmd")
+            .0;
+        let marker = precmd
+            .find("bootstrap-precmd-ready")
+            .expect("precmd startup marker");
+        let catalog = precmd
+            .find("__nexus_schedule_catalog_once")
+            .expect("catalog schedule");
+        assert!(marker < catalog);
+        assert!(precmd.contains("if (( ! __NEXUS_CATALOG_SENT )); then"));
+    }
+
+    #[test]
     fn immutable_zsh_bootstrap_is_reused_between_sessions() {
         let first = prepare_zsh(&ShellConfig::default(), Vec::new())
             .expect("first zsh bootstrap")

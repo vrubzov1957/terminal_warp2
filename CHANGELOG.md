@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.105 — 2026-08-12
+
+- Audited `it104run.md`: hot-path render/model timings remain sub-millisecond and `github-backup` is now consistently `KnownAlias -> CommandExact`; no new keypress-time work was added.
+- Reduced shell-catalog startup presentation churn by batching aliases/functions/builtins/environment into one optional atomic catalog generation instead of four UI refresh generations; legacy unbatched protocol frames remain compatible.
+- Skip semantic renderer publication when a catalog update arrives while the composer is empty/non-diagnostic, removing duplicate empty highlight publications during startup.
+- Added one startup-only `bootstrap-precmd-ready` marker before catalog scheduling so target logs can distinguish user-shell startup from background Nexus catalog transport.
+- Kept catalog limits, Warp semantic roles, AutoGrow/multiline history, UTF-8 handling and path-validation hot path unchanged.
+
 ## 0.3.104 — 2026-08-12
 
 - Fixed the remaining zsh alias-catalog startup failure proven by `it103run.md`: the managed integration is sourced from `.zshenv` before user `.zshrc`, so later Oh My Zsh/plugin ZLE setup can replace `line-init`; catalog discovery now has a guarded `precmd` trigger that runs after user startup and sees final aliases/functions.

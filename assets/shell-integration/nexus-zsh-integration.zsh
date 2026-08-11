@@ -53,8 +53,8 @@ __nexus_emit_cwd() {
 
 
 __nexus_catalog_values() {
-  local kind="$1" max_items="$2"
-  shift 2
+  local kind="$1" max_items="$2" batch_final="$3"
+  shift 3
   local item result="" count=0 total=0 mode="replace"
   for item in "$@"; do
     (( total >= max_items )) && break
@@ -64,7 +64,7 @@ __nexus_catalog_values() {
     (( count++ ))
     (( total++ ))
     if (( count >= 128 )); then
-      __nexus_osc "633;Nexus;session=${NEXUS_SESSION_ID};version=2;shell=zsh;catalog=${kind};mode=${mode};final=0;values=${result}"
+      __nexus_osc "633;Nexus;session=${NEXUS_SESSION_ID};version=2;shell=zsh;catalog=${kind};mode=${mode};final=0;batch=1;batch_final=0;values=${result}"
       mode="append"
       result=""
       count=0
@@ -72,7 +72,7 @@ __nexus_catalog_values() {
   done
   # Always emit a final chunk. For an empty catalog this is the replace/clear event;
   # otherwise it commits all preceding append chunks with one catalog generation bump.
-  __nexus_osc "633;Nexus;session=${NEXUS_SESSION_ID};version=2;shell=zsh;catalog=${kind};mode=${mode};final=1;values=${result}"
+  __nexus_osc "633;Nexus;session=${NEXUS_SESSION_ID};version=2;shell=zsh;catalog=${kind};mode=${mode};final=1;batch=1;batch_final=${batch_final};values=${result}"
 }
 
 __nexus_schedule_catalog_once() {
@@ -84,10 +84,12 @@ __nexus_schedule_catalog_once() {
   (
     # Chunk catalogs below the OSC payload policy instead of silently discarding everything
     # after the first 500 symbols. Alias/function discovery stays off the prompt/key-press path.
-    __nexus_catalog_values aliases 4096 ${(k)aliases}
-    __nexus_catalog_values functions 4096 ${(k)functions}
-    __nexus_catalog_values builtins 1024 ${(k)builtins}
-    __nexus_catalog_values env 2048 ${(k)parameters}
+    # Publish the four symbol kinds as one atomic catalog generation. This keeps
+    # the prompt/key path independent while avoiding four UI catalog rebuilds.
+    __nexus_catalog_values aliases 4096 0 ${(k)aliases}
+    __nexus_catalog_values functions 4096 0 ${(k)functions}
+    __nexus_catalog_values builtins 1024 0 ${(k)builtins}
+    __nexus_catalog_values env 2048 1 ${(k)parameters}
   ) &!
 }
 
@@ -99,6 +101,11 @@ __nexus_preexec() {
 
 __nexus_precmd() {
   local exit_code=$?
+  if (( ! __NEXUS_CATALOG_SENT )); then
+    # One startup-only marker lets diagnostics distinguish user-shell startup
+    # from background catalog transport without adding work to later prompts.
+    __nexus_private_event bootstrap-precmd-ready
+  fi
   if [[ "$__NEXUS_COMMAND_ACTIVE" == 1 ]]; then
     __nexus_emit_marker D "$exit_code"
   fi

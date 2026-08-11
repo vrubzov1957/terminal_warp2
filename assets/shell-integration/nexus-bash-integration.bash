@@ -51,8 +51,8 @@ __nexus_emit_cwd() {
 
 
 __nexus_emit_catalog_kind() {
-  local kind="$1" max_items="$2" item result="" count=0 total=0 mode="replace"
-  shift 2
+  local kind="$1" max_items="$2" batch_final="$3" item result="" count=0 total=0 mode="replace"
+  shift 3
   while IFS= read -r item; do
     (( total >= max_items )) && break
     [[ -z "$item" || ${#item} -gt 128 ]] && continue
@@ -61,13 +61,13 @@ __nexus_emit_catalog_kind() {
     (( count++ ))
     (( total++ ))
     if (( count >= 128 )); then
-      __nexus_osc "633;Nexus;session=${NEXUS_SESSION_ID};version=2;shell=bash;catalog=${kind};mode=${mode};final=0;values=${result}"
+      __nexus_osc "633;Nexus;session=${NEXUS_SESSION_ID};version=2;shell=bash;catalog=${kind};mode=${mode};final=0;batch=1;batch_final=0;values=${result}"
       mode="append"
       result=""
       count=0
     fi
   done < <(compgen "$@")
-  __nexus_osc "633;Nexus;session=${NEXUS_SESSION_ID};version=2;shell=bash;catalog=${kind};mode=${mode};final=1;values=${result}"
+  __nexus_osc "633;Nexus;session=${NEXUS_SESSION_ID};version=2;shell=bash;catalog=${kind};mode=${mode};final=1;batch=1;batch_final=${batch_final};values=${result}"
 }
 
 __nexus_schedule_catalog_once() {
@@ -77,10 +77,12 @@ __nexus_schedule_catalog_once() {
   # disowned subshell so OSC 133/CWD and the interactive prompt stay on the
   # startup critical path while completion metadata arrives incrementally.
   (
-    __nexus_emit_catalog_kind aliases 4096 -a
-    __nexus_emit_catalog_kind functions 4096 -A function
-    __nexus_emit_catalog_kind builtins 1024 -b
-    __nexus_emit_catalog_kind env 2048 -e
+    # Keep catalog transport atomic from the UI perspective. Legacy readers still
+    # understand each frame; Nexus v2 commits only the final env frame as a batch.
+    __nexus_emit_catalog_kind aliases 4096 0 -a
+    __nexus_emit_catalog_kind functions 4096 0 -A function
+    __nexus_emit_catalog_kind builtins 1024 0 -b
+    __nexus_emit_catalog_kind env 2048 1 -e
   ) &
   local catalog_pid=$!
   disown "$catalog_pid" 2>/dev/null || true
