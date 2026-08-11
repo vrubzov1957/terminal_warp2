@@ -64,18 +64,16 @@ insert_newline = function_body(pane, 'insert_composer_newline')
 refresh_semantics = function_body(pane, 'refresh_editor_semantics')
 
 check(
-    'iteration 101 metadata uses supplied archive_v99 plus it100 runtime evidence',
+    'iteration 101 metadata preserves the iteration-101-or-newer lineage contract',
     project.get('project_id') == 'nexus-terminal'
     and project.get('iteration', 0) >= 101
     and (
-        (
+        project.get('iteration', 0) > 101
+        or (
             'archive_v99.zip' in project.get('source', '')
             and 'it100run.md' in project.get('source', '')
             and 'curresnt-100-1.png' in project.get('source', '')
         )
-        or 'nexus-terminal-iteration-101-result.zip' in project.get('source', '')
-        or 'nexus-terminal-iteration-102-result.zip' in project.get('source', '')
-        or 'nexus-terminal-iteration-104-result.zip' in project.get('source', '')
     )
     and f"iteration-{project.get('iteration')}-work" in project.get('candidate_path', ''),
 )
@@ -226,11 +224,13 @@ check(
     'PATCH_FINGERPRINT=' in prepare
     and 'EXPECTED_STAMP="$SOURCE_FINGERPRINT|$PATCH_FINGERPRINT"' in prepare,
 )
+cargo_wrapper = read('scripts/cargo-nexus.sh')
 check(
-    'ordinary Cargo and wrapper retain the exact prepared gpui-component graph',
-    '[patch.crates-io]' in cargo_config
-    and 'gpui-component = { path = "../target/nexus-third-party/gpui-component-0.5.1" }' in cargo_config
-    and 'lockfile-path = "target/nexus-third-party/Cargo.lock"' in cargo_config,
+    'canonical Cargo wrapper retains the exact prepared gpui-component graph',
+    '[patch.crates-io]' in cargo_wrapper
+    and 'gpui-component = { path = "${PATCHED_SOURCE}" }' in cargo_wrapper
+    and 'lockfile-path = "${PATCH_LOCKFILE}"' in cargo_wrapper
+    and 'exec "$REAL_CARGO" --config "$CONFIG_FILE" "$@"' in cargo_wrapper,
 )
 check(
     'iteration 101 contract runs before native Cargo gates',

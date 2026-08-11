@@ -33,7 +33,7 @@ check_sh = text("scripts/check.sh")
 
 precmd = zsh.split("__nexus_precmd() {", 1)[1].split("__nexus_line_init() {", 1)[0]
 
-check("project metadata advanced to iteration 105", project.get("iteration") == 105)
+check("project metadata is iteration 105 or newer", project.get("iteration", 0) >= 105)
 check(
     "first zsh precmd emits one startup timing marker before catalog scheduling",
     "bootstrap-precmd-ready" in precmd

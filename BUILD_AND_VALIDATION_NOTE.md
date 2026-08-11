@@ -1156,3 +1156,10 @@ Expected startup evidence:
 5. `github-backup` remains `KnownAlias -> CommandExact` and a live prefix remains green.
 
 For actual latency measurements, do not set `NEXUS_SEMANTIC_PAINT_TRACE`; that deep mode intentionally logs every paint pass/caret redraw.
+
+## Iteration 106 target-Mac acceptance — editable startup draft
+
+The supplied `it105run.md` shows that backend/PTY attachment is not the ~2 s bottleneck: the remaining interval is user-shell startup before first `precmd`, while shell-catalog commit follows that marker in under 1 ms. Iteration 106 therefore does not bypass zsh startup semantics. It keeps the native local draft editor editable while startup continues and delays path/history/semantic/Cactus adornments until verified `Ready`; Enter must remain non-executing before that point.
+
+Run the canonical native gates and then `NEXUS_SEMANTIC_TRACE=1 ./scripts/run-dev.sh` (without `NEXUS_SEMANTIC_PAINT_TRACE` for latency judgment). Verify immediate draft editing, preserved pre-Ready Enter, post-Ready semantic reprocessing, and `github-backup -> KnownAlias -> CommandExact`.
+

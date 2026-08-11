@@ -174,37 +174,18 @@ check(
     and "REPORT ONLY" in research,
 )
 check(
-    "iteration metadata preserves iteration-91 semantic lineage",
-    project.get("iteration", 0) >= 91
+    "iteration metadata preserves the iteration-91-or-newer semantic lineage contract",
+    project.get("project_id") == "nexus-terminal"
+    and project.get("iteration", 0) >= 91
     and (
-        "nexus-terminal-iteration-90-result.zip" in project.get("source", "")
-        or "nexus-terminal-iteration-91-result.zip" in project.get("source", "")
-        or "nexus-terminal-iteration-92-result" in project.get("source", "")
-        or "nexus-terminal-iteration-93-result.zip" in project.get("source", "")
-        or "nexus-terminal-iteration-94-result.zip" in project.get("source", "")
-        or "archive_v95.zip" in project.get("source", "")
-        or "archive_v98.zip" in project.get("source", "")
-        or "archive_v99.zip" in project.get("source", "")
-        or "nexus-terminal-iteration-101-result.zip" in project.get("source", "")
-        or "nexus-terminal-iteration-102-result.zip" in project.get("source", "")
-        or "nexus-terminal-iteration-104-result.zip" in project.get("source", "")
+        project.get("iteration", 0) > 91
+        or (
+            "nexus-terminal-iteration-90-result.zip" in project.get("source", "")
+            and "nexus-terminal-semantic-input-highlighting-research-tz.md"
+            in project.get("source", "")
+        )
     )
-    and (
-        "nexus-terminal-semantic-input-highlighting-research-tz.md" in project.get("source", "")
-        or "NEXUS_SEMANTIC_INPUT_HIGHLIGHTING_RESEARCH_TZ_2026-08-11.md" in project.get("source", "")
-    )
-    and (
-        "iteration-91" in project.get("candidate_path", "")
-        or "iteration-92" in project.get("candidate_path", "")
-        or "iteration-93" in project.get("candidate_path", "")
-        or "iteration-94" in project.get("candidate_path", "")
-        or "iteration-95" in project.get("candidate_path", "")
-        or "iteration-96" in project.get("candidate_path", "")
-        or "iteration-97" in project.get("candidate_path", "")
-        or "iteration-98" in project.get("candidate_path", "")
-        or "iteration-99" in project.get("candidate_path", "")
-        or project.get("iteration", 0) >= 100
-    ),
+    and f"iteration-{project.get('iteration')}-work" in project.get("candidate_path", ""),
 )
 
 if FAILURES:

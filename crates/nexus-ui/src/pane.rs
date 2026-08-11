@@ -2846,7 +2846,7 @@ impl SessionBootstrapPhase {
         match self {
             Self::Dormant => "Archived session",
             Self::Spawning | Self::Attaching => "Connecting to terminal",
-            Self::WaitingForPrompt => "Waiting for prompt",
+            Self::WaitingForPrompt => "Starting shell",
             Self::ClassicFallbackReady => "Warming up terminal",
             Self::Ready => "Ready",
             Self::Failed => "Session failed",
@@ -3760,6 +3760,9 @@ impl PaneView {
         // CodeEditor's deliberate bottom scroll margin.
         self.composer_enhanced = true;
         self.update_editor_snapshot(window, cx);
+        if !self.composer.read(cx).value().trim().is_empty() {
+            self.schedule_intent_tip(IntentTipInvocation::Automatic, window, cx);
+        }
         self.route_focus(self.effective_mode(), window, cx);
     }
 
@@ -4049,6 +4052,7 @@ impl PaneView {
                             && this.status_message.as_deref().is_some_and(|message| {
                                 message == "Connecting to terminal…"
                                     || message == "Warming up terminal…"
+                                    || message == "PTY connected · starting shell…"
                             })
                         {
                             this.status_message = None;
@@ -4171,7 +4175,7 @@ impl PaneView {
         });
         self._tasks.push(event_task);
         self.session_bootstrap_phase = SessionBootstrapPhase::WaitingForPrompt;
-        self.status_message = Some("Warming up terminal…".to_owned());
+        self.status_message = Some("PTY connected · starting shell…".to_owned());
         self.update_editor_snapshot(window, cx);
         self.route_focus(self.effective_mode(), window, cx);
         handle.request_snapshot();
@@ -4959,6 +4963,14 @@ impl PaneView {
         }
     }
 
+    fn composer_draft_editable(&self) -> bool {
+        matches!(self.effective_mode(), InteractionMode::NativePrompt)
+            && (matches!(self.session_bootstrap_phase, SessionBootstrapPhase::Ready)
+                && self.session.is_some()
+                || matches!(&self.snapshot.pane_kind, PaneKind::LocalShell)
+                    && self.session_bootstrap_phase.is_pending())
+    }
+
     fn set_force_classic(
         &mut self,
         force_classic: bool,
@@ -5143,7 +5155,7 @@ impl PaneView {
         }
         if !matches!(self.session_bootstrap_phase, SessionBootstrapPhase::Ready) {
             self.status_message = Some(
-                "The terminal is not ready for native command submission; the draft was preserved"
+                "Shell startup is still running; the draft is preserved and remains editable"
                     .to_owned(),
             );
             cx.notify();
@@ -5337,6 +5349,14 @@ impl PaneView {
         drop(self.intent_tip_task.take());
         let config = self.config.ergonomics.autosuggestions.intent_tip.clone();
         let provider_enabled = config.enabled && config.provider.trim() == "cactus-needle";
+        if !matches!(self.session_bootstrap_phase, SessionBootstrapPhase::Ready) {
+            // The startup composer is deliberately draft-only. Do not compete with the user's
+            // shell startup for CPU/model resources; the unchanged draft is reconsidered when
+            // the verified prompt transitions the pane to Ready.
+            self.intent_tip_state =
+                IntentTipState::Suppressed(IntentTipSuppressReason::NotNativePrompt);
+            return;
+        }
         if self.intent_tip_dismissed_until_edit && !invocation.is_explicit() {
             self.intent_tip_state = IntentTipState::Suppressed(IntentTipSuppressReason::Dismissed);
             return;
@@ -6001,16 +6021,18 @@ impl PaneView {
             password_like,
             remote_context: self.snapshot.cwd_is_remote,
         };
+        let prompt_ready = matches!(self.session_bootstrap_phase, SessionBootstrapPhase::Ready);
         self.controller.update_snapshot_with_suggestion_policy(
             snapshot,
             &self.services.history,
             self.config.ergonomics.autosuggestions.max_buffer_bytes,
             self.config.ergonomics.autosuggestions.max_suggestion_bytes,
-            !self.history_incognito,
+            !self.history_incognito && prompt_ready,
             self.config
                 .ergonomics
                 .autosuggestions
-                .contextual_next_command,
+                .contextual_next_command
+                && prompt_ready,
         );
         if tracing::enabled!(target: "nexus::composer_semantics", tracing::Level::DEBUG) {
             let editor = &self.controller.editor_snapshot;
@@ -6030,6 +6052,23 @@ impl PaneView {
             );
         }
         self.validate_current_contextual_suggestion();
+        if !prompt_ready {
+            // Local PTY/process attachment is intentionally decoupled from shell readiness.
+            // While zsh/bash startup files are still running, keep draft editing cheap and
+            // deterministic: no filesystem path probes, no shell-catalog paint, no history
+            // ghost and no model work. enhance_composer() republishes the unchanged draft once
+            // a verified prompt arrives, at which point the normal semantic pipeline resumes.
+            self.path_decorations.clear();
+            self.path_validation_cache = None;
+            self.command_decorations.clear();
+            self.semantic_snapshot = SemanticDecorationSnapshot {
+                generation: self.controller.editor_generation,
+                text: self.controller.editor_snapshot.text.clone(),
+                spans: Vec::new(),
+            };
+            self.refresh_editor_semantics(window, cx);
+            return;
+        }
         if editor_is_empty {
             self.path_decorations.clear();
             self.path_validation_cache = None;
@@ -6284,7 +6323,13 @@ impl PaneView {
             environment_count,
             "composer shell catalog refreshed"
         );
-        self.services.completion.update_shell_catalog(catalog);
+        let catalog_changed = self.services.completion.update_shell_catalog(catalog);
+        tracing::debug!(
+            target: "nexus::composer_semantics",
+            catalog_generation = self.snapshot.shell_integration.catalog_generation,
+            catalog_changed,
+            "completion shell catalog update applied"
+        );
 
         // The shell catalog arrives asynchronously after the prompt is already usable.
         // Re-resolve the current *unchanged* draft immediately so aliases/functions/builtins
@@ -11068,10 +11113,7 @@ impl PaneView {
         } else {
             "NexusPane"
         };
-        let composer_interactive = matches!(self.effective_mode(), InteractionMode::NativePrompt)
-            && !foreground_input_active
-            && matches!(self.session_bootstrap_phase, SessionBootstrapPhase::Ready)
-            && self.session.is_some();
+        let composer_interactive = !foreground_input_active && self.composer_draft_editable();
         let footer: Option<AnyElement> = if warp_running {
             None
         } else {
@@ -11498,10 +11540,7 @@ impl PaneView {
                 .into_any_element()
             })
             .collect();
-        let composer_interactive = matches!(self.effective_mode(), InteractionMode::NativePrompt)
-            && !foreground_input_active
-            && matches!(self.session_bootstrap_phase, SessionBootstrapPhase::Ready)
-            && self.session.is_some();
+        let composer_interactive = !foreground_input_active && self.composer_draft_editable();
         let footer: Option<AnyElement> = if warp_running {
             None
         } else {
@@ -13263,7 +13302,8 @@ impl PaneView {
             visual_rows,
             metrics.editor_height,
         );
-        let inline_ghost = if interactive {
+        let prompt_ready = matches!(self.session_bootstrap_phase, SessionBootstrapPhase::Ready);
+        let inline_ghost = if interactive && prompt_ready {
             self.resolved_suggestion()
                 .map(|suggestion| suggestion.suffix.to_string())
                 .filter(|_| self.overlay.is_none() && editor_line_count == 1 && visual_rows == 1)
@@ -13278,24 +13318,27 @@ impl PaneView {
                 window,
             )
         });
-        let command_tip = if interactive && inline_ghost.is_none() {
+        let command_tip = if interactive && prompt_ready && inline_ghost.is_none() {
             self.current_intent_tip().cloned()
         } else {
             None
         };
-        let online_cactus_tip =
-            if interactive && inline_ghost.is_none() && self.online_cactus_visible() {
-                match &self.online_cactus_state {
-                    OnlineCactusState::InFlight { .. } => Some(("Cactusing...".to_owned(), false)),
-                    OnlineCactusState::Ready { command, .. } => Some((command.clone(), true)),
-                    OnlineCactusState::Failed { .. } => {
-                        Some(("Cactus couldn't find a command.".to_owned(), false))
-                    }
-                    OnlineCactusState::Idle => None,
+        let online_cactus_tip = if interactive
+            && prompt_ready
+            && inline_ghost.is_none()
+            && self.online_cactus_visible()
+        {
+            match &self.online_cactus_state {
+                OnlineCactusState::InFlight { .. } => Some(("Cactusing...".to_owned(), false)),
+                OnlineCactusState::Ready { command, .. } => Some((command.clone(), true)),
+                OnlineCactusState::Failed { .. } => {
+                    Some(("Cactus couldn't find a command.".to_owned(), false))
                 }
-            } else {
-                None
-            };
+                OnlineCactusState::Idle => None,
+            }
+        } else {
+            None
+        };
         let cactus_tip = command_tip
             .as_ref()
             .map(|tip| (tip.command.to_string(), true))
@@ -13312,6 +13355,7 @@ impl PaneView {
                 WorkspaceSearchMode::Path => "Quick Open",
                 WorkspaceSearchMode::Content | WorkspaceSearchMode::Combined => "Search",
             });
+        let session_starting = self.session_bootstrap_phase.is_pending();
         let show_run_command_placeholder = interactive
             && editor_text.is_empty()
             && inline_ghost.is_none()
@@ -13334,7 +13378,6 @@ impl PaneView {
         } else {
             "NexusPrompt"
         };
-        let session_starting = self.session_bootstrap_phase.is_pending();
         let classic_fallback_ready = matches!(
             self.session_bootstrap_phase,
             SessionBootstrapPhase::ClassicFallbackReady
@@ -13361,7 +13404,8 @@ impl PaneView {
             "Restored history · starting a fresh local session when this tab becomes active"
                 .to_owned()
         } else if session_starting {
-            "Connecting the PTY and terminal runtime".to_owned()
+            "Draft editing is live · shell startup continues · Enter is enabled when the prompt is ready"
+                .to_owned()
         } else if classic_fallback_ready {
             "Warming up shell integration; classic terminal fallback remains available".to_owned()
         } else if terminal_failed {
@@ -13453,24 +13497,11 @@ impl PaneView {
             root
         };
 
-        let right_controls: AnyElement = if interactive {
+        let right_controls: AnyElement = if interactive && !session_starting {
             div()
                 .flex()
                 .items_center()
                 .gap_1()
-                .when(session_starting, |this| {
-                    this.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .mr_1()
-                            .text_size(px(10.0))
-                            .text_color(Palette::muted())
-                            .child(Spinner::new())
-                            .child(startup_label),
-                    )
-                })
                 .child(private_action_button(
                     "history-incognito",
                     self.history_incognito,
@@ -13655,7 +13686,10 @@ impl PaneView {
                                         .text_size(px(self.config.terminal.font_size))
                                         .line_height(input_line_height)
                                         .text_color(Palette::faint())
-                                        .child("Run command"),
+                                        .when(session_starting, |this| {
+                                            this.child("Type while shell starts")
+                                        })
+                                        .when(!session_starting, |this| this.child("Run command")),
                                 )
                             })
                             .when_some(inline_ghost.clone(), |this, suffix| {
@@ -13740,7 +13774,7 @@ impl PaneView {
                             .child(if dormant {
                                 "Restored history"
                             } else if session_starting {
-                                "Connecting to terminal…"
+                                "Starting shell…"
                             } else if classic_fallback_ready {
                                 "Warming up terminal…"
                             } else if terminal_failed {

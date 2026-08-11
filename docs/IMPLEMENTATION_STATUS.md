@@ -1,3 +1,11 @@
+# Iteration 106 — editable startup composer / deferred adornments
+
+**Status: PARTIAL (2026-08-12).** `it105run.md` resolves the startup regression attribution: PTY/process work is ~9–20 ms and first terminal snapshots arrive in ~12–188 ms, but Nexus waits ~2087–2701 ms from integration load to the first user zsh `precmd`. The post-prompt batched shell catalog then commits in ~0.81–0.96 ms, so alias discovery is already off the critical prompt path. Iteration 106 makes the existing native draft editor usable throughout local startup, keeps Enter/PTY writes gated until verified `Ready`, and defers path/history/semantic/Cactus adornments until that transition. Identical global shell catalogs are no-op replacements, but every pane still reclassifies its own draft when its catalog generation arrives. Native Rust/zsh/macOS GPUI validation remains required.
+
+See `docs/ITERATION_106_STARTUP_DRAFT_DEFERRED_ADORNMENTS_2026-08-12.md`.
+
+---
+
 # Iteration 105 — startup/catalog batching audit
 
 **Status: PARTIAL (2026-08-12).** `it104run.md` confirms the alias repair is working: `github-backup` resolves as `KnownAlias` and paints `CommandExact`. Hot-path performance samples remain sub-millisecond. The PTY/backend path is also fast (~6 ms backend, ~162 ms first terminal snapshot), but bootstrap reaches `Ready` at ~2.403 s. The log has no timestamp at the start of `precmd`, so the 2.2 s gap before catalog frames cannot yet be assigned to user `.zshrc` startup versus pre-catalog integration lifecycle. Iteration 105 adds one startup-only `bootstrap-precmd-ready` marker to make that split observable.

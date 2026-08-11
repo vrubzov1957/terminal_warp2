@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.106 — 2026-08-12
+
+- Decoupled local draft interactivity from shell prompt readiness: the existing native composer can accept edits while PTY/user-zsh startup continues, while Enter remains strictly blocked until the verified prompt is `Ready`.
+- Deferred nonessential prompt adornments during startup — path validation, history/context ghost suggestions, semantic shell paint and Cactus work — and reprocess the unchanged draft once the shell becomes ready.
+- Clarified startup presentation (`PTY connected · starting shell…`) so millisecond PTY attachment is no longer presented as a frozen input period.
+- Avoided replacing an identical global completion shell catalog under the write lock while retaining pane-local semantic recomputation for race correctness.
+- `it105run.md` proves the remaining ~2.1–2.7 s is before first zsh `precmd`; catalog commit itself follows in <1 ms, so user-shell startup semantics were intentionally not bypassed.
+
 ## 0.3.105 — 2026-08-12
 
 - Audited `it104run.md`: hot-path render/model timings remain sub-millisecond and `github-backup` is now consistently `KnownAlias -> CommandExact`; no new keypress-time work was added.

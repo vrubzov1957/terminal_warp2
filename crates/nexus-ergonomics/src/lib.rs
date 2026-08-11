@@ -427,8 +427,13 @@ impl CompletionBroker {
         Ok(receiver)
     }
 
-    pub fn update_shell_catalog(&self, catalog: ShellCatalog) {
-        *self.catalog.write() = catalog;
+    pub fn update_shell_catalog(&self, catalog: ShellCatalog) -> bool {
+        let mut current = self.catalog.write();
+        if *current == catalog {
+            return false;
+        }
+        *current = catalog;
+        true
     }
 
     pub fn refresh_path_cache(&self) {
@@ -2790,6 +2795,22 @@ mod tests {
         let tokens = likely_path_decorations(&snapshot);
         assert_eq!(tokens.len(), 1);
         assert_eq!(tokens[0].raw, "/Users/user/Desktop/subtitles/");
+    }
+
+    #[test]
+    fn identical_shell_catalog_update_is_a_noop() {
+        let broker = semantic_test_broker(&[]);
+        let catalog = ShellCatalog::from_lists(
+            ShellFamily::Zsh,
+            Some("test".to_owned()),
+            ["github-backup".to_owned()],
+            ["mkcd".to_owned()],
+            ["cd".to_owned()],
+            Vec::<String>::new(),
+            ["PATH".to_owned()],
+        );
+        assert!(broker.update_shell_catalog(catalog.clone()));
+        assert!(!broker.update_shell_catalog(catalog));
     }
 
     #[test]

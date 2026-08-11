@@ -63,12 +63,14 @@ mouse_render = function_body(pane, 'render_composer')
 set_with_cursor = function_body(pane, 'set_input_value_with_cursor')
 
 check(
-    'iteration metadata uses archive_v99 as authoritative iteration-100 source',
+    'iteration metadata preserves the iteration-100-or-newer lineage contract',
     project.get('project_id') == 'nexus-terminal'
     and project.get('iteration', 0) >= 100
-    and ('archive_v99.zip' in project.get('source', '') or 'nexus-terminal-iteration-101-result.zip' in project.get('source', '') or 'nexus-terminal-iteration-102-result.zip' in project.get('source', '')
-        or 'nexus-terminal-iteration-104-result.zip' in project.get('source', ''))
-    and ('iteration-100' in project.get('candidate_path', '') or project.get('iteration', 0) >= 101),
+    and (
+        project.get('iteration', 0) > 100
+        or 'archive_v99.zip' in project.get('source', '')
+    )
+    and f"iteration-{project.get('iteration')}-work" in project.get('candidate_path', ''),
 )
 check(
     'history browsing is an explicit Editing/Browsing state machine',
