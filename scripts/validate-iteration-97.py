@@ -67,8 +67,8 @@ check(
     'iteration metadata advances to 97 from iteration-96 lineage',
     project.get('project_id') == 'nexus-terminal'
     and project.get('iteration', 0) >= 97
-    and 'iteration-96-result.zip' in project.get('source', '')
-    and ('iteration-97' in project.get('candidate_path', '') or 'iteration-98' in project.get('candidate_path', '')),
+    and ('iteration-96-result.zip' in project.get('source', '') or 'archive_v98.zip' in project.get('source', ''))
+    and ('iteration-97' in project.get('candidate_path', '') or 'iteration-98' in project.get('candidate_path', '') or 'iteration-99' in project.get('candidate_path', '')),
 )
 check(
     'composer lifetime uses native AutoGrow rather than fixed CodeEditor rows',
@@ -95,7 +95,8 @@ check(
     and 'sync_composer_auto_grow_limit' in pane
     and 'observe_window_bounds' in pane
     and 'composer_visible_metrics(' in pane
-    and '.max_h(px(composer_height_limit(window.viewport_size().height.as_f32())))' in pane
+    and '.max_h(px(composer_height_limit(' in pane
+    and 'window.viewport_size().height.as_f32(),' in pane
     and 'composer capped at 50% of window' in pane,
 )
 check(

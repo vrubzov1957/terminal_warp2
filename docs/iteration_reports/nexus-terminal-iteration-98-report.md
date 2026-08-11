@@ -1,55 +1,55 @@
-# Nexus Terminal — iteration 98 report
+# Nexus Terminal — Отчет об итерации 98
 
-## Status
+## Статус
 
-**PARTIAL** — all packaging-host source/contracts and non-Rust gates pass, but this environment has no Cargo/Rust/zsh/macOS runtime. The target-Mac compile/Clippy log was used as repair evidence; post-fix native gates must still be run on macOS before promotion.
+**PARTIAL** — все исходные тексты, контракты и проверки без использования Rust на сборочном хосте пройдены, однако в этом окружении отсутствуют Cargo/Rust/zsh и среда выполнения macOS. Лог компиляции/Clippy с целевого Mac использовался в качестве доказательной базы для исправления; нативные проверки после исправления все еще должны быть выполнены на macOS перед продвижением (promotion).
 
-## Source of truth
+## Источник истины
 
 - `nexus-terminal-iteration-97-result.zip` — SHA-256 `e4e51fdbfdd96429d5d68dc8d8eea2a85d3a435b313061a8154f8edc213bba3b`.
 - `it97compile.md` — SHA-256 `427e41d684eb0a180ce545ba9d0f63fda9bba55bc7b81e7488b5f7d522ab6aed`.
 
-No older archive was mixed into the working tree.
+Более старые архивы в рабочее дерево не подмешивались.
 
-## What was fixed
+## Что было исправлено
 
-### Native compile blocker
+### Блокирующая ошибка нативной компиляции
 
-The target-Mac `just run-semantic-paint-trace` build selected the correct prepared dependency and then failed on five `Pixels::as_f32()` calls because the implementing `gpui_component::PixelsExt` trait was not imported. Iteration 98 imports that trait explicitly and removes the accompanying unused `DispatchPhase` import.
+Сборка `just run-semantic-paint-trace` на целевом Mac выбрала правильную подготовленную зависимость, а затем завершилась со сбоем на пяти вызовах `Pixels::as_f32()`, поскольку реализующий трейт `gpui_component::PixelsExt` не был импортирован. Итерация 98 импортирует этот трейт явно и удаляет сопутствующий неиспользуемый импорт `DispatchPhase`.
 
 ### Clippy `-D warnings`
 
-All source findings present in the supplied log were repaired without broad `allow` attributes:
+Все замечания исходного кода, присутствующие в предоставленном логе, были исправлены без использования широких атрибутов `allow`:
 
-- unused imports;
-- `similar_names` locals;
-- `unreadable_literal` long hex values;
-- unnested or-pattern;
-- nested test-module missing imports for semantic snapshot/span/kind types and AutoGrow helper.
+- неиспользуемые импорты;
+- локальные переменные с похожими именами (`similar_names`);
+- длинные шестнадцатеричные значения (`unreadable_literal`);
+- неиерархический or-pattern (Unnested or-pattern);
+- отсутствующие импорты вложенного тестового модуля для типов семантического снапшота/диапазона/вида и помощника AutoGrow.
 
-A repository-wide scan also grouped the remaining analogous long literal in `nexus-app` so the next Clippy pass does not stop immediately on the same lint class.
+Проверка в масштабе всего репозитория также сгруппировала оставшийся аналогичный длинный литерал в `nexus-app`, чтобы следующий проход Clippy не останавливался сразу на том же классе предупреждений.
 
-### Raw Cargo vs patched Cargo mismatch
+### Несоответствие между необработанным Cargo и пропатченным Cargo
 
-The supplied log proves two dependency graphs were being used: `just run-semantic-paint-trace` referenced `target/nexus-third-party/gpui-component-0.5.1`, while direct `cargo clippy` referenced Cargo's registry source. The registry crate naturally lacks Nexus' `set_custom_highlights` and `nexus_*` methods.
+Предоставленный лог доказывает, что использовались два разных графа зависимостей: `just run-semantic-paint-trace` ссылался на `target/nexus-third-party/gpui-component-0.5.1`, тогда как прямой `cargo clippy` ссылался на реестровый источник Cargo (crates.io). В реестровом крейте, естественно, отсутствуют методы Nexus `set_custom_highlights` и `nexus_*`.
 
-Iteration 98 removes that split after preparation:
+Итерация 98 устраняет это расхождение после подготовки:
 
-- checked-in `.cargo/config.toml` owns the exact path patch and target-local lockfile;
-- bootstrap prepares the patch eagerly;
-- first pristine fetch bypasses workspace config until the generated path exists;
-- wrapper prepares/verifies the same path and then executes Cargo directly;
-- ordinary Cargo commands from the repository root use the same prepared graph after bootstrap.
+- закоммиченный `.cargo/config.toml` содержит точный патч пути и локальный для целевой системы lock-файл;
+- скрипт bootstrap выполняет подготовку патча предварительно;
+- первая чистая загрузка (pristine fetch) обходит конфигурацию workspace до тех пор, пока сгенерированный путь не станет существовать;
+- обертка подготавливает/проверяет тот же путь, а затем вызывает Cargo напрямую;
+- обычные команды Cargo из корня репозитория используют тот же подготовленный граф после работы bootstrap.
 
-### Workflow cleanup
+### Очистка рабочих процессов (Workflow cleanup)
 
-- added `scripts/native-rust-gates.sh` and `just native-rust`;
-- `scripts/check.sh` runs iteration-98 validation and prepares the dependency before `cargo fmt`;
-- repaired the truncated iteration-97 README and documented bootstrap/run/trace/native-gate/release commands.
+- добавлены `scripts/native-rust-gates.sh` и `just native-rust`;
+- `scripts/check.sh` запускает валидацию итерации 98 и подготавливает зависимость перед `cargo fmt`;
+- исправлен усеченный файл README итерации 97 и задокументированы команды bootstrap/запуска/трассировки/нативных проверок/релиза.
 
-## Changed/new files
+## Измененные/новые файлы
 
-Changed:
+Измененные:
 
 - `.cargo/config.toml`
 - `.llm/project.json`
@@ -67,52 +67,52 @@ Changed:
 - `scripts/cargo-nexus.sh`
 - `scripts/check.sh`
 - `scripts/prepare-gpui-component-semantic-patch.sh`
-- forward-compatible historical source contracts: `validate-iteration-73.py`, `91.py`, `92.py`, `95.py`, `96.py`, `97.py`.
+- совместимые с будущими итерациями исторические контракты исходников: `validate-iteration-73.py`, `91.py`, `92.py`, `95.py`, `96.py`, `97.py`.
 
-New:
+Новые:
 
 - `scripts/native-rust-gates.sh`
 - `scripts/validate-iteration-98.py`
 - `docs/ITERATION_98_NATIVE_COMPILE_CLIPPY_CARGO_GRAPH_2026-08-11.md`
 - `docs/iteration_reports/nexus-terminal-iteration-98-report.md`
 
-## Architectural decisions
+## Архитектурные решения
 
-1. Keep exact `gpui-component 0.5.1`; no dependency upgrade was introduced.
-2. Keep the custom semantic/AutoGrow seam; do not delete working iteration-95/97 behavior to make registry builds compile.
-3. Use one checked-in Cargo resolution policy after preparation instead of wrapper-only hidden graph selection.
-4. Keep generated third-party source and path-specific lock metadata under `target/`; keep repository `Cargo.lock` as the registry baseline.
-5. Fix Clippy at source, not through broad warning suppression.
-6. Preserve iteration-97 semantic, multiline, latency and UTF-8 behavior unchanged except for compile/lint/workflow repairs.
+1. Сохранить точный `gpui-component 0.5.1`; обновление зависимостей не вводилось.
+2. Сохранить кастомный семантический стык и стык AutoGrow; не удалять рабочее поведение итераций 95/97 ради компиляции сборок из реестра.
+3. Использовать одну закоммиченную политику сопоставления Cargo после подготовки вместо скрытого выбора графа только внутри обертки.
+4. Хранить сгенерированный исходный код третьих сторон и специфицированные метаданные lock-файла в `target/`; сохранять `Cargo.lock` репозитория как базовый реестровый уровень.
+5. Исправлять Clippy в исходном коде, а не через широкое подавление предупреждений.
+6. Сохранить без изменений семантическое, многострочное поведение, задержки и обработку UTF-8 из итерации 97, за исключением исправлений компиляции, линтера и рабочих процессов.
 
-## Checks run on packaging host
+## Проверки, выполненные на сборочном хосте
 
-Passed:
+Успешно пройдены:
 
 - `python3 scripts/static-validate.py`.
-- accumulated dependency-free validators 58–98 (iteration 98: 18/18).
+- накопленные валидаторы итераций 58–98, не требующие внешних зависимостей (итерация 98: 18/18).
 - `python3 tools/intent-training/evaluate_router.py`:
-  - all accuracy `0.8848920863309353`, top-3 `0.9928057553956835`;
-  - EN accuracy `0.9`, top-3 `1.0`;
-  - RU accuracy `0.9333333333333333`, top-3 `0.9777777777777777`;
-  - Multi accuracy `0.8333333333333334`, top-3 `1.0`.
-- Action Router: top-1 `0.8947368421052632`, top-3 `1.0`, critical `16/16`, leakage `0`.
-- TipGate: accuracy `0.8696`, visible precision `1.0`, leakage `0`.
-- Tip policy: failures `0`, reviewed visible precision `1.0`.
-- model bundle `1,148,499` bytes / `1.095 MiB`, below `4 MiB` budget.
+  - общая точность `0.8848920863309353`, top-3 `0.9928057553956835`;
+  - EN точность `0.9`, top-3 `1.0`;
+  - RU точность `0.9333333333333333`, top-3 `0.9777777777777777`;
+  - Multi точность `0.8333333333333334`, top-3 `1.0`.
+- Action Router: top-1 `0.8947368421052632`, top-3 `1.0`, критические `16/16`, утечки `0`.
+- TipGate: точность `0.8696`, видимая точность `1.0`, утечки `0`.
+- Tip policy: ошибок `0`, проверенная видимая точность `1.0`.
+- комплект моделей `1 148 499` байт / `1.095 МБ`, в пределах бюджета `4 МБ`.
 - `python3 -m compileall -q scripts tools/intent-training`.
-- Python compile for iteration-98 validator and patcher.
-- Bash syntax for repository shell scripts and Bash integration.
+- компиляция Python для валидатора и пропатчера итерации 98.
+- синтаксис Bash для скриптов оболочки репозитория и интеграции Bash.
 
-Unavailable and explicitly attempted:
+Недоступны и явно проверены запусками:
 
-- `cargo`, `rustc`, `rustfmt`, `clippy-driver`, `just`, `zsh`: not installed on packaging host.
+- `cargo`, `rustc`, `rustfmt`, `clippy-driver`, `just`, `zsh`: не установлены на сборочном хосте.
 - `./scripts/native-rust-gates.sh`: exit `127`, `cargo: command not found`.
 - `zsh -n assets/shell-integration/nexus-zsh-integration.zsh`: exit `127`, `zsh: command not found`.
 
-## Exact target-Mac verification
+## Точная проверка на целевом Mac
 
-From a clean extraction:
+Из чистой распаковки:
 
 ```bash
 ./scripts/bootstrap-macos.sh
@@ -120,24 +120,24 @@ just native-rust
 zsh -n assets/shell-integration/nexus-zsh-integration.zsh
 ```
 
-Then verify the exact command the supplied log used:
+Затем проверьте точную команду, которую использовал предоставленный лог:
 
 ```bash
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 just run-semantic-paint-trace
 ```
 
-Expected dependency evidence for both direct and wrapped commands: `gpui-component v0.5.1` resolves from the prepared repository `target/nexus-third-party/gpui-component-0.5.1`, not `$HOME/.cargo/registry/src/...`.
+Ожидаемое подтверждение зависимости для прямых и обернутых команд: `gpui-component v0.5.1` сопоставляется с подготовленным локальным путем `target/nexus-third-party/gpui-component-0.5.1`, а не с `$HOME/.cargo/registry/src/...`.
 
-After launch, repeat iteration-97 acceptance: semantic colors, existing-path color, multiline AutoGrow up to 50% window, internal wheel/cursor scrolling, history Up/Down routing, and exact Cyrillic/emoji preservation through execution + Nexus history + zsh history.
+После запуска повторите приемку итерации 97: семантические цвета, цвет существующего пути, многострочный AutoGrow до 50% окна, внутренний скроллинг колесом/курсором, навигация Вверх/Вниз по истории, а также точное сохранение кириллицы/эмодзи при выполнении + в истории Nexus + в истории zsh.
 
-## Known limitations
+## Известные ограничения
 
-- Post-fix Rust compile/Clippy/test success cannot be proven on this Linux packaging host because no Rust toolchain is installed.
-- macOS GPUI runtime behavior cannot be exercised here.
-- Generated path patch requires preparation before raw Cargo is run on a fresh extraction; `bootstrap-macos.sh`, `cargo-nexus.sh`, `native-rust-gates.sh`, and `run-dev.sh` perform that preparation.
-- The historical one-off `Валом` corruption still has no proven old root cause; iteration-97 byte-preservation coverage remains intact.
+- Успех компиляции Rust/Clippy/тестов после исправления не может быть доказан на этом Linux-хосте, так как инструментарий Rust не установлен.
+- Поведение среды выполнения macOS GPUI не может быть протестировано здесь.
+- Патч пути требует предварительной подготовки перед запуском необработанного Cargo из чистой распаковки; скрипты `bootstrap-macos.sh`, `cargo-nexus.sh`, `native-rust-gates.sh` и `run-dev.sh` выполняют эту подготовку.
+- Первопричина исторического разового искажения слова `Валом` по-прежнему не доказана; покрытие сохранности байтов из итерации 97 остается в силе.
 
-## Next iteration notes
+## Заметки для следующей итерации
 
-If target Mac returns another compiler/Clippy error, use the complete new output from the iteration-98 archive. Do not revert to registry `gpui-component` or remove semantic/AutoGrow APIs as a workaround. If native gates pass, focus subsequent work only on live AutoGrow/scroll/latency/UTF-8 behavior observed at runtime.
+Если целевой Mac вернет еще одну ошибку компилятора/Clippy, используйте полный новый вывод из архива итерации 98. Не возвращайтесь к реестровому `gpui-component` и не удаляйте API семантики/AutoGrow в качестве обходного решения. Если нативные проверки пройдут успешно, сосредоточьте последующую работу только на живом поведении AutoGrow/скроллинга/задержек/UTF-8, наблюдаемом во время выполнения.

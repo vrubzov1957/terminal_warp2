@@ -161,6 +161,7 @@ check(
         or "nexus-terminal-iteration-93-result.zip" in project.get("source", "")
         or "nexus-terminal-iteration-94-result.zip" in project.get("source", "")
         or "archive_v95.zip" in project.get("source", "")
+        or "archive_v98.zip" in project.get("source", "")
     )
     and (
         "nexus-terminal-semantic-input-highlighting-research-tz.md" in project.get("source", "")
@@ -174,6 +175,7 @@ check(
         or "iteration-96" in project.get("candidate_path", "")
         or "iteration-97" in project.get("candidate_path", "")
         or "iteration-98" in project.get("candidate_path", "")
+        or "iteration-99" in project.get("candidate_path", "")
     ),
 )
 check(

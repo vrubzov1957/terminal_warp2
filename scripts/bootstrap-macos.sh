@@ -33,6 +33,7 @@ fi
 
 python3 scripts/generate-icons.py
 ./scripts/prepare-gpui-component-semantic-patch.sh >/dev/null
+./scripts/verify-gpui-component-resolution.sh
 
-echo "Nexus Terminal development environment is ready (exact gpui-component patch prepared)."
+echo "Nexus Terminal development environment is ready (exact gpui-component patch prepared and resolution verified)."
 

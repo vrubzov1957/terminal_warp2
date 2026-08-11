@@ -117,7 +117,7 @@ check(
     and '[patch.crates-io]' in cargo_config
     and 'gpui-component = { path = "../target/nexus-third-party/gpui-component-0.5.1" }' in cargo_config
     and '[resolver]' in cargo_config
-    and 'lockfile-path = "../target/nexus-third-party/Cargo.lock"' in cargo_config
+    and ('lockfile-path = "target/nexus-third-party/Cargo.lock"' in cargo_config or 'lockfile-path = "../target/nexus-third-party/Cargo.lock"' in cargo_config)
     and 'cp "$ROOT/Cargo.lock" "$PATCH_LOCKFILE"' in prepare,
 )
 check(

@@ -6,6 +6,9 @@ _default:
 bootstrap:
     ./scripts/bootstrap-macos.sh
 
+verify-gpui-patch:
+    ./scripts/verify-gpui-component-resolution.sh
+
 setup-cactus:
     ./scripts/prepare-cactus-needle.sh
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.99
+
+- Repaired the `archive_v98` Cargo graph regression that produced nine `E0599` missing-method errors for Nexus `gpui-component::InputState` semantic/AutoGrow extensions.
+- Restored checked-in exact `gpui-component 0.5.1` path resolution and restored the target-Mac-proven explicit generated `--config` path in `scripts/cargo-nexus.sh`.
+- Added Cargo-metadata verification for both ordinary Cargo and wrapper graphs before native release gates.
+- Preserved the formatted current Rust snapshot; no semantic-highlighting or composer behavior was replaced with compatibility stubs.
+
 ## 0.3.98 - 2026-08-11
 
 - Repaired the target-Mac Rust 1.97.1 compile blockers from iteration 97: imported `PixelsExt` for viewport pixel conversion and restored explicit semantic/AutoGrow imports inside the pane test module.

@@ -1,83 +1,5 @@
 # Build and validation note
 
-## Iteration 98 candidate — 2026-08-11
-
-The supplied `it97compile.md` is the target-Mac repair input. It showed both real Rust/Clippy source failures and a dependency-graph mismatch: `just run-semantic-paint-trace` used the prepared Nexus copy of `gpui-component 0.5.1`, while raw `cargo clippy` read the registry copy and therefore could not see `set_custom_highlights` / `nexus_*` methods. Iteration 98 fixes the source findings and unifies post-bootstrap Cargo resolution.
-
-Run on the target Mac after extracting the iteration-98 archive:
-
-```bash
-./scripts/bootstrap-macos.sh
-just native-rust
-zsh -n assets/shell-integration/nexus-zsh-integration.zsh
-just run-semantic-paint-trace
-```
-
-The exact expanded Rust gates are:
-
-```bash
-cargo fmt --all -- --check
-cargo check --workspace --all-targets --all-features
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --workspace --all-features
-```
-
-After bootstrap, these ordinary Cargo commands and the wrapper use the same `.cargo/config.toml` path patch plus `target/nexus-third-party/Cargo.lock`. `scripts/cargo-nexus.sh` is still preferred for normal development because it verifies/materializes the generated source before executing Cargo.
-
-Target acceptance should also repeat iteration-97 live checks (semantic colors, multiline AutoGrow/scroll, UTF-8 command/history) to prove the compile/Clippy cleanup did not change behavior.
-
-Detailed repair note: `docs/ITERATION_98_NATIVE_COMPILE_CLIPPY_CARGO_GRAPH_2026-08-11.md`.
-
-## Iteration 97 candidate — 2026-08-11
-
-Packaging-host source/contracts pass, but promotion remains blocked by the missing Rust/macOS toolchain. `cargo`, `zsh`, and `just` return exit 127 here.
-
-Target Mac must run:
-
-```bash
-cargo fmt --all -- --check
-./scripts/cargo-nexus.sh check --workspace --all-targets --all-features
-./scripts/cargo-nexus.sh clippy --workspace --all-targets --all-features -- -D warnings
-./scripts/cargo-nexus.sh test --workspace --all-features
-zsh -n assets/shell-integration/nexus-zsh-integration.zsh
-just run
-```
-
-Iteration-97 live acceptance must cover: native AutoGrow for soft wraps + Shift+Enter lines, full-composer 50% window cap, internal wheel scrolling past the cap, cursor auto-reveal/navigation, resize and font-size reflow, no history interception while visually multiline, semantic `path-cache` reuse without colour regression, and exact Cyrillic/emoji preservation in the executed shell command, Nexus SQLite history and zsh history. Measure typing responsiveness without per-frame paint TRACE; `just run-semantic-paint-trace` is renderer diagnostics only.
-
-Detailed rationale: `docs/ITERATION_97_COMPOSER_AUTOGROW_UTF8_LATENCY_2026-08-11.md`.
-
-## Iteration 95 direct semantic-range renderer
-
-Iteration 95 replaces semantic foreground query injection with presentation-only UTF-8 byte ranges in the existing native Input renderer. All Rust build/check/test/run commands that resolve dependencies must use the repository wrapper so exact `gpui-component 0.5.1` is copied to `target/`, narrowly patched and supplied through a local-only Cargo config. `cargo fmt` remains raw because it does not resolve dependencies.
-
-Target-Mac semantic debug run:
-
-```bash
-just run-semantic-trace
-# equivalent:
-NEXUS_SEMANTIC_TRACE=1 ./scripts/run-dev.sh
-```
-
-The trace target `nexus::composer_semantics` must show, in order, input snapshot/classification, published semantic ranges, `gpui input accepted custom semantic highlight ranges`, `gpui input semantic paint pass`, and per-range paint logs. A paint pass with `custom_range_count=0` is intentionally observable so setter/layout failures can be separated from classifier failures.
-
-Mandatory native gates:
-
-```bash
-cargo fmt --all -- --check
-./scripts/cargo-nexus.sh check --workspace --all-targets --all-features
-./scripts/cargo-nexus.sh clippy --workspace --all-targets --all-features -- -D warnings
-./scripts/cargo-nexus.sh test --workspace --all-features
-just run-semantic-trace
-```
-
-The project pins Rust/Cargo 1.97.1. The wrapper uses Cargo 1.97+ `resolver.lockfile-path` so the local path override can resolve without modifying the repository `Cargo.lock`. Native compilation and GPUI visual/IME/selection acceptance cannot be inferred from dependency-free source validation.
-
-# Iteration 93 validation note — semantic highlighter renderer lifecycle
-
-Iteration 93 does not claim a runtime semantic-color fix. It proves that pinned `gpui-component 0.5.1` is being used as an unsupported dynamic styling transport: Nexus calls `set_highlighter` after the text-change highlighter update, and that method clears the live highlighter without scheduling the full render rebuild. The only accepted runtime continuation is a compile-verified exact-version byte-range decoration seam; mutating text to force `_pending_update`, reconstructing the editor, or adding another overlay/query hack is not an acceptable release path.
-
-Before promotion, run the dependency audit against the local crate source, then the full workspace fmt/check/clippy/test gates and the target-macOS semantic acceptance matrix documented in the iteration-93 architecture note.
 
 ## Corrective pass from `archive_v1.zip`
 
@@ -933,7 +855,7 @@ just run-ai-trace
 
 For a single explicit `Ctrl+Y` request, preserve the correlated lines for local routing, online preparation, provider payload, HTTP headers/body, `AI provider non-stream response shape decoded`, assistant-content extraction, parser outcome and final Cactus state. API credentials must never appear in the log.
 
-# Iteration 85 validation note
+## Iteration 85 validation note
 
 The iteration-84 target log shows the app and structured OpenRouter fallback working. Iteration 85 is a source candidate that optimizes the proven path and replaces tab drag with GPUI 0.2.2 native DnD. The packaging host still has no Rust toolchain or macOS runtime, so the authoritative target sequence remains:
 
@@ -947,7 +869,7 @@ just run-ai-trace
 
 Dependency-free validators and archive integrity are run on the packaging host. `/workspace/projects/nexus-terminal/current` must not be replaced until the native sequence succeeds.
 
-# Iteration 86 validation note
+## Iteration 86 validation note
 
 The iteration-85 target Mac reaches a concrete GPUI compile error before startup and reports a broad Clippy inventory. Iteration 86 repairs the supplied `E0282` and every Clippy diagnostic present in `it85compile.md` while keeping the workspace pedantic lint policy enabled. The packaging host still has no Rust toolchain or macOS runtime, so the authoritative target sequence is:
 
@@ -965,11 +887,11 @@ The supplied Clippy run aborted while dependency crates still had errors, so a f
 
 Target-Mac `it86compile.md` exposed one compile blocker in `nexus-context` and a second small Clippy layer in `nexus-ergonomics`/`nexus-ssh`. Iteration 87 fixes the supplied inventory and adds a repository-wide same-class static audit. Native Rust/macOS gates remain unavailable on the packaging host; rerun the full target matrix before promotion.
 
-# Iteration 88 validation note
+## Iteration 88 validation note
 
 The iteration-87 target log reports a single GPUI `on_drop` type-inference compile blocker and four `nexus-context` Clippy findings. Iteration 88 repairs that complete supplied inventory without weakening the lint policy. The packaging host has no Rust toolchain or macOS runtime, so the authoritative target sequence remains `fmt -> check(all targets/features) -> clippy -D warnings -> test(all features) -> just run-ai-trace`. `/workspace/projects/nexus-terminal/current` must not be replaced until that sequence succeeds.
 
-# Iteration 89 — target-Mac tab DnD / MCP / intent validation note
+## Iteration 89 — target-Mac tab DnD / MCP / intent validation note
 
 `it88test.md` establishes that iteration 88 passes full workspace `cargo check`, while Clippy reaches `nexus-mcp` and reports seven first-party diagnostics, and the test matrix reaches runtime tests with two `nexus-local-intent` failures for incomplete SSH/traceroute intents. Iteration 89 repairs exactly that supplied native inventory.
 
@@ -977,7 +899,13 @@ The live tab issue is treated as a GPUI presentation/ownership problem rather th
 
 Packaging-host validation remains dependency-free because this environment has no Rust toolchain or macOS runtime. Promotion requires a fresh target-Mac `fmt -> check -> clippy -D warnings -> test -> live DnD` pass.
 
-# Iteration 94 validation note — live semantic highlighter rebuild
+## Iteration 93 validation note — semantic highlighter renderer lifecycle
+
+Iteration 93 does not claim a runtime semantic-color fix. It proves that pinned `gpui-component 0.5.1` is being used as an unsupported dynamic styling transport: Nexus calls `set_highlighter` after the text-change highlighter update, and that method clears the live highlighter without scheduling the full render rebuild. The only accepted runtime continuation is a compile-verified exact-version byte-range decoration seam; mutating text to force `_pending_update`, reconstructing the editor, or adding another overlay/query hack is not an acceptable release path.
+
+Before promotion, run the dependency audit against the local crate source, then the full workspace fmt/check/clippy/test gates and the target-macOS semantic acceptance matrix documented in the iteration-93 architecture note.
+
+## Iteration 94 validation note — live semantic highlighter rebuild
 
 Iteration 94 ships a Rust runtime compatibility repair for the exact `gpui-component 0.5.1` lifecycle diagnosed in iteration 93. When semantic captures change, Nexus now keeps desired/applied token state separate and only applies the query while the composer is focused, selection is collapsed and IME is inactive. `set_highlighter` is followed by an identical-value `set_value`/cursor restore so the framework's code-editor pending rebuild is armed before paint; the resulting same-text `InputEvent::Change` is explicitly consumed before the normal input/intelligence pipeline.
 
@@ -1000,7 +928,32 @@ cargo test --workspace --all-features
 
 The packaging host still has no Cargo/rustfmt/Clippy/zsh/macOS GPUI runtime, so source contracts are not a substitute for those gates or the live color matrix.
 
----
+
+## Iteration 95 direct semantic-range renderer
+
+Iteration 95 replaces semantic foreground query injection with presentation-only UTF-8 byte ranges in the existing native Input renderer. All Rust build/check/test/run commands that resolve dependencies must use the repository wrapper so exact `gpui-component 0.5.1` is copied to `target/`, narrowly patched and supplied through a local-only Cargo config. `cargo fmt` remains raw because it does not resolve dependencies.
+
+Target-Mac semantic debug run:
+
+```bash
+just run-semantic-trace
+# equivalent:
+NEXUS_SEMANTIC_TRACE=1 ./scripts/run-dev.sh
+```
+
+The trace target `nexus::composer_semantics` must show, in order, input snapshot/classification, published semantic ranges, `gpui input accepted custom semantic highlight ranges`, `gpui input semantic paint pass`, and per-range paint logs. A paint pass with `custom_range_count=0` is intentionally observable so setter/layout failures can be separated from classifier failures.
+
+Mandatory native gates:
+
+```bash
+cargo fmt --all -- --check
+./scripts/cargo-nexus.sh check --workspace --all-targets --all-features
+./scripts/cargo-nexus.sh clippy --workspace --all-targets --all-features -- -D warnings
+./scripts/cargo-nexus.sh test --workspace --all-features
+just run-semantic-trace
+```
+
+The project pins Rust/Cargo 1.97.1. The wrapper uses Cargo 1.97+ `resolver.lockfile-path` so the local path override can resolve without modifying the repository `Cargo.lock`. Native compilation and GPUI visual/IME/selection acceptance cannot be inferred from dependency-free source validation.
 
 ## Iteration 96 — target-Mac semantic stability and latency verification (2026-08-11)
 
@@ -1028,3 +981,72 @@ Required live cases:
 - rapid type/backspace/paste + Unicode/IME/selection/undo → no semantic flicker and no added sticky input.
 
 If low-level renderer evidence is required, temporarily set `nexus::composer_semantics=trace`; do not use that mode for responsiveness measurements.
+
+## Iteration 97 candidate — 2026-08-11
+
+Packaging-host source/contracts pass, but promotion remains blocked by the missing Rust/macOS toolchain. `cargo`, `zsh`, and `just` return exit 127 here.
+
+Target Mac must run:
+
+```bash
+cargo fmt --all -- --check
+./scripts/cargo-nexus.sh check --workspace --all-targets --all-features
+./scripts/cargo-nexus.sh clippy --workspace --all-targets --all-features -- -D warnings
+./scripts/cargo-nexus.sh test --workspace --all-features
+zsh -n assets/shell-integration/nexus-zsh-integration.zsh
+just run
+```
+
+Iteration-97 live acceptance must cover: native AutoGrow for soft wraps + Shift+Enter lines, full-composer 50% window cap, internal wheel scrolling past the cap, cursor auto-reveal/navigation, resize and font-size reflow, no history interception while visually multiline, semantic `path-cache` reuse without colour regression, and exact Cyrillic/emoji preservation in the executed shell command, Nexus SQLite history and zsh history. Measure typing responsiveness without per-frame paint TRACE; `just run-semantic-paint-trace` is renderer diagnostics only.
+
+Detailed rationale: `docs/ITERATION_97_COMPOSER_AUTOGROW_UTF8_LATENCY_2026-08-11.md`.
+
+## Iteration 98 candidate — 2026-08-11
+
+The supplied `it97compile.md` is the target-Mac repair input. It showed both real Rust/Clippy source failures and a dependency-graph mismatch: `just run-semantic-paint-trace` used the prepared Nexus copy of `gpui-component 0.5.1`, while raw `cargo clippy` read the registry copy and therefore could not see `set_custom_highlights` / `nexus_*` methods. Iteration 98 fixes the source findings and unifies post-bootstrap Cargo resolution.
+
+Run on the target Mac after extracting the iteration-98 archive:
+
+```bash
+./scripts/bootstrap-macos.sh
+just native-rust
+zsh -n assets/shell-integration/nexus-zsh-integration.zsh
+just run-semantic-paint-trace
+```
+
+The exact expanded Rust gates are:
+
+```bash
+cargo fmt --all -- --check
+cargo check --workspace --all-targets --all-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
+```
+
+After bootstrap, these ordinary Cargo commands and the wrapper use the same `.cargo/config.toml` path patch plus `target/nexus-third-party/Cargo.lock`. `scripts/cargo-nexus.sh` is still preferred for normal development because it verifies/materializes the generated source before executing Cargo.
+
+Target acceptance should also repeat iteration-97 live checks (semantic colors, multiline AutoGrow/scroll, UTF-8 command/history) to prove the compile/Clippy cleanup did not change behavior.
+
+Detailed repair note: `docs/ITERATION_98_NATIVE_COMPILE_CLIPPY_CARGO_GRAPH_2026-08-11.md`.
+
+## Iteration 99 candidate — 2026-08-11
+
+Authoritative source: `archive_v98.zip` (SHA-256 `4199c698660018b5f70cefe0f648761338f8b7b46818ce84dbaf3a0a9613c2d6`). Target compile evidence: `it98compile(1).md` (SHA-256 `b9e2501c034226fc0d32e795b1182b31e1599315cab9e3828306bc44a96e3c89`).
+
+The supplied compile log shows that patch materialization succeeded but Cargo did not resolve the prepared crate: all nine failures are missing methods that the Nexus patcher adds to exact `gpui-component 0.5.1`. Iteration 99 repairs resolution rather than changing the semantic/AutoGrow callers.
+
+On the target Mac run:
+
+```bash
+./scripts/bootstrap-macos.sh
+just verify-gpui-patch
+just native-rust
+zsh -n assets/shell-integration/nexus-zsh-integration.zsh
+just run-semantic-paint-trace
+```
+
+`just verify-gpui-patch` uses Cargo metadata twice: once through ordinary Cargo (checked-in `.cargo/config.toml`) and once through `scripts/cargo-nexus.sh` (generated absolute-path `--config`). Both must resolve exactly one `gpui-component 0.5.1` at `target/nexus-third-party/gpui-component-0.5.1` with a path source. The wrapper remains self-contained even if a future merge drops the checked-in patch section; native/release gates still treat loss of raw-Cargo parity as a failure.
+
+The canonical compile/run path is still `scripts/cargo-nexus.sh`; no compatibility shim was added to `nexus-ui`.
+
+Detailed repair note: `docs/ITERATION_99_GPUI_COMPONENT_RESOLUTION_REPAIR_2026-08-11.md`.

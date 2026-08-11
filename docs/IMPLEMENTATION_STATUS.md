@@ -1,4 +1,13 @@
 # Implementation status
+## 0.3.99 — 2026-08-11
+
+- `archive_v98.zip` is the authoritative current snapshot; its formatting and other-developer changes are preserved.
+- Target-Mac `it98compile(1).md` shows one remaining blocker class: `nexus-ui` calls the intended Nexus `InputState` extension API, but Cargo resolved an unpatched `gpui-component 0.5.1`, producing nine `E0599` missing-method errors.
+- Restored checked-in `.cargo/config.toml` path patch for ordinary Cargo after preparation and restored the iteration-96/97 target-proven generated absolute-path `--config` inside `scripts/cargo-nexus.sh`, so canonical run/check/clippy/test/build cannot silently select registry `InputState`.
+- Added Cargo-metadata graph verification for both raw Cargo and wrapper paths. Bootstrap and native Rust gates now fail before compiling `nexus-ui` unless exactly one `gpui-component 0.5.1` resolves to `target/nexus-third-party/gpui-component-0.5.1`.
+- No semantic highlighting, AutoGrow, half-window cap, path-cache or UTF-8 runtime behavior was replaced with stubs.
+- Packaging status remains PARTIAL because this Linux host lacks Cargo/Rust/macOS GPUI; post-fix target-Mac native compilation and live acceptance remain required.
+
 ## 0.3.98 — 2026-08-11
 
 - Target-Mac iteration-97 compile evidence identified five `Pixels::as_f32()` failures plus a stale `DispatchPhase` import; `PixelsExt` is now explicitly imported and the unused import removed.

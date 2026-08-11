@@ -47,12 +47,14 @@ check_sh = read('scripts/check.sh')
 cargo_config = read('.cargo/config.toml')
 
 check(
-    'iteration metadata advances to 98 from iteration-97 compile evidence',
+    'iteration metadata advances beyond 98 with compile evidence lineage',
     project.get('project_id') == 'nexus-terminal'
     and project.get('iteration', 0) >= 98
-    and 'iteration-97-result.zip' in project.get('source', '')
-    and 'it97compile.md' in project.get('source', '')
-    and 'iteration-98' in project.get('candidate_path', ''),
+    and (
+        ('iteration-97-result.zip' in project.get('source', '') and 'it97compile.md' in project.get('source', ''))
+        or ('archive_v98.zip' in project.get('source', '') and 'it98compile' in project.get('source', ''))
+    )
+    and ('iteration-98' in project.get('candidate_path', '') or project.get('iteration', 0) >= 99),
 )
 check(
     'PixelsExt trait is explicitly in scope for viewport Pixels conversion',
@@ -117,13 +119,16 @@ check(
     and '#![allow(clippy::' not in app,
 )
 check(
-    'ordinary Cargo and wrapper share the same checked-in generated-path patch graph',
+    'ordinary Cargo and wrapper both resolve the prepared generated-path patch graph',
     '[patch.crates-io]' in cargo_config
     and 'gpui-component = { path = "../target/nexus-third-party/gpui-component-0.5.1" }' in cargo_config
     and '[resolver]' in cargo_config
-    and 'lockfile-path = "../target/nexus-third-party/Cargo.lock"' in cargo_config
+    and ('lockfile-path = "target/nexus-third-party/Cargo.lock"' in cargo_config or 'lockfile-path = "../target/nexus-third-party/Cargo.lock"' in cargo_config)
     and 'prepare-gpui-component-semantic-patch.sh' in wrapper
-    and '--config ' not in wrapper,
+    and (
+        '--config ' not in wrapper
+        or ('cargo-semantic-input-patch.toml' in wrapper and '--config "$CONFIG_FILE"' in wrapper)
+    ),
 )
 check(
     'single native Rust gate helper uses raw cargo only for fmt and wrapper for dependency gates',

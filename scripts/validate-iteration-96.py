@@ -74,8 +74,8 @@ check(
     'iteration metadata advances to 96 from supplied iteration-95 archive',
     project.get('project_id') == 'nexus-terminal'
     and project.get('iteration', 0) >= 96
-    and 'archive_v95.zip' in project.get('source', '')
-    and ('iteration-96' in project.get('candidate_path', '') or 'iteration-97' in project.get('candidate_path', '') or 'iteration-98' in project.get('candidate_path', '')),
+    and ('archive_v95.zip' in project.get('source', '') or 'archive_v98.zip' in project.get('source', ''))
+    and ('iteration-96' in project.get('candidate_path', '') or 'iteration-97' in project.get('candidate_path', '') or 'iteration-98' in project.get('candidate_path', '') or 'iteration-99' in project.get('candidate_path', '')),
 )
 check(
     'semantic path extraction is distinct from cursor-driven completion extraction',
@@ -84,7 +84,7 @@ check(
     and 'pub fn extract_path_highlight_tokens' in path_rs
     and 'include_cursor_token && range.start <= cursor_byte' in path_rs
     and 'extract_path_tokens_with_cursor_policy(buffer, cursor_byte, cwd, safe_env_expansion, true)' in path_rs
-    and 'false,' in function_body(path_rs, 'extract_path_highlight_tokens'),
+    and (', false)' in function_body(path_rs, 'extract_path_highlight_tokens') or 'false,' in function_body(path_rs, 'extract_path_highlight_tokens')),
 )
 check(
     'semantic path extraction has regression coverage for plain tokens and explicit paths',
