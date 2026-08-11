@@ -249,6 +249,26 @@ mod tests {
     }
 
     #[test]
+    fn zsh_catalog_has_precmd_fallback_after_user_startup() {
+        let precmd = ZSH_INTEGRATION
+            .split_once("__nexus_precmd() {")
+            .expect("zsh precmd")
+            .1
+            .split_once("__nexus_line_init() {")
+            .expect("zsh line-init follows precmd")
+            .0;
+        assert!(precmd.contains("__nexus_emit_cwd"));
+        assert!(precmd.contains("__nexus_schedule_catalog_once"));
+
+        let line_init = ZSH_INTEGRATION
+            .split_once("__nexus_line_init() {")
+            .expect("zsh line-init")
+            .1;
+        assert!(line_init.contains("__nexus_schedule_catalog_once"));
+        assert!(ZSH_INTEGRATION.contains("(( __NEXUS_CATALOG_SENT )) && return 0"));
+    }
+
+    #[test]
     fn immutable_zsh_bootstrap_is_reused_between_sessions() {
         let first = prepare_zsh(&ShellConfig::default(), Vec::new())
             .expect("first zsh bootstrap")

@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.104 — 2026-08-12
+
+- Fixed the remaining zsh alias-catalog startup failure proven by `it103run.md`: the managed integration is sourced from `.zshenv` before user `.zshrc`, so later Oh My Zsh/plugin ZLE setup can replace `line-init`; catalog discovery now has a guarded `precmd` trigger that runs after user startup and sees final aliases/functions.
+- Kept `line-init` as a harmless secondary trigger and preserved the existing global one-shot guard/background chunk transport, so no symbol enumeration or process lookup was added to the typing path.
+- Added low-rate final-catalog diagnostics (`kind`, committed count, generation) on the semantic trace target so future logs distinguish “catalog never started” from transport/projection/classification failures without dumping alias names.
+- Preserved iteration-100–103 AutoGrow, multiline history, UTF-8, complete TextRun coverage, Warp semantic roles and conservative path-validation performance invariants unchanged.
+
+## 0.3.103 — 2026-08-12
+
+- Restored exact shell-alias semantic recognition without adding any keypress-time process lookup: zsh/Bash startup catalogs now use bounded OSC chunks instead of silently truncating each symbol kind at 500 names, while the projection commits one catalog generation only on the final chunk and catalog frames no longer erase previously announced shell capabilities.
+- Preserved the existing platform-neutral `ShellSymbolKind::Alias -> KnownAlias -> CommandExact` resolver, so macOS/Linux zsh/Bash share one path and future shell integrations can feed the same catalog rather than creating a parallel alias subsystem.
+- Reduced avoidable composer hot-path work found in `it102run.md`: removed duplicate semantic publications after synchronous programmatic `set_value` paths and made semantic path discovery reject obvious shell/program bodies containing slash-like arithmetic/string text.
+- Added change-driven shell-catalog count diagnostics and a real Bash >500-alias smoke/contract path while preserving AutoGrow, multiline history, complete semantic TextRun coverage and paint TRACE isolation.
+
 ## 0.3.102 — 2026-08-11
 
 - Fixed the AutoGrow semantic renderer corruption exposed by accepting a long inline history suggestion or typing trailing neutral text: sparse custom semantic ranges are now expanded with default-style gaps so GPUI TextRuns cover the complete visible UTF-8 byte range exactly once.

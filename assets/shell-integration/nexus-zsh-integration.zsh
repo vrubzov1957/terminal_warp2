@@ -53,17 +53,26 @@ __nexus_emit_cwd() {
 
 
 __nexus_catalog_values() {
-  local kind="$1"
-  shift
-  local item result="" count=0
+  local kind="$1" max_items="$2"
+  shift 2
+  local item result="" count=0 total=0 mode="replace"
   for item in "$@"; do
-    (( count >= 500 )) && break
+    (( total >= max_items )) && break
     [[ -z "$item" || ${#item} -gt 128 ]] && continue
     [[ "$item" == *$'\n'* || "$item" == *';'* || "$item" == *','* || "$item" == *'='* ]] && continue
     result+="${result:+,}${item}"
     (( count++ ))
+    (( total++ ))
+    if (( count >= 128 )); then
+      __nexus_osc "633;Nexus;session=${NEXUS_SESSION_ID};version=2;shell=zsh;catalog=${kind};mode=${mode};final=0;values=${result}"
+      mode="append"
+      result=""
+      count=0
+    fi
   done
-  [[ -n "$result" ]] && __nexus_osc "633;Nexus;session=${NEXUS_SESSION_ID};version=2;shell=zsh;catalog=${kind};values=${result}"
+  # Always emit a final chunk. For an empty catalog this is the replace/clear event;
+  # otherwise it commits all preceding append chunks with one catalog generation bump.
+  __nexus_osc "633;Nexus;session=${NEXUS_SESSION_ID};version=2;shell=zsh;catalog=${kind};mode=${mode};final=1;values=${result}"
 }
 
 __nexus_schedule_catalog_once() {
@@ -73,10 +82,12 @@ __nexus_schedule_catalog_once() {
   # subshell keeps enumeration off the first-prompt critical path while the
   # private catalog events remain compatible with the existing projection.
   (
-    __nexus_catalog_values aliases ${(k)aliases}
-    __nexus_catalog_values functions ${(k)functions}
-    __nexus_catalog_values builtins ${(k)builtins}
-    __nexus_catalog_values env ${(k)parameters}
+    # Chunk catalogs below the OSC payload policy instead of silently discarding everything
+    # after the first 500 symbols. Alias/function discovery stays off the prompt/key-press path.
+    __nexus_catalog_values aliases 4096 ${(k)aliases}
+    __nexus_catalog_values functions 4096 ${(k)functions}
+    __nexus_catalog_values builtins 1024 ${(k)builtins}
+    __nexus_catalog_values env 2048 ${(k)parameters}
   ) &!
 }
 
@@ -94,6 +105,12 @@ __nexus_precmd() {
   typeset -g __NEXUS_COMMAND_ACTIVE=0
   __nexus_emit_marker A
   __nexus_emit_cwd
+  # The integration is sourced from the managed .zshenv before the user's .zshrc.
+  # ZLE widgets may therefore be replaced later by Oh My Zsh/plugins. precmd runs
+  # after startup has finished and sees the final alias/function tables, making it
+  # the reliable one-shot catalog trigger. The global guard keeps line-init as a
+  # harmless secondary trigger without enumerating symbols twice.
+  __nexus_schedule_catalog_once
   return "$exit_code"
 }
 

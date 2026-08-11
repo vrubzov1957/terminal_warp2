@@ -28,7 +28,7 @@ check_sh = read('scripts/check.sh')
 prepare = read('scripts/prepare-gpui-component-semantic-patch.sh')
 meta = json.loads(read('.llm/project.json'))
 
-check('iteration metadata advanced to 102', meta.get('iteration') == 102)
+check('iteration metadata is iteration 102 or newer', meta.get('iteration', 0) >= 102)
 check(
     'user-confirmed Cyrillic test payload uses UTF-8 str bytes instead of illegal byte literal',
     'bytes.extend_from_slice("-record\\nprintf \'мир\'\\n".as_bytes());' in history

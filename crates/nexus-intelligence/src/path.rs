@@ -287,11 +287,27 @@ fn tokenize_shell_like(buffer: &str) -> Vec<ByteRange> {
 
 fn looks_like_path(raw: &str) -> bool {
     let unquoted = strip_outer_quotes(raw);
-    unquoted.starts_with('/')
+    if unquoted.starts_with('/')
         || unquoted.starts_with("./")
         || unquoted.starts_with("../")
         || unquoted.starts_with("~/")
-        || unquoted.contains('/')
+    {
+        return true;
+    }
+    if !unquoted.contains('/') || unquoted.contains("://") {
+        return false;
+    }
+
+    // A bare slash somewhere inside an arbitrary quoted program/script body is not enough to
+    // schedule filesystem validation. Keep relative paths (including quoted paths with spaces)
+    // eligible, but reject common shell/program punctuation that strongly indicates code rather
+    // than a path. Semantic path highlighting is conservative: a false negative stays neutral.
+    !unquoted.chars().any(|ch| {
+        matches!(
+            ch,
+            ';' | '|' | '&' | '<' | '>' | '(' | ')' | '{' | '}' | '\n' | '\r'
+        )
+    })
 }
 
 fn expand_safe_path(raw: &str, cwd: Option<&Path>, safe_env_expansion: bool) -> Option<PathBuf> {
@@ -429,6 +445,20 @@ mod tests {
     #[test]
     fn command_substitution_is_never_expanded() {
         assert!(expand_safe_path("$(pwd)/secret", Some(Path::new("/tmp")), true).is_none());
+    }
+
+    #[test]
+    fn semantic_path_extraction_ignores_script_literals_with_slashes() {
+        let buffer = r#"python3 -c "print('64 MB/s'); value=(64/2)""#;
+        assert!(extract_path_highlight_tokens(buffer, None, false).is_empty());
+    }
+
+    #[test]
+    fn semantic_path_extraction_keeps_quoted_relative_paths_with_spaces() {
+        let buffer = r#"cat "reports/today result.txt""#;
+        let tokens = extract_path_highlight_tokens(buffer, None, false);
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens[0].raw, r#""reports/today result.txt""#);
     }
 
     #[test]

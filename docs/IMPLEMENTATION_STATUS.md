@@ -1,3 +1,21 @@
+# Iteration 104 — zsh alias catalog lifecycle repair
+
+**Status: PARTIAL (2026-08-12).** Target-Mac `it103run.md` contains two definitive `github-backup -> Missing` classifications and zero `composer shell catalog refreshed` / zero final catalog-frame events. The failure is therefore before alias resolution. Nexus sources its zsh integration from the managed `.zshenv` before user `.zshrc`; iteration 103 scheduled catalog discovery only from ZLE `line-init`, which can be replaced later by Oh My Zsh/plugins. Iteration 104 schedules the same guarded one-shot background catalog from `precmd`, which runs after startup configuration and sees the final alias/function tables. `line-init` remains a secondary trigger.
+
+The shared `KnownAlias -> CommandExact` resolver, chunked background transport, AutoGrow/history/UTF-8/semantic renderer and path-validation hot path remain unchanged. Added semantic DEBUG diagnostics report only final catalog kind/count/generation. Native target-Mac proof is still required.
+
+---
+
+# Iteration 103 — shell alias catalog + composer hot-path audit
+
+**Status: PARTIAL (2026-08-12).** The target-Mac iteration-102 runtime log confirms the iteration-102 AutoGrow/semantic/history repairs are visually usable, but `github-backup` is still classified as `Missing`. The resolver itself already supports `KnownAlias`; the failure is upstream catalog transport. zsh/Bash integration formerly kept only the first 500 names per symbol kind. Iteration 103 replaces that silent truncation with bounded background chunks, accumulates them inside terminal projection, and exposes exactly one catalog generation on the final chunk. No `which`, `type`, `command -v`, PATH scan, or subprocess was added to the keypress path.
+
+The same log shows no sustained renderer bottleneck. Deep paint TRACE records every repaint/caret blink by design; weighted runtime samples remain sub-millisecond for normal render/direct-paint work. Two concrete avoidable work sources were repaired: duplicate semantic publication after synchronous programmatic value changes, and false-positive async filesystem validation of quoted program bodies such as Python `MB/s` / division expressions. Existing Warp-style command/subcommand/path roles, complete AutoGrow TextRun coverage, multiline history browsing, UTF-8 handling, half-window cap and native internal scrolling remain unchanged.
+
+Native Rust/Clippy/zsh gates still require the target Mac because the packaging host has no Rust toolchain or zsh. `/workspace/projects/nexus-terminal/current` is not promoted.
+
+---
+
 # Implementation status
 ## 0.3.102 — 2026-08-11
 

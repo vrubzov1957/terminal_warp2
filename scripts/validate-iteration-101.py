@@ -74,6 +74,7 @@ check(
             and 'curresnt-100-1.png' in project.get('source', '')
         )
         or 'nexus-terminal-iteration-101-result.zip' in project.get('source', '')
+        or 'nexus-terminal-iteration-102-result.zip' in project.get('source', '')
     )
     and f"iteration-{project.get('iteration')}-work" in project.get('candidate_path', ''),
 )

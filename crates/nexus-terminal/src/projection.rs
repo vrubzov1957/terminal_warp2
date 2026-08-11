@@ -551,7 +551,10 @@ impl SemanticPerformer {
         let mut remote_platform = None;
         let mut event = None;
         let mut capabilities = BTreeSet::new();
+        let mut capabilities_present = false;
         let mut catalog_kind = None;
+        let mut catalog_mode = None;
+        let mut catalog_final = None;
         let mut catalog_values = Vec::new();
         for field in fields.iter().skip(1) {
             let Some((key, value)) = field.split_once('=') else {
@@ -564,9 +567,12 @@ impl SemanticPerformer {
                 "platform" => remote_platform = sanitize_remote_platform(value),
                 "event" => event = Some(value),
                 "caps" => {
+                    capabilities_present = true;
                     capabilities.extend(value.split(',').filter_map(sanitize_catalog_value));
                 }
                 "catalog" => catalog_kind = Some(value),
+                "mode" if matches!(value, "replace" | "append") => catalog_mode = Some(value),
+                "final" => catalog_final = Some(value != "0"),
                 "values" => {
                     catalog_values.extend(
                         value
@@ -611,7 +617,9 @@ impl SemanticPerformer {
             if remote_platform.is_some() {
                 self.snapshot.shell_integration.remote_platform = remote_platform;
             }
-            self.snapshot.shell_integration.capabilities = capabilities;
+            if capabilities_present {
+                self.snapshot.shell_integration.capabilities = capabilities;
+            }
             self.snapshot.shell_integration.trust = IntegrationTrust::NexusVerified;
             self.snapshot.status = SessionStatus::Ready;
         }
@@ -619,18 +627,52 @@ impl SemanticPerformer {
             self.authorized_standard_marker = Some(event.to_owned());
         }
         if let Some(kind) = catalog_kind {
-            match kind {
-                "aliases" => self.snapshot.shell_catalog.aliases = catalog_values,
-                "functions" => self.snapshot.shell_catalog.functions = catalog_values,
-                "builtins" => self.snapshot.shell_catalog.builtins = catalog_values,
-                "env" => self.snapshot.shell_catalog.environment_names = catalog_values,
-                _ => {}
+            let mode = catalog_mode.unwrap_or("replace");
+            let target = match kind {
+                "aliases" => Some(&mut self.snapshot.shell_catalog.aliases),
+                "functions" => Some(&mut self.snapshot.shell_catalog.functions),
+                "builtins" => Some(&mut self.snapshot.shell_catalog.builtins),
+                "env" => Some(&mut self.snapshot.shell_catalog.environment_names),
+                _ => None,
+            };
+            if let Some(target) = target {
+                if mode == "replace" {
+                    target.clear();
+                }
+                target.extend(catalog_values);
+                if catalog_final != Some(false) {
+                    target.sort();
+                    target.dedup();
+                    target.truncate(MAX_CATALOG_ITEMS);
+                }
+            }
+
+            // Chunked catalog frames are accumulated entirely inside the projection. Only the
+            // final frame is sorted/deduplicated and becomes visible to the UI, so a large
+            // alias/function catalog causes neither repeated O(n log n) work nor one semantic
+            // reclassification per transport chunk.
+            if catalog_final == Some(false) {
+                return;
             }
             self.snapshot.shell_integration.catalog_generation = self
                 .snapshot
                 .shell_integration
                 .catalog_generation
                 .wrapping_add(1);
+            let committed_count = match kind {
+                "aliases" => self.snapshot.shell_catalog.aliases.len(),
+                "functions" => self.snapshot.shell_catalog.functions.len(),
+                "builtins" => self.snapshot.shell_catalog.builtins.len(),
+                "env" => self.snapshot.shell_catalog.environment_names.len(),
+                _ => 0,
+            };
+            tracing::debug!(
+                target: "nexus::composer_semantics",
+                catalog_kind = kind,
+                committed_count,
+                catalog_generation = self.snapshot.shell_integration.catalog_generation,
+                "shell catalog final frame committed"
+            );
         }
         self.bump_generation(true);
     }
@@ -1141,6 +1183,60 @@ mod tests {
         let block = snapshot.blocks.last().expect("submitted block");
         assert_eq!(block.command, raw);
         assert_eq!(block.command.as_bytes(), raw.as_bytes());
+    }
+
+    #[test]
+    fn catalog_chunks_preserve_previously_announced_capabilities() {
+        let mut engine = engine();
+        let session = engine.performer.session_id;
+        engine.advance(&osc(&format!(
+            "633;Nexus;session={session};version=2;shell=zsh;event=A;caps=osc133,osc7,catalog"
+        )));
+        let before = engine.snapshot().shell_integration.capabilities.clone();
+        assert!(before.contains("catalog"));
+
+        engine.advance(&osc(&format!(
+            "633;Nexus;session={session};version=2;shell=zsh;catalog=aliases;mode=replace;final=1;values=github-backup"
+        )));
+        assert_eq!(engine.snapshot().shell_integration.capabilities, before);
+    }
+
+    #[test]
+    fn chunked_shell_catalog_accumulates_aliases_and_commits_once() {
+        let mut engine = engine();
+        let session = engine.performer.session_id;
+        let first = osc(&format!(
+            "633;Nexus;session={session};version=2;shell=zsh;catalog=aliases;mode=replace;final=0;values=ga,gb"
+        ));
+        engine.advance(&first);
+        assert_eq!(engine.snapshot().shell_integration.catalog_generation, 0);
+        assert_eq!(engine.snapshot().shell_catalog.aliases, vec!["ga", "gb"]);
+
+        let final_chunk = osc(&format!(
+            "633;Nexus;session={session};version=2;shell=zsh;catalog=aliases;mode=append;final=1;values=github-backup,ga"
+        ));
+        engine.advance(&final_chunk);
+        let snapshot = engine.snapshot();
+        assert_eq!(snapshot.shell_integration.catalog_generation, 1);
+        assert_eq!(
+            snapshot.shell_catalog.aliases,
+            vec!["ga", "gb", "github-backup"]
+        );
+    }
+
+    #[test]
+    fn legacy_single_frame_catalog_still_replaces_and_commits() {
+        let mut engine = engine();
+        let session = engine.performer.session_id;
+        engine.advance(&osc(&format!(
+            "633;Nexus;session={session};version=2;shell=zsh;catalog=aliases;values=old"
+        )));
+        engine.advance(&osc(&format!(
+            "633;Nexus;session={session};version=2;shell=zsh;catalog=aliases;values=new"
+        )));
+        let snapshot = engine.snapshot();
+        assert_eq!(snapshot.shell_integration.catalog_generation, 2);
+        assert_eq!(snapshot.shell_catalog.aliases, vec!["new"]);
     }
 
     #[test]

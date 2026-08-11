@@ -1079,3 +1079,53 @@ Live acceptance matrix:
 7. Performance: use `just run-semantic-trace` for typing observations. One text mutation should produce one semantic snapshot publication on history preview/clear/Shift+Enter paths. `just run-semantic-paint-trace` is deep renderer diagnostics only and must not be used as a latency benchmark.
 
 Detailed rationale: `docs/ITERATION_101_COMPOSER_ALIGNMENT_HISTORY_ENCODING_AUTOGROW_SEMANTICS_2026-08-11.md`.
+
+## Iteration 103 target-Mac acceptance — aliases and hot-path audit
+
+Run after a clean extraction:
+
+```bash
+./scripts/bootstrap-macos.sh
+just verify-gpui-patch
+cargo fmt --all -- --check
+./scripts/cargo-nexus.sh check --workspace --all-targets --all-features
+./scripts/cargo-nexus.sh clippy --workspace --all-targets --all-features -- -D warnings
+./scripts/cargo-nexus.sh test --workspace --all-features
+NEXUS_SEMANTIC_TRACE=1 ./scripts/run-dev.sh
+```
+
+Alias acceptance after the first prompt/catalog refresh:
+
+- `github-backup` exact alias -> `KnownAlias` / green `CommandExact`;
+- a live prefix of that alias may be green while uncommitted;
+- a definitive non-command/non-prefix remains red;
+- log `composer shell catalog refreshed` should report a non-zero `alias_count` without dumping user alias contents.
+
+For renderer evidence only, use `just run-semantic-paint-trace`. It intentionally logs every paint pass/caret blink and must not be used as a latency benchmark. For responsiveness measurements use normal or `run-semantic-trace` mode.
+
+
+## Iteration 104 target-Mac acceptance — zsh catalog lifecycle
+
+`it103run.md` proves the previous build had 10 semantic input snapshots, 30 deep paint-pass trace lines, two `github-backup -> Missing` classifications, but **zero** shell-catalog refresh/final-frame events. This is not a resolver failure.
+
+Run after clean extraction:
+
+```bash
+./scripts/bootstrap-macos.sh
+just verify-gpui-patch
+cargo fmt --all -- --check
+./scripts/cargo-nexus.sh check --workspace --all-targets --all-features
+./scripts/cargo-nexus.sh clippy --workspace --all-targets --all-features -- -D warnings
+./scripts/cargo-nexus.sh test --workspace --all-features
+zsh -n assets/shell-integration/nexus-zsh-integration.zsh
+NEXUS_SEMANTIC_TRACE=1 ./scripts/run-dev.sh
+```
+
+Expected startup evidence after the first prompt:
+
+1. `shell catalog final frame committed` appears for `aliases` with a non-zero `committed_count`;
+2. `composer shell catalog refreshed` appears with non-zero `alias_count`;
+3. typing `github-backup` produces `KnownAlias` then green `CommandExact`;
+4. there must be no catalog enumeration tied to individual keypresses.
+
+If step 1 is missing, investigate shell integration/hook execution. If step 1 exists but step 2 is missing, investigate snapshot generation propagation. If steps 1–2 exist but `github-backup` is still `Missing`, the next diagnostic target is catalog contents/alias-name transport rather than renderer paint.

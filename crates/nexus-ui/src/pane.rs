@@ -5191,8 +5191,9 @@ impl PaneView {
                     self.path_validation_cache = None;
                     self.command_decorations.clear();
                     self.controller.hide_suggestion();
-                    self.update_editor_snapshot(window, cx);
-                    self.refresh_editor_semantics(window, cx);
+                    // set_input_value emits InputEvent::Change synchronously; that change owns
+                    // the empty-draft snapshot and semantic clear. Repeating both calls here was
+                    // visible in semantic trace as a same-generation duplicate publication.
                     self.reset_prompt_history_navigation();
                     self.close_overlay(false, window, cx);
                     self.timeline_selection = None;
@@ -5950,9 +5951,8 @@ impl PaneView {
         self.invalidate_intent_tip(IntentTipSuppressReason::Stale);
         self.composer
             .update(cx, |input, cx| set_input_value(input, &command, window, cx));
-        self.last_editor_text = command;
-        self.update_editor_snapshot(window, cx);
-        self.refresh_editor_semantics(window, cx);
+        // set_input_value emits InputEvent::Change synchronously; do not classify the same
+        // accepted command a second time from this action handler.
         true
     }
 
@@ -6262,6 +6262,10 @@ impl PaneView {
             return;
         }
         self.last_catalog_generation = self.snapshot.shell_integration.catalog_generation;
+        let alias_count = self.snapshot.shell_catalog.aliases.len();
+        let function_count = self.snapshot.shell_catalog.functions.len();
+        let builtin_count = self.snapshot.shell_catalog.builtins.len();
+        let environment_count = self.snapshot.shell_catalog.environment_names.len();
         let catalog = IntelligenceShellCatalog::from_lists(
             self.shell_family(),
             self.snapshot.shell_integration.version.clone(),
@@ -6270,6 +6274,15 @@ impl PaneView {
             self.snapshot.shell_catalog.builtins.clone(),
             Vec::<String>::new(),
             self.snapshot.shell_catalog.environment_names.clone(),
+        );
+        tracing::debug!(
+            target: "nexus::composer_semantics",
+            catalog_generation = self.snapshot.shell_integration.catalog_generation,
+            alias_count,
+            function_count,
+            builtin_count,
+            environment_count,
+            "composer shell catalog refreshed"
         );
         self.services.completion.update_shell_catalog(catalog);
 
