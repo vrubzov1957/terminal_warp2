@@ -204,7 +204,10 @@ check(
 check(
     "SSH remote-edit queue consumes the path safely with rollback key retained",
     "let rollback_key = key.clone();" in ssh_service
-    and "ServiceCommand::StartRemoteEdit {\n            id,\n            host_id,\n            path," in ssh_service
+    and (
+        "ServiceCommand::StartRemoteEdit { id, host_id, path }" in ssh_service
+        or "ServiceCommand::StartRemoteEdit {\n            id,\n            host_id,\n            path," in ssh_service
+    )
     and "remove(&rollback_key)" in ssh_service,
 )
 check(

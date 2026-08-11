@@ -4163,6 +4163,8 @@ dependencies = [
  "nexus-skills",
  "nexus-ssh",
  "nexus-workspace-search",
+ "objc2",
+ "objc2-app-kit",
  "parking_lot",
  "regex",
  "time",

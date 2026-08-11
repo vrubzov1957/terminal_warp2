@@ -1,3 +1,10 @@
+## 0.3.90 — 2026-08-10
+
+- Fixed macOS tab/window gesture ownership without replacing the GPUI typed DnD model: session-tab hover pre-arms native `NSWindow` as non-movable before mouse-down, topbar capture reinforces that ownership on press, and the two explicit blank header regions pre-arm/confirm normal window dragging.
+- Restored native window movability on normal mouse-up, mouse-up outside the strip and tab drop so simple tab clicks and cancelled drags cannot leave the window locked.
+- Kept the Warp-style source placeholder/live reorder from iteration 89, `WindowOptions.is_movable = true`, and the workspace `unsafe_code = "forbid"` policy.
+- Added a target-macOS-only safe `objc2`/`objc2-app-kit` bridge using versions already present transitively in the lockfile; no raw AppKit FFI or GPUI fork was introduced.
+
 ## 0.3.89 — 2026-08-10
 
 - Reworked GPUI tab dragging to browser/Warp-style in-strip reordering: the drag preview now matches the source tab geometry, the dragged source becomes a transparent placeholder, adjacent tabs reflow around the insertion slot, and titlebar window-drag zones are disabled while a tab drag is active.

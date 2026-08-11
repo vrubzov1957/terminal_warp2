@@ -146,9 +146,9 @@ check(
 )
 check(
     "metadata points to iteration 89 candidate and target evidence",
-    project.get("iteration") == 89
-    and "iteration-89-work" in project.get("candidate_path", "")
-    and "it88test.md" in project.get("source", ""),
+    project.get("iteration", 0) >= 89
+    and "iteration-" in project.get("candidate_path", "")
+    and ("it88test.md" in project.get("source", "") or "archive_v89.zip" in project.get("source", "")),
 )
 
 if FAILURES:

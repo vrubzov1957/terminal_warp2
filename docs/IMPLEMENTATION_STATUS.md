@@ -1,3 +1,9 @@
+# Итерация 90 — 2026-08-10
+
+Browser/Warp-style tab reorder из итерации 89 сохранён без второй drag state machine. Исправлена граница владения жестом macOS transparent titlebar: любой левый press внутри topbar по умолчанию временно запрещает native `NSWindow` movement, а только две явные пустые drag-зоны возвращают его для этого press. Mouse-up, mouse-up-out и drop восстанавливают movability. На других платформах новый helper — no-op, а существующий `WindowControlArea::Drag` остаётся прежним. Workspace `unsafe_code = "forbid"` не ослаблен; platform bridge использует safe `objc2` AppKit bindings.
+
+Упаковочная Linux-среда по-прежнему не содержит Rust toolchain/macOS AppKit runtime, поэтому candidate не продвигается в persistent `current` до target-Mac `fmt/check/clippy/test` и ручной проверки drag первой→середина, середина→конец, конец→начало, mouse-up вне strip и window drag только за пустые зоны header.
+
 # Итерация 89 — 2026-08-10
 
 - Target Mac для iteration 88: `cargo check --workspace --all-targets --all-features` прошёл; `cargo clippy ... -D warnings` остановился на 7 diagnostics в `nexus-mcp`; `cargo test --workspace --all-features` собрал workspace и выявил только 2 показанных regression-теста `nexus-local-intent`.

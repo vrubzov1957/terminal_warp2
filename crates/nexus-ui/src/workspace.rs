@@ -1,4 +1,7 @@
-use crate::{PaneView, RestoredSessionContext, actions::*, services::AppServices, theme::Palette};
+use crate::{
+    PaneView, RestoredSessionContext, actions::*, native_window, services::AppServices,
+    theme::Palette,
+};
 use gpui::{
     AnyElement, ClipboardItem, Context, DragMoveEvent, Entity, ExternalPaths, IntoElement,
     MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle, SharedString,
@@ -6021,8 +6024,21 @@ impl WorkspaceView {
             .bg(Palette::surface_muted())
             .border_b_1()
             .border_color(Palette::border())
+            .capture_any_mouse_down(cx.listener(|_, event: &MouseDownEvent, _, _| {
+                if event.button == MouseButton::Left {
+                    // The top bar is inside the transparent native titlebar on macOS.
+                    // Default to UI-owned input; the two explicit blank drag surfaces
+                    // below opt back into native window movement for this same press.
+                    native_window::set_titlebar_window_movable(false);
+                }
+            }))
             .capture_any_mouse_up(cx.listener(|this, event: &MouseUpEvent, _, cx| {
-                if event.button == MouseButton::Left && this.tab_drag.take().is_some() {
+                if event.button != MouseButton::Left {
+                    return;
+                }
+
+                native_window::set_titlebar_window_movable(true);
+                if this.tab_drag.take().is_some() {
                     tracing::debug!(
                         target: "nexus::tab_drag",
                         "tab drag state cleared on pointer release"
@@ -6033,6 +6049,7 @@ impl WorkspaceView {
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    native_window::set_titlebar_window_movable(true);
                     if this.tab_drag.take().is_some() {
                         tracing::debug!(
                             target: "nexus::tab_drag",
@@ -6050,6 +6067,16 @@ impl WorkspaceView {
                     .flex_shrink_0()
                     .when(!tab_drag_active, |this| {
                         this.window_control_area(WindowControlArea::Drag)
+                    })
+                    .on_hover(cx.listener(move |_, hovered: &bool, _, _| {
+                        // Arm AppKit before mouse-down so a fresh gesture in this
+                        // intentionally blank titlebar region still moves the window.
+                        if *hovered && !tab_drag_active {
+                            native_window::set_titlebar_window_movable(true);
+                        }
+                    }))
+                    .on_mouse_down(MouseButton::Left, |_: &MouseDownEvent, _, _| {
+                        native_window::set_titlebar_window_movable(true);
                     }),
             )
             .child(
@@ -6142,6 +6169,7 @@ impl WorkspaceView {
                     ))
                     .on_drop::<TabDragPayload>(cx.listener(
                         |this, dragged: &TabDragPayload, _, cx| {
+                            native_window::set_titlebar_window_movable(true);
                             let final_index = this
                                 .tabs
                                 .iter()
@@ -6231,6 +6259,14 @@ impl WorkspaceView {
                             .border_color(Palette::border())
                             .when(dragging_source, |this| this.opacity(0.0))
                             .hover(|this| this.bg(tab_color.background(true)))
+                            .on_hover(cx.listener(|_, hovered: &bool, _, _| {
+                                if *hovered {
+                                    // Pre-arm UI ownership before AppKit sees mouseDown.
+                                    // mouseDown capture below repeats this defensively, but
+                                    // hover is what closes the native-titlebar timing window.
+                                    native_window::set_titlebar_window_movable(false);
+                                }
+                            }))
                             .on_mouse_down(
                                 MouseButton::Right,
                                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
@@ -6248,6 +6284,8 @@ impl WorkspaceView {
                                 cx.listener(move |this, _, window, cx| {
                                     // Select on press like native browser tabs. Do not stop
                                     // propagation: GPUI's own on_drag listener needs this gesture.
+                                    // The top-bar capture handler has already disabled native
+                                    // AppKit window movement for this press.
                                     let Some(index) =
                                         this.tabs.iter().position(|tab| tab.id == tab_id)
                                     else {
@@ -6485,9 +6523,17 @@ impl WorkspaceView {
                             .when(!tab_drag_active, |this| {
                                 this.window_control_area(WindowControlArea::Drag)
                             })
+                            .on_hover(cx.listener(move |_, hovered: &bool, _, _| {
+                                // Re-enable native movement before a new press in the
+                                // intentionally blank gap, never while a tab drag is active.
+                                if *hovered && !tab_drag_active {
+                                    native_window::set_titlebar_window_movable(true);
+                                }
+                            }))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, window, cx| {
+                                    native_window::set_titlebar_window_movable(true);
                                     let now = Instant::now();
                                     let double_click =
                                         this.last_tab_gap_click.is_some_and(|previous| {
