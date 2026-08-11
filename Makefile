@@ -9,17 +9,17 @@ static:
 fmt:
 	cargo fmt --all
 check:
-	cargo check --workspace --all-targets
+	./scripts/cargo-nexus.sh check --workspace --all-targets --all-features
 test:
-	cargo test --workspace
+	./scripts/cargo-nexus.sh test --workspace --all-features
 clippy:
-	cargo clippy --workspace --all-targets -- -D warnings
+	./scripts/cargo-nexus.sh clippy --workspace --all-targets --all-features -- -D warnings
 qa:
 	./scripts/check.sh
 run:
-	cargo run -p nexus-app
+	./scripts/cargo-nexus.sh run -p nexus-app
 release:
-	cargo build -p nexus-app --release
+	./scripts/cargo-nexus.sh build -p nexus-app --release
 package-macos:
 	./scripts/package-macos.sh
 icons:

@@ -1,3 +1,35 @@
+## Iteration 95 direct semantic-range renderer
+
+Iteration 95 replaces semantic foreground query injection with presentation-only UTF-8 byte ranges in the existing native Input renderer. All Rust build/check/test/run commands that resolve dependencies must use the repository wrapper so exact `gpui-component 0.5.1` is copied to `target/`, narrowly patched and supplied through a local-only Cargo config. `cargo fmt` remains raw because it does not resolve dependencies.
+
+Target-Mac semantic debug run:
+
+```bash
+just run-semantic-trace
+# equivalent:
+NEXUS_SEMANTIC_TRACE=1 ./scripts/run-dev.sh
+```
+
+The trace target `nexus::composer_semantics` must show, in order, input snapshot/classification, published semantic ranges, `gpui input accepted custom semantic highlight ranges`, `gpui input semantic paint pass`, and per-range paint logs. A paint pass with `custom_range_count=0` is intentionally observable so setter/layout failures can be separated from classifier failures.
+
+Mandatory native gates:
+
+```bash
+cargo fmt --all -- --check
+./scripts/cargo-nexus.sh check --workspace --all-targets --all-features
+./scripts/cargo-nexus.sh clippy --workspace --all-targets --all-features -- -D warnings
+./scripts/cargo-nexus.sh test --workspace --all-features
+just run-semantic-trace
+```
+
+The project pins Rust/Cargo 1.97.1. The wrapper uses Cargo 1.97+ `resolver.lockfile-path` so the local path override can resolve without modifying the repository `Cargo.lock`. Native compilation and GPUI visual/IME/selection acceptance cannot be inferred from dependency-free source validation.
+
+# Iteration 93 validation note — semantic highlighter renderer lifecycle
+
+Iteration 93 does not claim a runtime semantic-color fix. It proves that pinned `gpui-component 0.5.1` is being used as an unsupported dynamic styling transport: Nexus calls `set_highlighter` after the text-change highlighter update, and that method clears the live highlighter without scheduling the full render rebuild. The only accepted runtime continuation is a compile-verified exact-version byte-range decoration seam; mutating text to force `_pending_update`, reconstructing the editor, or adding another overlay/query hack is not an acceptable release path.
+
+Before promotion, run the dependency audit against the local crate source, then the full workspace fmt/check/clippy/test gates and the target-macOS semantic acceptance matrix documented in the iteration-93 architecture note.
+
 ## Corrective pass from `archive_v1.zip`
 
 The 2026-07-29 corrective pass additionally applied the UI, submit-pipeline, worker-isolation and SSH reliability changes documented in `docs/IMPLEMENTATION_AUDIT_2026-07-29.md`. Dependency-free static validation passed after the changes. The environment still does not provide Rust/Cargo or a macOS runtime, so the build/runtime statements above remain release gates rather than completed claims.
@@ -895,3 +927,26 @@ The iteration-87 target log reports a single GPUI `on_drop` type-inference compi
 The live tab issue is treated as a GPUI presentation/ownership problem rather than a reason to abandon native typed DnD. The fixed `188×34` drag card is replaced by a preview matching the dynamic source width and 42 px height. A GPUI-event-driven presentation state hides the source as an in-flow placeholder and moves that placeholder through the strip, so neighboring tabs reflow around the intended insertion point. Raw `pressed_button` polling remains forbidden. Blank `WindowControlArea::Drag` zones are disabled only while the tab drag is active.
 
 Packaging-host validation remains dependency-free because this environment has no Rust toolchain or macOS runtime. Promotion requires a fresh target-Mac `fmt -> check -> clippy -D warnings -> test -> live DnD` pass.
+
+# Iteration 94 validation note — live semantic highlighter rebuild
+
+Iteration 94 ships a Rust runtime compatibility repair for the exact `gpui-component 0.5.1` lifecycle diagnosed in iteration 93. When semantic captures change, Nexus now keeps desired/applied token state separate and only applies the query while the composer is focused, selection is collapsed and IME is inactive. `set_highlighter` is followed by an identical-value `set_value`/cursor restore so the framework's code-editor pending rebuild is armed before paint; the resulting same-text `InputEvent::Change` is explicitly consumed before the normal input/intelligence pipeline.
+
+Enable the dedicated trace during target-Mac testing:
+
+```bash
+RUST_LOG='nexus::composer_semantics=debug,nexus_ui=info' cargo run -p nexus-app
+```
+
+A healthy `github-backup` trace should show an input snapshot, `KnownAlias`, `CommandExact`, `variable.special`, semantic query registration and `semantic highlighter applied and synchronously armed for rebuild`. For a definitive local miss the semantic kind/capture should become `CommandMissing` / `constant.special`; known subcommands use `function`; positive existing paths use `string.special`. Password/token-like drafts are redacted.
+
+Mandatory native release gates remain:
+
+```bash
+cargo fmt --all -- --check
+cargo check --workspace --all-targets --all-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
+```
+
+The packaging host still has no Cargo/rustfmt/Clippy/zsh/macOS GPUI runtime, so source contracts are not a substitute for those gates or the live color matrix.

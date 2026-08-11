@@ -18,6 +18,10 @@ impl Palette {
     pub const PASTEL_TEAL_HEX: u32 = 0x8fcfc9;
     pub const IP_ADDRESS_HEX: u32 = 0xcba6f7;
     pub const SUCCESS_HEX: u32 = 0x83e178;
+    pub const SEMANTIC_COMMAND_VALID_HEX: u32 = 0x5ee561;
+    pub const SEMANTIC_COMMAND_INVALID_HEX: u32 = 0xf05f68;
+    pub const SEMANTIC_SUBCOMMAND_HEX: u32 = 0x17e1dc;
+    pub const SEMANTIC_EXISTING_PATH_HEX: u32 = 0x7bad9b;
     pub const WARNING_HEX: u32 = 0xf0c46c;
     pub const DANGER_HEX: u32 = 0xff6d7a;
     pub const DANGER_SOFT_HEX: u32 = 0x4b3545;
@@ -92,6 +96,26 @@ impl Palette {
     #[must_use]
     pub fn success() -> Rgba {
         rgb(Self::SUCCESS_HEX)
+    }
+
+    #[must_use]
+    pub fn semantic_command_valid() -> Rgba {
+        rgb(Self::SEMANTIC_COMMAND_VALID_HEX)
+    }
+
+    #[must_use]
+    pub fn semantic_command_invalid() -> Rgba {
+        rgb(Self::SEMANTIC_COMMAND_INVALID_HEX)
+    }
+
+    #[must_use]
+    pub fn semantic_subcommand() -> Rgba {
+        rgb(Self::SEMANTIC_SUBCOMMAND_HEX)
+    }
+
+    #[must_use]
+    pub fn semantic_existing_path() -> Rgba {
+        rgb(Self::SEMANTIC_EXISTING_PATH_HEX)
     }
 
     #[must_use]

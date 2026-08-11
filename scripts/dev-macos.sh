@@ -13,14 +13,14 @@ fi
 export NEXUS_INITIAL_CWD="${NEXUS_INITIAL_CWD:-$ROOT}"
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
-  exec cargo run -p nexus-app
+  exec "$ROOT/scripts/cargo-nexus.sh" run -p nexus-app
 fi
 
 APP_NAME="Nexus Terminal"
 BUNDLE="$ROOT/target/dev/$APP_NAME.app"
 CONTENTS="$BUNDLE/Contents"
 
-cargo build -p nexus-app
+"$ROOT/scripts/cargo-nexus.sh" build -p nexus-app
 python3 scripts/generate-icons.py >/dev/null
 
 rm -rf "$BUNDLE"

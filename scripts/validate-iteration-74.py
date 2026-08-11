@@ -38,7 +38,10 @@ checks = {
     "normal just run restores persistent Cactus artifacts before launching": (
         "run:\n    ./scripts/run-dev.sh" in JUST
         and "prepare-cactus-needle.sh" in RUN
-        and "exec cargo run -p nexus-app" in RUN
+        and (
+            "exec cargo run -p nexus-app" in RUN
+            or 'exec "$ROOT/scripts/cargo-nexus.sh" run -p nexus-app' in RUN
+        )
         and "continuing without local command tips" in RUN
     ),
     "iteration-72 gitignored model/runtime are recovered into a durable cache": (

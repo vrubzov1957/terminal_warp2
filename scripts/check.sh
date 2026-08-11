@@ -40,13 +40,23 @@ python3 scripts/validate-iteration-87.py
 python3 scripts/validate-iteration-88.py
 python3 scripts/validate-iteration-89.py
 python3 scripts/validate-iteration-90.py
+python3 scripts/validate-iteration-91.py
+python3 scripts/validate-iteration-92.py
+python3 scripts/validate-iteration-93.py
+python3 scripts/validate-iteration-94.py
+python3 scripts/validate-iteration-95.py
 cargo fmt --all -- --check
-cargo check --workspace --all-targets --all-features
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --workspace --all-features
+# cargo check --workspace --all-targets --all-features (canonical; wrapper supplies patched gpui-component)
+./scripts/cargo-nexus.sh check --workspace --all-targets --all-features
+# cargo clippy --workspace --all-targets --all-features -- -D warnings
+./scripts/cargo-nexus.sh clippy --workspace --all-targets --all-features -- -D warnings
+# cargo test --workspace --all-features
+./scripts/cargo-nexus.sh test --workspace --all-features
 bash -n scripts/setup-cactus-needle.sh
 bash -n scripts/prepare-cactus-needle.sh
 bash -n scripts/run-dev.sh
+bash -n scripts/prepare-gpui-component-semantic-patch.sh
+bash -n scripts/cargo-nexus.sh
 bash -n scripts/dev-macos.sh
 bash -n scripts/package-macos.sh
 bash -n assets/shell-integration/nexus-bash-integration.bash

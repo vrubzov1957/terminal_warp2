@@ -109,10 +109,15 @@ check(
     and check_sh.find("python3 scripts/validate-iteration-90.py") < check_sh.find("cargo fmt"),
 )
 check(
-    "iteration metadata identifies archive v89 as iteration-90 source",
-    project.get("iteration") == 90
-    and "archive_v89.zip" in project.get("source", "")
-    and "iteration-90" in project.get("candidate_path", ""),
+    "iteration metadata preserves the iteration-90 source contract",
+    project.get("iteration", 0) >= 90
+    and (
+        project.get("iteration") > 90
+        or (
+            "archive_v89.zip" in project.get("source", "")
+            and "iteration-90" in project.get("candidate_path", "")
+        )
+    ),
 )
 check(
     "Russian iteration-90 report records gesture-ownership fix",

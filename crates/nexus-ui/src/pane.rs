@@ -7,22 +7,19 @@ use crate::{
 use alacritty_terminal::term::TermMode;
 use gpui::{
     AnyElement, App, ClipboardItem, Context, DispatchPhase, Edges, Entity, EntityInputHandler,
-    ExternalPaths, FocusHandle, FontId, FontWeight, GlyphId, Hsla, IntoElement, KeyDownEvent,
-    Keystroke, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, Render, ScrollHandle, ScrollWheelEvent, SharedString,
-    Subscription, Task, TextRun, Timer, UniformListScrollHandle, Window, bounds, canvas, deferred,
-    div, fill, font, list, point, prelude::*, px, size, uniform_list,
+    ExternalPaths, FocusHandle, FontId, FontWeight, GlyphId, HighlightStyle, Hsla, IntoElement,
+    KeyDownEvent, Keystroke, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle, ScrollWheelEvent,
+    SharedString, Subscription, Task, TextRun, Timer, UniformListScrollHandle, Window, bounds,
+    canvas, deferred, div, fill, font, list, point, prelude::*, px, size, uniform_list,
+};
+use gpui_component::input::{
+    Copy as InputCopy, IndentInline, Input, InputEvent, InputState, MoveDown, MoveRight,
+    MoveToNextWord, MoveUp, Position, SelectAll as InputSelectAll,
+    SelectToNextWordEnd as InputSelectToNextWordEnd,
 };
 use gpui_component::scroll::{ScrollableElement, Scrollbar, ScrollbarHandle, ScrollbarShow};
 use gpui_component::spinner::Spinner;
-use gpui_component::{
-    highlighter::LanguageRegistry,
-    input::{
-        Copy as InputCopy, IndentInline, Input, InputEvent, InputState, MoveDown, MoveRight,
-        MoveToNextWord, MoveUp, Position, SelectAll as InputSelectAll,
-        SelectToNextWordEnd as InputSelectToNextWordEnd,
-    },
-};
 use gpui_terminal::{
     TerminalConfig as GpuiTerminalConfig, TerminalView, input::keystroke_to_bytes,
 };
@@ -46,7 +43,7 @@ use nexus_ergonomics::next_command::{
 use nexus_ergonomics::{
     CommandDecoration, CommandValidityState, CompletionBatch, CompletionCandidate,
     CompletionRequest, CompletionSource, CompletionTrigger, EditorSnapshot, ErgonomicsController,
-    ErgonomicsMode, Suggestion,
+    ErgonomicsMode, InputSemanticKind, InputSemanticSpan, SemanticDecorationSnapshot, Suggestion,
 };
 use nexus_git_review::{
     DiffLine, DiffLineKind, GitDiffMode, GitFileDiff, GitFileStatus, GitReviewLimits,
@@ -2921,7 +2918,7 @@ pub struct PaneView {
     block_filter_regex: HashSet<BlockId>,
     active_search_block: Option<BlockId>,
     path_decorations: Vec<PathDecoration>,
-    semantic_path_tokens: Vec<String>,
+    semantic_snapshot: SemanticDecorationSnapshot,
     command_decorations: Vec<CommandDecoration>,
     force_classic: bool,
     inline_capture_expanded: bool,
@@ -3305,7 +3302,11 @@ impl PaneView {
             block_filter_regex: HashSet::new(),
             active_search_block: None,
             path_decorations: Vec::new(),
-            semantic_path_tokens: Vec::new(),
+            semantic_snapshot: SemanticDecorationSnapshot {
+                generation: 0,
+                text: Arc::from(""),
+                spans: Vec::new(),
+            },
             command_decorations: Vec::new(),
             force_classic: false,
             inline_capture_expanded: false,
@@ -3568,8 +3569,8 @@ impl PaneView {
             window,
             |this, state, event, window, cx| match event {
                 InputEvent::Change => {
-                    this.invalidate_intent_tip(IntentTipSuppressReason::Stale);
                     let new_text = state.read(cx).value().to_string();
+                    this.invalidate_intent_tip(IntentTipSuppressReason::Stale);
                     let previous_text = this.last_editor_text.clone();
                     this.timeline_selection = None;
                     this.focused_block = None;
@@ -3716,20 +3717,16 @@ impl PaneView {
             let input = self.composer.read(cx);
             (input.value().to_string(), input.cursor_position())
         };
-        let shell_language =
-            semantic_shell_highlighter_name(self.session_id, &self.semantic_path_tokens);
-        if !self.semantic_path_tokens.is_empty() {
-            let _ = register_semantic_shell_language(&shell_language, &self.semantic_path_tokens);
-        }
         let enhanced = {
             let window = &mut *window;
             cx.new(move |cx| {
-                // Bash's Tree-sitter grammar covers the conservative shell syntax shared
-                // by Bash and Zsh. A per-pane language config adds exact captures for paths
-                // that the asynchronous path service has confirmed exist. InputState remains
-                // the sole draft owner and execution still goes through the configured shell.
+                // The composer uses gpui-component's existing multiline text layout, but semantic
+                // foreground is supplied as explicit UTF-8 byte ranges. `text` intentionally keeps
+                // ordinary arguments/options neutral; shell semantics come from Nexus' cached
+                // resolver rather than a dynamic Tree-sitter query. InputState remains the sole
+                // owner of text, cursor, selection, IME, undo and soft-wrap.
                 InputState::new(window, cx)
-                    .code_editor(shell_language)
+                    .code_editor("text")
                     .line_number(false)
                     .searchable(false)
                     .rows(COMPOSER_MAX_ROWS)
@@ -4110,7 +4107,7 @@ impl PaneView {
                             this.reconcile_workspace_bootstrap(cx);
                         }
                         if semantic_refresh.shell_catalog {
-                            this.refresh_shell_catalog();
+                            this.refresh_shell_catalog(window, cx);
                         }
                         if semantic_refresh.git {
                             this.request_git_refresh(window, cx);
@@ -5176,7 +5173,7 @@ impl PaneView {
                     self.command_decorations.clear();
                     self.controller.hide_suggestion();
                     self.update_editor_snapshot(window, cx);
-                    self.refresh_editor_semantics(cx);
+                    self.refresh_editor_semantics(window, cx);
                     self.reset_prompt_history_navigation();
                     self.close_overlay(false, window, cx);
                     self.timeline_selection = None;
@@ -5936,7 +5933,7 @@ impl PaneView {
             .update(cx, |input, cx| set_input_value(input, &command, window, cx));
         self.last_editor_text = command;
         self.update_editor_snapshot(window, cx);
-        self.refresh_editor_semantics(cx);
+        self.refresh_editor_semantics(window, cx);
         true
     }
 
@@ -5996,47 +5993,83 @@ impl PaneView {
                 .autosuggestions
                 .contextual_next_command,
         );
+        if tracing::enabled!(target: "nexus::composer_semantics", tracing::Level::DEBUG) {
+            let editor = &self.controller.editor_snapshot;
+            tracing::debug!(
+                target: "nexus::composer_semantics",
+                generation = self.controller.editor_generation,
+                text_bytes = editor.text.len(),
+                text_preview = %semantic_debug_preview(&editor.text, editor.password_like),
+                cursor_byte = editor.cursor_byte,
+                selection_start = editor.selection.as_ref().map(|range| range.start),
+                selection_end = editor.selection.as_ref().map(|range| range.end),
+                ime_active = editor.ime_active,
+                paste_active = editor.paste_active,
+                password_like = editor.password_like,
+                shell_diagnostics = uses_shell_diagnostics,
+                "composer input snapshot captured for semantic classification"
+            );
+        }
         self.validate_current_contextual_suggestion();
         if editor_is_empty {
             self.path_decorations.clear();
             self.command_decorations.clear();
-            self.refresh_editor_semantics(cx);
+            self.semantic_snapshot = SemanticDecorationSnapshot {
+                generation: self.controller.editor_generation,
+                text: self.controller.editor_snapshot.text.clone(),
+                spans: Vec::new(),
+            };
+            self.refresh_editor_semantics(window, cx);
             return;
         }
         if !uses_shell_diagnostics {
             self.path_decorations.clear();
             self.command_decorations.clear();
+            self.semantic_snapshot = SemanticDecorationSnapshot {
+                generation: self.controller.editor_generation,
+                text: self.controller.editor_snapshot.text.clone(),
+                spans: Vec::new(),
+            };
             self.controller.hide_suggestion();
-            self.refresh_editor_semantics(cx);
+            self.refresh_editor_semantics(window, cx);
             return;
         }
+        let environment_digest = self
+            .workspace_context
+            .as_ref()
+            .map(|context| context.environment_digest.as_str());
         self.command_decorations = self
             .services
             .completion
             .command_decorations_for_environment(
                 &self.controller.editor_snapshot,
-                self.workspace_context
-                    .as_ref()
-                    .map(|context| context.environment_digest.as_str()),
+                environment_digest,
             );
+        self.semantic_snapshot = self.services.completion.semantic_decorations_from_commands(
+            &self.controller.editor_snapshot,
+            &self.command_decorations,
+        );
+        self.trace_semantic_classification("sync-command");
         self.request_path_validation(window, cx);
     }
 
     fn request_path_validation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.config.ergonomics.path_highlighting.enabled {
             self.path_decorations.clear();
-            self.refresh_editor_semantics(cx);
+            self.trace_semantic_classification("path-disabled");
+            self.refresh_editor_semantics(window, cx);
             return;
         }
         let tokens = nexus_ergonomics::likely_path_decorations(&self.controller.editor_snapshot);
         self.path_decorations.clear();
+        // Command/subcommand semantics are synchronous and must repaint on the
+        // current keystroke even when a path token needs asynchronous validation.
+        // Existing-path color returns only after a generation-matched positive
+        // validation, so a changed/incomplete path is neutral while pending.
+        self.refresh_editor_semantics(window, cx);
         if tokens.is_empty() {
-            self.refresh_editor_semantics(cx);
             return;
         }
-        // Keep the last validated exact query while the asynchronous validation is
-        // pending. If the token changed, the old exact predicate no longer matches;
-        // if it did not change, rebuilding the parser twice per keystroke is wasted.
         let cancellation = CancellationToken::new();
         self.controller
             .register_cancellation("path", cancellation.clone());
@@ -6058,13 +6091,14 @@ impl PaneView {
         let generation = self.controller.editor_generation;
         let task = cx.spawn_in(window, async move |this, cx| {
             if let Ok(batch) = receiver.recv_async().await {
-                let _ = this.update_in(cx, |this, _, cx| {
+                let _ = this.update_in(cx, |this, window, cx| {
                     if batch.session_id == this.session_id
                         && batch.generation == generation
                         && generation == this.controller.editor_generation
                     {
                         this.path_decorations = batch.decorations;
-                        this.refresh_editor_semantics(cx);
+                        this.trace_semantic_classification("path-result");
+                        this.refresh_editor_semantics(window, cx);
                         cx.notify();
                     }
                 });
@@ -6161,7 +6195,7 @@ impl PaneView {
         self._tasks.push(task);
     }
 
-    fn refresh_shell_catalog(&mut self) {
+    fn refresh_shell_catalog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.snapshot.shell_integration.catalog_generation == self.last_catalog_generation {
             return;
         }
@@ -6176,6 +6210,39 @@ impl PaneView {
             self.snapshot.shell_catalog.environment_names.clone(),
         );
         self.services.completion.update_shell_catalog(catalog);
+
+        // The shell catalog arrives asynchronously after the prompt is already usable.
+        // Re-resolve the current *unchanged* draft immediately so aliases/functions/builtins
+        // never remain neutral until the user types another character. This is presentation-only:
+        // editor generation, draft contents, ghost suggestions and Cactus state stay unchanged.
+        self.recompute_command_semantics(window, cx);
+    }
+
+    fn recompute_command_semantics(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.composer.read(cx).value().to_string();
+        if text.trim().is_empty() || !self.composer_uses_shell_diagnostics(&text) {
+            self.refresh_editor_semantics(window, cx);
+            return;
+        }
+        let environment_digest = self
+            .workspace_context
+            .as_ref()
+            .map(|context| context.environment_digest.as_str());
+        let mut semantic_editor = self.controller.editor_snapshot.clone();
+        semantic_editor.text = Arc::from(text);
+        semantic_editor.prompt_confirmed = self.snapshot.shell_integration_detected();
+        semantic_editor.remote_context = self.snapshot.cwd_is_remote;
+        semantic_editor.shell_family = self.shell_family();
+        self.command_decorations = self
+            .services
+            .completion
+            .command_decorations_for_environment(&semantic_editor, environment_digest);
+        self.semantic_snapshot = self
+            .services
+            .completion
+            .semantic_decorations_from_commands(&semantic_editor, &self.command_decorations);
+        self.trace_semantic_classification("shell-catalog");
+        self.refresh_editor_semantics(window, cx);
     }
 
     fn request_git_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -6418,41 +6485,117 @@ impl PaneView {
         cx.notify();
     }
 
-    fn refresh_editor_semantics(&mut self, cx: &mut Context<Self>) {
+    fn refresh_editor_semantics(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).value().to_string();
         if text.trim().is_empty() || !self.composer_uses_shell_diagnostics(&text) {
             self.path_decorations.clear();
             self.command_decorations.clear();
+            self.semantic_snapshot = SemanticDecorationSnapshot {
+                generation: self.controller.editor_generation,
+                text: Arc::from(text.clone()),
+                spans: Vec::new(),
+            };
         }
 
-        // Diagnostics are deliberately kept empty. gpui-component renders diagnostics
-        // as wavy underlines, while shell paths are semantic tokens whose foreground
-        // color belongs in the Tree-sitter highlighter.
-        self.composer.update(cx, |input, _| {
+        // Diagnostics stay independent from semantic foreground. The patched pinned InputState
+        // consumes style ranges without touching editor text or interaction state.
+        let spans = semantic_input_spans(
+            &text,
+            self.controller.editor_generation,
+            &self.semantic_snapshot,
+            &self.command_decorations,
+            &self.path_decorations,
+        );
+        let highlights = semantic_input_highlights(&spans);
+        let sensitive =
+            self.controller.editor_snapshot.password_like || likely_sensitive_draft(&text);
+
+        tracing::debug!(
+            target: "nexus::composer_semantics",
+            generation = self.controller.editor_generation,
+            text_bytes = text.len(),
+            span_count = spans.len(),
+            highlight_count = highlights.len(),
+            text_preview = %semantic_debug_preview(&text, sensitive),
+            renderer = "gpui-custom-byte-ranges",
+            "publishing composer semantic ranges to InputState renderer"
+        );
+        for span in &spans {
+            tracing::debug!(
+                target: "nexus::composer_semantics",
+                generation = self.controller.editor_generation,
+                range_start = span.range.start,
+                range_end = span.range.end,
+                kind = ?span.kind,
+                color_role = semantic_color_role(span.kind),
+                token = %semantic_debug_range(&text, span.range, sensitive),
+                "composer semantic render range"
+            );
+        }
+
+        self.composer.update(cx, |input, cx| {
             if let Some(set) = input.diagnostics_mut() {
                 set.clear();
             }
+            input.set_custom_highlights(highlights, cx);
         });
-        self.refresh_semantic_shell_highlighter(&text, cx);
     }
 
-    fn refresh_semantic_shell_highlighter(&mut self, text: &str, cx: &mut Context<Self>) {
-        let semantic_paths = semantic_shell_path_tokens(text, &self.path_decorations);
-        if semantic_paths == self.semantic_path_tokens {
+    fn trace_semantic_classification(&self, stage: &'static str) {
+        if !tracing::enabled!(target: "nexus::composer_semantics", tracing::Level::DEBUG) {
             return;
         }
-        self.semantic_path_tokens = semantic_paths;
-        if !self.composer_enhanced {
-            return;
+        let text = self.controller.editor_snapshot.text.as_ref();
+        let sensitive =
+            self.controller.editor_snapshot.password_like || likely_sensitive_draft(text);
+        tracing::debug!(
+            target: "nexus::composer_semantics",
+            stage = stage,
+            generation = self.controller.editor_generation,
+            text_bytes = text.len(),
+            text_preview = %semantic_debug_preview(text, sensitive),
+            command_count = self.command_decorations.len(),
+            semantic_span_count = self.semantic_snapshot.spans.len(),
+            path_count = self.path_decorations.len(),
+            "composer semantic classification snapshot"
+        );
+        for decoration in &self.command_decorations {
+            tracing::debug!(
+                target: "nexus::composer_semantics",
+                stage = stage,
+                generation = self.controller.editor_generation,
+                range_start = decoration.range.start,
+                range_end = decoration.range.end,
+                state = ?decoration.state,
+                detail = ?decoration.detail,
+                token = %semantic_debug_range(text, decoration.range, sensitive),
+                "command classification"
+            );
         }
-
-        let language = semantic_shell_highlighter_name(self.session_id, &self.semantic_path_tokens);
-        let ready = self.semantic_path_tokens.is_empty()
-            || register_semantic_shell_language(&language, &self.semantic_path_tokens);
-        if ready {
-            self.composer.update(cx, |input, cx| {
-                input.set_highlighter(language.clone(), cx);
-            });
+        for span in &self.semantic_snapshot.spans {
+            tracing::debug!(
+                target: "nexus::composer_semantics",
+                stage = stage,
+                generation = self.controller.editor_generation,
+                range_start = span.range.start,
+                range_end = span.range.end,
+                kind = ?span.kind,
+                color_role = semantic_color_role(span.kind),
+                token = %semantic_debug_range(text, span.range, sensitive),
+                "semantic foreground classification"
+            );
+        }
+        for decoration in &self.path_decorations {
+            tracing::debug!(
+                target: "nexus::composer_semantics",
+                stage = stage,
+                generation = self.controller.editor_generation,
+                range_start = decoration.range.start,
+                range_end = decoration.range.end,
+                state = ?decoration.state,
+                token = %semantic_debug_range(text, decoration.range, sensitive),
+                "path classification"
+            );
         }
     }
 
@@ -6811,6 +6954,7 @@ impl PaneView {
             matches!(
                 decoration.state,
                 CommandValidityState::Missing
+                    | CommandValidityState::KnownPrefix
                     | CommandValidityState::NotExecutablePath
                     | CommandValidityState::PermissionDenied
             )
@@ -8931,7 +9075,7 @@ impl PaneView {
         self.last_editor_text.clear();
         self.reset_prompt_history_navigation();
         self.path_decorations.clear();
-        self.refresh_editor_semantics(cx);
+        self.refresh_editor_semantics(window, cx);
         self.controller.hide_suggestion();
         self.update_editor_snapshot(window, cx);
         self.status_message = Some("Draft cleared".to_owned());
@@ -19661,6 +19805,31 @@ fn utf16_range_to_byte_range(value: &str, start: usize, end: usize) -> Option<By
     Some(ByteRange::new(start.min(end), start.max(end)))
 }
 
+fn semantic_debug_preview(value: &str, sensitive: bool) -> String {
+    if sensitive {
+        return format!("<redacted:{} bytes>", value.len());
+    }
+    const MAX_CHARS: usize = 160;
+    let mut preview = value.chars().take(MAX_CHARS).collect::<String>();
+    if value.chars().count() > MAX_CHARS {
+        preview.push('…');
+    }
+    preview
+        .replace('\r', "\\r")
+        .replace('\n', "\\n")
+        .replace('\t', "\\t")
+}
+
+fn semantic_debug_range(text: &str, range: ByteRange, sensitive: bool) -> String {
+    if sensitive {
+        return format!("<redacted:{}..{}>", range.start, range.end);
+    }
+    text.get(range.start..range.end).map_or_else(
+        || format!("<invalid-range:{}..{}>", range.start, range.end),
+        |fragment| semantic_debug_preview(fragment, false),
+    )
+}
+
 fn likely_sensitive_draft(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
     [
@@ -20393,84 +20562,98 @@ fn block_exit_failed(status: BlockStatus, exit_code: Option<i32>) -> bool {
     matches!(status, BlockStatus::Completed) && exit_code.is_some_and(|code| code != 0)
 }
 
-fn semantic_shell_language_name(session_id: SessionId) -> SharedString {
-    format!("nexus-shell-{session_id}").into()
-}
-
-fn semantic_shell_highlighter_name(session_id: SessionId, tokens: &[String]) -> SharedString {
-    if tokens.is_empty() {
-        SharedString::from("bash")
-    } else {
-        semantic_shell_language_name(session_id)
+fn semantic_input_spans(
+    text: &str,
+    generation: u64,
+    snapshot: &SemanticDecorationSnapshot,
+    command_decorations: &[CommandDecoration],
+    path_decorations: &[PathDecoration],
+) -> Vec<InputSemanticSpan> {
+    if snapshot.generation != generation || snapshot.text.as_ref() != text {
+        return Vec::new();
     }
-}
 
-fn semantic_shell_path_tokens(text: &str, decorations: &[PathDecoration]) -> Vec<String> {
-    let mut paths = decorations
-        .iter()
-        .filter(|decoration| {
-            matches!(
-                decoration.state,
+    let mut spans = snapshot.spans.clone();
+    for decoration in path_decorations {
+        let command_position = command_decorations
+            .iter()
+            .any(|command| command.range == decoration.range);
+        let kind = if command_position {
+            match decoration.state {
+                PathValidationState::ExistingExecutable => Some(InputSemanticKind::CommandExact),
                 PathValidationState::ExistingFile
-                    | PathValidationState::ExistingDirectory
-                    | PathValidationState::ExistingExecutable
-                    | PathValidationState::ExistingSymlink
-            )
-        })
-        .filter_map(|decoration| {
-            text.get(decoration.range.start..decoration.range.end)
-                .map(ToOwned::to_owned)
-        })
-        .filter(|token| !token.chars().any(char::is_control))
-        .collect::<Vec<_>>();
-    paths.sort_unstable();
-    paths.dedup();
-    paths
-}
+                | PathValidationState::ExistingDirectory
+                | PathValidationState::BrokenSymlink
+                | PathValidationState::PermissionDenied
+                | PathValidationState::NotFound => Some(InputSemanticKind::CommandMissing),
+                PathValidationState::ExistingSymlink
+                | PathValidationState::TimedOut
+                | PathValidationState::Unknown => None,
+            }
+        } else if matches!(
+            decoration.state,
+            PathValidationState::ExistingFile
+                | PathValidationState::ExistingDirectory
+                | PathValidationState::ExistingExecutable
+                | PathValidationState::ExistingSymlink
+        ) {
+            Some(InputSemanticKind::ExistingPath)
+        } else {
+            None
+        };
 
-fn semantic_shell_highlight_query(tokens: &[String]) -> String {
-    let mut query = String::new();
-    for token in tokens {
-        let literal = tree_sitter_query_literal(token);
-        for node in ["word", "raw_string", "string"] {
-            query.push_str("\n((");
-            query.push_str(node);
-            query.push_str(") @string.special\n  (#eq? @string.special ");
-            query.push_str(&literal);
-            query.push_str("))\n");
+        if let Some(kind) = kind {
+            spans.retain(|span| span.range != decoration.range);
+            spans.push(InputSemanticSpan {
+                range: decoration.range,
+                kind,
+            });
         }
     }
-    query
+
+    spans.retain(|span| {
+        span.kind != InputSemanticKind::PlainText
+            && span.range.start < span.range.end
+            && text.get(span.range.start..span.range.end).is_some()
+    });
+    spans.sort_by(|left, right| {
+        left.range
+            .start
+            .cmp(&right.range.start)
+            .then(left.range.end.cmp(&right.range.end))
+            .then(left.kind.cmp(&right.kind))
+    });
+    spans
 }
 
-fn tree_sitter_query_literal(value: &str) -> String {
-    let mut literal = String::with_capacity(value.len().saturating_add(2));
-    literal.push('"');
-    for character in value.chars() {
-        match character {
-            '\\' => literal.push_str("\\\\"),
-            '"' => literal.push_str("\\\""),
-            character => literal.push(character),
-        }
-    }
-    literal.push('"');
-    literal
+fn semantic_input_highlights(
+    spans: &[InputSemanticSpan],
+) -> Vec<(std::ops::Range<usize>, HighlightStyle)> {
+    spans
+        .iter()
+        .filter_map(|span| {
+            let color = match span.kind {
+                InputSemanticKind::CommandExact | InputSemanticKind::CommandPrefix => {
+                    Palette::semantic_command_valid()
+                }
+                InputSemanticKind::CommandMissing => Palette::semantic_command_invalid(),
+                InputSemanticKind::Subcommand => Palette::semantic_subcommand(),
+                InputSemanticKind::ExistingPath => Palette::semantic_existing_path(),
+                InputSemanticKind::PlainText => return None,
+            };
+            Some((span.range.start..span.range.end, color.into()))
+        })
+        .collect()
 }
 
-fn register_semantic_shell_language(language: &SharedString, tokens: &[String]) -> bool {
-    let registry = LanguageRegistry::singleton();
-    let language_name = language.to_string();
-    let Some(mut config) = registry.language("bash") else {
-        tracing::warn!(language = %language_name, "Bash Tree-sitter language is unavailable");
-        return false;
-    };
-    config.name.clone_from(language);
-    let semantic_query = semantic_shell_highlight_query(tokens);
-    if !semantic_query.is_empty() {
-        config.highlights = format!("{}{}", config.highlights, semantic_query).into();
+const fn semantic_color_role(kind: InputSemanticKind) -> &'static str {
+    match kind {
+        InputSemanticKind::CommandExact | InputSemanticKind::CommandPrefix => "command-valid",
+        InputSemanticKind::CommandMissing => "command-invalid",
+        InputSemanticKind::Subcommand => "subcommand",
+        InputSemanticKind::ExistingPath => "existing-path",
+        InputSemanticKind::PlainText => "neutral",
     }
-    registry.register(&language_name, &config);
-    true
 }
 
 #[cfg(test)]
@@ -20488,12 +20671,12 @@ fn composer_validation_color(
             | CommandValidityState::ExistingExecutablePath
             | CommandValidityState::KnownBuiltin
             | CommandValidityState::KnownAlias
-            | CommandValidityState::KnownFunction => Palette::success(),
+            | CommandValidityState::KnownFunction
+            | CommandValidityState::KnownPrefix => Palette::success(),
             CommandValidityState::Missing
             | CommandValidityState::NotExecutablePath
-            | CommandValidityState::PermissionDenied
-            | CommandValidityState::Unknown
-            | CommandValidityState::Dynamic => Palette::foreground(),
+            | CommandValidityState::PermissionDenied => Palette::danger(),
+            CommandValidityState::Unknown | CommandValidityState::Dynamic => Palette::foreground(),
         };
     }
     if paths.iter().any(|decoration| {
@@ -22812,12 +22995,43 @@ mod tests {
     }
 
     #[test]
-    fn semantic_path_query_colors_only_existing_paths() {
+    fn semantic_input_ranges_merge_commands_subcommands_plain_text_and_existing_paths() {
         let text = "uv run summaries /Users/user/Desktop/Валом/subtitles/ missing/path";
+        let uv = ByteRange::new(0, 2);
+        let run_start = text.find("run").expect("run");
+        let run = ByteRange::new(run_start, run_start + 3);
+        let summaries_start = text.find("summaries").expect("summaries");
+        let summaries = ByteRange::new(summaries_start, summaries_start + "summaries".len());
         let existing_start = text.find("/Users").expect("existing path");
         let existing_end = existing_start + "/Users/user/Desktop/Валом/subtitles/".len();
         let missing_start = text.find("missing/path").expect("missing path");
         let missing_end = missing_start + "missing/path".len();
+        let snapshot = SemanticDecorationSnapshot {
+            generation: 7,
+            text: Arc::from(text),
+            spans: vec![
+                InputSemanticSpan {
+                    range: uv,
+                    kind: InputSemanticKind::CommandExact,
+                },
+                InputSemanticSpan {
+                    range: run,
+                    kind: InputSemanticKind::Subcommand,
+                },
+                InputSemanticSpan {
+                    range: summaries,
+                    kind: InputSemanticKind::PlainText,
+                },
+                InputSemanticSpan {
+                    range: ByteRange::new(existing_start, existing_end),
+                    kind: InputSemanticKind::PlainText,
+                },
+                InputSemanticSpan {
+                    range: ByteRange::new(missing_start, missing_end),
+                    kind: InputSemanticKind::PlainText,
+                },
+            ],
+        };
         let decorations = vec![
             PathDecoration {
                 range: ByteRange::new(existing_start, existing_end),
@@ -22830,58 +23044,152 @@ mod tests {
                 resolved: None,
             },
         ];
-        let tokens = super::semantic_shell_path_tokens(text, &decorations);
-        assert_eq!(tokens, vec!["/Users/user/Desktop/Валом/subtitles/"]);
-        let query = super::semantic_shell_highlight_query(&tokens);
-        assert!(query.contains("#eq? @string.special"));
-        assert!(query.contains("((word) @string.special"));
-        assert!(query.contains("((raw_string) @string.special"));
-        assert!(query.contains("((string) @string.special"));
-        assert!(!query.contains("((_) @string.special"));
-        assert!(query.contains("/Users/user/Desktop/Валом/subtitles/"));
-        assert!(!query.contains("missing/path"));
-    }
-
-    #[test]
-    fn semantic_path_query_never_uses_wildcard_capture() {
-        let query = super::semantic_shell_highlight_query(&["/tmp/example".to_owned()]);
-        assert!(!query.contains("((_)"));
-        assert_eq!(
-            super::semantic_shell_highlighter_name(SessionId::new(), &[]),
-            SharedString::from("bash")
+        let spans = super::semantic_input_spans(text, 7, &snapshot, &[], &decorations);
+        assert!(spans.contains(&InputSemanticSpan {
+            range: uv,
+            kind: InputSemanticKind::CommandExact
+        }));
+        assert!(spans.contains(&InputSemanticSpan {
+            range: run,
+            kind: InputSemanticKind::Subcommand
+        }));
+        assert!(!spans.iter().any(|span| span.range == summaries));
+        assert!(spans.contains(&InputSemanticSpan {
+            range: ByteRange::new(existing_start, existing_end),
+            kind: InputSemanticKind::ExistingPath,
+        }));
+        assert!(
+            !spans
+                .iter()
+                .any(|span| span.range == ByteRange::new(missing_start, missing_end))
         );
+        assert_eq!(super::semantic_input_highlights(&spans).len(), 3);
     }
 
     #[test]
-    fn semantic_path_tokens_ignore_missing_paths() {
-        let text = "cat missing/path";
-        let start = text.find("missing/path").expect("path");
-        let decorations = [PathDecoration {
-            range: ByteRange::new(start, text.len()),
+    fn semantic_input_ranges_preserve_same_literal_at_distinct_positions() {
+        let text = "echo echo";
+        let snapshot = SemanticDecorationSnapshot {
+            generation: 4,
+            text: Arc::from(text),
+            spans: vec![
+                InputSemanticSpan {
+                    range: ByteRange::new(0, 4),
+                    kind: InputSemanticKind::CommandExact,
+                },
+                InputSemanticSpan {
+                    range: ByteRange::new(5, 9),
+                    kind: InputSemanticKind::PlainText,
+                },
+            ],
+        };
+        let spans = super::semantic_input_spans(text, 4, &snapshot, &[], &[]);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].range, ByteRange::new(0, 4));
+        assert_eq!(spans[0].kind, InputSemanticKind::CommandExact);
+    }
+
+    #[test]
+    fn semantic_input_ranges_keep_duplicate_literals_with_distinct_semantic_roles() {
+        let text = "tool tool";
+        let snapshot = SemanticDecorationSnapshot {
+            generation: 8,
+            text: Arc::from(text),
+            spans: vec![
+                InputSemanticSpan {
+                    range: ByteRange::new(0, 4),
+                    kind: InputSemanticKind::CommandExact,
+                },
+                InputSemanticSpan {
+                    range: ByteRange::new(5, 9),
+                    kind: InputSemanticKind::Subcommand,
+                },
+            ],
+        };
+        let spans = super::semantic_input_spans(text, 8, &snapshot, &[], &[]);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].range, ByteRange::new(0, 4));
+        assert_eq!(spans[1].range, ByteRange::new(5, 9));
+        assert_ne!(spans[0].kind, spans[1].kind);
+    }
+
+    #[test]
+    fn semantic_input_ranges_reject_stale_snapshot() {
+        let snapshot = SemanticDecorationSnapshot {
+            generation: 3,
+            text: Arc::from("uv"),
+            spans: vec![InputSemanticSpan {
+                range: ByteRange::new(0, 2),
+                kind: InputSemanticKind::CommandExact,
+            }],
+        };
+        assert!(super::semantic_input_spans("uv", 4, &snapshot, &[], &[]).is_empty());
+        assert!(super::semantic_input_spans("u", 3, &snapshot, &[], &[]).is_empty());
+    }
+
+    #[test]
+    fn direct_command_path_uses_path_truth_for_command_color() {
+        let text = "./tool";
+        let range = ByteRange::new(0, text.len());
+        let snapshot = SemanticDecorationSnapshot {
+            generation: 5,
+            text: Arc::from(text),
+            spans: Vec::new(),
+        };
+        let commands = [CommandDecoration {
+            range,
+            state: CommandValidityState::Unknown,
+            detail: None,
+        }];
+        let executable = [PathDecoration {
+            range,
+            state: PathValidationState::ExistingExecutable,
+            resolved: Some(PathBuf::from("./tool")),
+        }];
+        assert!(
+            super::semantic_input_spans(text, 5, &snapshot, &commands, &executable).contains(
+                &InputSemanticSpan {
+                    range,
+                    kind: InputSemanticKind::CommandExact
+                }
+            )
+        );
+
+        let missing = [PathDecoration {
+            range,
             state: PathValidationState::NotFound,
             resolved: None,
         }];
-        assert!(super::semantic_shell_path_tokens(text, &decorations).is_empty());
-    }
-
-    #[test]
-    fn tree_sitter_query_literal_escapes_shell_token_text() {
-        assert_eq!(
-            super::tree_sitter_query_literal("a\\b\"c"),
-            "\"a\\\\b\\\"c\""
+        assert!(
+            super::semantic_input_spans(text, 5, &snapshot, &commands, &missing).contains(
+                &InputSemanticSpan {
+                    range,
+                    kind: InputSemanticKind::CommandMissing
+                }
+            )
         );
     }
 
     #[test]
-    fn semantic_path_tokens_ignore_control_character_paths() {
-        let text = "cat 'line\nbreak'";
-        let start = text.find('\'').expect("quoted path");
-        let decorations = [PathDecoration {
-            range: ByteRange::new(start, text.len()),
-            state: PathValidationState::ExistingFile,
-            resolved: Some(PathBuf::from("line\nbreak")),
-        }];
-        assert!(super::semantic_shell_path_tokens(text, &decorations).is_empty());
+    fn semantic_input_ranges_reject_invalid_utf8_boundaries() {
+        let text = "é";
+        let snapshot = SemanticDecorationSnapshot {
+            generation: 9,
+            text: Arc::from(text),
+            spans: vec![InputSemanticSpan {
+                range: ByteRange::new(1, 2),
+                kind: InputSemanticKind::CommandExact,
+            }],
+        };
+        assert!(super::semantic_input_spans(text, 9, &snapshot, &[], &[]).is_empty());
+    }
+
+    #[test]
+    fn semantic_debug_preview_redacts_sensitive_drafts() {
+        assert_eq!(
+            super::semantic_debug_preview("curl --token secret-value", true),
+            "<redacted:25 bytes>"
+        );
     }
 
     #[test]

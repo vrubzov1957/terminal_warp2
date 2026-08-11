@@ -135,6 +135,15 @@ fn nexus_shell_highlight_theme() -> Arc<HighlightTheme> {
         tracing::warn!("default shell highlight theme has no syntax object");
         return fallback;
     };
+    tracing::debug!(
+        target: "nexus::composer_semantics",
+        editor_foreground = "#d7dde4",
+        command_exact_and_prefix = "#5ee561",
+        command_missing = "#f05f68",
+        subcommand = "#17e1dc",
+        existing_path = "#7bad9b",
+        "installed Nexus composer semantic foreground palette"
+    );
     for (name, color) in [
         ("comment", "#708393"),
         ("comment.doc", "#708393"),
@@ -148,6 +157,7 @@ fn nexus_shell_highlight_theme() -> Arc<HighlightTheme> {
         ("number", "#e7d36f"),
         ("boolean", "#e7d36f"),
         ("constant", "#e7d36f"),
+        ("constant.special", "#f05f68"),
         ("variable", "#d7dde4"),
         ("variable.special", "#5ee561"),
         ("property", "#7bad9b"),
@@ -174,9 +184,11 @@ fn init_tracing() {
         .with_env_filter(filter)
         .with_target(true)
         .compact();
-    if matches!(std::env::var("NEXUS_AI_TRACE").as_deref(), Ok("1")) {
-        // File/line + tracing targets + generation/turn IDs already identify the AI/Cactus
-        // pipeline. Thread-name formatting pads to the longest worker name (for example a
+    if matches!(std::env::var("NEXUS_AI_TRACE").as_deref(), Ok("1"))
+        || matches!(std::env::var("NEXUS_SEMANTIC_TRACE").as_deref(), Ok("1"))
+    {
+        // File/line + tracing targets + generation/turn IDs identify AI/Cactus and semantic
+        // input pipelines. Thread-name formatting pads to the longest worker name (for example a
         // projection UUID), creating large runs of spaces that make trace logs harder to scan.
         let _ = formatter.with_file(true).with_line_number(true).try_init();
     } else {

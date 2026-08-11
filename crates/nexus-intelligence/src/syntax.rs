@@ -385,6 +385,38 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(values, vec!["echo", "gti"]);
     }
+
+    #[test]
+    fn command_segments_keep_wrappers_and_arguments_in_one_invocation() {
+        let buffer = "sudo -u root uv run summaries /tmp/input && git status --short";
+        let segments = command_segments(buffer);
+        assert_eq!(segments.len(), 2);
+        let first_commands = segments[0]
+            .commands
+            .iter()
+            .map(|token| &buffer[token.range.start..token.range.end])
+            .collect::<Vec<_>>();
+        let first_arguments = segments[0]
+            .arguments
+            .iter()
+            .map(|range| &buffer[range.start..range.end])
+            .collect::<Vec<_>>();
+        assert_eq!(first_commands, vec!["sudo", "uv"]);
+        assert_eq!(first_arguments, vec!["run", "summaries", "/tmp/input"]);
+
+        let second_commands = segments[1]
+            .commands
+            .iter()
+            .map(|token| &buffer[token.range.start..token.range.end])
+            .collect::<Vec<_>>();
+        let second_arguments = segments[1]
+            .arguments
+            .iter()
+            .map(|range| &buffer[range.start..range.end])
+            .collect::<Vec<_>>();
+        assert_eq!(second_commands, vec!["git"]);
+        assert_eq!(second_arguments, vec!["status", "--short"]);
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -399,10 +431,40 @@ pub struct CommandToken {
     pub state: CommandTokenState,
 }
 
+/// Shell-aware command invocation used by presentation-only semantic features.
+///
+/// `commands` contains wrapper commands followed by the effective command, while
+/// `arguments` contains lexical words after the effective command. The model is
+/// deliberately conservative: it never evaluates substitutions or executes the
+/// shell to discover meaning.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CommandSegment {
+    pub commands: Vec<CommandToken>,
+    pub arguments: Vec<ByteRange>,
+}
+
 #[must_use]
 pub fn command_tokens(buffer: &str) -> Vec<CommandToken> {
+    command_segments(buffer)
+        .into_iter()
+        .flat_map(|segment| segment.commands)
+        .collect()
+}
+
+/// Parse shell command segments without evaluating the shell.
+///
+/// This is the shared structural model for command validity, semantic command
+/// coloring and subcommand classification. Keeping these consumers on the same
+/// lexer prevents a presentation-only parser from drifting from completion and
+/// command-validation behavior.
+#[must_use]
+pub fn command_segments(buffer: &str) -> Vec<CommandSegment> {
     let lexical = command_lexemes(buffer);
     let mut result = Vec::new();
+    let mut current = CommandSegment {
+        commands: Vec::new(),
+        arguments: Vec::new(),
+    };
     let mut command_position = true;
     let mut wrapper = None::<&str>;
     let mut skip_wrapper_value = false;
@@ -410,6 +472,13 @@ pub fn command_tokens(buffer: &str) -> Vec<CommandToken> {
     for lexeme in lexical {
         match lexeme.kind {
             CommandLexemeKind::Control => {
+                if !current.commands.is_empty() {
+                    result.push(current);
+                    current = CommandSegment {
+                        commands: Vec::new(),
+                        arguments: Vec::new(),
+                    };
+                }
                 command_position = true;
                 wrapper = None;
                 skip_wrapper_value = false;
@@ -432,7 +501,7 @@ pub fn command_tokens(buffer: &str) -> Vec<CommandToken> {
                     || text.contains("$(")
                     || text.contains('`')
                     || text.starts_with('"') && text.contains('$');
-                result.push(CommandToken {
+                current.commands.push(CommandToken {
                     range: lexeme.range,
                     state: if dynamic {
                         CommandTokenState::Dynamic
@@ -449,8 +518,12 @@ pub fn command_tokens(buffer: &str) -> Vec<CommandToken> {
                     command_position = false;
                 }
             }
-            CommandLexemeKind::Word => {}
+            CommandLexemeKind::Word => current.arguments.push(lexeme.range),
         }
+    }
+
+    if !current.commands.is_empty() {
+        result.push(current);
     }
     result
 }
