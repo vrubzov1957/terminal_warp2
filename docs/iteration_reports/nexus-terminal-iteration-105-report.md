@@ -1,73 +1,73 @@
-# Nexus Terminal — iteration 105 report
+# Nexus Terminal — Отчет об итерации 105
 
-## Status
+## Статус
 
-**PARTIAL** — source/contracts/model/tooling checks pass on the packaging host. Native Rust/Clippy/zsh/macOS runtime acceptance remains required because this host does not provide Cargo/Rust/zsh/just.
+**PARTIAL** — проверки исходного кода/контрактов/моделей/инструментов пройдены успешно на сборочном хосте. Нативная приемка Rust/Clippy/zsh/среды выполнения macOS по-прежнему требуется, так как на этом хосте отсутствуют Cargo/Rust/zsh/just.
 
-## Inputs / source of truth
+## Входные данные / источник истины
 
-- Authoritative base: `nexus-terminal-iteration-104-result.zip`, SHA-256 `f2f1aba52b1fa2cc6fb46abb4d64bdb3c549b8fe7a5b50f45dc1824b39e57a8f`.
-- Target-Mac runtime evidence: `it104run.md`, SHA-256 `fcf236020548dafd69cb30f757c620fc37bb5c04a12932b608067dca7ad0ba1c`.
-- Inherited semantic-input research/TZ remains unchanged.
+- Авторитетная база: `nexus-terminal-iteration-104-result.zip`, SHA-256 `f2f1aba52b1fa2cc6fb46abb4d64bdb3c549b8fe7a5b50f45dc1824b39e57a8f`.
+- Свидетельства выполнения на целевом Mac: `it104run.md`, SHA-256 `fcf236020548dafd69cb30f757c620fc37bb5c04a12932b608067dca7ad0ba1c`.
+- Наследуемое исследование/ТЗ по семантическому вводу остается без изменений.
 
-## What the target log proves
+## Что доказывает лог целевой системы
 
-The current functionality is healthy:
+Текущая функциональность работает корректно:
 
-- exact `github-backup` is repeatedly `KnownAlias` and `CommandExact`;
-- the live `github-backu` prefix is `KnownPrefix`;
-- PTY/backend startup is about 6 ms;
-- terminal runtime attachment is about 158 ms;
-- first terminal snapshot arrives at about 162 ms;
-- bootstrap reaches `Ready` at about 2403 ms;
-- four catalog final frames arrive from `21:49:35.994493` through `21:49:35.995374`, less than 1 ms apart once catalog output begins.
+- точный `github-backup` неоднократно определяется как `KnownAlias` и `CommandExact`;
+- живой префикс `github-backu` определяется как `KnownPrefix`;
+- запуск PTY/бэкенда занимает около 6 мс;
+- подключение среды выполнения терминала занимает около 158 мс;
+- первый снапшот терминала приходит примерно через 162 мс;
+- первичная настройка (bootstrap) доходит до `Ready` примерно через 2403 мс;
+- четыре финальных кадра каталога приходят от `21:49:35.994493` до `21:49:35.995374`, с разницей менее 1 мс после начала вывода каталога.
 
-The supplied trace therefore does **not** prove that catalog enumeration itself consumed the approximately 2.2-second interval before those frames. There is no timestamp at first `precmd`, so that interval can include user zsh startup/configuration. Iteration 105 adds one startup-only `bootstrap-precmd-ready` marker before scheduling the catalog to make the next trace decisive.
+Предоставленный лог поэтому **не** доказывает, что само перечисление каталога заняло интервал примерно в 2.2 секунды перед этими кадрами. Временная метка первого `precmd` отсутствует, поэтому этот интервал может включать запуск/конфигурацию zsh пользователя. Итерация 105 добавляет один маркер `bootstrap-precmd-ready`, отправляемый только при запуске перед планированием каталога, чтобы сделать следующий лог однозначным.
 
-Hot-path performance samples are already low:
+Сэмплы производительности на частом пути (hot-path) уже низкие:
 
-- render average samples: approximately `0.049`, `0.197`, `0.280` ms;
-- direct-paint average samples: approximately `0.144`, `0.260`, `0.278` ms;
-- model-sync averages: approximately `0.0023`–`0.0043` ms.
+- средние сэмплы рендеринга: примерно `0.049`, `0.197`, `0.280` мс;
+- средние сэмплы прямой отрисовки: примерно `0.144`, `0.260`, `0.278` мс;
+- средние значения синхронизации модели: примерно `0.0023`–`0.0043` мс.
 
-`NEXUS_SEMANTIC_PAINT_TRACE=1` intentionally logs normal paint/caret redraws and is not a latency benchmark.
+`NEXUS_SEMANTIC_PAINT_TRACE=1` намеренно логирует обычные перерисовываемости отрисовки/курсора и не является бенчмарком задержки.
 
-The concrete avoidable startup work is different: the same completed shell catalog is exposed as four generations. The pane rebuilds the completion catalog four times and, because the composer is empty, republishes the same empty semantic highlight state four times.
+Конкретная устранимая работа при запуске заключается в другом: один и тот же завершенный каталог оболочки раскрывается как четыре генерации. Панель четыре раза перестраивает каталог автодополнения и, поскольку компоновщик (composer) пуст, четыре раза заново публикует одно и то же пустое состояние семантической подсветки.
 
-## Done
+## Выполнено
 
-### 1. One atomic catalog generation for new Nexus integrations
+### 1. Единая атомарная генерация каталога для новых интеграций Nexus
 
-Changed zsh and Bash catalog transport to add optional `batch=1` / `batch_final=...` metadata.
+Изменен транспорт каталогов zsh и Bash для добавления опциональных метаданных `batch=1` / `batch_final=...`.
 
-- aliases/functions/builtins still collect and finalize inside projection;
-- only the final environment frame publishes the new complete catalog generation;
-- legacy frames without batch metadata retain the previous per-kind commit behavior;
-- symbol limits and 128-name chunking are unchanged;
-- discovery remains one-shot and background/disowned.
+- псевдонимы/функции/встроенные команды по-прежнему собираются и финализируются внутри проекции;
+- только финальный кадр переменных окружения публикует новую полную генерацию каталога;
+- устаревшие кадры без метаданных пакетной обработки сохраняют предыдущее поведение фиксации для каждого типа;
+- лимиты символов и разбиение на чанки по 128 имен сохранены без изменений;
+- обнаружение остается однократным и фоновым/отсоединенным.
 
-A real Bash smoke with more than 700 aliases confirms `github-backup` is transported and the batch has exactly one final commit frame.
+Реальный дымовой тест в Bash с более чем 700 псевдонимами подтверждает, что `github-backup` передается и пакет имеет ровно один кадр финальной фиксации.
 
-### 2. Removed empty catalog-driven semantic repaint
+### 2. Удалена перерисовываемость семантики из-за пустого каталога
 
-`crates/nexus-ui/src/pane.rs` now updates the completion catalog but skips command-semantic recomputation when the composer is empty or not in shell-diagnostic mode. A non-empty draft still re-resolves immediately when an asynchronous catalog arrives, preserving the alias/function UX fixed in iterations 103–104.
+Модуль `crates/nexus-ui/src/pane.rs` теперь обновляет каталог автодополнения, но пропускает повторный расчет семантики команд, когда компоновщик пуст или не находится в режиме диагностики оболочки. Непустой черновик все еще немедленно пересчитывается при поступлении асинхронного каталога, сохраняя UX псевдонимов/функций, исправленный в итерациях 103–104.
 
-### 3. Added startup phase observability
+### 3. Добавлена наблюдаемость фаз запуска
 
-The first zsh `precmd` emits `bootstrap-precmd-ready` before catalog scheduling, guarded by `__NEXUS_CATALOG_SENT` so it happens only once and adds no per-key or recurring prompt work.
+Первый `precmd` в zsh отправляет `bootstrap-precmd-ready` перед планированием каталога под защитой `__NEXUS_CATALOG_SENT`, поэтому это происходит ровно один раз и не добавляет работы при каждом нажатии клавиши или повторном приглашении ввода.
 
-This allows the next target trace to split:
+Это позволяет следующей трассировке на целевой системе разделить:
 
-- `bootstrap-integration-loaded -> bootstrap-precmd-ready`: user-shell/startup lifecycle;
-- `bootstrap-precmd-ready -> shell catalog generation committed`: Nexus catalog enumeration/transport.
+- `bootstrap-integration-loaded -> bootstrap-precmd-ready`: жизненный цикл пользователя/запуска оболочки;
+- `bootstrap-precmd-ready -> shell catalog generation committed`: перечисление/транспорт каталога Nexus.
 
-### 4. Preserved hot-path architecture
+### 4. Сохранена архитектура частого пути (hot-path)
 
-No changes were made to the normal keypress semantic state machine, AutoGrow, multiline history, UTF-8 path, TextRun coverage, path cache, renderer colors, or Cactus debounce. No per-edit process lookup or filesystem scan was added.
+Никакие изменения не вносились в обычный конечный автомат семантики нажатия клавиш, AutoGrow, многострочную историю, путь UTF-8, покрытие TextRun, кэш путей, цвета рендерера или дебаунс Cactus. Не добавлялось вызовов процессов или сканирования файловой системы при каждом редактировании.
 
-## Changed / new files
+## Измененные / новые файлы
 
-Changed:
+Измененные:
 
 - `.llm/decisions.md`
 - `.llm/project.json`
@@ -80,30 +80,30 @@ Changed:
 - `crates/nexus-ui/src/pane.rs`
 - `docs/IMPLEMENTATION_STATUS.md`
 - `scripts/check.sh`
-- historical validators `91–94`, `96–97`, `100–101`, `103–104` only for forward-compatible lineage/protocol assertions.
+- исторические валидаторы `91–94`, `96–97`, `100–101`, `103–104` только для обеспечения совместимости с будущими версиями в части контрактов происхождения/протокола.
 
-New:
+Новые:
 
 - `docs/ITERATION_105_STARTUP_CATALOG_HOTPATH_AUDIT_2026-08-12.md`
 - `scripts/validate-iteration-105.py`
 - `docs/iteration_reports/nexus-terminal-iteration-105-report.md`
 
-No dependency upgrade, renderer replacement, alternate editor, alias side table, keypress-time process query, or symbol-limit reduction was introduced.
+Никаких обновлений зависимостей, замен рендерера, альтернативных редакторов, боковых таблиц псевдонимов, запросов процессов во время нажатия клавиш или сокращения лимитов символов не вводилось.
 
-## Architectural decisions
+## Архитектурные решения
 
-1. Shell catalog discovery stays outside the typing hot path.
-2. A complete startup catalog is one logical snapshot. New protocol frames therefore publish one UI generation after all four symbol kinds are finalized.
-3. Protocol extensions are optional; legacy unbatched catalog frames keep prior semantics.
-4. Catalog arrival cannot alter semantic paint for an empty/non-diagnostic composer, so repaint/reclassification in that state is prohibited.
-5. Startup optimization must be evidence-driven. The 2.403-second Ready interval is not attributed to catalog work until `bootstrap-precmd-ready` separates shell startup from catalog transport.
-6. Deep paint TRACE remains diagnostic-only and must not drive latency conclusions.
+1. Обнаружение каталога оболочки остается за пределами частого пути ввода текста.
+2. Полный каталог при запуске представляет собой один логический снапшот. Поэтому новые кадры протокола публикуют одну генерацию UI после финализации всех четырех типов символов.
+3. Расширения протокола опциональны; устаревшие безпакетные кадры каталога сохраняют прежнюю семантику.
+4. Поступление каталога не может изменить семантическую отрисовку для пустого компоновщика / компоновщика не в режиме диагностики, поэтому перерисовка/повторная классификация в этом состоянии запрещена.
+5. Оптимизация запуска должна опираться на фактические данные. Интервал 2.403 секунды до `Ready` не относится на счет работы каталога до тех пор, пока `bootstrap-precmd-ready` не разделит запуск оболочки и транспорт каталога.
+6. Глубокая TRACE-отрисовка остается предназначенной только для диагностики и не должна служить основой для выводов о задержках.
 
-## Checks completed on packaging host
+## Проверки, выполненные на сборочном хосте
 
-### Dependency-free project contracts
+### Контракты проекта без внешних зависимостей
 
-All validators **58 through 105** pass in segmented runs. Latest relevant results:
+Все валидаторы с **58 по 105** проходят успешно в сегментированных запусках. Последние актуальные результаты:
 
 - 91: 17/17
 - 92: 17/17
@@ -121,37 +121,37 @@ All validators **58 through 105** pass in segmented runs. Latest relevant result
 - 104: 14/14
 - **105: 14/14**
 
-`python3 scripts/static-validate.py` passes.
+`python3 scripts/static-validate.py` проходит успешно.
 
-### Intent/model gates
+### Проверки намерений / моделей
 
-Unchanged from the prior accepted candidate:
+Без изменений относительно ранее принятого кандидата:
 
-- family-router all accuracy `0.8848920863309353`, top3 `0.9928057553956835`;
-- EN accuracy `0.9`, top3 `1.0`;
-- RU accuracy `0.9333333333333333`, top3 `0.9777777777777777`;
-- multi accuracy `0.8333333333333334`, top3 `1.0`;
-- action-router top1 `0.8947368421052632`, top3 `1.0`, critical `16/16`, leakage `0`;
-- tip-gate visible precision `1.0`;
-- tip-policy failures `0`;
-- model bundle `1.095 MiB` under the 4 MiB budget.
+- Family Router (все): точность `0.8848920863309353`, top3 `0.9928057553956835`;
+- EN точность `0.9`, top3 `1.0`;
+- RU точность `0.9333333333333333`, top3 `0.9777777777777777`;
+- Multi точность `0.8333333333333334`, top3 `1.0`;
+- Action Router: top1 `0.8947368421052632`, top3 `1.0`, критические `16/16`, утечки `0`;
+- TipGate: видимая точность `1.0`;
+- TipPolicy: ошибок `0`;
+- комплект артефактов `1.095 МБ` в пределах бюджета 4 МБ.
 
-### Syntax / smoke checks available here
+### Доступный синтаксис / дымовые проверки
 
-Passed:
+Успешно:
 
-- Bash syntax for integration and build/run helper scripts;
-- Python compile for current validators;
-- Python `compileall` for scripts and intent tooling;
-- real interactive Bash catalog smoke with >700 aliases, including `github-backup`, three non-final kind commits and one final batch commit.
+- синтаксис Bash для интеграции и вспомогательных скриптов сборки/запуска;
+- компиляция Python для текущих валидаторов;
+- `compileall` Python для скриптов и инструментов работы с намерениями;
+- реальный интерактивный дымовой тест каталога Bash на >700 псевдонимов, включая `github-backup`, три нефинальных фиксации типов и одну финальную пакетную фиксацию.
 
-### Packaging proof
+### Подтверждение упаковки
 
-Before final handoff, generated `MANIFEST.sha256` contains **593** source entries and verifies **593/593**. The repository ZIP passes `unzip -t`; a clean extraction passes the same manifest, `scripts/static-validate.py`, and validators **91–105**. Build/cache/log/training-state exclusions are applied during packaging.
+Перед финальной передачей сгенерированный `MANIFEST.sha256` содержит **593** записи исходников и успешно проверяет **593/593**. ZIP-архив репозитория проходит `unzip -t`; чистая распаковка проходит проверку того же манифеста, `scripts/static-validate.py` и валидаторы **91–105**. Исключения для состояний сборки/кэшей/логов/обучения применены во время упаковки.
 
-### Native commands attempted but unavailable
+### Нативные команды, запущенные, но недоступные
 
-Each command was invoked and returned exit `127` because the packaging host lacks the tool:
+Каждая команда вызывалась и возвращала exit `127`, так как на сборочном хосте отсутствует инструмент:
 
 ```text
 cargo fmt --all -- --check
@@ -162,7 +162,7 @@ zsh -n assets/shell-integration/nexus-zsh-integration.zsh
 just --version
 ```
 
-## Exact build / run / manual verification on target Mac
+## Точная сборка / запуск / ручная проверка на целевом Mac
 
 ```bash
 ./scripts/bootstrap-macos.sh
@@ -175,35 +175,35 @@ zsh -n assets/shell-integration/nexus-zsh-integration.zsh
 NEXUS_SEMANTIC_TRACE=1 ./scripts/run-dev.sh
 ```
 
-For responsiveness measurement, do **not** enable `NEXUS_SEMANTIC_PAINT_TRACE`.
+Для измерения отзывчивости **не** включайте `NEXUS_SEMANTIC_PAINT_TRACE`.
 
-Expected startup trace:
+Ожидаемая трассировка запуска:
 
 1. `bootstrap-integration-loaded`;
-2. one `bootstrap-precmd-ready`;
-3. one `shell catalog generation committed ... batched=true` with final counts;
-4. one `composer shell catalog refreshed` for the same generation;
-5. `github-backup -> KnownAlias -> CommandExact` remains stable.
+2. один `bootstrap-precmd-ready`;
+3. один `shell catalog generation committed ... batched=true` с итоговым количеством;
+4. один `composer shell catalog refreshed` для той же генерации;
+5. `github-backup -> KnownAlias -> CommandExact` остается стабильным.
 
-Measure the time between 1→2 and 2→3. If 1→2 remains around two seconds while 2→3 is small, the remaining startup delay is before Nexus catalog scheduling. If 2→3 is large, catalog collection becomes the next optimization target.
+Измерьте время между 1→2 и 2→3. Если 1→2 остается около двух секунд, пока 2→3 мало, оставшаяся задержка запуска происходит до планирования каталога Nexus. Если 2→3 велико, сбор каталогов становится следующей целью оптимизации.
 
-Also verify normal executable/prefix/missing/path colors, multiline AutoGrow, grow/shrink/scroll, Up/Down history browsing, UTF-8 history and command execution remain unchanged.
+Также убедитесь, что обычные цвета исполняемых файлов/префиксов/отсутствующих элементов/путей, многострочный AutoGrow, увеличение/уменьшение/скроллинг, просмотр истории Вверх/Вниз, история UTF-8 и выполнение команд работают без изменений.
 
-## Known limitations
+## Известные ограничения
 
-- This packaging host has no zsh binary, so the new zsh marker/batch syntax must be compiled/executed on the target Mac.
-- This host has no Rust/Cargo/macOS GPUI runtime.
-- The current runtime evidence contains no first-precmd timestamp, so iteration 105 intentionally does not claim the remaining 2.2-second startup interval is caused by Nexus catalog work.
-- Deep semantic paint TRACE can increase log I/O and distort subjective responsiveness.
-- PowerShell/Fish do not yet emit the Nexus shell catalog; the Rust catalog model remains reusable for future integrations.
-- Existing transitive future-incompatibility warnings in `block 0.1.6` and `proc-macro-error2 2.0.1` remain separate dependency debt.
+- На этом сборочном хосте нет бинарника zsh, поэтому синтаксис новых маркеров/пакетной обработки zsh должен быть скомпилирован/выполнен на целевом Mac.
+- На этом хосте отсутствует среда выполнения Rust/Cargo/macOS GPUI.
+- Текущие данные логов во время выполнения не содержат временной метки первого precmd, поэтому итерация 105 намеренно не утверждает, что оставшийся интервал запуска в 2.2 секунды вызван работой каталога Nexus.
+- Глубокая TRACE-отрисовка семантики может увеличивать ввод-вывод логов и искажать субъективную отзывчивость.
+- PowerShell/Fish еще не отправляют каталог оболочки Nexus; модель каталогов Rust остается пригодной для повторного использования в будущих интеграциях.
+- Существующие предупреждения о будущей несовместимости в зафиксированных транзитивных `block 0.1.6` и `proc-macro-error2 2.0.1` остаются отдельным долгом зависимостей.
 
-## Next-iteration notes
+## Заметки для следующей итерации
 
-Use the new timestamps before changing catalog size or shell startup again:
+Используйте новые временные метки перед тем, как снова менять размер каталога или запуск оболочки:
 
-- long `bootstrap-integration-loaded -> bootstrap-precmd-ready`: investigate shell startup/bootstrap lifecycle, not semantic rendering;
-- short 1→2 but long `bootstrap-precmd-ready -> shell catalog generation committed`: profile catalog enumeration by kind before changing limits;
-- one catalog commit but multiple pane refreshes: inspect snapshot propagation/coalescing;
-- normal trace shows one text mutation causing multiple semantic snapshots: inspect that exact mutation path;
-- paint TRACE alone is not evidence of semantic reclassification because caret/normal GPUI redraws paint the input without changing semantic generations.
+- длительный `bootstrap-integration-loaded -> bootstrap-precmd-ready`: исследуйте запуск оболочки / жизненный цикл первичной настройки (bootstrap), а не семантический рендеринг;
+- короткий 1→2, но длительный `bootstrap-precmd-ready -> shell catalog generation committed`: профилируйте перечисление каталога по типам перед изменением лимитов;
+- одна фиксация каталога, но несколько обновлений панели: проверьте распространение/объединение снапшотов;
+- обычная трассировка показывает, что одно изменение текста вызывает несколько семантических снапшотов: проверьте этот конкретный путь изменения;
+- только TRACE-отрисовка не является доказательством повторной классификации семантики, так как перерисовки курсора / обычные перерисовки GPUI отрисовывают ввод без изменения семантических генераций.
