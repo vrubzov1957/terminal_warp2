@@ -1,12 +1,19 @@
 # Changelog
 
-## 0.3.100 - 2026-08-11
+## 0.3.102 — 2026-08-11
 
-- Restored shell-style prefix history navigation on top of the native soft-wrapped AutoGrow composer with an explicit `Editing`/`Browsing` state machine.
-- While browsing, Up/Down always step history even for multiline candidates; Left or mouse placement converts the preview into editable text, Right accepts it, Escape or Down past newest restores the frozen draft and exact UTF-8 cursor.
-- Normal editing keeps vertical caret movement inside soft-wrapped text and enters older history only from the first visual row with no active selection.
-- Fixed asymmetric AutoGrow shrink: host geometry now derives visible rows from the current wrapped buffer and an idempotent reconciliation seam collapses cleared/programmatically replaced drafts back to one row while preserving the 50% cap/internal scroll.
-- Added iteration-100 source contracts and target-Mac acceptance coverage for multiline history, shrink-to-one, cursor restoration and selection ownership.
+- Fixed the AutoGrow semantic renderer corruption exposed by accepting a long inline history suggestion or typing trailing neutral text: sparse custom semantic ranges are now expanded with default-style gaps so GPUI TextRuns cover the complete visible UTF-8 byte range exactly once.
+- Kept Warp-like semantic roles unchanged while restoring text/wrap/caret geometry for multiline AutoGrow; CodeEditor syntax/diagnostic composition remains separate.
+- Tightened programmatic history replacement ownership: intermediate synchronous `InputEvent::Change` no longer classifies or schedules tips before the frozen UTF-8 caret is restored, and suggestion acceptance no longer publishes a duplicate semantic snapshot.
+- Applied the target-Mac compile correction for the Cyrillic shell-history regression fixture by using UTF-8 `str.as_bytes()` instead of an illegal non-ASCII Rust byte string.
+
+## 0.3.101 — 2026-08-11
+
+- Repaired one-row composer baseline alignment after AutoGrow: the native Input is now sized to its visible text rows and centered as a complete interaction element beside the prompt and inline history ghost.
+- Reworked shell-history ingestion as a byte-oriented, source-aware pipeline. zsh metafied bytes are unmetafied before strict UTF-8 decoding; valid Bash UTF-8 stays byte-exact and genuinely invalid legacy records are skipped instead of being corrupted with replacement characters.
+- Restored semantic foreground rendering in native AutoGrow/TextArea modes by making Nexus custom byte ranges mode-independent in the exact gpui-component 0.5.1 seam while preserving CodeEditor syntax/diagnostic composition.
+- Removed duplicate semantic snapshot publication from history preview, prompt clear and Shift+Enter paths where InputState already emits InputEvent::Change.
+- Re-established the multiline history-navigation state machine and AutoGrow shrink-to-one invariants on top of the user-supplied archive_v99 snapshot without replacing its other-developer changes.
 
 ## 0.3.99
 

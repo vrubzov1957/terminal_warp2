@@ -94,9 +94,18 @@ check(
 check(
     'patched renderer merges direct ranges in the existing TextElement layout',
     'custom_highlights' in patcher
-    and 'gpui::combine_highlights(custom_styles, styles)' in patcher
     and 'gpui input semantic paint range' in patcher
-    and 'No mirrored text layer' in patcher,
+    and (
+        ('gpui::combine_highlights(custom_styles, styles)' in patcher and 'No mirrored text layer' in patcher)
+        or (
+            project.get('iteration', 0) >= 101
+            and 'host semantic foreground ranges are mode' in patcher
+            and (
+                '_ => return (!custom_styles.is_empty()).then_some(custom_styles)' in patcher
+                or ('complete_styles' in patcher and 'HighlightStyle::default()' in patcher)
+            )
+        )
+    ),
 )
 check(
     'stale custom ranges are cleared on real text and IME edits',

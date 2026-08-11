@@ -230,7 +230,15 @@ def patch_element(path: Path) -> bool:
     if PATCH_MARKER in text:
         return False
 
-    old = """        let highlighter = highlighter.as_ref()?;
+    old = """        let (highlighter, diagnostics) = match &state.mode {
+            InputMode::CodeEditor {
+                highlighter,
+                diagnostics,
+                ..
+            } => (highlighter.borrow(), diagnostics),
+            _ => return None,
+        };
+        let highlighter = highlighter.as_ref()?;
 
         let mut offset = visible_byte_range.start;
         let mut styles = vec![];
@@ -256,10 +264,93 @@ def patch_element(path: Path) -> bool:
 
         let diagnostic_styles = diagnostics.styles_for_range(&visible_byte_range, cx);
 """
-    new = """        let mut offset = visible_byte_range.start;
+    new = """        // NEXUS_SEMANTIC_INPUT_RANGE_PATCH_V1: host semantic foreground ranges are mode
+        // independent. In gpui-component 0.5.1 highlight_lines historically returned None for
+        // every non-CodeEditor mode; Nexus uses native AutoGrow, so that early return would make
+        // correctly classified ranges disappear as soon as multiline AutoGrow was enabled.
+        let custom_styles = state
+            .custom_highlights
+            .iter()
+            .filter_map(|(range, style)| {
+                let start = range.start.max(visible_byte_range.start);
+                let end = range.end.min(visible_byte_range.end);
+                (start < end).then_some((start..end, style.clone()))
+            })
+            .collect::<Vec<_>>();
+
+        // Per-frame renderer logging is TRACE-only. DEBUG remains change-driven in InputState's
+        // idempotent setter so diagnostics cannot create typing latency by themselves.
+        tracing::trace!(
+            target: "nexus::composer_semantic_paint",
+            visible_start = visible_byte_range.start,
+            visible_end = visible_byte_range.end,
+            custom_range_count = custom_styles.len(),
+            "gpui input semantic paint pass"
+        );
+        for (range, style) in &custom_styles {
+            tracing::trace!(
+                target: "nexus::composer_semantic_paint",
+                range_start = range.start,
+                range_end = range.end,
+                color = ?style.color,
+                "gpui input semantic paint range"
+            );
+        }
+
+        let (highlighter, diagnostics) = match &state.mode {
+            InputMode::CodeEditor {
+                highlighter,
+                diagnostics,
+                ..
+            } => (highlighter.borrow(), diagnostics),
+            // AutoGrow/TextArea have no syntax/diagnostic layer in 0.5.1. The renderer does not
+            // treat highlight ranges as independent overlays: when highlight_styles is Some,
+            // TextElement builds every TextRun from those range lengths. Returning only sparse
+            // semantic islands therefore shortens the shaped line and desynchronizes wrapping,
+            // caret hit-testing and scrolling from the real buffer. Fill every neutral gap with a
+            // default style so the returned ranges cover the visible byte range exactly once.
+            _ => {
+                if custom_styles.is_empty() {
+                    return None;
+                }
+                let mut complete_styles = Vec::with_capacity(custom_styles.len() * 2 + 1);
+                let mut covered_until = visible_byte_range.start;
+                for (range, style) in custom_styles {
+                    if covered_until < range.start {
+                        complete_styles.push((
+                            covered_until..range.start,
+                            HighlightStyle::default(),
+                        ));
+                    }
+                    let styled_start = covered_until.max(range.start);
+                    if styled_start < range.end {
+                        complete_styles.push((styled_start..range.end, style));
+                        covered_until = range.end;
+                    }
+                }
+                if covered_until < visible_byte_range.end {
+                    complete_styles.push((
+                        covered_until..visible_byte_range.end,
+                        HighlightStyle::default(),
+                    ));
+                }
+                debug_assert_eq!(
+                    complete_styles.iter().map(|(range, _)| range.len()).sum::<usize>(),
+                    visible_byte_range.len(),
+                    "Nexus AutoGrow semantic TextRuns must cover the complete visible buffer",
+                );
+                return Some(complete_styles);
+            }
+        };
+        let highlighter = highlighter.as_ref();
+        if highlighter.is_none() && custom_styles.is_empty() {
+            return None;
+        }
+
+        let mut offset = visible_byte_range.start;
         let mut styles = vec![];
 
-        if let Some(highlighter) = highlighter.as_ref() {
+        if let Some(highlighter) = highlighter {
             for line in text
                 .iter_lines()
                 .skip(visible_range.start)
@@ -280,39 +371,9 @@ def patch_element(path: Path) -> bool:
             }
         }
 
-        // NEXUS_SEMANTIC_INPUT_RANGE_PATCH_V1: semantic foreground ranges are applied directly
-        // to the same TextElement layout as the editor buffer. No mirrored text layer and no
-        // Tree-sitter literal reparse is involved. Custom ranges intentionally override syntax
-        // foreground, while diagnostics/hover below remain the final presentation layer.
-        let custom_styles = state
-            .custom_highlights
-            .iter()
-            .filter_map(|(range, style)| {
-                let start = range.start.max(visible_byte_range.start);
-                let end = range.end.min(visible_byte_range.end);
-                (start < end).then_some((start..end, style.clone()))
-            })
-            .collect::<Vec<_>>();
-        // Per-frame renderer logging is TRACE-only. DEBUG remains change-driven in InputState's
-        // setter so semantic diagnostics cannot themselves create typing latency.
-        tracing::trace!(
-            target: "nexus::composer_semantic_paint",
-            visible_start = visible_byte_range.start,
-            visible_end = visible_byte_range.end,
-            custom_range_count = custom_styles.len(),
-            "gpui input semantic paint pass"
-        );
-        for (range, style) in &custom_styles {
-            tracing::trace!(
-                target: "nexus::composer_semantic_paint",
-                range_start = range.start,
-                range_end = range.end,
-                color = ?style.color,
-                "gpui input semantic paint range"
-            );
-        }
+        // Custom semantic foreground wins over syntax color, while diagnostics/hover below
+        // remain the final presentation layer for CodeEditor mode.
         styles = gpui::combine_highlights(custom_styles, styles).collect();
-
         let diagnostic_styles = diagnostics.styles_for_range(&visible_byte_range, cx);
 """
     text = replace_once(text, old, new, "element custom highlight merge")

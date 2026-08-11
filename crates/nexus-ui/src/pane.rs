@@ -61,7 +61,8 @@ use nexus_intelligence::{
     ShellCatalog as IntelligenceShellCatalog, ShellHistoryEntry, ShellHistoryRequest,
     ShellHistorySource, SyntaxKind, TargetLocation, analyze_shell, exact_uri_target,
     extract_output_targets, open_local_target as open_target_local,
-    open_local_target_with_system_checked, quoter_for, reveal_local_target, token_at_cursor,
+    open_local_target_with_system_checked, parse_shell_history_bytes, quoter_for,
+    reveal_local_target, token_at_cursor,
 };
 use nexus_local_intent::{
     ActionRouter, EligibilityDecision, EligibilityInput, IntentTipInvocation, IntentTipRequest,
@@ -3644,44 +3645,51 @@ impl PaneView {
                             Some(Instant::now() + Duration::from_millis(180));
                     }
                     this.last_editor_text.clone_from(&new_text);
+                    // InputState::set_value emits Change synchronously while a programmatic
+                    // history replacement is still restoring its frozen caret. Do not classify,
+                    // refresh overlays or schedule tips from that intermediate cursor. The caller
+                    // publishes exactly once after set_input_value_with_cursor completes.
+                    if programmatic_change {
+                        cx.notify();
+                        return;
+                    }
+
                     this.update_editor_snapshot(window, cx);
-                    if !programmatic_change {
-                        match active_composer_overlay {
-                            Some(OverlayKind::History) => {
-                                this.refresh_history(new_text, window, cx);
+                    match active_composer_overlay {
+                        Some(OverlayKind::History) => {
+                            this.refresh_history(new_text, window, cx);
+                        }
+                        Some(OverlayKind::WorkspaceSearch) => {
+                            this.refresh_workspace_search(new_text, window, cx);
+                        }
+                        Some(OverlayKind::Commands) => {
+                            if internal_command_query(&new_text).is_some() {
+                                this.refresh_internal_commands(&new_text, cx);
+                            } else if new_text.starts_with("/skill ") {
+                                this.overlay.take();
+                                this.open_skills_from_composer(window, cx);
+                            } else {
+                                this.close_overlay(false, window, cx);
                             }
-                            Some(OverlayKind::WorkspaceSearch) => {
-                                this.refresh_workspace_search(new_text, window, cx);
+                        }
+                        Some(OverlayKind::Skills) => {
+                            if new_text == "/skill" {
+                                this.close_overlay(false, window, cx);
+                            } else if new_text.starts_with("/skill ") {
+                                this.refresh_skills(&new_text, cx);
+                            } else {
+                                this.close_overlay(false, window, cx);
                             }
-                            Some(OverlayKind::Commands) => {
-                                if internal_command_query(&new_text).is_some() {
-                                    this.refresh_internal_commands(&new_text, cx);
-                                } else if new_text.starts_with("/skill ") {
-                                    this.overlay.take();
-                                    this.open_skills_from_composer(window, cx);
-                                } else {
-                                    this.close_overlay(false, window, cx);
-                                }
-                            }
-                            Some(OverlayKind::Skills) => {
-                                if new_text == "/skill" {
-                                    this.close_overlay(false, window, cx);
-                                } else if new_text.starts_with("/skill ") {
-                                    this.refresh_skills(&new_text, cx);
-                                } else {
-                                    this.close_overlay(false, window, cx);
-                                }
-                            }
-                            _ => {
-                                if new_text.starts_with("/skill ")
-                                    && !previous_text.starts_with("/skill ")
-                                {
-                                    this.open_skills_from_composer(window, cx);
-                                } else if internal_command_query(&new_text).is_some()
-                                    && internal_command_query(&previous_text).is_none()
-                                {
-                                    this.open_internal_commands(window, cx);
-                                }
+                        }
+                        _ => {
+                            if new_text.starts_with("/skill ")
+                                && !previous_text.starts_with("/skill ")
+                            {
+                                this.open_skills_from_composer(window, cx);
+                            } else if internal_command_query(&new_text).is_some()
+                                && internal_command_query(&previous_text).is_none()
+                            {
+                                this.open_internal_commands(window, cx);
                             }
                         }
                     }
@@ -6173,15 +6181,19 @@ impl PaneView {
                 .ok()
                 .map(SshHostId)
                 .map(|host_id| {
-                    [".bash_history", ".zsh_history"]
-                        .into_iter()
-                        .filter_map(|path| {
-                            self.services
-                                .ssh
-                                .read_small_file(host_id, RemotePath::new(path).ok()?, 1024 * 1024)
-                                .ok()
-                        })
-                        .collect::<Vec<_>>()
+                    [
+                        (".bash_history", ShellHistorySource::Bash),
+                        (".zsh_history", ShellHistorySource::Zsh),
+                    ]
+                    .into_iter()
+                    .filter_map(|(path, source)| {
+                        self.services
+                            .ssh
+                            .read_small_file(host_id, RemotePath::new(path).ok()?, 1024 * 1024)
+                            .ok()
+                            .map(|receiver| (source, path, receiver))
+                    })
+                    .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
             let task = cx.spawn_in(window, async move |this, cx| {
@@ -6194,9 +6206,15 @@ impl PaneView {
                             .map(|entry| history_draft_command(&entry.command)),
                     );
                 }
-                for receiver in remote_receivers {
+                for (source, path, receiver) in remote_receivers {
                     if let Ok(Ok(bytes)) = receiver.recv_async().await {
-                        commands.extend(parse_remote_shell_history(&bytes));
+                        commands.extend(
+                            parse_shell_history_bytes(source, Path::new(path), &bytes)
+                                .into_iter()
+                                .rev()
+                                .map(|entry| history_draft_command(&entry.command))
+                                .take(500),
+                        );
                     }
                 }
                 let _ = this.update_in(cx, |this, _, cx| {
@@ -8918,7 +8936,7 @@ impl PaneView {
         {
             self.composer
                 .update(cx, |input, cx| set_input_value(input, &value, window, cx));
-            self.update_editor_snapshot(window, cx);
+            // InputEvent::Change owns the single semantic publication for suggestion acceptance.
         } else {
             window.dispatch_action(Box::new(MoveToNextWord), cx);
         }
@@ -8958,7 +8976,7 @@ impl PaneView {
             }
             self.composer
                 .update(cx, |input, cx| set_input_value(input, &value, window, cx));
-            self.update_editor_snapshot(window, cx);
+            // InputEvent::Change owns the single semantic publication for suggestion acceptance.
         } else {
             // Dispatch the input action directly. Propagating this custom action
             // would only search for another AcceptSuggestionRight handler and
@@ -9096,9 +9114,8 @@ impl PaneView {
     fn insert_composer_newline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.composer
             .update(cx, |input, cx| input.insert("\n", window, cx));
-        self.reset_prompt_history_navigation();
-        self.last_editor_text = self.composer.read(cx).value().to_string();
-        self.update_editor_snapshot(window, cx);
+        // InputEvent::Change owns AutoGrow reconciliation, history reset and semantic refresh.
+        // Keeping that single publication path avoids a duplicate classification per Shift+Enter.
         self.status_message = None;
         cx.notify();
     }
@@ -9121,13 +9138,10 @@ impl PaneView {
         }
         self.composer
             .update(cx, |input, cx| set_input_value(input, "", window, cx));
-        self.last_editor_text.clear();
-        self.reset_prompt_history_navigation();
-        self.path_decorations.clear();
-        self.path_validation_cache = None;
-        self.refresh_editor_semantics(window, cx);
+        // InputEvent::Change is the single snapshot/semantic publication owner for text edits.
+        // Avoid a second synchronous update here: it used to create duplicate empty generations
+        // and duplicate renderer work after clearing a wrapped draft.
         self.controller.hide_suggestion();
-        self.update_editor_snapshot(window, cx);
         self.status_message = Some("Draft cleared".to_owned());
         cx.notify();
     }
@@ -9243,9 +9257,11 @@ impl PaneView {
         self.composer.update(cx, |input, cx| {
             set_input_value_with_cursor(input, value, cursor_byte, window, cx);
         });
-        value.clone_into(&mut self.last_editor_text);
+        // set_value emits InputEvent::Change synchronously, but the subscriber intentionally
+        // skips semantic publication for this marked programmatic transition. Publish once here,
+        // after set_input_value_with_cursor has restored the exact UTF-8 caret for the preview or
+        // frozen draft. This keeps history state, wrapping and semantic byte ranges on one buffer.
         self.update_editor_snapshot(window, cx);
-        cx.notify();
     }
 
     /// Commit the currently displayed history preview as the new editable draft without changing
@@ -13226,10 +13242,16 @@ impl PaneView {
         let input_color = Palette::terminal_foreground();
         let input_line_height =
             px(self.config.terminal.font_size * self.config.terminal.line_height);
+        let input_content_height = composer_input_content_height(
+            self.config.terminal.font_size,
+            self.config.terminal.line_height,
+            visual_rows,
+            metrics.editor_height,
+        );
         let inline_ghost = if interactive {
             self.resolved_suggestion()
                 .map(|suggestion| suggestion.suffix.to_string())
-                .filter(|_| self.overlay.is_none() && editor_line_count == 1)
+                .filter(|_| self.overlay.is_none() && editor_line_count == 1 && visual_rows == 1)
         } else {
             None
         };
@@ -13655,7 +13677,7 @@ impl PaneView {
                                     .appearance(false)
                                     .px_0()
                                     .py_0()
-                                    .h_full()
+                                    .h(px(input_content_height))
                                     .flex_1()
                                     .w_full()
                                     .min_w_0()
@@ -19050,28 +19072,6 @@ fn prompt_history_matches(
         .collect()
 }
 
-fn parse_remote_shell_history(bytes: &[u8]) -> Vec<String> {
-    let text = String::from_utf8_lossy(bytes);
-    text.lines()
-        .rev()
-        .filter_map(|line| {
-            let line = line.trim();
-            if line.is_empty() {
-                return None;
-            }
-            let command = if let Some(rest) = line.strip_prefix(": ") {
-                rest.split_once(';').map_or(rest, |(_, command)| command)
-            } else {
-                line
-            };
-            let command = command.trim();
-            (!command.is_empty() && !command.chars().any(|ch| ch == '\0'))
-                .then(|| command.to_owned())
-        })
-        .take(500)
-        .collect()
-}
-
 fn history_draft_command(command: &str) -> String {
     // History is editor content, not a display label. Preserve explicit line
     // boundaries and indentation so recalling a script never changes its shell
@@ -21875,6 +21875,21 @@ fn composer_auto_grow_max_rows(font_size: f32, line_height: f32, viewport_height
     (usable_editor_height / row_height).floor().max(1.0) as usize
 }
 
+fn composer_input_content_height(
+    font_size: f32,
+    line_height: f32,
+    rows: usize,
+    editor_height: f32,
+) -> f32 {
+    // InputState's AutoGrow TextElement paints from the top of its own bounds. Keep the Input
+    // itself content-sized and let the surrounding flex row center that complete editor element.
+    // This aligns text, caret and hit-testing with the separately centered prompt/ghost without
+    // introducing a presentation-only paint offset that would desynchronize interaction geometry.
+    let row_height = (font_size * line_height).max(1.0);
+    let available_height = (editor_height - 2.0).max(row_height.min(editor_height.max(1.0)));
+    (row_height * rows.max(1) as f32).min(available_height)
+}
+
 fn composer_metrics(font_size: f32, line_height: f32, rows: usize) -> ComposerMetrics {
     let row_height = font_size * line_height;
     let editor_height = (row_height * rows.max(1) as f32 + COMPOSER_EDITOR_VERTICAL_PADDING)
@@ -22194,17 +22209,18 @@ mod tests {
         WARP_RUNNING_FOOTER_RESERVE, bootstrap_phase_for_snapshot, brief_status,
         build_workspace_search_preview, byte_offset_for_terminal_column,
         byte_range_to_input_positions, command_display_name, composer_auto_grow_max_rows,
-        composer_height_limit, composer_metrics, composer_validation_color,
-        composer_vertical_route, composer_visible_metrics, directory_change_command,
-        ellipsize_middle_text, exact_timeline_tail_offset, floor_char_boundary,
-        foreground_keystroke_bytes, foreground_paste_bytes, git_context_summary,
-        git_review_render_rows, history_display_command, history_draft_command,
-        inline_capture_visible_for, inline_suggestion_is_safe, internal_command_query,
-        is_backspace_key, is_down_key, is_enter_key, is_escape_key, is_internal_command_draft,
-        is_left_key, is_overlay_enter_artifact, is_right_key, is_tab_key, is_up_key,
-        known_internal_command, merge_timeline_output, move_picker_selection_by_wheel,
-        normalize_foreground_paste, output_line_offset_to_item_index, parse_remote_shell_history,
-        prompt_history_matches, remove_inserted_newline_before_cursor, running_command_status,
+        composer_height_limit, composer_input_content_height, composer_metrics,
+        composer_validation_color, composer_vertical_route, composer_visible_metrics,
+        directory_change_command, ellipsize_middle_text, exact_timeline_tail_offset,
+        floor_char_boundary, foreground_keystroke_bytes, foreground_paste_bytes,
+        git_context_summary, git_review_render_rows, history_display_command,
+        history_draft_command, inline_capture_visible_for, inline_suggestion_is_safe,
+        internal_command_query, is_backspace_key, is_down_key, is_enter_key, is_escape_key,
+        is_internal_command_draft, is_left_key, is_overlay_enter_artifact, is_right_key,
+        is_tab_key, is_up_key, known_internal_command, merge_timeline_output,
+        move_picker_selection_by_wheel, normalize_foreground_paste,
+        output_line_offset_to_item_index, prompt_history_matches,
+        remove_inserted_newline_before_cursor, running_command_status,
         selected_timeline_block_ids_for, shell_diagnostics_enabled, skill_gui_arguments,
         snapshot_has_meaningful_activity, snapshot_repaint_required, snapshot_semantic_refreshes,
         stabilized_bootstrap_phase, styled_line_display_width, styled_line_fits_terminal_row,
@@ -22227,11 +22243,18 @@ mod tests {
         InputSemanticSpan, SemanticDecorationSnapshot, Suggestion,
     };
     use nexus_git_review::{DiffHunk, DiffLine, DiffLineKind, GitFileDiff, GitFileStatus};
-    use nexus_intelligence::{GitContext, GitOperation, PathDecoration, PathValidationState};
+    use nexus_intelligence::{
+        GitContext, GitOperation, PathDecoration, PathValidationState, ShellHistorySource,
+        parse_shell_history_bytes,
+    };
     use nexus_picker::{OverlayKind, PickerItem, PickerState};
     use nexus_skills::{MiniAppUi, PackageKind, SkillArgument, SkillArgumentType, SkillSummary};
     use nexus_workspace_search::{SearchResultSource, WorkspaceSearchMatch};
-    use std::{fs, path::PathBuf, sync::Arc};
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        sync::Arc,
+    };
     use uuid::Uuid;
 
     #[test]
@@ -23647,6 +23670,20 @@ mod tests {
     }
 
     #[test]
+    fn composer_input_is_content_sized_for_centered_single_row_baseline() {
+        let metrics = composer_metrics(14.0, 1.2, 1);
+        let content_height = composer_input_content_height(14.0, 1.2, 1, metrics.editor_height);
+        assert!((content_height - 16.8).abs() < 0.001);
+        assert!(content_height < metrics.editor_height - 2.0);
+
+        let three_rows = composer_metrics(14.0, 1.2, 3);
+        let three_row_content =
+            composer_input_content_height(14.0, 1.2, 3, three_rows.editor_height);
+        assert!((three_row_content - 50.4).abs() < 0.001);
+        assert!(three_row_content < three_rows.editor_height);
+    }
+
+    #[test]
     fn composer_metrics_follow_native_visual_rows_without_a_fixed_three_row_cap() {
         let single = composer_metrics(14.0, 1.2, 1);
         let six = composer_metrics(14.0, 1.2, 6);
@@ -23934,17 +23971,20 @@ mod tests {
     }
 
     #[test]
-    fn remote_shell_history_parses_bash_and_zsh_records_newest_first() {
-        let values = parse_remote_shell_history(
-            b"git status\n: 1710000000:0;apt update\n: 1710000001:0;systemctl status ssh\n",
+    fn remote_shell_history_uses_source_aware_byte_parser_newest_first() {
+        let entries = parse_shell_history_bytes(
+            ShellHistorySource::Zsh,
+            Path::new(".zsh_history"),
+            b": 1710000000:0;apt update\n: 1710000001:0;systemctl status ssh\n",
         );
+        let values = entries
+            .into_iter()
+            .rev()
+            .map(|entry| entry.command)
+            .collect::<Vec<_>>();
         assert_eq!(
             values,
-            vec![
-                "systemctl status ssh".to_owned(),
-                "apt update".to_owned(),
-                "git status".to_owned(),
-            ]
+            vec!["systemctl status ssh".to_owned(), "apt update".to_owned()]
         );
     }
 

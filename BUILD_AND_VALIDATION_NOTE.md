@@ -1051,11 +1051,11 @@ The canonical compile/run path is still `scripts/cargo-nexus.sh`; no compatibili
 
 Detailed repair note: `docs/ITERATION_99_GPUI_COMPONENT_RESOLUTION_REPAIR_2026-08-11.md`.
 
-## Iteration 100 candidate — 2026-08-11
+## Iteration 101 candidate — 2026-08-11
 
-Authoritative source: `archive_v99.zip` (SHA-256 `131b9a85503b24c439ac650ed509d27fedb7de8f76a77c0e39620970b5d55af1`). No earlier generated result archive is overlaid on this snapshot.
+Authoritative source is `archive_v99.zip` (SHA-256 `131b9a85503b24c439ac650ed509d27fedb7de8f76a77c0e39620970b5d55af1`). Runtime evidence is `it100run.md` (SHA-256 `13e9269eb31dd1991e886b818980ac23531bbaab651ef73cb0c8c8833437b981`) plus `curresnt-100-1.png` (SHA-256 `dc47394819014185c4bf6c9530e8805bb9e6da0f563ae49d5ab3c624d92d7c70`).
 
-Iteration 100 separates multiline editor navigation from shell-history browsing with an explicit `Editing`/`Browsing` state machine and makes AutoGrow shrink use current native wrapped-row truth. On the target Mac run:
+Run the target-Mac gates after extraction:
 
 ```bash
 ./scripts/bootstrap-macos.sh
@@ -1065,9 +1065,17 @@ cargo fmt --all -- --check
 ./scripts/cargo-nexus.sh clippy --workspace --all-targets --all-features -- -D warnings
 ./scripts/cargo-nexus.sh test --workspace --all-features
 zsh -n assets/shell-integration/nexus-zsh-integration.zsh
-just run
+just run-semantic-trace
 ```
 
-Live acceptance must cover shrink from many soft-wrap rows back to one, `uv` prefix history Up/Up/Down/Right behavior, Down-past-newest draft/cursor restoration, multiline history candidates, native Up/Down caret movement after Left/mouse exits browsing, selection ownership, Escape cancellation, UTF-8 cursor restoration and internal scroll beyond the 50% window cap.
+Live acceptance matrix:
 
-Detailed design: `docs/ITERATION_100_COMPOSER_HISTORY_STATE_MACHINE_AUTOGROW_SHRINK_2026-08-11.md`.
+1. One-line baseline: type `uv`. Typed text, caret, left `❯` prompt and gray inline history suffix must share one visually level baseline. Clear and refill repeatedly.
+2. AutoGrow: type/paste a long command until it soft-wraps through several rows, then delete back through 4 → 3 → 2 → 1 rows. The composer must shrink symmetrically. Continue beyond 50% of the window and verify native wheel/cursor scrolling remains internal.
+3. History state machine: `uv` → Up → Up → Down → Right. Repeat with multiline history candidates. Left or mouse placement must leave browsing and expose normal caret navigation; Escape must restore the frozen draft/cursor; Up/Down should enter history only at the relevant top/bottom visual boundary while editing.
+4. zsh history UTF-8: place/locate commands containing `Валом`, `Р`, `ь`, other Cyrillic and emoji in `.zsh_history`, including zsh-metafied bytes. Nexus history restore must contain no `�`, `Ѓ�` or `у�`, and the restored path must classify against the real filesystem spelling.
+5. Bash history UTF-8: valid UTF-8 Cyrillic/emoji commands must round-trip exactly. A synthetic invalid legacy byte record should be omitted rather than shown with replacement characters.
+6. Semantic coloring in both one-row and soft-wrapped commands: definitely missing first token such as `ds` red; live known prefix such as `u` green; exact `uv` green; known second `run` turquoise; ordinary `summaries`/flags/value neutral; exact existing filesystem path pale green; missing path neutral.
+7. Performance: use `just run-semantic-trace` for typing observations. One text mutation should produce one semantic snapshot publication on history preview/clear/Shift+Enter paths. `just run-semantic-paint-trace` is deep renderer diagnostics only and must not be used as a latency benchmark.
+
+Detailed rationale: `docs/ITERATION_101_COMPOSER_ALIGNMENT_HISTORY_ENCODING_AUTOGROW_SEMANTICS_2026-08-11.md`.

@@ -67,7 +67,7 @@ check(
     'iteration metadata advances to 97 from iteration-96 lineage',
     project.get('project_id') == 'nexus-terminal'
     and project.get('iteration', 0) >= 97
-    and ('iteration-96-result.zip' in project.get('source', '') or 'archive_v98.zip' in project.get('source', '') or 'archive_v99.zip' in project.get('source', ''))
+    and ('iteration-96-result.zip' in project.get('source', '') or 'archive_v98.zip' in project.get('source', '') or 'archive_v99.zip' in project.get('source', '') or 'nexus-terminal-iteration-101-result.zip' in project.get('source', ''))
     and ('iteration-97' in project.get('candidate_path', '') or 'iteration-98' in project.get('candidate_path', '') or 'iteration-99' in project.get('candidate_path', '') or project.get('iteration', 0) >= 100),
 )
 check(

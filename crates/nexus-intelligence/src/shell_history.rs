@@ -10,6 +10,7 @@ use thiserror::Error;
 const REQUEST_QUEUE_CAPACITY: usize = 16;
 const MAX_HISTORY_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const DEFAULT_LIMIT: usize = 80;
+const ZSH_META_BYTE: u8 = 0x83;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ShellHistorySource {
@@ -133,10 +134,11 @@ fn search_files(request: &ShellHistoryRequest) -> ShellHistoryResult {
         let Ok(contents) = fs::read(&path) else {
             continue;
         };
-        // zsh may store metafied or otherwise non-UTF-8 bytes. Lossy decoding keeps the
-        // readable command corpus available without making history a prompt blocker.
-        let contents = String::from_utf8_lossy(&contents);
-        let parsed = parse_history(source, &path, &contents);
+        // Shell history is a byte stream, not a Rust string. In particular zsh writes its
+        // history in zsh's metafied representation, where Meta (0x83) escapes the next byte as
+        // `byte ^ 0x20`. Decode the source format before UTF-8 validation; applying
+        // `from_utf8_lossy` here permanently corrupts valid Cyrillic UTF-8 sequences.
+        let parsed = parse_shell_history_bytes(source, &path, &contents);
         for entry in parsed.into_iter().rev() {
             if likely_sensitive(&entry.command) {
                 continue;
@@ -172,7 +174,8 @@ fn candidate_files() -> Vec<(ShellHistorySource, PathBuf)> {
 
     if let Some(path) = env::var_os("HISTFILE").map(PathBuf::from) {
         let path = resolve_history_path(path, home.as_deref());
-        result.push((history_source_for_path(&path), path));
+        let shell = env::var_os("SHELL");
+        result.push((history_source_for_histfile(&path, shell.as_deref()), path));
     }
 
     if let Some(home) = home {
@@ -191,6 +194,21 @@ fn candidate_files() -> Vec<(ShellHistorySource, PathBuf)> {
     let mut seen = HashSet::new();
     result.retain(|(_, path)| seen.insert(path.clone()));
     result
+}
+
+fn history_source_for_histfile(path: &Path, shell: Option<&std::ffi::OsStr>) -> ShellHistorySource {
+    let shell_name = shell
+        .and_then(|shell| Path::new(shell).file_name())
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if shell_name == "zsh" {
+        return ShellHistorySource::Zsh;
+    }
+    if shell_name == "bash" {
+        return ShellHistorySource::Bash;
+    }
+    history_source_for_path(path)
 }
 
 fn history_source_for_path(path: &Path) -> ShellHistorySource {
@@ -224,22 +242,27 @@ fn resolve_history_path(path: PathBuf, home: Option<&Path>) -> PathBuf {
     path
 }
 
-fn parse_history(
+pub fn parse_shell_history_bytes(
     source: ShellHistorySource,
     path: &Path,
-    contents: &str,
+    contents: &[u8],
 ) -> Vec<ShellHistoryEntry> {
     match source {
-        ShellHistorySource::Bash => parse_bash_history(path, contents),
-        ShellHistorySource::Zsh => parse_zsh_history(path, contents),
+        ShellHistorySource::Bash => parse_bash_history_bytes(path, contents),
+        ShellHistorySource::Zsh => parse_zsh_history_bytes(path, contents),
     }
 }
 
-fn parse_bash_history(path: &Path, contents: &str) -> Vec<ShellHistoryEntry> {
+fn parse_bash_history_bytes(path: &Path, contents: &[u8]) -> Vec<ShellHistoryEntry> {
     contents
-        .lines()
+        .split(|byte| *byte == b'\n')
         .enumerate()
         .filter_map(|(index, raw)| {
+            let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+            // Bash history follows the shell locale and has no zsh-style byte escaping. On
+            // modern macOS that is UTF-8. A genuinely non-UTF-8 legacy record is skipped rather
+            // than replacing bytes with U+FFFD and presenting a corrupted command as executable.
+            let raw = std::str::from_utf8(raw).ok()?;
             if raw.starts_with('#') && raw[1..].chars().all(|character| character.is_ascii_digit())
             {
                 return None;
@@ -247,6 +270,40 @@ fn parse_bash_history(path: &Path, contents: &str) -> Vec<ShellHistoryEntry> {
             history_entry(raw, ShellHistorySource::Bash, index + 1, path)
         })
         .collect()
+}
+
+fn parse_zsh_history_bytes(path: &Path, contents: &[u8]) -> Vec<ShellHistoryEntry> {
+    // Decode each physical line independently. Keeping an empty physical line for an invalid
+    // record preserves subsequent line numbers and, more importantly, prevents one malformed
+    // legacy record from poisoning the rest of an otherwise valid history file.
+    let mut decoded = String::with_capacity(contents.len());
+    for raw in contents.split(|byte| *byte == b'\n') {
+        let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+        if let Some(unmetafied) = unmetafy_zsh(raw)
+            && let Ok(line) = String::from_utf8(unmetafied)
+        {
+            decoded.push_str(&line);
+        }
+        decoded.push('\n');
+    }
+    parse_zsh_history(path, &decoded)
+}
+
+fn unmetafy_zsh(contents: &[u8]) -> Option<Vec<u8>> {
+    let mut decoded = Vec::with_capacity(contents.len());
+    let mut index = 0usize;
+    while index < contents.len() {
+        let byte = contents[index];
+        if byte == ZSH_META_BYTE {
+            let escaped = *contents.get(index + 1)?;
+            decoded.push(escaped ^ 0x20);
+            index += 2;
+        } else {
+            decoded.push(byte);
+            index += 1;
+        }
+    }
+    Some(decoded)
 }
 
 fn parse_zsh_history(path: &Path, contents: &str) -> Vec<ShellHistoryEntry> {
@@ -355,10 +412,10 @@ mod tests {
 
     #[test]
     fn parses_extended_zsh_history() {
-        let entries = parse_history(
+        let entries = parse_shell_history_bytes(
             ShellHistorySource::Zsh,
             Path::new(".zsh_history"),
-            ": 1720000000:0;git status\nplain command\n",
+            b": 1720000000:0;git status\nplain command\n",
         );
         assert_eq!(entries[0].command, "git status");
         assert_eq!(entries[0].line_number, 1);
@@ -367,10 +424,10 @@ mod tests {
 
     #[test]
     fn skips_bash_timestamp_lines() {
-        let entries = parse_history(
+        let entries = parse_shell_history_bytes(
             ShellHistorySource::Bash,
             Path::new(".bash_history"),
-            "#1720000000\ncargo test\n",
+            b"#1720000000\ncargo test\n",
         );
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].command, "cargo test");
@@ -378,10 +435,10 @@ mod tests {
     }
     #[test]
     fn restores_multiline_extended_zsh_history() {
-        let entries = parse_history(
+        let entries = parse_shell_history_bytes(
             ShellHistorySource::Zsh,
             Path::new(".zsh_history"),
-            ": 1720000000:0;printf '%s\\n' \\\nvalue\n",
+            b": 1720000000:0;printf '%s\\n' \\\nvalue\n",
         );
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].command, "printf '%s\\n' \nvalue");
@@ -398,6 +455,71 @@ mod tests {
             history_source_for_path(Path::new("/Users/test/.zsh_history")),
             ShellHistorySource::Zsh
         );
+    }
+
+    #[test]
+    fn histfile_source_prefers_active_shell_over_custom_filename() {
+        let path = Path::new("/tmp/.history");
+        assert_eq!(
+            history_source_for_histfile(path, Some(std::ffi::OsStr::new("/bin/zsh"))),
+            ShellHistorySource::Zsh
+        );
+        assert_eq!(
+            history_source_for_histfile(path, Some(std::ffi::OsStr::new("/bin/bash"))),
+            ShellHistorySource::Bash
+        );
+    }
+
+    #[test]
+    fn decodes_zsh_metafied_cyrillic_before_utf8() {
+        // `В` is UTF-8 D0 92. zsh stores the 0x92 byte as Meta (0x83), 0x92 ^ 0x20
+        // (0xB2). Lossy UTF-8 decoding of D0 83 B2 produces exactly the observed `Ѓ�`.
+        let mut bytes = b": 1720000000:0;uv run /Users/user/Desktop/".to_vec();
+        bytes.extend_from_slice(&[0xD0, ZSH_META_BYTE, 0xB2]);
+        bytes.extend_from_slice("алом/subtitles/".as_bytes());
+        bytes.push(b'\n');
+
+        let entries =
+            parse_shell_history_bytes(ShellHistorySource::Zsh, Path::new(".zsh_history"), &bytes);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].command,
+            "uv run /Users/user/Desktop/Валом/subtitles/"
+        );
+        assert!(!entries[0].command.contains('�'));
+    }
+
+    #[test]
+    fn decodes_zsh_metafied_soft_sign_without_replacement_character() {
+        // `ь` is UTF-8 D1 8C; zsh metafication turns 8C into 83 AC. Decoding the
+        // file as UTF-8 first would yield `у�`, matching the reported corruption.
+        let bytes = [0xD1, ZSH_META_BYTE, 0xAC];
+        assert_eq!(
+            String::from_utf8(unmetafy_zsh(&bytes).unwrap()).unwrap(),
+            "ь"
+        );
+    }
+
+    #[test]
+    fn skips_invalid_bash_record_without_corrupting_valid_utf8_neighbors() {
+        let mut bytes = "echo Привет\n".as_bytes().to_vec();
+        bytes.extend_from_slice(b"bad-");
+        bytes.push(0xFF);
+        bytes.extend_from_slice("-record\nprintf 'мир'\n".as_bytes());
+        let entries =
+            parse_shell_history_bytes(ShellHistorySource::Bash, Path::new(".bash_history"), &bytes);
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.command.as_str())
+                .collect::<Vec<_>>(),
+            vec!["echo Привет", "printf 'мир'"]
+        );
+    }
+
+    #[test]
+    fn malformed_trailing_zsh_meta_does_not_invent_replacement_text() {
+        assert!(unmetafy_zsh(&[b'a', ZSH_META_BYTE]).is_none());
     }
 
     #[test]

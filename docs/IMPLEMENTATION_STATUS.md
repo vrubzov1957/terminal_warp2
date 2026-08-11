@@ -1,12 +1,22 @@
 # Implementation status
-## 0.3.100 — 2026-08-11
+## 0.3.102 — 2026-08-11
 
-- `archive_v99.zip` is the authoritative user-corrected current snapshot. No earlier result archive was overlaid onto it.
-- Composer history is now an explicit state machine: `Editing` owns native caret navigation; `Browsing` freezes the original draft/cursor and owns Up/Down independent of candidate visual row count.
-- Up enters prefix-history only from visual row 0 with a collapsed selection. Down cannot start history from the live draft because that draft is already newer than every history record; once browsing, Down walks newer candidates and then restores the exact frozen draft/cursor.
-- Right accepts a history preview, Left/mouse placement leave browsing while keeping the preview editable, Escape cancels and restores the original draft, and real typing exits browsing automatically.
-- AutoGrow visible-row truth now follows the current `TextWrapper`; both user edits and programmatic replacements reconcile native rows so deletion/clear/submit can collapse back to one row. The half-window maximum and native internal scrolling remain unchanged.
-- Packaging status is PARTIAL because the Linux packaging host has no Rust/Cargo/macOS GPUI runtime. Native fmt/check/clippy/test plus live history/AutoGrow acceptance remain mandatory before promotion.
+- Iteration 101 compiled and visually exposed a renderer-contract bug rather than a classifier bug: accepting a contextual/history ghost or merely adding neutral trailing bytes could leave AutoGrow with sparse highlight ranges whose total TextRun length was shorter than the real buffer.
+- AutoGrow/TextArea semantic paint now expands sparse semantic islands into a complete visible-byte cover with `HighlightStyle::default()` gaps. Command/subcommand/path colors stay positional while every neutral byte still participates in shaping, soft wrap, caret hit-testing and internal scrolling.
+- Programmatic history replacement treats the synchronous `set_value` Change as an intermediate state: semantic publication is deferred until the exact frozen UTF-8 caret is restored. Automatic overlay/tip work is also skipped for that intermediate event.
+- Contextual suggestion acceptance now relies on its single `InputEvent::Change` semantic publication instead of immediately reclassifying the same accepted draft a second time.
+- The user-confirmed Rust compile fix in the shell-history invalid-record regression uses a UTF-8 string plus `.as_bytes()` for `мир`; non-ASCII `b"..."` literals are forbidden by the iteration-102 contract.
+- Packaging remains PARTIAL because this host has no Rust/Cargo/zsh/macOS GPUI runtime. Target Mac must validate native compilation plus the Right/space/multiline/history/color interaction matrix.
+
+## 0.3.101 — 2026-08-11
+
+- `archive_v99.zip` is the authoritative current snapshot. The supplied `it100run.md` proves classification remained correct while AutoGrow paint was not applying all semantic custom ranges; the same trace reproduces zsh-history Cyrillic corruption inside the composer.
+- One-row composer text/caret geometry is content-sized and centered inside the existing editor flex row, aligning it with the prompt chevron and single-line history ghost without presentation-only offsets.
+- Local and SSH shell-history import is source-aware and byte-first: zsh Meta escaping is reversed before UTF-8 validation, while Bash accepts exact UTF-8 records and skips invalid legacy bytes rather than fabricating U+FFFD.
+- The exact gpui-component 0.5.1 seam now paints Nexus custom semantic byte ranges in AutoGrow/TextArea as well as CodeEditor. CodeEditor syntax/diagnostics remain composable; AutoGrow returns clipped custom ranges directly.
+- History preview/clear/newline text mutations no longer manually publish a second identical semantic generation after `InputEvent::Change`; no debounce was introduced.
+- The previous multiline history state machine, shrink-to-one AutoGrow behavior, half-window cap and native internal scrolling are preserved on top of the supplied snapshot.
+- Packaging remains PARTIAL because this host has no Rust/Cargo/zsh/macOS GPUI runtime. Native Rust/Clippy/tests and live visual/history acceptance remain required on the target Mac.
 
 ## 0.3.99 — 2026-08-11
 
