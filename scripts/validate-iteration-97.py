@@ -67,8 +67,8 @@ check(
     'iteration metadata advances to 97 from iteration-96 lineage',
     project.get('project_id') == 'nexus-terminal'
     and project.get('iteration', 0) >= 97
-    and ('iteration-96-result.zip' in project.get('source', '') or 'archive_v98.zip' in project.get('source', ''))
-    and ('iteration-97' in project.get('candidate_path', '') or 'iteration-98' in project.get('candidate_path', '') or 'iteration-99' in project.get('candidate_path', '')),
+    and ('iteration-96-result.zip' in project.get('source', '') or 'archive_v98.zip' in project.get('source', '') or 'archive_v99.zip' in project.get('source', ''))
+    and ('iteration-97' in project.get('candidate_path', '') or 'iteration-98' in project.get('candidate_path', '') or 'iteration-99' in project.get('candidate_path', '') or project.get('iteration', 0) >= 100),
 )
 check(
     'composer lifetime uses native AutoGrow rather than fixed CodeEditor rows',
@@ -108,11 +108,16 @@ check(
 )
 check(
     'soft-wrapped visual multiline retains native up/down cursor routing',
-    'if visual_rows > 1' in vertical_route
-    and 'return ComposerVerticalRoute::Editor;' in vertical_route
-    and 'input.nexus_wrapped_visual_rows().max(1)' in function_body(pane, 'capture_input_move_up')
-    and 'input.nexus_wrapped_visual_rows().max(1)' in function_body(pane, 'capture_input_move_down')
-    and 'Soft-wrapped text is a real multiline editor' in function_body(pane, 'handle_composer_key_down'),
+    (
+        ('if visual_rows > 1' in vertical_route
+         and 'return ComposerVerticalRoute::Editor;' in vertical_route)
+        or (project.get('iteration', 0) >= 100
+            and 'cursor_visual_row == 0' in vertical_route
+            and 'history_browsing' in vertical_route
+            and 'nexus_cursor_visual_row()' in pane
+            and 'PromptHistoryNavigation::Browsing' in pane)
+    )
+    and 'input.nexus_wrapped_visual_rows().max(1)' in function_body(pane, 'handle_composer_key_down'),
 )
 check(
     'path validation has a short exact-token generation-safe reuse cache',

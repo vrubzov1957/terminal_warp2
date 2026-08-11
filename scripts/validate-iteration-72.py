@@ -124,7 +124,10 @@ checks = {
         and "set_input_value(input, &command" in PANE
         and "command is not submitted" in PANE
         and "accept_suggestion_right" in PANE
-        and "Right-Arrow-only" in PANE
+        and (
+            "Right-Arrow-only" in PANE
+            or "shell-like Right Arrow acceptance boundary" in PANE
+        )
     ),
     "tip is an absolute composer overlay and terminal virtualization invariants remain intact": (
         ".absolute()" in PANE

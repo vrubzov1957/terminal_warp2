@@ -124,6 +124,7 @@ check(
         or "nexus-terminal-iteration-94-result.zip" in project.get("source", "")
         or "archive_v95.zip" in project.get("source", "")
         or "archive_v98.zip" in project.get("source", "")
+        or "archive_v99.zip" in project.get("source", "")
     ),
 )
 check(

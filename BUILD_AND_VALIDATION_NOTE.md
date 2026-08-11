@@ -1050,3 +1050,24 @@ just run-semantic-paint-trace
 The canonical compile/run path is still `scripts/cargo-nexus.sh`; no compatibility shim was added to `nexus-ui`.
 
 Detailed repair note: `docs/ITERATION_99_GPUI_COMPONENT_RESOLUTION_REPAIR_2026-08-11.md`.
+
+## Iteration 100 candidate — 2026-08-11
+
+Authoritative source: `archive_v99.zip` (SHA-256 `131b9a85503b24c439ac650ed509d27fedb7de8f76a77c0e39620970b5d55af1`). No earlier generated result archive is overlaid on this snapshot.
+
+Iteration 100 separates multiline editor navigation from shell-history browsing with an explicit `Editing`/`Browsing` state machine and makes AutoGrow shrink use current native wrapped-row truth. On the target Mac run:
+
+```bash
+./scripts/bootstrap-macos.sh
+just verify-gpui-patch
+cargo fmt --all -- --check
+./scripts/cargo-nexus.sh check --workspace --all-targets --all-features
+./scripts/cargo-nexus.sh clippy --workspace --all-targets --all-features -- -D warnings
+./scripts/cargo-nexus.sh test --workspace --all-features
+zsh -n assets/shell-integration/nexus-zsh-integration.zsh
+just run
+```
+
+Live acceptance must cover shrink from many soft-wrap rows back to one, `uv` prefix history Up/Up/Down/Right behavior, Down-past-newest draft/cursor restoration, multiline history candidates, native Up/Down caret movement after Left/mouse exits browsing, selection ownership, Escape cancellation, UTF-8 cursor restoration and internal scroll beyond the 50% window cap.
+
+Detailed design: `docs/ITERATION_100_COMPOSER_HISTORY_STATE_MACHINE_AUTOGROW_SHRINK_2026-08-11.md`.

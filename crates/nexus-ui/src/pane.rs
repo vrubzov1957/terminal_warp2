@@ -15,7 +15,7 @@ use gpui::{
 };
 use gpui_component::PixelsExt;
 use gpui_component::input::{
-    Copy as InputCopy, IndentInline, Input, InputEvent, InputState, MoveDown, MoveRight,
+    Copy as InputCopy, IndentInline, Input, InputEvent, InputState, MoveDown, MoveLeft, MoveRight,
     MoveToNextWord, MoveUp, Position, SelectAll as InputSelectAll,
     SelectToNextWordEnd as InputSelectToNextWordEnd,
 };
@@ -3003,10 +3003,8 @@ pub struct PaneView {
     last_editor_text: String,
     paste_suppressed_until: Option<Instant>,
     history_incognito: bool,
-    prompt_history_values: Vec<String>,
+    prompt_history_navigation: PromptHistoryNavigation,
     external_prompt_history: Vec<String>,
-    prompt_history_index: Option<usize>,
-    prompt_history_draft: String,
     programmatic_history_change: bool,
     fallback_suggestion_hidden_generation: Option<u64>,
     next_command_last_triggered_block: Option<BlockId>,
@@ -3402,10 +3400,8 @@ impl PaneView {
             last_editor_text: String::new(),
             paste_suppressed_until: None,
             history_incognito: false,
-            prompt_history_values: Vec::new(),
+            prompt_history_navigation: PromptHistoryNavigation::default(),
             external_prompt_history: Vec::new(),
-            prompt_history_index: None,
-            prompt_history_draft: String::new(),
             programmatic_history_change: false,
             fallback_suggestion_hidden_generation: None,
             next_command_last_triggered_block: None,
@@ -3600,6 +3596,11 @@ impl PaneView {
             window,
             |this, state, event, window, cx| match event {
                 InputEvent::Change => {
+                    // Keep the host geometry and gpui-component AutoGrow state symmetric on both
+                    // growth and shrink. Upstream normally updates AutoGrow during text replacement,
+                    // but an explicit reconciliation here also covers programmatic/IME paths and
+                    // makes clearing a wrapped draft deterministically collapse back to one row.
+                    state.update(cx, |input, cx| input.nexus_reconcile_auto_grow_rows(cx));
                     let new_text = state.read(cx).value().to_string();
                     this.invalidate_intent_tip(IntentTipSuppressReason::Stale);
                     let previous_text = this.last_editor_text.clone();
@@ -8909,6 +8910,7 @@ impl PaneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.accept_prompt_history_preview();
         let buffer = self.composer.read(cx).value().to_string();
         if let Some(value) = self
             .resolved_suggestion()
@@ -8928,6 +8930,10 @@ impl PaneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.accept_prompt_history_preview() {
+            cx.notify();
+            return;
+        }
         let (buffer, cursor_at_end) = {
             let composer = self.composer.read(cx);
             let buffer = composer.value().to_string();
@@ -9136,14 +9142,16 @@ impl PaneView {
             self.picker_previous(&PickerPrevious, window, cx);
             return;
         }
-        let (line, visual_rows) = {
+        if self.prompt_history_navigation.is_browsing() {
+            self.navigate_prompt_history(true, window, cx);
+            return;
+        }
+
+        let (cursor_visual_row, has_selection) = {
             let input = self.composer.read(cx);
-            (
-                input.cursor_position().line as usize,
-                input.nexus_wrapped_visual_rows().max(1),
-            )
+            (input.nexus_cursor_visual_row(), input.nexus_has_selection())
         };
-        if visual_rows == 1 && line == 0 {
+        if cursor_visual_row == 0 && !has_selection {
             self.navigate_prompt_history(true, window, cx);
         } else {
             window.dispatch_action(Box::new(MoveUp), cx);
@@ -9155,20 +9163,15 @@ impl PaneView {
             self.picker_next(&PickerNext, window, cx);
             return;
         }
-        let (line, last_line, visual_rows, may_browse_history) = {
-            let input = self.composer.read(cx);
-            (
-                input.cursor_position().line as usize,
-                input.value().bytes().filter(|byte| *byte == b'\n').count(),
-                input.nexus_wrapped_visual_rows().max(1),
-                self.prompt_history_index.is_some(),
-            )
-        };
-        if visual_rows == 1 && may_browse_history && line >= last_line {
+        if self.prompt_history_navigation.is_browsing() {
             self.navigate_prompt_history(false, window, cx);
-        } else {
-            window.dispatch_action(Box::new(MoveDown), cx);
+            return;
         }
+
+        // A fresh draft has no "newer" history entry. Keep Down editor-owned until an Up
+        // transition has explicitly entered history browsing. At the bottom visual row this is a
+        // harmless no-op; on any earlier visual row InputState moves the caret/scroll normally.
+        window.dispatch_action(Box::new(MoveDown), cx);
     }
 
     fn navigate_prompt_history(
@@ -9181,9 +9184,15 @@ impl PaneView {
         {
             return;
         }
-        let current = self.composer.read(cx).value().to_string();
-        if self.prompt_history_values.is_empty() {
-            let prefix = current.clone();
+
+        if !self.prompt_history_navigation.is_browsing() {
+            if !older {
+                return;
+            }
+            let (current, cursor_byte) = {
+                let input = self.composer.read(cx);
+                (input.value().to_string(), input_cursor_byte(&input))
+            };
             let values = prompt_history_matches(
                 self.snapshot
                     .blocks
@@ -9192,44 +9201,84 @@ impl PaneView {
                     .filter(|block| !block.flags.private_submission)
                     .map(|block| history_draft_command(&block.command))
                     .chain(self.external_prompt_history.iter().cloned()),
-                &prefix,
+                &current,
             );
-            // Up/Down is intentionally strict to this live session. Wider
-            // workspace, host, lineage, and global history remains available
-            // only through the explicit Ctrl+R history search surface.
-            self.prompt_history_values = values;
-            self.prompt_history_draft = current;
-        }
-        if self.prompt_history_values.is_empty() {
+            // Up/Down is intentionally strict to this live session. Wider workspace, host,
+            // lineage, and global history remains available through the explicit Ctrl+R surface.
+            if values.is_empty() {
+                return;
+            }
+            let value = values[0].clone();
+            self.prompt_history_navigation = PromptHistoryNavigation::Browsing {
+                values,
+                index: 0,
+                draft: current,
+                draft_cursor_byte: cursor_byte,
+            };
+            self.apply_prompt_history_value(&value, value.len(), window, cx);
             return;
         }
 
-        let next = if older {
-            Some(self.prompt_history_index.map_or(0, |index| {
-                (index + 1).min(self.prompt_history_values.len() - 1)
-            }))
-        } else {
-            match self.prompt_history_index {
-                Some(0) | None => None,
-                Some(index) => Some(index - 1),
+        let transition = self.prompt_history_navigation.step(older);
+        match transition {
+            PromptHistoryStep::Preview(value) => {
+                let cursor = value.len();
+                self.apply_prompt_history_value(&value, cursor, window, cx);
             }
-        };
-        self.prompt_history_index = next;
-        let value = next
-            .and_then(|index| self.prompt_history_values.get(index).cloned())
-            .unwrap_or_else(|| self.prompt_history_draft.clone());
+            PromptHistoryStep::RestoreDraft { value, cursor_byte } => {
+                self.apply_prompt_history_value(&value, cursor_byte, window, cx);
+            }
+            PromptHistoryStep::Noop => {}
+        }
+    }
+
+    fn apply_prompt_history_value(
+        &mut self,
+        value: &str,
+        cursor_byte: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.programmatic_history_change = true;
-        self.composer
-            .update(cx, |input, cx| set_input_value(input, &value, window, cx));
-        self.last_editor_text = value;
+        self.composer.update(cx, |input, cx| {
+            set_input_value_with_cursor(input, value, cursor_byte, window, cx);
+        });
+        value.clone_into(&mut self.last_editor_text);
         self.update_editor_snapshot(window, cx);
         cx.notify();
     }
 
+    /// Commit the currently displayed history preview as the new editable draft without changing
+    /// its text. This is the shell-like Right Arrow acceptance boundary: a subsequent Up starts a
+    /// new prefix search from the accepted command rather than continuing the old frozen prefix.
+    fn accept_prompt_history_preview(&mut self) -> bool {
+        if !self.prompt_history_navigation.is_browsing() {
+            return false;
+        }
+        self.prompt_history_navigation = PromptHistoryNavigation::Editing;
+        true
+    }
+
+    /// Leave history browsing while keeping the preview text editable. Horizontal caret movement
+    /// and mouse placement call this before InputState performs the actual cursor change.
+    fn edit_prompt_history_preview(&mut self) -> bool {
+        self.accept_prompt_history_preview()
+    }
+
+    fn cancel_prompt_history_preview(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((draft, cursor_byte)) = self.prompt_history_navigation.cancel_and_restore() else {
+            return false;
+        };
+        self.apply_prompt_history_value(&draft, cursor_byte, window, cx);
+        true
+    }
+
     fn reset_prompt_history_navigation(&mut self) {
-        self.prompt_history_values.clear();
-        self.prompt_history_index = None;
-        self.prompt_history_draft.clear();
+        self.prompt_history_navigation = PromptHistoryNavigation::Editing;
     }
 
     fn close_overlay(&mut self, restore: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -12719,14 +12768,16 @@ impl PaneView {
             self.picker_previous(&PickerPrevious, window, cx);
             return;
         }
-        let (line, visual_rows) = {
+        if self.prompt_history_navigation.is_browsing() {
+            cx.stop_propagation();
+            self.navigate_prompt_history(true, window, cx);
+            return;
+        }
+        let should_enter_history = {
             let input = self.composer.read(cx);
-            (
-                input.cursor_position().line as usize,
-                input.nexus_wrapped_visual_rows().max(1),
-            )
+            input.nexus_cursor_visual_row() == 0 && !input.nexus_has_selection()
         };
-        if visual_rows == 1 && line == 0 {
+        if should_enter_history {
             cx.stop_propagation();
             self.navigate_prompt_history(true, window, cx);
         }
@@ -12746,18 +12797,20 @@ impl PaneView {
             self.picker_next(&PickerNext, window, cx);
             return;
         }
-        let (line, last_line, visual_rows, may_browse_history) = {
-            let input = self.composer.read(cx);
-            (
-                input.cursor_position().line as usize,
-                input.value().bytes().filter(|byte| *byte == b'\n').count(),
-                input.nexus_wrapped_visual_rows().max(1),
-                self.prompt_history_index.is_some(),
-            )
-        };
-        if visual_rows == 1 && may_browse_history && line >= last_line {
+        if self.prompt_history_navigation.is_browsing() {
             cx.stop_propagation();
             self.navigate_prompt_history(false, window, cx);
+        }
+    }
+
+    fn capture_input_move_left(&mut self, _: &MoveLeft, _: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.effective_mode(), InteractionMode::NativePrompt) || self.overlay.is_some()
+        {
+            return;
+        }
+        if self.edit_prompt_history_preview() {
+            // Do not stop propagation: InputState must now perform the actual left movement.
+            cx.notify();
         }
     }
 
@@ -12769,6 +12822,11 @@ impl PaneView {
     ) {
         if !matches!(self.effective_mode(), InteractionMode::NativePrompt) || self.overlay.is_some()
         {
+            return;
+        }
+        if self.accept_prompt_history_preview() {
+            cx.stop_propagation();
+            cx.notify();
             return;
         }
         let has_terminal_suggestion = {
@@ -13038,31 +13096,49 @@ impl PaneView {
             }
         }
 
+        if is_escape_key(key) && plain && self.prompt_history_navigation.is_browsing() {
+            cx.stop_propagation();
+            self.cancel_prompt_history_preview(window, cx);
+            return;
+        }
+        // Cmd+Enter/Ctrl+Enter are left to the input widget; only Shift+Enter and plain Enter
+        // are explicit composer ownership boundaries.
         if is_enter_key(key) && modifiers.shift {
-            // Capture the physical Shift+Enter gesture and insert exactly one LF; ordinary
-            // Enter remains the only submit gesture while InputState owns multiline editing.
+            // Editing a recalled preview turns it into a real draft before adding a newline.
+            self.accept_prompt_history_preview();
             cx.stop_propagation();
             self.insert_composer_newline(window, cx);
             return;
         }
         if is_enter_key(key) && plain {
-            // The terminal composer owns plain Enter as submit; Shift+Enter is handled
-            // explicitly above; Cmd+Enter/Ctrl+Enter are left to the input widget.
+            // Submitting a recalled preview also commits it as the current draft prefix first.
+            self.accept_prompt_history_preview();
             cx.stop_propagation();
             self.submit_prompt(&SubmitPrompt, window, cx);
             return;
         }
         if is_tab_key(key) && plain {
-            // Cactus command tips are a separate non-executing layer above completion.
-            // Tab inserts a current validated tip; without one, existing completion behavior
-            // remains unchanged. Inline history ghost text is still Right-Arrow-only.
+            // Completion/Cactus operates on the currently displayed preview as an editable draft.
+            self.accept_prompt_history_preview();
             cx.stop_propagation();
             if !self.accept_intent_tip(window, cx) {
                 self.open_completion_with_trigger(CompletionTrigger::Tab, window, cx);
             }
             return;
         }
+        if is_left_key(key) && plain {
+            // Exit preview mode, but let InputState move the cursor one character to the left.
+            if self.edit_prompt_history_preview() {
+                cx.notify();
+            }
+            return;
+        }
         if is_right_key(key) && plain {
+            if self.accept_prompt_history_preview() {
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
             let has_terminal_suggestion = {
                 let input = self.composer.read(cx);
                 input_cursor_byte(&input) == input.value().len()
@@ -13075,23 +13151,22 @@ impl PaneView {
             }
         }
         if plain && (is_up_key(key) || is_down_key(key)) {
-            let (line, last_line, visual_rows, may_browse_history) = {
+            let (cursor_visual_row, visual_rows, has_selection) = {
                 let input = self.composer.read(cx);
-                let line = input.cursor_position().line as usize;
-                let last_line = input.value().bytes().filter(|byte| *byte == b'\n').count();
-                let visual_rows = input.nexus_wrapped_visual_rows().max(1);
-                let may_browse_history = is_up_key(key)
-                    || self.prompt_history_index.is_some()
-                    || input.value().is_empty();
-                (line, last_line, visual_rows, may_browse_history)
+                (
+                    input.nexus_cursor_visual_row(),
+                    input.nexus_wrapped_visual_rows().max(1),
+                    input.nexus_has_selection(),
+                )
             };
-            // Soft-wrapped text is a real multiline editor even without hard newlines. Let
-            // InputState own vertical movement/scroll until the buffer visually fits one row.
-            if visual_rows > 1 || !may_browse_history {
-                return;
-            }
             let direction = if is_up_key(key) { "up" } else { "down" };
-            match composer_vertical_route(direction, line, last_line, visual_rows) {
+            let history_browsing = self.prompt_history_navigation.is_browsing();
+            let route = if has_selection && !history_browsing {
+                ComposerVerticalRoute::Editor
+            } else {
+                composer_vertical_route(direction, cursor_visual_row, visual_rows, history_browsing)
+            };
+            match route {
                 ComposerVerticalRoute::OlderHistory => {
                     cx.stop_propagation();
                     self.previous_command(&PreviousCommand, window, cx);
@@ -13306,6 +13381,7 @@ impl PaneView {
             root.capture_action(cx.listener(Self::capture_input_indent_inline))
                 .capture_action(cx.listener(Self::capture_input_move_up))
                 .capture_action(cx.listener(Self::capture_input_move_down))
+                .capture_action(cx.listener(Self::capture_input_move_left))
                 .capture_action(cx.listener(Self::capture_input_move_right))
                 .capture_action(cx.listener(Self::capture_input_select_all))
                 .capture_action(cx.listener(Self::capture_input_copy))
@@ -13461,7 +13537,11 @@ impl PaneView {
                     .h(px(metrics.editor_height))
                     .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, cx| {
                         if event.button == MouseButton::Left {
-                            let changed = !this.composer_focused
+                            // A click turns the currently displayed history preview into normal
+                            // editable text before InputState places the cursor at the click point.
+                            let history_preview_committed = this.edit_prompt_history_preview();
+                            let changed = history_preview_committed
+                                || !this.composer_focused
                                 || this.timeline_selection.take().is_some()
                                 || this.focused_block.take().is_some()
                                 || this.open_block_menu.take().is_some();
@@ -20905,19 +20985,21 @@ fn set_input_value(
     window: &mut Window,
     cx: &mut Context<InputState>,
 ) {
+    set_input_value_with_cursor(input, value, value.len(), window, cx);
+}
+
+fn set_input_value_with_cursor(
+    input: &mut InputState,
+    value: &str,
+    cursor_byte: usize,
+    window: &mut Window,
+    cx: &mut Context<InputState>,
+) {
     input.set_value(value.to_owned(), window, cx);
-    let line = value.matches('\n').count();
-    let character = value
-        .rsplit('\n')
-        .next()
-        .unwrap_or_default()
-        .chars()
-        .count();
+    input.nexus_reconcile_auto_grow_rows(cx);
+    let cursor_byte = floor_char_boundary(value, cursor_byte.min(value.len()));
     input.set_cursor_position(
-        Position {
-            line: line as u32,
-            character: character as u32,
-        },
+        byte_offset_to_input_position(value, cursor_byte),
         window,
         cx,
     );
@@ -21495,6 +21577,88 @@ const WARP_RUNNING_BLOCK_MIN_HEIGHT: f32 = 80.0;
 const WARP_RUNNING_FOOTER_RESERVE: f32 = 32.0;
 const MAX_FOREGROUND_PASTE_BYTES: usize = 1024 * 1024;
 
+#[derive(Clone, Debug, Default)]
+enum PromptHistoryNavigation {
+    #[default]
+    Editing,
+    Browsing {
+        values: Vec<String>,
+        index: usize,
+        draft: String,
+        draft_cursor_byte: usize,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum PromptHistoryStep {
+    Noop,
+    Preview(String),
+    RestoreDraft { value: String, cursor_byte: usize },
+}
+
+impl PromptHistoryNavigation {
+    fn is_browsing(&self) -> bool {
+        matches!(self, Self::Browsing { .. })
+    }
+
+    fn step(&mut self, older: bool) -> PromptHistoryStep {
+        let state = std::mem::take(self);
+        match state {
+            Self::Editing => PromptHistoryStep::Noop,
+            Self::Browsing {
+                values,
+                index,
+                draft,
+                draft_cursor_byte,
+            } => {
+                if older {
+                    let next = (index + 1).min(values.len().saturating_sub(1));
+                    let changed = next != index;
+                    let value = values.get(next).cloned();
+                    *self = Self::Browsing {
+                        values,
+                        index: next,
+                        draft,
+                        draft_cursor_byte,
+                    };
+                    if changed {
+                        value.map_or(PromptHistoryStep::Noop, PromptHistoryStep::Preview)
+                    } else {
+                        PromptHistoryStep::Noop
+                    }
+                } else if index == 0 {
+                    *self = Self::Editing;
+                    PromptHistoryStep::RestoreDraft {
+                        value: draft,
+                        cursor_byte: draft_cursor_byte,
+                    }
+                } else {
+                    let next = index - 1;
+                    let value = values.get(next).cloned();
+                    *self = Self::Browsing {
+                        values,
+                        index: next,
+                        draft,
+                        draft_cursor_byte,
+                    };
+                    value.map_or(PromptHistoryStep::Noop, PromptHistoryStep::Preview)
+                }
+            }
+        }
+    }
+
+    fn cancel_and_restore(&mut self) -> Option<(String, usize)> {
+        match std::mem::take(self) {
+            Self::Editing => None,
+            Self::Browsing {
+                draft,
+                draft_cursor_byte,
+                ..
+            } => Some((draft, draft_cursor_byte)),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ComposerVerticalRoute {
     Editor,
@@ -21518,6 +21682,12 @@ fn is_up_key(key: &str) -> bool {
 
 fn is_down_key(key: &str) -> bool {
     ["down", "arrowdown", "arrow_down", "arrow-down"]
+        .iter()
+        .any(|candidate| key.eq_ignore_ascii_case(candidate))
+}
+
+fn is_left_key(key: &str) -> bool {
+    ["left", "arrowleft", "arrow_left", "arrow-left"]
         .iter()
         .any(|candidate| key.eq_ignore_ascii_case(candidate))
 }
@@ -21647,16 +21817,23 @@ fn is_backspace_key(key: &str) -> bool {
 
 fn composer_vertical_route(
     key: &str,
-    line: usize,
-    last_line: usize,
-    visual_rows: usize,
+    cursor_visual_row: usize,
+    _visual_rows: usize,
+    history_browsing: bool,
 ) -> ComposerVerticalRoute {
-    if visual_rows > 1 {
-        return ComposerVerticalRoute::Editor;
+    if history_browsing {
+        return match key {
+            "up" => ComposerVerticalRoute::OlderHistory,
+            "down" => ComposerVerticalRoute::NewerHistory,
+            _ => ComposerVerticalRoute::Editor,
+        };
     }
+
+    // Outside history mode the editor owns vertical movement, including internal scroll. Only
+    // Up on the first *visual* row crosses the shell-history boundary. Down cannot start browsing:
+    // the live draft is already newer than every history entry.
     match key {
-        "up" if line == 0 => ComposerVerticalRoute::OlderHistory,
-        "down" if line >= last_line => ComposerVerticalRoute::NewerHistory,
+        "up" if cursor_visual_row == 0 => ComposerVerticalRoute::OlderHistory,
         _ => ComposerVerticalRoute::Editor,
     }
 }
@@ -22006,14 +22183,14 @@ mod tests {
     use super::{
         BLOCK_FILTER_CONTROL_HEIGHT, BLOCK_FILTER_POPOVER_WIDTH, BLOCK_FILTER_TEXT_SIZE,
         BlockFilterMatcher, BlockSyntaxMode, COMPOSER_CHROME_HEIGHT, COMPOSER_MIN_EDITOR_HEIGHT,
-        ComposerVerticalRoute, GitReviewLayout, GitReviewRenderRow, SessionBootstrapPhase,
-        SnapshotSemanticRefresh, SyntaxTone, TERMINAL_GLYPH_ATLAS_VARIANT_LIMIT,
-        TIMELINE_OUTPUT_CHUNK_LINES, TerminalColorToken, TerminalFontVariant, TerminalGlyphVariant,
-        TerminalPaintColor, TerminalScenePaintCell, TerminalScenePaintChunk,
-        TerminalSceneRejectReason, TerminalSceneRowSpan, TerminalSceneSource,
-        TimelineOutputStorage, TimelineSelection, TimelineTranscript, TimelineViewportPipeline,
-        TimelineVirtualBlock, TimelineVirtualItem, TimelineVirtualModel, TranscriptBlock,
-        TranscriptLine, TranscriptLineKind, WARP_RUNNING_BLOCK_MIN_HEIGHT,
+        ComposerVerticalRoute, GitReviewLayout, GitReviewRenderRow, PromptHistoryNavigation,
+        PromptHistoryStep, SessionBootstrapPhase, SnapshotSemanticRefresh, SyntaxTone,
+        TERMINAL_GLYPH_ATLAS_VARIANT_LIMIT, TIMELINE_OUTPUT_CHUNK_LINES, TerminalColorToken,
+        TerminalFontVariant, TerminalGlyphVariant, TerminalPaintColor, TerminalScenePaintCell,
+        TerminalScenePaintChunk, TerminalSceneRejectReason, TerminalSceneRowSpan,
+        TerminalSceneSource, TimelineOutputStorage, TimelineSelection, TimelineTranscript,
+        TimelineViewportPipeline, TimelineVirtualBlock, TimelineVirtualItem, TimelineVirtualModel,
+        TranscriptBlock, TranscriptLine, TranscriptLineKind, WARP_RUNNING_BLOCK_MIN_HEIGHT,
         WARP_RUNNING_FOOTER_RESERVE, bootstrap_phase_for_snapshot, brief_status,
         build_workspace_search_preview, byte_offset_for_terminal_column,
         byte_range_to_input_positions, command_display_name, composer_auto_grow_max_rows,
@@ -22024,10 +22201,10 @@ mod tests {
         git_review_render_rows, history_display_command, history_draft_command,
         inline_capture_visible_for, inline_suggestion_is_safe, internal_command_query,
         is_backspace_key, is_down_key, is_enter_key, is_escape_key, is_internal_command_draft,
-        is_overlay_enter_artifact, is_right_key, is_tab_key, is_up_key, known_internal_command,
-        merge_timeline_output, move_picker_selection_by_wheel, normalize_foreground_paste,
-        output_line_offset_to_item_index, parse_remote_shell_history, prompt_history_matches,
-        remove_inserted_newline_before_cursor, running_command_status,
+        is_left_key, is_overlay_enter_artifact, is_right_key, is_tab_key, is_up_key,
+        known_internal_command, merge_timeline_output, move_picker_selection_by_wheel,
+        normalize_foreground_paste, output_line_offset_to_item_index, parse_remote_shell_history,
+        prompt_history_matches, remove_inserted_newline_before_cursor, running_command_status,
         selected_timeline_block_ids_for, shell_diagnostics_enabled, skill_gui_arguments,
         snapshot_has_meaningful_activity, snapshot_repaint_required, snapshot_semantic_refreshes,
         stabilized_bootstrap_phase, styled_line_display_width, styled_line_fits_terminal_row,
@@ -23453,6 +23630,7 @@ mod tests {
         assert!(super::is_up_key("up"));
         assert!(super::is_up_key("arrow_up"));
         assert!(super::is_down_key("arrow-down"));
+        assert!(super::is_left_key("ArrowLeft"));
         assert!(super::is_right_key("ArrowRight"));
     }
 
@@ -23491,31 +23669,72 @@ mod tests {
     }
 
     #[test]
-    fn composer_vertical_navigation_switches_to_history_only_at_boundaries() {
+    fn composer_vertical_navigation_uses_visual_boundary_only_to_enter_history() {
         assert_eq!(
-            composer_vertical_route("up", 0, 2, 1),
+            composer_vertical_route("up", 0, 3, false),
             ComposerVerticalRoute::OlderHistory
         );
         assert_eq!(
-            composer_vertical_route("down", 2, 2, 1),
+            composer_vertical_route("up", 1, 3, false),
+            ComposerVerticalRoute::Editor
+        );
+        assert_eq!(
+            composer_vertical_route("down", 2, 3, false),
+            ComposerVerticalRoute::Editor
+        );
+        assert_eq!(
+            composer_vertical_route("up", 4, 6, true),
+            ComposerVerticalRoute::OlderHistory
+        );
+        assert_eq!(
+            composer_vertical_route("down", 1, 6, true),
             ComposerVerticalRoute::NewerHistory
         );
+    }
+
+    #[test]
+    fn history_navigation_browses_multiline_candidates_and_restores_draft_cursor() {
+        let mut navigation = PromptHistoryNavigation::Browsing {
+            values: vec![
+                "uv run summary\n  --mode default".to_owned(),
+                "uv sync".to_owned(),
+            ],
+            index: 0,
+            draft: "uv Валом".to_owned(),
+            draft_cursor_byte: "uv В".len(),
+        };
+
         assert_eq!(
-            composer_vertical_route("up", 1, 2, 1),
-            ComposerVerticalRoute::Editor
+            navigation.step(true),
+            PromptHistoryStep::Preview("uv sync".to_owned())
         );
         assert_eq!(
-            composer_vertical_route("down", 1, 2, 1),
-            ComposerVerticalRoute::Editor
+            navigation.step(false),
+            PromptHistoryStep::Preview("uv run summary\n  --mode default".to_owned())
         );
         assert_eq!(
-            composer_vertical_route("up", 0, 0, 2),
-            ComposerVerticalRoute::Editor
+            navigation.step(false),
+            PromptHistoryStep::RestoreDraft {
+                value: "uv Валом".to_owned(),
+                cursor_byte: "uv В".len(),
+            }
         );
-        assert_eq!(
-            composer_vertical_route("down", 0, 0, 4),
-            ComposerVerticalRoute::Editor
-        );
+        assert!(!navigation.is_browsing());
+    }
+
+    #[test]
+    fn history_navigation_escape_restores_original_utf8_cursor() {
+        let draft = "echo 🦀 Валом".to_owned();
+        let cursor_byte = "echo 🦀 В".len();
+        let mut navigation = PromptHistoryNavigation::Browsing {
+            values: vec!["echo previous".to_owned()],
+            index: 0,
+            draft: draft.clone(),
+            draft_cursor_byte: cursor_byte,
+        };
+
+        assert_eq!(navigation.cancel_and_restore(), Some((draft, cursor_byte)));
+        assert!(!navigation.is_browsing());
     }
 
     #[test]
@@ -23527,6 +23746,8 @@ mod tests {
         assert!(is_up_key("ArrowUp"));
         assert!(is_down_key("down"));
         assert!(is_down_key("ArrowDown"));
+        assert!(is_left_key("left"));
+        assert!(is_left_key("ArrowLeft"));
         assert!(is_right_key("right"));
         assert!(is_right_key("ArrowRight"));
         assert!(is_escape_key("escape"));

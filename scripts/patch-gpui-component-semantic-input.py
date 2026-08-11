@@ -106,14 +106,57 @@ def patch_state(path: Path) -> bool:
         cx.notify();
     }
 
-    /// Number of visible rows currently requested by the native input mode.
+    /// Number of visible rows derived from the current wrapper and native input mode.
+    ///
+    /// AutoGrow must shrink as eagerly as it grows. Reading the current wrapped-row count here
+    /// prevents host layout from being pinned by a stale cached `rows` value after clearing text.
     pub fn nexus_visual_rows(&self) -> usize {
+        if self.mode.is_auto_grow() {
+            return self
+                .text_wrapper
+                .len()
+                .max(1)
+                .clamp(self.mode.min_rows(), self.mode.max_rows());
+        }
         self.mode.rows()
     }
 
     /// Total wrapped visual rows before the AutoGrow maximum is applied.
     pub fn nexus_wrapped_visual_rows(&self) -> usize {
         self.text_wrapper.len().max(1)
+    }
+
+    /// Whether the native editor currently owns a non-empty selection.
+    ///
+    /// History must not steal Up from selection/caret navigation at the first visual row.
+    pub fn nexus_has_selection(&self) -> bool {
+        self.selected_range.start != self.selected_range.end
+    }
+
+    /// Exact soft-wrapped visual row containing the caret.
+    ///
+    /// Shell-history routing needs the visual boundary, not the hard-newline line number.
+    pub fn nexus_cursor_visual_row(&self) -> usize {
+        let wrapped_rows = self.text_wrapper.len().max(1);
+        if self.text_wrapper.len() == 0 {
+            return 0;
+        }
+        self.text_wrapper
+            .offset_to_display_point(self.cursor().min(self.text.len()))
+            .row
+            .min(wrapped_rows.saturating_sub(1))
+    }
+
+    /// Reconcile AutoGrow rows from the current TextWrapper without replacing editor state.
+    ///
+    /// This is intentionally idempotent and notifies only when the native visible row count
+    /// changes, so shrink-to-one does not add a repaint loop on ordinary edits.
+    pub fn nexus_reconcile_auto_grow_rows(&mut self, cx: &mut Context<Self>) {
+        let before = self.mode.rows();
+        self.mode.update_auto_grow(&self.text_wrapper);
+        if self.mode.rows() != before {
+            cx.notify();
+        }
     }
 
     /// Update only AutoGrow's maximum visible rows without replacing editor state.

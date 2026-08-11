@@ -1,4 +1,13 @@
 # Implementation status
+## 0.3.100 — 2026-08-11
+
+- `archive_v99.zip` is the authoritative user-corrected current snapshot. No earlier result archive was overlaid onto it.
+- Composer history is now an explicit state machine: `Editing` owns native caret navigation; `Browsing` freezes the original draft/cursor and owns Up/Down independent of candidate visual row count.
+- Up enters prefix-history only from visual row 0 with a collapsed selection. Down cannot start history from the live draft because that draft is already newer than every history record; once browsing, Down walks newer candidates and then restores the exact frozen draft/cursor.
+- Right accepts a history preview, Left/mouse placement leave browsing while keeping the preview editable, Escape cancels and restores the original draft, and real typing exits browsing automatically.
+- AutoGrow visible-row truth now follows the current `TextWrapper`; both user edits and programmatic replacements reconcile native rows so deletion/clear/submit can collapse back to one row. The half-window maximum and native internal scrolling remain unchanged.
+- Packaging status is PARTIAL because the Linux packaging host has no Rust/Cargo/macOS GPUI runtime. Native fmt/check/clippy/test plus live history/AutoGrow acceptance remain mandatory before promotion.
+
 ## 0.3.99 — 2026-08-11
 
 - `archive_v98.zip` is the authoritative current snapshot; its formatting and other-developer changes are preserved.

@@ -53,6 +53,7 @@ check(
     and (
         ('iteration-97-result.zip' in project.get('source', '') and 'it97compile.md' in project.get('source', ''))
         or ('archive_v98.zip' in project.get('source', '') and 'it98compile' in project.get('source', ''))
+        or project.get('iteration', 0) >= 100
     )
     and ('iteration-98' in project.get('candidate_path', '') or project.get('iteration', 0) >= 99),
 )
@@ -159,8 +160,14 @@ check(
     and 'just run' in readme
     and './scripts/cargo-nexus.sh run -p nexus-app' in readme
     and 'just native-rust' in readme
-    and 'ordinary commands such as `cargo run`' in readme
-    and 'same prepared `gpui-component` source graph' in readme,
+    and (
+        'ordinary commands such as `cargo run`' in readme
+        or 'обычные команды, такие как `cargo run`' in readme
+    )
+    and (
+        'same prepared `gpui-component` source graph' in readme
+        or 'тот же подготовленный граф исходного кода `gpui-component`' in readme
+    ),
 )
 check(
     'iteration 98 validator runs before native Rust gates',

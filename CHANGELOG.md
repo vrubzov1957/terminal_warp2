@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.100 - 2026-08-11
+
+- Restored shell-style prefix history navigation on top of the native soft-wrapped AutoGrow composer with an explicit `Editing`/`Browsing` state machine.
+- While browsing, Up/Down always step history even for multiline candidates; Left or mouse placement converts the preview into editable text, Right accepts it, Escape or Down past newest restores the frozen draft and exact UTF-8 cursor.
+- Normal editing keeps vertical caret movement inside soft-wrapped text and enters older history only from the first visual row with no active selection.
+- Fixed asymmetric AutoGrow shrink: host geometry now derives visible rows from the current wrapped buffer and an idempotent reconciliation seam collapses cleared/programmatically replaced drafts back to one row while preserving the 50% cap/internal scroll.
+- Added iteration-100 source contracts and target-Mac acceptance coverage for multiline history, shrink-to-one, cursor restoration and selection ownership.
+
 ## 0.3.99
 
 - Repaired the `archive_v98` Cargo graph regression that produced nine `E0599` missing-method errors for Nexus `gpui-component::InputState` semantic/AutoGrow extensions.
