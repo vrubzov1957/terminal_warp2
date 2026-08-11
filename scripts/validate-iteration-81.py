@@ -45,12 +45,21 @@ check(
     and "cactus_tip.is_none()" in pane,
 )
 check(
-    "fitted composer blocks CodeEditor wheel scrolling during GPUI capture phase",
-    "window.on_mouse_event(" in pane
-    and "phase == DispatchPhase::Capture" in pane
-    and "editor_line_count <= COMPOSER_MAX_ROWS" in pane
-    and "bounds.contains(&event.position)" in pane
-    and "cx.stop_propagation();" in pane,
+    "composer wheel routing remains bounded or is superseded by native AutoGrow scrolling",
+    (
+        "window.on_mouse_event(" in pane
+        and "phase == DispatchPhase::Capture" in pane
+        and "editor_line_count <= COMPOSER_MAX_ROWS" in pane
+        and "bounds.contains(&event.position)" in pane
+        and "cx.stop_propagation();" in pane
+    )
+    or (
+        project.get("iteration", 0) >= 97
+        and ".auto_grow(" in pane and "composer_auto_grow_max_rows(" in pane
+        and "nexus_visual_rows" in pane
+        and "composer capped at 50% of window" in pane
+        and "editor_line_count <= COMPOSER_MAX_ROWS" not in pane
+    ),
 )
 check(
     "prompt icon and editor share explicit height/font/line-height alignment",

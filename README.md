@@ -57,8 +57,67 @@ Primary target:
 - Xcode command-line tools;
 - Python 3 with Pillow only when regenerating icons.
 
-## Run
+## Bootstrap
 
 ```bash
 ./scripts/bootstrap-macos.sh
-cargo run -p nexus-app
+```
+
+Bootstrap installs/pins the Rust toolchain, fetches locked dependencies, and prepares Nexus' exact repo-local `gpui-component 0.5.1` source patch. The application depends on that presentation-only patch for semantic input ranges and multiline composer metrics. Checked-in Cargo configuration points both ordinary Cargo commands and the Nexus wrapper at the same prepared copy and a target-local lockfile.
+
+## Run
+
+Preferred:
+
+```bash
+just run
+```
+
+Equivalent without `just`:
+
+```bash
+./scripts/cargo-nexus.sh run -p nexus-app
+```
+
+After bootstrap/preparation, ordinary commands such as `cargo run`, `cargo check`, `cargo clippy`, `cargo test`, and `cargo build` resolve the same prepared `gpui-component` source graph. `scripts/cargo-nexus.sh` remains the preferred entry point because it materializes or refreshes that prepared source before invoking Cargo.
+
+For semantic diagnostics:
+
+```bash
+just run-semantic-trace
+just run-semantic-paint-trace   # deep per-frame renderer evidence; not for latency measurements
+```
+
+## Native Rust gates
+
+Run the complete Rust gate set with one command:
+
+```bash
+just native-rust
+```
+
+Equivalent without `just`:
+
+```bash
+./scripts/native-rust-gates.sh
+```
+
+It runs `cargo fmt --all -- --check`, then check, Clippy (`-D warnings`), and tests through `scripts/cargo-nexus.sh`, so every dependency-resolving gate sees the same patched source graph as runtime.
+
+The broader repository QA suite is:
+
+```bash
+just qa
+```
+
+## Release build
+
+```bash
+just release
+```
+
+Equivalent:
+
+```bash
+./scripts/cargo-nexus.sh build -p nexus-app --release
+```

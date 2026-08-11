@@ -1,3 +1,28 @@
+# Changelog
+
+## 0.3.98 - 2026-08-11
+
+- Repaired the target-Mac Rust 1.97.1 compile blockers from iteration 97: imported `PixelsExt` for viewport pixel conversion and restored explicit semantic/AutoGrow imports inside the pane test module.
+- Cleared all reported Clippy `-D warnings` source findings without lint suppression: unused imports, similar local names, unnested or-patterns, and unreadable long hex literals.
+- Unified ordinary Cargo and Nexus wrapper dependency resolution through checked-in Cargo config, so `cargo check/clippy/test/run/build` use the same prepared exact `gpui-component 0.5.1` source graph after bootstrap instead of silently falling back to the registry crate.
+- Hardened first-run patch preparation and target-local lock reuse, added `just native-rust` / `scripts/native-rust-gates.sh`, and repaired the previously truncated/stale README run instructions.
+
+## 0.3.97 - 2026-08-11
+
+- Native composer AutoGrow now follows soft-wrapped and explicit lines, pushes the terminal timeline upward, caps the full composer at half the window, and delegates overflow wheel/cursor scrolling to the existing `InputState`.
+- Prompt-history Up/Down no longer steals navigation from visually multiline soft-wrapped drafts.
+- Repeated semantic validation of an unchanged existing path is short-term cached; per-frame paint logging is isolated on explicit TRACE and prepared gpui-component patches invalidate when the Nexus patcher changes.
+- Added end-to-end UTF-8 regressions for Cyrillic/emoji through command preparation, PTY submission, terminal block projection and SQLite history.
+
+## 0.3.96 — 2026-08-11
+
+- Fixed semantic command flicker by separating cursor-oriented completion path discovery from strict semantic path extraction; ordinary command/argument tokens no longer trigger async filesystem validation on every keypress.
+- Prevented path `NotFound` results from overriding command exact/prefix semantics unless the command token itself is path-shaped, while preserving direct executable-path truth and positive existing-path pale-green highlighting.
+- Made command prefixes green only while the token is still live: `freeb` may match `freebuff`, but `freeb ` is a committed missing command; exact `freebuff` remains green with or without following whitespace.
+- Cleared previous-generation path decorations before synchronous semantic tracing/merge and removed the redundant unconditional pane repaint after generation-matched path results.
+- Moved per-frame gpui-component semantic paint diagnostics from DEBUG to TRACE; normal semantic DEBUG is now change-driven so tracing does not itself create high-rate input-path I/O.
+- Added regression/source contracts for the target-Mac iteration-95 failures and documented the exact target acceptance matrix.
+
 ## 0.3.95 — 2026-08-11
 
 - Replaced the semantic composer’s dynamic Tree-sitter literal/query bridge with direct UTF-8 byte-range `HighlightStyle` spans in the same native `InputState` text layout; duplicate literals retain independent positions/roles and semantic foreground no longer depends on reparsing literals.

@@ -494,13 +494,20 @@ def iteration_20_contracts() -> None:
         "composer_focused: bool",
         "pub fn clear_focused_block",
         "if self.composer_focused",
-        "const COMPOSER_MAX_ROWS: usize = 3;",
-        ".rows(COMPOSER_MAX_ROWS)",
         "history_display_command",
         ".trim_matches('\\n')",
     ):
         if marker not in pane:
             fail(f"iteration-20 contract: pane ergonomics lost marker {marker!r}")
+
+    old_fixed_rows = "const COMPOSER_MAX_ROWS: usize = 3;" in pane and ".rows(COMPOSER_MAX_ROWS)" in pane
+    native_auto_grow = (
+        ".auto_grow(" in pane and "composer_auto_grow_max_rows(" in pane
+        and ".soft_wrap(true)" in pane
+        and "nexus_visual_rows" in pane
+    )
+    if not (old_fixed_rows or native_auto_grow):
+        fail("iteration-20 contract: composer lost bounded multiline row ownership")
 
     if "echo alpha beta gamma" in pane:
         fail("iteration-20 contract: multiline history must not be flattened into one line")

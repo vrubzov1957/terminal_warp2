@@ -1133,6 +1133,17 @@ mod tests {
     }
 
     #[test]
+    fn submitted_block_preserves_utf8_command_exactly() {
+        let mut engine = engine();
+        let raw = "uv run summaries /Users/user/Desktop/Валом/subtitles/ --label=тест-😀";
+        engine.submit_command(&command(raw));
+        let snapshot = engine.snapshot();
+        let block = snapshot.blocks.last().expect("submitted block");
+        assert_eq!(block.command, raw);
+        assert_eq!(block.command.as_bytes(), raw.as_bytes());
+    }
+
+    #[test]
     fn semantic_markers_create_and_finish_block() {
         let mut engine = engine();
         advance_trusted_marker(&mut engine, "A");

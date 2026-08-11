@@ -55,6 +55,7 @@ theme = read('crates/nexus-ui/src/theme.rs')
 patcher = read('scripts/patch-gpui-component-semantic-input.py')
 prepare = read('scripts/prepare-gpui-component-semantic-patch.sh')
 wrapper = read('scripts/cargo-nexus.sh')
+cargo_config = read('.cargo/config.toml')
 run_dev = read('scripts/run-dev.sh')
 app = read('crates/nexus-app/src/main.rs')
 check_sh = read('scripts/check.sh')
@@ -64,11 +65,16 @@ span_merge = function_body(pane, 'semantic_input_spans')
 style_map = function_body(pane, 'semantic_input_highlights')
 patch_setter = function_body(patcher, 'set_custom_highlights')
 
+iteration = project.get('iteration')
 check(
-    'iteration metadata advances to 95 from authoritative iteration 94',
-    project.get('iteration') == 95
-    and 'nexus-terminal-iteration-94-result.zip' in project.get('source', '')
-    and 'iteration-95' in project.get('candidate_path', ''),
+    'iteration metadata preserves iteration-95-or-newer lineage',
+    isinstance(iteration, int)
+    and iteration >= 95
+    and (
+        (iteration == 95 and 'nexus-terminal-iteration-94-result.zip' in project.get('source', ''))
+        or iteration > 95
+    )
+    and f'iteration-{iteration}' in project.get('candidate_path', ''),
 )
 check(
     'pinned dependency remains exact gpui-component 0.5.1',
@@ -106,18 +112,17 @@ check(
     and '"$ROOT/scripts/patch-gpui-component-semantic-input.py" "$DEST" >&2' in prepare,
 )
 check(
-    'cargo wrapper supplies patch through generated Cargo config without mutating source lockfile',
+    'cargo wrapper and checked-in config supply one repo-local patch graph without mutating source lockfile',
     'prepare-gpui-component-semantic-patch.sh' in wrapper
-    and '[patch.crates-io]' in wrapper
-    and 'gpui-component = { path =' in wrapper
-    and '[resolver]' in wrapper
-    and 'lockfile-path = ' in wrapper
-    and 'cp "$ROOT/Cargo.lock" "$PATCH_LOCKFILE"' in wrapper
-    and '--config "$CONFIG_FILE"' in wrapper,
+    and '[patch.crates-io]' in cargo_config
+    and 'gpui-component = { path = "../target/nexus-third-party/gpui-component-0.5.1" }' in cargo_config
+    and '[resolver]' in cargo_config
+    and 'lockfile-path = "../target/nexus-third-party/Cargo.lock"' in cargo_config
+    and 'cp "$ROOT/Cargo.lock" "$PATCH_LOCKFILE"' in prepare,
 )
 check(
-    'composer uses neutral base editor and direct semantic ranges',
-    '.code_editor("text")' in pane
+    'composer uses one native editor and direct semantic ranges',
+    ('.code_editor("text")' in pane or (project.get('iteration', 0) >= 97 and '.auto_grow(' in pane and 'composer_auto_grow_max_rows(' in pane))
     and 'semantic_input_spans(' in refresh
     and 'semantic_input_highlights(' in refresh
     and 'input.set_custom_highlights(highlights, cx)' in refresh,
@@ -141,10 +146,10 @@ check(
 )
 check(
     'Nexus semantic palette maps all requested product roles directly',
-    'SEMANTIC_COMMAND_VALID_HEX: u32 = 0x5ee561' in theme
-    and 'SEMANTIC_COMMAND_INVALID_HEX: u32 = 0xf05f68' in theme
-    and 'SEMANTIC_SUBCOMMAND_HEX: u32 = 0x17e1dc' in theme
-    and 'SEMANTIC_EXISTING_PATH_HEX: u32 = 0x7bad9b' in theme
+    'SEMANTIC_COMMAND_VALID_HEX: u32 = 0x005e_e561' in theme
+    and 'SEMANTIC_COMMAND_INVALID_HEX: u32 = 0x00f0_5f68' in theme
+    and 'SEMANTIC_SUBCOMMAND_HEX: u32 = 0x0017_e1dc' in theme
+    and 'SEMANTIC_EXISTING_PATH_HEX: u32 = 0x007b_ad9b' in theme
     and 'CommandExact | InputSemanticKind::CommandPrefix' in style_map
     and 'InputSemanticKind::PlainText => return None' in style_map,
 )

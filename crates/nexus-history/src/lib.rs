@@ -2119,6 +2119,28 @@ mod tests {
     }
 
     #[test]
+    fn sqlite_history_round_trip_preserves_utf8_command_exactly() {
+        let directory = tempdir().expect("tempdir");
+        let path = directory.path().join("history.sqlite3");
+        prepare_database(&path).expect("prepare");
+        let mut connection = open_writer(&path).expect("writer");
+        let cache = Arc::new(RwLock::new(HotCache::new(1_000, 1_000_000)));
+        let command = "uv run summaries /Users/user/Desktop/Валом/subtitles/ --label=тест-😀";
+        record_entry(
+            Some(&mut connection),
+            &HistoryConfig::default(),
+            &draft(command),
+            &cache,
+        )
+        .expect("record");
+
+        let entries = search_sqlite(&connection, &HistorySearchRequest::default()).expect("search");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].command, command);
+        assert_eq!(entries[0].command.as_bytes(), command.as_bytes());
+    }
+
+    #[test]
     fn schema_v4_backfills_known_legacy_ssh_rows_as_remote() {
         let directory = tempdir().expect("tempdir");
         let path = directory.path().join("history.sqlite3");

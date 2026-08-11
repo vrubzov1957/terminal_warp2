@@ -6,13 +6,14 @@ use crate::{
 };
 use alacritty_terminal::term::TermMode;
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, DispatchPhase, Edges, Entity, EntityInputHandler,
-    ExternalPaths, FocusHandle, FontId, FontWeight, GlyphId, HighlightStyle, Hsla, IntoElement,
-    KeyDownEvent, Keystroke, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle, ScrollWheelEvent,
-    SharedString, Subscription, Task, TextRun, Timer, UniformListScrollHandle, Window, bounds,
-    canvas, deferred, div, fill, font, list, point, prelude::*, px, size, uniform_list,
+    AnyElement, App, ClipboardItem, Context, Edges, Entity, EntityInputHandler, ExternalPaths,
+    FocusHandle, FontId, FontWeight, GlyphId, HighlightStyle, Hsla, IntoElement, KeyDownEvent,
+    Keystroke, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, Render, ScrollHandle, ScrollWheelEvent, SharedString,
+    Subscription, Task, TextRun, Timer, UniformListScrollHandle, Window, bounds, canvas, deferred,
+    div, fill, font, list, point, prelude::*, px, size, uniform_list,
 };
+use gpui_component::PixelsExt;
 use gpui_component::input::{
     Copy as InputCopy, IndentInline, Input, InputEvent, InputState, MoveDown, MoveRight,
     MoveToNextWord, MoveUp, Position, SelectAll as InputSelectAll,
@@ -55,10 +56,11 @@ use nexus_history::{
 };
 use nexus_intelligence::{
     CancellationToken, FileCandidate, FileScanBatch, FileScanOptions, FileScanRequest, GitContext,
-    GitRequest, OutputTargetCandidate, OutputTargetKind, PathDecoration, PathValidationRequest,
-    PathValidationState, QuoteContext, ShellCatalog as IntelligenceShellCatalog, ShellHistoryEntry,
-    ShellHistoryRequest, ShellHistorySource, SyntaxKind, TargetLocation, analyze_shell,
-    exact_uri_target, extract_output_targets, open_local_target as open_target_local,
+    GitRequest, OutputTargetCandidate, OutputTargetKind, PathDecoration, PathToken,
+    PathValidationRequest, PathValidationState, QuoteContext,
+    ShellCatalog as IntelligenceShellCatalog, ShellHistoryEntry, ShellHistoryRequest,
+    ShellHistorySource, SyntaxKind, TargetLocation, analyze_shell, exact_uri_target,
+    extract_output_targets, open_local_target as open_target_local,
     open_local_target_with_system_checked, quoter_for, reveal_local_target, token_at_cursor,
 };
 use nexus_local_intent::{
@@ -2885,6 +2887,26 @@ impl WorkspaceBootstrapRuntime {
     }
 }
 
+#[derive(Clone, Debug)]
+struct PathValidationCache {
+    tokens: Vec<PathToken>,
+    decorations: Vec<PathDecoration>,
+    validated_at: Instant,
+}
+
+impl PathValidationCache {
+    fn reusable_for(&self, tokens: &[PathToken]) -> bool {
+        self.tokens == tokens
+            && self.validated_at.elapsed() <= PATH_VALIDATION_CACHE_TTL
+            && self.decorations.iter().all(|decoration| {
+                !matches!(
+                    decoration.state,
+                    PathValidationState::TimedOut | PathValidationState::Unknown
+                )
+            })
+    }
+}
+
 pub struct PaneView {
     config: AppConfig,
     services: Arc<AppServices>,
@@ -2918,6 +2940,7 @@ pub struct PaneView {
     block_filter_regex: HashSet<BlockId>,
     active_search_block: Option<BlockId>,
     path_decorations: Vec<PathDecoration>,
+    path_validation_cache: Option<PathValidationCache>,
     semantic_snapshot: SemanticDecorationSnapshot,
     command_decorations: Vec<CommandDecoration>,
     force_classic: bool,
@@ -3230,12 +3253,18 @@ impl PaneView {
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("/"));
         let composer = cx.new(|cx| {
-            // The first frame uses the lightweight textarea mode. Tree-sitter editor
-            // initialization is deferred until the PTY runtime is attached, so opening
-            // a tab never waits for syntax-highlighter setup before showing a prompt.
+            // Keep one native InputState for the lifetime of the pane. AutoGrow measures
+            // gpui-component's wrapped visual rows, while Nexus derives AutoGrow's max_rows
+            // from half the viewport; cursor/selection/IME/undo/scroll stay editor-owned.
             InputState::new(window, cx)
-                .multi_line(true)
-                .rows(COMPOSER_MAX_ROWS)
+                .auto_grow(
+                    1,
+                    composer_auto_grow_max_rows(
+                        config.terminal.font_size,
+                        config.terminal.line_height,
+                        window.viewport_size().height.as_f32(),
+                    ),
+                )
                 .soft_wrap(true)
         });
         let foreground_input_focus = cx.focus_handle();
@@ -3302,6 +3331,7 @@ impl PaneView {
             block_filter_regex: HashSet::new(),
             active_search_block: None,
             path_decorations: Vec::new(),
+            path_validation_cache: None,
             semantic_snapshot: SemanticDecorationSnapshot {
                 generation: 0,
                 text: Arc::from(""),
@@ -3406,7 +3436,8 @@ impl PaneView {
             // Wait through one complete frame before reading it so an idle shell receives the
             // same stable geometry as a busy shell without falling back to whole-window width.
             cx.on_next_frame(window, |_this, window, cx| {
-                cx.on_next_frame(window, |this, window, _cx| {
+                cx.on_next_frame(window, |this, window, cx| {
+                    this.sync_composer_auto_grow_limit(window, cx);
                     this.sync_pty_dimensions(window);
                 });
             });
@@ -3713,40 +3744,14 @@ impl PaneView {
             return;
         }
 
-        let (value, cursor) = {
-            let input = self.composer.read(cx);
-            (input.value().to_string(), input.cursor_position())
-        };
-        let enhanced = {
-            let window = &mut *window;
-            cx.new(move |cx| {
-                // The composer uses gpui-component's existing multiline text layout, but semantic
-                // foreground is supplied as explicit UTF-8 byte ranges. `text` intentionally keeps
-                // ordinary arguments/options neutral; shell semantics come from Nexus' cached
-                // resolver rather than a dynamic Tree-sitter query. InputState remains the sole
-                // owner of text, cursor, selection, IME, undo and soft-wrap.
-                InputState::new(window, cx)
-                    .code_editor("text")
-                    .line_number(false)
-                    .searchable(false)
-                    .rows(COMPOSER_MAX_ROWS)
-                    .soft_wrap(true)
-            })
-        };
-        Self::subscribe_composer(&enhanced, window, cx);
-        self.composer.clone_from(&enhanced);
+        // Semantic foreground now paints through the maintained custom-range seam in the same
+        // InputState renderer, so switching the live editor into CodeEditor mode is unnecessary.
+        // Keep AutoGrow as the sole editor for the entire pane lifetime: it derives rows from the
+        // native TextWrapper (including soft wraps), preserves IME/selection/undo state, and avoids
+        // CodeEditor's deliberate bottom scroll margin.
         self.composer_enhanced = true;
-        enhanced.update(cx, |input, cx| {
-            input.set_value(value.clone(), window, cx);
-            input.set_cursor_position(cursor, window, cx);
-        });
-        self.last_editor_text = value;
         self.update_editor_snapshot(window, cx);
         self.route_focus(self.effective_mode(), window, cx);
-        tracing::debug!(
-            elapsed_ms = self.session_bootstrap_started_at.elapsed().as_millis(),
-            "enhanced terminal composer after first paint"
-        );
     }
 
     fn sync_pty_dimensions(&mut self, window: &mut Window) {
@@ -4807,11 +4812,15 @@ impl PaneView {
         let running_presentation_changed = self.config.terminal.running_command_presentation
             != config.terminal.running_command_presentation;
         self.config = config;
+        // Font size/line-height changes alter how many native visual rows fit below the
+        // half-window product cap even when the platform window itself was not resized.
+        self.sync_composer_auto_grow_limit(window, cx);
         if ergonomics_was_enabled && !self.config.ergonomics.enabled {
             self.close_overlay(false, window, cx);
             self.controller.cancel_all();
             self.controller.suggestion = None;
             self.path_decorations.clear();
+            self.path_validation_cache = None;
         }
         if running_presentation_changed && self.foreground_input_active() {
             self.prepare_running_command_surface(window, cx);
@@ -4865,14 +4874,14 @@ impl PaneView {
             cx.notify();
             return;
         };
-        let mut quoted = Vec::new();
+        let mut quoted_paths = Vec::new();
         for path in paths.paths() {
             let context = QuoteContext {
                 append_separator: path.is_dir(),
                 ..QuoteContext::default()
             };
             match quoter.quote_path(path.as_os_str(), context) {
-                Ok(value) => quoted.push(value),
+                Ok(value) => quoted_paths.push(value),
                 Err(error) => {
                     self.status_message = Some(format!("Cannot insert dropped path: {error}"));
                     cx.notify();
@@ -4880,7 +4889,7 @@ impl PaneView {
                 }
             }
         }
-        let insertion = quoted.join(" ");
+        let insertion = quoted_paths.join(" ");
         self.composer.update(cx, |input, cx| {
             let value = input.value().to_string();
             let cursor = input_cursor_byte(input);
@@ -5170,6 +5179,7 @@ impl PaneView {
                     state.update(cx, |input, cx| set_input_value(input, "", window, cx));
                     self.controller.transition(ErgonomicsMode::Submitting);
                     self.path_decorations.clear();
+                    self.path_validation_cache = None;
                     self.command_decorations.clear();
                     self.controller.hide_suggestion();
                     self.update_editor_snapshot(window, cx);
@@ -6013,6 +6023,7 @@ impl PaneView {
         self.validate_current_contextual_suggestion();
         if editor_is_empty {
             self.path_decorations.clear();
+            self.path_validation_cache = None;
             self.command_decorations.clear();
             self.semantic_snapshot = SemanticDecorationSnapshot {
                 generation: self.controller.editor_generation,
@@ -6024,6 +6035,7 @@ impl PaneView {
         }
         if !uses_shell_diagnostics {
             self.path_decorations.clear();
+            self.path_validation_cache = None;
             self.command_decorations.clear();
             self.semantic_snapshot = SemanticDecorationSnapshot {
                 generation: self.controller.editor_generation,
@@ -6049,30 +6061,55 @@ impl PaneView {
             &self.controller.editor_snapshot,
             &self.command_decorations,
         );
-        self.trace_semantic_classification("sync-command");
+        // Path truth is generation-safe, but an unchanged lexical path may reuse a very recent
+        // validation result. request_path_validation owns clearing/remapping so an unrelated edit
+        // after an already validated path does not force a second filesystem round-trip/frame.
         self.request_path_validation(window, cx);
     }
 
     fn request_path_validation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.config.ergonomics.path_highlighting.enabled {
             self.path_decorations.clear();
+            self.path_validation_cache = None;
             self.trace_semantic_classification("path-disabled");
             self.refresh_editor_semantics(window, cx);
             return;
         }
+
         let tokens = nexus_ergonomics::likely_path_decorations(&self.controller.editor_snapshot);
-        self.path_decorations.clear();
-        // Command/subcommand semantics are synchronous and must repaint on the
-        // current keystroke even when a path token needs asynchronous validation.
-        // Existing-path color returns only after a generation-matched positive
-        // validation, so a changed/incomplete path is neutral while pending.
-        self.refresh_editor_semantics(window, cx);
         if tokens.is_empty() {
+            self.path_decorations.clear();
+            self.path_validation_cache = None;
+            self.trace_semantic_classification("sync-command");
+            self.refresh_editor_semantics(window, cx);
             return;
         }
+
+        // The exact same path token is common while the user keeps typing arguments after it.
+        // Reuse only fresh deterministic results; PathToken equality includes byte range, raw text,
+        // expansion and cwd-derived path, so stale offsets/cwd cannot cross generations.
+        if let Some(cache) = self
+            .path_validation_cache
+            .as_ref()
+            .filter(|cache| cache.reusable_for(&tokens))
+        {
+            self.path_decorations.clone_from(&cache.decorations);
+            self.trace_semantic_classification("path-cache");
+            self.refresh_editor_semantics(window, cx);
+            return;
+        }
+
+        // Command/subcommand semantics are synchronous and must repaint on the current keystroke
+        // even when a changed path token needs asynchronous validation. The previous generation's
+        // path ranges are cleared before that first publication, so stale byte offsets cannot leak.
+        self.path_decorations.clear();
+        self.trace_semantic_classification("sync-command");
+        self.refresh_editor_semantics(window, cx);
+
         let cancellation = CancellationToken::new();
         self.controller
             .register_cancellation("path", cancellation.clone());
+        let cache_tokens = tokens.clone();
         let request = PathValidationRequest {
             session_id: self.session_id,
             generation: self.controller.editor_generation,
@@ -6097,9 +6134,15 @@ impl PaneView {
                         && generation == this.controller.editor_generation
                     {
                         this.path_decorations = batch.decorations;
+                        this.path_validation_cache = Some(PathValidationCache {
+                            tokens: cache_tokens,
+                            decorations: this.path_decorations.clone(),
+                            validated_at: Instant::now(),
+                        });
                         this.trace_semantic_classification("path-result");
+                        // set_custom_highlights is idempotent and notifies only when presentation
+                        // actually changed. Missing ordinary paths therefore cost no extra frame.
                         this.refresh_editor_semantics(window, cx);
-                        cx.notify();
                     }
                 });
             }
@@ -7186,7 +7229,7 @@ impl PaneView {
             .flex()
             .items_center()
             .justify_center()
-            .bg(gpui::rgba(0x00000099))
+            .bg(gpui::rgba(0x0000_0099))
             .child(
                 div()
                     .w(px(460.0))
@@ -9075,6 +9118,7 @@ impl PaneView {
         self.last_editor_text.clear();
         self.reset_prompt_history_navigation();
         self.path_decorations.clear();
+        self.path_validation_cache = None;
         self.refresh_editor_semantics(window, cx);
         self.controller.hide_suggestion();
         self.update_editor_snapshot(window, cx);
@@ -9092,8 +9136,14 @@ impl PaneView {
             self.picker_previous(&PickerPrevious, window, cx);
             return;
         }
-        let line = self.composer.read(cx).cursor_position().line as usize;
-        if line == 0 {
+        let (line, visual_rows) = {
+            let input = self.composer.read(cx);
+            (
+                input.cursor_position().line as usize,
+                input.nexus_wrapped_visual_rows().max(1),
+            )
+        };
+        if visual_rows == 1 && line == 0 {
             self.navigate_prompt_history(true, window, cx);
         } else {
             window.dispatch_action(Box::new(MoveUp), cx);
@@ -9105,15 +9155,16 @@ impl PaneView {
             self.picker_next(&PickerNext, window, cx);
             return;
         }
-        let (line, last_line, may_browse_history) = {
+        let (line, last_line, visual_rows, may_browse_history) = {
             let input = self.composer.read(cx);
             (
                 input.cursor_position().line as usize,
                 input.value().bytes().filter(|byte| *byte == b'\n').count(),
+                input.nexus_wrapped_visual_rows().max(1),
                 self.prompt_history_index.is_some(),
             )
         };
-        if may_browse_history && line >= last_line {
+        if visual_rows == 1 && may_browse_history && line >= last_line {
             self.navigate_prompt_history(false, window, cx);
         } else {
             window.dispatch_action(Box::new(MoveDown), cx);
@@ -12607,18 +12658,31 @@ impl PaneView {
         })
     }
 
-    fn composer_visual_rows(&self) -> usize {
-        explicit_editor_rows(
-            self.controller.editor_snapshot.text.as_ref(),
-            COMPOSER_MAX_ROWS,
-        )
+    fn composer_visual_rows(&self, cx: &Context<Self>) -> usize {
+        self.composer.read(cx).nexus_visual_rows().max(1)
     }
 
-    fn composer_overlay_bottom(&self) -> f32 {
-        composer_metrics(
+    fn composer_wrapped_visual_rows(&self, cx: &Context<Self>) -> usize {
+        self.composer.read(cx).nexus_wrapped_visual_rows().max(1)
+    }
+
+    fn sync_composer_auto_grow_limit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let max_rows = composer_auto_grow_max_rows(
             self.config.terminal.font_size,
             self.config.terminal.line_height,
-            self.composer_visual_rows(),
+            window.viewport_size().height.as_f32(),
+        );
+        self.composer.update(cx, |input, cx| {
+            input.nexus_set_auto_grow_max_rows(max_rows, cx);
+        });
+    }
+
+    fn composer_overlay_bottom(&self, window: &Window, cx: &Context<Self>) -> f32 {
+        composer_visible_metrics(
+            self.config.terminal.font_size,
+            self.config.terminal.line_height,
+            self.composer_visual_rows(cx),
+            window.viewport_size().height.as_f32(),
         )
         .total_height
     }
@@ -12655,8 +12719,14 @@ impl PaneView {
             self.picker_previous(&PickerPrevious, window, cx);
             return;
         }
-        let line = self.composer.read(cx).cursor_position().line as usize;
-        if line == 0 {
+        let (line, visual_rows) = {
+            let input = self.composer.read(cx);
+            (
+                input.cursor_position().line as usize,
+                input.nexus_wrapped_visual_rows().max(1),
+            )
+        };
+        if visual_rows == 1 && line == 0 {
             cx.stop_propagation();
             self.navigate_prompt_history(true, window, cx);
         }
@@ -12676,15 +12746,16 @@ impl PaneView {
             self.picker_next(&PickerNext, window, cx);
             return;
         }
-        let (line, last_line, may_browse_history) = {
+        let (line, last_line, visual_rows, may_browse_history) = {
             let input = self.composer.read(cx);
             (
                 input.cursor_position().line as usize,
                 input.value().bytes().filter(|byte| *byte == b'\n').count(),
+                input.nexus_wrapped_visual_rows().max(1),
                 self.prompt_history_index.is_some(),
             )
         };
-        if may_browse_history && line >= last_line {
+        if visual_rows == 1 && may_browse_history && line >= last_line {
             cx.stop_propagation();
             self.navigate_prompt_history(false, window, cx);
         }
@@ -12968,17 +13039,15 @@ impl PaneView {
         }
 
         if is_enter_key(key) && modifiers.shift {
-            // CodeEditor secondary-enter dispatch is not consistent across all macOS
-            // keyboard paths. Capture the physical gesture and insert exactly one LF;
-            // ordinary Enter remains the only submit gesture.
+            // Capture the physical Shift+Enter gesture and insert exactly one LF; ordinary
+            // Enter remains the only submit gesture while InputState owns multiline editing.
             cx.stop_propagation();
             self.insert_composer_newline(window, cx);
             return;
         }
         if is_enter_key(key) && plain {
-            // InputState::CodeEditor is intentionally multi-line. The terminal composer owns
-            // plain Enter as submit; Shift+Enter is handled explicitly above, while modified
-            // Enter gestures such as Cmd+Enter/Ctrl+Enter are left to the input widget.
+            // The terminal composer owns plain Enter as submit; Shift+Enter is handled
+            // explicitly above; Cmd+Enter/Ctrl+Enter are left to the input widget.
             cx.stop_propagation();
             self.submit_prompt(&SubmitPrompt, window, cx);
             return;
@@ -13006,20 +13075,23 @@ impl PaneView {
             }
         }
         if plain && (is_up_key(key) || is_down_key(key)) {
-            let (line, last_line, may_browse_history) = {
+            let (line, last_line, visual_rows, may_browse_history) = {
                 let input = self.composer.read(cx);
                 let line = input.cursor_position().line as usize;
                 let last_line = input.value().bytes().filter(|byte| *byte == b'\n').count();
+                let visual_rows = input.nexus_wrapped_visual_rows().max(1);
                 let may_browse_history = is_up_key(key)
                     || self.prompt_history_index.is_some()
                     || input.value().is_empty();
-                (line, last_line, may_browse_history)
+                (line, last_line, visual_rows, may_browse_history)
             };
-            if !may_browse_history {
+            // Soft-wrapped text is a real multiline editor even without hard newlines. Let
+            // InputState own vertical movement/scroll until the buffer visually fits one row.
+            if visual_rows > 1 || !may_browse_history {
                 return;
             }
             let direction = if is_up_key(key) { "up" } else { "down" };
-            match composer_vertical_route(direction, line, last_line) {
+            match composer_vertical_route(direction, line, last_line, visual_rows) {
                 ComposerVerticalRoute::OlderHistory => {
                     cx.stop_propagation();
                     self.previous_command(&PreviousCommand, window, cx);
@@ -13057,19 +13129,28 @@ impl PaneView {
             String::new()
         };
         let editor_line_count = editor_text.bytes().filter(|byte| *byte == b'\n').count() + 1;
-        let visual_rows = explicit_editor_rows(&editor_text, COMPOSER_MAX_ROWS);
-        let metrics = composer_metrics(
+        let visual_rows = if interactive {
+            self.composer_visual_rows(cx)
+        } else {
+            1
+        };
+        let wrapped_visual_rows = if interactive {
+            self.composer_wrapped_visual_rows(cx)
+        } else {
+            1
+        };
+        let metrics = composer_visible_metrics(
             self.config.terminal.font_size,
             self.config.terminal.line_height,
             visual_rows,
+            window.viewport_size().height.as_f32(),
         );
-        // Tree-sitter owns token colors. Keeping a neutral base foreground prevents
-        // command/path validity from flattening every uncaptured token to one green tone.
+        let composer_scrolls = wrapped_visual_rows > visual_rows;
+        // Semantic custom ranges own classified token colors. Keep a neutral base foreground
+        // so ordinary/unclassified text stays at the terminal foreground.
         let input_color = Palette::terminal_foreground();
         let input_line_height =
             px(self.config.terminal.font_size * self.config.terminal.line_height);
-        let editor_content_height =
-            self.config.terminal.font_size * self.config.terminal.line_height * visual_rows as f32;
         let inline_ghost = if interactive {
             self.resolved_suggestion()
                 .map(|suggestion| suggestion.suffix.to_string())
@@ -13175,9 +13256,9 @@ impl PaneView {
             "The terminal session is unavailable".to_owned()
         } else if !interactive {
             "Input is owned by the running command; Ctrl+C requests interruption".to_owned()
-        } else if editor_line_count > COMPOSER_MAX_ROWS {
+        } else if composer_scrolls {
             format!(
-                "{editor_line_count} lines · showing {COMPOSER_MAX_ROWS} · scroll inside editor · Enter runs"
+                "{wrapped_visual_rows} visual rows · composer capped at 50% of window · scroll inside editor · Enter runs"
             )
         } else if editor_line_count > 1 {
             format!("{editor_line_count} lines · Enter runs · Shift+Enter newline")
@@ -13210,6 +13291,9 @@ impl PaneView {
             .flex_shrink_0()
             .w_full()
             .min_h(px(composer_height))
+            .max_h(px(composer_height_limit(
+                window.viewport_size().height.as_f32(),
+            )))
             .h_auto()
             .border_t_1()
             .border_color(Palette::border())
@@ -13375,32 +13459,6 @@ impl PaneView {
                     .flex()
                     .relative()
                     .h(px(metrics.editor_height))
-                    .child(
-                        // gpui-component's CodeEditor deliberately adds a bottom scroll margin,
-                        // which makes even an empty/one-line editor internally scrollable. A
-                        // bubble-phase parent handler cannot reliably undo that because Input can
-                        // consume the wheel first. Register a bounds-scoped capture listener before
-                        // the Input paints instead: fitted composers stay pinned, while drafts that
-                        // exceed the visible row budget keep native editor scrolling.
-                        canvas(
-                            |_, _, _| (),
-                            move |bounds, _, window, _cx| {
-                                if editor_line_count <= COMPOSER_MAX_ROWS {
-                                    window.on_mouse_event(
-                                        move |event: &ScrollWheelEvent, phase, _, cx| {
-                                            if phase == DispatchPhase::Capture
-                                                && bounds.contains(&event.position)
-                                            {
-                                                cx.stop_propagation();
-                                            }
-                                        },
-                                    );
-                                }
-                            },
-                        )
-                        .absolute()
-                        .inset_0(),
-                    )
                     .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, cx| {
                         if event.button == MouseButton::Left {
                             let changed = !this.composer_focused
@@ -13517,7 +13575,7 @@ impl PaneView {
                                     .appearance(false)
                                     .px_0()
                                     .py_0()
-                                    .h(px(editor_content_height))
+                                    .h_full()
                                     .flex_1()
                                     .w_full()
                                     .min_w_0()
@@ -13714,7 +13772,7 @@ impl PaneView {
 
     fn render_mini_app_panel(
         &self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let Some(state) = self.mini_app_panel.clone() else {
@@ -14472,7 +14530,7 @@ impl PaneView {
             .absolute()
             .left(px(16.0))
             .right(px(16.0))
-            .bottom(px(self.composer_overlay_bottom()))
+            .bottom(px(self.composer_overlay_bottom(window, cx)))
             .max_h(px(430.0))
             .overflow_hidden()
             .rounded_lg()
@@ -14500,7 +14558,7 @@ impl PaneView {
             )
     }
 
-    fn render_overlay(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_overlay(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(overlay) = self.overlay.as_ref() else {
             return div().id("empty-overlay");
         };
@@ -14593,7 +14651,7 @@ impl PaneView {
             .absolute()
             .left(px(12.0))
             .right(px(12.0))
-            .bottom(px(self.composer_overlay_bottom()))
+            .bottom(px(self.composer_overlay_bottom(window, cx)))
             .max_h(px(360.0))
             .key_context("NexusOverlay")
             .on_action(cx.listener(Self::open_history))
@@ -20562,6 +20620,26 @@ fn block_exit_failed(status: BlockStatus, exit_code: Option<i32>) -> bool {
     matches!(status, BlockStatus::Completed) && exit_code.is_some_and(|code| code != 0)
 }
 
+fn command_token_uses_path_resolution(text: &str, range: ByteRange) -> bool {
+    let Some(raw) = text.get(range.start..range.end) else {
+        return false;
+    };
+    let raw = if raw.len() >= 2 {
+        let bytes = raw.as_bytes();
+        if matches!(
+            (bytes[0], bytes[raw.len() - 1]),
+            (b'\'', b'\'') | (b'"', b'"')
+        ) {
+            &raw[1..raw.len() - 1]
+        } else {
+            raw
+        }
+    } else {
+        raw
+    };
+    raw.contains('/') || raw.starts_with('~')
+}
+
 fn semantic_input_spans(
     text: &str,
     generation: u64,
@@ -20575,10 +20653,11 @@ fn semantic_input_spans(
 
     let mut spans = snapshot.spans.clone();
     for decoration in path_decorations {
-        let command_position = command_decorations
-            .iter()
-            .any(|command| command.range == decoration.range);
-        let kind = if command_position {
+        let command_path_position = command_decorations.iter().any(|command| {
+            command.range == decoration.range
+                && command_token_uses_path_resolution(text, command.range)
+        });
+        let kind = if command_path_position {
             match decoration.state {
                 PathValidationState::ExistingExecutable => Some(InputSemanticKind::CommandExact),
                 PathValidationState::ExistingFile
@@ -20706,7 +20785,7 @@ fn composer_input_color(text: &str) -> gpui::Rgba {
     match analysis.spans.first().map(|span| span.kind) {
         Some(SyntaxKind::Comment) => Palette::faint(),
         Some(SyntaxKind::ParseError) => Palette::danger(),
-        Some(SyntaxKind::Command) | Some(SyntaxKind::AliasOrFunction) => Palette::foreground(),
+        Some(SyntaxKind::Command | SyntaxKind::AliasOrFunction) => Palette::foreground(),
         _ => Palette::foreground(),
     }
 }
@@ -21404,11 +21483,11 @@ fn transcript_line_selection_range(
     (local_start < local_end).then(|| local_start..local_end)
 }
 
-const COMPOSER_MAX_ROWS: usize = 3;
 const COMPOSER_CHROME_HEIGHT: f32 = 56.0;
 const COMPOSER_MIN_EDITOR_HEIGHT: f32 = 36.0;
 const COMPOSER_EDITOR_VERTICAL_PADDING: f32 = 16.0;
 const COMPOSER_PROMPT_COLUMN_WIDTH: f32 = 16.0;
+const PATH_VALIDATION_CACHE_TTL: Duration = Duration::from_secs(2);
 // Legacy cards still use an 80 px minimum plus mt_3. The virtual Warp-like path has no
 // mt_3, so it reserves 32 px below the active command to keep the submitted baseline
 // aligned with the one-row composer baseline instead of jumping downward after Enter.
@@ -21566,7 +21645,15 @@ fn is_backspace_key(key: &str) -> bool {
     )
 }
 
-fn composer_vertical_route(key: &str, line: usize, last_line: usize) -> ComposerVerticalRoute {
+fn composer_vertical_route(
+    key: &str,
+    line: usize,
+    last_line: usize,
+    visual_rows: usize,
+) -> ComposerVerticalRoute {
+    if visual_rows > 1 {
+        return ComposerVerticalRoute::Editor;
+    }
     match key {
         "up" if line == 0 => ComposerVerticalRoute::OlderHistory,
         "down" if line >= last_line => ComposerVerticalRoute::NewerHistory,
@@ -21602,10 +21689,18 @@ struct ComposerMetrics {
     total_height: f32,
 }
 
+fn composer_auto_grow_max_rows(font_size: f32, line_height: f32, viewport_height: f32) -> usize {
+    let row_height = (font_size * line_height).max(1.0);
+    let usable_editor_height = (composer_height_limit(viewport_height)
+        - COMPOSER_CHROME_HEIGHT
+        - COMPOSER_EDITOR_VERTICAL_PADDING)
+        .max(row_height);
+    (usable_editor_height / row_height).floor().max(1.0) as usize
+}
+
 fn composer_metrics(font_size: f32, line_height: f32, rows: usize) -> ComposerMetrics {
-    let rows = rows.clamp(1, COMPOSER_MAX_ROWS);
     let row_height = font_size * line_height;
-    let editor_height = (row_height * rows as f32 + COMPOSER_EDITOR_VERTICAL_PADDING)
+    let editor_height = (row_height * rows.max(1) as f32 + COMPOSER_EDITOR_VERTICAL_PADDING)
         .max(COMPOSER_MIN_EDITOR_HEIGHT);
     ComposerMetrics {
         editor_height,
@@ -21613,12 +21708,25 @@ fn composer_metrics(font_size: f32, line_height: f32, rows: usize) -> ComposerMe
     }
 }
 
-fn explicit_editor_rows(text: &str, max_rows: usize) -> usize {
-    text.bytes()
-        .filter(|byte| *byte == b'\n')
-        .count()
-        .saturating_add(1)
-        .clamp(1, max_rows.max(1))
+fn composer_height_limit(viewport_height: f32) -> f32 {
+    // Product invariant: the complete composer never consumes more than half the pane/window.
+    // The application minimum window height keeps the normal editor above its one-row minimum.
+    viewport_height.max(0.0) * 0.5
+}
+
+fn composer_visible_metrics(
+    font_size: f32,
+    line_height: f32,
+    rows: usize,
+    viewport_height: f32,
+) -> ComposerMetrics {
+    let intrinsic = composer_metrics(font_size, line_height, rows);
+    let max_total_height = composer_height_limit(viewport_height);
+    let total_height = intrinsic.total_height.min(max_total_height);
+    ComposerMetrics {
+        editor_height: (total_height - COMPOSER_CHROME_HEIGHT).max(0.0),
+        total_height,
+    }
 }
 
 fn render_output_line(
@@ -21897,28 +22005,29 @@ fn on_off(value: bool) -> &'static str {
 mod tests {
     use super::{
         BLOCK_FILTER_CONTROL_HEIGHT, BLOCK_FILTER_POPOVER_WIDTH, BLOCK_FILTER_TEXT_SIZE,
-        BlockFilterMatcher, BlockSyntaxMode, COMPOSER_CHROME_HEIGHT, COMPOSER_MAX_ROWS,
-        COMPOSER_MIN_EDITOR_HEIGHT, ComposerVerticalRoute, GitReviewLayout, GitReviewRenderRow,
-        SessionBootstrapPhase, SnapshotSemanticRefresh, SyntaxTone,
-        TERMINAL_GLYPH_ATLAS_VARIANT_LIMIT, TIMELINE_OUTPUT_CHUNK_LINES, TerminalColorToken,
-        TerminalFontVariant, TerminalGlyphVariant, TerminalPaintColor, TerminalScenePaintCell,
-        TerminalScenePaintChunk, TerminalSceneRejectReason, TerminalSceneRowSpan,
-        TerminalSceneSource, TimelineOutputStorage, TimelineSelection, TimelineTranscript,
-        TimelineViewportPipeline, TimelineVirtualBlock, TimelineVirtualItem, TimelineVirtualModel,
-        TranscriptBlock, TranscriptLine, TranscriptLineKind, WARP_RUNNING_BLOCK_MIN_HEIGHT,
+        BlockFilterMatcher, BlockSyntaxMode, COMPOSER_CHROME_HEIGHT, COMPOSER_MIN_EDITOR_HEIGHT,
+        ComposerVerticalRoute, GitReviewLayout, GitReviewRenderRow, SessionBootstrapPhase,
+        SnapshotSemanticRefresh, SyntaxTone, TERMINAL_GLYPH_ATLAS_VARIANT_LIMIT,
+        TIMELINE_OUTPUT_CHUNK_LINES, TerminalColorToken, TerminalFontVariant, TerminalGlyphVariant,
+        TerminalPaintColor, TerminalScenePaintCell, TerminalScenePaintChunk,
+        TerminalSceneRejectReason, TerminalSceneRowSpan, TerminalSceneSource,
+        TimelineOutputStorage, TimelineSelection, TimelineTranscript, TimelineViewportPipeline,
+        TimelineVirtualBlock, TimelineVirtualItem, TimelineVirtualModel, TranscriptBlock,
+        TranscriptLine, TranscriptLineKind, WARP_RUNNING_BLOCK_MIN_HEIGHT,
         WARP_RUNNING_FOOTER_RESERVE, bootstrap_phase_for_snapshot, brief_status,
         build_workspace_search_preview, byte_offset_for_terminal_column,
-        byte_range_to_input_positions, command_display_name, composer_metrics,
-        composer_validation_color, composer_vertical_route, directory_change_command,
-        ellipsize_middle_text, exact_timeline_tail_offset, explicit_editor_rows,
-        floor_char_boundary, foreground_keystroke_bytes, foreground_paste_bytes,
-        git_context_summary, git_review_render_rows, history_display_command,
-        history_draft_command, inline_capture_visible_for, inline_suggestion_is_safe,
-        internal_command_query, is_backspace_key, is_down_key, is_enter_key, is_escape_key,
-        is_internal_command_draft, is_overlay_enter_artifact, is_right_key, is_tab_key, is_up_key,
-        known_internal_command, merge_timeline_output, move_picker_selection_by_wheel,
-        normalize_foreground_paste, output_line_offset_to_item_index, parse_remote_shell_history,
-        prompt_history_matches, remove_inserted_newline_before_cursor, running_command_status,
+        byte_range_to_input_positions, command_display_name, composer_auto_grow_max_rows,
+        composer_height_limit, composer_metrics, composer_validation_color,
+        composer_vertical_route, composer_visible_metrics, directory_change_command,
+        ellipsize_middle_text, exact_timeline_tail_offset, floor_char_boundary,
+        foreground_keystroke_bytes, foreground_paste_bytes, git_context_summary,
+        git_review_render_rows, history_display_command, history_draft_command,
+        inline_capture_visible_for, inline_suggestion_is_safe, internal_command_query,
+        is_backspace_key, is_down_key, is_enter_key, is_escape_key, is_internal_command_draft,
+        is_overlay_enter_artifact, is_right_key, is_tab_key, is_up_key, known_internal_command,
+        merge_timeline_output, move_picker_selection_by_wheel, normalize_foreground_paste,
+        output_line_offset_to_item_index, parse_remote_shell_history, prompt_history_matches,
+        remove_inserted_newline_before_cursor, running_command_status,
         selected_timeline_block_ids_for, shell_diagnostics_enabled, skill_gui_arguments,
         snapshot_has_meaningful_activity, snapshot_repaint_required, snapshot_semantic_refreshes,
         stabilized_bootstrap_phase, styled_line_display_width, styled_line_fits_terminal_row,
@@ -21929,14 +22038,17 @@ mod tests {
         workspace_search_path_key,
     };
     use crate::semantic_output::ipv4_segments;
-    use gpui::{Keystroke, SharedString, bounds, point, px, size};
+    use gpui::{Keystroke, bounds, point, px, size};
     use gpui_component::input::Position;
     use nexus_domain::{
         BlockId, BlockRecord, BlockStatus, ByteRange, CommandSource, InteractionMode, PaneId,
         PaneKind, ProjectionSnapshot, RemoteInteractionMode, SessionId, SessionStatus, StyledLine,
         StyledRun, TerminalModes, TextStyle,
     };
-    use nexus_ergonomics::{CommandDecoration, CommandValidityState, CompletionSource, Suggestion};
+    use nexus_ergonomics::{
+        CommandDecoration, CommandValidityState, CompletionSource, InputSemanticKind,
+        InputSemanticSpan, SemanticDecorationSnapshot, Suggestion,
+    };
     use nexus_git_review::{DiffHunk, DiffLine, DiffLineKind, GitFileDiff, GitFileStatus};
     use nexus_intelligence::{GitContext, GitOperation, PathDecoration, PathValidationState};
     use nexus_picker::{OverlayKind, PickerItem, PickerState};
@@ -23128,6 +23240,40 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_command_prefix_cannot_be_overridden_by_path_not_found() {
+        let text = "freeb";
+        let range = ByteRange::new(0, text.len());
+        let snapshot = SemanticDecorationSnapshot {
+            generation: 11,
+            text: Arc::from(text),
+            spans: vec![InputSemanticSpan {
+                range,
+                kind: InputSemanticKind::CommandPrefix,
+            }],
+        };
+        let commands = [CommandDecoration {
+            range,
+            state: CommandValidityState::KnownPrefix,
+            detail: None,
+        }];
+        // Defensive regression: even if a future path producer accidentally emits a plain
+        // command token, path truth is not authoritative unless the command itself is path-like.
+        let paths = [PathDecoration {
+            range,
+            state: PathValidationState::NotFound,
+            resolved: None,
+        }];
+        let spans = super::semantic_input_spans(text, 11, &snapshot, &commands, &paths);
+        assert_eq!(
+            spans,
+            vec![InputSemanticSpan {
+                range,
+                kind: InputSemanticKind::CommandPrefix,
+            }]
+        );
+    }
+
+    #[test]
     fn direct_command_path_uses_path_truth_for_command_color() {
         let text = "./tool";
         let range = ByteRange::new(0, text.len());
@@ -23311,48 +23457,63 @@ mod tests {
     }
 
     #[test]
-    fn composer_reserves_rows_only_for_explicit_newlines() {
-        assert_eq!(explicit_editor_rows("echo ok", COMPOSER_MAX_ROWS), 1);
-        assert_eq!(
-            explicit_editor_rows("one\ntwo\nthree", COMPOSER_MAX_ROWS),
-            3
-        );
-        assert_eq!(
-            explicit_editor_rows(&"x".repeat(1_000), COMPOSER_MAX_ROWS),
-            1
-        );
-        assert_eq!(
-            explicit_editor_rows("1\n2\n3\n4\n5\n6\n7", COMPOSER_MAX_ROWS),
-            COMPOSER_MAX_ROWS
-        );
+    fn composer_auto_grow_limit_tracks_half_window_height() {
+        let rows = composer_auto_grow_max_rows(14.0, 1.2, 600.0);
+        assert!(rows > 3);
+        let metrics = composer_metrics(14.0, 1.2, rows);
+        assert!(metrics.total_height <= composer_height_limit(600.0));
+
+        let shorter = composer_auto_grow_max_rows(14.0, 1.2, 420.0);
+        assert!(shorter < rows);
+        assert!(shorter >= 1);
     }
 
     #[test]
-    fn composer_metrics_grow_and_stop_at_the_row_cap() {
+    fn composer_metrics_follow_native_visual_rows_without_a_fixed_three_row_cap() {
         let single = composer_metrics(14.0, 1.2, 1);
-        let capped = composer_metrics(14.0, 1.2, COMPOSER_MAX_ROWS);
-        let overflow = composer_metrics(14.0, 1.2, 100);
-        assert!(capped.editor_height > single.editor_height);
-        assert_eq!(overflow, capped);
+        let six = composer_metrics(14.0, 1.2, 6);
+        let many = composer_metrics(14.0, 1.2, 100);
+        assert!(six.editor_height > single.editor_height);
+        assert!(many.editor_height > six.editor_height);
         assert!(single.total_height > single.editor_height);
+    }
+
+    #[test]
+    fn composer_visible_metrics_cap_the_entire_composer_at_half_the_window() {
+        let visible = composer_visible_metrics(14.0, 1.2, 100, 600.0);
+        assert_eq!(composer_height_limit(600.0), 300.0);
+        assert_eq!(visible.total_height, 300.0);
+        assert_eq!(visible.editor_height, 300.0 - COMPOSER_CHROME_HEIGHT);
+
+        let one_row = composer_visible_metrics(14.0, 1.2, 1, 600.0);
+        assert!(one_row.editor_height >= COMPOSER_MIN_EDITOR_HEIGHT);
+        assert!(one_row.total_height < visible.total_height);
     }
 
     #[test]
     fn composer_vertical_navigation_switches_to_history_only_at_boundaries() {
         assert_eq!(
-            composer_vertical_route("up", 0, 2),
+            composer_vertical_route("up", 0, 2, 1),
             ComposerVerticalRoute::OlderHistory
         );
         assert_eq!(
-            composer_vertical_route("down", 2, 2),
+            composer_vertical_route("down", 2, 2, 1),
             ComposerVerticalRoute::NewerHistory
         );
         assert_eq!(
-            composer_vertical_route("up", 1, 2),
+            composer_vertical_route("up", 1, 2, 1),
             ComposerVerticalRoute::Editor
         );
         assert_eq!(
-            composer_vertical_route("down", 1, 2),
+            composer_vertical_route("down", 1, 2, 1),
+            ComposerVerticalRoute::Editor
+        );
+        assert_eq!(
+            composer_vertical_route("up", 0, 0, 2),
+            ComposerVerticalRoute::Editor
+        );
+        assert_eq!(
+            composer_vertical_route("down", 0, 0, 4),
             ComposerVerticalRoute::Editor
         );
     }
@@ -23693,7 +23854,7 @@ mod tests {
                 StyledRun {
                     text: "12:34:56".to_owned(),
                     style: TextStyle {
-                        foreground: Some(nexus_domain::RgbColor::from_hex(0x5ee561)),
+                        foreground: Some(nexus_domain::RgbColor::from_hex(0x005e_e561)),
                         faint: true,
                         ..TextStyle::default()
                     },
@@ -23702,7 +23863,7 @@ mod tests {
                 StyledRun {
                     text: " DEBUG".to_owned(),
                     style: TextStyle {
-                        foreground: Some(nexus_domain::RgbColor::from_hex(0x00d7d7)),
+                        foreground: Some(nexus_domain::RgbColor::from_hex(0x0000_d7d7)),
                         bold: true,
                         ..TextStyle::default()
                     },
@@ -23757,7 +23918,7 @@ mod tests {
                 ..TextStyle::default()
             },
             TextStyle {
-                background: Some(nexus_domain::RgbColor::from_hex(0x112233)),
+                background: Some(nexus_domain::RgbColor::from_hex(0x0011_2233)),
                 ..TextStyle::default()
             },
         ] {

@@ -104,7 +104,7 @@ fn configure_theme(config: &AppConfig, cx: &mut App) {
     // Nexus terminal colors so Bash/Zsh Tree-sitter spans stay visible without
     // changing command parsing or execution semantics.
     theme.highlight_theme = nexus_shell_highlight_theme();
-    theme.muted_foreground = gpui::rgb(0x9aa9b6).into();
+    theme.muted_foreground = gpui::rgb(0x009a_a9b6).into();
 }
 
 fn nexus_shell_highlight_theme() -> Arc<HighlightTheme> {
@@ -186,6 +186,10 @@ fn init_tracing() {
         .compact();
     if matches!(std::env::var("NEXUS_AI_TRACE").as_deref(), Ok("1"))
         || matches!(std::env::var("NEXUS_SEMANTIC_TRACE").as_deref(), Ok("1"))
+        || matches!(
+            std::env::var("NEXUS_SEMANTIC_PAINT_TRACE").as_deref(),
+            Ok("1")
+        )
     {
         // File/line + tracing targets + generation/turn IDs identify AI/Cactus and semantic
         // input pipelines. Thread-name formatting pads to the longest worker name (for example a

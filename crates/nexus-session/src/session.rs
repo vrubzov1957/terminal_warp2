@@ -1083,6 +1083,22 @@ mod tests {
     }
 
     #[test]
+    fn submission_transport_preserves_utf8_bytes() {
+        let command = "uv run summaries /Users/user/Desktop/Валом/subtitles/ --label=тест-😀";
+        let mut expected = command.as_bytes().to_vec();
+        expected.push(b'\r');
+        assert_eq!(encode_command(command, false, false), expected);
+
+        let mut bracketed = b"\x1b[200~".to_vec();
+        bracketed.extend_from_slice(format!("{command}\necho готово").as_bytes());
+        bracketed.extend_from_slice(b"\x1b[201~\r");
+        assert_eq!(
+            encode_command(&format!("{command}\necho готово"), true, false),
+            bracketed
+        );
+    }
+
+    #[test]
     fn normalizes_crlf_before_submission() {
         assert_eq!(
             prepare_command("echo one\r\necho two\r", CommandSource::Paste,)

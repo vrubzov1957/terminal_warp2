@@ -93,8 +93,56 @@ def patch_state(path: Path) -> bool:
             text_len,
             "gpui input accepted custom semantic highlight ranges"
         );
+        for (range, style) in &normalized {
+            tracing::debug!(
+                target: "nexus::composer_semantics",
+                range_start = range.start,
+                range_end = range.end,
+                color = ?style.color,
+                "gpui input accepted semantic highlight range"
+            );
+        }
         self.custom_highlights = normalized;
         cx.notify();
+    }
+
+    /// Number of visible rows currently requested by the native input mode.
+    pub fn nexus_visual_rows(&self) -> usize {
+        self.mode.rows()
+    }
+
+    /// Total wrapped visual rows before the AutoGrow maximum is applied.
+    pub fn nexus_wrapped_visual_rows(&self) -> usize {
+        self.text_wrapper.len().max(1)
+    }
+
+    /// Update only AutoGrow's maximum visible rows without replacing editor state.
+    ///
+    /// The host uses this when the window height changes. Keeping the cap inside InputMode makes
+    /// gpui-component's own scroll_size/cursor-scroll logic authoritative once content overflows.
+    pub fn nexus_set_auto_grow_max_rows(
+        &mut self,
+        max_rows: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        if let InputMode::AutoGrow {
+            rows,
+            min_rows,
+            max_rows: current_max_rows,
+        } = &mut self.mode
+        {
+            let next_max_rows = max_rows.max(*min_rows).max(1);
+            if *current_max_rows != next_max_rows {
+                *current_max_rows = next_max_rows;
+                *rows = (*rows).clamp(*min_rows, next_max_rows);
+                changed = true;
+            }
+        }
+        if changed {
+            self.mode.update_auto_grow(&self.text_wrapper);
+            cx.notify();
+        }
     }
 
 """
@@ -202,16 +250,18 @@ def patch_element(path: Path) -> bool:
                 (start < end).then_some((start..end, style.clone()))
             })
             .collect::<Vec<_>>();
-        tracing::debug!(
-            target: "nexus::composer_semantics",
+        // Per-frame renderer logging is TRACE-only. DEBUG remains change-driven in InputState's
+        // setter so semantic diagnostics cannot themselves create typing latency.
+        tracing::trace!(
+            target: "nexus::composer_semantic_paint",
             visible_start = visible_byte_range.start,
             visible_end = visible_byte_range.end,
             custom_range_count = custom_styles.len(),
             "gpui input semantic paint pass"
         );
         for (range, style) in &custom_styles {
-            tracing::debug!(
-                target: "nexus::composer_semantics",
+            tracing::trace!(
+                target: "nexus::composer_semantic_paint",
                 range_start = range.start,
                 range_end = range.end,
                 color = ?style.color,

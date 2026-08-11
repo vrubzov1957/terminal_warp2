@@ -36,6 +36,11 @@ clippy:
 qa:
     ./scripts/check.sh
 
+# Canonical target-machine Rust gate set. Dependency-resolving commands must use the Nexus
+# wrapper so they compile against the same exact patched gpui-component graph as runtime.
+native-rust:
+    ./scripts/native-rust-gates.sh
+
 # Safe default clean: removes only artifacts produced by Nexus workspace packages.
 # Third-party dependency artifacts remain cached, so the next build is not a full rebuild.
 clean: clean-recent
@@ -92,9 +97,14 @@ run:
 run-ai-trace:
     NEXUS_AI_TRACE=1 NEXUS_SEMANTIC_TRACE=1 ./scripts/run-dev.sh
 
-# Composer semantic trace: input snapshot -> command/path classification -> byte ranges -> GPUI paint.
+# Composer semantic DEBUG: change-driven input snapshot -> classification -> byte ranges.
+# Per-frame GPUI paint evidence is intentionally excluded so diagnostics do not skew typing latency.
 run-semantic-trace:
     NEXUS_SEMANTIC_TRACE=1 ./scripts/run-dev.sh
+
+# Deep renderer proof only. This enables per-frame paint TRACE and should not be used for latency measurements.
+run-semantic-paint-trace:
+    NEXUS_SEMANTIC_TRACE=1 NEXUS_SEMANTIC_PAINT_TRACE=1 ./scripts/run-dev.sh
 
 dev:
     ./scripts/dev-macos.sh

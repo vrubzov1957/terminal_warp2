@@ -1,3 +1,34 @@
+# Implementation status
+## 0.3.98 — 2026-08-11
+
+- Target-Mac iteration-97 compile evidence identified five `Pixels::as_f32()` failures plus a stale `DispatchPhase` import; `PixelsExt` is now explicitly imported and the unused import removed.
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings` additionally exposed real Clippy findings plus test-only missing names. The source now fixes all findings present in the supplied log without broad lint suppression.
+- Raw Cargo previously selected the crates.io `gpui-component 0.5.1` while `just run-*` selected Nexus' patched target-local copy, producing misleading missing-method errors. Checked-in Cargo config now makes both entry paths resolve one prepared patch graph and target-local lockfile after bootstrap.
+- Iteration-97 semantic highlighting, AutoGrow, half-window cap, path-cache optimization, and UTF-8 integrity paths remain unchanged functionally.
+- Packaging status remains PARTIAL because this host has no Rust/Cargo/zsh/macOS runtime; target Mac must rerun the native gate set on the post-fix archive.
+
+## 0.3.97 — 2026-08-11
+
+- Replaced the fixed three-row composer layout with one lifetime-long native `InputState` AutoGrow editor. Soft-wrap and hard-line visual rows grow the composer and push the timeline upward; the complete composer is capped at 50% of the viewport and overflow remains internally scrollable by the native input.
+- Added dynamic AutoGrow `max_rows` synchronization on window resize and terminal font/line-height changes so the half-window limit participates in the input widget's own layout/scroll calculations rather than relying on parent clipping.
+- Kept Up/Down inside the editor whenever the draft spans multiple wrapped visual rows; session-local prompt history only intercepts vertical movement for a truly single-visual-row draft.
+- Added a short exact semantic-path validation cache so continuing to type after an already-validated path does not repeat filesystem work and a second semantic publication on every unrelated keypress.
+- Isolated per-frame semantic paint evidence on a dedicated explicit TRACE target and made the local patched-dependency stamp depend on the Nexus patcher itself, preventing stale DEBUG-instrumented prepared copies.
+- Audited the command path as Rust `String` → raw UTF-8 PTY bytes / SQLite text and added byte-exact Cyrillic+emoji regressions across command preparation, submission transport, block projection and SQLite history. The supplied iteration-96 trace contains correct `Валом`; the older corruption cause remains unproven.
+- Native Rust/macOS gates remain required before promotion because the packaging host has no Rust toolchain, `zsh`, `just`, or macOS GPUI runtime.
+
+# Iteration 96 status — semantic input stability / performance repair (2026-08-11)
+
+**Packaging status: PARTIAL until native target-Mac gates and live GPUI acceptance.**
+
+Iteration 95 established direct byte-range foreground rendering. Target-Mac traces then showed that the remaining flicker was upstream of paint: cursor-oriented path discovery classified every active plain token as a path candidate, and async `NotFound` path truth overwrote correct `KnownPrefix` / `KnownExecutable` command truth. Iteration 96 separates semantic path extraction from completion extraction, enforces path-shaped-only command override, commits incomplete prefixes to `Missing` after whitespace, clears stale path ranges before sync merge, removes redundant async repaint notification, and moves per-frame renderer diagnostics to TRACE.
+
+Expected acceptance: live command prefixes/exact commands remain stable green without red/green oscillation; committed incomplete prefix becomes red; existing path arguments become pale green only after positive generation-matched filesystem truth; ordinary args/options remain neutral; semantic DEBUG produces change-driven events rather than per-frame paint spam.
+
+See `docs/ITERATION_96_SEMANTIC_INPUT_STABILITY_PERFORMANCE_2026-08-11.md` for root cause and target-Mac validation.
+
+---
+
 # Итерация 95 — 2026-08-11
 
 Semantic foreground composer переведён с dynamic Tree-sitter literal bridge на прямые UTF-8 byte-range styles в том же `gpui-component::InputState`. Это соответствует архитектуре research/TZ: classifier/completion/path services формируют semantic ranges, а renderer больше не пытается восстановить их через literal query. Composer использует neutral `text` base, поэтому обычные args/options остаются foreground, а Nexus semantic roles наносятся только на собственные ranges.

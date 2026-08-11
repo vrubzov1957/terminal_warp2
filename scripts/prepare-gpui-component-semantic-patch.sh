@@ -25,9 +25,12 @@ find_source() {
 SOURCE="$(find_source || true)"
 if [[ -z "$SOURCE" ]]; then
   echo "[nexus-semantic-input] fetching locked dependencies to obtain gpui-component 0.5.1" >&2
+  # Cargo discovers config from the current working directory. Fetch from outside the workspace
+  # so the repo-local generated-path patch is not consulted before that path exists.
+  FETCH_CWD="${TMPDIR:-/tmp}"
   (
-    cd "$ROOT"
-    "$REAL_CARGO" fetch --locked
+    cd "$FETCH_CWD"
+    "$REAL_CARGO" fetch --locked --manifest-path "$ROOT/Cargo.toml"
   )
   SOURCE="$(find_source || true)"
 fi
@@ -49,13 +52,34 @@ else
   exit 2
 fi
 SOURCE_FINGERPRINT="$(cksum "$INPUT_SOURCE_ROOT/state.rs" "$INPUT_SOURCE_ROOT/element.rs" | cksum | awk '{print $1":"$2}')"
+# The prepared copy is generated code. Its validity depends on both the upstream source and the
+# Nexus patch implementation; otherwise an old target/ copy can silently keep obsolete runtime
+# behavior after the patcher itself changes (for example DEBUG-vs-TRACE paint instrumentation).
+PATCH_FINGERPRINT="$(cksum "$ROOT/scripts/patch-gpui-component-semantic-input.py" | awk '{print $1":"$2}')"
+EXPECTED_STAMP="$SOURCE_FINGERPRINT|$PATCH_FINGERPRINT"
 
-if [[ ! -f "$STAMP" ]] || [[ "$(cat "$STAMP" 2>/dev/null || true)" != "$SOURCE_FINGERPRINT" ]]; then
+if [[ ! -f "$STAMP" ]] || [[ "$(cat "$STAMP" 2>/dev/null || true)" != "$EXPECTED_STAMP" ]]; then
   rm -rf "$DEST"
   mkdir -p "$DEST_ROOT"
   cp -R "$SOURCE" "$DEST"
   chmod -R u+w "$DEST"
-  printf '%s\n' "$SOURCE_FINGERPRINT" > "$STAMP"
+  printf '%s\n' "$EXPECTED_STAMP" > "$STAMP"
+fi
+
+# Keep the generated lockfile next to the patched dependency. Reuse it while the repository
+# baseline lock is unchanged; refresh only when Cargo.lock itself changes.
+PATCH_LOCKFILE="$DEST_ROOT/Cargo.lock"
+LOCK_STAMP="$DEST_ROOT/.nexus-base-lock-sha256"
+if command -v shasum >/dev/null 2>&1; then
+  BASE_LOCK_SHA="$(shasum -a 256 "$ROOT/Cargo.lock" | awk '{print $1}')"
+elif command -v sha256sum >/dev/null 2>&1; then
+  BASE_LOCK_SHA="$(sha256sum "$ROOT/Cargo.lock" | awk '{print $1}')"
+else
+  BASE_LOCK_SHA="$(cksum "$ROOT/Cargo.lock" | awk '{print $1":"$2}')"
+fi
+if [[ ! -f "$PATCH_LOCKFILE" ]] || [[ "$(cat "$LOCK_STAMP" 2>/dev/null || true)" != "$BASE_LOCK_SHA" ]]; then
+  cp "$ROOT/Cargo.lock" "$PATCH_LOCKFILE"
+  printf '%s\n' "$BASE_LOCK_SHA" > "$LOCK_STAMP"
 fi
 
 # Keep stdout machine-readable for scripts/cargo-nexus.sh: it must contain only the path.

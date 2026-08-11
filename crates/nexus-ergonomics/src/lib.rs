@@ -18,7 +18,7 @@ use nexus_intelligence::{
     CancellationToken, CommandTokenState, FileCandidate, FileScanOptions, FileScanRequest,
     FileScanner, GitContext, GitContextService, GitRefRequest, QuoteContext, ShellCatalog,
     ShellSymbolKind, SyntaxAnalysis, analyze_shell, command_segments, command_tokens,
-    extract_path_tokens, quoter_for,
+    extract_path_highlight_tokens, quoter_for,
 };
 use parking_lot::RwLock;
 use smallvec::SmallVec;
@@ -619,11 +619,11 @@ impl CompletionBroker {
                         CommandValidityState::KnownExecutable,
                         Some(Arc::from("Executable from current PATH")),
                     )
-                } else if prefix_known {
+                } else if prefix_known && command_prefix_is_live(&snapshot.text, token.range) {
                     (
                         CommandValidityState::KnownPrefix,
                         Some(Arc::from(
-                            "At least one command in the current environment matches this prefix",
+                            "At least one command in the current environment matches this prefix while the token is live",
                         )),
                     )
                 } else if snapshot.remote_context || catalog_loading {
@@ -762,6 +762,13 @@ impl CompletionBroker {
             spans,
         }
     }
+}
+
+fn command_prefix_is_live(buffer: &str, range: ByteRange) -> bool {
+    // Prefix coloring is an editing affordance, not permission to treat a completed shell token
+    // as executable. Once whitespace/operator/text follows the token, only an exact command may
+    // stay green. This makes `freeb` green while typing `freebuff`, but `freeb ` red.
+    range.start < range.end && range.end == buffer.len()
 }
 
 fn sorted_catalog_contains(catalog: &[String], needle: &str) -> bool {
@@ -2670,9 +2677,8 @@ pub fn likely_path_decorations(snapshot: &EditorSnapshot) -> Vec<nexus_intellige
     {
         return Vec::new();
     }
-    extract_path_tokens(
+    extract_path_highlight_tokens(
         &snapshot.text,
-        snapshot.valid_cursor(),
         snapshot.cwd.as_deref().map(PathBuf::as_path),
         true,
     )
@@ -2742,6 +2748,48 @@ mod tests {
             Some("semantic-test"),
         );
         assert_eq!(missing[0].state, CommandValidityState::Missing);
+    }
+
+    #[test]
+    fn command_prefix_turns_missing_after_shell_token_is_committed() {
+        let broker = semantic_test_broker(&["freebuff"]);
+
+        let live = broker.command_decorations_for_environment(
+            &semantic_test_snapshot("freeb"),
+            Some("semantic-test"),
+        );
+        assert_eq!(live[0].state, CommandValidityState::KnownPrefix);
+
+        let committed = broker.command_decorations_for_environment(
+            &semantic_test_snapshot("freeb "),
+            Some("semantic-test"),
+        );
+        assert_eq!(committed[0].state, CommandValidityState::Missing);
+
+        let exact_live = broker.command_decorations_for_environment(
+            &semantic_test_snapshot("freebuff"),
+            Some("semantic-test"),
+        );
+        assert_eq!(exact_live[0].state, CommandValidityState::KnownExecutable);
+
+        let exact_committed = broker.command_decorations_for_environment(
+            &semantic_test_snapshot("freebuff "),
+            Some("semantic-test"),
+        );
+        assert_eq!(
+            exact_committed[0].state,
+            CommandValidityState::KnownExecutable
+        );
+    }
+
+    #[test]
+    fn semantic_path_candidates_do_not_include_plain_command_or_argument_tokens() {
+        let snapshot = semantic_test_snapshot(
+            "uv run summaries /Users/user/Desktop/subtitles/ --modes default#mistral",
+        );
+        let tokens = likely_path_decorations(&snapshot);
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens[0].raw, "/Users/user/Desktop/subtitles/");
     }
 
     #[test]
