@@ -28,7 +28,7 @@ ergo = text("crates/nexus-ergonomics/src/lib.rs")
 zsh = text("assets/shell-integration/nexus-zsh-integration.zsh")
 check_sh = text("scripts/check.sh")
 
-check("project metadata advanced to iteration 106", project.get("iteration") == 106)
+check("project metadata is iteration 106 or newer", project.get("iteration", 0) >= 106)
 check(
     "local startup keeps the native draft editor editable before shell Ready",
     "fn composer_draft_editable(&self) -> bool" in pane
