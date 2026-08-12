@@ -14,7 +14,7 @@ use std::{
     ffi::OsString,
     fmt::Write as _,
     fs,
-    io::Read,
+    io::{self, Read},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -28,6 +28,11 @@ use wait_timeout::ChildExt;
 
 const ERROR_CAPTURE_LIMIT: usize = 64 * 1024;
 const WELCOME_CAPTURE_LIMIT: usize = 32 * 1024;
+const PROBE_CAPTURE_LIMIT: usize = WELCOME_CAPTURE_LIMIT + 4 * 1024;
+// Enhanced Remote uses an explicit remote command, which can suppress the login/PAM MOTD that
+// a plain interactive `ssh host` displays. Read only the already-generated MOTD cache before the
+// Bash capability marker; never execute update-motd generators or mutate remote startup files.
+const ENHANCED_BASH_PROBE: &str = r#"bash --noprofile --norc -c 'if [ ! -e "$HOME/.hushlogin" ]; then if [ -r /run/motd.dynamic ]; then command cat /run/motd.dynamic; elif [ -r /etc/motd ]; then command cat /etc/motd; fi; fi; printf "\\nNEXUS_BASH:%s" "$BASH_VERSION"'"#;
 
 #[derive(Debug)]
 struct BashProbe {
@@ -68,6 +73,7 @@ impl MasterConnection {
         {
             match self.probe_ephemeral_bash() {
                 Ok(probe) => {
+                    let probe_welcome_bytes = probe.startup_output.len();
                     append_startup_output(&mut startup_output, &probe.startup_output);
                     let launcher = ephemeral_bash_launcher(
                         nexus_session::SessionCommand::SESSION_ID_PLACEHOLDER,
@@ -75,6 +81,9 @@ impl MasterConnection {
                     tracing::info!(
                         host_id = %self.host.id,
                         bash_version = %probe.version,
+                        connection_welcome_bytes = self.connection_welcome.len(),
+                        probe_welcome_bytes,
+                        startup_output_bytes = startup_output.len(),
                         "SSH enhanced Bash integration selected"
                     );
                     args.push(OsString::from(launcher));
@@ -113,31 +122,71 @@ impl MasterConnection {
     }
 
     fn probe_ephemeral_bash(&self) -> anyhow::Result<BashProbe> {
-        const PROBE: &str = "bash --noprofile --norc -c 'printf NEXUS_BASH:%s \"$BASH_VERSION\"'";
         let mut command = Command::new(&self.ssh);
         command
             .args(control_client_args(&self.socket_path, &self.host))
             .arg("-o")
             .arg("BatchMode=yes")
             .arg(self.host.target())
-            .arg(PROBE)
+            .arg(ENHANCED_BASH_PROBE)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = command.spawn()?;
-        let status = child.wait_timeout(Duration::from_secs(4))?.ok_or_else(|| {
-            let _ = child.kill();
-            let _ = child.wait();
-            anyhow::anyhow!("Bash capability probe timed out")
-        })?;
-        let mut stdout = String::new();
-        if let Some(pipe) = child.stdout.take() {
-            pipe.take(4 * 1024).read_to_string(&mut stdout)?;
-        }
-        let mut stderr = String::new();
-        if let Some(pipe) = child.stderr.take() {
-            pipe.take(4 * 1024).read_to_string(&mut stderr)?;
-        }
+        let mut stdout_reader = if let Some(pipe) = child.stdout.take() {
+            match spawn_bounded_capture_reader(
+                format!("nexus-ssh-probe-stdout-{}", self.host.id),
+                pipe,
+                PROBE_CAPTURE_LIMIT,
+            ) {
+                Ok(reader) => Some(reader),
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(error.into());
+                }
+            }
+        } else {
+            None
+        };
+        let mut stderr_reader = if let Some(pipe) = child.stderr.take() {
+            match spawn_bounded_capture_reader(
+                format!("nexus-ssh-probe-stderr-{}", self.host.id),
+                pipe,
+                PROBE_CAPTURE_LIMIT,
+            ) {
+                Ok(reader) => Some(reader),
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = join_bounded_capture_reader(stdout_reader.take());
+                    return Err(error.into());
+                }
+            }
+        } else {
+            None
+        };
+        let status = match child.wait_timeout(Duration::from_secs(4)) {
+            Ok(Some(status)) => status,
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = join_bounded_capture_reader(stdout_reader.take());
+                let _ = join_bounded_capture_reader(stderr_reader.take());
+                anyhow::bail!("Bash capability probe timed out");
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = join_bounded_capture_reader(stdout_reader.take());
+                let _ = join_bounded_capture_reader(stderr_reader.take());
+                return Err(error.into());
+            }
+        };
+        let stdout_bytes = join_bounded_capture_reader(stdout_reader)?;
+        let stderr_bytes = join_bounded_capture_reader(stderr_reader)?;
+        let stdout = String::from_utf8_lossy(&stdout_bytes);
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         if !status.success() {
             let detail = stderr
                 .lines()
@@ -758,6 +807,41 @@ fn spawn_stderr_drain(
         });
 }
 
+fn spawn_bounded_capture_reader(
+    name: String,
+    mut reader: impl Read + Send + 'static,
+    limit: usize,
+) -> io::Result<thread::JoinHandle<io::Result<Vec<u8>>>> {
+    thread::Builder::new().name(name).spawn(move || {
+        let mut stored = Vec::with_capacity(limit.min(8 * 1024));
+        let mut buffer = [0_u8; 4 * 1024];
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(amount) => {
+                    let remaining = limit.saturating_sub(stored.len());
+                    stored.extend_from_slice(&buffer[..amount.min(remaining)]);
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(stored)
+    })
+}
+
+fn join_bounded_capture_reader(
+    reader: Option<thread::JoinHandle<io::Result<Vec<u8>>>>,
+) -> anyhow::Result<Vec<u8>> {
+    let Some(reader) = reader else {
+        return Ok(Vec::new());
+    };
+    reader
+        .join()
+        .map_err(|_| anyhow::anyhow!("SSH probe capture worker panicked"))?
+        .map_err(anyhow::Error::from)
+}
+
 fn captured_stderr(capture: &Mutex<Vec<u8>>) -> String {
     let bytes = capture.lock();
     String::from_utf8_lossy(bytes.as_slice()).trim().to_owned()
@@ -1052,6 +1136,17 @@ mod tests {
         assert!(startup.contains("Welcome to Ubuntu 24.04 LTS"));
         assert!(startup.contains("Authorized access only"));
         assert!(!startup.contains("NEXUS_BASH:"));
+    }
+
+    #[test]
+    fn enhanced_probe_reads_only_cached_motd_and_honors_hushlogin() {
+        assert!(ENHANCED_BASH_PROBE.contains("/run/motd.dynamic"));
+        assert!(ENHANCED_BASH_PROBE.contains("/etc/motd"));
+        assert!(ENHANCED_BASH_PROBE.contains(r#"[ ! -e "$HOME/.hushlogin" ]"#));
+        assert!(!ENHANCED_BASH_PROBE.contains(r#"\"$HOME/.hushlogin\""#));
+        assert!(ENHANCED_BASH_PROBE.contains("NEXUS_BASH:%s"));
+        assert!(!ENHANCED_BASH_PROBE.contains("update-motd"));
+        assert!(!ENHANCED_BASH_PROBE.contains("run-parts"));
     }
 
     #[test]

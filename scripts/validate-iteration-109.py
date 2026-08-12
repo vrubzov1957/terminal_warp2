@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import json
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,6 +25,7 @@ notifications = text("crates/nexus-ui/src/desktop_notifications.rs")
 services = text("crates/nexus-ui/src/services.rs")
 check_sh = text("scripts/check.sh")
 project = text(".llm/project.json")
+project_metadata = json.loads(project)
 
 # A fresh managed pane must know it is SSH before prefetch_shell_history runs. Otherwise
 # the constructor falls through to local shell-file history until the first PTY snapshot.
@@ -115,7 +117,8 @@ for token in [
 require("desktop_notifications: DesktopNotificationService" in services,
         "desktop notification service is not app-scoped")
 
-require('"iteration": 109' in project, "project metadata is not iteration 109")
+require(project_metadata.get("iteration", 0) >= 109,
+        "project metadata predates iteration 109")
 require("validate-iteration-109.py" in check_sh, "check pipeline does not include iteration 109")
 require(
     (ROOT / "docs/ITERATION_109_SSH_HISTORY_WELCOME_NOTIFICATIONS_2026-08-12.md").is_file(),

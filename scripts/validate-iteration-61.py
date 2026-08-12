@@ -43,7 +43,8 @@ checks = {
         and "cx.stop_propagation();" in OVERLAY
     ),
     "picker wheel navigation clamps at edges and respects reversed history paint order": (
-        "picker.kind == OverlayKind::History" in WHEEL_HELPER
+        "picker_is_composer_inverted(picker.kind)" in WHEEL_HELPER
+        and "matches!(kind, OverlayKind::History | OverlayKind::WorkspaceSearch)" in PANE
         and "current.saturating_add(1).min(picker.ranked.len() - 1)" in WHEEL_HELPER
         and "current.saturating_sub(1)" in WHEEL_HELPER
         and "if next == current" in WHEEL_HELPER

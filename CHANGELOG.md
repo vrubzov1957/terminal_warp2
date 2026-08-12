@@ -1,5 +1,22 @@
 # Changelog
 
+
+## 0.3.111 — 2026-08-12
+
+- Fixed the target-macOS Workspace Search overlay compile mismatch by converting palette `Rgba` values at the `Hsla` render-helper boundary.
+- Made `Cmd+Shift+F` results bottom-anchored above the shared composer, with matching keyboard/wheel navigation semantics.
+- Search Review now starts with the result sidebar hidden and offers an explicit Match context / Full file toggle.
+- Full-file preview reads and indexes the selected file off the UI thread, highlights all literal fixed-string matches, and virtualizes fixed-height rows through GPUI `uniform_list`.
+- Reduced Search Review row/hunk spacing and added a bottom file-status strip with line count, character count, extension and active preview mode.
+
+## 0.3.110 — 2026-08-12
+
+- Applied the target-Mac compile fix for exhaustive SSH prompt-history matching: an SSH pane without a stable history template now yields no shared hot-history candidates instead of falling through or failing compilation.
+- Recovered the Ubuntu/Debian-style Enhanced SSH welcome path by reading only the already-generated `/run/motd.dynamic` (fallback `/etc/motd`) during the bounded Bash capability probe, honoring `.hushlogin` and never executing update generators.
+- Added payload-size diagnostics for pre-session SSH startup projection while keeping server welcome contents out of logs.
+- Reworked `Cmd+Shift+F` result rows: content hits lead with a bounded matching excerpt and background-highlighted match, then show `path · line:column`; path hits lead with the leaf file/directory and show the parent path below.
+- Removed the stale 220 px inner picker cap that clipped the final materialized Workspace Search rows while keyboard selection could still reach them.
+
 ## 0.3.109 — 2026-08-12
 
 - Scoped fresh SSH history from pane construction onward with stable `ssh:<host-id>` identity; Up/Down now shares the same-host bounded Nexus hot cache across open tabs while persistent SQLite/remote shell history covers reopen/restart.

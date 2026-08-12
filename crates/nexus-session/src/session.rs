@@ -678,6 +678,11 @@ fn spawn_projection_worker(
                 );
                 engine.set_pane_kind(pane_kind);
                 if !startup_output.is_empty() {
+                    tracing::info!(
+                        %session_id,
+                        startup_output_bytes = startup_output.len(),
+                        "projecting captured terminal startup output"
+                    );
                     engine.advance(&startup_output);
                 }
                 let mut performance_metrics = ProjectionPerformanceMetrics::default();

@@ -1138,7 +1138,7 @@ fn sanitize_catalog_value(value: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nexus_domain::CommandSource;
+    use nexus_domain::{CommandSource, PaneKind, RemoteInteractionMode};
     use std::path::Path;
 
     fn command(value: &str) -> PreparedCommand {
@@ -1164,6 +1164,29 @@ mod tests {
         let private = trusted_marker(engine, marker);
         engine.advance(&private);
         engine.advance(&osc(&format!("133;{marker}")));
+    }
+
+    #[test]
+    fn ssh_prelude_is_projected_as_startup_lines_before_first_block() {
+        let mut engine = engine();
+        engine.set_pane_kind(PaneKind::Ssh {
+            host_id: "host-1".to_owned(),
+            connection_id: "connection-1".to_owned(),
+            remote_mode: RemoteInteractionMode::Enhanced,
+        });
+        engine.advance(b"Welcome to Ubuntu 24.04 LTS\r\nAuthorized access only\r\n");
+
+        let snapshot = engine.snapshot();
+        assert!(snapshot.blocks.is_empty());
+        assert_eq!(snapshot.startup_lines.len(), 2);
+        assert_eq!(
+            snapshot.startup_lines[0].plain_text(),
+            "Welcome to Ubuntu 24.04 LTS"
+        );
+        assert_eq!(
+            snapshot.startup_lines[1].plain_text(),
+            "Authorized access only"
+        );
     }
 
     #[test]

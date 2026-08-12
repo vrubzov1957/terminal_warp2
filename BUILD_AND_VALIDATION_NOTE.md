@@ -1,3 +1,23 @@
+# Iteration 110 validation note
+
+This candidate continues from iteration 109 with the target-Mac exhaustiveness compile fix, Enhanced SSH MOTD recovery, and Workspace Search picker presentation/geometry corrections. On the target macOS host run:
+
+```bash
+./scripts/bootstrap-macos.sh
+just verify-gpui-patch
+cargo fmt --all -- --check
+./scripts/cargo-nexus.sh check --workspace --all-targets --all-features
+./scripts/cargo-nexus.sh clippy --workspace --all-targets --all-features -- -D warnings
+./scripts/cargo-nexus.sh test --workspace --all-features
+python3 scripts/static-validate.py
+python3 scripts/validate-iteration-109.py
+python3 scripts/validate-iteration-110.py
+cargo build -p nexus-app --release
+just run
+```
+
+Live acceptance must include an Enhanced Ubuntu SSH host with a normal MOTD, `.hushlogin` suppression, and at least 14 Workspace Search results so the final selected row can be verified fully visible. The packaging host is Linux without Cargo/rustc/rustfmt/Clippy/zsh, so these native gates are not claimed here.
+
 # Build and validation note
 
 
@@ -1198,3 +1218,17 @@ just run
 ```
 
 Manual proof must use at least two SSH tabs for host A, one tab for host B and one local tab. Same-host A history must propagate across open tabs and survive reopen/restart while B/local entries never appear in A Up/Down. Connect to a server with SSH Banner and/or Ubuntu MOTD and verify one separate `Remote server welcome` card before command blocks. Finally, complete successful and failing structured commands with the owning GPUI window unfocused and focused; only the unfocused case should emit a system toast, and the notification must not expose raw command/output text. macOS sound/Notification Center behavior, Linux notification-daemon behavior and Windows toast behavior are platform runtime gates.
+
+## Iteration 111 target-macOS acceptance
+
+Iteration 111 repairs the two `render_overlay_match_text` call sites reported by `it110comp.md` (`Rgba` passed to an `Hsla` parameter) with local `.into()` conversions. The supplied diagnostic contains no Clippy warning text, so Clippy must be rerun on the target Mac rather than inferred from the compile failure.
+
+Run the normal native gates, then verify Workspace Search interactively:
+
+1. `Cmd+Shift+F` with 8+ hits: rank 1 is the bottom row directly above the composer; Up moves visually upward to rank 2 and Down returns toward rank 1. Wheel direction follows the same visual order.
+2. Enter Search Review: the result sidebar is hidden initially and the narrow left arrow reveals it without resizing/corrupting the preview.
+3. Content result: matched-context rows remain highlighted. `Full file` shows the entire readable text file, highlights every literal query occurrence, initially seeks near the first match, and remains responsive on a file near the configured preview-size limit.
+4. `Matches` returns to bounded context. Changing selected files must not show stale preview/highlights from an earlier generation.
+5. Verify compact row spacing and the bottom status strip (`lines · characters · extension`) on files with/without extension and trailing newline.
+6. Path-only result: Full file may be displayed, but query text occurring coincidentally in the file body must not be highlighted as a content-search hit.
+7. Profile scroll/selection in Full file mode: only visible `uniform_list` rows should materialize; there must be no per-frame filesystem read/query rescan and no continuous idle repaint caused by Search Review.

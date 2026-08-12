@@ -238,6 +238,7 @@ enum MiniAppPanelState {
 
 const MAX_VIRTUALIZED_GIT_DIFF_ROWS: usize = 100_000;
 const GIT_DIFF_ROW_HEIGHT: f32 = 22.0;
+const WORKSPACE_SEARCH_FULL_FILE_ROW_HEIGHT: f32 = 18.0;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum GitReviewLayout {
@@ -2740,12 +2741,14 @@ struct WorkspaceSearchReviewState {
     all_matches: Arc<[WorkspaceSearchMatch]>,
     selected_index: usize,
     files_visible: bool,
+    full_file_visible: bool,
     preview_generation: u64,
     preview_loading: bool,
     preview: Option<Arc<WorkspaceSearchPreview>>,
     preview_error: Option<String>,
     file_scroll: ScrollHandle,
     content_scroll: ScrollHandle,
+    full_file_scroll: UniformListScrollHandle,
 }
 
 #[derive(Clone, Debug)]
@@ -2754,6 +2757,11 @@ struct WorkspaceSearchPreview {
     is_directory: bool,
     matched_by_path: bool,
     hunks: Vec<WorkspaceSearchPreviewHunk>,
+    full_lines: Arc<[WorkspaceSearchPreviewLine]>,
+    total_lines: Option<usize>,
+    total_characters: Option<usize>,
+    extension: Option<String>,
+    first_match_line_index: Option<usize>,
     warning: Option<String>,
 }
 
@@ -2769,6 +2777,14 @@ struct WorkspaceSearchPreviewLine {
     line_number: u32,
     text: String,
     match_ranges: Vec<ByteRange>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct WorkspaceSearchRowPresentation {
+    primary: String,
+    secondary: String,
+    primary_match_ranges: Vec<ByteRange>,
+    secondary_match_ranges: Vec<ByteRange>,
 }
 
 #[derive(Clone, Debug)]
@@ -8588,13 +8604,15 @@ impl PaneView {
             entries: Arc::from(entries),
             all_matches: Arc::from(self.workspace_search_matches.clone()),
             selected_index,
-            files_visible: true,
+            files_visible: false,
+            full_file_visible: false,
             preview_generation: 0,
             preview_loading: false,
             preview: None,
             preview_error: None,
             file_scroll: ScrollHandle::new(),
             content_scroll: ScrollHandle::new(),
+            full_file_scroll: UniformListScrollHandle::new(),
         });
         self.request_workspace_search_preview(selected_index, window, cx);
         cx.notify();
@@ -8626,6 +8644,7 @@ impl PaneView {
         review.preview = None;
         review.preview_error = None;
         review.content_scroll = ScrollHandle::new();
+        review.full_file_scroll = UniformListScrollHandle::new();
         let generation = review.preview_generation;
         let root = review.root.clone();
         let query = review.query.clone();
@@ -8670,6 +8689,15 @@ impl PaneView {
                 review.preview_loading = false;
                 match result {
                     Ok(Ok(preview)) => {
+                        if preview.is_directory || preview.full_lines.is_empty() {
+                            review.full_file_visible = false;
+                        } else if review.full_file_visible {
+                            let line_index = preview.first_match_line_index.unwrap_or(0);
+                            review.full_file_scroll.set_offset(point(
+                                px(0.0),
+                                px(-(line_index as f32 * WORKSPACE_SEARCH_FULL_FILE_ROW_HEIGHT)),
+                            ));
+                        }
                         review.preview = Some(Arc::new(preview));
                     }
                     Ok(Err(error)) => review.preview_error = Some(error),
@@ -8745,6 +8773,28 @@ impl PaneView {
             review.files_visible = !review.files_visible;
             cx.notify();
         }
+    }
+
+    fn toggle_workspace_search_review_full_file(&mut self, cx: &mut Context<Self>) {
+        let Some(review) = self.workspace_search_review.as_mut() else {
+            return;
+        };
+        let Some(preview) = review.preview.as_ref() else {
+            return;
+        };
+        if preview.is_directory || preview.full_lines.is_empty() {
+            return;
+        }
+        review.full_file_visible = !review.full_file_visible;
+        if review.full_file_visible {
+            let line_index = preview.first_match_line_index.unwrap_or(0);
+            review.full_file_scroll = UniformListScrollHandle::new();
+            review.full_file_scroll.set_offset(point(
+                px(0.0),
+                px(-(line_index as f32 * WORKSPACE_SEARCH_FULL_FILE_ROW_HEIGHT)),
+            ));
+        }
+        cx.notify();
     }
 
     fn open_completion(&mut self, _: &OpenCompletion, window: &mut Window, cx: &mut Context<Self>) {
@@ -9500,9 +9550,9 @@ impl PaneView {
 
     fn picker_next(&mut self, _: &PickerNext, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(overlay) = self.overlay.as_mut() {
-            // History is rendered newest-at-bottom, so visually moving down means moving
-            // toward the smaller ranked index. Other pickers retain conventional ordering.
-            if overlay.picker.kind == OverlayKind::History {
+            // Composer-owned History and Workspace Search are rendered best/newest-at-bottom,
+            // so visually moving down means moving toward the smaller ranked index.
+            if picker_is_composer_inverted(overlay.picker.kind) {
                 overlay.picker.select_previous();
             } else {
                 overlay.picker.select_next();
@@ -9513,8 +9563,8 @@ impl PaneView {
 
     fn picker_previous(&mut self, _: &PickerPrevious, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(overlay) = self.overlay.as_mut() {
-            // Up from the newest bottom row moves to an older history entry.
-            if overlay.picker.kind == OverlayKind::History {
+            // Up from the bottom-ranked visual anchor moves to the next stored rank.
+            if picker_is_composer_inverted(overlay.picker.kind) {
                 overlay.picker.select_next();
             } else {
                 overlay.picker.select_previous();
@@ -9531,7 +9581,7 @@ impl PaneView {
     ) {
         if let Some(overlay) = self.overlay.as_mut() {
             for _ in 0..5 {
-                if overlay.picker.kind == OverlayKind::History {
+                if picker_is_composer_inverted(overlay.picker.kind) {
                     overlay.picker.select_next();
                 } else {
                     overlay.picker.select_previous();
@@ -14832,9 +14882,9 @@ impl PaneView {
             .resolved_font_family()
             .to_owned()
             .into();
-        // History rows contain two text lines and are taller than a completion row.
-        // Keep the materialized window inside the fixed 220 px viewport so the
-        // selected item can never be clipped outside the visible overlay.
+        // Rows have kind-specific heights. The materialized window and the rendered viewport
+        // must use the same geometry; a second, smaller max-height clips the tail while keyboard
+        // navigation still advances into it.
         let configured_row_limit = self.config.ergonomics.completion.max_visible_rows;
         let (visible_row_limit, row_height) = match overlay.picker.kind {
             OverlayKind::History => (configured_row_limit.clamp(1, 4), 52.0),
@@ -14852,9 +14902,10 @@ impl PaneView {
             .enumerate()
             .map(|(offset, row)| (visible_start + offset, row))
             .collect::<Vec<_>>();
-        if overlay.picker.kind == OverlayKind::History {
-            // Shell chronology reads upward from the composer: the newest candidate is the
-            // bottom row directly above the input, and increasingly old entries stack above it.
+        if picker_is_composer_inverted(overlay.picker.kind) {
+            // Composer-owned overlays read upward from the shared prompt: the highest-ranked
+            // candidate is the bottom row directly above the input and lower-ranked rows stack
+            // above it. Completion/files keep their standalone top-down picker geometry.
             rows.reverse();
         }
         let viewport_height = row_height * rows.len().max(1) as f32;
@@ -14997,25 +15048,24 @@ impl PaneView {
                         | OverlayKind::Skills
                 ),
                 |this| {
-
-                this.child(
-                    div()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(Palette::border())
-                        .bg(Palette::background())
-                        .px_2()
-                        .py_1()
-                        .child(Input::new(&self.overlay_query).appearance(false)),
-                )
-            })
+                    this.child(
+                        div()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(Palette::border())
+                            .bg(Palette::background())
+                            .px_2()
+                            .py_1()
+                            .child(Input::new(&self.overlay_query).appearance(false)),
+                    )
+                },
+            )
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .mt_2()
                     .h(px(viewport_height))
-                    .max_h(px(220.0))
                     .id("overlay-scroll")
                     .overflow_hidden()
                     .children(rows.into_iter().map(|(index, row)| {
@@ -15026,6 +15076,15 @@ impl PaneView {
                             OverlayPayload::History(_) | OverlayPayload::ShellHistory(_)
                         );
                         let primary = row.item.primary.clone();
+                        let workspace_search_presentation = match &row.item.payload {
+                            OverlayPayload::WorkspaceSearch(found) => {
+                                Some(workspace_search_row_presentation(
+                                    found,
+                                    &self.workspace_search_draft,
+                                ))
+                            }
+                            _ => None,
+                        };
                         let skill_summary = match &row.item.payload {
                             OverlayPayload::Skill(summary)
                                 if summary.kind == PackageKind::MiniApp =>
@@ -15056,30 +15115,62 @@ impl PaneView {
                                 div()
                                     .flex()
                                     .flex_col()
+                                    .flex_1()
                                     .min_w_0()
+                                    .overflow_hidden()
                                     .child(
                                         div()
                                             .font_family(font_family.clone())
                                             .text_size(px(11.5))
                                             .text_color(Palette::foreground())
+                                            .when_some(
+                                                workspace_search_presentation.clone(),
+                                                |this, presentation| {
+                                                    this.child(render_overlay_match_text(
+                                                        presentation.primary,
+                                                        presentation.primary_match_ranges,
+                                                        font_family.clone(),
+                                                        11.5,
+                                                        Palette::foreground().into(),
+                                                    ))
+                                                },
+                                            )
                                             .when(is_history_command, |this| {
                                                 this.child(render_shell_command_preview(
                                                     primary.clone(),
                                                     font_family.clone(),
                                                 ))
                                             })
-                                            .when(!is_history_command, |this| {
-                                                this.child(primary.clone())
-                                            }),
+                                            .when(
+                                                !is_history_command
+                                                    && workspace_search_presentation.is_none(),
+                                                |this| this.child(primary.clone()),
+                                            ),
                                     )
-                                    .when(!row.item.secondary.is_empty(), |this| {
-                                        this.child(
-                                            div()
-                                                .text_size(px(10.0))
-                                                .text_color(Palette::muted())
-                                                .child(row.item.secondary.clone()),
-                                        )
-                                    }),
+                                    .when_some(
+                                        workspace_search_presentation.clone(),
+                                        |this, presentation| {
+                                            this.child(render_overlay_match_text(
+                                                presentation.secondary,
+                                                presentation.secondary_match_ranges,
+                                                font_family.clone(),
+                                                10.0,
+                                                Palette::muted().into(),
+                                            ))
+                                        },
+                                    )
+                                    .when(
+                                        workspace_search_presentation.is_none()
+                                            && !row.item.secondary.is_empty(),
+                                        |this| {
+                                            this.child(
+                                                div()
+                                                    .text_size(px(10.0))
+                                                    .text_color(Palette::muted())
+                                                    .child(row.item.secondary.clone()),
+                                            )
+                                        },
+                                    ),
                             )
                             .child(
                                 div()
@@ -15147,13 +15238,34 @@ impl PaneView {
         let entries = review.entries.clone();
         let selected_index = review.selected_index;
         let files_visible = review.files_visible;
+        let full_file_visible = review.full_file_visible;
         let sidebar_width = 168.0_f32;
         let file_scroll = &review.file_scroll;
         let content_scroll = &review.content_scroll;
+        let full_file_scroll = review.full_file_scroll.clone();
         let preview_loading = review.preview_loading;
         let preview_error = review.preview_error.clone();
         let preview = review.preview.clone();
         let selected_is_directory = preview.as_ref().is_some_and(|preview| preview.is_directory);
+        let can_show_full_file = preview
+            .as_ref()
+            .is_some_and(|preview| !preview.is_directory && !preview.full_lines.is_empty());
+        let preview_status = preview.as_ref().map_or_else(
+            || "File statistics unavailable".to_owned(),
+            |preview| workspace_search_preview_status(preview),
+        );
+        let preview_mode_label = if full_file_visible {
+            "Full file"
+        } else if selected_is_directory {
+            "Directory"
+        } else if preview
+            .as_ref()
+            .is_some_and(|preview| preview.matched_by_path)
+        {
+            "Path result"
+        } else {
+            "Matched context"
+        };
         let query = review.query.clone();
         let root_label = review.root.display().to_string();
         let selected = entries.get(selected_index).cloned();
@@ -15196,17 +15308,18 @@ impl PaneView {
                 .text_color(Palette::danger())
                 .child(error)
                 .into_any_element()
-        } else if let Some(preview) = preview {
+        } else if let Some(preview) = preview.clone() {
             render_workspace_search_preview(
-                preview.as_ref(),
+                preview,
                 content_scroll,
+                full_file_scroll,
+                full_file_visible,
                 self.config
                     .terminal
                     .resolved_font_family()
                     .to_owned()
                     .into(),
             )
-            .into_any_element()
         } else {
             div()
                 .flex()
@@ -15495,6 +15608,19 @@ impl PaneView {
                                             .flex()
                                             .items_center()
                                             .gap_2()
+                                            .when(can_show_full_file, |this| {
+                                                this.child(action_button(
+                                                    "workspace-search-review-toggle-full-file",
+                                                    if full_file_visible {
+                                                        "Matches"
+                                                    } else {
+                                                        "Full file"
+                                                    },
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.toggle_workspace_search_review_full_file(cx);
+                                                    }),
+                                                ))
+                                            })
                                             .child(action_button(
                                                 "workspace-search-review-open-file",
                                                 if selected_is_directory {
@@ -15515,7 +15641,23 @@ impl PaneView {
                                             )),
                                     ),
                             )
-                            .child(preview_body),
+                            .child(preview_body)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .h(px(26.0))
+                                    .flex_shrink_0()
+                                    .px_3()
+                                    .border_t_1()
+                                    .border_color(Palette::border())
+                                    .bg(Palette::surface_muted())
+                                    .text_size(px(9.0))
+                                    .text_color(Palette::faint())
+                                    .child(preview_status)
+                                    .child(preview_mode_label),
+                            ),
                     ),
             )
             .into_any_element()
@@ -18240,10 +18382,12 @@ fn virtual_block_status_text(block: &BlockRecord) -> String {
 }
 
 fn render_workspace_search_preview(
-    preview: &WorkspaceSearchPreview,
+    preview: Arc<WorkspaceSearchPreview>,
     content_scroll: &ScrollHandle,
+    full_file_scroll: UniformListScrollHandle,
+    full_file_visible: bool,
     font_family: SharedString,
-) -> impl IntoElement {
+) -> AnyElement {
     let relative_path = preview.relative_path.display().to_string();
     let name_match_label = if preview.is_directory {
         "Directory found by name"
@@ -18252,6 +18396,48 @@ fn render_workspace_search_preview(
     } else {
         "No readable content matches"
     };
+    let warning = preview.warning.clone();
+
+    if full_file_visible && !preview.is_directory && !preview.full_lines.is_empty() {
+        let lines = preview.full_lines.clone();
+        let row_font = font_family.clone();
+        return div()
+            .id("workspace-search-preview-full-file")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .bg(Palette::background())
+            .when_some(warning.clone(), |this, warning| {
+                this.child(workspace_search_preview_warning(warning))
+            })
+            .child(
+                uniform_list(
+                    "workspace-search-full-file-lines",
+                    lines.len(),
+                    move |visible_range, _, _| {
+                        visible_range
+                            .filter_map(|index| {
+                                lines.get(index).map(|line| {
+                                    render_workspace_search_full_file_line(
+                                        line,
+                                        index,
+                                        row_font.clone(),
+                                    )
+                                })
+                            })
+                            .collect::<Vec<_>>()
+                    },
+                )
+                .track_scroll(full_file_scroll)
+                .flex_1()
+                .h_full()
+                .min_h_0()
+                .bg(Palette::background()),
+            )
+            .into_any_element();
+    }
 
     div()
         .id("workspace-search-preview-content")
@@ -18263,18 +18449,8 @@ fn render_workspace_search_preview(
         .track_scroll(content_scroll)
         .overflow_y_scrollbar()
         .bg(Palette::background())
-        .when_some(preview.warning.clone(), |this, warning| {
-            this.child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(Palette::warning())
-                    .bg(rgba_opacity_local(Palette::warning(), 0.08))
-                    .text_size(px(10.0))
-                    .text_color(Palette::warning())
-                    .child(warning),
-            )
+        .when_some(warning, |this, warning| {
+            this.child(workspace_search_preview_warning(warning))
         })
         .when(preview.hunks.is_empty(), |this| {
             this.child(
@@ -18321,13 +18497,13 @@ fn render_workspace_search_preview(
                     div()
                         .flex()
                         .items_center()
-                        .h(px(24.0))
+                        .h(px(20.0))
                         .px_3()
                         .border_y_1()
                         .border_color(Palette::border())
                         .bg(Palette::surface_muted())
                         .font_family(font_family.clone())
-                        .text_size(px(10.0))
+                        .text_size(px(9.5))
                         .text_color(Palette::accent())
                         .child(format!("@@ lines {}–{} @@", hunk.start_line, hunk.end_line)),
                 )
@@ -18341,8 +18517,8 @@ fn render_workspace_search_preview(
                         .items_start()
                         .w_full()
                         .min_w_0()
-                        .min_h(px(GIT_DIFF_ROW_HEIGHT))
-                        .py_1()
+                        .min_h(px(18.0))
+                        .py(px(1.0))
                         .bg(if matched {
                             rgba_opacity_local(Palette::accent(), 0.10)
                         } else {
@@ -18353,66 +18529,93 @@ fn render_workspace_search_preview(
                                 .flex()
                                 .items_center()
                                 .justify_end()
-                                .w(px(66.0))
-                                .min_h(px(GIT_DIFF_ROW_HEIGHT))
+                                .w(px(58.0))
+                                .min_h(px(18.0))
                                 .flex_shrink_0()
                                 .pr_2()
-                                .pt_1()
                                 .border_r_1()
                                 .border_color(Palette::border())
                                 .font_family(font_family.clone())
-                                .text_size(px(9.5))
+                                .text_size(px(9.0))
                                 .text_color(Palette::faint())
                                 .child(line.line_number.to_string()),
                         )
                         .child(render_workspace_search_line_text(line, font_family.clone()))
                 }))
         }))
+        .into_any_element()
+}
+
+fn workspace_search_preview_warning(warning: String) -> AnyElement {
+    div()
+        .px_3()
+        .py_2()
+        .border_b_1()
+        .border_color(Palette::warning())
+        .bg(rgba_opacity_local(Palette::warning(), 0.08))
+        .text_size(px(10.0))
+        .text_color(Palette::warning())
+        .child(warning)
+        .into_any_element()
+}
+
+fn render_workspace_search_full_file_line(
+    line: &WorkspaceSearchPreviewLine,
+    index: usize,
+    font_family: SharedString,
+) -> AnyElement {
+    let matched = !line.match_ranges.is_empty();
+    div()
+        .id(("workspace-search-full-file-line", index))
+        .flex()
+        .items_center()
+        .w_full()
+        .h(px(WORKSPACE_SEARCH_FULL_FILE_ROW_HEIGHT))
+        .min_h(px(WORKSPACE_SEARCH_FULL_FILE_ROW_HEIGHT))
+        .max_h(px(WORKSPACE_SEARCH_FULL_FILE_ROW_HEIGHT))
+        .flex_shrink_0()
+        .overflow_hidden()
+        .bg(if matched {
+            rgba_opacity_local(Palette::accent(), 0.10)
+        } else {
+            Palette::background()
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .w(px(58.0))
+                .h_full()
+                .flex_shrink_0()
+                .pr_2()
+                .border_r_1()
+                .border_color(Palette::border())
+                .font_family(font_family.clone())
+                .text_size(px(9.0))
+                .text_color(Palette::faint())
+                .child(line.line_number.to_string()),
+        )
+        .child(render_workspace_search_compact_line_text(line, font_family))
+        .into_any_element()
 }
 
 fn render_workspace_search_line_text(
     line: &WorkspaceSearchPreviewLine,
     font_family: SharedString,
 ) -> AnyElement {
-    let mut match_ranges = line.match_ranges.clone();
-    match_ranges.sort_by_key(|range| (range.start, range.end));
+    let match_ranges = normalized_workspace_search_match_ranges(&line.text, &line.match_ranges);
     let rows = terminal_hard_wrap_ranges(&line.text, 96)
         .into_iter()
         .map(|row_range| {
-            let mut boundaries = vec![row_range.start, row_range.end];
-            for range in &match_ranges {
-                let start = range.start.max(row_range.start);
-                let end = range.end.min(row_range.end);
-                if start < end {
-                    boundaries.extend([start, end]);
-                }
-            }
-            boundaries.sort_unstable();
-            boundaries.dedup();
-            let segments = boundaries.windows(2).filter_map(|pair| {
-                let start = pair[0];
-                let end = pair[1];
-                let text = line.text.get(start..end)?.to_owned();
-                let highlighted = match_ranges
-                    .iter()
-                    .any(|range| start < range.end && end > range.start);
-                Some(
-                    div()
-                        .flex_shrink_0()
-                        .when(highlighted, |this| {
-                            this.rounded_sm()
-                                .bg(rgba_opacity_local(Palette::accent(), 0.30))
-                                .text_color(Palette::foreground())
-                        })
-                        .child(text),
-                )
-            });
+            let segments =
+                workspace_search_highlight_segments(&line.text, &match_ranges, Some(row_range));
             div()
                 .flex()
                 .items_start()
                 .w_full()
                 .min_w_0()
-                .min_h(px(13.0))
+                .min_h(px(12.0))
                 .children(segments)
         });
     div()
@@ -18422,12 +18625,141 @@ fn render_workspace_search_line_text(
         .min_w_0()
         .overflow_hidden()
         .px_2()
-        .py_1()
+        .py(px(1.0))
         .font_family(font_family)
         .text_size(px(9.5))
-        .line_height(px(12.5))
+        .line_height(px(12.0))
         .text_color(Palette::foreground())
         .children(rows)
+        .into_any_element()
+}
+
+fn render_workspace_search_compact_line_text(
+    line: &WorkspaceSearchPreviewLine,
+    font_family: SharedString,
+) -> AnyElement {
+    let match_ranges = normalized_workspace_search_match_ranges(&line.text, &line.match_ranges);
+    div()
+        .flex()
+        .items_center()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .overflow_hidden()
+        .px_2()
+        .font_family(font_family)
+        .text_size(px(9.5))
+        .line_height(px(12.0))
+        .text_color(Palette::foreground())
+        .children(workspace_search_highlight_segments(
+            &line.text,
+            &match_ranges,
+            None,
+        ))
+        .into_any_element()
+}
+
+fn normalized_workspace_search_match_ranges(text: &str, ranges: &[ByteRange]) -> Vec<ByteRange> {
+    let mut normalized = ranges
+        .iter()
+        .filter_map(|range| {
+            let start = range.start.min(text.len());
+            let end = range.end.min(text.len());
+            (start < end && text.is_char_boundary(start) && text.is_char_boundary(end))
+                .then_some(ByteRange::new(start, end))
+        })
+        .collect::<Vec<_>>();
+    normalized.sort_by_key(|range| (range.start, range.end));
+    normalized.dedup_by_key(|range| (range.start, range.end));
+    normalized
+}
+
+fn workspace_search_highlight_segments(
+    text: &str,
+    match_ranges: &[ByteRange],
+    row_range: Option<std::ops::Range<usize>>,
+) -> Vec<AnyElement> {
+    let row_range = row_range.unwrap_or(0..text.len());
+    let mut boundaries = vec![row_range.start, row_range.end];
+    for range in match_ranges {
+        let start = range.start.max(row_range.start);
+        let end = range.end.min(row_range.end);
+        if start < end {
+            boundaries.extend([start, end]);
+        }
+    }
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    boundaries
+        .windows(2)
+        .filter_map(|pair| {
+            let start = pair[0];
+            let end = pair[1];
+            let segment = text.get(start..end)?.to_owned();
+            let highlighted = match_ranges
+                .iter()
+                .any(|range| start < range.end && end > range.start);
+            Some(
+                div()
+                    .flex_shrink_0()
+                    .when(highlighted, |this| {
+                        this.rounded_sm()
+                            .bg(rgba_opacity_local(Palette::accent(), 0.30))
+                            .text_color(Palette::foreground())
+                    })
+                    .child(segment)
+                    .into_any_element(),
+            )
+        })
+        .collect()
+}
+
+fn render_overlay_match_text(
+    text: String,
+    mut match_ranges: Vec<ByteRange>,
+    font_family: SharedString,
+    text_size: f32,
+    text_color: Hsla,
+) -> AnyElement {
+    match_ranges.sort_by_key(|range| (range.start, range.end));
+    let mut boundaries = vec![0, text.len()];
+    for range in &match_ranges {
+        let start = range.start.min(text.len());
+        let end = range.end.min(text.len());
+        if start < end && text.is_char_boundary(start) && text.is_char_boundary(end) {
+            boundaries.extend([start, end]);
+        }
+    }
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    let segments = boundaries.windows(2).filter_map(|pair| {
+        let start = pair[0];
+        let end = pair[1];
+        let segment = text.get(start..end)?.to_owned();
+        let highlighted = match_ranges
+            .iter()
+            .any(|range| start < range.end && end > range.start);
+        Some(
+            div()
+                .flex_shrink_0()
+                .when(highlighted, |this| {
+                    this.rounded_sm()
+                        .bg(rgba_opacity_local(Palette::accent(), 0.32))
+                        .text_color(Palette::foreground())
+                })
+                .child(segment),
+        )
+    });
+    div()
+        .flex()
+        .flex_1()
+        .items_center()
+        .min_w_0()
+        .overflow_hidden()
+        .font_family(font_family)
+        .text_size(px(text_size))
+        .text_color(text_color)
+        .children(segments)
         .into_any_element()
 }
 
@@ -19178,6 +19510,10 @@ fn uniform_list_max_offset(handle: &UniformListScrollHandle) -> gpui::Size<Pixel
     handle.0.borrow().base_handle.max_offset()
 }
 
+const fn picker_is_composer_inverted(kind: OverlayKind) -> bool {
+    matches!(kind, OverlayKind::History | OverlayKind::WorkspaceSearch)
+}
+
 fn move_picker_selection_by_wheel<T: PickerItem>(
     picker: &mut PickerState<T>,
     delta_y: Pixels,
@@ -19188,14 +19524,10 @@ fn move_picker_selection_by_wheel<T: PickerItem>(
 
     let current = picker.selected_index().unwrap_or(0);
     let visual_down = delta_y < px(0.0);
-    // History is painted newest-at-bottom while every other picker follows ranked order.
-    // Wheel navigation is clamped rather than cyclic so a trackpad resting at an edge does
-    // not unexpectedly jump from newest to oldest (or first to last).
-    let storage_forward = if picker.kind == OverlayKind::History {
-        !visual_down
-    } else {
-        visual_down
-    };
+    // Composer-owned History and Workspace Search are painted best/newest-at-bottom while
+    // standalone pickers follow ranked order. Wheel navigation is clamped rather than cyclic.
+    let inverted = picker_is_composer_inverted(picker.kind);
+    let storage_forward = if inverted { !visual_down } else { visual_down };
     let next = if storage_forward {
         current.saturating_add(1).min(picker.ranked.len() - 1)
     } else {
@@ -19505,29 +19837,238 @@ fn choose_local_skill_paths(directories: bool) -> Result<Vec<PathBuf>, String> {
 }
 
 fn workspace_search_item(found: WorkspaceSearchMatch) -> OverlayItem {
-    let location = match (found.line, found.column) {
-        (Some(line), Some(column)) => format!("{line}:{column}"),
-        (Some(line), None) => line.to_string(),
-        _ => "path".to_owned(),
-    };
     let source = match found.source {
         nexus_workspace_search::SearchResultSource::PathWalk => "path",
         nexus_workspace_search::SearchResultSource::Ripgrep => "rg",
         nexus_workspace_search::SearchResultSource::RustFallback => "scan",
     };
-    let preview = found.preview.trim().to_owned();
+    let (primary, secondary) = if found.line.is_none() {
+        let primary = found
+            .relative_path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .map_or_else(
+                || found.relative_path.display().to_string(),
+                ToOwned::to_owned,
+            );
+        let parent = found
+            .relative_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map_or_else(|| ".".to_owned(), |parent| parent.display().to_string());
+        (primary, parent)
+    } else {
+        let location = match (found.line, found.column) {
+            (Some(line), Some(column)) => format!("{line}:{column}"),
+            (Some(line), None) => line.to_string(),
+            _ => String::new(),
+        };
+        let preview = found.preview.trim().to_owned();
+        (
+            preview,
+            if location.is_empty() {
+                found.relative_path.display().to_string()
+            } else {
+                format!("{} · {location}", found.relative_path.display())
+            },
+        )
+    };
     OverlayItem {
         id: workspace_search_path_key(&found.relative_path),
-        primary: found.relative_path.display().to_string(),
-        secondary: if preview.is_empty() {
-            location.clone()
-        } else {
-            format!("{location} · {preview}")
-        },
+        primary,
+        secondary,
         badge: source.to_owned(),
         badge_tone: OverlayBadgeTone::Neutral,
         payload: OverlayPayload::WorkspaceSearch(found),
     }
+}
+
+const WORKSPACE_SEARCH_ROW_PRIMARY_CHARS: usize = 96;
+
+fn workspace_search_row_presentation(
+    found: &WorkspaceSearchMatch,
+    query: &str,
+) -> WorkspaceSearchRowPresentation {
+    if found.line.is_none() {
+        let primary = found
+            .relative_path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .map_or_else(
+                || found.relative_path.display().to_string(),
+                ToOwned::to_owned,
+            );
+        let secondary = found
+            .relative_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map_or_else(|| ".".to_owned(), |parent| parent.display().to_string());
+        let primary_match_ranges = fuzzy_query_ranges(&primary, query);
+        let secondary_match_ranges = if primary_match_ranges.is_empty() {
+            fuzzy_query_ranges(&secondary, query)
+        } else {
+            Vec::new()
+        };
+        let (primary, primary_match_ranges) = excerpt_around_matches(
+            &primary,
+            &primary_match_ranges,
+            WORKSPACE_SEARCH_ROW_PRIMARY_CHARS,
+        );
+        return WorkspaceSearchRowPresentation {
+            primary,
+            secondary,
+            primary_match_ranges,
+            secondary_match_ranges,
+        };
+    }
+
+    let raw_preview = found.preview.trim_end_matches(&['\r', '\n'][..]);
+    let trimmed_preview = raw_preview.trim_start();
+    let leading_bytes = raw_preview.len().saturating_sub(trimmed_preview.len());
+    let mut match_ranges = match (found.match_start, found.match_end) {
+        (Some(start), Some(end)) if end > start && start >= leading_bytes => {
+            let start = start.saturating_sub(leading_bytes);
+            let end = end.saturating_sub(leading_bytes);
+            (end <= trimmed_preview.len()
+                && trimmed_preview.is_char_boundary(start)
+                && trimmed_preview.is_char_boundary(end))
+            .then(|| vec![ByteRange::new(start, end)])
+            .unwrap_or_default()
+        }
+        _ => Vec::new(),
+    };
+    if match_ranges.is_empty() {
+        match_ranges = fuzzy_query_ranges(trimmed_preview, query);
+    }
+    let (primary, primary_match_ranges) = excerpt_around_matches(
+        trimmed_preview,
+        &match_ranges,
+        WORKSPACE_SEARCH_ROW_PRIMARY_CHARS,
+    );
+    let location = match (found.line, found.column) {
+        (Some(line), Some(column)) => format!("{line}:{column}"),
+        (Some(line), None) => line.to_string(),
+        _ => String::new(),
+    };
+    WorkspaceSearchRowPresentation {
+        primary,
+        secondary: if location.is_empty() {
+            found.relative_path.display().to_string()
+        } else {
+            format!("{} · {location}", found.relative_path.display())
+        },
+        primary_match_ranges,
+        secondary_match_ranges: Vec::new(),
+    }
+}
+
+fn fuzzy_query_ranges(value: &str, query: &str) -> Vec<ByteRange> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Vec::new();
+    }
+
+    if let Some(start) = value.find(query) {
+        return vec![ByteRange::new(start, start.saturating_add(query.len()))];
+    }
+
+    let query_chars = query.chars().collect::<Vec<_>>();
+    let mut query_index = 0usize;
+    let mut raw_ranges = Vec::new();
+    let mut chars = value.char_indices().peekable();
+    while let Some((start, character)) = chars.next() {
+        let Some(expected) = query_chars.get(query_index).copied() else {
+            break;
+        };
+        if !character.to_lowercase().eq(expected.to_lowercase()) {
+            continue;
+        }
+        let end = chars.peek().map_or(value.len(), |(index, _)| *index);
+        raw_ranges.push(ByteRange::new(start, end));
+        query_index = query_index.saturating_add(1);
+    }
+    if query_index != query_chars.len() {
+        return Vec::new();
+    }
+
+    let mut merged = Vec::<ByteRange>::new();
+    for range in raw_ranges {
+        if let Some(last) = merged.last_mut()
+            && last.end == range.start
+        {
+            last.end = range.end;
+        } else {
+            merged.push(range);
+        }
+    }
+    merged
+}
+
+fn excerpt_around_matches(
+    value: &str,
+    match_ranges: &[ByteRange],
+    max_chars: usize,
+) -> (String, Vec<ByteRange>) {
+    let characters = value.chars().collect::<Vec<_>>();
+    if characters.len() <= max_chars || max_chars < 8 {
+        return (value.to_owned(), match_ranges.to_vec());
+    }
+
+    let focus = match_ranges.first().and_then(|range| {
+        (range.start <= range.end
+            && range.end <= value.len()
+            && value.is_char_boundary(range.start)
+            && value.is_char_boundary(range.end))
+        .then(|| {
+            (
+                value[..range.start].chars().count(),
+                value[..range.end].chars().count(),
+            )
+        })
+    });
+    let (focus_start, focus_end) = focus.unwrap_or((0, 0));
+    let body_chars = max_chars.saturating_sub(2).max(1);
+    let focus_width = focus_end.saturating_sub(focus_start).min(body_chars);
+    let before = body_chars.saturating_sub(focus_width) / 2;
+    let mut start_char = focus_start.saturating_sub(before);
+    let mut end_char = start_char.saturating_add(body_chars).min(characters.len());
+    if end_char.saturating_sub(start_char) < body_chars {
+        start_char = end_char.saturating_sub(body_chars);
+    }
+    if focus.is_none() {
+        start_char = 0;
+        end_char = body_chars.min(characters.len());
+    }
+
+    let prefix_ellipsis = start_char > 0;
+    let suffix_ellipsis = end_char < characters.len();
+    let body = characters[start_char..end_char].iter().collect::<String>();
+    let prefix_bytes = characters[..start_char].iter().collect::<String>().len();
+    let body_end_bytes = prefix_bytes.saturating_add(body.len());
+    let mut excerpt = String::new();
+    if prefix_ellipsis {
+        excerpt.push('…');
+    }
+    let excerpt_body_offset = excerpt.len();
+    excerpt.push_str(&body);
+    if suffix_ellipsis {
+        excerpt.push('…');
+    }
+
+    let visible_ranges = match_ranges
+        .iter()
+        .filter_map(|range| {
+            let start = range.start.max(prefix_bytes);
+            let end = range.end.min(body_end_bytes);
+            (start < end).then(|| {
+                ByteRange::new(
+                    excerpt_body_offset.saturating_add(start.saturating_sub(prefix_bytes)),
+                    excerpt_body_offset.saturating_add(end.saturating_sub(prefix_bytes)),
+                )
+            })
+        })
+        .collect();
+    (excerpt, visible_ranges)
 }
 
 fn workspace_search_path_key(path: &Path) -> String {
@@ -19842,12 +20383,22 @@ fn build_workspace_search_preview(
             relative_path.display()
         )
     })?;
+    let extension = relative_path
+        .extension()
+        .and_then(|value| value.to_str())
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned);
     if metadata.is_dir() {
         return Ok(WorkspaceSearchPreview {
             relative_path: relative_path.to_path_buf(),
             is_directory: true,
             matched_by_path: true,
             hunks: Vec::new(),
+            full_lines: Arc::from(Vec::<WorkspaceSearchPreviewLine>::new()),
+            total_lines: None,
+            total_characters: None,
+            extension,
+            first_match_line_index: None,
             warning: None,
         });
     }
@@ -19858,21 +20409,17 @@ fn build_workspace_search_preview(
         ));
     }
     let matched_by_path = matches.iter().all(|entry| entry.line.is_none());
-    if matched_by_path {
-        return Ok(WorkspaceSearchPreview {
-            relative_path: relative_path.to_path_buf(),
-            is_directory: false,
-            matched_by_path: true,
-            hunks: Vec::new(),
-            warning: None,
-        });
-    }
     if metadata.len() > max_file_bytes {
         return Ok(WorkspaceSearchPreview {
             relative_path: relative_path.to_path_buf(),
             is_directory: false,
-            matched_by_path: false,
+            matched_by_path,
             hunks: Vec::new(),
+            full_lines: Arc::from(Vec::<WorkspaceSearchPreviewLine>::new()),
+            total_lines: None,
+            total_characters: None,
+            extension,
+            first_match_line_index: None,
             warning: Some(format!(
                 "Preview skipped because the file is {} bytes; the configured limit is {} bytes.",
                 metadata.len(),
@@ -19890,8 +20437,13 @@ fn build_workspace_search_preview(
         return Ok(WorkspaceSearchPreview {
             relative_path: relative_path.to_path_buf(),
             is_directory: false,
-            matched_by_path: false,
+            matched_by_path,
             hunks: Vec::new(),
+            full_lines: Arc::from(Vec::<WorkspaceSearchPreviewLine>::new()),
+            total_lines: None,
+            total_characters: None,
+            extension,
+            first_match_line_index: None,
             warning: Some("Binary content is not rendered in Search Review.".to_owned()),
         });
     }
@@ -19901,7 +20453,12 @@ fn build_workspace_search_preview(
             relative_path.display()
         )
     })?;
-    let source_lines = text.lines().collect::<Vec<_>>();
+    let total_characters = text.chars().count();
+    let source_lines = text
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .collect::<Vec<_>>();
+    let total_lines = source_lines.len();
     let mut matched_lines = matches
         .iter()
         .filter_map(|entry| entry.line)
@@ -19909,86 +20466,110 @@ fn build_workspace_search_preview(
         .collect::<Vec<_>>();
     matched_lines.sort_unstable();
     matched_lines.dedup();
-    let no_valid_content_lines = matched_lines.is_empty();
-    if no_valid_content_lines {
-        return Ok(WorkspaceSearchPreview {
-            relative_path: relative_path.to_path_buf(),
-            is_directory: false,
-            matched_by_path: true,
-            hunks: Vec::new(),
-            warning: None,
+
+    let mut first_match_line_index = None;
+    let mut full_lines = Vec::with_capacity(source_lines.len());
+    for (index, source_line) in source_lines.iter().enumerate() {
+        let line_number = u32::try_from(index.saturating_add(1)).unwrap_or(u32::MAX);
+        let line_text = (*source_line).to_owned();
+        let mut match_ranges = matches
+            .iter()
+            .filter(|entry| entry.line == Some(line_number))
+            .filter_map(|entry| {
+                let start = entry.match_start?;
+                let end = entry.match_end?;
+                (start < end
+                    && end <= line_text.len()
+                    && line_text.is_char_boundary(start)
+                    && line_text.is_char_boundary(end))
+                .then_some(ByteRange::new(start, end))
+            })
+            .collect::<Vec<_>>();
+        if !matched_by_path && !query.is_empty() {
+            match_ranges.extend(
+                line_text
+                    .match_indices(query)
+                    .map(|(start, found)| ByteRange::new(start, start + found.len())),
+            );
+        }
+        match_ranges.sort_by_key(|range| (range.start, range.end));
+        match_ranges.dedup_by_key(|range| (range.start, range.end));
+        if first_match_line_index.is_none() && !match_ranges.is_empty() {
+            first_match_line_index = Some(index);
+        }
+        full_lines.push(WorkspaceSearchPreviewLine {
+            line_number,
+            text: line_text,
+            match_ranges,
         });
     }
+    let full_lines: Arc<[WorkspaceSearchPreviewLine]> = Arc::from(full_lines);
 
-    let last_line = source_lines.len().min(u32::MAX as usize) as u32;
-    let mut ranges = matched_lines
-        .iter()
-        .map(|line| {
-            (
-                line.saturating_sub(context_lines).max(1),
-                line.saturating_add(context_lines).min(last_line),
-            )
-        })
-        .collect::<Vec<_>>();
-    ranges.sort_unstable();
-    let mut merged_ranges = Vec::<(u32, u32)>::new();
-    for (start, end) in ranges {
-        if let Some((_, previous_end)) = merged_ranges.last_mut()
-            && start <= previous_end.saturating_add(1)
-        {
-            *previous_end = (*previous_end).max(end);
-        } else {
-            merged_ranges.push((start, end));
-        }
-    }
-
-    let mut hunks = Vec::with_capacity(merged_ranges.len());
-    for (start_line, end_line) in merged_ranges {
-        let mut lines = Vec::with_capacity((end_line - start_line + 1) as usize);
-        for line_number in start_line..=end_line {
-            let line_text = source_lines[(line_number - 1) as usize].to_owned();
-            let mut match_ranges = matches
-                .iter()
-                .filter(|entry| entry.line == Some(line_number))
-                .filter_map(|entry| {
-                    let start = entry.match_start?;
-                    let end = entry.match_end?;
-                    (start <= end
-                        && end <= line_text.len()
-                        && line_text.is_char_boundary(start)
-                        && line_text.is_char_boundary(end))
-                    .then_some(ByteRange::new(start, end))
-                })
-                .collect::<Vec<_>>();
-            if match_ranges.is_empty() && !query.is_empty() {
-                match_ranges.extend(
-                    line_text
-                        .match_indices(query)
-                        .map(|(start, found)| ByteRange::new(start, start + found.len())),
-                );
+    let mut hunks = Vec::new();
+    if !matched_by_path && !matched_lines.is_empty() {
+        let last_line = source_lines.len().min(u32::MAX as usize) as u32;
+        let mut ranges = matched_lines
+            .iter()
+            .map(|line| {
+                (
+                    line.saturating_sub(context_lines).max(1),
+                    line.saturating_add(context_lines).min(last_line),
+                )
+            })
+            .collect::<Vec<_>>();
+        ranges.sort_unstable();
+        let mut merged_ranges = Vec::<(u32, u32)>::new();
+        for (start, end) in ranges {
+            if let Some((_, previous_end)) = merged_ranges.last_mut()
+                && start <= previous_end.saturating_add(1)
+            {
+                *previous_end = (*previous_end).max(end);
+            } else {
+                merged_ranges.push((start, end));
             }
-            match_ranges.sort_by_key(|range| (range.start, range.end));
-            match_ranges.dedup_by_key(|range| (range.start, range.end));
-            lines.push(WorkspaceSearchPreviewLine {
-                line_number,
-                text: line_text,
-                match_ranges,
+        }
+
+        hunks.reserve(merged_ranges.len());
+        for (start_line, end_line) in merged_ranges {
+            let start_index = (start_line - 1) as usize;
+            let end_index = end_line as usize;
+            let lines = full_lines[start_index..end_index].to_vec();
+            hunks.push(WorkspaceSearchPreviewHunk {
+                start_line,
+                end_line,
+                lines,
             });
         }
-        hunks.push(WorkspaceSearchPreviewHunk {
-            start_line,
-            end_line,
-            lines,
-        });
     }
 
     Ok(WorkspaceSearchPreview {
         relative_path: relative_path.to_path_buf(),
         is_directory: false,
-        matched_by_path: false,
+        matched_by_path,
         hunks,
+        full_lines,
+        total_lines: Some(total_lines),
+        total_characters: Some(total_characters),
+        extension,
+        first_match_line_index,
         warning: None,
     })
+}
+
+fn workspace_search_preview_status(preview: &WorkspaceSearchPreview) -> String {
+    if preview.is_directory {
+        return "Directory".to_owned();
+    }
+    let extension = preview
+        .extension
+        .as_deref()
+        .map_or_else(|| "no extension".to_owned(), |value| format!(".{value}"));
+    match (preview.total_lines, preview.total_characters) {
+        (Some(lines), Some(characters)) => {
+            format!("{lines} lines · {characters} characters · {extension}")
+        }
+        _ => format!("Text statistics unavailable · {extension}"),
+    }
 }
 
 fn brief_status(message: &str) -> String {
@@ -22389,7 +22970,7 @@ mod tests {
         is_internal_command_draft, is_left_key, is_overlay_enter_artifact, is_right_key,
         is_tab_key, is_up_key, known_internal_command, merge_timeline_output,
         move_picker_selection_by_wheel, normalize_foreground_paste,
-        output_line_offset_to_item_index, prompt_history_matches,
+        output_line_offset_to_item_index, picker_is_composer_inverted, prompt_history_matches,
         remove_inserted_newline_before_cursor, running_command_status,
         selected_timeline_block_ids_for, shell_diagnostics_enabled, skill_gui_arguments,
         snapshot_has_meaningful_activity, snapshot_repaint_required, snapshot_semantic_refreshes,
@@ -22398,7 +22979,8 @@ mod tests {
         terminal_grid_needs_sync, terminal_hard_wrap_ranges, terminal_row_geometry,
         terminal_scene_source, timeline_fallback_item_range, timeline_overdraw_pixels,
         timeline_selection_range_for, timeline_text_drag_exceeded, transcript_line_selection_range,
-        virtual_output_total_lines, workspace_search_path_key,
+        virtual_output_total_lines, workspace_search_path_key, workspace_search_preview_status,
+        workspace_search_row_presentation,
     };
     use crate::semantic_output::ipv4_segments;
     use gpui::{Keystroke, bounds, point, px, size};
@@ -23077,6 +23659,27 @@ mod tests {
         assert!(!move_picker_selection_by_wheel(&mut history, px(-24.0),));
         assert_eq!(history.selected_index(), Some(0));
         assert!(!move_picker_selection_by_wheel(&mut history, px(0.0),));
+
+        let mut workspace_search = PickerState::new(OverlayKind::WorkspaceSearch, String::new(), 0);
+        workspace_search.replace_items(vec![
+            WheelItem("alpha"),
+            WheelItem("beta"),
+            WheelItem("gamma"),
+        ]);
+        assert_eq!(workspace_search.selected_index(), Some(0));
+        assert!(move_picker_selection_by_wheel(
+            &mut workspace_search,
+            px(24.0),
+        ));
+        assert_eq!(workspace_search.selected_index(), Some(1));
+        workspace_search.selected_id = Some("alpha");
+        assert!(!move_picker_selection_by_wheel(
+            &mut workspace_search,
+            px(-24.0),
+        ));
+        assert!(picker_is_composer_inverted(OverlayKind::History));
+        assert!(picker_is_composer_inverted(OverlayKind::WorkspaceSearch));
+        assert!(!picker_is_composer_inverted(OverlayKind::Completion));
     }
 
     #[test]
@@ -23192,6 +23795,52 @@ mod tests {
             workspace_search_path_key(&path),
             "workspace-search:src/lib.rs"
         );
+    }
+
+    #[test]
+    fn workspace_search_content_row_leads_with_excerpt_and_keeps_path_location_secondary() {
+        let found = WorkspaceSearchMatch {
+            id: Uuid::new_v4(),
+            relative_path: PathBuf::from("app/features/tts/service.py"),
+            line: Some(37),
+            column: Some(8),
+            preview: format!("{}function{}", "x".repeat(80), "y".repeat(80)),
+            match_start: Some(80),
+            match_end: Some(88),
+            source: SearchResultSource::Ripgrep,
+        };
+        let presentation = workspace_search_row_presentation(&found, "function");
+        assert!(presentation.primary.starts_with('…'));
+        assert!(presentation.primary.ends_with('…'));
+        assert!(presentation.primary.contains("function"));
+        assert_eq!(presentation.secondary, "app/features/tts/service.py · 37:8");
+        let highlighted = presentation
+            .primary_match_ranges
+            .first()
+            .and_then(|range| presentation.primary.get(range.start..range.end));
+        assert_eq!(highlighted, Some("function"));
+    }
+
+    #[test]
+    fn workspace_search_path_row_uses_leaf_name_and_parent_directory() {
+        let found = WorkspaceSearchMatch {
+            id: Uuid::new_v4(),
+            relative_path: PathBuf::from("app/features/function_helpers.rs"),
+            line: None,
+            column: None,
+            preview: "app/features/function_helpers.rs".to_owned(),
+            match_start: None,
+            match_end: None,
+            source: SearchResultSource::PathWalk,
+        };
+        let presentation = workspace_search_row_presentation(&found, "function");
+        assert_eq!(presentation.primary, "function_helpers.rs");
+        assert_eq!(presentation.secondary, "app/features");
+        let highlighted = presentation
+            .primary_match_ranges
+            .first()
+            .and_then(|range| presentation.primary.get(range.start..range.end));
+        assert_eq!(highlighted, Some("function"));
     }
 
     #[test]
@@ -24140,6 +24789,95 @@ mod tests {
             .find(|line| line.line_number == 4)
             .expect("matched line");
         assert_eq!(matched.match_ranges, vec![ByteRange::new(5, 11)]);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn workspace_search_full_file_preview_highlights_all_literal_matches_and_reports_stats() {
+        let root =
+            std::env::temp_dir().join(format!("nexus-search-full-preview-{}", Uuid::new_v4()));
+        fs::create_dir_all(root.join("src")).expect("create full search preview fixture");
+        let path = root.join("src/example.py");
+        let contents = "zero\nneedle needle\nmiddle\nneedle\nlast\n";
+        fs::write(&path, contents).expect("write full search preview fixture");
+        let found = WorkspaceSearchMatch {
+            id: Uuid::new_v4(),
+            relative_path: PathBuf::from("src/example.py"),
+            line: Some(2),
+            column: Some(1),
+            preview: "needle needle".to_owned(),
+            match_start: Some(0),
+            match_end: Some(6),
+            source: SearchResultSource::Ripgrep,
+        };
+
+        let preview = build_workspace_search_preview(
+            &root,
+            PathBuf::from("src/example.py").as_path(),
+            "needle",
+            &[found],
+            1,
+            1024 * 1024,
+        )
+        .expect("build full search preview");
+        assert_eq!(preview.total_lines, Some(6));
+        assert_eq!(preview.total_characters, Some(contents.chars().count()));
+        assert_eq!(preview.extension.as_deref(), Some("py"));
+        assert_eq!(preview.first_match_line_index, Some(1));
+        assert_eq!(preview.full_lines.len(), 6);
+        assert_eq!(
+            preview.full_lines[1].match_ranges,
+            vec![ByteRange::new(0, 6), ByteRange::new(7, 13)]
+        );
+        assert_eq!(
+            preview.full_lines[3].match_ranges,
+            vec![ByteRange::new(0, 6)]
+        );
+        assert_eq!(preview.hunks.len(), 1);
+        assert_eq!(preview.hunks[0].start_line, 1);
+        assert_eq!(preview.hunks[0].end_line, 3);
+        assert_eq!(
+            workspace_search_preview_status(&preview),
+            format!("6 lines · {} characters · .py", contents.chars().count())
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn workspace_search_path_only_preview_does_not_fake_content_highlights() {
+        let root =
+            std::env::temp_dir().join(format!("nexus-search-path-preview-{}", Uuid::new_v4()));
+        fs::create_dir_all(root.join("needle")).expect("create path search preview fixture");
+        let path = root.join("needle/example.txt");
+        fs::write(&path, "needle in content\n").expect("write path search preview fixture");
+        let found = WorkspaceSearchMatch {
+            id: Uuid::new_v4(),
+            relative_path: PathBuf::from("needle/example.txt"),
+            line: None,
+            column: None,
+            preview: String::new(),
+            match_start: None,
+            match_end: None,
+            source: SearchResultSource::PathWalk,
+        };
+
+        let preview = build_workspace_search_preview(
+            &root,
+            PathBuf::from("needle/example.txt").as_path(),
+            "needle",
+            &[found],
+            1,
+            1024 * 1024,
+        )
+        .expect("build path-only search preview");
+        assert!(preview.matched_by_path);
+        assert!(preview.hunks.is_empty());
+        assert!(
+            preview
+                .full_lines
+                .iter()
+                .all(|line| line.match_ranges.is_empty())
+        );
         let _ = fs::remove_dir_all(root);
     }
 
