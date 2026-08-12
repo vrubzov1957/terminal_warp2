@@ -1163,3 +1163,20 @@ The supplied `it105run.md` shows that backend/PTY attachment is not the ~2 s bot
 
 Run the canonical native gates and then `NEXUS_SEMANTIC_TRACE=1 ./scripts/run-dev.sh` (without `NEXUS_SEMANTIC_PAINT_TRACE` for latency judgment). Verify immediate draft editing, preserved pre-Ready Enter, post-Ready semantic reprocessing, and `github-backup -> KnownAlias -> CommandExact`.
 
+
+## Iteration 108 target-Mac acceptance — alternate-screen PTY geometry
+
+Iteration 108 fixes the ownership handoff between measured native/block PTY geometry and `gpui-terminal` capture geometry. The hidden terminal mirror now tracks block-mode rows/columns, and both PTY resize owners share the last issued winsize so entering and leaving Vim/tmux cannot inherit a stale grid merely because one owner missed the other's update.
+
+Run:
+
+```bash
+python3 scripts/validate-iteration-108.py
+cargo fmt --all -- --check
+./scripts/cargo-nexus.sh check --workspace --all-targets --all-features
+./scripts/cargo-nexus.sh clippy --workspace --all-targets --all-features -- -D warnings
+./scripts/cargo-nexus.sh test --workspace --all-features
+just run
+```
+
+Manual runtime proof must cover native/block → alternate screen → native/block, live resize while the TUI is active, macOS fullscreen enter/exit, and the supplied current-vs-Ghostty case. `stty size`/Vim rows+columns should follow the visible capture while the TUI is active and return to the measured block viewport after exit. Ordinary non-fullscreen block wrapping must remain unchanged.

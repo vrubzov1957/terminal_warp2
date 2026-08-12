@@ -1,3 +1,11 @@
+# Iteration 108 — fullscreen capture PTY geometry handoff
+
+**Status: PARTIAL (2026-08-12).** The supplied current-vs-Ghostty screenshots expose a terminal-core handoff bug rather than a Vim-specific issue. Native/block mode resized the real PTY from the measured timeline viewport while the hidden `TerminalView` mirror retained an independent grid; visible capture then relied on a `gpui-terminal` callback that fires only when that internal grid changes. Capture-issued PTY dimensions were also not reflected back into `PaneView`, so leaving a TUI could skip the return resize. Iteration 108 shares the latest issued winsize across both geometry owners and keeps the hidden mirror aligned with block-mode rows/columns. `TerminalView` remains the sole geometry owner while capture is visible. A true alternate-screen capture also temporarily suppresses the persistent side-panel overlay without changing its saved open/closed state, so the TUI gets an unobstructed pane and the panel returns after exit. No native/block layout, shell or dependency architecture is replaced. Native Rust/macOS runtime proof remains required on the target Mac.
+
+See `docs/ITERATION_108_FULLSCREEN_CAPTURE_PTY_GEOMETRY_2026-08-12.md`.
+
+---
+
 # Iteration 106 — editable startup composer / deferred adornments
 
 **Status: PARTIAL (2026-08-12).** `it105run.md` resolves the startup regression attribution: PTY/process work is ~9–20 ms and first terminal snapshots arrive in ~12–188 ms, but Nexus waits ~2087–2701 ms from integration load to the first user zsh `precmd`. The post-prompt batched shell catalog then commits in ~0.81–0.96 ms, so alias discovery is already off the critical prompt path. Iteration 106 makes the existing native draft editor usable throughout local startup, keeps Enter/PTY writes gated until verified `Ready`, and defers path/history/semantic/Cactus adornments until that transition. Identical global shell catalogs are no-op replacements, but every pane still reclassifies its own draft when its catalog generation arrives. Native Rust/zsh/macOS GPUI validation remains required.

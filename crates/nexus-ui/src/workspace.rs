@@ -9020,6 +9020,13 @@ impl WorkspaceView {
     }
 }
 
+fn side_panel_visible_for_terminal_surface(
+    side_panel_open: bool,
+    alternate_screen_capture: bool,
+) -> bool {
+    side_panel_open && !alternate_screen_capture
+}
+
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(tab) = self.tabs.get(self.active_tab) {
@@ -9028,6 +9035,9 @@ impl Render for WorkspaceView {
                 .update_active_context(tab.pane.read(cx).context_snapshot());
         }
         let active_pane = self.tabs.get(self.active_tab).map(|tab| tab.pane.clone());
+        let alternate_screen_capture = active_pane
+            .as_ref()
+            .is_some_and(|pane| pane.read(cx).alternate_screen_capture_active());
         let ssh_connection_overlay = self.render_ssh_connection_overlay(cx).into_any_element();
         div()
             .relative()
@@ -9095,20 +9105,29 @@ impl Render for WorkspaceView {
                                     .child(ssh_connection_overlay),
                             )
                         })
-                        .when(self.side_panel_open, |this| {
-                            // The panel overlays the terminal instead of participating in flex
-                            // sizing, so PTY columns and virtual block wrapping stay stable.
-                            this.child(
-                                div()
-                                    .absolute()
-                                    .top(px(0.0))
-                                    .right(px(0.0))
-                                    .bottom(px(0.0))
-                                    .w(px(320.0))
-                                    .occlude()
-                                    .child(self.render_side_panel(cx)),
-                            )
-                        }),
+                        .when(
+                            side_panel_visible_for_terminal_surface(
+                                self.side_panel_open,
+                                alternate_screen_capture,
+                            ),
+                            |this| {
+                                // The panel overlays native/block terminal content instead of
+                                // participating in flex sizing, so PTY columns and virtual block
+                                // wrapping stay stable. A true alternate-screen application gets
+                                // the unobstructed terminal surface; the panel state is preserved
+                                // and it reappears when the application returns to normal screen.
+                                this.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(0.0))
+                                        .right(px(0.0))
+                                        .bottom(px(0.0))
+                                        .w(px(320.0))
+                                        .occlude()
+                                        .child(self.render_side_panel(cx)),
+                                )
+                            },
+                        ),
                 )
             })
             .when(self.screen == WorkspaceScreen::Settings, |this| {
@@ -10433,10 +10452,19 @@ mod tests {
         MASCOT_EFFECTIVE_MAX_FPS, SettingsSection, SshTabPresence,
         WORKSPACE_TOPOLOGY_IDLE_POLL_INTERVAL, WORKSPACE_TOPOLOGY_POLL_INTERVAL,
         ai_provider_selection_label, ellipsize_middle, format_bytes, mascot_frame_delay,
-        remote_path_display, settings_section_matches, ssh_presence_status, tail_tab_title,
+        remote_path_display, settings_section_matches, side_panel_visible_for_terminal_surface,
+        ssh_presence_status, tail_tab_title,
     };
     use nexus_domain::AiProviderProfile;
     use nexus_ssh::{ConnectionStatus, RemotePath};
+
+    #[test]
+    fn alternate_screen_temporarily_suppresses_side_panel_without_changing_normal_modes() {
+        assert!(side_panel_visible_for_terminal_surface(true, false));
+        assert!(!side_panel_visible_for_terminal_surface(true, true));
+        assert!(!side_panel_visible_for_terminal_surface(false, false));
+        assert!(!side_panel_visible_for_terminal_surface(false, true));
+    }
 
     #[test]
     fn workspace_periodic_work_uses_a_bounded_refresh_budget() {

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.108 — 2026-08-12
+
+- Fixed stale fullscreen PTY dimensions by sharing the latest issued winsize between native/block measurement and `TerminalView` capture.
+- Synchronized the hidden `TerminalView` grid to block-mode rows/columns before alternate-screen takeover so the capture resize callback cannot be suppressed by stale mirror geometry.
+- Preserved `TerminalView` as the sole PTY geometry owner while classic/alternate-screen capture is visible; no Vim/tmux detection, second capture estimator or new dependency was added.
+- True alternate-screen capture temporarily suppresses the persistent side-panel overlay without changing the user's panel state, so the full TUI surface is unobstructed and the panel returns after exit.
+- Added focused static/Rust regression contracts plus a width-safe capture flex minimum for the supplied current-vs-Ghostty case.
+
 ## 0.3.106 — 2026-08-12
 
 - Decoupled local draft interactivity from shell prompt readiness: the existing native composer can accept edits while PTY/user-zsh startup continues, while Enter remains strictly blocked until the verified prompt is `Ready`.

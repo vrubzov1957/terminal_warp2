@@ -87,6 +87,7 @@ use nexus_workspace_search::{
     SearchCompletionState as WorkspaceSearchCompletionState, WorkspaceSearchMatch,
     WorkspaceSearchMode, WorkspaceSearchRequest,
 };
+use parking_lot::Mutex;
 use regex::{Regex, RegexBuilder};
 use std::{
     cell::RefCell,
@@ -2919,6 +2920,7 @@ pub struct PaneView {
     terminal: Option<Entity<TerminalView>>,
     terminal_render_active: Option<Arc<AtomicBool>>,
     pty_resize: Option<ResizeHandle>,
+    pty_dimensions_state: Arc<Mutex<Option<TerminalDimensions>>>,
     last_pty_dimensions: Option<TerminalDimensions>,
     composer: Entity<InputState>,
     composer_enhanced: bool,
@@ -3310,6 +3312,7 @@ impl PaneView {
             terminal: None,
             terminal_render_active: None,
             pty_resize: None,
+            pty_dimensions_state: Arc::new(Mutex::new(None)),
             last_pty_dimensions: None,
             composer: composer.clone(),
             composer_enhanced: false,
@@ -3435,7 +3438,7 @@ impl PaneView {
             cx.on_next_frame(window, |_this, window, cx| {
                 cx.on_next_frame(window, |this, window, cx| {
                     this.sync_composer_auto_grow_limit(window, cx);
-                    this.sync_pty_dimensions(window);
+                    this.sync_pty_dimensions(window, cx);
                 });
             });
         });
@@ -3766,7 +3769,7 @@ impl PaneView {
         self.route_focus(self.effective_mode(), window, cx);
     }
 
-    fn sync_pty_dimensions(&mut self, window: &mut Window) {
+    fn sync_pty_dimensions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mode = self.effective_mode();
         let capture_visible = self.tab_active
             && (matches!(
@@ -3779,6 +3782,13 @@ impl PaneView {
             ));
         if let Some(render_active) = self.terminal_render_active.as_ref() {
             render_active.store(capture_visible, Ordering::Release);
+        }
+        // TerminalView's capture callback runs inside its own entity render, so it cannot mutate
+        // PaneView directly. Pull the latest issued PTY winsize into the pane before deciding which
+        // surface owns geometry. This is also what makes capture -> block transitions resize back
+        // even when the new block dimensions equal the block dimensions from before the capture.
+        if let Some(dimensions) = *self.pty_dimensions_state.lock() {
+            self.last_pty_dimensions = Some(dimensions);
         }
         if capture_visible {
             // TerminalView owns the geometry for real grid/capture surfaces. Sending a second,
@@ -3836,7 +3846,8 @@ impl PaneView {
             pixel_height: ((usable_height / px(1.0)).round() as usize).clamp(1, u16::MAX as usize)
                 as u16,
         };
-        if self.last_pty_dimensions != Some(dimensions) {
+        let tracked_pty_dimensions = *self.pty_dimensions_state.lock();
+        if tracked_pty_dimensions != Some(dimensions) {
             tracing::debug!(
                 cols = dimensions.cols,
                 rows = dimensions.rows,
@@ -3845,7 +3856,30 @@ impl PaneView {
                 "resizing PTY from measured timeline viewport"
             );
             resize.resize(dimensions);
-            self.last_pty_dimensions = Some(dimensions);
+            *self.pty_dimensions_state.lock() = Some(dimensions);
+        }
+        self.last_pty_dimensions = Some(dimensions);
+
+        // TerminalView remains the lossless terminal-state mirror while semantic blocks own the
+        // visible surface. Keep that hidden grid on the exact block-mode PTY rows/columns. If the
+        // mirror is left stale, a later alternate-screen takeover can measure a capture canvas
+        // that happens to match the stale grid; gpui-terminal then sees no internal size change
+        // and suppresses its PTY resize callback, leaving Vim/tmux with the old winsize.
+        // TerminalView::resize() changes only its mirror grid and does not invoke the PTY callback,
+        // so block mode keeps one resize owner. Once capture is visible, the early return above
+        // makes TerminalView's measured canvas the sole PTY geometry owner again.
+        if let Some(terminal) = self.terminal.clone() {
+            let (terminal_cols, terminal_rows) = terminal.read(cx).dimensions();
+            if terminal_grid_needs_sync(terminal_cols, terminal_rows, dimensions) {
+                terminal.update(cx, |terminal, _| {
+                    terminal.resize(usize::from(dimensions.cols), usize::from(dimensions.rows));
+                });
+                tracing::debug!(
+                    cols = dimensions.cols,
+                    rows = dimensions.rows,
+                    "synchronized hidden TerminalView grid with block-mode PTY geometry"
+                );
+            }
         }
     }
 
@@ -3873,6 +3907,7 @@ impl PaneView {
         self.session = Some(handle.clone());
         self.terminal_render_active = Some(terminal_render_active);
         self.pty_resize = Some(resize.clone());
+        *self.pty_dimensions_state.lock() = None;
         self.last_pty_dimensions = None;
         let attached_at = Instant::now();
         let ui_elapsed = self.session_bootstrap_started_at.elapsed();
@@ -3912,6 +3947,7 @@ impl PaneView {
         };
         let interrupt_session = handle.clone();
         let terminal_resize = resize.clone();
+        let terminal_dimensions_state = self.pty_dimensions_state.clone();
         let terminal = cx.new(|cx| {
             TerminalView::new(
                 writer,
@@ -3920,12 +3956,14 @@ impl PaneView {
                 cx,
             )
             .with_resize_callback(move |cols, rows| {
-                terminal_resize.resize(TerminalDimensions {
+                let dimensions = TerminalDimensions {
                     cols: cols.min(u16::MAX as usize) as u16,
                     rows: rows.min(u16::MAX as usize) as u16,
                     pixel_width: 0,
                     pixel_height: 0,
-                });
+                };
+                terminal_resize.resize(dimensions);
+                *terminal_dimensions_state.lock() = Some(dimensions);
             })
             .with_key_handler(move |event| {
                 if event.keystroke.modifiers.control
@@ -4338,6 +4376,14 @@ impl PaneView {
     #[must_use]
     pub fn pane_kind(&self) -> PaneKind {
         self.snapshot.pane_kind.clone()
+    }
+
+    #[must_use]
+    pub fn alternate_screen_capture_active(&self) -> bool {
+        matches!(
+            self.effective_mode(),
+            InteractionMode::AlternateScreenCapture
+        )
     }
 
     #[must_use]
@@ -10363,6 +10409,7 @@ impl PaneView {
             .key_context("NexusTerminalCapture")
             .w_full()
             .flex_1()
+            .min_w_0()
             .min_h_0()
             .overflow_hidden()
             .bg(Palette::background())
@@ -16005,10 +16052,18 @@ impl PaneView {
     }
 }
 
+fn terminal_grid_needs_sync(
+    terminal_cols: usize,
+    terminal_rows: usize,
+    dimensions: TerminalDimensions,
+) -> bool {
+    terminal_cols != usize::from(dimensions.cols) || terminal_rows != usize::from(dimensions.rows)
+}
+
 impl Render for PaneView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let render_started = Instant::now();
-        self.sync_pty_dimensions(window);
+        self.sync_pty_dimensions(window, cx);
         let mode = self.effective_mode();
         let inline_capture_visible = inline_capture_visible_for(
             mode,
@@ -22274,10 +22329,10 @@ mod tests {
         snapshot_has_meaningful_activity, snapshot_repaint_required, snapshot_semantic_refreshes,
         stabilized_bootstrap_phase, styled_line_display_width, styled_line_fits_terminal_row,
         syntax_highlight_ranges, terminal_ascii_repertoire, terminal_ascii_row_source,
-        terminal_hard_wrap_ranges, terminal_row_geometry, terminal_scene_source,
-        timeline_fallback_item_range, timeline_overdraw_pixels, timeline_selection_range_for,
-        timeline_text_drag_exceeded, transcript_line_selection_range, virtual_output_total_lines,
-        workspace_search_path_key,
+        terminal_grid_needs_sync, terminal_hard_wrap_ranges, terminal_row_geometry,
+        terminal_scene_source, timeline_fallback_item_range, timeline_overdraw_pixels,
+        timeline_selection_range_for, timeline_text_drag_exceeded, transcript_line_selection_range,
+        virtual_output_total_lines, workspace_search_path_key,
     };
     use crate::semantic_output::ipv4_segments;
     use gpui::{Keystroke, bounds, point, px, size};
@@ -22285,7 +22340,7 @@ mod tests {
     use nexus_domain::{
         BlockId, BlockRecord, BlockStatus, ByteRange, CommandSource, InteractionMode, PaneId,
         PaneKind, ProjectionSnapshot, RemoteInteractionMode, SessionId, SessionStatus, StyledLine,
-        StyledRun, TerminalModes, TextStyle,
+        StyledRun, TerminalDimensions, TerminalModes, TextStyle,
     };
     use nexus_ergonomics::{
         CommandDecoration, CommandValidityState, CompletionSource, InputSemanticKind,
@@ -22659,6 +22714,21 @@ mod tests {
             terminal_scene_source(&output, 0, 1, 20).unwrap_err(),
             TerminalSceneRejectReason::UnsupportedControl
         );
+    }
+
+    #[test]
+    fn hidden_terminal_grid_tracks_block_pty_before_capture_handoff() {
+        let dimensions = TerminalDimensions {
+            cols: 173,
+            rows: 52,
+            pixel_width: 1_440,
+            pixel_height: 900,
+        };
+
+        assert!(terminal_grid_needs_sync(120, 36, dimensions));
+        assert!(terminal_grid_needs_sync(173, 36, dimensions));
+        assert!(terminal_grid_needs_sync(120, 52, dimensions));
+        assert!(!terminal_grid_needs_sync(173, 52, dimensions));
     }
 
     #[test]
