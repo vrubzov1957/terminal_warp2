@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.112 — 2026-08-12
+
+- Fixed Combined Workspace Search path false positives by matching `PathWalk` only against the leaf file/directory name; parent directories are display context only.
+- Replaced lossy path-key deduplication with grouped per-file content variants: one row stays visible while `n/total` preserves every content location and `Tab` cycles excerpts/locations in place.
+- Added a dedicated Workspace Search Tab action/key context so the shared composer cannot route Tab into completion/input while the search picker owns it.
+- Collapsed Search Review's two top toolbars into one compact 40 px header with concise search/location context and `Open`, `Folder`, `Full/Matches`, `Esc` controls.
+- Preserved iteration-111 worker-precomputed highlights and `uniform_list` full-file virtualization; no render-time file read/query scan was added.
+
 
 ## 0.3.111 — 2026-08-12
 

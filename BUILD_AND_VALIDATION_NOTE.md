@@ -1232,3 +1232,39 @@ Run the normal native gates, then verify Workspace Search interactively:
 5. Verify compact row spacing and the bottom status strip (`lines · characters · extension`) on files with/without extension and trailing newline.
 6. Path-only result: Full file may be displayed, but query text occurring coincidentally in the file body must not be highlighted as a content-search hit.
 7. Profile scroll/selection in Full file mode: only visible `uniform_list` rows should materialize; there must be no per-frame filesystem read/query rescan and no continuous idle repaint caused by Search Review.
+
+
+# Iteration 112 target-macOS acceptance
+
+Iteration 111 is user-confirmed to compile. Iteration 112 changes Workspace Search grouping/key routing and Search Review chrome, so the exact candidate must still pass native formatting/type/Clippy/tests and live GPUI interaction before `current` is advanced.
+
+Run from a clean extraction:
+
+```bash
+./scripts/bootstrap-macos.sh
+just verify-gpui-patch
+cargo fmt --all -- --check
+./scripts/cargo-nexus.sh check --workspace --all-targets --all-features
+./scripts/cargo-nexus.sh clippy --workspace --all-targets --all-features -- -D warnings
+./scripts/cargo-nexus.sh test --workspace --all-features
+python3 scripts/static-validate.py
+python3 scripts/validate-iteration-111.py
+python3 scripts/validate-iteration-112.py
+zsh -n assets/shell-integration/nexus-zsh-integration.zsh
+bash -n assets/shell-integration/nexus-bash-integration.bash
+cargo build -p nexus-app --release
+just run
+```
+
+Focused acceptance:
+
+1. Open `Cmd+Shift+F` and search `func` in a project where an ancestor directory contains fuzzy `f/u/n/c` characters but a leaf such as `service.py` does not. That leaf must not appear with a `path` badge solely because of its parents. A real leaf such as `function_helpers.rs` may appear.
+2. For a path result, first line is only the leaf file/directory name with query highlighting; the muted second line is only its parent directory and has no query highlight.
+3. For a file with four content matches, only one row is shown. The counter starts at `1/4` immediately before `rg`/`scan`; pressing plain Tab cycles `2/4`, `3/4`, `4/4`, `1/4` and changes the first-line excerpt/location while the selected file does not move.
+4. While the Workspace Search overlay is active, Tab must never indent the composer, accept a ghost/Cactus suggestion, open completion, or submit the command. With zero/one variant it is still consumed by the search overlay.
+5. With results bottom-anchored, rank `1/N` remains the initial/lowest visible choice. Up/Down/wheel behavior remains iteration-111 behavior after repeated Tab cycling.
+6. Enter opens Search Review on the currently active variant. The top chrome is one compact row: left context `Search · query · path:line:column · N files`; right controls are `Open`, `Folder`, `Full`/`Matches`, `Esc`, with `Esc` rightmost. There is no second selected-file toolbar.
+7. Search Review sidebar is hidden initially and remains user-toggleable from the narrow left rail.
+8. In `Matches` and `Full`, verify all expected matched areas remain highlighted. Rapidly switch result files and toggle modes while tracing: stale preview generations must not replace the active file, filesystem reads/match discovery must remain in the preview worker, and idle/scroll paint must not become a continuous rerender loop.
+9. Test repeated UTF-8/Cyrillic matches. Highlight byte ranges must not split code points or panic.
+10. Test a high-result query and rapidly press Tab. Interaction should remain immediate; grouping is one-pass over the bounded result set and must not exhibit result-count-squared latency.

@@ -117,9 +117,16 @@ enum OverlayPayload {
         token_raw: String,
     },
     DirectoryNavigation(PathBuf),
-    WorkspaceSearch(WorkspaceSearchMatch),
+    WorkspaceSearch(WorkspaceSearchOverlayMatch),
     InternalCommand(InternalCommandSummary),
     Skill(SkillSummary),
+}
+
+#[derive(Clone, Debug)]
+struct WorkspaceSearchOverlayMatch {
+    found: WorkspaceSearchMatch,
+    variant_index: usize,
+    variant_count: usize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -8523,7 +8530,7 @@ impl PaneView {
         &mut self,
         batch: nexus_workspace_search::WorkspaceSearchBatch,
     ) {
-        let Some(overlay) = self.overlay.as_mut() else {
+        let Some(overlay) = self.overlay.as_ref() else {
             return;
         };
         if overlay.picker.kind != OverlayKind::WorkspaceSearch
@@ -8531,11 +8538,23 @@ impl PaneView {
         {
             return;
         }
-        self.workspace_search_matches
-            .extend(batch.matches.iter().cloned());
-        overlay
-            .picker
-            .append_items(batch.matches.into_iter().map(workspace_search_item));
+        let active_match_ids = workspace_search_active_match_ids(&overlay.picker);
+        let mut known_matches = self
+            .workspace_search_matches
+            .iter()
+            .map(WorkspaceSearchMatch::stable_key)
+            .collect::<HashSet<_>>();
+        for found in &batch.matches {
+            if known_matches.insert(found.stable_key()) {
+                self.workspace_search_matches.push(found.clone());
+            }
+        }
+        let items =
+            workspace_search_overlay_items(&self.workspace_search_matches, &active_match_ids);
+        let Some(overlay) = self.overlay.as_mut() else {
+            return;
+        };
+        overlay.picker.replace_items(items);
         overlay.picker.truncated |= batch.truncated;
         overlay.picker.progress = Some((
             batch.total_matches,
@@ -8578,7 +8597,7 @@ impl PaneView {
             .ranked
             .iter()
             .filter_map(|row| match &row.item.payload {
-                OverlayPayload::WorkspaceSearch(found) => Some(found.clone()),
+                OverlayPayload::WorkspaceSearch(found) => Some(found.found.clone()),
                 _ => None,
             })
             .collect::<Vec<_>>();
@@ -9559,6 +9578,61 @@ impl PaneView {
             }
             cx.notify();
         }
+    }
+
+    fn cycle_workspace_search_match(
+        &mut self,
+        _: &CycleWorkspaceSearchMatch,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.cycle_workspace_search_selected_variant(cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    fn cycle_workspace_search_selected_variant(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(selected) = self
+            .overlay
+            .as_ref()
+            .filter(|overlay| overlay.picker.kind == OverlayKind::WorkspaceSearch)
+            .and_then(|overlay| overlay.picker.selected())
+            .and_then(|item| match &item.payload {
+                OverlayPayload::WorkspaceSearch(found) => Some(found.clone()),
+                _ => None,
+            })
+        else {
+            return false;
+        };
+
+        let path = selected.found.relative_path.clone();
+        let variants = workspace_search_variants(&self.workspace_search_matches, &path);
+        if variants.len() <= 1 {
+            return true;
+        }
+        let current_index = variants
+            .iter()
+            .position(|found| found.id == selected.found.id)
+            .unwrap_or(selected.variant_index.min(variants.len().saturating_sub(1)));
+        let next_index = (current_index + 1) % variants.len();
+        let next_id = variants[next_index].id;
+        let mut active_match_ids = self
+            .overlay
+            .as_ref()
+            .map(|overlay| workspace_search_active_match_ids(&overlay.picker))
+            .unwrap_or_default();
+        active_match_ids.insert(path.clone(), next_id);
+        let items =
+            workspace_search_overlay_items(&self.workspace_search_matches, &active_match_ids);
+        let selected_id = workspace_search_path_key(&path);
+        if let Some(overlay) = self.overlay.as_mut()
+            && overlay.picker.kind == OverlayKind::WorkspaceSearch
+        {
+            overlay.picker.replace_items(items);
+            overlay.picker.selected_id = Some(selected_id);
+            cx.notify();
+        }
+        true
     }
 
     fn picker_previous(&mut self, _: &PickerPrevious, _: &mut Window, cx: &mut Context<Self>) {
@@ -12986,6 +13060,15 @@ impl PaneView {
         if !matches!(self.effective_mode(), InteractionMode::NativePrompt) {
             return;
         }
+        if self
+            .overlay
+            .as_ref()
+            .is_some_and(|overlay| overlay.picker.kind == OverlayKind::WorkspaceSearch)
+        {
+            cx.stop_propagation();
+            self.cycle_workspace_search_selected_variant(cx);
+            return;
+        }
         cx.stop_propagation();
         if !self.accept_intent_tip(window, cx) {
             self.open_completion_with_trigger(CompletionTrigger::Tab, window, cx);
@@ -13317,6 +13400,16 @@ impl PaneView {
                 self.picker_next(&PickerNext, window, cx);
                 return;
             }
+            if is_tab_key(key)
+                && self
+                    .overlay
+                    .as_ref()
+                    .is_some_and(|overlay| overlay.picker.kind == OverlayKind::WorkspaceSearch)
+            {
+                cx.stop_propagation();
+                self.cycle_workspace_search_selected_variant(cx);
+                return;
+            }
             if is_enter_key(key) || is_tab_key(key) {
                 cx.stop_propagation();
                 self.accept_picker(&PickerAccept, window, cx);
@@ -13534,6 +13627,10 @@ impl PaneView {
         let overlay_at_exit_boundary = self.overlay_exit_boundary(cx);
         let prompt_context = if !interactive {
             "NexusBusyPrompt"
+        } else if workspace_search_active && overlay_at_exit_boundary {
+            "NexusWorkspaceSearchBoundary NexusWorkspaceSearchOverlay NexusOverlay"
+        } else if workspace_search_active {
+            "NexusWorkspaceSearchOverlay NexusOverlay"
         } else if overlay_at_exit_boundary {
             "NexusWorkspaceSearchBoundary NexusOverlay"
         } else if self.overlay.is_some() {
@@ -13646,6 +13743,7 @@ impl PaneView {
                 .on_action(cx.listener(Self::picker_previous))
                 .on_action(cx.listener(Self::picker_previous_page))
                 .on_action(cx.listener(Self::accept_picker))
+                .on_action(cx.listener(Self::cycle_workspace_search_match))
                 .on_action(cx.listener(Self::delete_history_entry))
                 .on_action(cx.listener(Self::toggle_cwd_filter))
                 .on_action(cx.listener(Self::toggle_repository_filter))
@@ -14939,7 +15037,7 @@ impl PaneView {
         } else {
             match selected_position {
                 Some(position) if overlay.picker.kind == OverlayKind::WorkspaceSearch => format!(
-                    "{position}/{} · Enter opens search review · navigation wraps",
+                    "{position}/{} files · Tab cycles in-file matches · Enter opens review · navigation wraps",
                     overlay.picker.ranked.len()
                 ),
                 Some(position) if overlay.picker.kind == OverlayKind::Commands => format!(
@@ -14968,7 +15066,11 @@ impl PaneView {
             .right(px(12.0))
             .bottom(px(self.composer_overlay_bottom(window, cx)))
             .max_h(px(360.0))
-            .key_context("NexusOverlay")
+            .key_context(if overlay.picker.kind == OverlayKind::WorkspaceSearch {
+                "NexusWorkspaceSearchOverlay NexusOverlay"
+            } else {
+                "NexusOverlay"
+            })
             .on_action(cx.listener(Self::open_history))
             .on_action(cx.listener(Self::open_workspace_search))
             .on_action(cx.listener(Self::open_quick_open))
@@ -14976,6 +15078,7 @@ impl PaneView {
             .on_action(cx.listener(Self::picker_previous))
             .on_action(cx.listener(Self::picker_previous_page))
             .on_action(cx.listener(Self::accept_picker))
+            .on_action(cx.listener(Self::cycle_workspace_search_match))
             .on_action(cx.listener(Self::cancel_overlay))
             .on_action(cx.listener(Self::clear_prompt_input))
             .on_action(cx.listener(Self::delete_history_entry))
@@ -15022,7 +15125,7 @@ impl PaneView {
                                     on_off(overlay.repository_filter)
                                 ),
                                 OverlayKind::WorkspaceSearch => {
-                                    "Live local search · Enter opens review · Esc or empty Backspace restores shell draft".to_owned()
+                                    "Live local search · Tab cycles matches in a file · Enter opens review · Esc restores shell draft".to_owned()
                                 }
                                 OverlayKind::Commands => {
                                     "Internal commands never go to the shell · Enter inserts the selected command".to_owned()
@@ -15079,8 +15182,18 @@ impl PaneView {
                         let workspace_search_presentation = match &row.item.payload {
                             OverlayPayload::WorkspaceSearch(found) => {
                                 Some(workspace_search_row_presentation(
-                                    found,
+                                    &found.found,
                                     &self.workspace_search_draft,
+                                ))
+                            }
+                            _ => None,
+                        };
+                        let workspace_search_variant_label = match &row.item.payload {
+                            OverlayPayload::WorkspaceSearch(found) if found.variant_count > 1 => {
+                                Some(format!(
+                                    "{}/{}",
+                                    found.variant_index.saturating_add(1),
+                                    found.variant_count
                                 ))
                             }
                             _ => None,
@@ -15178,6 +15291,15 @@ impl PaneView {
                                     .flex()
                                     .items_center()
                                     .gap_1()
+                                    .when_some(workspace_search_variant_label, |this, label| {
+                                        this.child(
+                                            div()
+                                                .px_1()
+                                                .text_size(px(9.5))
+                                                .text_color(Palette::muted())
+                                                .child(label),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .rounded_md()
@@ -15267,11 +15389,21 @@ impl PaneView {
             "Matched context"
         };
         let query = review.query.clone();
-        let root_label = review.root.display().to_string();
         let selected = entries.get(selected_index).cloned();
-        let selected_label = selected.as_ref().map_or_else(
-            || "Search result".to_owned(),
-            |entry| entry.relative_path.display().to_string(),
+        let selected_context = selected.as_ref().map_or_else(
+            || "No result".to_owned(),
+            |entry| {
+                let location = match (entry.line, entry.column) {
+                    (Some(line), Some(column)) => format!(":{line}:{column}"),
+                    (Some(line), None) => format!(":{line}"),
+                    _ => String::new(),
+                };
+                format!("{}{location}", entry.relative_path.display())
+            },
+        );
+        let search_context_label = format!(
+            "Search · {query} · {selected_context} · {} files",
+            entries.len()
         );
 
         let preview_body: AnyElement = if !self.config.workspace_search.show_preview {
@@ -15380,48 +15512,55 @@ impl PaneView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .h(px(54.0))
+                    .h(px(40.0))
                     .flex_shrink_0()
-                    .px_4()
+                    .px_3()
                     .border_b_1()
                     .border_color(Palette::border())
                     .bg(Palette::surface_muted())
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
                             .min_w_0()
-                            .child(
-                                div()
-                                    .text_size(px(14.0))
-                                    .text_color(Palette::foreground())
-                                    .child(format!("Search Review · {query}")),
-                            )
-                            .child(
-                                div()
-                                    .max_w(px(620.0))
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .text_size(px(9.5))
-                                    .text_color(Palette::faint())
-                                    .child(root_label),
-                            ),
+                            .flex_1()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(10.5))
+                            .text_color(Palette::foreground())
+                            .child(search_context_label),
                     )
                     .child(
                         div()
+                            .ml_3()
                             .flex()
                             .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .text_color(Palette::muted())
-                                    .child(format!("{} results", entries.len())),
-                            )
+                            .gap_1()
+                            .child(action_button(
+                                "workspace-search-review-open-file",
+                                "Open",
+                                cx.listener(|this, _, _, cx| {
+                                    this.open_workspace_search_review_target(cx);
+                                }),
+                            ))
+                            .child(action_button(
+                                "workspace-search-review-reveal-file",
+                                "Folder",
+                                cx.listener(|this, _, _, cx| {
+                                    this.reveal_workspace_search_review_target(cx);
+                                }),
+                            ))
+                            .when(can_show_full_file, |this| {
+                                this.child(action_button(
+                                    "workspace-search-review-toggle-full-file",
+                                    if full_file_visible { "Matches" } else { "Full" },
+                                    cx.listener(|this, _, _, cx| {
+                                        this.toggle_workspace_search_review_full_file(cx);
+                                    }),
+                                ))
+                            })
                             .child(action_button(
                                 "workspace-search-review-close",
-                                "Esc · Back to results",
+                                "Esc",
                                 cx.listener(|this, _, window, cx| {
                                     this.close_workspace_search_review(window, cx);
                                 }),
@@ -15583,64 +15722,6 @@ impl PaneView {
                             .min_w_0()
                             .min_h_0()
                             .overflow_hidden()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .h(px(42.0))
-                                    .flex_shrink_0()
-                                    .px_3()
-                                    .border_b_1()
-                                    .border_color(Palette::border())
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_ellipsis()
-                                            .text_size(px(11.0))
-                                            .text_color(Palette::foreground())
-                                            .child(selected_label),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .when(can_show_full_file, |this| {
-                                                this.child(action_button(
-                                                    "workspace-search-review-toggle-full-file",
-                                                    if full_file_visible {
-                                                        "Matches"
-                                                    } else {
-                                                        "Full file"
-                                                    },
-                                                    cx.listener(|this, _, _, cx| {
-                                                        this.toggle_workspace_search_review_full_file(cx);
-                                                    }),
-                                                ))
-                                            })
-                                            .child(action_button(
-                                                "workspace-search-review-open-file",
-                                                if selected_is_directory {
-                                                    "Open folder"
-                                                } else {
-                                                    "Open file"
-                                                },
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.open_workspace_search_review_target(cx);
-                                                }),
-                                            ))
-                                            .child(action_button(
-                                                "workspace-search-review-reveal-file",
-                                                "Reveal folder",
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.reveal_workspace_search_review_target(cx);
-                                                }),
-                                            )),
-                                    ),
-                            )
                             .child(preview_body)
                             .child(
                                 div()
@@ -19836,7 +19917,91 @@ fn choose_local_skill_paths(directories: bool) -> Result<Vec<PathBuf>, String> {
     Err("native file picking is not implemented for this platform; drag paths into the form instead".to_owned())
 }
 
-fn workspace_search_item(found: WorkspaceSearchMatch) -> OverlayItem {
+fn workspace_search_active_match_ids(
+    picker: &PickerState<OverlayItem>,
+) -> HashMap<PathBuf, uuid::Uuid> {
+    picker
+        .ranked
+        .iter()
+        .filter_map(|row| match &row.item.payload {
+            OverlayPayload::WorkspaceSearch(found) => {
+                Some((found.found.relative_path.clone(), found.found.id))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn workspace_search_variants<'a>(
+    matches: &'a [WorkspaceSearchMatch],
+    path: &Path,
+) -> Vec<&'a WorkspaceSearchMatch> {
+    let mut content_matches = Vec::new();
+    let mut path_match = None;
+    for found in matches.iter().filter(|found| found.relative_path == path) {
+        if found.line.is_some() {
+            content_matches.push(found);
+        } else if path_match.is_none() {
+            path_match = Some(found);
+        }
+    }
+    if content_matches.is_empty() {
+        path_match.into_iter().collect()
+    } else {
+        content_matches
+    }
+}
+
+fn workspace_search_overlay_items(
+    matches: &[WorkspaceSearchMatch],
+    active_match_ids: &HashMap<PathBuf, uuid::Uuid>,
+) -> Vec<OverlayItem> {
+    let mut path_order = Vec::new();
+    let mut grouped =
+        HashMap::<PathBuf, (Option<&WorkspaceSearchMatch>, Vec<&WorkspaceSearchMatch>)>::new();
+    for found in matches {
+        let path = found.relative_path.clone();
+        let (path_match, content_matches) = grouped.entry(path.clone()).or_insert_with(|| {
+            path_order.push(path);
+            (None, Vec::new())
+        });
+        if found.line.is_some() {
+            content_matches.push(found);
+        } else if path_match.is_none() {
+            *path_match = Some(found);
+        }
+    }
+
+    path_order
+        .into_iter()
+        .filter_map(|path| {
+            let (path_match, content_matches) = grouped.remove(&path)?;
+            let variants = if content_matches.is_empty() {
+                path_match.into_iter().collect::<Vec<_>>()
+            } else {
+                content_matches
+            };
+            if variants.is_empty() {
+                return None;
+            }
+            let variant_index = active_match_ids
+                .get(&path)
+                .and_then(|active_id| variants.iter().position(|found| found.id == *active_id))
+                .unwrap_or(0);
+            Some(workspace_search_item(
+                (*variants[variant_index]).clone(),
+                variant_index,
+                variants.len(),
+            ))
+        })
+        .collect()
+}
+
+fn workspace_search_item(
+    found: WorkspaceSearchMatch,
+    variant_index: usize,
+    variant_count: usize,
+) -> OverlayItem {
     let source = match found.source {
         nexus_workspace_search::SearchResultSource::PathWalk => "path",
         nexus_workspace_search::SearchResultSource::Ripgrep => "rg",
@@ -19879,7 +20044,11 @@ fn workspace_search_item(found: WorkspaceSearchMatch) -> OverlayItem {
         secondary,
         badge: source.to_owned(),
         badge_tone: OverlayBadgeTone::Neutral,
-        payload: OverlayPayload::WorkspaceSearch(found),
+        payload: OverlayPayload::WorkspaceSearch(WorkspaceSearchOverlayMatch {
+            found,
+            variant_index,
+            variant_count,
+        }),
     }
 }
 
@@ -19904,11 +20073,6 @@ fn workspace_search_row_presentation(
             .filter(|parent| !parent.as_os_str().is_empty())
             .map_or_else(|| ".".to_owned(), |parent| parent.display().to_string());
         let primary_match_ranges = fuzzy_query_ranges(&primary, query);
-        let secondary_match_ranges = if primary_match_ranges.is_empty() {
-            fuzzy_query_ranges(&secondary, query)
-        } else {
-            Vec::new()
-        };
         let (primary, primary_match_ranges) = excerpt_around_matches(
             &primary,
             &primary_match_ranges,
@@ -19918,7 +20082,7 @@ fn workspace_search_row_presentation(
             primary,
             secondary,
             primary_match_ranges,
-            secondary_match_ranges,
+            secondary_match_ranges: Vec::new(),
         };
     }
 
@@ -22949,16 +23113,16 @@ mod tests {
     use super::{
         BLOCK_FILTER_CONTROL_HEIGHT, BLOCK_FILTER_POPOVER_WIDTH, BLOCK_FILTER_TEXT_SIZE,
         BlockFilterMatcher, BlockSyntaxMode, COMPOSER_CHROME_HEIGHT, COMPOSER_MIN_EDITOR_HEIGHT,
-        ComposerVerticalRoute, GitReviewLayout, GitReviewRenderRow, PromptHistoryNavigation,
-        PromptHistoryStep, SessionBootstrapPhase, SnapshotSemanticRefresh, SyntaxTone,
-        TERMINAL_GLYPH_ATLAS_VARIANT_LIMIT, TIMELINE_OUTPUT_CHUNK_LINES, TerminalColorToken,
-        TerminalFontVariant, TerminalGlyphVariant, TerminalPaintColor, TerminalScenePaintCell,
-        TerminalScenePaintChunk, TerminalSceneRejectReason, TerminalSceneRowSpan,
-        TerminalSceneSource, TimelineOutputStorage, TimelineSelection, TimelineTranscript,
-        TimelineViewportPipeline, TimelineVirtualBlock, TimelineVirtualItem, TimelineVirtualModel,
-        TranscriptBlock, TranscriptLine, TranscriptLineKind, WARP_RUNNING_BLOCK_MIN_HEIGHT,
-        WARP_RUNNING_FOOTER_RESERVE, bootstrap_phase_for_snapshot, brief_status,
-        build_workspace_search_preview, byte_offset_for_terminal_column,
+        ComposerVerticalRoute, GitReviewLayout, GitReviewRenderRow, OverlayPayload,
+        PromptHistoryNavigation, PromptHistoryStep, SessionBootstrapPhase, SnapshotSemanticRefresh,
+        SyntaxTone, TERMINAL_GLYPH_ATLAS_VARIANT_LIMIT, TIMELINE_OUTPUT_CHUNK_LINES,
+        TerminalColorToken, TerminalFontVariant, TerminalGlyphVariant, TerminalPaintColor,
+        TerminalScenePaintCell, TerminalScenePaintChunk, TerminalSceneRejectReason,
+        TerminalSceneRowSpan, TerminalSceneSource, TimelineOutputStorage, TimelineSelection,
+        TimelineTranscript, TimelineViewportPipeline, TimelineVirtualBlock, TimelineVirtualItem,
+        TimelineVirtualModel, TranscriptBlock, TranscriptLine, TranscriptLineKind,
+        WARP_RUNNING_BLOCK_MIN_HEIGHT, WARP_RUNNING_FOOTER_RESERVE, bootstrap_phase_for_snapshot,
+        brief_status, build_workspace_search_preview, byte_offset_for_terminal_column,
         byte_range_to_input_positions, command_display_name, composer_auto_grow_max_rows,
         composer_height_limit, composer_input_content_height, composer_metrics,
         composer_validation_color, composer_vertical_route, composer_visible_metrics,
@@ -22979,8 +23143,8 @@ mod tests {
         terminal_grid_needs_sync, terminal_hard_wrap_ranges, terminal_row_geometry,
         terminal_scene_source, timeline_fallback_item_range, timeline_overdraw_pixels,
         timeline_selection_range_for, timeline_text_drag_exceeded, transcript_line_selection_range,
-        virtual_output_total_lines, workspace_search_path_key, workspace_search_preview_status,
-        workspace_search_row_presentation,
+        virtual_output_total_lines, workspace_search_overlay_items, workspace_search_path_key,
+        workspace_search_preview_status, workspace_search_row_presentation,
     };
     use crate::semantic_output::ipv4_segments;
     use gpui::{Keystroke, bounds, point, px, size};
@@ -23003,6 +23167,7 @@ mod tests {
     use nexus_skills::{MiniAppUi, PackageKind, SkillArgument, SkillArgumentType, SkillSummary};
     use nexus_workspace_search::{SearchResultSource, WorkspaceSearchMatch};
     use std::{
+        collections::HashMap,
         fs,
         path::{Path, PathBuf},
         sync::Arc,
@@ -23841,6 +24006,61 @@ mod tests {
             .first()
             .and_then(|range| presentation.primary.get(range.start..range.end));
         assert_eq!(highlighted, Some("function"));
+        assert!(presentation.secondary_match_ranges.is_empty());
+    }
+
+    #[test]
+    fn workspace_search_groups_file_matches_and_preserves_the_active_variant() {
+        let path = PathBuf::from("app/worker.py");
+        let path_match = WorkspaceSearchMatch {
+            id: Uuid::new_v4(),
+            relative_path: path.clone(),
+            line: None,
+            column: None,
+            preview: path.display().to_string(),
+            match_start: None,
+            match_end: None,
+            source: SearchResultSource::PathWalk,
+        };
+        let first = WorkspaceSearchMatch {
+            id: Uuid::new_v4(),
+            relative_path: path.clone(),
+            line: Some(12),
+            column: Some(5),
+            preview: "first function match".to_owned(),
+            match_start: Some(6),
+            match_end: Some(14),
+            source: SearchResultSource::Ripgrep,
+        };
+        let second = WorkspaceSearchMatch {
+            id: Uuid::new_v4(),
+            relative_path: path.clone(),
+            line: Some(44),
+            column: Some(9),
+            preview: "second function match".to_owned(),
+            match_start: Some(7),
+            match_end: Some(15),
+            source: SearchResultSource::Ripgrep,
+        };
+        let matches = vec![path_match, first.clone(), second.clone()];
+
+        let items = workspace_search_overlay_items(&matches, &HashMap::new());
+        assert_eq!(items.len(), 1);
+        let OverlayPayload::WorkspaceSearch(grouped) = &items[0].payload else {
+            panic!("expected workspace search payload");
+        };
+        assert_eq!(grouped.found.id, first.id);
+        assert_eq!(grouped.variant_index, 0);
+        assert_eq!(grouped.variant_count, 2);
+
+        let active = HashMap::from([(path, second.id)]);
+        let items = workspace_search_overlay_items(&matches, &active);
+        let OverlayPayload::WorkspaceSearch(grouped) = &items[0].payload else {
+            panic!("expected workspace search payload");
+        };
+        assert_eq!(grouped.found.id, second.id);
+        assert_eq!(grouped.variant_index, 1);
+        assert_eq!(grouped.variant_count, 2);
     }
 
     #[test]

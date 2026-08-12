@@ -44,7 +44,8 @@ for token in [
     '"workspace-search-review-show-files"',
     '"workspace-search-review-hide-files"',
     '"workspace-search-review-toggle-full-file"',
-    'if full_file_visible {\n                                                        "Matches"\n                                                    } else {\n                                                        "Full file"',
+    'if full_file_visible',
+    '"Matches"',
 ]:
     require(token in pane, f"Search Review control missing: {token}")
 

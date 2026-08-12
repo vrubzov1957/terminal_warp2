@@ -323,10 +323,13 @@ fn scan_paths(
         if is_sensitive_relative_path(relative_path) {
             continue;
         }
-        let display = relative_path.to_string_lossy();
-        if !path_matches(&normalized_query, &display.to_lowercase()) {
+        let Some(leaf_name) = relative_path.file_name().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        if !path_matches(&normalized_query, &leaf_name.to_lowercase()) {
             continue;
         }
+        let display = relative_path.to_string_lossy();
         let preview = display.to_string();
         if !accept_match(request, preview.len(), sent, preview_bytes, truncated) {
             return SearchCompletionState::Completed;
@@ -870,6 +873,49 @@ mod tests {
         assert!(is_sensitive_relative_path(Path::new("config/secrets.pem")));
         assert!(is_sensitive_relative_path(Path::new(".ssh/id_ed25519")));
         assert!(!is_sensitive_relative_path(Path::new("src/config.rs")));
+    }
+
+    #[test]
+    fn path_matching_is_scoped_to_the_leaf_name() {
+        assert!(path_matches("func", "function_helpers.rs"));
+        assert!(!path_matches("func", "service.py"));
+
+        let root = tempdir().expect("tempdir");
+        fs::create_dir_all(root.path().join("app/features/summarization")).expect("mkdir");
+        fs::write(
+            root.path().join("app/features/summarization/service.py"),
+            "print('no path-name match')\n",
+        )
+        .expect("write");
+        fs::write(root.path().join("function_helpers.rs"), "// helper\n").expect("write");
+
+        let mut request = WorkspaceSearchRequest::interactive(root.path().to_path_buf(), "func");
+        request.mode = WorkspaceSearchMode::Path;
+        let (tx, rx) = flume::bounded(8);
+        let mut sent = 0;
+        let mut bytes = 0;
+        let mut truncated = false;
+        let state = scan_paths(
+            &request,
+            "func",
+            Instant::now() + Duration::from_secs(1),
+            &tx,
+            &mut sent,
+            &mut bytes,
+            &mut truncated,
+        );
+        drop(tx);
+        let matches = rx
+            .into_iter()
+            .flat_map(|batch| batch.matches)
+            .collect::<Vec<_>>();
+
+        assert_eq!(state, SearchCompletionState::Completed);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(
+            matches[0].relative_path,
+            PathBuf::from("function_helpers.rs")
+        );
     }
 
     #[test]

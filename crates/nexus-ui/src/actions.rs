@@ -22,6 +22,7 @@ actions!(
         PickerNext,
         PickerPrevious,
         PickerAccept,
+        CycleWorkspaceSearchMatch,
         PickerPreviousPage,
         DeleteHistoryEntry,
         ToggleCwdFilter,
@@ -151,6 +152,11 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("down", PickerNext, Some("NexusOverlay")),
         KeyBinding::new("enter", PickerAccept, Some("NexusOverlay")),
         KeyBinding::new("tab", PickerAccept, Some("NexusOverlay")),
+        KeyBinding::new(
+            "tab",
+            CycleWorkspaceSearchMatch,
+            Some("NexusWorkspaceSearchOverlay"),
+        ),
         KeyBinding::new("shift-tab", PickerPreviousPage, Some("NexusOverlay")),
         KeyBinding::new("shift-delete", DeleteHistoryEntry, Some("NexusOverlay")),
         KeyBinding::new("ctrl-f", ToggleCwdFilter, Some("NexusOverlay")),
@@ -227,6 +233,11 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("down", PickerNext, Some("NexusOverlay && Input")),
         KeyBinding::new("enter", PickerAccept, Some("NexusOverlay && Input")),
         KeyBinding::new("tab", PickerAccept, Some("NexusOverlay && Input")),
+        KeyBinding::new(
+            "tab",
+            CycleWorkspaceSearchMatch,
+            Some("NexusWorkspaceSearchOverlay && Input"),
+        ),
         KeyBinding::new(
             "shift-tab",
             PickerPreviousPage,
