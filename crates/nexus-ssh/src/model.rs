@@ -306,6 +306,9 @@ pub struct SshTerminalSpec {
     pub args: Vec<std::ffi::OsString>,
     pub environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
     pub cwd: PathBuf,
+    /// Connection-level server Banner captured while establishing the OpenSSH
+    /// ControlMaster. Multiplexed terminal channels do not receive it again.
+    pub startup_output: Vec<u8>,
     pub enhanced_requested: bool,
     /// Human-readable local diagnostic for the enhanced/fallback decision.
     pub integration_detail: String,

@@ -1,5 +1,6 @@
 use crate::{
     actions::*,
+    desktop_notifications::DesktopNotificationRequest,
     semantic_output::{IpSemanticColorReader, ipv4_ranges},
     services::AppServices,
     theme::{Palette, domain_color, terminal_palette},
@@ -1809,6 +1810,38 @@ impl BackgroundCompletionAttention {
     }
 }
 
+fn desktop_completion_notification(
+    window_active: bool,
+    previous: Option<(BlockId, BlockStatus, Option<i32>)>,
+    current: Option<(BlockId, BlockStatus, Option<i32>)>,
+) -> Option<DesktopNotificationRequest> {
+    if window_active {
+        return None;
+    }
+    let (previous_id, previous_status, _) = previous?;
+    let (current_id, current_status, exit_code) = current?;
+    let was_running = matches!(
+        previous_status,
+        BlockStatus::Submitted | BlockStatus::Running | BlockStatus::RunningUnconfirmed
+    );
+    if previous_id != current_id || !was_running {
+        return None;
+    }
+    let body = match (current_status, exit_code) {
+        (BlockStatus::Completed, Some(code)) if code != 0 => {
+            format!("Command finished with exit code {code}")
+        }
+        (BlockStatus::Completed, _) => "Command completed successfully".to_owned(),
+        (BlockStatus::Cancelled, _) => "Command was cancelled".to_owned(),
+        (BlockStatus::Interrupted, _) => "Command was interrupted".to_owned(),
+        (BlockStatus::FailedToSubmit, _) => "Command failed to start".to_owned(),
+        (BlockStatus::Submitted | BlockStatus::Running | BlockStatus::RunningUnconfirmed, _) => {
+            return None;
+        }
+    };
+    Some(DesktopNotificationRequest::terminal_completion(body))
+}
+
 fn exact_timeline_tail_offset(item_count: usize) -> Option<ListOffset> {
     (item_count > 0).then_some(ListOffset {
         // For a bottom-aligned GPUI ListState, item_count is the framework's native exact-tail
@@ -3284,10 +3317,16 @@ impl PaneView {
             .as_ref()
             .map(|(_, draft)| draft.clone())
             .unwrap_or_default();
-        let initial_snapshot = archived_state.as_ref().map_or_else(
+        let mut initial_snapshot = archived_state.as_ref().map_or_else(
             || ProjectionSnapshot::empty(nexus_domain::PaneId::new()),
             |(snapshot, _)| snapshot.clone(),
         );
+        if archived_state.is_none()
+            && let Some(command) = session_command.as_ref()
+        {
+            initial_snapshot.pane_kind = command.pane_kind.clone();
+            initial_snapshot.cwd_is_remote = matches!(&command.pane_kind, PaneKind::Ssh { .. });
+        }
         let archived_block_ids = initial_snapshot
             .blocks
             .iter()
@@ -4123,6 +4162,13 @@ impl PaneView {
                             .blocks
                             .last()
                             .map(|block| (block.id, block.status, block.exit_code));
+                        if let Some(notification) = desktop_completion_notification(
+                            window.is_window_active(),
+                            old_last_block_state,
+                            new_last_block_state,
+                        ) {
+                            this.services.desktop_notifications.notify(notification);
+                        }
                         this.background_completion_attention
                             .observe(this.tab_active, new_last_block_state);
                         let block_structure_changed =
@@ -9313,6 +9359,23 @@ impl PaneView {
                 let input = self.composer.read(cx);
                 (input.value().to_string(), input_cursor_byte(&input))
             };
+            let hot_host_history =
+                match (&self.snapshot.pane_kind, self.history_session_template_id()) {
+                    (PaneKind::Ssh { .. }, Some(session_template_id)) => self
+                        .services
+                        .history
+                        .hot_candidates_for_session_template(
+                            "",
+                            500,
+                            &session_template_id,
+                            Some(true),
+                        )
+                        .into_iter()
+                        .map(|entry| history_draft_command(&entry.command))
+                        .collect::<Vec<_>>(),
+                    (PaneKind::Ssh { .. }, None) => Vec::new(),
+                    (PaneKind::LocalShell, _) => Vec::new(),
+                };
             let values = prompt_history_matches(
                 self.snapshot
                     .blocks
@@ -9320,11 +9383,14 @@ impl PaneView {
                     .rev()
                     .filter(|block| !block.flags.private_submission)
                     .map(|block| history_draft_command(&block.command))
+                    .chain(hot_host_history)
                     .chain(self.external_prompt_history.iter().cloned()),
                 &current,
             );
-            // Up/Down is intentionally strict to this live session. Wider workspace, host,
-            // lineage, and global history remains available through the explicit Ctrl+R surface.
+            // Local Up/Down remains pane-oriented. SSH Up/Down additionally consumes the
+            // bounded hot cache for this exact `ssh:<host-id>` template, so commands from
+            // sibling tabs become visible immediately without leaking local/other-host history.
+            // The prefetched persistent/remote-shell list covers reopen and cold-start cases.
             if values.is_empty() {
                 return;
             }
@@ -24225,6 +24291,39 @@ mod tests {
         attention.observe(false, Some((second, BlockStatus::Completed, Some(7))));
 
         assert_eq!(attention.failed(), Some(true));
+    }
+
+    #[test]
+    fn desktop_completion_notification_requires_inactive_window_and_running_transition() {
+        let block_id = BlockId::new();
+        let running = Some((block_id, BlockStatus::Running, None));
+        let completed = Some((block_id, BlockStatus::Completed, Some(0)));
+
+        assert_eq!(
+            desktop_completion_notification(true, running, completed),
+            None
+        );
+        assert_eq!(
+            desktop_completion_notification(false, completed, completed),
+            None
+        );
+        assert_eq!(
+            desktop_completion_notification(false, running, completed).map(|request| request.body),
+            Some("Command completed successfully".to_owned())
+        );
+    }
+
+    #[test]
+    fn desktop_completion_notification_reports_nonzero_exit_without_command_text() {
+        let block_id = BlockId::new();
+        let notification = desktop_completion_notification(
+            false,
+            Some((block_id, BlockStatus::RunningUnconfirmed, None)),
+            Some((block_id, BlockStatus::Completed, Some(17))),
+        )
+        .expect("inactive completion notification");
+        assert_eq!(notification.body, "Command finished with exit code 17");
+        assert!(notification.play_sound);
     }
 
     #[test]

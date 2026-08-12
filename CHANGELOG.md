@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.109 — 2026-08-12
+
+- Scoped fresh SSH history from pane construction onward with stable `ssh:<host-id>` identity; Up/Down now shares the same-host bounded Nexus hot cache across open tabs while persistent SQLite/remote shell history covers reopen/restart.
+- Marked SSH projection remote context from pane identity before OSC 7, preventing early local-history/context fallback during asynchronous session attach.
+- Preserved OpenSSH ControlMaster Banner and Enhanced Bash-probe greeting/MOTD bytes as bounded pre-session output and routed them into the existing separate `Remote server welcome` startup card.
+- Added focus-aware desktop completion notifications for structured blocks: GPUI window focus is authoritative, dispatch is a bounded background service, macOS requests Notification Center sound, Linux/FreeBSD uses `notify-send`, and Windows uses a WinRT toast bridge.
+- Kept notification payloads free of raw command/output text, added no Rust dependency, and preserved existing terminal/block/background-tab behavior.
+
 ## 0.3.108 — 2026-08-12
 
 - Fixed stale fullscreen PTY dimensions by sharing the latest issued winsize between native/block measurement and `TerminalView` capture.

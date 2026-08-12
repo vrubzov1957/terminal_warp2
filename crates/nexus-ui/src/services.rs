@@ -1,3 +1,4 @@
+use crate::desktop_notifications::DesktopNotificationService;
 use nexus_activity::SessionTopologyStore;
 use nexus_ai::AiService;
 use nexus_context::ContextGateway;
@@ -33,6 +34,7 @@ pub struct AppServices {
     pub skills: SkillService,
     pub mcp_runtime: Option<McpRuntimeHandle>,
     pub session_topology: SessionTopologyStore,
+    pub(crate) desktop_notifications: DesktopNotificationService,
 }
 
 impl AppServices {
@@ -59,6 +61,7 @@ impl AppServices {
             additional_roots: config.skills.additional_roots.clone(),
         });
         let session_topology = SessionTopologyStore::open_default();
+        let desktop_notifications = DesktopNotificationService::new();
         let mcp_runtime = match start_local_server(config.mcp.server.clone(), context.clone()) {
             Ok(runtime) => runtime,
             Err(error) => {
@@ -83,6 +86,7 @@ impl AppServices {
             skills,
             mcp_runtime,
             session_topology,
+            desktop_notifications,
         }
     }
 }

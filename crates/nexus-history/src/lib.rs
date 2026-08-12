@@ -553,6 +553,40 @@ impl HistoryService {
             .search_scoped(prefix, limit.min(500), remote_context)
     }
 
+    /// Returns bounded in-memory candidates for one concrete session template.
+    ///
+    /// SSH panes use `ssh:<host-id>` as the template identity, so this lets an
+    /// already-open pane observe commands recorded by another tab for the same
+    /// host without widening Up/Down navigation to local or unrelated remote
+    /// history. Persistent SQLite search remains the source used when a pane is
+    /// opened or reopened.
+    #[must_use]
+    pub fn hot_candidates_for_session_template(
+        &self,
+        prefix: &str,
+        limit: usize,
+        session_template_id: &str,
+        remote_context: Option<bool>,
+    ) -> Vec<HistoryEntry> {
+        self.inner
+            .cache
+            .read()
+            .search_filtered(&HistorySearchRequest {
+                request_generation: 0,
+                query: prefix.to_owned(),
+                cwd: None,
+                git_root: None,
+                project_workspace_id: None,
+                session_template_id: Some(session_template_id.to_owned()),
+                session_id: None,
+                tab_lineage_id: None,
+                remote_context,
+                failures_only: false,
+                user_commands_only: true,
+                limit: limit.min(500),
+            })
+    }
+
     #[must_use]
     pub fn command_is_safe_for_context(&self, command: &str) -> bool {
         !command.trim().is_empty()
@@ -2219,8 +2253,10 @@ mod tests {
         let cache = Arc::new(RwLock::new(HotCache::new(1_000, 1_000_000)));
         let mut first = draft("apt update");
         first.session_template_id = Some("ssh:host-a".to_owned());
+        first.remote_context = true;
         let mut second = draft("dnf update");
         second.session_template_id = Some("ssh:host-b".to_owned());
+        second.remote_context = true;
         record_entry(
             Some(&mut connection),
             &HistoryConfig::default(),
@@ -2245,6 +2281,17 @@ mod tests {
         .expect("host-scoped search");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].command, "apt update");
+
+        let cached = cache.read().search_filtered(&HistorySearchRequest {
+            query: String::new(),
+            session_template_id: Some("ssh:host-a".to_owned()),
+            remote_context: Some(true),
+            user_commands_only: true,
+            limit: 500,
+            ..HistorySearchRequest::default()
+        });
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].command, "apt update");
     }
 
     #[test]

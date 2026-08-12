@@ -489,6 +489,7 @@ impl SessionManager {
             session_id,
             pane_id,
             profile.pane_kind.clone(),
+            profile.startup_output.clone(),
             profile.integration_timeout,
             Duration::from_millis(config.blocks.submit_confirmation_timeout_ms),
             config.blocks.max_live_lines,
@@ -651,6 +652,7 @@ fn spawn_projection_worker(
     session_id: SessionId,
     pane_id: PaneId,
     pane_kind: nexus_domain::PaneKind,
+    startup_output: Vec<u8>,
     integration_timeout: Duration,
     submit_confirmation_timeout: Duration,
     max_live_lines: usize,
@@ -675,6 +677,9 @@ fn spawn_projection_worker(
                     allow_file_links,
                 );
                 engine.set_pane_kind(pane_kind);
+                if !startup_output.is_empty() {
+                    engine.advance(&startup_output);
+                }
                 let mut performance_metrics = ProjectionPerformanceMetrics::default();
                 let started_at = Instant::now();
                 let mut integration_timed_out = false;

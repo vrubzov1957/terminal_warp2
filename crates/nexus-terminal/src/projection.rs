@@ -85,6 +85,7 @@ impl ProjectionEngine {
     }
 
     pub fn set_pane_kind(&mut self, pane_kind: PaneKind) {
+        let remote = matches!(&pane_kind, PaneKind::Ssh { .. });
         let classic_remote = matches!(
             &pane_kind,
             PaneKind::Ssh {
@@ -93,6 +94,10 @@ impl ProjectionEngine {
             }
         );
         self.performer.snapshot.pane_kind = pane_kind;
+        // Pane identity is authoritative for whether the session is remote. OSC 7 can
+        // refine the remote CWD later, but history/context scope must already be correct
+        // before the first remote prompt marker arrives.
+        self.performer.snapshot.cwd_is_remote = remote;
         if classic_remote {
             self.performer.snapshot.status = SessionStatus::Ready;
             self.performer.snapshot.interaction_mode = InteractionMode::ClassicTerminalFallback;

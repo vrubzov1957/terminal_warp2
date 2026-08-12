@@ -1,4 +1,5 @@
 mod actions;
+mod desktop_notifications;
 mod native_window;
 mod pane;
 mod semantic_output;

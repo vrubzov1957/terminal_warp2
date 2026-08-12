@@ -27,6 +27,13 @@ use std::{
 use wait_timeout::ChildExt;
 
 const ERROR_CAPTURE_LIMIT: usize = 64 * 1024;
+const WELCOME_CAPTURE_LIMIT: usize = 32 * 1024;
+
+#[derive(Debug)]
+struct BashProbe {
+    version: String,
+    startup_output: Vec<u8>,
+}
 
 #[derive(Debug)]
 pub(crate) struct MasterConnection {
@@ -36,6 +43,7 @@ pub(crate) struct MasterConnection {
     child: Mutex<Child>,
     _askpass: AskpassBroker,
     ssh: PathBuf,
+    connection_welcome: Vec<u8>,
     stopped: AtomicBool,
 }
 
@@ -54,23 +62,25 @@ impl MasterConnection {
         ];
         args.extend(control_client_args(&self.socket_path, &self.host));
         args.push(OsString::from(self.host.target()));
+        let mut startup_output = self.connection_welcome.clone();
         let (enhanced_requested, integration_detail) = if self.host.remote_mode
             == RemoteMode::Enhanced
         {
             match self.probe_ephemeral_bash() {
-                Ok(version) => {
+                Ok(probe) => {
+                    append_startup_output(&mut startup_output, &probe.startup_output);
                     let launcher = ephemeral_bash_launcher(
                         nexus_session::SessionCommand::SESSION_ID_PLACEHOLDER,
                     );
                     tracing::info!(
                         host_id = %self.host.id,
-                        bash_version = %version,
+                        bash_version = %probe.version,
                         "SSH enhanced Bash integration selected"
                     );
                     args.push(OsString::from(launcher));
                     (
                         true,
-                        format!("Enhanced Bash integration active (Bash {version})"),
+                        format!("Enhanced Bash integration active (Bash {})", probe.version),
                     )
                 }
                 Err(error) => {
@@ -96,12 +106,13 @@ impl MasterConnection {
             args,
             environment: Vec::new(),
             cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
+            startup_output,
             enhanced_requested,
             integration_detail,
         }
     }
 
-    fn probe_ephemeral_bash(&self) -> anyhow::Result<String> {
+    fn probe_ephemeral_bash(&self) -> anyhow::Result<BashProbe> {
         const PROBE: &str = "bash --noprofile --norc -c 'printf NEXUS_BASH:%s \"$BASH_VERSION\"'";
         let mut command = Command::new(&self.ssh);
         command
@@ -135,17 +146,7 @@ impl MasterConnection {
                 .trim();
             anyhow::bail!("Bash probe failed: {detail}");
         }
-        let version = stdout
-            .trim()
-            .strip_prefix("NEXUS_BASH:")
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| anyhow::anyhow!("Bash probe returned an invalid response"))?;
-        if !version.chars().all(|character| {
-            character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '(' | ')' | '_')
-        }) {
-            anyhow::bail!("Bash probe returned an unsafe version string");
-        }
-        Ok(version.to_owned())
+        parse_bash_probe_output(&stdout, &stderr)
     }
 
     pub fn stop(&self) {
@@ -164,6 +165,33 @@ impl MasterConnection {
         let _ = child.kill();
         let _ = child.wait();
     }
+}
+
+fn parse_bash_probe_output(stdout: &str, stderr: &str) -> anyhow::Result<BashProbe> {
+    let marker = "NEXUS_BASH:";
+    let marker_offset = stdout
+        .rfind(marker)
+        .ok_or_else(|| anyhow::anyhow!("Bash probe returned an invalid response"))?;
+    let version = stdout[marker_offset + marker.len()..]
+        .lines()
+        .next()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Bash probe returned an invalid response"))?;
+    if !version.chars().all(|character| {
+        character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '(' | ')' | '_')
+    }) {
+        anyhow::bail!("Bash probe returned an unsafe version string");
+    }
+    let mut startup_output = filtered_connection_welcome(stdout[..marker_offset].as_bytes());
+    append_startup_output(
+        &mut startup_output,
+        &filtered_connection_welcome(stderr.as_bytes()),
+    );
+    Ok(BashProbe {
+        version: version.to_owned(),
+        startup_output,
+    })
 }
 
 fn shell_single_quote(value: &str) -> String {
@@ -448,6 +476,11 @@ impl ConnectionBroker {
             }
             thread::sleep(Duration::from_millis(25));
         }
+        // The authenticated control socket can become visible a few scheduler ticks before
+        // the dedicated stderr drain has copied the last Banner bytes. Give that already-live
+        // drain one bounded scheduling opportunity; this is connection setup, never UI work.
+        thread::sleep(Duration::from_millis(10));
+        let connection_welcome = captured_connection_welcome(&stderr_capture);
         let connection = Arc::new(MasterConnection {
             id: connection_id,
             host: host.clone(),
@@ -455,6 +488,7 @@ impl ConnectionBroker {
             child: Mutex::new(child),
             _askpass: askpass,
             ssh: self.capabilities.executable.clone(),
+            connection_welcome,
             stopped: AtomicBool::new(false),
         });
         self.connections.insert(key, Arc::clone(&connection));
@@ -636,7 +670,8 @@ pub(crate) fn terminal_command(spec: &SshTerminalSpec) -> nexus_session::Session
             remote_mode,
         },
     )
-    .with_environment(spec.environment.clone());
+    .with_environment(spec.environment.clone())
+    .with_startup_output(spec.startup_output.clone());
     if spec.enhanced_requested {
         command.with_integration_timeout(Duration::from_secs(8))
     } else {
@@ -726,6 +761,55 @@ fn spawn_stderr_drain(
 fn captured_stderr(capture: &Mutex<Vec<u8>>) -> String {
     let bytes = capture.lock();
     String::from_utf8_lossy(bytes.as_slice()).trim().to_owned()
+}
+
+fn captured_connection_welcome(capture: &Mutex<Vec<u8>>) -> Vec<u8> {
+    let bytes = capture.lock();
+    filtered_connection_welcome(bytes.as_slice())
+}
+
+fn filtered_connection_welcome(bytes: &[u8]) -> Vec<u8> {
+    let mut output = Vec::new();
+    for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+        let text = String::from_utf8_lossy(line);
+        let trimmed = text.trim();
+        // This line is generated by the local OpenSSH client, not the server Banner. Host-key
+        // trust is already represented by Nexus' explicit SSH trust flow and should not be
+        // mislabeled as remote welcome content.
+        if trimmed.starts_with("Warning: Permanently added ") {
+            continue;
+        }
+        let remaining = WELCOME_CAPTURE_LIMIT.saturating_sub(output.len());
+        if remaining == 0 {
+            break;
+        }
+        output.extend_from_slice(&line[..line.len().min(remaining)]);
+    }
+    while output
+        .last()
+        .is_some_and(|byte| matches!(*byte, b'\r' | b'\n'))
+    {
+        output.pop();
+    }
+    if !output.is_empty() && output.len() < WELCOME_CAPTURE_LIMIT {
+        output.push(b'\n');
+    }
+    output
+}
+
+fn append_startup_output(output: &mut Vec<u8>, additional: &[u8]) {
+    if additional.is_empty() || output.as_slice() == additional {
+        return;
+    }
+    let remaining = WELCOME_CAPTURE_LIMIT.saturating_sub(output.len());
+    if remaining == 0 {
+        return;
+    }
+    if !output.is_empty() && !output.ends_with(b"\n") {
+        output.push(b'\n');
+    }
+    let remaining = WELCOME_CAPTURE_LIMIT.saturating_sub(output.len());
+    output.extend_from_slice(&additional[..additional.len().min(remaining)]);
 }
 
 fn connection_key(host: &SshHost) -> ConnectionKey {
@@ -954,5 +1038,41 @@ mod tests {
     #[test]
     fn shell_single_quote_does_not_leave_literal_quotes_open() {
         assert_eq!(shell_single_quote("a'b"), "'a'\\''b'");
+    }
+
+    #[test]
+    fn bash_probe_keeps_successful_prelude_outside_the_version_marker() {
+        let probe = parse_bash_probe_output(
+            "Welcome to Ubuntu 24.04 LTS\r\nNEXUS_BASH:5.2.21(1)-release\n",
+            "Authorized access only\n",
+        )
+        .expect("valid Bash probe");
+        assert_eq!(probe.version, "5.2.21(1)-release");
+        let startup = String::from_utf8(probe.startup_output).expect("utf8 fixture");
+        assert!(startup.contains("Welcome to Ubuntu 24.04 LTS"));
+        assert!(startup.contains("Authorized access only"));
+        assert!(!startup.contains("NEXUS_BASH:"));
+    }
+
+    #[test]
+    fn connection_welcome_preserves_server_banner_and_drops_local_known_hosts_notice() {
+        let capture = Mutex::new(
+            b"Warning: Permanently added 'example.com' (ED25519) to the list of known hosts.\r\n\
+              Authorized access only\r\nWelcome to Ubuntu 24.04 LTS\r\n"
+                .to_vec(),
+        );
+        let welcome = captured_connection_welcome(&capture);
+        let welcome = String::from_utf8(welcome).expect("utf8 fixture");
+        assert!(!welcome.contains("Permanently added"));
+        assert!(welcome.contains("Authorized access only"));
+        assert!(welcome.contains("Welcome to Ubuntu 24.04 LTS"));
+        assert!(welcome.ends_with('\n'));
+    }
+
+    #[test]
+    fn connection_welcome_is_bounded() {
+        let capture = Mutex::new(vec![b'x'; ERROR_CAPTURE_LIMIT]);
+        let welcome = captured_connection_welcome(&capture);
+        assert!(welcome.len() <= WELCOME_CAPTURE_LIMIT);
     }
 }

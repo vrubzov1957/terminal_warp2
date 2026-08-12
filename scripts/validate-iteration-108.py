@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import json
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -16,7 +17,7 @@ def require(condition: bool, message: str) -> None:
 pane = text("crates/nexus-ui/src/pane.rs")
 workspace = text("crates/nexus-ui/src/workspace.rs")
 check_sh = text("scripts/check.sh")
-project = text(".llm/project.json")
+project = json.loads(text(".llm/project.json"))
 
 sync_start = pane.index("fn sync_pty_dimensions(")
 sync_end = pane.index("fn attach_session_io(", sync_start)
@@ -89,7 +90,7 @@ for token in [
 ]:
     require(token in workspace, f"alternate-screen side-panel suppression missing: {token}")
 
-require('"iteration": 108' in project, "project metadata is not iteration 108")
+require(project.get("iteration", 0) >= 108, "project metadata predates iteration 108")
 require("validate-iteration-108.py" in check_sh, "check pipeline does not include iteration 108")
 require(
     (ROOT / "docs/ITERATION_108_FULLSCREEN_CAPTURE_PTY_GEOMETRY_2026-08-12.md").is_file(),

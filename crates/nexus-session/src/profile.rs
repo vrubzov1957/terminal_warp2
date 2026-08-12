@@ -13,6 +13,10 @@ pub struct SessionCommand {
     pub environment_remove: Vec<OsString>,
     pub pane_kind: PaneKind,
     pub integration_timeout: Duration,
+    /// Trusted-by-boundary bytes that should be projected before the child PTY emits its
+    /// first byte. SSH uses this for the connection-level server Banner consumed by the
+    /// ControlMaster handshake so it remains visible as remote startup output.
+    pub startup_output: Vec<u8>,
     bootstrap_guard: Option<Arc<TempDir>>,
 }
 
@@ -34,6 +38,7 @@ impl SessionCommand {
             environment_remove: Vec::new(),
             pane_kind,
             integration_timeout: Duration::from_secs(1),
+            startup_output: Vec::new(),
             bootstrap_guard: None,
         }
     }
@@ -56,6 +61,12 @@ impl SessionCommand {
     #[must_use]
     pub fn with_integration_timeout(mut self, timeout: Duration) -> Self {
         self.integration_timeout = timeout;
+        self
+    }
+
+    #[must_use]
+    pub fn with_startup_output(mut self, output: impl Into<Vec<u8>>) -> Self {
+        self.startup_output = output.into();
         self
     }
 
@@ -180,6 +191,7 @@ impl ShellProfile {
                 environment_remove: Vec::new(),
                 pane_kind: PaneKind::LocalShell,
                 integration_timeout,
+                startup_output: Vec::new(),
                 bootstrap_guard: bootstrap.guard,
             },
         })

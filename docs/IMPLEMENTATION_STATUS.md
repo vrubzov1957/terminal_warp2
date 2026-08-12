@@ -1,3 +1,11 @@
+# Iteration 109 — SSH host history, remote welcome and desktop completion notifications
+
+**Status: PARTIAL (2026-08-12).** Fresh SSH panes now carry their real `PaneKind::Ssh`/remote identity before history prefetch, and Up/Down augments persistent `ssh:<host-id>` history with the existing bounded hot cache for that same host so sibling tabs see new commands without mixing local/other-host entries. OpenSSH ControlMaster Banner bytes plus successful Enhanced Bash-probe prelude are retained as bounded startup output and projected through the existing `Remote server welcome` card before command blocks. Structured block completion now emits a bounded asynchronous system notification only when GPUI reports the owning window inactive; notification payloads omit command/output text and request sound on supported backends. No new Rust dependency or prompt heuristic was added. Native Rust compilation plus live SSH/macOS/Linux/Windows notification acceptance remain required.
+
+See `docs/ITERATION_109_SSH_HISTORY_WELCOME_NOTIFICATIONS_2026-08-12.md`.
+
+---
+
 # Iteration 108 — fullscreen capture PTY geometry handoff
 
 **Status: PARTIAL (2026-08-12).** The supplied current-vs-Ghostty screenshots expose a terminal-core handoff bug rather than a Vim-specific issue. Native/block mode resized the real PTY from the measured timeline viewport while the hidden `TerminalView` mirror retained an independent grid; visible capture then relied on a `gpui-terminal` callback that fires only when that internal grid changes. Capture-issued PTY dimensions were also not reflected back into `PaneView`, so leaving a TUI could skip the return resize. Iteration 108 shares the latest issued winsize across both geometry owners and keeps the hidden mirror aligned with block-mode rows/columns. `TerminalView` remains the sole geometry owner while capture is visible. A true alternate-screen capture also temporarily suppresses the persistent side-panel overlay without changing its saved open/closed state, so the TUI gets an unobstructed pane and the panel returns after exit. No native/block layout, shell or dependency architecture is replaced. Native Rust/macOS runtime proof remains required on the target Mac.

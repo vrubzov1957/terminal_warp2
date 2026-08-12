@@ -1180,3 +1180,21 @@ just run
 ```
 
 Manual runtime proof must cover native/block → alternate screen → native/block, live resize while the TUI is active, macOS fullscreen enter/exit, and the supplied current-vs-Ghostty case. `stty size`/Vim rows+columns should follow the visible capture while the TUI is active and return to the measured block viewport after exit. Ordinary non-fullscreen block wrapping must remain unchanged.
+
+## Iteration 109 target acceptance — SSH history, welcome and desktop completion notifications
+
+Iteration 109 changes three lifecycle boundaries without altering PTY rendering: fresh SSH pane identity before history prefetch, pre-terminal OpenSSH greeting preservation, and focus-aware desktop completion dispatch.
+
+Run the mandatory gates:
+
+```bash
+python3 scripts/static-validate.py
+python3 scripts/validate-iteration-109.py
+cargo fmt --all -- --check
+./scripts/cargo-nexus.sh check --workspace --all-targets --all-features
+./scripts/cargo-nexus.sh clippy --workspace --all-targets --all-features -- -D warnings
+./scripts/cargo-nexus.sh test --workspace --all-features
+just run
+```
+
+Manual proof must use at least two SSH tabs for host A, one tab for host B and one local tab. Same-host A history must propagate across open tabs and survive reopen/restart while B/local entries never appear in A Up/Down. Connect to a server with SSH Banner and/or Ubuntu MOTD and verify one separate `Remote server welcome` card before command blocks. Finally, complete successful and failing structured commands with the owning GPUI window unfocused and focused; only the unfocused case should emit a system toast, and the notification must not expose raw command/output text. macOS sound/Notification Center behavior, Linux notification-daemon behavior and Windows toast behavior are platform runtime gates.
