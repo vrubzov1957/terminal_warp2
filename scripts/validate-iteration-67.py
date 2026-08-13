@@ -63,8 +63,16 @@ checks = {
         "a live\n    /// block may retain its already-materialized high-water extent" in TRANSCRIPT
         and "animated output visibly collapse between PTY reads" in TRANSCRIPT
     ),
-    "iteration-59 virtualized direct-render performance invariants remain unchanged": (
-        "const TIMELINE_VIEWPORT_CACHE_LIMIT: usize = 256;" in PANE
+    "virtualized direct-render correctness remains while cache/scene mechanism may evolve": (
+        (
+            "const TIMELINE_VIEWPORT_CACHE_LIMIT: usize = 256;" in PANE
+            or (
+                "struct TerminalChunkSourceKey" in PANE
+                and "source_chunk_cache" in PANE
+                and "paint_chunk_cache" in PANE
+                and "render_terminal_viewport_scene_overlay" in PANE
+            )
+        )
         and "const TIMELINE_OUTPUT_CHUNK_LINES: usize = 24;" in PANE
         and "state.transcript.is_none()" in direct_predicate
         and "state.rich_output_block != Some(record.id)" in direct_predicate

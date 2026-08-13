@@ -50,12 +50,21 @@ checks = {
     "terminal grapheme width is independent of scalar count and capped at two cells": (
         "fn terminal_grapheme_cell_width(grapheme: &str) -> usize" in PANE
         and "UnicodeWidthStr::width(grapheme).clamp(1, 2)" in PANE
-        and "fn terminal_grapheme_cell_width(grapheme: &str) -> usize" in TRANSCRIPT
+        and (
+            "fn terminal_grapheme_cell_width(grapheme: &str) -> usize" in TRANSCRIPT
+            or "pub enum TerminalWidthPolicy" in TRANSCRIPT
+        )
         and "UnicodeWidthStr::width(grapheme).clamp(1, 2)" in TRANSCRIPT
     ),
-    "projection grid uses the same grapheme width invariant for initial and appended scalars": (
-        "terminal_grapheme_cell_width(grapheme_text(&text))" in transcript_print
-        and "terminal_grapheme_cell_width(candidate_text)" in transcript_append
+    "projection grid uses one terminal-domain width policy for initial and appended scalars": (
+        (
+            "terminal_grapheme_cell_width(grapheme_text(&text))" in transcript_print
+            and "terminal_grapheme_cell_width(candidate_text)" in transcript_append
+        )
+        or (
+            "self.width_policy.grapheme_width(grapheme)" in transcript_print
+            and "appended_width(old_width, candidate_text, ch)" in transcript_append
+        )
     ),
     "direct renderer wrap and hit mapping use grapheme cell width": (
         "terminal_grapheme_cell_width(grapheme)" in geometry
@@ -69,11 +78,17 @@ checks = {
         and "🧑🏿‍🦰👩‍🦲🧔🏿‍♂️" in PANE
         and "🧑🏿‍🦰👩‍🦲🧔🏿‍♂️" in TRANSCRIPT
     ),
-    "iteration-59 performance baseline remains unchanged": (
-        "const TIMELINE_VIEWPORT_CACHE_LIMIT: usize = 256;" in PANE
-        and "const TIMELINE_OUTPUT_CHUNK_LINES: usize = 24;" in PANE
+    "display-first performance baseline remains while cache/scene mechanism may evolve": (
+        "const TIMELINE_OUTPUT_CHUNK_LINES: usize = 24;" in PANE
         and "state.transcript.is_none()" in PANE
         and "state.rich_output_block != Some(record.id)" in PANE
+        and (
+            "const TIMELINE_VIEWPORT_CACHE_LIMIT: usize = 256;" in PANE
+            or (
+                "struct TerminalChunkSourceKey" in PANE
+                and "render_terminal_viewport_scene_overlay" in PANE
+            )
+        )
     ),
     "historical validations stay wired": all(
         f"python3 scripts/validate-iteration-{n}.py" in CHECK for n in range(58, 70)

@@ -1,3 +1,13 @@
+## 0.3.115 — 2026-08-13
+
+- Added terminal-domain `TerminalWidthPolicy` selected only from trusted shell-integration metadata; Zsh no longer widens a one-cell base solely because VS16 arrived, while standard Bash/unknown behavior and inherently-wide emoji remain intact.
+- Normalized dynamic emoji/fallback glyph clusters to the first terminal-cell origin while preserving authoritative `StyledRun::cell_widths` through wrap, slice and hit-testing.
+- Added bounded DEC 2026 raw-byte framing before projection work (150 ms / 2 MiB), including split/repeated marker handling, timeout/capacity/shutdown flushes and PTY-vs-model telemetry.
+- Coalesced terminal UI wakeups to one pending request per GPUI frame and made static mascot states change-driven instead of periodic full-workspace repaint sources.
+- Replaced per-chunk direct terminal paint canvases with one pane-level terminal viewport scene while keeping rich/interactive chunks on the existing typed GPUI fallback path.
+- Reworked long-history source/paint caches around stable content identity, live output generations and bounded LRU/byte budgets; removed redundant virtual-index item caching/resident-window recentering and reduced overdraw.
+- Added deterministic Rich redraw and 100k-line history fixtures plus a target-Mac Nexus-vs-Warp profiler protocol. The custom cumulative-height scroll owner remains profiler-gated rather than being introduced without Instruments evidence.
+
 # Changelog
 
 ## 0.3.114 — 2026-08-13

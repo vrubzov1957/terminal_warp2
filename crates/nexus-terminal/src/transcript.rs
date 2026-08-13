@@ -1,7 +1,74 @@
 use nexus_domain::{RgbColor, StyledLine, StyledRun, TextStyle};
 use smallvec::SmallVec;
+use std::sync::OnceLock;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TerminalWidthPolicy {
+    /// Standard terminal Unicode behavior. VS16 may upgrade a text-presentation symbol to the
+    /// grapheme width reported by Unicode terminal-width rules.
+    #[default]
+    StandardEmojiPresentation,
+    /// Warp-compatible Zsh policy: a zero-width VS16 modifier never widens an already written
+    /// one-cell base symbol. Intrinsically wide emoji remain two cells.
+    ZshCompatible,
+}
+
+impl TerminalWidthPolicy {
+    #[must_use]
+    fn grapheme_width(self, grapheme: &str) -> usize {
+        let unicode_width = UnicodeWidthStr::width(grapheme).clamp(1, 2);
+        match self {
+            Self::StandardEmojiPresentation if grapheme.contains('\u{fe0f}') => {
+                unicode_width.max(2)
+            }
+            Self::StandardEmojiPresentation | Self::ZshCompatible => unicode_width,
+        }
+    }
+
+    #[must_use]
+    fn appended_width(self, previous_width: usize, grapheme: &str, appended: char) -> usize {
+        if self == Self::ZshCompatible && appended == '\u{fe0f}' {
+            previous_width.clamp(1, 2)
+        } else {
+            self.grapheme_width(grapheme)
+        }
+    }
+}
+
+fn terminal_width_trace_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("NEXUS_TERMINAL_WIDTH_TRACE").is_some())
+}
+
+fn trace_terminal_width(
+    policy: TerminalWidthPolicy,
+    grapheme: &str,
+    previous_width: Option<usize>,
+    final_width: usize,
+    cursor_before: usize,
+    cursor_after: usize,
+) {
+    if !terminal_width_trace_enabled() || grapheme.is_ascii() {
+        return;
+    }
+    let codepoints = grapheme
+        .chars()
+        .map(|ch| format!("U+{:04X}", u32::from(ch)))
+        .collect::<Vec<_>>()
+        .join(" ");
+    tracing::debug!(
+        target: "nexus::terminal_width",
+        ?policy,
+        %codepoints,
+        previous_width = ?previous_width,
+        final_width,
+        cursor_before,
+        cursor_after,
+        "terminal grapheme width resolved"
+    );
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct TranscriptLimits {
@@ -40,6 +107,7 @@ pub struct TranscriptBuffer {
     dropped_lines: usize,
     dirty_range: Option<std::ops::Range<usize>>,
     suppress_output: bool,
+    width_policy: TerminalWidthPolicy,
 }
 
 #[derive(Clone, Debug)]
@@ -99,6 +167,7 @@ impl TranscriptBuffer {
             dropped_lines: 0,
             dirty_range: None,
             suppress_output: false,
+            width_policy: TerminalWidthPolicy::default(),
         }
     }
 
@@ -121,6 +190,17 @@ impl TranscriptBuffer {
         self.suppress_output = suppressed;
     }
 
+    /// Applies to subsequently printed graphemes only. Existing retained cells are never
+    /// reflowed when verified shell metadata arrives late in session bootstrap.
+    pub fn set_width_policy(&mut self, policy: TerminalWidthPolicy) {
+        self.width_policy = policy;
+    }
+
+    #[must_use]
+    pub fn width_policy(&self) -> TerminalWidthPolicy {
+        self.width_policy
+    }
+
     #[must_use]
     pub fn truncated_before(&self) -> bool {
         self.truncated_before
@@ -141,7 +221,9 @@ impl TranscriptBuffer {
             self.ensure_cursor_line();
         }
         let text = grapheme_bytes(ch);
-        let width = terminal_grapheme_cell_width(grapheme_text(&text));
+        let grapheme = grapheme_text(&text);
+        let width = self.width_policy.grapheme_width(grapheme);
+        let cursor_before = self.cursor_col;
         let start = self.cursor_col.min(self.limits.max_columns);
         let end = start.saturating_add(width).min(self.limits.max_columns);
         if start >= end {
@@ -155,6 +237,9 @@ impl TranscriptBuffer {
         for column in start..end {
             clear_grapheme_at(line, column);
         }
+        // Trace before moving `text` into the cell: `grapheme` borrows that buffer. The
+        // authoritative cursor position after this write is `end`.
+        trace_terminal_width(self.width_policy, grapheme, None, width, cursor_before, end);
         line[start] = Cell::Grapheme {
             text,
             style,
@@ -202,7 +287,18 @@ impl TranscriptBuffer {
             return false;
         }
 
-        let new_width = terminal_grapheme_cell_width(candidate_text);
+        let new_width = self
+            .width_policy
+            .appended_width(old_width, candidate_text, ch);
+        let cursor_before = self.cursor_col;
+        trace_terminal_width(
+            self.width_policy,
+            candidate_text,
+            Some(old_width),
+            new_width,
+            cursor_before,
+            start.saturating_add(new_width).min(self.limits.max_columns),
+        );
         if start.saturating_add(new_width) > self.limits.max_columns {
             // A late presentation selector can turn a one-cell symbol in the final column
             // into a two-cell emoji. Treat the resulting grapheme atomically: clear the
@@ -671,18 +767,6 @@ fn grapheme_text(bytes: &[u8]) -> &str {
     std::str::from_utf8(bytes).expect("grapheme cells contain valid UTF-8")
 }
 
-fn terminal_grapheme_cell_width(grapheme: &str) -> usize {
-    // UTF-8/scalar length is not terminal width. Emoji modifiers, variation selectors and ZWJ
-    // sequences form one grapheme and the terminal grid reserves at most two cells for it.
-    // VS16 explicitly requests emoji presentation; terminals reserve two columns even when
-    // the underlying text-presentation symbol (for example U+2601 CLOUD) is one column.
-    if grapheme.contains('\u{fe0f}') {
-        2
-    } else {
-        UnicodeWidthStr::width(grapheme).clamp(1, 2)
-    }
-}
-
 fn ensure_line_columns(line: &mut Vec<Cell>, columns: usize) {
     while line.len() < columns {
         line.push(Cell::blank());
@@ -912,7 +996,7 @@ mod tests {
     }
 
     #[test]
-    fn emoji_presentation_selector_upgrades_symbol_to_two_authoritative_cells() {
+    fn standard_policy_emoji_presentation_selector_upgrades_symbol_to_two_authoritative_cells() {
         let mut text = TranscriptBuffer::new(TranscriptLimits::default());
         for character in "A☁B".chars() {
             text.print(character);
@@ -929,6 +1013,31 @@ mod tests {
         assert_eq!(emoji_line.plain_text(), "A☁️B");
         assert_eq!(emoji.cursor_col, 4);
         assert_eq!(emoji_line.runs[0].cell_widths, vec![1, 2, 1]);
+    }
+
+    #[test]
+    fn zsh_policy_keeps_one_cell_base_one_cell_when_vs16_arrives() {
+        let mut transcript = TranscriptBuffer::new(TranscriptLimits::default());
+        transcript.set_width_policy(TerminalWidthPolicy::ZshCompatible);
+        for character in "A☁️B".chars() {
+            transcript.print(character);
+        }
+        let line = transcript.styled_lines().remove(0);
+        assert_eq!(line.plain_text(), "A☁️B");
+        assert_eq!(line.runs[0].cell_widths, vec![1, 1, 1]);
+        assert_eq!(transcript.cursor_col, 3);
+    }
+
+    #[test]
+    fn zsh_policy_does_not_narrow_intrinsically_wide_emoji() {
+        let mut transcript = TranscriptBuffer::new(TranscriptLimits::default());
+        transcript.set_width_policy(TerminalWidthPolicy::ZshCompatible);
+        for character in "A💩B".chars() {
+            transcript.print(character);
+        }
+        let line = transcript.styled_lines().remove(0);
+        assert_eq!(line.runs[0].cell_widths, vec![1, 2, 1]);
+        assert_eq!(transcript.cursor_col, 4);
     }
 
     #[test]
@@ -971,6 +1080,23 @@ mod tests {
                 .as_deref(),
             Some("Z")
         );
+    }
+
+    #[test]
+    fn zsh_two_vs16_emoji_do_not_wrap_as_two_cell_symbols() {
+        let mut transcript = TranscriptBuffer::new(TranscriptLimits {
+            max_lines: 8,
+            max_columns: 6,
+        });
+        transcript.set_width_policy(TerminalWidthPolicy::ZshCompatible);
+        for character in "ab☁️☁️Z".chars() {
+            transcript.print(character);
+        }
+        let lines = transcript.styled_lines();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].plain_text(), "ab☁️☁️Z");
+        assert_eq!(lines[0].runs[0].cell_widths, vec![1, 1, 1, 1, 1]);
+        assert_eq!(transcript.cursor_col, 5);
     }
 
     #[test]

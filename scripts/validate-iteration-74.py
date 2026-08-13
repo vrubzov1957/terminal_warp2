@@ -117,9 +117,12 @@ checks = {
         and 'assets/models/needle-cq4' in PACKAGE
         and 'assets/cactus/macos' in PACKAGE
     ),
-    "terminal renderer and iteration-71 suggestion contracts remain untouched": (
-        "const TIMELINE_VIEWPORT_CACHE_LIMIT: usize = 256;" in PANE
-        and "const TIMELINE_OUTPUT_CHUNK_LINES: usize = 24;" in PANE
+    "terminal renderer and iteration-71 suggestion contracts remain semantically intact across cache/scene evolution": (
+        "const TIMELINE_OUTPUT_CHUNK_LINES: usize = 24;" in PANE
+        and (
+            "const TIMELINE_VIEWPORT_CACHE_LIMIT: usize = 256;" in PANE
+            or ("struct TerminalChunkSourceKey" in PANE and "render_terminal_viewport_scene_overlay" in PANE)
+        )
         and "snapshot_unchanged_presentation_updates" in PANE
         and "fn accept_suggestion_right" in PANE
         and "if !self.accept_intent_tip(window, cx)" in PANE

@@ -119,9 +119,12 @@ checks = {
             'assert!(catalog.recipes().len() >= 37);' in CATALOG_RS
             or 'assert!(catalog.recipes().len() >= 42);' in CATALOG_RS
         ),
-    "iteration-59/69 timeline performance invariants remain unchanged": (
-        "const TIMELINE_VIEWPORT_CACHE_LIMIT: usize = 256;" in PANE
-        and "const TIMELINE_OUTPUT_CHUNK_LINES: usize = 24;" in PANE
+    "iteration-59/69 timeline performance invariants remain intact across cache/scene evolution": (
+        "const TIMELINE_OUTPUT_CHUNK_LINES: usize = 24;" in PANE
+        and (
+            "const TIMELINE_VIEWPORT_CACHE_LIMIT: usize = 256;" in PANE
+            or ("struct TerminalChunkSourceKey" in PANE and "render_terminal_viewport_scene_overlay" in PANE)
+        )
         and "snapshot_unchanged_presentation_updates" in PANE
     ),
     "iteration-73 records and validation wiring are present": (

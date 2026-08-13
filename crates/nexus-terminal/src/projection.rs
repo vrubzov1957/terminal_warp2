@@ -1,4 +1,4 @@
-use crate::{TranscriptBuffer, TranscriptLimits};
+use crate::{TerminalWidthPolicy, TranscriptBuffer, TranscriptLimits};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use nexus_domain::{
     BlockId, BlockRecord, BlockStatus, CommandSource, IntegrationTrust, InteractionMode, PaneId,
@@ -514,6 +514,19 @@ impl SemanticPerformer {
             .styled_tail_lines(MAX_STARTUP_SNAPSHOT_LINES);
     }
 
+    fn apply_verified_shell_width_policy(&mut self, shell: Option<&str>) {
+        let Some(shell) = shell else {
+            return;
+        };
+        let policy = if shell.eq_ignore_ascii_case("zsh") {
+            TerminalWidthPolicy::ZshCompatible
+        } else {
+            TerminalWidthPolicy::StandardEmojiPresentation
+        };
+        self.active_transcript.set_width_policy(policy);
+        self.startup_transcript.set_width_policy(policy);
+    }
+
     fn handle_osc(&mut self, params: &[&[u8]]) {
         let total = params.iter().map(|value| value.len()).sum::<usize>();
         if total > self.max_osc_payload_bytes {
@@ -614,6 +627,10 @@ impl SemanticPerformer {
             self.bump_generation(false);
             return;
         }
+        // A session-matched Nexus private marker is the first trusted point at which shell
+        // compatibility may affect terminal cell geometry. Apply the policy immediately for
+        // subsequent bytes, including bootstrap output, but never reflow already retained rows.
+        self.apply_verified_shell_width_policy(shell);
         if let Some(stage) = event.filter(|value| value.starts_with("bootstrap-")) {
             tracing::info!(
                 %self.session_id,
@@ -1666,6 +1683,26 @@ mod tests {
         assert!(snapshot.blocks[0].command.is_empty());
         assert_eq!(snapshot.blocks[0].exit_code, Some(0));
         assert_eq!(snapshot.interaction_mode, InteractionMode::NativePrompt);
+    }
+
+    #[test]
+    fn verified_zsh_marker_switches_subsequent_vs16_width_without_reflow() {
+        let session_id = SessionId::new();
+        let pane_id = PaneId::new();
+        let mut engine = ProjectionEngine::new(session_id, pane_id, 128, DEFAULT_OSC_LIMIT, true);
+        engine.advance("☁️ before\r\n".as_bytes());
+        let marker = osc(&format!(
+            "633;Nexus;session={session_id};version=2;shell=zsh;event=bootstrap-integration-loaded"
+        ));
+        engine.advance(&marker);
+        engine.advance("☁️ after\r\n".as_bytes());
+        assert_eq!(
+            engine.performer.startup_transcript.width_policy(),
+            TerminalWidthPolicy::ZshCompatible
+        );
+        let lines = engine.performer.startup_transcript.styled_lines();
+        assert_eq!(lines[0].runs[0].cell_widths.first().copied(), Some(2));
+        assert_eq!(lines[1].runs[0].cell_widths.first().copied(), Some(1));
     }
 
     #[test]

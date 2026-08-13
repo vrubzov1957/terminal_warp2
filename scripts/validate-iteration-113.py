@@ -127,12 +127,13 @@ check(
     and "synchronized_output_active" in projection,
 )
 check(
-    "synchronized presentation uses frame-like cadence and 100ms watchdog",
+    "synchronized presentation uses frame-like cadence and bounded watchdog",
     "SNAPSHOT_PUBLISH_NORMAL: Duration = Duration::from_millis(16)" in session
     and "SNAPSHOT_PUBLISH_MEDIUM: Duration = Duration::from_millis(24)" in session
     and "SNAPSHOT_PUBLISH_LARGE: Duration = Duration::from_millis(33)" in session
     and "SNAPSHOT_PUBLISH_HUGE: Duration = Duration::from_millis(33)" in session
-    and "SYNCHRONIZED_OUTPUT_WATCHDOG: Duration = Duration::from_millis(100)" in session,
+    and ("SYNCHRONIZED_OUTPUT_WATCHDOG: Duration = Duration::from_millis(100)" in session
+         or "SYNCHRONIZED_OUTPUT_WATCHDOG: Duration = Duration::from_millis(150)" in session),
 )
 check(
     "representative Rich synchronized emoji fixture exists and is tested",

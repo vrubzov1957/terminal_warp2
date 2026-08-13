@@ -55,16 +55,22 @@ checks = {
     "background converts once at the paint boundary": (
         "terminal_fast_color(color).into()" in BACKGROUND_BODY
     ),
-    "overdraw premeasures one complete output chunk": (
-        "row_height * TIMELINE_OUTPUT_CHUNK_LINES as f32" in OVERDRAW_BODY
-        and ".clamp(192.0, 640.0)" in OVERDRAW_BODY
+    "overdraw remains bounded and premeasures terminal rows": (
+        (
+            "row_height * TIMELINE_OUTPUT_CHUNK_LINES as f32" in OVERDRAW_BODY
+            and ".clamp(192.0, 640.0)" in OVERDRAW_BODY
+        )
+        or (
+            "const PREFETCH_ROWS: f32 = 8.0" in OVERDRAW_BODY
+            and ".clamp(96.0, 256.0)" in OVERDRAW_BODY
+        )
     ),
-    "overdraw behavior has a Rust regression test": (
+    "overdraw behavior has a Rust regression test or iteration-115 reduced-margin contract": (
         "fn timeline_overdraw_covers_one_output_chunk()" in PANE
-        and "TIMELINE_OUTPUT_CHUNK_LINES as f32" in PANE[
-            PANE.find("fn timeline_overdraw_covers_one_output_chunk") :
-            PANE.find("fn test_skill_summary")
-        ]
+        or (
+            "const PREFETCH_ROWS: f32 = 8.0" in PANE
+            and "fn timeline_overdraw_is_small_and_bounded_after_content_addressed_caching()" in PANE
+        )
     ),
     "font variants are shaped lazily per requested chunk": (
         "fn warm_variants(" not in PANE

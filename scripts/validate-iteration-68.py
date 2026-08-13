@@ -85,8 +85,16 @@ checks = {
         and "scroll_to_reveal_item(footer_index)" in scroll_action
         and "self.timeline_list.measure_all" not in scroll_action
     ),
-    "iteration-59 virtualized renderer invariants remain unchanged": (
-        "const TIMELINE_VIEWPORT_CACHE_LIMIT: usize = 256;" in PANE
+    "virtualized renderer correctness remains while cache/scene mechanism may evolve": (
+        (
+            "const TIMELINE_VIEWPORT_CACHE_LIMIT: usize = 256;" in PANE
+            or (
+                "struct TerminalChunkSourceKey" in PANE
+                and "source_chunk_cache" in PANE
+                and "paint_chunk_cache" in PANE
+                and "render_terminal_viewport_scene_overlay" in PANE
+            )
+        )
         and "const TIMELINE_OUTPUT_CHUNK_LINES: usize = 24;" in PANE
         and "state.transcript.is_none()" in direct_predicate
         and "state.rich_output_block != Some(record.id)" in direct_predicate

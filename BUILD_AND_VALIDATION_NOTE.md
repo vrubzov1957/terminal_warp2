@@ -1,3 +1,27 @@
+# Iteration 115 validation note
+
+Iteration 115 implements the terminal-layout/render-performance research plan: trusted-shell width policy, Zsh VS16 compatibility, terminal-origin glyph anchoring, raw-byte DEC 2026 framing before projection, terminal frame-request coalescing, change-driven mascot animation, one direct terminal viewport scene, and content-addressed bounded scroll caches. It also adds deterministic Rich and 100k-line performance fixtures.
+
+The packaging host cannot run Rust/macOS profiling, so native correctness and performance remain target-Mac release gates rather than inferred successes:
+
+```bash
+./scripts/bootstrap-macos.sh
+just verify-gpui-patch
+cargo fmt --all -- --check
+./scripts/cargo-nexus.sh check --workspace --all-targets --all-features
+./scripts/cargo-nexus.sh clippy --workspace --all-targets --all-features -- -D warnings
+./scripts/cargo-nexus.sh test --workspace --all-features
+cargo build --workspace --all-features
+python3 scripts/static-validate.py
+python3 scripts/validate-iteration-115.py
+./scripts/perf-iteration-115.sh
+just run
+```
+
+For the performance comparison, use release/profile builds, identical Nexus/Warp window size, PTY rows/cols, terminal font, line height and display refresh; do not enable `NEXUS_SEMANTIC_PAINT_TRACE`. Use Activity Monitor only as coarse evidence and collect Instruments Time Profiler plus Core Animation/Metal frame pacing. Verify the reported Python/Rich workload, synchronized and unsynchronized fixtures, idle/static mascot, and cold/warm 100k-line scroll. The target is roughly <=1.3x Warp sustained CPU without lowering FPS or adding output debounce.
+
+Iteration 115 intentionally retains GPUI `ListState` as the sole scroll owner. A cumulative-height/SumTree/Fenwick replacement is allowed only if target Instruments shows list layout/prepaint remains a material CPU stack after the current cache/scene changes.
+
 # Iteration 114 validation note
 
 Iteration 114 repairs the compile/Clippy failures captured from target macOS for iteration 113 and performs a second research-plan/Warp-reference audit. The corrective pass additionally preserves terminal-model cell-width metadata through wrapping/slicing/hit-testing, hardens SSH-host isolation for Next Command transitions, makes font probing lazy, and validates update asset byte size before integrity/staging.

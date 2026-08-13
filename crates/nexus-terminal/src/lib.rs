@@ -5,7 +5,12 @@
 //! byte stream and extracts only presentation-safe semantic metadata.
 
 mod projection;
+mod synchronized_output;
 mod transcript;
 
 pub use projection::{ProjectionEngine, ProjectionEvent};
-pub use transcript::{TranscriptBuffer, TranscriptLimits};
+pub use synchronized_output::{
+    SynchronizedOutputConfig, SynchronizedOutputFlushReason, SynchronizedOutputFrame,
+    SynchronizedOutputFramer,
+};
+pub use transcript::{TerminalWidthPolicy, TranscriptBuffer, TranscriptLimits};

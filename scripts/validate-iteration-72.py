@@ -129,12 +129,18 @@ checks = {
             or "shell-like Right Arrow acceptance boundary" in PANE
         )
     ),
-    "tip is an absolute composer overlay and terminal virtualization invariants remain intact": (
+    "tip is an absolute composer overlay and terminal virtualization intent remains intact": (
         ".absolute()" in PANE
         and 'child("TAB")' in PANE
-        and "const TIMELINE_VIEWPORT_CACHE_LIMIT: usize = 256;" in PANE
         and "const TIMELINE_OUTPUT_CHUNK_LINES: usize = 24;" in PANE
         and "snapshot_unchanged_presentation_updates" in PANE
+        and (
+            "const TIMELINE_VIEWPORT_CACHE_LIMIT: usize = 256;" in PANE
+            or (
+                "struct TerminalChunkSourceKey" in PANE
+                and "render_terminal_viewport_scene_overlay" in PANE
+            )
+        )
     ),
     "runtime/model acquisition is pinned verified automatic and package-aware": (
         LOCK["cactus"]["version"] == "2.0.1"

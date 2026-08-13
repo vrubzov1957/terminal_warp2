@@ -167,9 +167,12 @@ check("shipped router passes reviewed family regressions", result.returncode == 
 # 10. Existing hot-path ownership invariants must remain untouched.
 pane = text("crates/nexus-ui/src/pane.rs")
 check(
-    "terminal virtualization/repaint ownership remains unchanged",
+    "terminal virtualization/repaint ownership remains intact across cache/scene evolution",
     "TIMELINE_OUTPUT_CHUNK_LINES: usize = 24" in pane
-    and "TIMELINE_VIEWPORT_CACHE_LIMIT: usize = 256" in pane,
+    and (
+        "TIMELINE_VIEWPORT_CACHE_LIMIT: usize = 256" in pane
+        or ("struct TerminalChunkSourceKey" in pane and "render_terminal_viewport_scene_overlay" in pane)
+    ),
 )
 
 # 11. Iteration 75 exposed Tool RAG as an opt-in experiment. Forward revisions may

@@ -81,14 +81,25 @@ checks = {
             and "const SNAPSHOT_PUBLISH_LARGE: Duration = Duration::from_millis(33);" in SESSION
             and "const SNAPSHOT_PUBLISH_HUGE: Duration = Duration::from_millis(33);" in SESSION
             and "SYNCHRONIZED_OUTPUT_WATCHDOG" in SESSION
-            and "synchronized_output_active" in SESSION
+            and (
+                "synchronized_output_active" in SESSION
+                or "SynchronizedOutputFramer" in SESSION
+            )
         )
     ),
-    "iteration-59 virtualization and direct renderer invariants remain unchanged": (
-        "const TIMELINE_VIEWPORT_CACHE_LIMIT: usize = 256;" in PANE
-        and "const TIMELINE_OUTPUT_CHUNK_LINES: usize = 24;" in PANE
+    "virtualization and display-first direct renderer invariants survive cache/scene evolution": (
+        "const TIMELINE_OUTPUT_CHUNK_LINES: usize = 24;" in PANE
         and "state.transcript.is_none()" in direct_predicate
         and "state.rich_output_block != Some(record.id)" in direct_predicate
+        and (
+            "const TIMELINE_VIEWPORT_CACHE_LIMIT: usize = 256;" in PANE
+            or (
+                "struct TerminalChunkSourceKey" in PANE
+                and "source_chunk_cache" in PANE
+                and "paint_chunk_cache" in PANE
+                and "render_terminal_viewport_scene_overlay" in PANE
+            )
+        )
     ),
     "historical iteration 58-68 contracts remain wired": all(
         f"python3 scripts/validate-iteration-{n}.py" in CHECK for n in range(58, 69)

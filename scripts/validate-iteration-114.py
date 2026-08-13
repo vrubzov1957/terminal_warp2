@@ -64,8 +64,9 @@ check('styled terminal wrapping and hit-testing consume authoritative cell width
       and 'fn byte_offset_for_styled_line_column' in pane
       and 'styled_line_slice_preserves_terminal_cell_width_metadata' in pane
       and 'transcript_backed_hit_testing_uses_authoritative_cell_widths' in pane)
-check('DEC 2026 synchronized output keeps the 100ms watchdog',
-      'SYNCHRONIZED_OUTPUT_WATCHDOG: Duration = Duration::from_millis(100)' in session
+check('DEC 2026 synchronized output keeps a bounded 100-150ms watchdog',
+      ('SYNCHRONIZED_OUTPUT_WATCHDOG: Duration = Duration::from_millis(100)' in session
+       or 'SYNCHRONIZED_OUTPUT_WATCHDOG: Duration = Duration::from_millis(150)' in session)
       and 'synchronized_output' in session)
 check('running block selection guard covers navigation and context selection',
       'fn block_allows_whole_selection' in pane
@@ -104,9 +105,10 @@ check('updater remains a typed/manual foundation without invented default endpoi
       and 'UpdateState::Idle' in update
       and 'endpoint' not in update.lower())
 
-check('iteration 114 metadata is registered',
-      project.get('iteration') == 114
-      and project.get('candidate_path', '').endswith('/iteration-114-work'))
+check('iteration 114 metadata remains registered in later candidates',
+      project.get('iteration', 0) >= 114
+      and project.get('candidate_path', '').endswith(
+          f"/iteration-{project.get('iteration', 0)}-work"))
 check('iteration 114 architecture/report records are present',
       (ROOT / 'docs/ITERATION_114_COMPILER_AND_RESEARCH_HARDENING_2026-08-13.md').is_file()
       and (ROOT / 'docs/iteration_reports/nexus-terminal-iteration-114-report.md').is_file())

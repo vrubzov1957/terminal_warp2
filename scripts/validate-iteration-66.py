@@ -88,13 +88,21 @@ checks = {
         and "self.close_tab_at(index, cx);" in close_others
         and "terminate_session" in WORKSPACE
     ),
-    "iteration-59 display-first renderer remains authoritative during ordinary clicks": (
+    "display-first renderer remains authoritative during ordinary clicks": (
         "state.transcript.is_none()" in direct_predicate
         and "state.rich_output_block != Some(record.id)" in direct_predicate
         and "selected_block_ids" not in direct_predicate
         and "pending_block_click" not in direct_predicate
         and ".then(|| Arc::new(self.timeline_transcript()))" in PANE
-        and "TIMELINE_VIEWPORT_CACHE_LIMIT" in PANE
+        and (
+            "const TIMELINE_VIEWPORT_CACHE_LIMIT: usize = 256;" in PANE
+            or (
+                "struct TerminalChunkSourceKey" in PANE
+                and "source_chunk_cache" in PANE
+                and "paint_chunk_cache" in PANE
+                and "render_terminal_viewport_scene_overlay" in PANE
+            )
+        )
         and "TIMELINE_OUTPUT_CHUNK_LINES" in PANE
     ),
     "semantic enrichment transitions are logged but still platform-modifier scoped": (

@@ -1449,22 +1449,30 @@ impl WorkspaceView {
             || !self.config.mascot.enabled
             || !self.config.mascot.animation
             || self.config.appearance.reduced_motion
+            || !window.is_window_active()
         {
             return;
         }
+        let state = project_mascot_state(self.mascot_summary(cx));
+        if !mascot_state_needs_animation(state) {
+            self.mascot_last_state = state;
+            self.mascot_tick = 0;
+            return;
+        }
+
         self.mascot_clock_running = true;
-        // ASCII status animation is deliberately capped below the configured ceiling.
-        // Re-rendering the complete workspace at 8–10 Hz for a four-character decoration
-        // consumed a measurable share of idle and foreground-command CPU.
+        // Only genuinely animated mascot states own a clock. Idle/success/error/offline faces are
+        // event-driven and therefore cannot wake/repaint the terminal viewport periodically.
         let frame_delay = mascot_frame_delay(self.config.mascot.max_fps);
         let mascot_task = cx.spawn_in(window, async move |this, cx| {
             loop {
                 Timer::after(frame_delay).await;
-                let keep_running = this.update_in(cx, |this, _, cx| {
+                let keep_running = this.update_in(cx, |this, window, cx| {
                     let started = Instant::now();
                     if !this.config.mascot.enabled
                         || !this.config.mascot.animation
                         || this.config.appearance.reduced_motion
+                        || !window.is_window_active()
                     {
                         this.mascot_clock_running = false;
                         this.background_metrics
@@ -1472,6 +1480,19 @@ impl WorkspaceView {
                         return false;
                     }
                     let state = project_mascot_state(this.mascot_summary(cx));
+                    if !mascot_state_needs_animation(state) {
+                        let notified = state != this.mascot_last_state;
+                        this.mascot_last_state = state;
+                        this.mascot_tick = 0;
+                        this.mascot_clock_running = false;
+                        if notified {
+                            cx.notify();
+                        }
+                        this.background_metrics
+                            .record_mascot(started.elapsed(), notified);
+                        return false;
+                    }
+
                     let notified = if state != this.mascot_last_state {
                         this.mascot_last_state = state;
                         this.mascot_tick = 0;
@@ -9353,6 +9374,16 @@ impl WorkspaceView {
     }
 }
 
+fn mascot_state_needs_animation(state: MascotState) -> bool {
+    matches!(
+        state,
+        MascotState::Thinking
+            | MascotState::Working
+            | MascotState::Listening
+            | MascotState::AwaitingApproval
+    )
+}
+
 fn side_panel_visible_for_terminal_surface(
     side_panel_open: bool,
     alternate_screen_capture: bool,
@@ -9362,6 +9393,7 @@ fn side_panel_visible_for_terminal_surface(
 
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_mascot_clock(window, cx);
         if let Some(tab) = self.tabs.get(self.active_tab) {
             self.services
                 .context
@@ -10826,10 +10858,11 @@ mod tests {
         MASCOT_EFFECTIVE_MAX_FPS, SettingsSection, SshTabPresence,
         WORKSPACE_TOPOLOGY_IDLE_POLL_INTERVAL, WORKSPACE_TOPOLOGY_POLL_INTERVAL,
         ai_provider_selection_label, ellipsize_middle, format_bytes, mascot_frame_delay,
-        remote_path_display, settings_section_matches, side_panel_visible_for_terminal_surface,
-        ssh_presence_status, tail_tab_title,
+        mascot_state_needs_animation, remote_path_display, settings_section_matches,
+        side_panel_visible_for_terminal_surface, ssh_presence_status, tail_tab_title,
     };
     use nexus_domain::AiProviderProfile;
+    use nexus_mascot::MascotState;
     use nexus_ssh::{ConnectionStatus, RemotePath};
     use nexus_update::{InstallMode, detect_install_mode};
 
@@ -10839,6 +10872,27 @@ mod tests {
         assert!(!side_panel_visible_for_terminal_surface(true, true));
         assert!(!side_panel_visible_for_terminal_surface(false, false));
         assert!(!side_panel_visible_for_terminal_surface(false, true));
+    }
+
+    #[test]
+    fn mascot_clock_is_change_driven_for_static_states() {
+        for state in [
+            MascotState::Idle,
+            MascotState::Success,
+            MascotState::Warning,
+            MascotState::Error,
+            MascotState::Offline,
+        ] {
+            assert!(!mascot_state_needs_animation(state));
+        }
+        for state in [
+            MascotState::Thinking,
+            MascotState::Working,
+            MascotState::Listening,
+            MascotState::AwaitingApproval,
+        ] {
+            assert!(mascot_state_needs_animation(state));
+        }
     }
 
     #[test]

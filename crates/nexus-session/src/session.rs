@@ -3,7 +3,10 @@ use nexus_domain::{
     AppConfig, BlockId, CommandRejection, CommandSource, PaneId, PreparedCommand,
     ProjectionSnapshot, SessionId, TerminalDimensions,
 };
-use nexus_terminal::ProjectionEngine;
+use nexus_terminal::{
+    ProjectionEngine, SynchronizedOutputConfig, SynchronizedOutputFlushReason,
+    SynchronizedOutputFrame, SynchronizedOutputFramer,
+};
 use parking_lot::Mutex;
 use portable_pty::{ChildKiller, MasterPty, PtySize, native_pty_system};
 use std::{
@@ -27,47 +30,88 @@ const SNAPSHOT_PUBLISH_NORMAL: Duration = Duration::from_millis(16);
 const SNAPSHOT_PUBLISH_MEDIUM: Duration = Duration::from_millis(24);
 const SNAPSHOT_PUBLISH_LARGE: Duration = Duration::from_millis(33);
 const SNAPSHOT_PUBLISH_HUGE: Duration = Duration::from_millis(33);
-const SYNCHRONIZED_OUTPUT_WATCHDOG: Duration = Duration::from_millis(100);
+const SYNCHRONIZED_OUTPUT_WATCHDOG: Duration = Duration::from_millis(150);
+const SYNCHRONIZED_OUTPUT_MAX_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug)]
 struct ProjectionPerformanceMetrics {
     interval_started: Instant,
-    input_chunks: u64,
-    input_bytes: u64,
+    pty_read_chunks: u64,
+    pty_read_bytes: u64,
+    projection_advance_calls: u64,
+    projection_advance_bytes: u64,
     advance_total: Duration,
     advance_max: Duration,
     snapshot_samples: u64,
     snapshot_total: Duration,
     snapshot_max: Duration,
+    sync_frames_started: u64,
+    sync_frames_flushed: u64,
+    sync_buffered_bytes: u64,
+    sync_timeout_flushes: u64,
+    sync_capacity_flushes: u64,
+    snapshot_publications: u64,
 }
 
 impl Default for ProjectionPerformanceMetrics {
     fn default() -> Self {
         Self {
             interval_started: Instant::now(),
-            input_chunks: 0,
-            input_bytes: 0,
+            pty_read_chunks: 0,
+            pty_read_bytes: 0,
+            projection_advance_calls: 0,
+            projection_advance_bytes: 0,
             advance_total: Duration::ZERO,
             advance_max: Duration::ZERO,
             snapshot_samples: 0,
             snapshot_total: Duration::ZERO,
             snapshot_max: Duration::ZERO,
+            sync_frames_started: 0,
+            sync_frames_flushed: 0,
+            sync_buffered_bytes: 0,
+            sync_timeout_flushes: 0,
+            sync_capacity_flushes: 0,
+            snapshot_publications: 0,
         }
     }
 }
 
 impl ProjectionPerformanceMetrics {
+    fn record_pty_read(&mut self, bytes: usize) {
+        self.pty_read_chunks = self.pty_read_chunks.saturating_add(1);
+        self.pty_read_bytes = self
+            .pty_read_bytes
+            .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
+    }
+
     fn record_advance(&mut self, bytes: usize, elapsed: Duration) {
-        self.input_chunks = self.input_chunks.saturating_add(1);
-        self.input_bytes = self
-            .input_bytes
+        self.projection_advance_calls = self.projection_advance_calls.saturating_add(1);
+        self.projection_advance_bytes = self
+            .projection_advance_bytes
             .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
         self.advance_total = self.advance_total.saturating_add(elapsed);
         self.advance_max = self.advance_max.max(elapsed);
     }
 
+    fn record_sync_flush(&mut self, bytes: usize, reason: SynchronizedOutputFlushReason) {
+        self.sync_frames_flushed = self.sync_frames_flushed.saturating_add(1);
+        self.sync_buffered_bytes = self
+            .sync_buffered_bytes
+            .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
+        match reason {
+            SynchronizedOutputFlushReason::Timeout => {
+                self.sync_timeout_flushes = self.sync_timeout_flushes.saturating_add(1);
+            }
+            SynchronizedOutputFlushReason::Capacity => {
+                self.sync_capacity_flushes = self.sync_capacity_flushes.saturating_add(1);
+            }
+            SynchronizedOutputFlushReason::Closed | SynchronizedOutputFlushReason::Shutdown => {}
+        }
+    }
+
     fn record_snapshot(&mut self, elapsed: Duration) {
         self.snapshot_samples = self.snapshot_samples.saturating_add(1);
+        self.snapshot_publications = self.snapshot_publications.saturating_add(1);
         self.snapshot_total = self.snapshot_total.saturating_add(elapsed);
         self.snapshot_max = self.snapshot_max.max(elapsed);
     }
@@ -77,7 +121,8 @@ impl ProjectionPerformanceMetrics {
         if interval < Duration::from_secs(5) {
             return;
         }
-        let advance_average_ms = duration_average_ms(self.advance_total, self.input_chunks);
+        let advance_average_ms =
+            duration_average_ms(self.advance_total, self.projection_advance_calls);
         let snapshot_average_ms = duration_average_ms(self.snapshot_total, self.snapshot_samples);
         let advance_max_ms = self.advance_max.as_secs_f64() * 1_000.0;
         let snapshot_max_ms = self.snapshot_max.as_secs_f64() * 1_000.0;
@@ -88,13 +133,21 @@ impl ProjectionPerformanceMetrics {
             tracing::info!(
                 session_id = %engine.session_id(),
                 interval_ms = interval.as_millis(),
-                input_chunks = self.input_chunks,
-                input_bytes = self.input_bytes,
+                pty_read_chunks = self.pty_read_chunks,
+                pty_read_bytes = self.pty_read_bytes,
+                projection_advance_calls = self.projection_advance_calls,
+                projection_advance_bytes = self.projection_advance_bytes,
                 advance_average_ms,
                 advance_max_ms,
                 snapshot_samples = self.snapshot_samples,
                 snapshot_average_ms,
                 snapshot_max_ms,
+                sync_frames_started = self.sync_frames_started,
+                sync_frames_flushed = self.sync_frames_flushed,
+                sync_buffered_bytes = self.sync_buffered_bytes,
+                sync_timeout_flushes = self.sync_timeout_flushes,
+                sync_capacity_flushes = self.sync_capacity_flushes,
+                snapshot_publications = self.snapshot_publications,
                 live_lines,
                 retained_lines,
                 "projection performance sample"
@@ -103,13 +156,21 @@ impl ProjectionPerformanceMetrics {
             tracing::debug!(
                 session_id = %engine.session_id(),
                 interval_ms = interval.as_millis(),
-                input_chunks = self.input_chunks,
-                input_bytes = self.input_bytes,
+                pty_read_chunks = self.pty_read_chunks,
+                pty_read_bytes = self.pty_read_bytes,
+                projection_advance_calls = self.projection_advance_calls,
+                projection_advance_bytes = self.projection_advance_bytes,
                 advance_average_ms,
                 advance_max_ms,
                 snapshot_samples = self.snapshot_samples,
                 snapshot_average_ms,
                 snapshot_max_ms,
+                sync_frames_started = self.sync_frames_started,
+                sync_frames_flushed = self.sync_frames_flushed,
+                sync_buffered_bytes = self.sync_buffered_bytes,
+                sync_timeout_flushes = self.sync_timeout_flushes,
+                sync_capacity_flushes = self.sync_capacity_flushes,
+                snapshot_publications = self.snapshot_publications,
                 live_lines,
                 retained_lines,
                 "projection performance sample"
@@ -648,6 +709,31 @@ fn next_projection_wake_after<const N: usize>(
     deadlines.into_iter().flatten().min()
 }
 
+fn apply_projection_frame(
+    frame: SynchronizedOutputFrame,
+    engine: &mut ProjectionEngine,
+    performance_metrics: &mut ProjectionPerformanceMetrics,
+    writer_tx: &flume::Sender<Vec<u8>>,
+) -> Option<SynchronizedOutputFlushReason> {
+    let (bytes, flush_reason) = match frame {
+        SynchronizedOutputFrame::Immediate(bytes) => (bytes, None),
+        SynchronizedOutputFrame::Synchronized { bytes, reason } => {
+            performance_metrics.record_sync_flush(bytes.len().saturating_sub(16), reason);
+            (bytes, Some(reason))
+        }
+    };
+    if bytes.is_empty() {
+        return flush_reason;
+    }
+    let advance_started = Instant::now();
+    engine.advance(&bytes);
+    performance_metrics.record_advance(bytes.len(), advance_started.elapsed());
+    for reply in engine.take_replies() {
+        let _ = writer_tx.try_send(reply);
+    }
+    flush_reason
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_projection_worker(
     session_id: SessionId,
@@ -687,6 +773,12 @@ fn spawn_projection_worker(
                     engine.advance(&startup_output);
                 }
                 let mut performance_metrics = ProjectionPerformanceMetrics::default();
+                let mut synchronized_output = SynchronizedOutputFramer::new(
+                    SynchronizedOutputConfig {
+                        timeout: SYNCHRONIZED_OUTPUT_WATCHDOG,
+                        max_buffer_bytes: SYNCHRONIZED_OUTPUT_MAX_BUFFER_BYTES,
+                    },
+                );
                 let started_at = Instant::now();
                 let mut integration_timed_out = false;
                 let mut snapshot_dirty = false;
@@ -697,7 +789,6 @@ fn spawn_projection_worker(
                     &mut performance_metrics,
                 );
                 let mut last_snapshot_publish = Instant::now();
-                let mut synchronized_output_started: Option<Instant> = None;
 
                 loop {
                     let integration_deadline = (!integration_timed_out).then(|| {
@@ -706,11 +797,9 @@ fn spawn_projection_worker(
                     let confirmation_deadline = pending_unconfirmed.map(|(_, submitted_at)| {
                         submit_confirmation_timeout.saturating_sub(submitted_at.elapsed())
                     });
-                    let synchronized_deadline = synchronized_output_started.map(|started| {
-                        SYNCHRONIZED_OUTPUT_WATCHDOG.saturating_sub(started.elapsed())
-                    });
+                    let synchronized_deadline = synchronized_output.remaining_timeout();
                     let snapshot_deadline = (snapshot_dirty
-                        && !engine.synchronized_output_active())
+                        && !synchronized_output.is_active())
                         .then(|| {
                             snapshot_publish_interval(engine.live_output_lines())
                                 .saturating_sub(last_snapshot_publish.elapsed())
@@ -731,43 +820,64 @@ fn spawn_projection_worker(
 
                     match message {
                         Some(WorkerMessage::Bytes(Ok(bytes))) => {
-                            let synchronized_before = engine.synchronized_output_active();
-                            let advance_started = Instant::now();
-                            engine.advance(&bytes);
-                            performance_metrics
-                                .record_advance(bytes.len(), advance_started.elapsed());
+                            performance_metrics.record_pty_read(bytes.len());
+                            let was_synchronized = synchronized_output.is_active();
+                            let frames = synchronized_output.push(&bytes);
+                            let completed_frames = frames
+                                .iter()
+                                .filter(|frame| {
+                                    matches!(frame, SynchronizedOutputFrame::Synchronized { .. })
+                                })
+                                .count();
+                            let mut new_frame_starts = completed_frames;
+                            if was_synchronized && new_frame_starts > 0 {
+                                // The first completed frame began in an earlier PTY read and was
+                                // counted when the framer entered Active.
+                                new_frame_starts = new_frame_starts.saturating_sub(1);
+                            }
+                            if synchronized_output.is_active()
+                                && (!was_synchronized || completed_frames > 0)
+                            {
+                                new_frame_starts = new_frame_starts.saturating_add(1);
+                                tracing::trace!(
+                                    %session_id,
+                                    buffered_bytes = synchronized_output.buffered_bytes(),
+                                    "DEC 2026 synchronized output batch started before projection"
+                                );
+                            }
+                            performance_metrics.sync_frames_started = performance_metrics
+                                .sync_frames_started
+                                .saturating_add(
+                                    u64::try_from(new_frame_starts).unwrap_or(u64::MAX),
+                                );
+
+                            let mut synchronized_frame_completed = false;
+                            for frame in frames {
+                                synchronized_frame_completed |= apply_projection_frame(
+                                    frame,
+                                    &mut engine,
+                                    &mut performance_metrics,
+                                    &writer_tx,
+                                )
+                                .is_some();
+                                snapshot_dirty = true;
+                            }
                             performance_metrics.report_if_due(&engine);
-                            for reply in engine.take_replies() {
-                                let _ = writer_tx.try_send(reply);
-                            }
-                            snapshot_dirty = true;
-                            let synchronized_after = engine.synchronized_output_active();
-                            match (synchronized_before, synchronized_after) {
-                                (false, true) => {
-                                    synchronized_output_started = Some(Instant::now());
-                                    tracing::trace!(
-                                        %session_id,
-                                        "DEC 2026 synchronized output batch started"
-                                    );
-                                }
-                                (true, false) => {
-                                    synchronized_output_started = None;
-                                    publish_engine_snapshot(
-                                        &snapshot_tx,
-                                        &mut engine,
-                                        &mut performance_metrics,
-                                    );
-                                    last_snapshot_publish = Instant::now();
-                                    snapshot_dirty = false;
-                                    tracing::trace!(
-                                        %session_id,
-                                        "DEC 2026 synchronized output batch published"
-                                    );
-                                }
-                                _ => {}
-                            }
+
                             let critical_dirty = engine.take_critical_dirty();
-                            if critical_dirty && !synchronized_after {
+                            if synchronized_frame_completed && !synchronized_output.is_active() {
+                                publish_engine_snapshot(
+                                    &snapshot_tx,
+                                    &mut engine,
+                                    &mut performance_metrics,
+                                );
+                                last_snapshot_publish = Instant::now();
+                                snapshot_dirty = false;
+                                tracing::trace!(
+                                    %session_id,
+                                    "DEC 2026 synchronized output frame projected and published"
+                                );
+                            } else if critical_dirty && !synchronized_output.is_active() {
                                 publish_engine_snapshot(
                                     &snapshot_tx,
                                     &mut engine,
@@ -906,6 +1016,14 @@ fn spawn_projection_worker(
                         }
                         Some(WorkerMessage::Command(Ok(CoreCommand::ChildExited(code)))) => {
                             pending_unconfirmed = None;
+                            for frame in synchronized_output.finish() {
+                                apply_projection_frame(
+                                    frame,
+                                    &mut engine,
+                                    &mut performance_metrics,
+                                    &writer_tx,
+                                );
+                            }
                             engine.child_exited(code);
                             publish_engine_snapshot(
                                 &snapshot_tx,
@@ -915,10 +1033,10 @@ fn spawn_projection_worker(
                             snapshot_dirty = false;
                         }
                         Some(WorkerMessage::Command(Ok(CoreCommand::PublishSnapshot))) => {
-                            if engine.synchronized_output_active() {
+                            if synchronized_output.is_active() {
                                 // DEC 2026 owns presentation atomicity. A routine snapshot
                                 // request must not expose a half-frame while the producer is
-                                // still inside its synchronized batch; the 100 ms watchdog
+                                // still inside its synchronized batch; the bounded watchdog
                                 // remains the bounded escape hatch.
                                 snapshot_dirty = true;
                             } else {
@@ -960,11 +1078,14 @@ fn spawn_projection_worker(
                         pending_unconfirmed = None;
                         snapshot_dirty |= changed;
                     }
-                    if snapshot_dirty
-                        && engine.synchronized_output_active()
-                        && synchronized_output_started
-                            .is_some_and(|started| started.elapsed() >= SYNCHRONIZED_OUTPUT_WATCHDOG)
-                    {
+                    if let Some(frame) = synchronized_output.flush_timeout() {
+                        let reason = apply_projection_frame(
+                            frame,
+                            &mut engine,
+                            &mut performance_metrics,
+                            &writer_tx,
+                        );
+                        snapshot_dirty = true;
                         publish_engine_snapshot(
                             &snapshot_tx,
                             &mut engine,
@@ -972,15 +1093,15 @@ fn spawn_projection_worker(
                         );
                         last_snapshot_publish = Instant::now();
                         snapshot_dirty = false;
-                        synchronized_output_started = Some(Instant::now());
                         tracing::warn!(
                             %session_id,
+                            reason = ?reason,
                             watchdog_ms = SYNCHRONIZED_OUTPUT_WATCHDOG.as_millis(),
-                            "DEC 2026 synchronized output watchdog forced a coherent snapshot"
+                            "DEC 2026 synchronized output watchdog flushed buffered model work"
                         );
                     }
                     if snapshot_dirty
-                        && !engine.synchronized_output_active()
+                        && !synchronized_output.is_active()
                         && last_snapshot_publish.elapsed()
                             >= snapshot_publish_interval(engine.live_output_lines())
                     {
@@ -994,6 +1115,15 @@ fn spawn_projection_worker(
                     }
                 }
 
+                for frame in synchronized_output.finish() {
+                    apply_projection_frame(
+                        frame,
+                        &mut engine,
+                        &mut performance_metrics,
+                        &writer_tx,
+                    );
+                    snapshot_dirty = true;
+                }
                 if snapshot_dirty {
                     publish_engine_snapshot(
                         &snapshot_tx,
@@ -1135,7 +1265,8 @@ mod tests {
         assert_eq!(SNAPSHOT_PUBLISH_MEDIUM, Duration::from_millis(24));
         assert_eq!(SNAPSHOT_PUBLISH_LARGE, Duration::from_millis(33));
         assert_eq!(SNAPSHOT_PUBLISH_HUGE, Duration::from_millis(33));
-        assert_eq!(SYNCHRONIZED_OUTPUT_WATCHDOG, Duration::from_millis(100));
+        assert_eq!(SYNCHRONIZED_OUTPUT_WATCHDOG, Duration::from_millis(150));
+        assert_eq!(SYNCHRONIZED_OUTPUT_MAX_BUFFER_BYTES, 2 * 1024 * 1024);
     }
 
     #[test]

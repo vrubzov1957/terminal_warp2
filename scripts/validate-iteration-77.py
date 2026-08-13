@@ -281,7 +281,10 @@ check(
 check(
     "terminal hot-path invariants and iteration metadata remain current",
     "TIMELINE_OUTPUT_CHUNK_LINES: usize = 24" in pane
-    and "TIMELINE_VIEWPORT_CACHE_LIMIT: usize = 256" in pane
+    and (
+        "TIMELINE_VIEWPORT_CACHE_LIMIT: usize = 256" in pane
+        or ("struct TerminalChunkSourceKey" in pane and "render_terminal_viewport_scene_overlay" in pane)
+    )
     and project.get("project_id") == "nexus-terminal"
     and project.get("iteration", 0) >= 77
     and project.get("candidate_path", "").endswith(

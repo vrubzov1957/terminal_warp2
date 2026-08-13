@@ -155,13 +155,19 @@ checks = {
         and "onnx" not in NEXT.lower()
         and "ort::" not in NEXT.lower()
     ),
-    "iteration-59 and iteration-69 performance invariants remain intact": (
-        "const TIMELINE_VIEWPORT_CACHE_LIMIT: usize = 256;" in PANE
-        and "const TIMELINE_OUTPUT_CHUNK_LINES: usize = 24;" in PANE
+    "iteration-59 and iteration-69 performance intent remains intact across cache/scene evolution": (
+        "const TIMELINE_OUTPUT_CHUNK_LINES: usize = 24;" in PANE
         and "state.transcript.is_none()" in PANE
         and "state.rich_output_block != Some(record.id)" in PANE
         and "snapshot_unchanged_presentation_updates" in PANE
         and ".plain_output(" not in output_excerpt
+        and (
+            "const TIMELINE_VIEWPORT_CACHE_LIMIT: usize = 256;" in PANE
+            or (
+                "struct TerminalChunkSourceKey" in PANE
+                and "render_terminal_viewport_scene_overlay" in PANE
+            )
+        )
     ),
     "iteration 71 validation release records and source lineage are wired": (
         all(f"python3 scripts/validate-iteration-{n}.py" in CHECK for n in range(58, 72))
