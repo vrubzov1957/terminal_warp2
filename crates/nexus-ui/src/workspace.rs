@@ -1,22 +1,23 @@
 use crate::{
-    PaneView, RestoredSessionContext, actions::*, native_window, services::AppServices,
+    PaneView, RestoredSessionContext, actions::*, font_family_available, native_window,
+    normalized_font_family_names, resolve_runtime_terminal_font_family, services::AppServices,
     theme::Palette,
 };
 use gpui::{
     AnyElement, ClipboardItem, Context, DragMoveEvent, Entity, ExternalPaths, IntoElement,
     MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle, SharedString,
-    Task, Timer, Window, WindowControlArea, div, prelude::*, px,
+    Task, TextRun, Timer, Window, WindowControlArea, div, font, prelude::*, px,
 };
-use gpui_component::input::{Input, InputState};
-use gpui_component::scroll::ScrollableElement;
+use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::spinner::Spinner;
+use gpui_component::{PixelsExt, scroll::ScrollableElement};
 use nexus_activity::{PersistedPaneKind, PersistedTabState, PersistedWorkspaceState};
 use nexus_ai::{
     AiActivityState, AiEvent, AiMessage, AiMessageRole, AiMode, AiTurnControl, AiTurnRequest,
 };
 use nexus_domain::{
     AiProviderProfile, AiProviderProfileKind, AppConfig, PaneKind, RunningCommandPresentation,
-    SessionStatus, TabId, TabLineageId,
+    SessionStatus, TabId, TabLineageId, UpdatePolicy,
 };
 use nexus_history::HistoryClearScope;
 use nexus_intelligence::{TargetLocation, open_local_target};
@@ -32,6 +33,7 @@ use nexus_ssh::{
     SshEvent, SshHost, SshHostDraft, SshHostId, TransferDirection, TransferId, TransferRequest,
     TransferSnapshot, TransferState, default_infrastructure_workspace_root, session_command,
 };
+use nexus_update::{InstallMode, detect_install_mode};
 use std::{
     collections::{HashMap, VecDeque, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
@@ -248,6 +250,11 @@ const SETTINGS_SEARCH_ENTRIES: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         section: SettingsSection::General,
+        title: "Updates",
+        keywords: "update channel release install version",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::General,
         title: "Context Omnibox",
         keywords: "composer shell search ai modes",
     },
@@ -320,6 +327,11 @@ const SETTINGS_SEARCH_ENTRIES: &[SettingsSearchEntry] = &[
         section: SettingsSection::Terminal,
         title: "Font size",
         keywords: "terminal text zoom",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Terminal,
+        title: "Line height",
+        keywords: "terminal spacing rows typography",
     },
     SettingsSearchEntry {
         section: SettingsSection::Terminal,
@@ -724,9 +736,57 @@ enum ProjectWorkspaceOpenOutcome {
     },
 }
 
+#[derive(Debug)]
+struct SystemFontCatalog {
+    installed_families: Vec<String>,
+    monospace_families: Vec<String>,
+    pending_families: VecDeque<String>,
+    scan_started: bool,
+    loading: bool,
+}
+
+impl SystemFontCatalog {
+    fn new(installed_families: Vec<String>) -> Self {
+        Self {
+            pending_families: installed_families.iter().cloned().collect(),
+            installed_families,
+            monospace_families: Vec::new(),
+            scan_started: false,
+            loading: false,
+        }
+    }
+
+    fn begin_scan(&mut self) -> bool {
+        if self.scan_started {
+            return false;
+        }
+        self.scan_started = true;
+        self.loading = !self.pending_families.is_empty();
+        true
+    }
+
+    fn record_monospace(&mut self, family: String) -> bool {
+        if self
+            .monospace_families
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(&family))
+        {
+            return false;
+        }
+        self.monospace_families.push(family);
+        true
+    }
+
+    fn sort(&mut self) {
+        self.monospace_families
+            .sort_by_key(|family| family.to_lowercase());
+    }
+}
+
 pub struct WorkspaceView {
     config: AppConfig,
     services: Arc<AppServices>,
+    install_mode: InstallMode,
     tabs: Vec<Tab>,
     active_tab: usize,
     recently_closed: VecDeque<ClosedTab>,
@@ -743,6 +803,9 @@ pub struct WorkspaceView {
     settings_tab_open: bool,
     menu_open: bool,
     settings_search: Entity<InputState>,
+    terminal_font_search: Entity<InputState>,
+    terminal_font_picker_open: bool,
+    system_font_catalog: SystemFontCatalog,
     settings_section: SettingsSection,
     settings_notice: Option<String>,
     pending_integration_plan: Option<IntegrationPlan>,
@@ -924,6 +987,19 @@ impl WorkspaceView {
     }
 
     pub fn new_with_config(window: &mut Window, cx: &mut Context<Self>, config: AppConfig) -> Self {
+        window.set_rem_size(px(16.0 * config.appearance.zoom));
+        let installed_font_names = normalized_font_family_names(
+            window
+                .text_system()
+                .all_font_names()
+                .into_iter()
+                .map(|name| name.to_string()),
+        );
+        let system_font_catalog = SystemFontCatalog::new(installed_font_names);
+        let install_mode = std::env::current_exe()
+            .ok()
+            .as_deref()
+            .map_or(InstallMode::Unknown, detect_install_mode);
         let services = Arc::new(AppServices::new(&config));
         let persisted_topology = services.session_topology.load().unwrap_or_else(|error| {
             tracing::warn!(%error, "open-session topology could not be restored");
@@ -989,6 +1065,17 @@ impl WorkspaceView {
                 .placeholder("Search settings")
                 .clean_on_escape()
         });
+        let terminal_font_search = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Search installed monospace fonts")
+                .clean_on_escape()
+        });
+        cx.subscribe_in(&terminal_font_search, window, |_, _, event, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
         let project_workspace_filter = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Search workspaces")
@@ -1054,6 +1141,7 @@ impl WorkspaceView {
         let mut view = Self {
             config,
             services: Arc::clone(&services),
+            install_mode,
             tabs: restored_tabs,
             active_tab: restored_active_tab,
             recently_closed: VecDeque::with_capacity(archive_capacity),
@@ -1070,6 +1158,9 @@ impl WorkspaceView {
             settings_tab_open: false,
             menu_open: false,
             settings_search,
+            terminal_font_search,
+            terminal_font_picker_open: false,
+            system_font_catalog,
             settings_section: SettingsSection::General,
             settings_notice: None,
             pending_integration_plan: None,
@@ -1197,6 +1288,160 @@ impl WorkspaceView {
             view.focus_active(window, cx);
         }
         view
+    }
+
+    fn ensure_font_catalog_scan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.system_font_catalog.begin_scan() {
+            return;
+        }
+        if !self.system_font_catalog.loading {
+            cx.notify();
+            return;
+        }
+        let task = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                Timer::after(Duration::from_millis(8)).await;
+                let keep_running = this
+                    .update_in(cx, |this, window, cx| {
+                        let started = Instant::now();
+                        let mut added = false;
+                        for _ in 0..4 {
+                            let Some(family) =
+                                this.system_font_catalog.pending_families.pop_front()
+                            else {
+                                this.system_font_catalog.loading = false;
+                                break;
+                            };
+                            if font_family_is_monospace(window, &family) {
+                                added |= this.system_font_catalog.record_monospace(family);
+                            }
+                        }
+                        if added || !this.system_font_catalog.loading {
+                            this.system_font_catalog.sort();
+                            cx.notify();
+                        }
+                        tracing::trace!(
+                            elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0,
+                            remaining = this.system_font_catalog.pending_families.len(),
+                            monospace_families = this.system_font_catalog.monospace_families.len(),
+                            "incremental system monospace font catalog batch completed"
+                        );
+                        this.system_font_catalog.loading
+                    })
+                    .unwrap_or(false);
+                if !keep_running {
+                    break;
+                }
+            }
+        });
+        self._tasks.push(task);
+    }
+
+    fn render_terminal_font_picker(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let query = self
+            .terminal_font_search
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase();
+        let current = self.config.terminal.resolved_font_family().to_owned();
+        let families = self
+            .system_font_catalog
+            .monospace_families
+            .iter()
+            .filter(|family| query.is_empty() || family.to_lowercase().contains(&query))
+            .take(24)
+            .cloned()
+            .collect::<Vec<_>>();
+        let loading = self.system_font_catalog.loading;
+        let current_available =
+            font_family_available(&self.system_font_catalog.installed_families, &current);
+        let runtime_family = resolve_runtime_terminal_font_family(
+            &current,
+            &self.system_font_catalog.installed_families,
+        );
+        div()
+            .mt_2()
+            .ml_auto()
+            .w(px(360.0))
+            .rounded_lg()
+            .border_1()
+            .border_color(Palette::border())
+            .bg(Palette::surface_raised())
+            .p_2()
+            .child(Input::new(&self.terminal_font_search))
+            .child(
+                div()
+                    .mt_2()
+                    .max_h(px(264.0))
+                    .overflow_y_scrollbar()
+                    .children(families.into_iter().map(|family| {
+                        let chosen = family.eq_ignore_ascii_case(&current);
+                        let selected_family = family.clone();
+                        div()
+                            .id(SharedString::from(format!("terminal-font-{family}")))
+                            .cursor_pointer()
+                            .rounded_md()
+                            .px_3()
+                            .py_2()
+                            .text_size(px(10.5))
+                            .font_family(family.clone())
+                            .text_color(if chosen {
+                                Palette::accent()
+                            } else {
+                                Palette::foreground()
+                            })
+                            .bg(if chosen {
+                                Palette::accent_soft()
+                            } else {
+                                Palette::surface()
+                            })
+                            .hover(|this| this.bg(Palette::surface_muted()))
+                            .child(family)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.config.terminal.font_family.clone_from(&selected_family);
+                                this.config.terminal.font_family_customized = true;
+                                this.config.appearance.typography_customized = true;
+                                this.terminal_font_picker_open = false;
+                                this.save_config(window, cx);
+                            }))
+                    })),
+            )
+            .when(!current_available, |this| {
+                this.child(
+                    div()
+                        .mt_2()
+                        .px_2()
+                        .text_size(px(9.5))
+                        .text_color(Palette::warning())
+                        .child(format!(
+                            "{current} is configured but unavailable; this run uses {runtime_family}."
+                        )),
+                )
+            })
+            .when(loading, |this| {
+                this.child(
+                    div()
+                        .mt_2()
+                        .px_2()
+                        .text_size(px(9.5))
+                        .text_color(Palette::faint())
+                        .child("Scanning installed font families…"),
+                )
+            })
+            .when(
+                !loading && self.system_font_catalog.monospace_families.is_empty(),
+                |this| {
+
+                this.child(
+                    div()
+                        .mt_2()
+                        .px_2()
+                        .text_size(px(9.5))
+                        .text_color(Palette::faint())
+                        .child("No monospace families were discovered."),
+                )
+            })
     }
 
     fn ensure_mascot_clock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3733,10 +3978,7 @@ impl WorkspaceView {
     }
 
     fn adjust_text_size(&mut self, delta: f32, window: &mut Window, cx: &mut Context<Self>) {
-        self.config.terminal.font_size = (self.config.terminal.font_size + delta).clamp(8.0, 24.0);
-        self.config.appearance.ui_font_size =
-            (self.config.appearance.ui_font_size + delta).clamp(8.0, 24.0);
-        self.config.appearance.typography_customized = true;
+        self.config.appearance.zoom = (self.config.appearance.zoom + delta).clamp(0.8, 1.5);
         self.save_config(window, cx);
     }
 
@@ -3746,7 +3988,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.adjust_text_size(1.0, window, cx);
+        self.adjust_text_size(0.05, window, cx);
     }
 
     fn decrease_text_size(
@@ -3755,13 +3997,11 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.adjust_text_size(-1.0, window, cx);
+        self.adjust_text_size(-0.05, window, cx);
     }
 
     fn reset_text_size(&mut self, _: &ResetTextSize, window: &mut Window, cx: &mut Context<Self>) {
-        self.config.terminal.font_size = 10.0;
-        self.config.appearance.ui_font_size = 10.5;
-        self.config.appearance.typography_customized = true;
+        self.config.appearance.zoom = 1.0;
         self.save_config(window, cx);
     }
 
@@ -3958,6 +4198,7 @@ impl WorkspaceView {
         self.settings_notice = Some(match self.config.clone().validated() {
             Ok(value) => match value.save() {
                 Ok(path) => {
+                    window.set_rem_size(px(16.0 * value.appearance.zoom));
                     self.config.clone_from(&value);
                     let panes = self
                         .tabs
@@ -5797,6 +6038,7 @@ impl WorkspaceView {
     }
 
     fn render_mascot(&self, cx: &Context<Self>) -> impl IntoElement {
+        let zoom = self.config.appearance.zoom;
         let state = project_mascot_state(self.mascot_summary(cx));
         let frame = frame_for(
             state,
@@ -5818,10 +6060,10 @@ impl WorkspaceView {
             .flex()
             .items_center()
             .justify_center()
-            .h(px(32.0))
-            .w(px(66.0))
-            .min_w(px(66.0))
-            .max_w(px(66.0))
+            .h(px(32.0 * zoom))
+            .w(px(66.0 * zoom))
+            .min_w(px(66.0 * zoom))
+            .max_w(px(66.0 * zoom))
             .mx_1()
             .px_1()
             .flex_shrink_0()
@@ -5840,13 +6082,13 @@ impl WorkspaceView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .w(px(52.0))
-                    .min_w(px(52.0))
-                    .max_w(px(52.0))
+                    .w(px(52.0 * zoom))
+                    .min_w(px(52.0 * zoom))
+                    .max_w(px(52.0 * zoom))
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .font_family("Menlo")
-                    .text_size(px(12.5))
+                    .text_size(px(12.5 * zoom))
                     .text_color(state_color)
                     .child(frame.face),
             )
@@ -5992,8 +6234,9 @@ impl WorkspaceView {
     fn render_top_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active_tab = self.active_tab;
         let fullscreen = window.is_fullscreen();
+        let zoom = self.config.appearance.zoom;
         let mascot_width = if self.config.mascot.enabled {
-            74.0
+            74.0 * zoom
         } else {
             0.0
         };
@@ -6001,8 +6244,13 @@ impl WorkspaceView {
         // GPUI scrollbar adapter caused every child to share the same origin on the
         // current pinned GPUI revision.  Reserve fixed controls, the new-tab button,
         // and a small double-clickable gap, then shrink tabs deterministically.
-        let fullscreen_width = if fullscreen { 118.0 } else { 42.0 };
-        let fixed_width = 92.0 + fullscreen_width + mascot_width + 42.0 + 42.0 + 54.0 + 42.0 + 24.0;
+        let fullscreen_width = if fullscreen {
+            118.0 * zoom
+        } else {
+            42.0 * zoom
+        };
+        let fixed_width =
+            (92.0 + 42.0 + 42.0 + 54.0 + 42.0 + 24.0) * zoom + fullscreen_width + mascot_width;
         let available_width = pixels_max(window.viewport_size().width - px(fixed_width), px(0.0));
         let visible_tab_count = self.tabs.len() + usize::from(self.settings_tab_open);
         let tab_width = if visible_tab_count == 0 {
@@ -6010,8 +6258,8 @@ impl WorkspaceView {
         } else {
             clamp_pixels(
                 available_width / visible_tab_count as f32,
-                px(44.0),
-                px(244.0),
+                px(44.0 * zoom),
+                px(244.0 * zoom),
             )
         };
         let tab_drag_active = self.tab_drag.is_some();
@@ -6020,7 +6268,7 @@ impl WorkspaceView {
             .relative()
             .flex()
             .items_center()
-            .h(px(42.0))
+            .h(px(42.0 * zoom))
             .bg(Palette::surface_muted())
             .border_b_1()
             .border_color(Palette::border())
@@ -6062,7 +6310,7 @@ impl WorkspaceView {
             .child(
                 div()
                     .id("window-drag-area")
-                    .w(px(92.0))
+                    .w(px(92.0 * zoom))
                     .h_full()
                     .flex_shrink_0()
                     .when(!tab_drag_active, |this| {
@@ -6248,7 +6496,7 @@ impl WorkspaceView {
                             .flex_shrink_0()
                             .overflow_hidden()
                             .cursor_pointer()
-                            .text_size(px(11.0))
+                            .text_size(px(11.0 * zoom))
                             .text_color(if selected {
                                 Palette::foreground()
                             } else {
@@ -6332,8 +6580,8 @@ impl WorkspaceView {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .pl(px(52.0))
-                                    .pr(px(48.0))
+                                    .pl(px(52.0 * zoom))
+                                    .pr(px(48.0 * zoom))
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_ellipsis()
@@ -6348,7 +6596,7 @@ impl WorkspaceView {
                                     .flex()
                                     .items_center()
                                     .gap_1()
-                                    .w(px(52.0))
+                                    .w(px(52.0 * zoom))
                                     .px_1()
                                     .when(tab.pinned, |this| this.child("⌖"))
                                     .child(
@@ -6356,12 +6604,12 @@ impl WorkspaceView {
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .w(px(16.0))
+                                            .w(px(16.0 * zoom))
                                             .when(connection_busy, |this| {
                                                 this.child(Spinner::new())
                                             })
                                             .when(!connection_busy, |this| {
-                                                this.text_size(px(9.5))
+                                                this.text_size(px(9.5 * zoom))
                                                     .text_color(if remote {
                                                         Palette::accent()
                                                     } else {
@@ -6374,7 +6622,7 @@ impl WorkspaceView {
                                         this.when_some(
                                             background_completion_failed,
                                             |this, failed| {
-                                                this.child(div().size(px(6.0)).rounded_full().bg(
+                                                this.child(div().size(px(6.0 * zoom)).rounded_full().bg(
                                                     if failed {
                                                         Palette::danger()
                                                     } else {
@@ -6395,7 +6643,7 @@ impl WorkspaceView {
                                     .items_center()
                                     .justify_end()
                                     .gap_1()
-                                    .min_w(px(48.0))
+                                    .min_w(px(48.0 * zoom))
                                     .pl_2()
                                     .pr_1()
                                     .when(draft, |this| this.child("✎"))
@@ -6405,9 +6653,9 @@ impl WorkspaceView {
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .size(px(22.0))
+                                            .size(px(22.0 * zoom))
                                             .rounded_md()
-                                            .text_size(px(15.0))
+                                            .text_size(px(15.0 * zoom))
                                             .text_color(Palette::faint())
                                             .opacity(if selected { 0.72 } else { 0.0 })
                                             .group_hover(tab_group, |this| {
@@ -6441,7 +6689,7 @@ impl WorkspaceView {
                                 .overflow_hidden()
                                 .cursor_pointer()
                                 .pl_3()
-                                .pr(px(36.0))
+                                .pr(px(36.0 * zoom))
                                 .border_r_1()
                                 .border_color(Palette::border())
                                 .bg(if selected {
@@ -6449,7 +6697,7 @@ impl WorkspaceView {
                                 } else {
                                     Palette::surface_muted()
                                 })
-                                .text_size(px(11.0))
+                                .text_size(px(11.0 * zoom))
                                 .text_color(if selected {
                                     Palette::foreground()
                                 } else {
@@ -6465,15 +6713,15 @@ impl WorkspaceView {
                                     div()
                                         .id("close-settings-tab")
                                         .absolute()
-                                        .right(px(6.0))
-                                        .top(px(10.0))
+                                        .right(px(6.0 * zoom))
+                                        .top(px(10.0 * zoom))
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .size(px(22.0))
+                                        .size(px(22.0 * zoom))
                                         .rounded_md()
                                         .cursor_pointer()
-                                        .text_size(px(15.0))
+                                        .text_size(px(15.0 * zoom))
                                         .text_color(Palette::faint())
                                         .hover(|this| {
                                             this.bg(Palette::surface_raised())
@@ -6493,11 +6741,11 @@ impl WorkspaceView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .w(px(42.0))
+                            .w(px(42.0 * zoom))
                             .h_full()
                             .flex_shrink_0()
                             .cursor_pointer()
-                            .text_size(px(19.0))
+                            .text_size(px(19.0 * zoom))
                             .text_color(Palette::muted())
                             .hover(|this| {
                                 this.bg(Palette::surface_raised())
@@ -6518,7 +6766,7 @@ impl WorkspaceView {
                         div()
                             .id("workspace-tab-gap")
                             .flex_1()
-                            .min_w(px(24.0))
+                            .min_w(px(24.0 * zoom))
                             .h_full()
                             .when(!tab_drag_active, |this| {
                                 this.window_control_area(WindowControlArea::Drag)
@@ -6563,11 +6811,11 @@ impl WorkspaceView {
                     .items_center()
                     .justify_center()
                     .gap_1()
-                    .w(px(if fullscreen { 118.0 } else { 42.0 }))
+                    .w(px(if fullscreen { 118.0 * zoom } else { 42.0 * zoom }))
                     .h_full()
                     .flex_shrink_0()
                     .cursor_pointer()
-                    .text_size(px(10.5))
+                    .text_size(px(10.5 * zoom))
                     .text_color(if fullscreen {
                         Palette::foreground()
                     } else {
@@ -6597,11 +6845,11 @@ impl WorkspaceView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .w(px(42.0))
+                    .w(px(42.0 * zoom))
                     .h_full()
                     .flex_shrink_0()
                     .cursor_pointer()
-                    .text_size(px(15.0))
+                    .text_size(px(15.0 * zoom))
                     .text_color(if self.side_panel_open {
                         Palette::accent()
                     } else {
@@ -6630,11 +6878,11 @@ impl WorkspaceView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .w(px(42.0))
+                    .w(px(42.0 * zoom))
                     .h_full()
                     .flex_shrink_0()
                     .cursor_pointer()
-                    .text_size(px(15.0))
+                    .text_size(px(15.0 * zoom))
                     .text_color(if self.notifications_open {
                         Palette::accent()
                     } else {
@@ -6646,9 +6894,9 @@ impl WorkspaceView {
                         this.child(
                             div()
                                 .absolute()
-                                .top(px(9.0))
-                                .right(px(8.0))
-                                .size(px(6.0))
+                                .top(px(9.0 * zoom))
+                                .right(px(8.0 * zoom))
+                                .size(px(6.0 * zoom))
                                 .rounded_full()
                                 .border_1()
                                 .border_color(Palette::background())
@@ -6673,18 +6921,18 @@ impl WorkspaceView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .w(px(54.0))
+                    .w(px(54.0 * zoom))
                     .h_full()
                     .flex_shrink_0()
                     .cursor_pointer()
-                    .text_size(px(12.0))
+                    .text_size(px(12.0 * zoom))
                     .text_color(Palette::background())
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .size(px(24.0))
+                            .size(px(24.0 * zoom))
                             .rounded_full()
                             .bg(Palette::accent())
                             .child("N"),
@@ -7291,6 +7539,29 @@ impl WorkspaceView {
                         this.save_config(window, cx);
                     }),
                 ))
+                .child(setting_value_row(
+                    "Update channel",
+                    format!(
+                        "{} · {}",
+                        self.config.updates.channel,
+                        match self.config.updates.policy {
+                            UpdatePolicy::Manual => "manual checks",
+                            UpdatePolicy::Notify => "notify only",
+                        }
+                    ),
+                ))
+                .child(setting_value_row(
+                    "Install mode",
+                    update_install_mode_label(self.install_mode),
+                ))
+                .child(setting_value_row(
+                    "Updater foundation",
+                    if self.config.updates.manifest_url.is_empty() {
+                        "No signed release endpoint configured · self-update disabled".to_owned()
+                    } else {
+                        "Release endpoint configured · apply still requires verified installer".to_owned()
+                    },
+                ))
                 .child(running_command_layout_row(
                     self.config.terminal.running_command_presentation,
                     cx.listener(|this, _, window, cx| {
@@ -7457,16 +7728,20 @@ impl WorkspaceView {
                 .child(setting_choice_row(
                     "Monospace font",
                     self.config.terminal.resolved_font_family().to_owned(),
-                    "terminal-font-family-cycle",
+                    "terminal-font-family-picker",
                     cx.listener(|this, _, window, cx| {
-                        this.config.terminal.font_family = next_font_family(
-                            this.config.terminal.resolved_font_family(),
-                            MONOSPACE_FONT_CHOICES,
-                        );
-                        this.config.appearance.typography_customized = true;
-                        this.save_config(window, cx);
+                        this.terminal_font_picker_open = !this.terminal_font_picker_open;
+                        if this.terminal_font_picker_open {
+                            this.ensure_font_catalog_scan(window, cx);
+                            this.terminal_font_search
+                                .update(cx, |input, cx| input.focus(window, cx));
+                        }
+                        cx.notify();
                     }),
                 ))
+                .when(self.terminal_font_picker_open, |this| {
+                    this.child(self.render_terminal_font_picker(cx))
+                })
                 .child(setting_stepper_row(
                     "Terminal font size",
                     format!("{:.1} px", self.config.terminal.font_size),
@@ -7497,6 +7772,37 @@ impl WorkspaceView {
                         self.config.terminal.scrollback_max_estimated_mib
                     ),
                 ))
+                .child(setting_stepper_row(
+                    "Line height",
+                    format!("{:.2}×", self.config.terminal.line_height),
+                    "terminal-line-height-minus",
+                    "terminal-line-height-plus",
+                    cx.listener(|this, _, window, cx| {
+                        this.config.terminal.line_height =
+                            (this.config.terminal.line_height - 0.05).clamp(0.9, 2.5);
+                        this.save_config(window, cx);
+                    }),
+                    cx.listener(|this, _, window, cx| {
+                        this.config.terminal.line_height =
+                            (this.config.terminal.line_height + 0.05).clamp(0.9, 2.5);
+                        this.save_config(window, cx);
+                    }),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .mt_2()
+                        .child(settings_action_button(
+                            "terminal-line-height-reset",
+                            "Reset line height",
+                            false,
+                            cx.listener(|this, _, window, cx| {
+                                this.config.terminal.line_height = 1.18;
+                                this.save_config(window, cx);
+                            }),
+                        )),
+                )
                 .child(toggle_row(
                     "Blink cursor",
                     "Animate the terminal cursor while the pane owns keyboard focus.",
@@ -7630,6 +7936,33 @@ impl WorkspaceView {
                         this.save_config(window, cx);
                     }),
                 ))
+                .child(setting_stepper_row(
+                    "Window zoom",
+                    format!("{:.0}%", self.config.appearance.zoom * 100.0),
+                    "window-zoom-minus",
+                    "window-zoom-plus",
+                    cx.listener(|this, _, window, cx| {
+                        this.adjust_text_size(-0.05, window, cx);
+                    }),
+                    cx.listener(|this, _, window, cx| {
+                        this.adjust_text_size(0.05, window, cx);
+                    }),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .mt_2()
+                        .child(settings_action_button(
+                            "window-zoom-reset",
+                            "Reset zoom",
+                            false,
+                            cx.listener(|this, _, window, cx| {
+                                this.config.appearance.zoom = 1.0;
+                                this.save_config(window, cx);
+                            }),
+                        )),
+                )
                 .child(toggle_row(
                     "Sync with OS",
                     "Automatically follow the system appearance setting.",
@@ -9077,7 +9410,7 @@ impl Render for WorkspaceView {
             .size_full()
             .bg(Palette::background())
             .font_family(self.config.appearance.resolved_ui_font_family().to_owned())
-            .text_size(px(self.config.appearance.ui_font_size))
+            .text_size(px(self.config.effective_ui_font_size()))
             .text_color(Palette::foreground())
             .child(self.render_top_bar(window, cx))
             .when(self.screen == WorkspaceScreen::Terminal, |this| {
@@ -9485,8 +9818,49 @@ fn running_command_layout_option(
         .on_click(listener)
 }
 
-const MONOSPACE_FONT_CHOICES: &[&str] = &["Menlo", "JetBrains Mono", "Monaco", "Fira Code"];
 const UI_FONT_CHOICES: &[&str] = &[".SystemUIFont", "Helvetica Neue", "Inter"];
+
+fn update_install_mode_label(mode: InstallMode) -> String {
+    match mode {
+        InstallMode::AppBundle => {
+            "Application bundle · staged self-update boundary available".to_owned()
+        }
+        InstallMode::Portable => {
+            "Portable executable · staged replacement boundary available".to_owned()
+        }
+        InstallMode::ManagedPackage => {
+            "Managed package · built-in updater will never overwrite it".to_owned()
+        }
+        InstallMode::Unknown => "Unknown install mode · self-update disabled".to_owned(),
+    }
+}
+
+fn font_probe_width(window: &mut Window, family: &str, text: &'static str) -> f32 {
+    let text: SharedString = text.into();
+    let run = TextRun {
+        len: text.len(),
+        font: font(family.to_owned()),
+        color: Palette::foreground().into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    window
+        .text_system()
+        .shape_line(text, px(14.0), &[run], None)
+        .width
+        .as_f32()
+}
+
+fn font_family_is_monospace(window: &mut Window, family: &str) -> bool {
+    // Probe the installed face through the same GPUI shaper used by terminal paint. A true
+    // monospace family must give narrow/wide Latin samples the same aggregate advance; using
+    // shaping rather than family-name heuristics also discovers Courier New, PT Mono, Andale
+    // Mono and user-installed fonts without a second hard-coded catalog.
+    let narrow = font_probe_width(window, family, "iiiiiiii");
+    let wide = font_probe_width(window, family, "WWWWWWWW");
+    narrow.is_finite() && wide.is_finite() && (narrow - wide).abs() <= 0.75
+}
 
 fn next_font_family(current: &str, choices: &[&str]) -> String {
     let index = choices
@@ -10457,6 +10831,7 @@ mod tests {
     };
     use nexus_domain::AiProviderProfile;
     use nexus_ssh::{ConnectionStatus, RemotePath};
+    use nexus_update::{InstallMode, detect_install_mode};
 
     #[test]
     fn alternate_screen_temporarily_suppresses_side_panel_without_changing_normal_modes() {

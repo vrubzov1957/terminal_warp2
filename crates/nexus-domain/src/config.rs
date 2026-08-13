@@ -38,6 +38,7 @@ pub struct AppConfig {
     pub mcp: McpConfig,
     pub skills: SkillsConfig,
     pub ssh: SshConfig,
+    pub updates: UpdateConfig,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -94,6 +95,9 @@ pub enum RunningCommandPresentation {
 #[serde(default)]
 pub struct TerminalConfig {
     pub font_family: String,
+    /// True only after the user explicitly chooses a terminal font in Settings.
+    /// When false Nexus prefers bundled/system Hack and falls back at runtime if unavailable.
+    pub font_family_customized: bool,
     pub font_size: f32,
     pub line_height: f32,
     /// Maximum logical scrollback lines retained per pane.
@@ -114,7 +118,8 @@ pub struct TerminalConfig {
 impl Default for TerminalConfig {
     fn default() -> Self {
         Self {
-            font_family: "Menlo".to_owned(),
+            font_family: "Hack".to_owned(),
+            font_family_customized: false,
             font_size: 10.0,
             line_height: 1.18,
             scrollback_lines: 100_000,
@@ -149,7 +154,7 @@ impl TerminalConfig {
     pub fn resolved_font_family(&self) -> &str {
         let configured = self.font_family.trim();
         if configured.is_empty() || configured.eq_ignore_ascii_case("SF Mono") {
-            "Menlo"
+            "Hack"
         } else {
             configured
         }
@@ -193,6 +198,51 @@ impl Default for AppearanceConfig {
             typography_customized: false,
             zoom: 1.0,
             reduced_motion: false,
+        }
+    }
+}
+
+impl AppConfig {
+    #[must_use]
+    pub fn effective_terminal_font_size(&self) -> f32 {
+        (self.terminal.font_size * self.appearance.zoom).clamp(6.0, 108.0)
+    }
+
+    #[must_use]
+    pub fn effective_ui_font_size(&self) -> f32 {
+        (self.appearance.ui_font_size * self.appearance.zoom).clamp(6.0, 72.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdatePolicy {
+    /// Never contact a release source automatically. Manual checks remain allowed.
+    #[default]
+    Manual,
+    /// A future configured release source may check in the background and notify,
+    /// but applying an update remains an explicit user action.
+    Notify,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateConfig {
+    pub enabled: bool,
+    pub channel: String,
+    pub policy: UpdatePolicy,
+    /// Empty until a signed Nexus release endpoint is adopted. The updater
+    /// foundation must not invent or contact a default endpoint.
+    pub manifest_url: String,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            channel: "stable".to_owned(),
+            policy: UpdatePolicy::Manual,
+            manifest_url: String::new(),
         }
     }
 }
@@ -996,14 +1046,22 @@ impl AppConfig {
                 "terminal.font_size must be a positive finite number".to_owned(),
             ));
         }
-        if self.terminal.font_family.trim().is_empty()
-            || self
-                .terminal
-                .font_family
-                .trim()
-                .eq_ignore_ascii_case("SF Mono")
-        {
-            "Menlo".clone_into(&mut self.terminal.font_family);
+        let configured_font = self.terminal.font_family.trim();
+        if !self.terminal.font_family_customized {
+            // Iteration-112 and older defaulted to Menlo and had no font-specific
+            // customization marker. Preserve explicit non-default choices, but migrate the
+            // old default to Hack so the bundled/system family becomes the new default.
+            if configured_font.is_empty()
+                || configured_font.eq_ignore_ascii_case("SF Mono")
+                || configured_font.eq_ignore_ascii_case("Menlo")
+                || configured_font.eq_ignore_ascii_case("Hack")
+            {
+                "Hack".clone_into(&mut self.terminal.font_family);
+            } else {
+                self.terminal.font_family_customized = true;
+            }
+        } else if configured_font.is_empty() || configured_font.eq_ignore_ascii_case("SF Mono") {
+            "Hack".clone_into(&mut self.terminal.font_family);
         }
         self.terminal.font_size = self.terminal.font_size.clamp(8.0, 72.0);
         self.terminal.line_height = self.terminal.line_height.clamp(0.9, 2.5);
@@ -1019,6 +1077,14 @@ impl AppConfig {
         }
         self.appearance.ui_font_size = self.appearance.ui_font_size.clamp(8.0, 24.0);
         self.appearance.zoom = self.appearance.zoom.clamp(0.5, 3.0);
+        trim_string_in_place(&mut self.updates.channel);
+        self.updates.channel.make_ascii_lowercase();
+        if !matches!(self.updates.channel.as_str(), "stable" | "beta" | "nightly") {
+            return Err(ConfigError::Validation(
+                "updates.channel must be stable, beta, or nightly".to_owned(),
+            ));
+        }
+        trim_url_in_place(&mut self.updates.manifest_url);
         self.security.max_osc_payload_bytes =
             self.security.max_osc_payload_bytes.clamp(1_024, 1_048_576);
         self.blocks.max_live_lines = self.blocks.max_live_lines.clamp(1_000, 1_000_000);
@@ -1290,6 +1356,57 @@ font_size = 12.0
             .terminal
             .font_size;
         assert!((custom_font_size - 12.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn iteration_113_prefers_hack_until_terminal_font_is_customized() {
+        let default = AppConfig::default().validated().expect("default config");
+        assert_eq!(default.terminal.resolved_font_family(), "Hack");
+        assert!(!default.terminal.font_family_customized);
+
+        let mut customized = AppConfig::default();
+        customized.terminal.font_family = "PT Mono".to_owned();
+        customized.terminal.font_family_customized = true;
+        let customized = customized.validated().expect("custom font config");
+        assert_eq!(customized.terminal.resolved_font_family(), "PT Mono");
+        assert!(customized.terminal.font_family_customized);
+    }
+
+    #[test]
+    fn iteration_113_zoom_scales_terminal_and_application_typography_coherently() {
+        let mut config = AppConfig::default();
+        config.terminal.font_size = 10.0;
+        config.appearance.ui_font_size = 11.0;
+        config.appearance.zoom = 1.25;
+        assert!((config.effective_terminal_font_size() - 12.5).abs() < f32::EPSILON);
+        assert!((config.effective_ui_font_size() - 13.75).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn iteration_113_line_height_and_zoom_are_bounded_by_validation() {
+        let mut config = AppConfig::default();
+        config.terminal.line_height = 99.0;
+        config.appearance.zoom = 99.0;
+        let config = config.validated().expect("bounded config");
+        assert!((config.terminal.line_height - 2.5).abs() < f32::EPSILON);
+        assert!((config.appearance.zoom - 3.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn iteration_113_update_channel_validation_does_not_invent_an_endpoint() {
+        let config = AppConfig::default()
+            .validated()
+            .expect("default update config");
+        assert_eq!(config.updates.channel, "stable");
+        assert_eq!(config.updates.policy, UpdatePolicy::Manual);
+        assert!(config.updates.manifest_url.is_empty());
+
+        let mut invalid = AppConfig::default();
+        invalid.updates.channel = "unknown".to_owned();
+        assert!(matches!(
+            invalid.validated(),
+            Err(ConfigError::Validation(_))
+        ));
     }
 
     #[test]

@@ -1,3 +1,45 @@
+# Iteration 114 validation note
+
+Iteration 114 repairs the compile/Clippy failures captured from target macOS for iteration 113 and performs a second research-plan/Warp-reference audit. The corrective pass additionally preserves terminal-model cell-width metadata through wrapping/slicing/hit-testing, hardens SSH-host isolation for Next Command transitions, makes font probing lazy, and validates update asset byte size before integrity/staging.
+
+The packaging host still has no Rust/macOS toolchain, so run on the target Mac:
+
+```bash
+./scripts/bootstrap-macos.sh
+just verify-gpui-patch
+cargo fmt --all -- --check
+./scripts/cargo-nexus.sh check --workspace --all-targets --all-features
+./scripts/cargo-nexus.sh clippy --workspace --all-targets --all-features -- -D warnings
+./scripts/cargo-nexus.sh test --workspace --all-features
+cargo build --workspace --all-features
+python3 scripts/static-validate.py
+python3 scripts/validate-iteration-114.py
+just run
+```
+
+Live acceptance remains required for the reported Rich emoji/redraw workload, Next Command across restart and separate SSH hosts, system-font enumeration/fallback, running-block selection, and 80/100/125/150% zoom/titlebar geometry.
+
+# Iteration 113 validation note
+
+Iteration 113 implements the research plan covering contiguous leaf-path search, retryable/persistent Next Command statistics, authoritative emoji cell geometry, DEC 2026 synchronized presentation, running-block selection policy, system monospace discovery, Hack-default/fallback behavior, line-height UX, coherent application zoom, and a typed updater foundation. The packaged Hack TTFs are intentionally zero-byte placeholders permitted by the iteration request; replace all four from one verified official release before distributing embedded font binaries.
+
+Target macOS acceptance remains mandatory:
+
+```bash
+./scripts/bootstrap-macos.sh
+just verify-gpui-patch
+cargo fmt --all -- --check
+cargo check --workspace --all-targets --all-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
+cargo build --workspace --all-features
+python3 scripts/static-validate.py
+python3 scripts/validate-iteration-113.py
+just run
+```
+
+Live acceptance must replay the reported Python Rich workload, verify `A → B` Next Command across restart, installed-font discovery/fallback, line-height and 80/100/125/150% zoom geometry, and running-block whole-selection rejection. The Linux packaging host cannot prove those native/macOS gates.
+
 # Iteration 110 validation note
 
 This candidate continues from iteration 109 with the target-Mac exhaustiveness compile fix, Enhanced SSH MOTD recovery, and Workspace Search picker presentation/geometry corrections. On the target macOS host run:

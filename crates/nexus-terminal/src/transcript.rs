@@ -29,6 +29,9 @@ pub struct TranscriptBuffer {
     lines: Vec<Vec<Cell>>,
     cursor_row: usize,
     cursor_col: usize,
+    /// Printable text reached the right margin; the next new grapheme wraps,
+    /// but zero-width/variation characters may still extend the last cell.
+    wrap_pending: bool,
     saved_cursor: Option<(usize, usize)>,
     style: TextStyle,
     hyperlink: Option<String>,
@@ -87,6 +90,7 @@ impl TranscriptBuffer {
             lines: vec![Vec::new()],
             cursor_row: 0,
             cursor_col: 0,
+            wrap_pending: false,
             saved_cursor: None,
             style: TextStyle::default(),
             hyperlink: None,
@@ -103,6 +107,7 @@ impl TranscriptBuffer {
         self.lines.push(Vec::new());
         self.cursor_row = 0;
         self.cursor_col = 0;
+        self.wrap_pending = false;
         self.saved_cursor = None;
         self.truncated_before = false;
         self.dropped_lines = 0;
@@ -110,6 +115,9 @@ impl TranscriptBuffer {
     }
 
     pub fn set_suppressed(&mut self, suppressed: bool) {
+        if self.suppress_output != suppressed {
+            self.wrap_pending = false;
+        }
         self.suppress_output = suppressed;
     }
 
@@ -124,17 +132,19 @@ impl TranscriptBuffer {
         }
         self.ensure_cursor_line();
         if self.append_to_previous_grapheme(ch) {
-            self.mark_dirty_relative_row(self.cursor_row);
             return;
         }
 
+        if self.wrap_pending {
+            self.line_feed();
+            self.carriage_return();
+            self.ensure_cursor_line();
+        }
         let text = grapheme_bytes(ch);
         let width = terminal_grapheme_cell_width(grapheme_text(&text));
         let start = self.cursor_col.min(self.limits.max_columns);
         let end = start.saturating_add(width).min(self.limits.max_columns);
         if start >= end {
-            self.line_feed();
-            self.carriage_return();
             return;
         }
 
@@ -155,27 +165,34 @@ impl TranscriptBuffer {
         }
         self.mark_dirty_relative_row(self.cursor_row);
         self.cursor_col = end;
-        if self.cursor_col >= self.limits.max_columns {
-            self.line_feed();
-            self.carriage_return();
-        }
+        self.wrap_pending = self.cursor_col >= self.limits.max_columns;
     }
 
     fn append_to_previous_grapheme(&mut self, ch: char) -> bool {
         if self.cursor_col == 0 {
             return false;
         }
-        let line = &mut self.lines[self.cursor_row];
-        let Some(start) = grapheme_start_before(line, self.cursor_col) else {
-            return false;
-        };
-        let (previous, style, hyperlink) = match &line[start] {
-            Cell::Grapheme {
-                text,
+        let row = self.cursor_row;
+        let (start, previous, style, hyperlink, old_width) = {
+            let line = &self.lines[row];
+            let Some(start) = grapheme_start_before(line, self.cursor_col) else {
+                return false;
+            };
+            let (previous, style, hyperlink) = match &line[start] {
+                Cell::Grapheme {
+                    text,
+                    style,
+                    hyperlink,
+                } => (text.clone(), *style, hyperlink.clone()),
+                Cell::Blank | Cell::Continuation => return false,
+            };
+            (
+                start,
+                previous,
                 style,
                 hyperlink,
-            } => (text.clone(), *style, hyperlink.clone()),
-            Cell::Blank | Cell::Continuation => return false,
+                grapheme_cell_width(line, start),
+            )
         };
         let mut candidate = previous;
         let mut encoded = [0_u8; 4];
@@ -185,12 +202,48 @@ impl TranscriptBuffer {
             return false;
         }
 
-        let old_width = grapheme_cell_width(line, start);
         let new_width = terminal_grapheme_cell_width(candidate_text);
+        if start.saturating_add(new_width) > self.limits.max_columns {
+            // A late presentation selector can turn a one-cell symbol in the final column
+            // into a two-cell emoji. Treat the resulting grapheme atomically: clear the
+            // provisional text-presentation cell and place the final grapheme on the next
+            // row rather than truncating its authoritative width or emitting FE0F alone.
+            {
+                let line = &mut self.lines[row];
+                clear_grapheme_at(line, start);
+            }
+            self.mark_dirty_relative_row(row);
+            self.line_feed();
+            self.carriage_return();
+            self.ensure_cursor_line();
+            let end = new_width.min(self.limits.max_columns);
+            if end == 0 {
+                return true;
+            }
+            let line = &mut self.lines[self.cursor_row];
+            ensure_line_columns(line, end);
+            for column in 0..end {
+                clear_grapheme_at(line, column);
+            }
+            line[0] = Cell::Grapheme {
+                text: candidate,
+                style,
+                hyperlink,
+            };
+            for cell in line.iter_mut().take(end).skip(1) {
+                *cell = Cell::Continuation;
+            }
+            self.cursor_col = end;
+            self.wrap_pending = self.cursor_col >= self.limits.max_columns;
+            self.mark_dirty_relative_row(self.cursor_row);
+            return true;
+        }
+
         let end = start.saturating_add(new_width).min(self.limits.max_columns);
         if end <= start {
             return false;
         }
+        let line = &mut self.lines[row];
         clear_grapheme_at(line, start);
         ensure_line_columns(line, end);
         for column in start..end {
@@ -211,6 +264,8 @@ impl TranscriptBuffer {
             }
         }
         self.cursor_col = end;
+        self.wrap_pending = self.cursor_col >= self.limits.max_columns;
+        self.mark_dirty_relative_row(row);
         true
     }
 
@@ -218,6 +273,7 @@ impl TranscriptBuffer {
         if self.suppress_output {
             return;
         }
+        self.wrap_pending = false;
         self.cursor_row = self.cursor_row.saturating_add(1);
         self.ensure_cursor_line();
         self.enforce_line_limit();
@@ -225,6 +281,7 @@ impl TranscriptBuffer {
 
     pub fn carriage_return(&mut self) {
         if !self.suppress_output {
+            self.wrap_pending = false;
             self.cursor_col = 0;
         }
     }
@@ -233,6 +290,7 @@ impl TranscriptBuffer {
         if self.suppress_output || self.cursor_col == 0 {
             return;
         }
+        self.wrap_pending = false;
         self.ensure_cursor_line();
         let line = &self.lines[self.cursor_row];
         self.cursor_col = grapheme_start_before(line, self.cursor_col)
@@ -250,24 +308,29 @@ impl TranscriptBuffer {
     }
 
     pub fn cursor_up(&mut self, amount: usize) {
+        self.wrap_pending = false;
         self.cursor_row = self.cursor_row.saturating_sub(amount);
     }
 
     pub fn cursor_down(&mut self, amount: usize) {
+        self.wrap_pending = false;
         self.cursor_row = self.cursor_row.saturating_add(amount);
         self.ensure_cursor_line();
     }
 
     pub fn cursor_forward(&mut self, amount: usize) {
+        self.wrap_pending = false;
         self.cursor_col = (self.cursor_col + amount).min(self.limits.max_columns);
     }
 
     pub fn cursor_back(&mut self, amount: usize) {
+        self.wrap_pending = false;
         self.cursor_col = self.cursor_col.saturating_sub(amount);
         self.normalize_cursor_to_grapheme_start();
     }
 
     pub fn cursor_position(&mut self, row_one_based: usize, col_one_based: usize) {
+        self.wrap_pending = false;
         self.cursor_row = row_one_based.saturating_sub(1);
         self.cursor_col = col_one_based.saturating_sub(1).min(self.limits.max_columns);
         self.ensure_cursor_line();
@@ -275,6 +338,7 @@ impl TranscriptBuffer {
     }
 
     pub fn erase_in_line(&mut self, mode: u16) {
+        self.wrap_pending = false;
         if self.suppress_output {
             return;
         }
@@ -305,6 +369,7 @@ impl TranscriptBuffer {
     }
 
     pub fn erase_in_display(&mut self, mode: u16) {
+        self.wrap_pending = false;
         if self.suppress_output {
             return;
         }
@@ -345,6 +410,7 @@ impl TranscriptBuffer {
     }
 
     pub fn restore_cursor(&mut self) {
+        self.wrap_pending = false;
         if let Some((row, col)) = self.saved_cursor {
             self.cursor_row = row;
             self.cursor_col = col;
@@ -530,21 +596,25 @@ impl TranscriptBuffer {
                 .iter()
                 .rposition(|cell| !cell.is_default_blank())
                 .map_or(0, |index| index.saturating_add(1));
-            for cell in &cells[..extent] {
+            for (column, cell) in cells[..extent].iter().enumerate() {
                 let Some((text, style, hyperlink)) = cell.materialized_parts() else {
                     continue;
                 };
+                let width =
+                    u8::try_from(grapheme_cell_width(cells, column).clamp(1, 2)).unwrap_or(1);
                 if let Some(last) = runs.last_mut()
                     && last.style == style
                     && last.hyperlink.as_deref() == hyperlink
                 {
                     last.text.push_str(text);
+                    last.cell_widths.push(width);
                     continue;
                 }
                 runs.push(StyledRun {
                     text: text.to_owned(),
                     style,
                     hyperlink: hyperlink.map(ToOwned::to_owned),
+                    cell_widths: vec![width],
                 });
             }
             while runs
@@ -604,7 +674,13 @@ fn grapheme_text(bytes: &[u8]) -> &str {
 fn terminal_grapheme_cell_width(grapheme: &str) -> usize {
     // UTF-8/scalar length is not terminal width. Emoji modifiers, variation selectors and ZWJ
     // sequences form one grapheme and the terminal grid reserves at most two cells for it.
-    UnicodeWidthStr::width(grapheme).clamp(1, 2)
+    // VS16 explicitly requests emoji presentation; terminals reserve two columns even when
+    // the underlying text-presentation symbol (for example U+2601 CLOUD) is one column.
+    if grapheme.contains('\u{fe0f}') {
+        2
+    } else {
+        UnicodeWidthStr::width(grapheme).clamp(1, 2)
+    }
 }
 
 fn ensure_line_columns(line: &mut Vec<Cell>, columns: usize) {
@@ -833,6 +909,68 @@ mod tests {
 
         assert_eq!(transcript.cursor_col, 4);
         assert_eq!(transcript.styled_lines()[0].plain_text(), "A💩B");
+    }
+
+    #[test]
+    fn emoji_presentation_selector_upgrades_symbol_to_two_authoritative_cells() {
+        let mut text = TranscriptBuffer::new(TranscriptLimits::default());
+        for character in "A☁B".chars() {
+            text.print(character);
+        }
+        let text_line = text.styled_lines().remove(0);
+        assert_eq!(text_line.plain_text(), "A☁B");
+        assert_eq!(text_line.runs[0].cell_widths, vec![1, 1, 1]);
+
+        let mut emoji = TranscriptBuffer::new(TranscriptLimits::default());
+        for character in "A☁️B".chars() {
+            emoji.print(character);
+        }
+        let emoji_line = emoji.styled_lines().remove(0);
+        assert_eq!(emoji_line.plain_text(), "A☁️B");
+        assert_eq!(emoji.cursor_col, 4);
+        assert_eq!(emoji_line.runs[0].cell_widths, vec![1, 2, 1]);
+    }
+
+    #[test]
+    fn vs16_at_last_column_moves_final_grapheme_atomically_before_following_text() {
+        let mut transcript = TranscriptBuffer::new(TranscriptLimits {
+            max_lines: 8,
+            max_columns: 6,
+        });
+        for character in "abcde☁️Z".chars() {
+            transcript.print(character);
+        }
+        let lines = transcript.styled_lines();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].plain_text().trim_end(), "abcde");
+        assert_eq!(lines[1].plain_text(), "☁️Z");
+        assert_eq!(lines[1].runs[0].cell_widths, vec![2, 1]);
+    }
+
+    #[test]
+    fn two_emoji_sequences_near_terminal_boundary_do_not_gain_scalar_width() {
+        let mut transcript = TranscriptBuffer::new(TranscriptLimits {
+            max_lines: 8,
+            max_columns: 6,
+        });
+        for character in "ab☁️☁️Z".chars() {
+            transcript.print(character);
+        }
+        let widths = transcript
+            .styled_lines()
+            .into_iter()
+            .flat_map(|line| line.runs.into_iter())
+            .flat_map(|run| run.cell_widths.into_iter())
+            .collect::<Vec<_>>();
+        assert_eq!(widths, vec![1, 1, 2, 2, 1]);
+        assert_eq!(
+            transcript
+                .styled_lines()
+                .last()
+                .map(StyledLine::plain_text)
+                .as_deref(),
+            Some("Z")
+        );
     }
 
     #[test]

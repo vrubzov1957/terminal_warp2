@@ -68,11 +68,21 @@ checks = {
         and "record_snapshot_update(" in PANE
         and "presentation_changed: bool" in PANE
     ),
-    "meaningful animation cadence is not reduced": (
-        "const SNAPSHOT_PUBLISH_NORMAL: Duration = Duration::from_millis(32);" in SESSION
-        and "const SNAPSHOT_PUBLISH_MEDIUM: Duration = Duration::from_millis(64);" in SESSION
-        and "const SNAPSHOT_PUBLISH_LARGE: Duration = Duration::from_millis(125);" in SESSION
-        and "const SNAPSHOT_PUBLISH_HUGE: Duration = Duration::from_millis(250);" in SESSION
+    "meaningful animation cadence remains bounded or is superseded by DEC 2026 publication": (
+        (
+            "const SNAPSHOT_PUBLISH_NORMAL: Duration = Duration::from_millis(32);" in SESSION
+            and "const SNAPSHOT_PUBLISH_MEDIUM: Duration = Duration::from_millis(64);" in SESSION
+            and "const SNAPSHOT_PUBLISH_LARGE: Duration = Duration::from_millis(125);" in SESSION
+            and "const SNAPSHOT_PUBLISH_HUGE: Duration = Duration::from_millis(250);" in SESSION
+        )
+        or (
+            "const SNAPSHOT_PUBLISH_NORMAL: Duration = Duration::from_millis(16);" in SESSION
+            and "const SNAPSHOT_PUBLISH_MEDIUM: Duration = Duration::from_millis(24);" in SESSION
+            and "const SNAPSHOT_PUBLISH_LARGE: Duration = Duration::from_millis(33);" in SESSION
+            and "const SNAPSHOT_PUBLISH_HUGE: Duration = Duration::from_millis(33);" in SESSION
+            and "SYNCHRONIZED_OUTPUT_WATCHDOG" in SESSION
+            and "synchronized_output_active" in SESSION
+        )
     ),
     "iteration-59 virtualization and direct renderer invariants remain unchanged": (
         "const TIMELINE_VIEWPORT_CACHE_LIMIT: usize = 256;" in PANE
@@ -87,8 +97,13 @@ checks = {
         "python3 scripts/validate-iteration-69.py" in CHECK
         and PROJECT.get("iteration", 0) >= 69
         and PROJECT.get("project_id") == "nexus-terminal"
-        and PROJECT.get("candidate_path", "").endswith(
-            f"iteration-{PROJECT.get('iteration')}-work"
+        and (
+            PROJECT.get("candidate_path", "").endswith(
+                f"iteration-{PROJECT.get('iteration')}-work"
+            )
+            or PROJECT.get("candidate_path", "").endswith(
+                f"candidate-{PROJECT.get('iteration')}"
+            )
         )
         and DOC.is_file()
         and "## 0.3.69 — 2026-08-08" in CHANGELOG

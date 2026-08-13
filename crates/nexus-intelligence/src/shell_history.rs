@@ -242,6 +242,7 @@ fn resolve_history_path(path: PathBuf, home: Option<&Path>) -> PathBuf {
     path
 }
 
+#[must_use]
 pub fn parse_shell_history_bytes(
     source: ShellHistorySource,
     path: &Path,

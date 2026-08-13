@@ -369,20 +369,12 @@ fn scan_paths(
 }
 
 fn path_matches(query: &str, candidate: &str) -> bool {
-    if candidate.contains(query) {
-        return true;
-    }
-    let mut query_chars = query.chars();
-    let mut expected = query_chars.next();
-    for candidate_char in candidate.chars() {
-        if expected == Some(candidate_char) {
-            expected = query_chars.next();
-            if expected.is_none() {
-                return true;
-            }
-        }
-    }
-    false
+    let candidate = candidate.to_lowercase();
+    query
+        .split_whitespace()
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .all(|token| candidate.contains(&token.to_lowercase()))
 }
 
 fn spawn_ripgrep(request: &WorkspaceSearchRequest, query: &str) -> std::io::Result<Child> {
@@ -878,6 +870,12 @@ mod tests {
     #[test]
     fn path_matching_is_scoped_to_the_leaf_name() {
         assert!(path_matches("func", "function_helpers.rs"));
+        assert!(path_matches("FUNC", "function_helpers.rs"));
+        assert!(path_matches("foo bar", "foo_bar_worker.py"));
+        assert!(!path_matches(
+            "drea",
+            "dc4858629ab8_recreate_youtubeaudio_table_if_missing.py"
+        ));
         assert!(!path_matches("func", "service.py"));
 
         let root = tempdir().expect("tempdir");

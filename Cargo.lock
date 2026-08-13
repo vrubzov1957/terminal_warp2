@@ -4162,6 +4162,7 @@ dependencies = [
  "nexus-session",
  "nexus-skills",
  "nexus-ssh",
+ "nexus-update",
  "nexus-workspace-search",
  "objc2",
  "objc2-app-kit",
@@ -4172,6 +4173,18 @@ dependencies = [
  "unicode-segmentation",
  "unicode-width",
  "uuid",
+]
+
+[[package]]
+name = "nexus-update"
+version = "0.3.0"
+dependencies = [
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.19",
 ]
 
 [[package]]

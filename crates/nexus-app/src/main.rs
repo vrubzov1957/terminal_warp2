@@ -4,8 +4,8 @@ use gpui::{
 };
 use gpui_component::{Root, Theme, highlighter::HighlightTheme};
 use nexus_domain::AppConfig;
-use nexus_ui::WorkspaceView;
-use std::sync::Arc;
+use nexus_ui::{WorkspaceView, normalized_font_family_names, resolve_runtime_terminal_font_family};
+use std::{borrow::Cow, sync::Arc};
 use tracing_subscriber::EnvFilter;
 
 fn main() -> anyhow::Result<()> {
@@ -25,6 +25,7 @@ fn main() -> anyhow::Result<()> {
     });
     application.run(|cx: &mut App| {
         gpui_component::init(cx);
+        register_bundled_hack(cx);
         nexus_ui::init(cx);
         configure_native_application(cx);
         open_main_window(cx).expect("failed to open Nexus Terminal window");
@@ -34,6 +35,30 @@ fn main() -> anyhow::Result<()> {
 }
 
 actions!(nexus_terminal, [QuitNexus]);
+
+fn register_bundled_hack(cx: &mut App) {
+    const FACES: [&[u8]; 4] = [
+        include_bytes!("../../../assets/fonts/hack/Hack-Regular.ttf"),
+        include_bytes!("../../../assets/fonts/hack/Hack-Bold.ttf"),
+        include_bytes!("../../../assets/fonts/hack/Hack-Italic.ttf"),
+        include_bytes!("../../../assets/fonts/hack/Hack-BoldItalic.ttf"),
+    ];
+    if FACES.iter().any(|face| face.is_empty()) {
+        tracing::info!(
+            "bundled Hack font slots are placeholders; using an installed Hack family or runtime fallback"
+        );
+        return;
+    }
+    let fonts = FACES
+        .into_iter()
+        .map(Cow::Borrowed)
+        .collect::<Vec<Cow<'static, [u8]>>>();
+    if let Err(error) = cx.text_system().add_fonts(fonts) {
+        tracing::warn!(%error, "bundled Hack fonts could not be registered");
+    } else {
+        tracing::info!("registered bundled Hack terminal font family");
+    }
+}
 
 fn configure_native_application(cx: &mut App) {
     // GPUI 0.2.2's own native-menu example activates the application and installs menus before
@@ -96,9 +121,25 @@ fn open_main_window(cx: &mut App) -> anyhow::Result<()> {
 }
 
 fn configure_theme(config: &AppConfig, cx: &mut App) {
+    let installed_families = normalized_font_family_names(
+        cx.text_system()
+            .all_font_names()
+            .into_iter()
+            .map(|name| name.to_string()),
+    );
+    let requested_family = config.terminal.resolved_font_family();
+    let runtime_family =
+        resolve_runtime_terminal_font_family(requested_family, &installed_families);
+    if !runtime_family.eq_ignore_ascii_case(requested_family) {
+        tracing::info!(
+            requested_family,
+            runtime_family,
+            "configured terminal font is unavailable; using runtime fallback without changing user settings"
+        );
+    }
     let theme = Theme::global_mut(cx);
-    theme.mono_font_family = config.terminal.resolved_font_family().to_owned().into();
-    theme.mono_font_size = px(config.terminal.font_size);
+    theme.mono_font_family = runtime_family.into();
+    theme.mono_font_size = px(config.effective_terminal_font_size());
     // Nexus always renders a dark terminal surface, independently of the macOS
     // appearance setting. Start from the built-in dark syntax theme, then apply
     // Nexus terminal colors so Bash/Zsh Tree-sitter spans stay visible without

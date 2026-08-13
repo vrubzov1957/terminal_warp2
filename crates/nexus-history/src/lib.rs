@@ -11,7 +11,7 @@ use regex::Regex;
 use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     path::{Path, PathBuf},
     sync::Arc,
@@ -29,7 +29,7 @@ const DEFAULT_TRANSITION_LIMIT: usize = 25;
 const MAX_TRANSITION_PREVIOUS: usize = 2;
 const TRANSITION_CACHE_MAX_ENTRIES: usize = 8_192;
 const TRANSITION_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -558,7 +558,7 @@ impl HistoryService {
     /// SSH panes use `ssh:<host-id>` as the template identity, so this lets an
     /// already-open pane observe commands recorded by another tab for the same
     /// host without widening Up/Down navigation to local or unrelated remote
-    /// history. Persistent SQLite search remains the source used when a pane is
+    /// history. Persistent `SQLite` search remains the source used when a pane is
     /// opened or reopened.
     #[must_use]
     pub fn hot_candidates_for_session_template(
@@ -665,6 +665,121 @@ enum ReadCommand {
     Shutdown,
 }
 
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct TransitionLineageKey {
+    session_id: SessionId,
+    tab_lineage_id: TabLineageId,
+    remote_context: bool,
+}
+
+#[derive(Debug, Default)]
+struct PersistentTransitionWriter {
+    last_by_lineage: HashMap<TransitionLineageKey, HistoryRecordDraft>,
+}
+
+impl PersistentTransitionWriter {
+    fn observe(
+        &mut self,
+        connection: Option<&mut Connection>,
+        draft: &HistoryRecordDraft,
+    ) -> Result<(), HistoryError> {
+        if !transition_source_is_user(draft.source) {
+            return Ok(());
+        }
+        let key = TransitionLineageKey {
+            session_id: draft.session_id,
+            tab_lineage_id: draft.tab_lineage_id,
+            remote_context: draft.remote_context,
+        };
+        if let Some(anchor) = self.last_by_lineage.get(&key)
+            && let Some(connection) = connection
+        {
+            upsert_transition_stat(connection, anchor, draft)?;
+        }
+        self.last_by_lineage.insert(key, draft.clone());
+        Ok(())
+    }
+
+    fn clear(&mut self) {
+        self.last_by_lineage.clear();
+    }
+
+    fn clear_scope(&mut self, scope: &HistoryClearScope) {
+        if matches!(scope, HistoryClearScope::All) {
+            self.clear();
+            return;
+        }
+        self.last_by_lineage.retain(|key, draft| match scope {
+            HistoryClearScope::All => false,
+            HistoryClearScope::CurrentDirectory(cwd) => draft.cwd.as_ref() != Some(cwd),
+            HistoryClearScope::Repository(root) => draft.git_root.as_ref() != Some(root),
+            HistoryClearScope::Session(session_id) => key.session_id != *session_id,
+        });
+    }
+}
+
+const fn transition_source_is_user(source: CommandSource) -> bool {
+    matches!(
+        source,
+        CommandSource::Typed
+            | CommandSource::History
+            | CommandSource::Completion
+            | CommandSource::FilePicker
+            | CommandSource::Suggestion
+            | CommandSource::Rerun
+            | CommandSource::Paste
+    )
+}
+
+fn optional_path_key(path: Option<&Path>) -> String {
+    path.map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+fn upsert_transition_stat(
+    connection: &Connection,
+    anchor: &HistoryRecordDraft,
+    next: &HistoryRecordDraft,
+) -> Result<(), HistoryError> {
+    let anchor_normalized = normalize_command(&anchor.command);
+    let next_normalized = normalize_command(&next.command);
+    if anchor_normalized.is_empty() || next_normalized.is_empty() {
+        return Ok(());
+    }
+    connection.execute(
+        "INSERT INTO history_transition_stat(
+             anchor_normalized, anchor_command, next_normalized, next_command,
+             shell_family, remote_context, cwd, git_root, project_workspace_id,
+             session_template_id, session_id, tab_lineage_id, observation_count,
+             last_seen_at_ms
+         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1, ?13)
+         ON CONFLICT(anchor_normalized, next_normalized, shell_family, remote_context, cwd, git_root, project_workspace_id, session_template_id, session_id, tab_lineage_id)
+         DO UPDATE SET
+             anchor_command=excluded.anchor_command,
+             next_command=excluded.next_command,
+             session_id=excluded.session_id,
+             tab_lineage_id=excluded.tab_lineage_id,
+             observation_count=history_transition_stat.observation_count + 1,
+             last_seen_at_ms=excluded.last_seen_at_ms",
+        params![
+            anchor_normalized,
+            anchor.command,
+            next_normalized,
+            next.command,
+            anchor.shell_family,
+            i64::from(anchor.remote_context),
+            optional_path_key(anchor.cwd.as_deref()),
+            optional_path_key(anchor.git_root.as_deref()),
+            anchor.project_workspace_id.as_deref().unwrap_or_default(),
+            anchor.session_template_id.as_deref().unwrap_or_default(),
+            anchor.session_id.to_string(),
+            anchor.tab_lineage_id.to_string(),
+            to_millis(next.started_at),
+        ],
+    )?;
+    Ok(())
+}
+
 fn spawn_writer(
     path: Option<PathBuf>,
     config: HistoryConfig,
@@ -677,6 +792,7 @@ fn spawn_writer(
         .name("nexus-history-writer".to_owned())
         .spawn(move || {
             let mut connection = path.as_deref().and_then(|path| open_writer(path).ok());
+            let mut transition_writer = PersistentTransitionWriter::default();
             while let Ok(command) = rx.recv() {
                 match command {
                     WriterCommand::Record { draft, reply } => {
@@ -686,6 +802,12 @@ fn spawn_writer(
                             &draft,
                             &cache,
                         );
+                        if matches!(
+                            &outcome,
+                            Ok(HistoryRecordOutcome::Stored(_) | HistoryRecordOutcome::Deduplicated(_))
+                        ) && let Err(error) = transition_writer.observe(connection.as_mut(), &draft) {
+                            tracing::warn!(%error, "persistent next-command transition update failed");
+                        }
                         if let Err(error) = &outcome {
                             tracing::warn!(%error, "history write failed; retaining hot-cache copy");
                             status.write().notice = Some(format!(
@@ -706,15 +828,16 @@ fn spawn_writer(
                         }
                     }
                     WriterCommand::Delete(id) => {
+                        transition_writer.clear();
                         cache.write().delete(id);
-                        if let Some(connection) = connection.as_mut() {
-                            let _ = connection.execute(
-                                "DELETE FROM history_entry WHERE entry_uuid = ?1",
-                                [id.to_string()],
-                            );
+                        if let Some(connection) = connection.as_mut()
+                            && let Err(error) = delete_entry_sqlite(connection, id)
+                        {
+                            tracing::warn!(%error, "history delete failed");
                         }
                     }
                     WriterCommand::ClearScope(scope) => {
+                        transition_writer.clear_scope(&scope);
                         cache.write().clear_scope(&scope);
                         if let Some(connection) = connection.as_mut()
                             && let Err(error) = clear_scope_sqlite(connection, &scope)
@@ -775,6 +898,27 @@ fn spawn_reader(
                         let exact_count = exact.len();
                         let mut transitions = exact;
                         let mut persistent_count = 0usize;
+                        if transitions.len() < request.max_examples
+                            && let Some(connection) = connection.as_ref()
+                        {
+                            let remaining = request.max_examples.saturating_sub(transitions.len());
+                            if let Ok(stats) =
+                                query_transition_stats(connection, &request, remaining)
+                            {
+                                for transition in stats {
+                                    let duplicate = transitions.iter().any(|existing| {
+                                        existing.anchor.normalized_command
+                                            == transition.anchor.normalized_command
+                                            && existing.next.normalized_command
+                                                == transition.next.normalized_command
+                                    });
+                                    if !duplicate {
+                                        transitions.push(transition);
+                                        persistent_count = persistent_count.saturating_add(1);
+                                    }
+                                }
+                            }
+                        }
                         if transitions.len() < request.max_examples {
                             let remaining = request.max_examples.saturating_sub(transitions.len());
                             let fallback = cache
@@ -811,6 +955,110 @@ fn spawn_reader(
             }
         })
         .expect("spawn history reader");
+}
+
+fn query_transition_stats(
+    connection: &Connection,
+    request: &HistoryTransitionRequest,
+    limit: usize,
+) -> Result<Vec<HistoryTransition>, HistoryError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let normalized = normalize_command(&request.completed_command);
+    if normalized.is_empty() {
+        return Ok(Vec::new());
+    }
+    let cwd = optional_path_key(request.cwd.as_deref());
+    let git_root = optional_path_key(request.git_root.as_deref());
+    let workspace = request.project_workspace_id.as_deref().unwrap_or_default();
+    let template = request.session_template_id.as_deref().unwrap_or_default();
+    let mut statement = connection.prepare(
+        "SELECT anchor_command, anchor_normalized, next_command, next_normalized,
+                cwd, git_root, project_workspace_id, session_template_id,
+                observation_count, last_seen_at_ms
+         FROM history_transition_stat
+         WHERE anchor_normalized = ?1 AND shell_family = ?2 AND remote_context = ?3
+           AND (?3 = 0 OR ?7 = '' OR session_template_id = ?7)
+         ORDER BY
+           (cwd = ?4) DESC,
+           (git_root = ?5) DESC,
+           (project_workspace_id = ?6) DESC,
+           (session_template_id = ?7) DESC,
+           observation_count DESC,
+           last_seen_at_ms DESC
+         LIMIT ?8",
+    )?;
+    let rows = statement.query_map(
+        params![
+            normalized,
+            request.shell_family,
+            i64::from(request.remote_context),
+            cwd,
+            git_root,
+            workspace,
+            template,
+            i64::try_from(limit).unwrap_or(i64::MAX),
+        ],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, u32>(8)?,
+                row.get::<_, i64>(9)?,
+            ))
+        },
+    )?;
+    let mut transitions = Vec::new();
+    for row in rows {
+        let (
+            anchor_command,
+            anchor_normalized,
+            next_command,
+            next_normalized,
+            row_cwd,
+            row_git,
+            row_workspace,
+            row_template,
+            observation_count,
+            last_seen_ms,
+        ) = row?;
+        let started_at = from_millis(last_seen_ms);
+        let entry = |command: String, normalized_command: String| HistoryTransitionEntry {
+            command,
+            normalized_command,
+            shell_family: request.shell_family.clone(),
+            session_id: None,
+            tab_lineage_id: None,
+            block_id: None,
+            source: CommandSource::History,
+            cwd: (!row_cwd.is_empty()).then(|| PathBuf::from(&row_cwd)),
+            git_root: (!row_git.is_empty()).then(|| PathBuf::from(&row_git)),
+            git_branch: None,
+            project_workspace_id: (!row_workspace.is_empty()).then_some(row_workspace.clone()),
+            session_template_id: (!row_template.is_empty()).then_some(row_template.clone()),
+            remote_context: request.remote_context,
+            started_at,
+            exit_code: request.exit_code,
+            repeated_count: observation_count,
+        };
+        let anchor = entry(anchor_command, anchor_normalized);
+        let next = entry(next_command, next_normalized);
+        transitions.push(HistoryTransition {
+            previous: Vec::new(),
+            anchor,
+            next,
+            context_score: 0,
+            observation_weight: observation_count.max(1),
+        });
+    }
+    Ok(transitions)
 }
 
 fn history_database_path() -> Option<PathBuf> {
@@ -920,6 +1168,29 @@ fn migrate(connection: &Connection) -> Result<(), HistoryError> {
              privacy_class INTEGER NOT NULL DEFAULT 0,
              remote_context INTEGER NOT NULL DEFAULT 0
          );
+         CREATE TABLE IF NOT EXISTS history_transition_stat (
+             id INTEGER PRIMARY KEY,
+             anchor_normalized TEXT NOT NULL,
+             anchor_command TEXT NOT NULL,
+             next_normalized TEXT NOT NULL,
+             next_command TEXT NOT NULL,
+             shell_family TEXT NOT NULL,
+             remote_context INTEGER NOT NULL,
+             cwd TEXT NOT NULL DEFAULT '',
+             git_root TEXT NOT NULL DEFAULT '',
+             project_workspace_id TEXT NOT NULL DEFAULT '',
+             session_template_id TEXT NOT NULL DEFAULT '',
+             session_id TEXT NOT NULL DEFAULT '',
+             tab_lineage_id TEXT NOT NULL DEFAULT '',
+             observation_count INTEGER NOT NULL DEFAULT 1,
+             last_seen_at_ms INTEGER NOT NULL,
+             UNIQUE(anchor_normalized, next_normalized, shell_family, remote_context, cwd, git_root, project_workspace_id, session_template_id, session_id, tab_lineage_id)
+         );
+         CREATE INDEX IF NOT EXISTS idx_transition_anchor
+             ON history_transition_stat(anchor_normalized, shell_family, remote_context, observation_count DESC, last_seen_at_ms DESC);
+         CREATE INDEX IF NOT EXISTS idx_transition_cwd ON history_transition_stat(cwd);
+         CREATE INDEX IF NOT EXISTS idx_transition_git ON history_transition_stat(git_root);
+         CREATE INDEX IF NOT EXISTS idx_transition_session ON history_transition_stat(session_id);
          CREATE INDEX IF NOT EXISTS idx_history_last_seen ON history_entry(last_seen_at_ms DESC);
          CREATE INDEX IF NOT EXISTS idx_history_cwd ON history_entry(cwd, last_seen_at_ms DESC);
          CREATE INDEX IF NOT EXISTS idx_history_git ON history_entry(git_root, last_seen_at_ms DESC);
@@ -1154,6 +1425,36 @@ fn insert_sqlite(connection: &Connection, entry: &HistoryEntry) -> Result<(), Hi
     Ok(())
 }
 
+fn delete_entry_sqlite(
+    connection: &mut Connection,
+    id: HistoryEntryId,
+) -> Result<(), HistoryError> {
+    let transaction = connection.transaction()?;
+    let entry_uuid = id.to_string();
+    let normalized = transaction
+        .query_row(
+            "SELECT normalized FROM history_entry WHERE entry_uuid = ?1",
+            [&entry_uuid],
+            |row| row.get::<_, String>(0),
+        )
+        .ok();
+    transaction.execute(
+        "DELETE FROM history_entry WHERE entry_uuid = ?1",
+        [&entry_uuid],
+    )?;
+    if let Some(normalized) = normalized {
+        // The transition table is derived history data. Deleting the source command must not
+        // leave its text/fingerprint behind in a prediction index even if that conservatively
+        // removes transitions from another context with the same normalized command.
+        transaction.execute(
+            "DELETE FROM history_transition_stat WHERE anchor_normalized = ?1 OR next_normalized = ?1",
+            [&normalized],
+        )?;
+    }
+    transaction.commit()?;
+    Ok(())
+}
+
 fn clear_scope_sqlite(
     connection: &mut Connection,
     scope: &HistoryClearScope,
@@ -1162,23 +1463,30 @@ fn clear_scope_sqlite(
     match scope {
         HistoryClearScope::All => {
             transaction.execute("DELETE FROM history_entry", [])?;
+            transaction.execute("DELETE FROM history_transition_stat", [])?;
         }
         HistoryClearScope::CurrentDirectory(cwd) => {
-            transaction.execute(
-                "DELETE FROM history_entry WHERE cwd = ?1",
-                [cwd.to_string_lossy().into_owned()],
-            )?;
+            let cwd = cwd.to_string_lossy().into_owned();
+            transaction.execute("DELETE FROM history_entry WHERE cwd = ?1", [&cwd])?;
+            transaction.execute("DELETE FROM history_transition_stat WHERE cwd = ?1", [&cwd])?;
         }
         HistoryClearScope::Repository(root) => {
+            let root = root.to_string_lossy().into_owned();
+            transaction.execute("DELETE FROM history_entry WHERE git_root = ?1", [&root])?;
             transaction.execute(
-                "DELETE FROM history_entry WHERE git_root = ?1",
-                [root.to_string_lossy().into_owned()],
+                "DELETE FROM history_transition_stat WHERE git_root = ?1",
+                [&root],
             )?;
         }
         HistoryClearScope::Session(session_id) => {
+            let session_id = session_id.to_string();
             transaction.execute(
                 "DELETE FROM history_entry WHERE session_id = ?1",
-                [session_id.to_string()],
+                [&session_id],
+            )?;
+            transaction.execute(
+                "DELETE FROM history_transition_stat WHERE session_id = ?1",
+                [&session_id],
             )?;
         }
     }
@@ -1804,6 +2112,11 @@ fn transition_anchor_matches(
     entry.normalized_command == normalized
         && entry.shell_family == request.shell_family
         && entry.remote_context == request.remote_context
+        && (!request.remote_context
+            || request
+                .session_template_id
+                .as_ref()
+                .is_none_or(|template| entry.session_template_id.as_ref() == Some(template)))
         && entry.privacy_class != HistoryPrivacyClass::SensitiveSkipped
         && transition_user_command(entry)
         && exit_status_compatible(entry.exit_code, request.exit_code)
@@ -2411,6 +2724,149 @@ mod tests {
         assert_eq!(entry.exit_code, Some(7));
         assert_eq!(entry.source, CommandSource::Rerun);
     }
+    fn persistent_transition_draft(
+        command: &str,
+        session_id: SessionId,
+        tab_lineage_id: TabLineageId,
+        remote_context: bool,
+        second: i64,
+    ) -> HistoryRecordDraft {
+        HistoryRecordDraft {
+            command: command.to_owned(),
+            shell_family: "zsh".to_owned(),
+            profile_id: None,
+            session_id,
+            tab_lineage_id,
+            block_id: BlockId::new(),
+            source: CommandSource::Typed,
+            cwd: Some(PathBuf::from("/repo")),
+            git_root: Some(PathBuf::from("/repo")),
+            git_branch: Some("main".to_owned()),
+            project_workspace_id: Some("workspace".to_owned()),
+            session_template_id: Some(if remote_context {
+                "ssh:host-a".to_owned()
+            } else {
+                "local".to_owned()
+            }),
+            workspace_generation: Some(1),
+            remote_context,
+            started_at: OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(second),
+            incognito: false,
+        }
+    }
+
+    #[test]
+    fn persistent_transition_counts_survive_database_reopen() {
+        let directory = tempdir().expect("tempdir");
+        let path = directory.path().join("history.sqlite3");
+        prepare_database(&path).expect("prepare");
+        let session = SessionId::new();
+        let tab = TabLineageId::new();
+        {
+            let mut connection = open_writer(&path).expect("writer");
+            let mut writer = PersistentTransitionWriter::default();
+            for (offset, command) in ["cargo check", "cargo test", "cargo check", "cargo test"]
+                .into_iter()
+                .enumerate()
+            {
+                let draft = persistent_transition_draft(
+                    command,
+                    session,
+                    tab,
+                    false,
+                    i64::try_from(offset).expect("offset") + 1,
+                );
+                writer
+                    .observe(Some(&mut connection), &draft)
+                    .expect("observe transition");
+            }
+        }
+        let connection = open_reader(&path).expect("reader");
+        let transitions = query_transition_stats(
+            &connection,
+            &transition_request(SessionId::new(), TabLineageId::new(), false),
+            25,
+        )
+        .expect("persistent transitions");
+        let transition = transitions
+            .iter()
+            .find(|transition| transition.next.command == "cargo test")
+            .expect("cargo test transition");
+        assert_eq!(transition.observation_weight, 2);
+    }
+
+    #[test]
+    fn persistent_transition_scope_keeps_local_and_remote_separate_and_clearable() {
+        let directory = tempdir().expect("tempdir");
+        let path = directory.path().join("history.sqlite3");
+        prepare_database(&path).expect("prepare");
+        let local_session = SessionId::new();
+        let remote_session = SessionId::new();
+        let local_tab = TabLineageId::new();
+        let remote_tab = TabLineageId::new();
+        let mut connection = open_writer(&path).expect("writer");
+        let mut writer = PersistentTransitionWriter::default();
+        for draft in [
+            persistent_transition_draft("cargo check", local_session, local_tab, false, 1),
+            persistent_transition_draft("cargo test", local_session, local_tab, false, 2),
+            persistent_transition_draft("cargo check", remote_session, remote_tab, true, 3),
+            persistent_transition_draft("remote-next", remote_session, remote_tab, true, 4),
+        ] {
+            writer
+                .observe(Some(&mut connection), &draft)
+                .expect("observe");
+        }
+        let local = query_transition_stats(
+            &connection,
+            &transition_request(local_session, local_tab, false),
+            25,
+        )
+        .expect("local transitions");
+        assert!(
+            local
+                .iter()
+                .any(|transition| transition.next.command == "cargo test")
+        );
+        assert!(
+            local
+                .iter()
+                .all(|transition| !transition.next.remote_context)
+        );
+        let remote = query_transition_stats(
+            &connection,
+            &transition_request(remote_session, remote_tab, true),
+            25,
+        )
+        .expect("remote transitions");
+        assert!(
+            remote
+                .iter()
+                .any(|transition| transition.next.command == "remote-next")
+        );
+        assert!(
+            remote
+                .iter()
+                .all(|transition| transition.next.remote_context)
+        );
+
+        clear_scope_sqlite(&mut connection, &HistoryClearScope::Session(local_session))
+            .expect("clear local session");
+        let local = query_transition_stats(
+            &connection,
+            &transition_request(local_session, local_tab, false),
+            25,
+        )
+        .expect("local after clear");
+        assert!(local.is_empty());
+        let remote = query_transition_stats(
+            &connection,
+            &transition_request(remote_session, remote_tab, true),
+            25,
+        )
+        .expect("remote after local clear");
+        assert!(!remote.is_empty());
+    }
+
     fn transition_test_entry(
         command: &str,
         session_id: SessionId,
@@ -2475,6 +2931,90 @@ mod tests {
             remote_context,
             max_examples: 25,
         }
+    }
+
+    #[test]
+    fn remote_transition_candidates_are_scoped_to_the_same_ssh_host_template() {
+        let directory = tempdir().expect("tempdir");
+        let path = directory.path().join("history.sqlite3");
+        prepare_database(&path).expect("prepare");
+        let host_a_session = SessionId::new();
+        let host_b_session = SessionId::new();
+        let host_a_tab = TabLineageId::new();
+        let host_b_tab = TabLineageId::new();
+        let mut connection = open_writer(&path).expect("writer");
+        let mut writer = PersistentTransitionWriter::default();
+
+        let mut host_a_anchor =
+            persistent_transition_draft("cargo check", host_a_session, host_a_tab, true, 1);
+        host_a_anchor.session_template_id = Some("ssh:host-a".to_owned());
+        let mut host_a_next =
+            persistent_transition_draft("host-a-next", host_a_session, host_a_tab, true, 2);
+        host_a_next.session_template_id = Some("ssh:host-a".to_owned());
+        let mut host_b_anchor =
+            persistent_transition_draft("cargo check", host_b_session, host_b_tab, true, 3);
+        host_b_anchor.session_template_id = Some("ssh:host-b".to_owned());
+        let mut host_b_next =
+            persistent_transition_draft("host-b-next", host_b_session, host_b_tab, true, 4);
+        host_b_next.session_template_id = Some("ssh:host-b".to_owned());
+
+        for draft in [host_a_anchor, host_a_next, host_b_anchor, host_b_next] {
+            writer
+                .observe(Some(&mut connection), &draft)
+                .expect("observe remote transition");
+        }
+
+        let request = transition_request(host_a_session, host_a_tab, true);
+        let transitions =
+            query_transition_stats(&connection, &request, 25).expect("host-a transition stats");
+        assert!(
+            transitions
+                .iter()
+                .any(|transition| transition.next.command == "host-a-next")
+        );
+        assert!(
+            transitions
+                .iter()
+                .all(|transition| transition.next.command != "host-b-next")
+        );
+
+        let entries = VecDeque::from([
+            {
+                let mut entry =
+                    transition_test_entry("cargo check", host_a_session, host_a_tab, 10, true);
+                entry.session_template_id = Some("ssh:host-a".to_owned());
+                entry
+            },
+            {
+                let mut entry =
+                    transition_test_entry("host-a-next", host_a_session, host_a_tab, 11, true);
+                entry.session_template_id = Some("ssh:host-a".to_owned());
+                entry
+            },
+            {
+                let mut entry =
+                    transition_test_entry("cargo check", host_a_session, host_a_tab, 12, true);
+                entry.session_template_id = Some("ssh:host-b".to_owned());
+                entry
+            },
+            {
+                let mut entry =
+                    transition_test_entry("host-b-next", host_a_session, host_a_tab, 13, true);
+                entry.session_template_id = Some("ssh:host-b".to_owned());
+                entry
+            },
+        ]);
+        let transitions = collect_contextual_transitions(&entries, &request, 25);
+        assert!(
+            transitions
+                .iter()
+                .any(|transition| transition.next.command == "host-a-next")
+        );
+        assert!(
+            transitions
+                .iter()
+                .all(|transition| transition.next.command != "host-b-next")
+        );
     }
 
     #[test]

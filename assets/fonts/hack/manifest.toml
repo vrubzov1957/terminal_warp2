@@ -1,0 +1,25 @@
+family = "Hack"
+upstream_version = "3.003"
+source = "official Source Foundry Hack release"
+payload_state = "placeholder"
+
+[[face]]
+style = "Regular"
+path = "Hack-Regular.ttf"
+
+[[face]]
+style = "Bold"
+path = "Hack-Bold.ttf"
+
+[[face]]
+style = "Italic"
+path = "Hack-Italic.ttf"
+
+[[face]]
+style = "Bold Italic"
+path = "Hack-BoldItalic.ttf"
+
+# Packaging host could not reach the upstream release. The four TTF paths are
+# intentionally zero-byte placeholders permitted by the iteration request.
+# Replace all four with a single verified official release and add its complete
+# license texts before distributing the real font binaries.

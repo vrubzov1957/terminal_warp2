@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.3.114 — 2026-08-13
+
+- Repaired the target-macOS iteration-113 compile blockers in the terminal font picker/font-width probe and the reported `-D warnings` Clippy findings in updater/history/intelligence.
+- Re-audited the research-plan boundaries: path-row highlighting is now contiguous like the provider, remote Next Command transition confidence is host-template scoped in both persistent/hot paths, and running-block selection guards also cover keyboard/context routes.
+- Carried authoritative terminal grapheme cell widths through wrap-range calculation, styled slicing, hit testing and dynamic glyph-cache identity so renderer shaping cannot silently reintroduce a second terminal-width truth.
+- Made system-font probing lazy/small-batch, kept persisted font choice separate from runtime fallback, exposed 5% window-zoom steps, and added updater byte-size verification before hash/signature/stage.
+- Added iteration-114 dependency-free regression validation and a target-macOS acceptance plan; no Warp code was copied.
+
+## 0.3.113 — 2026-08-13
+
+- Replaced leaf-path subsequence matching with case-insensitive contiguous token matching and added an accent `TAB` affordance beside grouped in-file `n/N` search variants.
+- Made Next Command transient prompt/draft suppressions retryable and added privacy/scope-aware persistent chronological `A → B` transition counts so statistical suggestions can survive restart without abusing deduplicated command frequency.
+- Made transcript grapheme cell widths authoritative through `StyledRun`, covered VS16/right-edge emoji geometry, added opt-in glyph fallback diagnostics, and implemented DEC `?2026` synchronized snapshot publication with a 100 ms watchdog and frame-like cadence.
+- Prevented whole-block selection of running programs while retaining live text selection.
+- Replaced the hard-coded terminal-font list with an incremental cached GPUI font catalog, added searchable monospace selection and line-height reset, and made Hack the preferred uncustomized terminal family with safe empty-placeholder handling.
+- Changed Cmd `+/-` to one coherent persisted UI zoom generation that scales terminal/UI typography and primary tab/chrome/icon geometry.
+- Added the dependency-bounded `nexus-update` typed state/manifest/source/installer foundation with integrity/signature/install-mode contracts; no default endpoint, silent apply, or managed-package self-overwrite is enabled.
+
 ## 0.3.112 — 2026-08-12
 
 - Fixed Combined Workspace Search path false positives by matching `PathWalk` only against the leaf file/directory name; parent directories are display context only.
@@ -660,6 +678,16 @@
 - Kept managed shell startup out of false classic fallback for five seconds, deferred zsh catalog enumeration until the first native prompt and added private bootstrap-stage logs without treating diagnostics as semantic authorization.
 
 # Changelog
+
+## 0.3.113 — 2026-08-13
+
+- Replaced leaf-path subsequence matching with case-insensitive contiguous token matching and added an accent `TAB` affordance beside grouped in-file `n/N` search variants.
+- Made Next Command transient prompt/draft suppressions retryable and added privacy/scope-aware persistent chronological `A → B` transition counts so statistical suggestions can survive restart without abusing deduplicated command frequency.
+- Made transcript grapheme cell widths authoritative through `StyledRun`, covered VS16/right-edge emoji geometry, added opt-in glyph fallback diagnostics, and implemented DEC `?2026` synchronized snapshot publication with a 100 ms watchdog and frame-like cadence.
+- Prevented whole-block selection of running programs while retaining live text selection.
+- Replaced the hard-coded terminal-font list with an incremental cached GPUI font catalog, added searchable monospace selection and line-height reset, and made Hack the preferred uncustomized terminal family with safe empty-placeholder handling.
+- Changed Cmd `+/-` to one coherent persisted UI zoom generation that scales terminal/UI typography and primary tab/chrome/icon geometry.
+- Added the dependency-bounded `nexus-update` typed state/manifest/source/installer foundation with integrity/signature/install-mode contracts; no default endpoint, silent apply, or managed-package self-overwrite is enabled.
 
 ## 0.3.31 — actionable search, private transport and side-panel polish (2026-08-01)
 

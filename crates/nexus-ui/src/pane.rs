@@ -1,6 +1,7 @@
 use crate::{
     actions::*,
     desktop_notifications::DesktopNotificationRequest,
+    normalized_font_family_names, resolve_runtime_terminal_font_family,
     semantic_output::{IpSemanticColorReader, ipv4_ranges},
     services::AppServices,
     theme::{Palette, domain_color, terminal_palette},
@@ -98,7 +99,7 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -617,12 +618,16 @@ struct TerminalPaintColor {
 struct TerminalSceneGlyphKey {
     text: String,
     variant: u8,
+    cell_width: u8,
 }
 
 #[derive(Clone, Debug)]
 struct TerminalSceneGlyph {
     text: SharedString,
     variant: u8,
+    /// Authoritative terminal-cell occupancy supplied by the terminal model.
+    /// Shaping/fallback may alter bitmap metrics but never this value.
+    cell_width: u8,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -896,6 +901,15 @@ struct TerminalGlyphAtlas {
 struct TerminalDynamicGlyphKey {
     text: String,
     variant: u8,
+    cell_width: u8,
+}
+
+fn terminal_glyph_trace_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("NEXUS_TERMINAL_GLYPH_TRACE")
+            .is_some_and(|value| !value.as_os_str().is_empty())
+    })
 }
 
 impl TerminalGlyphAtlas {
@@ -1033,6 +1047,7 @@ impl TerminalGlyphAtlas {
         let key = TerminalDynamicGlyphKey {
             text: glyph_text.to_owned(),
             variant: glyph.variant,
+            cell_width: glyph.cell_width,
         };
         if let Some(cached) = self.dynamic_glyphs.get(&key) {
             self.activity.cache_hits = self.activity.cache_hits.saturating_add(1);
@@ -1087,6 +1102,33 @@ impl TerminalGlyphAtlas {
                     })
             })
             .collect::<Vec<_>>();
+        if terminal_glyph_trace_enabled() {
+            let codepoints = glyph_text
+                .chars()
+                .map(|character| format!("U+{:04X}", u32::from(character)))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let shaped_fonts = shaped
+                .runs
+                .iter()
+                .flat_map(|run| {
+                    run.glyphs
+                        .iter()
+                        .filter(move |candidate| candidate.index < text_len)
+                        .map(move |candidate| {
+                            format!("{:?}:emoji={}", run.font_id, candidate.is_emoji)
+                        })
+                })
+                .collect::<Vec<_>>();
+            tracing::debug!(
+                target: "nexus::terminal_glyph",
+                codepoints = %codepoints,
+                terminal_cell_width = glyph.cell_width,
+                requested_family = %state.font_family,
+                shaped_fonts = ?shaped_fonts,
+                "terminal grapheme shaped as one sequence"
+            );
+        }
         let prepared = (!positioned.is_empty()).then(|| {
             Arc::new(TerminalGlyphTemplate {
                 glyphs: positioned.into(),
@@ -1874,21 +1916,29 @@ struct TimelineOutputMerge {
 }
 
 fn terminal_grapheme_cell_width(grapheme: &str) -> usize {
-    // A terminal grapheme occupies at most two grid cells even when its UTF-8 representation
-    // contains several Unicode scalars (emoji modifiers, variation selectors, ZWJ sequences,
-    // flags, and so on). Keep width independent from scalar/byte count; this mirrors the
-    // authoritative terminal-grid invariant and is deliberately cheaper than font shaping.
-    UnicodeWidthStr::width(grapheme).clamp(1, 2)
+    // Fallback used only for synthetic/non-terminal lines. Transcript-backed output carries
+    // authoritative per-grapheme cell widths from nexus-terminal and must not be reinterpreted
+    // by the renderer. VS16 requests emoji presentation and therefore reserves two cells.
+    if grapheme.contains('\u{fe0f}') {
+        2
+    } else {
+        UnicodeWidthStr::width(grapheme).clamp(1, 2)
+    }
 }
 
 fn styled_line_display_width(line: &StyledLine) -> usize {
     let mut column = 0usize;
     for run in &line.runs {
-        for grapheme in run.text.graphemes(true) {
+        for (index, grapheme) in run.text.graphemes(true).enumerate() {
             if grapheme == "\t" {
                 column = column.saturating_add(4 - (column % 4));
             } else {
-                column = column.saturating_add(terminal_grapheme_cell_width(grapheme));
+                let width = run
+                    .cell_widths
+                    .get(index)
+                    .copied()
+                    .map_or_else(|| terminal_grapheme_cell_width(grapheme), usize::from);
+                column = column.saturating_add(width.clamp(1, 2));
             }
         }
     }
@@ -3104,6 +3154,27 @@ impl std::fmt::Debug for PaneView {
     }
 }
 
+fn apply_runtime_terminal_font_fallback(config: &mut AppConfig, window: &mut Window) {
+    let installed_families = normalized_font_family_names(
+        window
+            .text_system()
+            .all_font_names()
+            .into_iter()
+            .map(|name| name.to_string()),
+    );
+    let requested_family = config.terminal.resolved_font_family().to_owned();
+    let runtime_family =
+        resolve_runtime_terminal_font_family(&requested_family, &installed_families);
+    if !runtime_family.eq_ignore_ascii_case(&requested_family) {
+        tracing::debug!(
+            requested_family,
+            runtime_family,
+            "terminal pane is using an available runtime font fallback"
+        );
+        config.terminal.font_family = runtime_family;
+    }
+}
+
 impl PaneView {
     pub fn new(
         window: &mut Window,
@@ -3280,7 +3351,7 @@ impl PaneView {
     fn new_with_command(
         window: &mut Window,
         cx: &mut Context<Self>,
-        config: AppConfig,
+        mut config: AppConfig,
         services: Arc<AppServices>,
         session_command: Option<SessionCommand>,
         workspace_context: Option<WorkspacePaneContext>,
@@ -3289,6 +3360,7 @@ impl PaneView {
         archived_state: Option<(ProjectionSnapshot, String)>,
         spawn_session: bool,
     ) -> Self {
+        apply_runtime_terminal_font_fallback(&mut config, window);
         if let Some(context) = workspace_context.as_ref()
             && let Some(path) = context.path_environment.clone()
         {
@@ -3317,7 +3389,7 @@ impl PaneView {
                 .auto_grow(
                     1,
                     composer_auto_grow_max_rows(
-                        config.terminal.font_size,
+                        config.effective_terminal_font_size(),
                         config.terminal.line_height,
                         window.viewport_size().height.as_f32(),
                     ),
@@ -3444,7 +3516,10 @@ impl PaneView {
             timeline_list: ListState::new(
                 0,
                 ListAlignment::Bottom,
-                timeline_overdraw_pixels(config.terminal.font_size, config.terminal.line_height),
+                timeline_overdraw_pixels(
+                    config.effective_terminal_font_size(),
+                    config.terminal.line_height,
+                ),
             ),
             timeline_virtual_model: Rc::new(RefCell::new(TimelineVirtualModel::default())),
             timeline_viewport_pipeline: Rc::new(RefCell::new(TimelineViewportPipeline::default())),
@@ -3720,6 +3795,12 @@ impl PaneView {
                     }
 
                     this.update_editor_snapshot(window, cx);
+                    if new_text.is_empty() && active_composer_overlay.is_none() {
+                        // A command may complete while the native prompt still contains a draft.
+                        // DraftBusy is retryable: clearing the prompt is the semantic re-arm edge,
+                        // so retry exactly here instead of polling or permanently consuming the block.
+                        this.maybe_trigger_next_command_prediction(window, cx);
+                    }
                     match active_composer_overlay {
                         Some(OverlayKind::History) => {
                             this.refresh_history(new_text, window, cx);
@@ -3888,16 +3969,17 @@ impl PaneView {
                 .resolved_font_family()
                 .to_owned()
                 .into(),
-            self.config.terminal.font_size,
+            self.config.effective_terminal_font_size(),
             window,
         );
         let cell_width = if measured_cell_width > px(1.0) {
             measured_cell_width
         } else {
-            px((self.config.terminal.font_size * 0.60).max(5.0))
+            px((self.config.effective_terminal_font_size() * 0.60).max(5.0))
         };
-        let cell_height =
-            px((self.config.terminal.font_size * self.config.terminal.line_height).max(8.0));
+        let cell_height = px((self.config.effective_terminal_font_size()
+            * self.config.terminal.line_height)
+            .max(8.0));
         let dimensions = TerminalDimensions {
             cols: ((usable_width / cell_width).floor() as usize).clamp(20, u16::MAX as usize)
                 as u16,
@@ -3994,7 +4076,7 @@ impl PaneView {
                 .resolved_font_family()
                 .to_owned()
                 .into(),
-            font_size: px(self.config.terminal.font_size),
+            font_size: px(self.config.effective_terminal_font_size()),
             cols: 120,
             rows: 36,
             scrollback: self.config.terminal.effective_scrollback_lines(),
@@ -4226,6 +4308,12 @@ impl PaneView {
                         }
                         if semantic_refresh.history {
                             this.reconcile_history();
+                            this.maybe_trigger_next_command_prediction(window, cx);
+                        } else if lifecycle_changed {
+                            // PromptUnavailable is transient in the same way as DraftBusy.
+                            // Bootstrap/mode/foreground ownership can settle after the command
+                            // completion snapshot without another editor Change event, so use
+                            // this bounded semantic lifecycle edge as the retry trigger.
                             this.maybe_trigger_next_command_prediction(window, cx);
                         }
                         if semantic_refresh.workspace_bootstrap {
@@ -4904,15 +4992,7 @@ impl PaneView {
     }
 
     pub fn navigate_block(&mut self, previous: bool, cx: &mut Context<Self>) {
-        let blocks = self
-            .snapshot
-            .blocks
-            .iter()
-            .filter(|block| {
-                !block.flags.removed_from_timeline && !self.hidden_blocks.contains(&block.id)
-            })
-            .map(|block| block.id)
-            .collect::<Vec<_>>();
+        let blocks = self.visible_timeline_block_ids();
         if blocks.is_empty() {
             self.focused_block = None;
             return;
@@ -4935,7 +5015,13 @@ impl PaneView {
         cx.notify();
     }
 
-    pub fn apply_config(&mut self, config: AppConfig, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn apply_config(
+        &mut self,
+        mut config: AppConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        apply_runtime_terminal_font_fallback(&mut config, window);
         let ergonomics_was_enabled = self.config.ergonomics.enabled;
         let running_presentation_changed = self.config.terminal.running_command_presentation
             != config.terminal.running_command_presentation;
@@ -6993,10 +7079,16 @@ impl PaneView {
         {
             self.controller
                 .suppress_next_command(NextCommandSuppressReason::PromptUnavailable);
+            tracing::debug!(
+                target: "nexus::next_command",
+                block_id = %block.id,
+                mode = ?self.effective_mode(),
+                active_block = ?self.snapshot.active_block,
+                integration = self.snapshot.shell_integration_detected(),
+                "next command prediction deferred until NativePrompt is ready"
+            );
             return;
         }
-        self.next_command_last_triggered_block = Some(block.id);
-
         // Synchronize the editor snapshot only on the semantic completion edge. This is not
         // part of the PTY-output hot path, and it guarantees that the async result is tied to
         // the exact empty NativePrompt generation that requested it.
@@ -7010,9 +7102,17 @@ impl PaneView {
         {
             self.controller
                 .suppress_next_command(NextCommandSuppressReason::DraftBusy);
+            tracing::debug!(
+                target: "nexus::next_command",
+                block_id = %block.id,
+                "next command prediction deferred until the native prompt becomes empty"
+            );
             return;
         }
 
+        // From this point the prediction was actually scheduled. Only now consume the
+        // completion edge; retryable prompt/editor states above intentionally leave it armed.
+        self.next_command_last_triggered_block = Some(block.id);
         let generation = self.controller.begin_next_command_prediction(block.id);
         let request = HistoryTransitionRequest {
             request_generation: generation,
@@ -8312,6 +8412,7 @@ impl PaneView {
                         text: line.clone(),
                         style: TextStyle::default(),
                         hyperlink: None,
+                        cell_widths: Vec::new(),
                     }],
                     wrapped: false,
                 })
@@ -10019,8 +10120,30 @@ impl PaneView {
             return false;
         };
         self.timeline_selection = None;
+        if !self.block_allows_whole_selection(block_id) {
+            self.restore_running_block_selection_state(block_id);
+            return false;
+        }
         self.select_single_block(block_id);
         true
+    }
+
+    fn restore_running_block_selection_state(&mut self, block_id: BlockId) {
+        self.selected_blocks.remove(&block_id);
+        if self.block_selection_anchor == Some(block_id) {
+            self.block_selection_anchor = None;
+        }
+        if self.focused_block == Some(block_id) {
+            self.focused_block = None;
+        }
+    }
+
+    fn block_allows_whole_selection(&self, block_id: BlockId) -> bool {
+        self.snapshot
+            .blocks
+            .iter()
+            .find(|block| block.id == block_id)
+            .is_some_and(|block| !block.is_running())
     }
 
     fn visible_timeline_block_ids(&self) -> Vec<BlockId> {
@@ -10028,13 +10151,25 @@ impl PaneView {
             .blocks
             .iter()
             .filter(|block| {
-                !block.flags.removed_from_timeline && !self.hidden_blocks.contains(&block.id)
+                !block.flags.removed_from_timeline
+                    && !self.hidden_blocks.contains(&block.id)
+                    && !block.is_running()
             })
             .map(|block| block.id)
             .collect()
     }
 
     fn select_single_block(&mut self, block_id: BlockId) {
+        if !self.block_allows_whole_selection(block_id) {
+            self.selected_blocks.remove(&block_id);
+            if self.block_selection_anchor == Some(block_id) {
+                self.block_selection_anchor = None;
+            }
+            if self.focused_block == Some(block_id) {
+                self.focused_block = None;
+            }
+            return;
+        }
         self.selected_blocks.clear();
         self.selected_blocks.insert(block_id);
         self.block_selection_anchor = Some(block_id);
@@ -10042,6 +10177,11 @@ impl PaneView {
     }
 
     fn select_block_with_modifiers(&mut self, block_id: BlockId, platform: bool, shift: bool) {
+        if !self.block_allows_whole_selection(block_id) {
+            self.selected_blocks.remove(&block_id);
+            self.focused_block = None;
+            return;
+        }
         self.timeline_selection = None;
         self.pending_block_click = None;
         self.pending_timeline_pointer_origin = None;
@@ -10080,6 +10220,10 @@ impl PaneView {
     }
 
     fn prepare_block_context_selection(&mut self, block_id: BlockId) {
+        if !self.block_allows_whole_selection(block_id) {
+            self.restore_running_block_selection_state(block_id);
+            return;
+        }
         if !self.selected_blocks.contains(&block_id) {
             self.select_single_block(block_id);
         } else {
@@ -10324,7 +10468,7 @@ impl PaneView {
                 if command_lines.is_empty() {
                     return Some(transcript_block.start);
                 }
-                let line_height = px((self.config.terminal.font_size
+                let line_height = px((self.config.effective_terminal_font_size()
                     * self.config.terminal.line_height)
                     .max(1.0));
                 let command_top = bounds.origin.y + px(TIMELINE_BLOCK_HEADER_HEIGHT + 18.0);
@@ -10336,10 +10480,14 @@ impl PaneView {
                 let line =
                     command_lines.get(visual_index.min(command_lines.len().saturating_sub(1)))?;
                 let body_left = bounds.origin.x + px(TIMELINE_BLOCK_TEXT_INSET);
-                let cell_width = px((self.config.terminal.font_size * 0.60).max(1.0));
+                let cell_width = px((self.config.effective_terminal_font_size() * 0.60).max(1.0));
                 let raw_column = ((position.x - body_left) / cell_width).floor();
                 let column = raw_column.max(0.0) as usize;
-                Some(line.start + byte_offset_for_terminal_column(&line.text, column))
+                let local = line.styled.as_ref().map_or_else(
+                    || byte_offset_for_terminal_column(&line.text, column),
+                    |styled| byte_offset_for_styled_line_column(styled, column),
+                );
+                Some(line.start + local)
             }
             TimelineVirtualItem::BlockOutputChunk {
                 block,
@@ -10348,7 +10496,7 @@ impl PaneView {
                 ..
             } => {
                 let transcript_block = transcript.block(block.record.id)?;
-                let line_height = px((self.config.terminal.font_size
+                let line_height = px((self.config.effective_terminal_font_size()
                     * self.config.terminal.line_height)
                     .max(1.0));
                 let relative_y = (position.y - bounds.origin.y).max(px(0.0));
@@ -10361,8 +10509,10 @@ impl PaneView {
                             .saturating_add(line_offset)
                             .saturating_add(offset),
                     )?;
-                    let ranges =
-                        terminal_hard_wrap_ranges(&transcript_line.text, model.wrap_columns);
+                    let ranges = transcript_line.styled.as_ref().map_or_else(
+                        || terminal_hard_wrap_ranges(&transcript_line.text, model.wrap_columns),
+                        |styled| styled_line_hard_wrap_ranges(styled, model.wrap_columns),
+                    );
                     let visual_rows = ranges.len().max(1);
                     let start_y = line_height * row_cursor as f32;
                     let end_y = start_y + line_height * visual_rows as f32;
@@ -10380,14 +10530,18 @@ impl PaneView {
                 let (transcript_line, range) = selected_line?;
                 let row_text = transcript_line.text.get(range.clone())?;
                 let body_left = bounds.origin.x + px(TIMELINE_BLOCK_TEXT_INSET);
-                let cell_width = px((self.config.terminal.font_size * 0.60).max(1.0));
+                let cell_width = px((self.config.effective_terminal_font_size() * 0.60).max(1.0));
                 let raw_column = ((position.x - body_left) / cell_width).floor();
                 let column = raw_column.max(0.0) as usize;
-                Some(
-                    transcript_line.start
-                        + range.start
-                        + byte_offset_for_terminal_column(row_text, column),
-                )
+                let local_offset = transcript_line
+                    .styled
+                    .as_ref()
+                    .and_then(|styled| styled_line_slice(styled, range.clone()))
+                    .map_or_else(
+                        || byte_offset_for_terminal_column(row_text, column),
+                        |styled| byte_offset_for_styled_line_column(&styled, column),
+                    );
+                Some(transcript_line.start + range.start + local_offset)
             }
             TimelineVirtualItem::BlockFooter(block) => {
                 let transcript_block = transcript.block(block.record.id)?;
@@ -10465,7 +10619,10 @@ impl PaneView {
         let body_left = bounds.origin.x + px(TIMELINE_BLOCK_TEXT_INSET);
         let raw_column = ((position.x - body_left) / px(TIMELINE_TRANSCRIPT_CELL_WIDTH)).floor();
         let column = raw_column.max(0.0) as usize;
-        let local = byte_offset_for_terminal_column(&line.text, column);
+        let local = line.styled.as_ref().map_or_else(
+            || byte_offset_for_terminal_column(&line.text, column),
+            |styled| byte_offset_for_styled_line_column(styled, column),
+        );
         Some(line.start + local)
     }
 
@@ -11088,7 +11245,10 @@ impl PaneView {
             .terminal
             .resolved_font_family()
             .hash(&mut hasher);
-        self.config.terminal.font_size.to_bits().hash(&mut hasher);
+        self.config
+            .effective_terminal_font_size()
+            .to_bits()
+            .hash(&mut hasher);
         self.config.terminal.line_height.to_bits().hash(&mut hasher);
         self.terminal_wrap_columns().hash(&mut hasher);
         hasher.finish()
@@ -11100,7 +11260,10 @@ impl PaneView {
             .terminal
             .resolved_font_family()
             .hash(&mut hasher);
-        self.config.terminal.font_size.to_bits().hash(&mut hasher);
+        self.config
+            .effective_terminal_font_size()
+            .to_bits()
+            .hash(&mut hasher);
         hasher.finish()
     }
 
@@ -11294,7 +11457,7 @@ impl PaneView {
                 viewport.visible_item_count(),
                 viewport.cache_item_count(),
                 timeline_overdraw_pixels(
-                    self.config.terminal.font_size,
+                    self.config.effective_terminal_font_size(),
                     self.config.terminal.line_height,
                 ) / px(1.0),
                 viewport.cache_hits(),
@@ -11367,7 +11530,7 @@ impl PaneView {
                 .resolved_font_family()
                 .to_owned()
                 .into(),
-            font_size: self.config.terminal.font_size,
+            font_size: self.config.effective_terminal_font_size(),
             line_height: self.config.terminal.line_height,
             glyph_typography_signature: self.terminal_glyph_typography_signature(),
             wrap_columns: self.terminal_wrap_columns(),
@@ -12372,9 +12535,9 @@ impl PaneView {
                         .flex()
                         .flex_wrap()
                         .font_family(font_family.clone())
-                        .text_size(px(self.config.terminal.font_size))
+                        .text_size(px(self.config.effective_terminal_font_size()))
                         .line_height(px(
-                            self.config.terminal.font_size * self.config.terminal.line_height,
+                            self.config.effective_terminal_font_size() * self.config.terminal.line_height,
                         ))
                         .text_color(Palette::success())
                         .child(command.clone()),
@@ -12607,9 +12770,9 @@ impl PaneView {
                                 .min_w_0()
                                 .flex_wrap()
                                 .font_family(font_family.clone())
-                                .text_size(px(self.config.terminal.font_size))
+                                .text_size(px(self.config.effective_terminal_font_size()))
                                 .line_height(px(
-                                    self.config.terminal.font_size * self.config.terminal.line_height,
+                                    self.config.effective_terminal_font_size() * self.config.terminal.line_height,
                                 ))
                                 .text_color(Palette::success())
                                 .child(if line_index == 0 {
@@ -13024,7 +13187,7 @@ impl PaneView {
 
     fn sync_composer_auto_grow_limit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let max_rows = composer_auto_grow_max_rows(
-            self.config.terminal.font_size,
+            self.config.effective_terminal_font_size(),
             self.config.terminal.line_height,
             window.viewport_size().height.as_f32(),
         );
@@ -13035,7 +13198,7 @@ impl PaneView {
 
     fn composer_overlay_bottom(&self, window: &Window, cx: &Context<Self>) -> f32 {
         composer_visible_metrics(
-            self.config.terminal.font_size,
+            self.config.effective_terminal_font_size(),
             self.config.terminal.line_height,
             self.composer_visual_rows(cx),
             window.viewport_size().height.as_f32(),
@@ -13541,7 +13704,7 @@ impl PaneView {
             1
         };
         let metrics = composer_visible_metrics(
-            self.config.terminal.font_size,
+            self.config.effective_terminal_font_size(),
             self.config.terminal.line_height,
             visual_rows,
             window.viewport_size().height.as_f32(),
@@ -13551,9 +13714,9 @@ impl PaneView {
         // so ordinary/unclassified text stays at the terminal foreground.
         let input_color = Palette::terminal_foreground();
         let input_line_height =
-            px(self.config.terminal.font_size * self.config.terminal.line_height);
+            px(self.config.effective_terminal_font_size() * self.config.terminal.line_height);
         let input_content_height = composer_input_content_height(
-            self.config.terminal.font_size,
+            self.config.effective_terminal_font_size(),
             self.config.terminal.line_height,
             visual_rows,
             metrics.editor_height,
@@ -13570,7 +13733,7 @@ impl PaneView {
             single_line_text_width(
                 &editor_text,
                 font_family.clone(),
-                self.config.terminal.font_size,
+                self.config.effective_terminal_font_size(),
                 window,
             )
         });
@@ -13896,7 +14059,7 @@ impl PaneView {
                             .flex_shrink_0()
                             .text_color(Palette::accent())
                             .font_family(font_family.clone())
-                            .text_size(px(self.config.terminal.font_size))
+                            .text_size(px(self.config.effective_terminal_font_size()))
                             .line_height(input_line_height)
                             .child(if workspace_search_active {
                                 "⌕"
@@ -13931,7 +14094,7 @@ impl PaneView {
                             .min_w_0()
                             .overflow_hidden()
                             .font_family(font_family.clone())
-                            .text_size(px(self.config.terminal.font_size))
+                            .text_size(px(self.config.effective_terminal_font_size()))
                             .line_height(input_line_height)
                             .text_color(input_color)
                             .when(show_run_command_placeholder, |this| {
@@ -13944,7 +14107,7 @@ impl PaneView {
                                         .flex()
                                         .items_center()
                                         .font_family(font_family.clone())
-                                        .text_size(px(self.config.terminal.font_size))
+                                        .text_size(px(self.config.effective_terminal_font_size()))
                                         .line_height(input_line_height)
                                         .text_color(Palette::faint())
                                         .when(session_starting, |this| {
@@ -13967,7 +14130,7 @@ impl PaneView {
                                         .overflow_hidden()
                                         .whitespace_nowrap()
                                         .font_family(font_family.clone())
-                                        .text_size(px(self.config.terminal.font_size))
+                                        .text_size(px(self.config.effective_terminal_font_size()))
                                         .line_height(input_line_height)
                                         .text_color(Palette::faint())
                                         .child(
@@ -13992,7 +14155,7 @@ impl PaneView {
                                     .w_full()
                                     .min_w_0()
                                     .font_family(font_family.clone())
-                                    .text_size(px(self.config.terminal.font_size))
+                                    .text_size(px(self.config.effective_terminal_font_size()))
                                     .line_height(input_line_height)
                                     .text_color(input_color),
                             ),
@@ -14030,7 +14193,7 @@ impl PaneView {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .font_family(font_family.clone())
-                            .text_size(px(self.config.terminal.font_size))
+                            .text_size(px(self.config.effective_terminal_font_size()))
                             .text_color(Palette::faint())
                             .child(if dormant {
                                 "Restored history"
@@ -15293,6 +15456,16 @@ impl PaneView {
                                     .gap_1()
                                     .when_some(workspace_search_variant_label, |this, label| {
                                         this.child(
+                                            div()
+                                                .rounded_md()
+                                                .bg(Palette::accent_soft())
+                                                .px_2()
+                                                .py_1()
+                                                .text_size(px(8.5))
+                                                .text_color(Palette::accent())
+                                                .child("TAB"),
+                                        )
+                                        .child(
                                             div()
                                                 .px_1()
                                                 .text_size(px(9.5))
@@ -17233,9 +17406,8 @@ fn render_timeline_virtual_display_line(
     state: &TimelineVirtualRenderState,
     id: SharedString,
 ) -> (AnyElement, usize) {
-    let plain = line.plain_text();
     let mut run_count = 0usize;
-    let rows = terminal_hard_wrap_ranges(&plain, state.wrap_columns)
+    let rows = styled_line_hard_wrap_ranges(line, state.wrap_columns)
         .into_iter()
         .filter_map(|range| styled_line_slice(line, range))
         .map(|row| {
@@ -17595,7 +17767,7 @@ fn terminal_scene_source(
                 .map(|color| terminal_intern(&mut background_colors, color))
                 .transpose()?;
 
-            for grapheme in run.text.graphemes(true) {
+            for (grapheme_index, grapheme) in run.text.graphemes(true).enumerate() {
                 if grapheme == "\n" {
                     finish_terminal_scene_row(&cells, &mut row_start, &mut row_spans)?;
                     visual_row = visual_row.saturating_add(1);
@@ -17650,7 +17822,12 @@ fn terminal_scene_source(
                     return Err(TerminalSceneRejectReason::UnsupportedControl);
                 }
 
-                let width = terminal_grapheme_cell_width(grapheme);
+                let width = run
+                    .cell_widths
+                    .get(grapheme_index)
+                    .copied()
+                    .map_or_else(|| terminal_grapheme_cell_width(grapheme), usize::from)
+                    .clamp(1, 2);
                 if width > wrap_columns {
                     return Err(TerminalSceneRejectReason::Capacity);
                 }
@@ -17692,9 +17869,12 @@ fn terminal_scene_source(
                 }
 
                 if grapheme != " " {
+                    let cell_width =
+                        u8::try_from(width).map_err(|_| TerminalSceneRejectReason::Capacity)?;
                     let key = TerminalSceneGlyphKey {
                         text: grapheme.to_owned(),
                         variant,
+                        cell_width,
                     };
                     let glyph_index = if let Some(index) = glyph_indices.get(&key).copied() {
                         index
@@ -17704,6 +17884,7 @@ fn terminal_scene_source(
                         glyphs.push(TerminalSceneGlyph {
                             text: grapheme.to_owned().into(),
                             variant,
+                            cell_width,
                         });
                         glyph_indices.insert(key, index);
                         index
@@ -18108,11 +18289,16 @@ fn render_timeline_virtual_transcript_line(
     id: SharedString,
     window: &mut Window,
 ) -> AnyElement {
+    let source_styled = styled_override.or(line.styled.as_ref());
     let ranges = prepared_wrap_ranges.map_or_else(
-        || std::borrow::Cow::Owned(terminal_hard_wrap_ranges(&line.text, state.wrap_columns)),
+        || {
+            std::borrow::Cow::Owned(source_styled.map_or_else(
+                || terminal_hard_wrap_ranges(&line.text, state.wrap_columns),
+                |styled| styled_line_hard_wrap_ranges(styled, state.wrap_columns),
+            ))
+        },
         std::borrow::Cow::Borrowed,
     );
-    let source_styled = styled_override.or(line.styled.as_ref());
     let rows = ranges
         .iter()
         .cloned()
@@ -20072,7 +20258,7 @@ fn workspace_search_row_presentation(
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .map_or_else(|| ".".to_owned(), |parent| parent.display().to_string());
-        let primary_match_ranges = fuzzy_query_ranges(&primary, query);
+        let primary_match_ranges = contiguous_query_ranges(&primary, query);
         let (primary, primary_match_ranges) = excerpt_around_matches(
             &primary,
             &primary_match_ranges,
@@ -20124,6 +20310,40 @@ fn workspace_search_row_presentation(
         primary_match_ranges,
         secondary_match_ranges: Vec::new(),
     }
+}
+
+fn contiguous_query_ranges(value: &str, query: &str) -> Vec<ByteRange> {
+    query
+        .split_whitespace()
+        .filter_map(|token| find_case_insensitive_contiguous_range(value, token))
+        .collect()
+}
+
+fn find_case_insensitive_contiguous_range(value: &str, needle: &str) -> Option<ByteRange> {
+    let needle = needle.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    let normalized_needle = needle.to_lowercase();
+    let boundaries = value
+        .char_indices()
+        .map(|(index, _)| index)
+        .chain(std::iter::once(value.len()))
+        .collect::<Vec<_>>();
+    for start_index in 0..boundaries.len().saturating_sub(1) {
+        let start = boundaries[start_index];
+        for end in boundaries.iter().copied().skip(start_index + 1) {
+            let candidate = &value[start..end];
+            let normalized_candidate = candidate.to_lowercase();
+            if normalized_candidate == normalized_needle {
+                return Some(ByteRange::new(start, end));
+            }
+            if normalized_candidate.chars().count() > normalized_needle.chars().count() {
+                break;
+            }
+        }
+    }
+    None
 }
 
 fn fuzzy_query_ranges(value: &str, query: &str) -> Vec<ByteRange> {
@@ -21003,8 +21223,11 @@ impl PaneView {
         semantic_enrichment: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let ranges = terminal_hard_wrap_ranges(&line.text, self.terminal_wrap_columns());
         let source_styled = styled_override.or(line.styled.as_ref());
+        let ranges = source_styled.map_or_else(
+            || terminal_hard_wrap_ranges(&line.text, self.terminal_wrap_columns()),
+            |styled| styled_line_hard_wrap_ranges(styled, self.terminal_wrap_columns()),
+        );
         let mut rows = Vec::with_capacity(ranges.len());
         for (row_index, range) in ranges.into_iter().enumerate() {
             let Some(text) = line.text.get(range.clone()) else {
@@ -21269,12 +21492,12 @@ impl PaneView {
             .w_full()
             .min_w_0()
             .min_h(px(
-                self.config.terminal.font_size * self.config.terminal.line_height
+                self.config.effective_terminal_font_size() * self.config.terminal.line_height
             ))
             .font_family(font_family)
-            .text_size(px(self.config.terminal.font_size))
+            .text_size(px(self.config.effective_terminal_font_size()))
             .line_height(px(
-                self.config.terminal.font_size * self.config.terminal.line_height
+                self.config.effective_terminal_font_size() * self.config.terminal.line_height
             ))
             .when(matched, |this| this.bg(Palette::accent_soft()))
             .children(children)
@@ -21469,6 +21692,76 @@ fn syntax_tone_color(tone: SyntaxTone) -> gpui::Rgba {
     }
 }
 
+fn styled_line_hard_wrap_ranges(
+    line: &StyledLine,
+    max_columns: usize,
+) -> Vec<std::ops::Range<usize>> {
+    let max_columns = max_columns.max(1);
+    let mut ranges = Vec::new();
+    let mut row_start = 0usize;
+    let mut columns = 0usize;
+    let mut run_start = 0usize;
+
+    for run in &line.runs {
+        for (grapheme_index, (local_offset, grapheme)) in
+            run.text.grapheme_indices(true).enumerate()
+        {
+            let offset = run_start.saturating_add(local_offset);
+            if grapheme.contains('\n') {
+                ranges.push(row_start..offset);
+                row_start = offset.saturating_add(grapheme.len());
+                columns = 0;
+                continue;
+            }
+            let width = if grapheme == "\t" {
+                4 - (columns % 4)
+            } else {
+                run.cell_widths
+                    .get(grapheme_index)
+                    .copied()
+                    .map_or_else(|| terminal_grapheme_cell_width(grapheme), usize::from)
+                    .clamp(1, 2)
+            };
+            if columns > 0 && columns.saturating_add(width) > max_columns {
+                ranges.push(row_start..offset);
+                row_start = offset;
+                columns = 0;
+            }
+            columns = columns.saturating_add(width);
+        }
+        run_start = run_start.saturating_add(run.text.len());
+    }
+    let text_len = run_start;
+    ranges.push(row_start..text_len);
+    ranges
+}
+
+fn byte_offset_for_styled_line_column(line: &StyledLine, target_column: usize) -> usize {
+    let mut column = 0usize;
+    let mut run_start = 0usize;
+    for run in &line.runs {
+        for (grapheme_index, (local_offset, grapheme)) in
+            run.text.grapheme_indices(true).enumerate()
+        {
+            let width = if grapheme == "\t" {
+                4 - (column % 4)
+            } else {
+                run.cell_widths
+                    .get(grapheme_index)
+                    .copied()
+                    .map_or_else(|| terminal_grapheme_cell_width(grapheme), usize::from)
+                    .clamp(1, 2)
+            };
+            if column.saturating_add(width) > target_column {
+                return run_start.saturating_add(local_offset);
+            }
+            column = column.saturating_add(width);
+        }
+        run_start = run_start.saturating_add(run.text.len());
+    }
+    run_start
+}
+
 fn terminal_hard_wrap_ranges(text: &str, max_columns: usize) -> Vec<std::ops::Range<usize>> {
     terminal_row_geometry(text, max_columns)
         .wrap_ranges
@@ -21493,10 +21786,27 @@ fn styled_line_slice(line: &StyledLine, range: std::ops::Range<usize>) -> Option
             let local_start = start - cursor;
             let local_end = end - cursor;
             let text = run.text.get(local_start..local_end)?.to_owned();
+            let cell_widths = if run.cell_widths.is_empty() {
+                Vec::new()
+            } else {
+                run.text
+                    .grapheme_indices(true)
+                    .enumerate()
+                    .filter_map(|(index, (offset, grapheme))| {
+                        let grapheme_end = offset.saturating_add(grapheme.len());
+                        if offset >= local_start && grapheme_end <= local_end {
+                            run.cell_widths.get(index).copied()
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            };
             output.runs.push(StyledRun {
                 text,
                 style: run.style,
                 hyperlink: run.hyperlink.clone(),
+                cell_widths,
             });
         }
         cursor = run_end;
@@ -22847,7 +23157,7 @@ fn render_output_line(
     let matched = search.is_some_and(|query| {
         !query.is_empty() && plain.to_lowercase().contains(&query.to_lowercase())
     });
-    let rows = terminal_hard_wrap_ranges(&plain, 112)
+    let rows = styled_line_hard_wrap_ranges(line, 112)
         .into_iter()
         .filter_map(|range| styled_line_slice(line, range))
         .map(|row| {
@@ -23122,29 +23432,30 @@ mod tests {
         TimelineTranscript, TimelineViewportPipeline, TimelineVirtualBlock, TimelineVirtualItem,
         TimelineVirtualModel, TranscriptBlock, TranscriptLine, TranscriptLineKind,
         WARP_RUNNING_BLOCK_MIN_HEIGHT, WARP_RUNNING_FOOTER_RESERVE, bootstrap_phase_for_snapshot,
-        brief_status, build_workspace_search_preview, byte_offset_for_terminal_column,
-        byte_range_to_input_positions, command_display_name, composer_auto_grow_max_rows,
-        composer_height_limit, composer_input_content_height, composer_metrics,
-        composer_validation_color, composer_vertical_route, composer_visible_metrics,
-        directory_change_command, ellipsize_middle_text, exact_timeline_tail_offset,
-        floor_char_boundary, foreground_keystroke_bytes, foreground_paste_bytes,
-        git_context_summary, git_review_render_rows, history_display_command,
-        history_draft_command, inline_capture_visible_for, inline_suggestion_is_safe,
-        internal_command_query, is_backspace_key, is_down_key, is_enter_key, is_escape_key,
-        is_internal_command_draft, is_left_key, is_overlay_enter_artifact, is_right_key,
-        is_tab_key, is_up_key, known_internal_command, merge_timeline_output,
-        move_picker_selection_by_wheel, normalize_foreground_paste,
+        brief_status, build_workspace_search_preview, byte_offset_for_styled_line_column,
+        byte_offset_for_terminal_column, byte_range_to_input_positions, command_display_name,
+        composer_auto_grow_max_rows, composer_height_limit, composer_input_content_height,
+        composer_metrics, composer_validation_color, composer_vertical_route,
+        composer_visible_metrics, directory_change_command, ellipsize_middle_text,
+        exact_timeline_tail_offset, floor_char_boundary, foreground_keystroke_bytes,
+        foreground_paste_bytes, git_context_summary, git_review_render_rows,
+        history_display_command, history_draft_command, inline_capture_visible_for,
+        inline_suggestion_is_safe, internal_command_query, is_backspace_key, is_down_key,
+        is_enter_key, is_escape_key, is_internal_command_draft, is_left_key,
+        is_overlay_enter_artifact, is_right_key, is_tab_key, is_up_key, known_internal_command,
+        merge_timeline_output, move_picker_selection_by_wheel, normalize_foreground_paste,
         output_line_offset_to_item_index, picker_is_composer_inverted, prompt_history_matches,
         remove_inserted_newline_before_cursor, running_command_status,
         selected_timeline_block_ids_for, shell_diagnostics_enabled, skill_gui_arguments,
         snapshot_has_meaningful_activity, snapshot_repaint_required, snapshot_semantic_refreshes,
         stabilized_bootstrap_phase, styled_line_display_width, styled_line_fits_terminal_row,
-        syntax_highlight_ranges, terminal_ascii_repertoire, terminal_ascii_row_source,
-        terminal_grid_needs_sync, terminal_hard_wrap_ranges, terminal_row_geometry,
-        terminal_scene_source, timeline_fallback_item_range, timeline_overdraw_pixels,
-        timeline_selection_range_for, timeline_text_drag_exceeded, transcript_line_selection_range,
-        virtual_output_total_lines, workspace_search_overlay_items, workspace_search_path_key,
-        workspace_search_preview_status, workspace_search_row_presentation,
+        styled_line_hard_wrap_ranges, styled_line_slice, syntax_highlight_ranges,
+        terminal_ascii_repertoire, terminal_ascii_row_source, terminal_grid_needs_sync,
+        terminal_hard_wrap_ranges, terminal_row_geometry, terminal_scene_source,
+        timeline_fallback_item_range, timeline_overdraw_pixels, timeline_selection_range_for,
+        timeline_text_drag_exceeded, transcript_line_selection_range, virtual_output_total_lines,
+        workspace_search_overlay_items, workspace_search_path_key, workspace_search_preview_status,
+        workspace_search_row_presentation,
     };
     use crate::semantic_output::ipv4_segments;
     use gpui::{Keystroke, bounds, point, px, size};
@@ -23288,6 +23599,7 @@ mod tests {
                 text: text.to_owned(),
                 style: TextStyle::default(),
                 hyperlink: None,
+                cell_widths: Vec::new(),
             }],
             wrapped: false,
         }
@@ -24007,6 +24319,42 @@ mod tests {
             .and_then(|range| presentation.primary.get(range.start..range.end));
         assert_eq!(highlighted, Some("function"));
         assert!(presentation.secondary_match_ranges.is_empty());
+    }
+
+    #[test]
+    fn workspace_search_path_highlights_only_contiguous_leaf_tokens() {
+        let found = WorkspaceSearchMatch {
+            id: Uuid::new_v4(),
+            relative_path: PathBuf::from(
+                "migrations/versions/dc4858629ab8_recreate_youtubeaudio_table_if_missing.py",
+            ),
+            line: None,
+            column: None,
+            preview: "migrations/versions/dc4858629ab8_recreate_youtubeaudio_table_if_missing.py"
+                .to_owned(),
+            match_start: None,
+            match_end: None,
+            source: SearchResultSource::PathWalk,
+        };
+        let presentation = workspace_search_row_presentation(&found, "drea");
+        assert!(presentation.primary_match_ranges.is_empty());
+
+        let utf8 = WorkspaceSearchMatch {
+            relative_path: PathBuf::from("src/Функция_helper.rs"),
+            preview: "src/Функция_helper.rs".to_owned(),
+            ..found
+        };
+        let presentation = workspace_search_row_presentation(&utf8, "функ");
+        let range = presentation
+            .primary_match_ranges
+            .first()
+            .expect("contiguous UTF-8 range");
+        assert!(presentation.primary.is_char_boundary(range.start));
+        assert!(presentation.primary.is_char_boundary(range.end));
+        assert_eq!(
+            presentation.primary[range.start..range.end].to_lowercase(),
+            "функ"
+        );
     }
 
     #[test]
@@ -25153,6 +25501,50 @@ mod tests {
     }
 
     #[test]
+    fn transcript_backed_hit_testing_uses_authoritative_cell_widths() {
+        let line = StyledLine {
+            runs: vec![StyledRun {
+                text: "A☁️B".to_owned(),
+                style: TextStyle::default(),
+                hyperlink: None,
+                cell_widths: vec![1, 2, 1],
+            }],
+            wrapped: false,
+        };
+        let text = line.plain_text();
+        let cloud = text.find('☁').expect("cloud");
+        assert_eq!(byte_offset_for_styled_line_column(&line, 1), cloud);
+        assert_eq!(byte_offset_for_styled_line_column(&line, 2), cloud);
+        assert_eq!(
+            byte_offset_for_styled_line_column(&line, 3),
+            text.find('B').expect("B")
+        );
+        let ranges = styled_line_hard_wrap_ranges(&line, 3);
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(&text[ranges[0].clone()], "A☁️");
+        assert_eq!(&text[ranges[1].clone()], "B");
+    }
+
+    #[test]
+    fn styled_line_slice_preserves_terminal_cell_width_metadata() {
+        let line = StyledLine {
+            runs: vec![StyledRun {
+                text: "A☁️B".to_owned(),
+                style: TextStyle::default(),
+                hyperlink: None,
+                cell_widths: vec![1, 2, 1],
+            }],
+            wrapped: false,
+        };
+        let text = line.plain_text();
+        let start = text.find('☁').expect("cloud");
+        let end = text.find('B').expect("B");
+        let slice = styled_line_slice(&line, start..end).expect("styled slice");
+        assert_eq!(slice.plain_text(), "☁️");
+        assert_eq!(slice.runs[0].cell_widths, vec![2]);
+    }
+
+    #[test]
     fn pure_output_snapshot_skips_semantic_refreshes() {
         assert_eq!(
             snapshot_semantic_refreshes(false, false, false, false, false),
@@ -25296,6 +25688,7 @@ mod tests {
                         ..TextStyle::default()
                     },
                     hyperlink: None,
+                    cell_widths: Vec::new(),
                 },
                 StyledRun {
                     text: " DEBUG".to_owned(),
@@ -25305,6 +25698,7 @@ mod tests {
                         ..TextStyle::default()
                     },
                     hyperlink: None,
+                    cell_widths: Vec::new(),
                 },
             ],
             wrapped: false,
@@ -25336,6 +25730,7 @@ mod tests {
                 text: "λ".to_owned(),
                 style: TextStyle::default(),
                 hyperlink: None,
+                cell_widths: Vec::new(),
             }],
             wrapped: false,
         };
@@ -25364,6 +25759,7 @@ mod tests {
                     text: "decorated".to_owned(),
                     style,
                     hyperlink: None,
+                    cell_widths: Vec::new(),
                 }],
                 wrapped: false,
             };

@@ -705,9 +705,20 @@ def iteration_23_contracts() -> None:
 
     if "snapshot.text.trim().is_empty()" not in ergonomics:
         fail("iteration-23 contract: whitespace-only command validation is not suppressed")
-    for marker in (".w(px(66.0))", ".min_w(px(66.0))", ".max_w(px(66.0))"):
-        if marker not in workspace:
-            fail(f"iteration-23 contract: mascot fixed geometry lost marker {marker!r}")
+    fixed_mascot_geometry = all(
+        marker in workspace
+        for marker in (".w(px(66.0))", ".min_w(px(66.0))", ".max_w(px(66.0))")
+    )
+    scaled_mascot_geometry = all(
+        marker in workspace
+        for marker in (
+            ".w(px(66.0 * zoom))",
+            ".min_w(px(66.0 * zoom))",
+            ".max_w(px(66.0 * zoom))",
+        )
+    )
+    if not (fixed_mascot_geometry or scaled_mascot_geometry):
+        fail("iteration-23 contract: mascot fixed-width geometry lost")
     if ".child(frame.label)" in workspace:
         fail("iteration-23 contract: variable-width mascot state label returned")
 

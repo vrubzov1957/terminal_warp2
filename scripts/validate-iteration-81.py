@@ -65,7 +65,10 @@ check(
     "prompt icon and editor share explicit height/font/line-height alignment",
     ".h(px(metrics.editor_height - 2.0))" in pane
     and "COMPOSER_PROMPT_COLUMN_WIDTH" in pane
-    and ".text_size(px(self.config.terminal.font_size))" in pane
+    and (
+        ".text_size(px(self.config.terminal.font_size))" in pane
+        or ".text_size(px(self.config.effective_terminal_font_size()))" in pane
+    )
     and ".line_height(input_line_height)" in pane,
 )
 

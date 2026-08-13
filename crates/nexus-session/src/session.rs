@@ -23,10 +23,11 @@ const EVENT_QUEUE_CAPACITY: usize = 32;
 // Visible semantic output is frame-budgeted independently of PTY ingest. Keep the existing
 // latency budget here; high-frequency output snapshots are made cheap in the UI by gating
 // unrelated semantic services rather than by reducing terminal update cadence.
-const SNAPSHOT_PUBLISH_NORMAL: Duration = Duration::from_millis(32);
-const SNAPSHOT_PUBLISH_MEDIUM: Duration = Duration::from_millis(64);
-const SNAPSHOT_PUBLISH_LARGE: Duration = Duration::from_millis(125);
-const SNAPSHOT_PUBLISH_HUGE: Duration = Duration::from_millis(250);
+const SNAPSHOT_PUBLISH_NORMAL: Duration = Duration::from_millis(16);
+const SNAPSHOT_PUBLISH_MEDIUM: Duration = Duration::from_millis(24);
+const SNAPSHOT_PUBLISH_LARGE: Duration = Duration::from_millis(33);
+const SNAPSHOT_PUBLISH_HUGE: Duration = Duration::from_millis(33);
+const SYNCHRONIZED_OUTPUT_WATCHDOG: Duration = Duration::from_millis(100);
 
 #[derive(Debug)]
 struct ProjectionPerformanceMetrics {
@@ -696,6 +697,7 @@ fn spawn_projection_worker(
                     &mut performance_metrics,
                 );
                 let mut last_snapshot_publish = Instant::now();
+                let mut synchronized_output_started: Option<Instant> = None;
 
                 loop {
                     let integration_deadline = (!integration_timed_out).then(|| {
@@ -704,14 +706,20 @@ fn spawn_projection_worker(
                     let confirmation_deadline = pending_unconfirmed.map(|(_, submitted_at)| {
                         submit_confirmation_timeout.saturating_sub(submitted_at.elapsed())
                     });
-                    let snapshot_deadline = snapshot_dirty.then(|| {
-                        snapshot_publish_interval(engine.live_output_lines())
-                            .saturating_sub(last_snapshot_publish.elapsed())
+                    let synchronized_deadline = synchronized_output_started.map(|started| {
+                        SYNCHRONIZED_OUTPUT_WATCHDOG.saturating_sub(started.elapsed())
                     });
+                    let snapshot_deadline = (snapshot_dirty
+                        && !engine.synchronized_output_active())
+                        .then(|| {
+                            snapshot_publish_interval(engine.live_output_lines())
+                                .saturating_sub(last_snapshot_publish.elapsed())
+                        });
                     let wait = next_projection_wake_after([
                         integration_deadline,
                         confirmation_deadline,
                         snapshot_deadline,
+                        synchronized_deadline,
                     ]);
                     let selector = flume::Selector::new()
                         .recv(&bytes_rx, WorkerMessage::Bytes)
@@ -723,6 +731,7 @@ fn spawn_projection_worker(
 
                     match message {
                         Some(WorkerMessage::Bytes(Ok(bytes))) => {
+                            let synchronized_before = engine.synchronized_output_active();
                             let advance_started = Instant::now();
                             engine.advance(&bytes);
                             performance_metrics
@@ -732,7 +741,33 @@ fn spawn_projection_worker(
                                 let _ = writer_tx.try_send(reply);
                             }
                             snapshot_dirty = true;
-                            if engine.take_critical_dirty() {
+                            let synchronized_after = engine.synchronized_output_active();
+                            match (synchronized_before, synchronized_after) {
+                                (false, true) => {
+                                    synchronized_output_started = Some(Instant::now());
+                                    tracing::trace!(
+                                        %session_id,
+                                        "DEC 2026 synchronized output batch started"
+                                    );
+                                }
+                                (true, false) => {
+                                    synchronized_output_started = None;
+                                    publish_engine_snapshot(
+                                        &snapshot_tx,
+                                        &mut engine,
+                                        &mut performance_metrics,
+                                    );
+                                    last_snapshot_publish = Instant::now();
+                                    snapshot_dirty = false;
+                                    tracing::trace!(
+                                        %session_id,
+                                        "DEC 2026 synchronized output batch published"
+                                    );
+                                }
+                                _ => {}
+                            }
+                            let critical_dirty = engine.take_critical_dirty();
+                            if critical_dirty && !synchronized_after {
                                 publish_engine_snapshot(
                                     &snapshot_tx,
                                     &mut engine,
@@ -880,12 +915,21 @@ fn spawn_projection_worker(
                             snapshot_dirty = false;
                         }
                         Some(WorkerMessage::Command(Ok(CoreCommand::PublishSnapshot))) => {
-                            publish_engine_snapshot(
-                                &snapshot_tx,
-                                &mut engine,
-                                &mut performance_metrics,
-                            );
-                            snapshot_dirty = false;
+                            if engine.synchronized_output_active() {
+                                // DEC 2026 owns presentation atomicity. A routine snapshot
+                                // request must not expose a half-frame while the producer is
+                                // still inside its synchronized batch; the 100 ms watchdog
+                                // remains the bounded escape hatch.
+                                snapshot_dirty = true;
+                            } else {
+                                publish_engine_snapshot(
+                                    &snapshot_tx,
+                                    &mut engine,
+                                    &mut performance_metrics,
+                                );
+                                last_snapshot_publish = Instant::now();
+                                snapshot_dirty = false;
+                            }
                         }
                         None => {}
                     }
@@ -917,6 +961,26 @@ fn spawn_projection_worker(
                         snapshot_dirty |= changed;
                     }
                     if snapshot_dirty
+                        && engine.synchronized_output_active()
+                        && synchronized_output_started
+                            .is_some_and(|started| started.elapsed() >= SYNCHRONIZED_OUTPUT_WATCHDOG)
+                    {
+                        publish_engine_snapshot(
+                            &snapshot_tx,
+                            &mut engine,
+                            &mut performance_metrics,
+                        );
+                        last_snapshot_publish = Instant::now();
+                        snapshot_dirty = false;
+                        synchronized_output_started = Some(Instant::now());
+                        tracing::warn!(
+                            %session_id,
+                            watchdog_ms = SYNCHRONIZED_OUTPUT_WATCHDOG.as_millis(),
+                            "DEC 2026 synchronized output watchdog forced a coherent snapshot"
+                        );
+                    }
+                    if snapshot_dirty
+                        && !engine.synchronized_output_active()
                         && last_snapshot_publish.elapsed()
                             >= snapshot_publish_interval(engine.live_output_lines())
                     {
@@ -928,6 +992,14 @@ fn spawn_projection_worker(
                         last_snapshot_publish = Instant::now();
                         snapshot_dirty = false;
                     }
+                }
+
+                if snapshot_dirty {
+                    publish_engine_snapshot(
+                        &snapshot_tx,
+                        &mut engine,
+                        &mut performance_metrics,
+                    );
                 }
 
                 let _ = event_tx.try_send(SessionEvent::Warning(
@@ -1058,9 +1130,12 @@ mod tests {
 
     #[test]
     fn snapshot_publication_preserves_interactive_latency_budget() {
-        assert_eq!(SNAPSHOT_PUBLISH_NORMAL, Duration::from_millis(32));
-        assert!(SNAPSHOT_PUBLISH_NORMAL < Duration::from_millis(33));
-        assert_eq!(SNAPSHOT_PUBLISH_MEDIUM, Duration::from_millis(64));
+        assert_eq!(SNAPSHOT_PUBLISH_NORMAL, Duration::from_millis(16));
+        assert!(SNAPSHOT_PUBLISH_NORMAL <= Duration::from_millis(16));
+        assert_eq!(SNAPSHOT_PUBLISH_MEDIUM, Duration::from_millis(24));
+        assert_eq!(SNAPSHOT_PUBLISH_LARGE, Duration::from_millis(33));
+        assert_eq!(SNAPSHOT_PUBLISH_HUGE, Duration::from_millis(33));
+        assert_eq!(SYNCHRONIZED_OUTPUT_WATCHDOG, Duration::from_millis(100));
     }
 
     #[test]

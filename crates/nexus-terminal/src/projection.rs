@@ -357,6 +357,14 @@ impl ProjectionEngine {
         self.performer.snapshot.modes.bracketed_paste
     }
 
+    /// DEC synchronized-output mode (CSI ? 2026 h/l). PTY bytes keep mutating the
+    /// authoritative terminal projection while the session layer may defer presentation
+    /// snapshots until the batch closes or its watchdog expires.
+    #[must_use]
+    pub fn synchronized_output_active(&self) -> bool {
+        self.performer.snapshot.modes.synchronized_output
+    }
+
     pub fn take_replies(&mut self) -> Vec<Vec<u8>> {
         std::mem::take(&mut self.performer.replies)
     }
@@ -1164,6 +1172,44 @@ mod tests {
         let private = trusted_marker(engine, marker);
         engine.advance(&private);
         engine.advance(&osc(&format!("133;{marker}")));
+    }
+
+    #[test]
+    fn dec_2026_synchronized_output_state_survives_split_parser_chunks() {
+        let mut engine = engine();
+        engine.advance(b"before\x1b[?20");
+        assert!(!engine.synchronized_output_active());
+        engine.advance(b"26hsync");
+        assert!(engine.synchronized_output_active());
+        engine.advance(b"hronized\x1b[?202");
+        assert!(engine.synchronized_output_active());
+        engine.advance(b"6lafter");
+        assert!(!engine.synchronized_output_active());
+        let snapshot = engine.snapshot();
+        let startup = snapshot
+            .startup_lines
+            .iter()
+            .map(StyledLine::plain_text)
+            .collect::<String>();
+        assert!(startup.contains("beforesynchronizedafter"));
+    }
+
+    #[test]
+    fn representative_rich_synchronized_fixture_publishes_final_emoji_frame() {
+        let mut engine =
+            ProjectionEngine::new(SessionId::new(), PaneId::new(), 10_000, 32 * 1024, true);
+        let fixture = include_bytes!("../../../tests/fixtures/rich-synchronized-emoji.ans");
+        engine.advance(fixture);
+        assert!(!engine.synchronized_output_active());
+        let text = engine
+            .snapshot()
+            .startup_lines
+            .iter()
+            .map(StyledLine::plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("☁️ ✅ phase 2"));
+        assert!(!text.contains("phase 1"));
     }
 
     #[test]

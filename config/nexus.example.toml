@@ -8,7 +8,10 @@ integration_mode = "session_wrapper"
 integration_timeout_ms = 5000
 
 [terminal]
-font_family = "Menlo"
+# Hack is the preferred default when a system/bundled family is available. If these
+# settings are changed in the app, `font_family_customized` becomes true.
+font_family = "Hack"
+font_family_customized = false
 font_size = 10.0
 line_height = 1.18
 scrollback_lines = 100000
@@ -28,6 +31,13 @@ ui_font_size = 10.5
 typography_customized = false
 zoom = 1.0
 reduced_motion = false
+
+[updates]
+enabled = true
+channel = "stable"
+policy = "manual"
+# Intentionally empty until Nexus adopts a signed release manifest endpoint.
+manifest_url = ""
 
 [blocks]
 compact = true

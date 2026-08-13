@@ -41,6 +41,11 @@ pub struct StyledRun {
     pub text: String,
     pub style: TextStyle,
     pub hyperlink: Option<String>,
+    /// Authoritative terminal-cell width for each grapheme in `text`. Transcript-backed
+    /// output fills this vector once in the terminal model; synthetic/read-only UI lines may
+    /// leave it empty and use the renderer fallback.
+    #[serde(default)]
+    pub cell_widths: Vec<u8>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]

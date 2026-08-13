@@ -24,6 +24,7 @@ nexus-workspace-search = { path = "../nexus-workspace-search" }
 nexus-policy = { path = "../nexus-policy" }
 nexus-activity = { path = "../nexus-activity" }
 nexus-skills = { path = "../nexus-skills" }
+nexus-update = { path = "../nexus-update" }
 anyhow.workspace = true
 gpui.workspace = true
 gpui-component.workspace = true
