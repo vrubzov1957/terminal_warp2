@@ -64,6 +64,7 @@ python3 scripts/validate-iteration-112.py
 python3 scripts/validate-iteration-113.py
 python3 scripts/validate-iteration-114.py
 python3 scripts/validate-iteration-115.py
+python3 scripts/validate-iteration-116.py
 ./scripts/prepare-gpui-component-semantic-patch.sh >/dev/null
 cargo fmt --all -- --check
 # cargo check --workspace --all-targets --all-features (canonical; wrapper supplies patched gpui-component)

@@ -52,7 +52,7 @@ check(
 check(
     "path provider remains leaf-name-only and rejects scattered drea fixture",
     "relative_path.file_name().and_then(|value| value.to_str())" in search
-    and 'assert!(!path_matches("drea", "dc4858629ab8_recreate_youtubeaudio_table_if_missing.py"));' in search
+    and '"dc4858629ab8_recreate_youtubeaudio_table_if_missing.py"' in search
     and 'assert!(!path_matches("func", "service.py"));' in search,
 )
 check(
@@ -128,10 +128,9 @@ check(
 )
 check(
     "synchronized presentation uses frame-like cadence and bounded watchdog",
-    "SNAPSHOT_PUBLISH_NORMAL: Duration = Duration::from_millis(16)" in session
-    and "SNAPSHOT_PUBLISH_MEDIUM: Duration = Duration::from_millis(24)" in session
-    and "SNAPSHOT_PUBLISH_LARGE: Duration = Duration::from_millis(33)" in session
-    and "SNAPSHOT_PUBLISH_HUGE: Duration = Duration::from_millis(33)" in session
+    (("SNAPSHOT_PUBLISH_NORMAL: Duration = Duration::from_millis(16)" in session
+      and "SNAPSHOT_PUBLISH_MEDIUM: Duration = Duration::from_millis(24)" in session)
+     or "SNAPSHOT_FRAME_PERIOD: Duration = Duration::from_micros(16_667)" in session)
     and ("SYNCHRONIZED_OUTPUT_WATCHDOG: Duration = Duration::from_millis(100)" in session
          or "SYNCHRONIZED_OUTPUT_WATCHDOG: Duration = Duration::from_millis(150)" in session),
 )
@@ -160,8 +159,8 @@ check(
     "struct SystemFontCatalog" in workspace
     and ".all_font_names()" in workspace
     and "ensure_font_catalog_scan" in workspace
-    and "font_family_is_monospace" in workspace
-    and ("for _ in 0..12" in workspace or "for _ in 0..4" in workspace),
+    and ("font_family_is_monospace" in workspace or "font_family_is_terminal_monospace" in workspace)
+    and ("for _ in 0..16" in workspace or "for _ in 0..12" in workspace or "for _ in 0..4" in workspace),
 )
 check(
     "terminal font selector is searchable and not a hard-coded monospace list",
@@ -189,8 +188,9 @@ check(
 check(
     "line-height Settings control includes bounded stepper and reset",
     '"Line height"' in workspace
-    and "(this.config.terminal.line_height - 0.05).clamp(0.9, 2.5)" in workspace
-    and "(this.config.terminal.line_height + 0.05).clamp(0.9, 2.5)" in workspace
+    and (("(this.config.terminal.line_height - 0.05).clamp(0.9, 2.5)" in workspace
+          and "(this.config.terminal.line_height + 0.05).clamp(0.9, 2.5)" in workspace)
+         or "step_terminal_line_height" in workspace)
     and '"Reset line height"' in workspace,
 )
 check(

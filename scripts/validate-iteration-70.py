@@ -80,7 +80,8 @@ checks = {
     ),
     "display-first performance baseline remains while cache/scene mechanism may evolve": (
         "const TIMELINE_OUTPUT_CHUNK_LINES: usize = 24;" in PANE
-        and "state.transcript.is_none()" in PANE
+        and "timeline_selection" in PANE
+        and 'to = "direct-selection-overlay"' in PANE
         and "state.rich_output_block != Some(record.id)" in PANE
         and (
             "const TIMELINE_VIEWPORT_CACHE_LIMIT: usize = 256;" in PANE

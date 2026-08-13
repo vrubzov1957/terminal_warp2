@@ -89,11 +89,12 @@ checks = {
         and "terminate_session" in WORKSPACE
     ),
     "display-first renderer remains authoritative during ordinary clicks": (
-        "state.transcript.is_none()" in direct_predicate
-        and "state.rich_output_block != Some(record.id)" in direct_predicate
+        "state.rich_output_block != Some(record.id)" in direct_predicate
         and "selected_block_ids" not in direct_predicate
         and "pending_block_click" not in direct_predicate
-        and ".then(|| Arc::new(self.timeline_transcript()))" in PANE
+        and "timeline_selection" not in direct_predicate
+        and "timeline_selection_transcript: Option<Arc<TimelineTranscript>>" in PANE
+        and 'to = "direct-selection-overlay"' in PANE
         and (
             "const TIMELINE_VIEWPORT_CACHE_LIMIT: usize = 256;" in PANE
             or (
@@ -110,7 +111,8 @@ checks = {
         and PANE.count('"timeline semantic enrichment changed"') >= 2
         and 'reason = "platform modifier semantic hover"' in PANE
         and 'from = "display-first"' in PANE
-        and 'to = "rich-selection"' in PANE
+        and 'to = "direct-selection-overlay"' in PANE
+        and 'to = "rich-selection"' not in PANE
     ),
     "historical iteration 58-65 architecture contracts remain wired": all(
         f"python3 scripts/validate-iteration-{n}.py" in CHECK for n in range(58, 66)

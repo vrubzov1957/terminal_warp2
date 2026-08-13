@@ -54,9 +54,11 @@ check(
 )
 check(
     "dynamic terminal glyph cluster is normalized to its first glyph origin",
-    "shaped_first_x" in pane
-    and "glyph.position.x -= shaped_first_x" in pane
-    and "terminal grapheme shaped as one sequence with terminal-normalized origin" in pane,
+    (("shaped_first_x" in pane and "glyph.position.x -= shaped_first_x" in pane)
+     or ("let start_x = shaped.x_for_index(0);" in pane
+         and "candidate.position.x - start_x" in pane))
+    and ("terminal grapheme shaped as one sequence with terminal-normalized origin" in pane
+         or "terminal grapheme shaped with deterministic presentation and cell origin" in pane),
 )
 
 # Stage 2 — DEC 2026 raw-byte framer before projection.

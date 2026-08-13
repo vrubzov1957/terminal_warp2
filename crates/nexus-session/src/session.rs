@@ -23,13 +23,10 @@ const BYTE_QUEUE_CAPACITY: usize = 128;
 const WRITE_QUEUE_CAPACITY: usize = 256;
 const CORE_QUEUE_CAPACITY: usize = 64;
 const EVENT_QUEUE_CAPACITY: usize = 32;
-// Visible semantic output is frame-budgeted independently of PTY ingest. Keep the existing
-// latency budget here; high-frequency output snapshots are made cheap in the UI by gating
-// unrelated semantic services rather than by reducing terminal update cadence.
-const SNAPSHOT_PUBLISH_NORMAL: Duration = Duration::from_millis(16);
-const SNAPSHOT_PUBLISH_MEDIUM: Duration = Duration::from_millis(24);
-const SNAPSHOT_PUBLISH_LARGE: Duration = Duration::from_millis(33);
-const SNAPSHOT_PUBLISH_HUGE: Duration = Duration::from_millis(33);
+// Projection mutation is never throttled, but presentation publications share one stable
+// frame boundary. 16_667µs mirrors Warp's 60 Hz wakeup ceiling without tying animation cadence
+// to transcript length. Multiple PTY reads before the deadline collapse into the newest snapshot.
+const SNAPSHOT_FRAME_PERIOD: Duration = Duration::from_micros(16_667);
 const SYNCHRONIZED_OUTPUT_WATCHDOG: Duration = Duration::from_millis(150);
 const SYNCHRONIZED_OUTPUT_MAX_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 
@@ -51,6 +48,9 @@ struct ProjectionPerformanceMetrics {
     sync_timeout_flushes: u64,
     sync_capacity_flushes: u64,
     snapshot_publications: u64,
+    frame_gate_requests: u64,
+    frame_gate_emitted: u64,
+    frame_gate_coalesced: u64,
 }
 
 impl Default for ProjectionPerformanceMetrics {
@@ -72,6 +72,9 @@ impl Default for ProjectionPerformanceMetrics {
             sync_timeout_flushes: 0,
             sync_capacity_flushes: 0,
             snapshot_publications: 0,
+            frame_gate_requests: 0,
+            frame_gate_emitted: 0,
+            frame_gate_coalesced: 0,
         }
     }
 }
@@ -91,6 +94,17 @@ impl ProjectionPerformanceMetrics {
             .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
         self.advance_total = self.advance_total.saturating_add(elapsed);
         self.advance_max = self.advance_max.max(elapsed);
+    }
+
+    fn record_frame_request(&mut self, already_dirty: bool) {
+        self.frame_gate_requests = self.frame_gate_requests.saturating_add(1);
+        if already_dirty {
+            self.frame_gate_coalesced = self.frame_gate_coalesced.saturating_add(1);
+        }
+    }
+
+    fn record_frame_emit(&mut self) {
+        self.frame_gate_emitted = self.frame_gate_emitted.saturating_add(1);
     }
 
     fn record_sync_flush(&mut self, bytes: usize, reason: SynchronizedOutputFlushReason) {
@@ -148,6 +162,9 @@ impl ProjectionPerformanceMetrics {
                 sync_timeout_flushes = self.sync_timeout_flushes,
                 sync_capacity_flushes = self.sync_capacity_flushes,
                 snapshot_publications = self.snapshot_publications,
+                frame_gate_requests = self.frame_gate_requests,
+                frame_gate_emitted = self.frame_gate_emitted,
+                frame_gate_coalesced = self.frame_gate_coalesced,
                 live_lines,
                 retained_lines,
                 "projection performance sample"
@@ -171,6 +188,9 @@ impl ProjectionPerformanceMetrics {
                 sync_timeout_flushes = self.sync_timeout_flushes,
                 sync_capacity_flushes = self.sync_capacity_flushes,
                 snapshot_publications = self.snapshot_publications,
+                frame_gate_requests = self.frame_gate_requests,
+                frame_gate_emitted = self.frame_gate_emitted,
+                frame_gate_coalesced = self.frame_gate_coalesced,
                 live_lines,
                 retained_lines,
                 "projection performance sample"
@@ -694,13 +714,8 @@ fn spawn_writer_worker(
         .expect("spawn PTY writer thread");
 }
 
-fn snapshot_publish_interval(live_lines: usize) -> Duration {
-    match live_lines {
-        0..=200 => SNAPSHOT_PUBLISH_NORMAL,
-        201..=500 => SNAPSHOT_PUBLISH_MEDIUM,
-        501..=5_000 => SNAPSHOT_PUBLISH_LARGE,
-        _ => SNAPSHOT_PUBLISH_HUGE,
-    }
+fn snapshot_publish_interval() -> Duration {
+    SNAPSHOT_FRAME_PERIOD
 }
 
 fn next_projection_wake_after<const N: usize>(
@@ -801,7 +816,7 @@ fn spawn_projection_worker(
                     let snapshot_deadline = (snapshot_dirty
                         && !synchronized_output.is_active())
                         .then(|| {
-                            snapshot_publish_interval(engine.live_output_lines())
+                            snapshot_publish_interval()
                                 .saturating_sub(last_snapshot_publish.elapsed())
                         });
                     let wait = next_projection_wake_after([
@@ -860,6 +875,7 @@ fn spawn_projection_worker(
                                     &writer_tx,
                                 )
                                 .is_some();
+                                performance_metrics.record_frame_request(snapshot_dirty);
                                 snapshot_dirty = true;
                             }
                             performance_metrics.report_if_due(&engine);
@@ -1085,7 +1101,6 @@ fn spawn_projection_worker(
                             &mut performance_metrics,
                             &writer_tx,
                         );
-                        snapshot_dirty = true;
                         publish_engine_snapshot(
                             &snapshot_tx,
                             &mut engine,
@@ -1103,8 +1118,9 @@ fn spawn_projection_worker(
                     if snapshot_dirty
                         && !synchronized_output.is_active()
                         && last_snapshot_publish.elapsed()
-                            >= snapshot_publish_interval(engine.live_output_lines())
+                            >= snapshot_publish_interval()
                     {
+                        performance_metrics.record_frame_emit();
                         publish_engine_snapshot(
                             &snapshot_tx,
                             &mut engine,
@@ -1260,21 +1276,15 @@ mod tests {
 
     #[test]
     fn snapshot_publication_preserves_interactive_latency_budget() {
-        assert_eq!(SNAPSHOT_PUBLISH_NORMAL, Duration::from_millis(16));
-        assert!(SNAPSHOT_PUBLISH_NORMAL <= Duration::from_millis(16));
-        assert_eq!(SNAPSHOT_PUBLISH_MEDIUM, Duration::from_millis(24));
-        assert_eq!(SNAPSHOT_PUBLISH_LARGE, Duration::from_millis(33));
-        assert_eq!(SNAPSHOT_PUBLISH_HUGE, Duration::from_millis(33));
+        assert_eq!(SNAPSHOT_FRAME_PERIOD, Duration::from_micros(16_667));
+        assert!(SNAPSHOT_FRAME_PERIOD <= Duration::from_millis(17));
         assert_eq!(SYNCHRONIZED_OUTPUT_WATCHDOG, Duration::from_millis(150));
         assert_eq!(SYNCHRONIZED_OUTPUT_MAX_BUFFER_BYTES, 2 * 1024 * 1024);
     }
 
     #[test]
-    fn snapshot_publish_interval_adapts_to_transcript_size() {
-        assert_eq!(snapshot_publish_interval(0), SNAPSHOT_PUBLISH_NORMAL);
-        assert_eq!(snapshot_publish_interval(500), SNAPSHOT_PUBLISH_MEDIUM);
-        assert_eq!(snapshot_publish_interval(5_000), SNAPSHOT_PUBLISH_LARGE);
-        assert_eq!(snapshot_publish_interval(5_001), SNAPSHOT_PUBLISH_HUGE);
+    fn snapshot_publish_interval_is_stable_across_transcript_sizes() {
+        assert_eq!(snapshot_publish_interval(), SNAPSHOT_FRAME_PERIOD);
     }
 
     #[test]

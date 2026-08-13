@@ -96,8 +96,9 @@ checks = {
             )
         )
         and "const TIMELINE_OUTPUT_CHUNK_LINES: usize = 24;" in PANE
-        and "state.transcript.is_none()" in direct_predicate
+        and "timeline_selection" not in direct_predicate
         and "state.rich_output_block != Some(record.id)" in direct_predicate
+        and 'to = "direct-selection-overlay"' in PANE
     ),
     "historical iteration 58-67 contracts remain wired": all(
         f"python3 scripts/validate-iteration-{n}.py" in CHECK for n in range(58, 68)

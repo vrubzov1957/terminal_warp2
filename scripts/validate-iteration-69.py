@@ -76,21 +76,18 @@ checks = {
             and "const SNAPSHOT_PUBLISH_HUGE: Duration = Duration::from_millis(250);" in SESSION
         )
         or (
-            "const SNAPSHOT_PUBLISH_NORMAL: Duration = Duration::from_millis(16);" in SESSION
-            and "const SNAPSHOT_PUBLISH_MEDIUM: Duration = Duration::from_millis(24);" in SESSION
-            and "const SNAPSHOT_PUBLISH_LARGE: Duration = Duration::from_millis(33);" in SESSION
-            and "const SNAPSHOT_PUBLISH_HUGE: Duration = Duration::from_millis(33);" in SESSION
+            "SNAPSHOT_FRAME_PERIOD: Duration = Duration::from_micros(16_667)" in SESSION
+            and "fn snapshot_publish_interval() -> Duration" in SESSION
             and "SYNCHRONIZED_OUTPUT_WATCHDOG" in SESSION
-            and (
-                "synchronized_output_active" in SESSION
-                or "SynchronizedOutputFramer" in SESSION
-            )
+            and "SynchronizedOutputFramer" in SESSION
+            and "frame_gate_coalesced" in SESSION
         )
     ),
     "virtualization and display-first direct renderer invariants survive cache/scene evolution": (
         "const TIMELINE_OUTPUT_CHUNK_LINES: usize = 24;" in PANE
-        and "state.transcript.is_none()" in direct_predicate
+        and "timeline_selection" not in direct_predicate
         and "state.rich_output_block != Some(record.id)" in direct_predicate
+        and 'to = "direct-selection-overlay"' in PANE
         and (
             "const TIMELINE_VIEWPORT_CACHE_LIMIT: usize = 256;" in PANE
             or (

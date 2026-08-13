@@ -1,3 +1,13 @@
+## 0.3.116 — 2026-08-13
+
+- Replaced transcript-size publication tiers with one 16.667 ms ordinary-output frame gate while preserving pre-projection DEC 2026 synchronization and immediate lifecycle safety boundaries.
+- Made running terminal output row-stable: changed rows use independent content revisions, obsolete live-row cache revisions are retired, and completed output transitions back to immutable content-addressed chunks.
+- Kept terminal text selection on the direct fixed-cell renderer and paints selection as a cell overlay, removing the geometry shift and rich-renderer fallback that dominated selection CPU.
+- Added centralized one-cell symbol text-presentation retry for platform emoji fallback without changing terminal-owned cell widths, plus an exact glyph diagnostic fixture.
+- Reworked terminal font discovery/picker to preload privately and publish atomically in a fixed overlay; symbol/icon families are filtered and discoverable Hack is pinned first without persisting runtime fallback.
+- Added validated manual line-height entry with a 1.20 product default, 0.90–2.50 bounds, two-decimal normalization, Escape restore, and clean 0.05 step snapping.
+- Suppressed mascot animation while the active pane is producing output and expanded renderer/session telemetry and matched Nexus-vs-Warp profiling fixtures.
+
 ## 0.3.115 — 2026-08-13
 
 - Added terminal-domain `TerminalWidthPolicy` selected only from trusted shell-integration metadata; Zsh no longer widens a one-cell base solely because VS16 arrived, while standard Bash/unknown behavior and inherently-wide emoji remain intact.

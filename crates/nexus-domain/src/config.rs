@@ -91,6 +91,49 @@ pub enum RunningCommandPresentation {
     WarpLike,
 }
 
+pub const TERMINAL_LINE_HEIGHT_DEFAULT: f32 = 1.20;
+pub const TERMINAL_LINE_HEIGHT_MIN: f32 = 0.90;
+pub const TERMINAL_LINE_HEIGHT_MAX: f32 = 2.50;
+pub const TERMINAL_LINE_HEIGHT_STEP: f32 = 0.05;
+
+#[must_use]
+pub fn normalize_terminal_line_height(value: f32) -> Option<f32> {
+    if !value.is_finite() {
+        return None;
+    }
+    let clamped = value.clamp(TERMINAL_LINE_HEIGHT_MIN, TERMINAL_LINE_HEIGHT_MAX);
+    Some((clamped * 100.0).round() / 100.0)
+}
+
+#[must_use]
+pub fn parse_terminal_line_height(input: &str) -> Option<f32> {
+    let normalized_decimal = input.trim().replace(',', ".");
+    normalized_decimal
+        .parse::<f32>()
+        .ok()
+        .and_then(normalize_terminal_line_height)
+}
+
+#[must_use]
+pub fn step_terminal_line_height(value: f32, direction: i8) -> f32 {
+    let current = normalize_terminal_line_height(value).unwrap_or(TERMINAL_LINE_HEIGHT_DEFAULT);
+    if direction == 0 {
+        return current;
+    }
+    let units = current / TERMINAL_LINE_HEIGHT_STEP;
+    let nearest = units.round();
+    let on_grid = (units - nearest).abs() <= 0.001;
+    let base = if on_grid {
+        nearest
+    } else if direction > 0 {
+        units.floor()
+    } else {
+        units.ceil()
+    };
+    let stepped = (base + f32::from(direction.signum())) * TERMINAL_LINE_HEIGHT_STEP;
+    normalize_terminal_line_height(stepped).unwrap_or(TERMINAL_LINE_HEIGHT_DEFAULT)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TerminalConfig {
@@ -121,7 +164,7 @@ impl Default for TerminalConfig {
             font_family: "Hack".to_owned(),
             font_family_customized: false,
             font_size: 10.0,
-            line_height: 1.18,
+            line_height: TERMINAL_LINE_HEIGHT_DEFAULT,
             scrollback_lines: 100_000,
             scrollback_max_estimated_mib: 96,
             cursor_blink: true,
@@ -1064,7 +1107,10 @@ impl AppConfig {
             "Hack".clone_into(&mut self.terminal.font_family);
         }
         self.terminal.font_size = self.terminal.font_size.clamp(8.0, 72.0);
-        self.terminal.line_height = self.terminal.line_height.clamp(0.9, 2.5);
+        self.terminal.line_height = normalize_terminal_line_height(self.terminal.line_height)
+            .ok_or_else(|| {
+                ConfigError::Validation("terminal.line_height must be a finite number".to_owned())
+            })?;
         self.terminal.scrollback_lines = self.terminal.scrollback_lines.clamp(1_000, 2_000_000);
         self.terminal.scrollback_max_estimated_mib =
             self.terminal.scrollback_max_estimated_mib.clamp(8, 1_024);
@@ -1380,6 +1426,18 @@ font_size = 12.0
         config.appearance.zoom = 1.25;
         assert!((config.effective_terminal_font_size() - 12.5).abs() < f32::EPSILON);
         assert!((config.effective_ui_font_size() - 13.75).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn iteration_116_line_height_step_snaps_to_grid() {
+        assert!((step_terminal_line_height(1.17, 1) - 1.20).abs() < 0.001);
+        assert!((step_terminal_line_height(1.17, -1) - 1.15).abs() < 0.001);
+        assert!((step_terminal_line_height(1.20, 1) - 1.25).abs() < 0.001);
+        assert_eq!(normalize_terminal_line_height(f32::NAN), None);
+        assert_eq!(normalize_terminal_line_height(9.0), Some(2.50));
+        assert_eq!(parse_terminal_line_height("1,33"), Some(1.33));
+        assert_eq!(parse_terminal_line_height(" NaN "), None);
+        assert_eq!(parse_terminal_line_height("not-a-number"), None);
     }
 
     #[test]

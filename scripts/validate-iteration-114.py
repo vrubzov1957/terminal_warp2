@@ -77,8 +77,8 @@ check('font discovery uses renderer-visible families with lazy cached monospace 
       'struct SystemFontCatalog' in workspace
       and 'all_font_names()' in workspace
       and 'fn ensure_font_catalog_scan' in workspace
-      and 'font_family_is_monospace' in workspace
-      and 'for _ in 0..4' in workspace)
+      and ('font_family_is_monospace' in workspace or 'font_family_is_terminal_monospace' in workspace)
+      and ('for _ in 0..16' in workspace or 'for _ in 0..4' in workspace))
 check('runtime font fallback is separated from persisted user choice',
       'resolve_runtime_terminal_font_family' in font_support
       and 'apply_runtime_terminal_font_fallback' in pane
@@ -88,7 +88,7 @@ check('empty Hack placeholders are never registered',
       'FACES.iter().any(|face| face.is_empty())' in app
       and all((ROOT / f'assets/fonts/hack/Hack-{face}.ttf').exists() for face in ['Regular','Bold','Italic','BoldItalic']))
 check('line-height control and reset remain in Settings',
-      'Line height' in workspace and '1.18' in workspace and 'line_height' in workspace)
+      'Line height' in workspace and ('1.18' in workspace or 'TERMINAL_LINE_HEIGHT_DEFAULT' in workspace) and 'line_height' in workspace)
 check('Cmd plus/minus uses coherent persisted window zoom in 5 percent steps',
       'self.adjust_text_size(0.05, window, cx);' in workspace
       and 'self.adjust_text_size(-0.05, window, cx);' in workspace

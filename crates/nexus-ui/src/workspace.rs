@@ -1,12 +1,12 @@
 use crate::{
     PaneView, RestoredSessionContext, actions::*, font_family_available, native_window,
     normalized_font_family_names, resolve_runtime_terminal_font_family, services::AppServices,
-    theme::Palette,
+    terminal_font_family_name_is_usable, theme::Palette,
 };
 use gpui::{
     AnyElement, ClipboardItem, Context, DragMoveEvent, Entity, ExternalPaths, IntoElement,
-    MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle, SharedString,
-    Task, TextRun, Timer, Window, WindowControlArea, div, font, prelude::*, px,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle,
+    SharedString, Task, TextRun, Timer, Window, WindowControlArea, div, font, prelude::*, px,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::spinner::Spinner;
@@ -17,7 +17,8 @@ use nexus_ai::{
 };
 use nexus_domain::{
     AiProviderProfile, AiProviderProfileKind, AppConfig, PaneKind, RunningCommandPresentation,
-    SessionStatus, TabId, TabLineageId, UpdatePolicy,
+    SessionStatus, TERMINAL_LINE_HEIGHT_DEFAULT, TabId, TabLineageId, UpdatePolicy,
+    parse_terminal_line_height, step_terminal_line_height,
 };
 use nexus_history::HistoryClearScope;
 use nexus_intelligence::{TargetLocation, open_local_target};
@@ -740,6 +741,7 @@ enum ProjectWorkspaceOpenOutcome {
 struct SystemFontCatalog {
     installed_families: Vec<String>,
     monospace_families: Vec<String>,
+    staged_monospace_families: Vec<String>,
     pending_families: VecDeque<String>,
     scan_started: bool,
     loading: bool,
@@ -751,6 +753,7 @@ impl SystemFontCatalog {
             pending_families: installed_families.iter().cloned().collect(),
             installed_families,
             monospace_families: Vec::new(),
+            staged_monospace_families: Vec::new(),
             scan_started: false,
             loading: false,
         }
@@ -767,19 +770,28 @@ impl SystemFontCatalog {
 
     fn record_monospace(&mut self, family: String) -> bool {
         if self
-            .monospace_families
+            .staged_monospace_families
             .iter()
             .any(|known| known.eq_ignore_ascii_case(&family))
         {
             return false;
         }
-        self.monospace_families.push(family);
+        self.staged_monospace_families.push(family);
         true
     }
 
-    fn sort(&mut self) {
-        self.monospace_families
-            .sort_by_key(|family| family.to_lowercase());
+    fn finish_scan(&mut self) {
+        self.staged_monospace_families.sort_by(|left, right| {
+            let left_hack = left.eq_ignore_ascii_case("Hack");
+            let right_hack = right.eq_ignore_ascii_case("Hack");
+            right_hack
+                .cmp(&left_hack)
+                .then_with(|| left.to_lowercase().cmp(&right.to_lowercase()))
+        });
+        self.staged_monospace_families
+            .dedup_by(|left, right| left.eq_ignore_ascii_case(right));
+        self.monospace_families = std::mem::take(&mut self.staged_monospace_families);
+        self.loading = false;
     }
 }
 
@@ -804,7 +816,9 @@ pub struct WorkspaceView {
     menu_open: bool,
     settings_search: Entity<InputState>,
     terminal_font_search: Entity<InputState>,
+    terminal_line_height_input: Entity<InputState>,
     terminal_font_picker_open: bool,
+    terminal_font_picker_index: usize,
     system_font_catalog: SystemFontCatalog,
     settings_section: SettingsSection,
     settings_notice: Option<String>,
@@ -1070,11 +1084,33 @@ impl WorkspaceView {
                 .placeholder("Search installed monospace fonts")
                 .clean_on_escape()
         });
-        cx.subscribe_in(&terminal_font_search, window, |_, _, event, _, cx| {
+        cx.subscribe_in(&terminal_font_search, window, |this, _, event, _, cx| {
             if matches!(event, InputEvent::Change) {
+                this.terminal_font_picker_index = 0;
                 cx.notify();
             }
         })
+        .detach();
+        let terminal_line_height_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("1.20"));
+        set_input_value(
+            &terminal_line_height_input,
+            format!("{:.2}", config.terminal.line_height),
+            window,
+            cx,
+        );
+        cx.subscribe_in(
+            &terminal_line_height_input,
+            window,
+            |this, _, event, window, cx| match event {
+                InputEvent::PressEnter { secondary: false } | InputEvent::Blur => {
+                    this.commit_terminal_line_height_input(window, cx);
+                }
+                InputEvent::Change
+                | InputEvent::Focus
+                | InputEvent::PressEnter { secondary: true } => {}
+            },
+        )
         .detach();
         let project_workspace_filter = cx.new(|cx| {
             InputState::new(window, cx)
@@ -1159,7 +1195,9 @@ impl WorkspaceView {
             menu_open: false,
             settings_search,
             terminal_font_search,
+            terminal_line_height_input,
             terminal_font_picker_open: false,
+            terminal_font_picker_index: 0,
             system_font_catalog,
             settings_section: SettingsSection::General,
             settings_notice: None,
@@ -1265,6 +1303,7 @@ impl WorkspaceView {
             view._tasks.push(host_task);
         }
         view.sync_tab_activity(cx);
+        view.ensure_font_catalog_scan(window, cx);
         view.ensure_mascot_clock(window, cx);
         view.ensure_topology_clock(window, cx);
 
@@ -1290,6 +1329,32 @@ impl WorkspaceView {
         view
     }
 
+    fn commit_terminal_line_height_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.terminal_line_height_input.read(cx).value();
+        let normalized = parse_terminal_line_height(&raw);
+        if let Some(value) = normalized {
+            self.config.terminal.line_height = value;
+            set_input_value(
+                &self.terminal_line_height_input,
+                format!("{value:.2}"),
+                window,
+                cx,
+            );
+            self.settings_notice = None;
+            self.save_config(window, cx);
+        } else {
+            set_input_value(
+                &self.terminal_line_height_input,
+                format!("{:.2}", self.config.terminal.line_height),
+                window,
+                cx,
+            );
+            self.settings_notice =
+                Some("Line height must be a finite number from 0.90 to 2.50.".to_owned());
+            cx.notify();
+        }
+    }
+
     fn ensure_font_catalog_scan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.system_font_catalog.begin_scan() {
             return;
@@ -1304,27 +1369,24 @@ impl WorkspaceView {
                 let keep_running = this
                     .update_in(cx, |this, window, cx| {
                         let started = Instant::now();
-                        let mut added = false;
-                        for _ in 0..4 {
+                        for _ in 0..16 {
                             let Some(family) =
                                 this.system_font_catalog.pending_families.pop_front()
                             else {
-                                this.system_font_catalog.loading = false;
+                                this.system_font_catalog.finish_scan();
+                                cx.notify();
                                 break;
                             };
-                            if font_family_is_monospace(window, &family) {
-                                added |= this.system_font_catalog.record_monospace(family);
+                            if font_family_is_terminal_monospace(window, &family) {
+                                this.system_font_catalog.record_monospace(family);
                             }
-                        }
-                        if added || !this.system_font_catalog.loading {
-                            this.system_font_catalog.sort();
-                            cx.notify();
                         }
                         tracing::trace!(
                             elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0,
                             remaining = this.system_font_catalog.pending_families.len(),
-                            monospace_families = this.system_font_catalog.monospace_families.len(),
-                            "incremental system monospace font catalog batch completed"
+                            staged_monospace_families =
+                                this.system_font_catalog.staged_monospace_families.len(),
+                            "system terminal font catalog batch classified privately"
                         );
                         this.system_font_catalog.loading
                     })
@@ -1350,101 +1412,179 @@ impl WorkspaceView {
             .monospace_families
             .iter()
             .filter(|family| query.is_empty() || family.to_lowercase().contains(&query))
-            .take(24)
+            .take(160)
             .cloned()
             .collect::<Vec<_>>();
         let loading = self.system_font_catalog.loading;
+        if self.terminal_font_picker_index >= families.len() {
+            self.terminal_font_picker_index = families.len().saturating_sub(1);
+        }
+        let keyboard_families = families.clone();
+        let keyboard_index = self.terminal_font_picker_index;
         let current_available =
             font_family_available(&self.system_font_catalog.installed_families, &current);
         let runtime_family = resolve_runtime_terminal_font_family(
             &current,
             &self.system_font_catalog.installed_families,
         );
-        div()
-            .mt_2()
-            .ml_auto()
+
+        let panel = div()
+            .id("terminal-font-picker-panel")
+            .absolute()
+            .top(px(136.0))
+            .right(px(54.0))
             .w(px(360.0))
+            .h(px(352.0))
+            .occlude()
             .rounded_lg()
             .border_1()
             .border_color(Palette::border())
             .bg(Palette::surface_raised())
             .p_2()
+            .shadow_lg()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(Input::new(&self.terminal_font_search))
             .child(
                 div()
                     .mt_2()
-                    .max_h(px(264.0))
+                    .h(px(276.0))
                     .overflow_y_scrollbar()
-                    .children(families.into_iter().map(|family| {
-                        let chosen = family.eq_ignore_ascii_case(&current);
-                        let selected_family = family.clone();
-                        div()
-                            .id(SharedString::from(format!("terminal-font-{family}")))
-                            .cursor_pointer()
-                            .rounded_md()
-                            .px_3()
-                            .py_2()
-                            .text_size(px(10.5))
-                            .font_family(family.clone())
-                            .text_color(if chosen {
-                                Palette::accent()
-                            } else {
-                                Palette::foreground()
-                            })
-                            .bg(if chosen {
-                                Palette::accent_soft()
-                            } else {
-                                Palette::surface()
-                            })
-                            .hover(|this| this.bg(Palette::surface_muted()))
-                            .child(family)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.config.terminal.font_family.clone_from(&selected_family);
-                                this.config.terminal.font_family_customized = true;
-                                this.config.appearance.typography_customized = true;
-                                this.terminal_font_picker_open = false;
-                                this.save_config(window, cx);
-                            }))
-                    })),
+                    .when(loading, |this| {
+                        this.child(
+                            div()
+                                .h_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(10.0))
+                                .text_color(Palette::faint())
+                                .child("Loading fonts…"),
+                        )
+                    })
+                    .when(!loading, |this| {
+                        this.children(families.into_iter().enumerate().map(|(index, family)| {
+                            let chosen = family.eq_ignore_ascii_case(&current);
+                            let keyboard_selected = index == keyboard_index;
+                            let selected_family = family.clone();
+                            div()
+                                .id(SharedString::from(format!("terminal-font-{family}")))
+                                .cursor_pointer()
+                                .rounded_md()
+                                .px_3()
+                                .py_2()
+                                .text_size(px(10.5))
+                                .text_color(if chosen {
+                                    Palette::accent()
+                                } else {
+                                    Palette::foreground()
+                                })
+                                .bg(if chosen || keyboard_selected {
+                                    Palette::accent_soft()
+                                } else {
+                                    Palette::surface()
+                                })
+                                .hover(|this| this.bg(Palette::surface_muted()))
+                                .child(family)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.config
+                                        .terminal
+                                        .font_family
+                                        .clone_from(&selected_family);
+                                    this.config.terminal.font_family_customized = true;
+                                    this.config.appearance.typography_customized = true;
+                                    this.terminal_font_picker_open = false;
+                                    this.save_config(window, cx);
+                                }))
+                        }))
+                    }),
             )
             .when(!current_available, |this| {
                 this.child(
                     div()
-                        .mt_2()
+                        .mt_1()
                         .px_2()
-                        .text_size(px(9.5))
+                        .text_size(px(9.0))
                         .text_color(Palette::warning())
-                        .child(format!(
-                            "{current} is configured but unavailable; this run uses {runtime_family}."
-                        )),
-                )
-            })
-            .when(loading, |this| {
-                this.child(
-                    div()
-                        .mt_2()
-                        .px_2()
-                        .text_size(px(9.5))
-                        .text_color(Palette::faint())
-                        .child("Scanning installed font families…"),
+                        .child(format!("{current} unavailable · runtime {runtime_family}")),
                 )
             })
             .when(
                 !loading && self.system_font_catalog.monospace_families.is_empty(),
                 |this| {
+                    this.child(
+                        div()
+                            .mt_1()
+                            .px_2()
+                            .text_size(px(9.0))
+                            .text_color(Palette::faint())
+                            .child("No terminal-capable monospace families were discovered."),
+                    )
+                },
+            );
 
-                this.child(
-                    div()
-                        .mt_2()
-                        .px_2()
-                        .text_size(px(9.5))
-                        .text_color(Palette::faint())
-                        .child("No monospace families were discovered."),
-                )
-            })
+        div()
+            .id("terminal-font-picker-overlay")
+            .absolute()
+            .inset_0()
+            .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                let key = event.keystroke.key.to_ascii_lowercase();
+                match key.as_str() {
+                    "escape" => {
+                        this.terminal_font_picker_open = false;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    "up" => {
+                        this.terminal_font_picker_index =
+                            this.terminal_font_picker_index.saturating_sub(1);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    "down" => {
+                        if !keyboard_families.is_empty() {
+                            this.terminal_font_picker_index = (this.terminal_font_picker_index + 1)
+                                .min(keyboard_families.len().saturating_sub(1));
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    "enter" => {
+                        if let Some(family) = keyboard_families
+                            .get(this.terminal_font_picker_index)
+                            .cloned()
+                        {
+                            this.config.terminal.font_family = family;
+                            this.config.terminal.font_family_customized = true;
+                            this.config.appearance.typography_customized = true;
+                            this.terminal_font_picker_open = false;
+                            this.save_config(window, cx);
+                        }
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }))
+            .child(div().absolute().inset_0().on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.terminal_font_picker_open = false;
+                    cx.notify();
+                }),
+            ))
+            .child(panel)
     }
 
     fn ensure_mascot_clock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let terminal_busy = self
+            .tabs
+            .get(self.active_tab)
+            .is_some_and(|tab| tab.pane.read(cx).has_running_job());
+        if terminal_busy {
+            // Terminal animation owns the presentation budget while a command is producing
+            // output. Mascot state remains event-driven and resumes after the job completes.
+            self.mascot_clock_running = false;
+            return;
+        }
         if self.mascot_clock_running
             || !self.config.mascot.enabled
             || !self.config.mascot.animation
@@ -1469,7 +1609,12 @@ impl WorkspaceView {
                 Timer::after(frame_delay).await;
                 let keep_running = this.update_in(cx, |this, window, cx| {
                     let started = Instant::now();
-                    if !this.config.mascot.enabled
+                    let terminal_busy = this
+                        .tabs
+                        .get(this.active_tab)
+                        .is_some_and(|tab| tab.pane.read(cx).has_running_job());
+                    if terminal_busy
+                        || !this.config.mascot.enabled
                         || !this.config.mascot.animation
                         || this.config.appearance.reduced_motion
                         || !window.is_window_active()
@@ -7752,17 +7897,14 @@ impl WorkspaceView {
                     "terminal-font-family-picker",
                     cx.listener(|this, _, window, cx| {
                         this.terminal_font_picker_open = !this.terminal_font_picker_open;
+                        this.terminal_font_picker_index = 0;
                         if this.terminal_font_picker_open {
-                            this.ensure_font_catalog_scan(window, cx);
                             this.terminal_font_search
                                 .update(cx, |input, cx| input.focus(window, cx));
                         }
                         cx.notify();
                     }),
                 ))
-                .when(self.terminal_font_picker_open, |this| {
-                    this.child(self.render_terminal_font_picker(cx))
-                })
                 .child(setting_stepper_row(
                     "Terminal font size",
                     format!("{:.1} px", self.config.terminal.font_size),
@@ -7793,22 +7935,93 @@ impl WorkspaceView {
                         self.config.terminal.scrollback_max_estimated_mib
                     ),
                 ))
-                .child(setting_stepper_row(
-                    "Line height",
-                    format!("{:.2}×", self.config.terminal.line_height),
-                    "terminal-line-height-minus",
-                    "terminal-line-height-plus",
-                    cx.listener(|this, _, window, cx| {
-                        this.config.terminal.line_height =
-                            (this.config.terminal.line_height - 0.05).clamp(0.9, 2.5);
-                        this.save_config(window, cx);
-                    }),
-                    cx.listener(|this, _, window, cx| {
-                        this.config.terminal.line_height =
-                            (this.config.terminal.line_height + 0.05).clamp(0.9, 2.5);
-                        this.save_config(window, cx);
-                    }),
-                ))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .w_full()
+                        .min_w_0()
+                        .gap_4()
+                        .mt_5()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(11.5))
+                                .text_color(Palette::foreground())
+                                .child("Line height"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(settings_action_button(
+                                    "terminal-line-height-minus",
+                                    "−",
+                                    false,
+                                    cx.listener(|this, _, window, cx| {
+                                        let value = step_terminal_line_height(
+                                            this.config.terminal.line_height,
+                                            -1,
+                                        );
+                                        this.config.terminal.line_height = value;
+                                        set_input_value(
+                                            &this.terminal_line_height_input,
+                                            format!("{value:.2}"),
+                                            window,
+                                            cx,
+                                        );
+                                        this.save_config(window, cx);
+                                    }),
+                                ))
+                                .child(
+                                    div()
+                                        .w(px(82.0))
+                                        .capture_key_down(cx.listener(
+                                            |this, event: &KeyDownEvent, window, cx| {
+                                                if event.keystroke.key.eq_ignore_ascii_case("escape") {
+                                                    set_input_value(
+                                                        &this.terminal_line_height_input,
+                                                        format!("{:.2}", this.config.terminal.line_height),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                    this.settings_notice = None;
+                                                    cx.stop_propagation();
+                                                    cx.notify();
+                                                }
+                                            },
+                                        ))
+                                        .child(Input::new(&self.terminal_line_height_input)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(Palette::muted())
+                                        .child("×"),
+                                )
+                                .child(settings_action_button(
+                                    "terminal-line-height-plus",
+                                    "+",
+                                    false,
+                                    cx.listener(|this, _, window, cx| {
+                                        let value = step_terminal_line_height(
+                                            this.config.terminal.line_height,
+                                            1,
+                                        );
+                                        this.config.terminal.line_height = value;
+                                        set_input_value(
+                                            &this.terminal_line_height_input,
+                                            format!("{value:.2}"),
+                                            window,
+                                            cx,
+                                        );
+                                        this.save_config(window, cx);
+                                    }),
+                                )),
+                        ),
+                )
                 .child(
                     div()
                         .flex()
@@ -7819,7 +8032,13 @@ impl WorkspaceView {
                             "Reset line height",
                             false,
                             cx.listener(|this, _, window, cx| {
-                                this.config.terminal.line_height = 1.18;
+                                this.config.terminal.line_height = TERMINAL_LINE_HEIGHT_DEFAULT;
+                                set_input_value(
+                                    &this.terminal_line_height_input,
+                                    format!("{:.2}", TERMINAL_LINE_HEIGHT_DEFAULT),
+                                    window,
+                                    cx,
+                                );
                                 this.save_config(window, cx);
                             }),
                         )),
@@ -9498,6 +9717,10 @@ impl Render for WorkspaceView {
             .when(self.screen == WorkspaceScreen::Settings, |this| {
                 this.child(self.render_settings(cx))
             })
+            .when(
+                self.screen == WorkspaceScreen::Settings && self.terminal_font_picker_open,
+                |this| this.child(self.render_terminal_font_picker(cx)),
+            )
             .when(self.tab_menu.is_some(), |this| {
                 this.child(
                     div()
@@ -9884,14 +10107,27 @@ fn font_probe_width(window: &mut Window, family: &str, text: &'static str) -> f3
         .as_f32()
 }
 
-fn font_family_is_monospace(window: &mut Window, family: &str) -> bool {
-    // Probe the installed face through the same GPUI shaper used by terminal paint. A true
-    // monospace family must give narrow/wide Latin samples the same aggregate advance; using
-    // shaping rather than family-name heuristics also discovers Courier New, PT Mono, Andale
-    // Mono and user-installed fonts without a second hard-coded catalog.
+fn font_family_is_terminal_monospace(window: &mut Window, family: &str) -> bool {
+    // GPUI 0.2.2 exposes renderer-visible family names but not fixed-pitch metadata. Use a
+    // conservative two-stage terminal gate: reject known symbol/icon families first, then probe
+    // several representative terminal strings through the same shaper used by terminal paint.
+    // This is intentionally stricter than the old i/W-only test, which could accept a symbol
+    // family when both probes silently fell back to the same monospace font.
+    if !terminal_font_family_name_is_usable(family) {
+        return false;
+    }
     let narrow = font_probe_width(window, family, "iiiiiiii");
     let wide = font_probe_width(window, family, "WWWWWWWW");
-    narrow.is_finite() && wide.is_finite() && (narrow - wide).abs() <= 0.75
+    let terminal = font_probe_width(window, family, "Aa0_|/-+[]{}");
+    let repeated = font_probe_width(window, family, "00000000");
+    narrow.is_finite()
+        && wide.is_finite()
+        && terminal.is_finite()
+        && repeated.is_finite()
+        && narrow > 0.0
+        && terminal > 0.0
+        && (narrow - wide).abs() <= 0.75
+        && (narrow - repeated).abs() <= 0.75
 }
 
 fn next_font_family(current: &str, choices: &[&str]) -> String {

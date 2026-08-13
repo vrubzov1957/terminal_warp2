@@ -50,6 +50,37 @@ pub fn resolve_runtime_terminal_font_family(requested: &str, families: &[String]
     }
 }
 
+#[must_use]
+pub fn terminal_text_presentation_candidate(grapheme: &str, cell_width: u8) -> bool {
+    cell_width == 1
+        && !grapheme.contains('\u{fe0f}')
+        && !grapheme.contains('\u{200d}')
+        && !grapheme.contains('\u{fe0e}')
+        && grapheme.chars().count() == 1
+        && grapheme.chars().next().is_some_and(|character| {
+            !character.is_alphanumeric() && !character.is_whitespace() && !character.is_control()
+        })
+}
+
+#[must_use]
+pub fn terminal_font_family_name_is_usable(family: &str) -> bool {
+    let normalized = family.trim().to_lowercase();
+    !normalized.is_empty()
+        && ![
+            "symbol",
+            "symbols",
+            "icon",
+            "icons",
+            "emoji",
+            "dingbat",
+            "wingding",
+            "webding",
+            "nerd font symbols",
+        ]
+        .iter()
+        .any(|token| normalized.contains(token))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -70,6 +101,24 @@ mod tests {
             resolve_runtime_terminal_font_family("Hack", &families),
             "Menlo"
         );
+    }
+
+    #[test]
+    fn terminal_text_presentation_policy_respects_explicit_emoji_sequences() {
+        assert!(terminal_text_presentation_candidate("⏩", 1));
+        assert!(!terminal_text_presentation_candidate("⏩\u{fe0f}", 1));
+        assert!(!terminal_text_presentation_candidate("⏩\u{fe0e}", 1));
+        assert!(!terminal_text_presentation_candidate("👩‍💻", 2));
+        assert!(!terminal_text_presentation_candidate("A", 1));
+    }
+
+    #[test]
+    fn terminal_font_family_name_gate_rejects_symbol_only_families() {
+        assert!(terminal_font_family_name_is_usable("Hack"));
+        assert!(terminal_font_family_name_is_usable("PT Mono"));
+        assert!(!terminal_font_family_name_is_usable("Apple Symbols"));
+        assert!(!terminal_font_family_name_is_usable("Nerd Font Symbols"));
+        assert!(!terminal_font_family_name_is_usable("Color Emoji"));
     }
 
     #[test]

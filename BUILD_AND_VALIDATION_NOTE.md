@@ -1,3 +1,9 @@
+# Iteration 116 validation note
+
+Iteration 116 is based on the authoritative `archive_v15.zip` snapshot and implements the iteration-116 renderer research plan: stable ordinary frame pacing, row-local live-output cache revisions, direct fixed-cell selection overlay, centralized ambiguous-symbol presentation, atomic fixed-geometry font picker, validated line-height editing, and terminal-busy mascot suppression.
+
+The packaging host does not provide `cargo`, `rustc`, `rustfmt`, `clippy-driver`, `just`, or `zsh`, so native Rust/macOS build and performance gates cannot be represented as passed here. Dependency-free source contracts, syntax checks, clean-package verification and target-Mac commands are recorded in the iteration report. The authoritative archive's four Hack TTF files are still zero-byte placeholders and remain guarded from renderer registration.
+
 # Iteration 115 validation note
 
 Iteration 115 implements the terminal-layout/render-performance research plan: trusted-shell width policy, Zsh VS16 compatibility, terminal-origin glyph anchoring, raw-byte DEC 2026 framing before projection, terminal frame-request coalescing, change-driven mascot animation, one direct terminal viewport scene, and content-addressed bounded scroll caches. It also adds deterministic Rich and 100k-line performance fixtures.

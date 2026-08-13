@@ -157,7 +157,8 @@ checks = {
     ),
     "iteration-59 and iteration-69 performance intent remains intact across cache/scene evolution": (
         "const TIMELINE_OUTPUT_CHUNK_LINES: usize = 24;" in PANE
-        and "state.transcript.is_none()" in PANE
+        and "timeline_selection" in PANE
+        and 'to = "direct-selection-overlay"' in PANE
         and "state.rich_output_block != Some(record.id)" in PANE
         and "snapshot_unchanged_presentation_updates" in PANE
         and ".plain_output(" not in output_excerpt
