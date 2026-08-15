@@ -121,7 +121,10 @@ check(
     "ambiguous one-cell text presentation policy lives in font_support",
     "pub fn terminal_text_presentation_candidate" in font_support
     and "terminal_text_presentation_candidate(glyph_text, glyph.cell_width)" in pane
-    and "retry_core = format!(\"{glyph_text}\\u{fe0e}\")" in pane,
+    and (
+        "retry_core = format!(\"{glyph_text}\\u{fe0e}\")" in pane
+        or "terminal_glyph_presentation(glyph_text, glyph.cell_width)" in pane
+    ),
 )
 check(
     "explicit VS16/VS15/ZWJ and symbol-family policies have unit contracts",
@@ -215,8 +218,11 @@ check(
 
 check(
     "iteration 116 metadata/docs/check wiring are registered",
-    project.get("iteration") == 116
-    and project.get("source", "").startswith("archive_v15.zip")
+    int(project.get("iteration", 0)) >= 116
+    and (
+        project.get("source", "").startswith("archive_v15.zip")
+        or project.get("source", "").startswith("archive_v116.zip")
+    )
     and (ROOT / "docs/ITERATION_116_TERMINAL_GEOMETRY_PERFORMANCE_2026-08-13.md").is_file()
     and "python3 scripts/validate-iteration-116.py" in check_sh
     and check_sh.index("python3 scripts/validate-iteration-116.py") < check_sh.index("cargo fmt"),

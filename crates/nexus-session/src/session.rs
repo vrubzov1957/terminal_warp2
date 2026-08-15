@@ -1,6 +1,8 @@
-use crate::{ChannelReader, ChannelWriter, SessionCommand, ShellProfile};
+use crate::{
+    SessionCommand, ShellProfile, TerminalSurfaceHandle, TerminalWakeup, TerminalWakeupReason,
+};
 use nexus_domain::{
-    AppConfig, BlockId, CommandRejection, CommandSource, PaneId, PreparedCommand,
+    AppConfig, BlockId, BlockStatus, CommandRejection, CommandSource, PaneId, PreparedCommand,
     ProjectionSnapshot, SessionId, TerminalDimensions,
 };
 use nexus_terminal::{
@@ -11,201 +13,136 @@ use parking_lot::Mutex;
 use portable_pty::{ChildKiller, MasterPty, PtySize, native_pty_system};
 use std::{
     io::{self, Read, Write},
-    sync::{Arc, atomic::AtomicBool},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
 use tempfile::TempDir;
 use thiserror::Error;
 
-const PTY_CHUNK_SIZE: usize = 32 * 1024;
+const PTY_CHUNK_SIZE: usize = 64 * 1024;
+const TERMINAL_BURST_MAX_BYTES: usize = 256 * 1024;
+const TERMINAL_BURST_MAX_CHUNKS: usize = 32;
 const BYTE_QUEUE_CAPACITY: usize = 128;
 const WRITE_QUEUE_CAPACITY: usize = 256;
 const CORE_QUEUE_CAPACITY: usize = 64;
 const EVENT_QUEUE_CAPACITY: usize = 32;
-// Projection mutation is never throttled, but presentation publications share one stable
-// frame boundary. 16_667µs mirrors Warp's 60 Hz wakeup ceiling without tying animation cadence
-// to transcript length. Multiple PTY reads before the deadline collapse into the newest snapshot.
-const SNAPSHOT_FRAME_PERIOD: Duration = Duration::from_micros(16_667);
+/// One producer wakeup slot is intentional. A wakeup means “paint the newest model revision”,
+/// never “replay this historical frame”. This mirrors the architecture used by mature terminals.
+const TERMINAL_WAKEUP_QUEUE_CAPACITY: usize = 1;
+const TERMINAL_FRAME_PERIOD: Duration = Duration::from_micros(16_667);
 const SYNCHRONIZED_OUTPUT_WATCHDOG: Duration = Duration::from_millis(150);
 const SYNCHRONIZED_OUTPUT_MAX_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug)]
-struct ProjectionPerformanceMetrics {
+struct TerminalPerformanceMetrics {
     interval_started: Instant,
-    pty_read_chunks: u64,
-    pty_read_bytes: u64,
-    projection_advance_calls: u64,
-    projection_advance_bytes: u64,
-    advance_total: Duration,
-    advance_max: Duration,
-    snapshot_samples: u64,
-    snapshot_total: Duration,
-    snapshot_max: Duration,
+    pty_reads: u64,
+    pty_bytes: u64,
+    terminal_batches: u64,
+    terminal_coalesced_reads: u64,
+    terminal_parse_calls: u64,
+    terminal_parse_bytes: u64,
+    semantic_forward_calls: u64,
+    semantic_forward_bytes: u64,
     sync_frames_started: u64,
-    sync_frames_flushed: u64,
-    sync_buffered_bytes: u64,
+    sync_frames_released: u64,
     sync_timeout_flushes: u64,
     sync_capacity_flushes: u64,
-    snapshot_publications: u64,
-    frame_gate_requests: u64,
-    frame_gate_emitted: u64,
-    frame_gate_coalesced: u64,
+    wakeup_requests: u64,
+    wakeup_coalesced: u64,
 }
 
-impl Default for ProjectionPerformanceMetrics {
+impl Default for TerminalPerformanceMetrics {
     fn default() -> Self {
         Self {
             interval_started: Instant::now(),
-            pty_read_chunks: 0,
-            pty_read_bytes: 0,
-            projection_advance_calls: 0,
-            projection_advance_bytes: 0,
-            advance_total: Duration::ZERO,
-            advance_max: Duration::ZERO,
-            snapshot_samples: 0,
-            snapshot_total: Duration::ZERO,
-            snapshot_max: Duration::ZERO,
+            pty_reads: 0,
+            pty_bytes: 0,
+            terminal_batches: 0,
+            terminal_coalesced_reads: 0,
+            terminal_parse_calls: 0,
+            terminal_parse_bytes: 0,
+            semantic_forward_calls: 0,
+            semantic_forward_bytes: 0,
             sync_frames_started: 0,
-            sync_frames_flushed: 0,
-            sync_buffered_bytes: 0,
+            sync_frames_released: 0,
             sync_timeout_flushes: 0,
             sync_capacity_flushes: 0,
-            snapshot_publications: 0,
-            frame_gate_requests: 0,
-            frame_gate_emitted: 0,
-            frame_gate_coalesced: 0,
+            wakeup_requests: 0,
+            wakeup_coalesced: 0,
         }
     }
 }
 
-impl ProjectionPerformanceMetrics {
-    fn record_pty_read(&mut self, bytes: usize) {
-        self.pty_read_chunks = self.pty_read_chunks.saturating_add(1);
-        self.pty_read_bytes = self
-            .pty_read_bytes
+impl TerminalPerformanceMetrics {
+    fn record_read(&mut self, bytes: usize) {
+        self.pty_reads = self.pty_reads.saturating_add(1);
+        self.pty_bytes = self
+            .pty_bytes
             .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
     }
 
-    fn record_advance(&mut self, bytes: usize, elapsed: Duration) {
-        self.projection_advance_calls = self.projection_advance_calls.saturating_add(1);
-        self.projection_advance_bytes = self
-            .projection_advance_bytes
-            .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
-        self.advance_total = self.advance_total.saturating_add(elapsed);
-        self.advance_max = self.advance_max.max(elapsed);
+    fn record_batch(&mut self, reads: usize) {
+        self.terminal_batches = self.terminal_batches.saturating_add(1);
+        self.terminal_coalesced_reads = self
+            .terminal_coalesced_reads
+            .saturating_add(u64::try_from(reads.saturating_sub(1)).unwrap_or(u64::MAX));
     }
 
-    fn record_frame_request(&mut self, already_dirty: bool) {
-        self.frame_gate_requests = self.frame_gate_requests.saturating_add(1);
-        if already_dirty {
-            self.frame_gate_coalesced = self.frame_gate_coalesced.saturating_add(1);
+    fn record_frame(&mut self, bytes: usize, reason: Option<SynchronizedOutputFlushReason>) {
+        self.terminal_parse_calls = self.terminal_parse_calls.saturating_add(1);
+        self.terminal_parse_bytes = self
+            .terminal_parse_bytes
+            .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
+        self.semantic_forward_calls = self.semantic_forward_calls.saturating_add(1);
+        self.semantic_forward_bytes = self
+            .semantic_forward_bytes
+            .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
+        if let Some(reason) = reason {
+            self.sync_frames_released = self.sync_frames_released.saturating_add(1);
+            match reason {
+                SynchronizedOutputFlushReason::Timeout => {
+                    self.sync_timeout_flushes = self.sync_timeout_flushes.saturating_add(1);
+                }
+                SynchronizedOutputFlushReason::Capacity => {
+                    self.sync_capacity_flushes = self.sync_capacity_flushes.saturating_add(1);
+                }
+                SynchronizedOutputFlushReason::Closed | SynchronizedOutputFlushReason::Shutdown => {
+                }
+            }
         }
     }
 
-    fn record_frame_emit(&mut self) {
-        self.frame_gate_emitted = self.frame_gate_emitted.saturating_add(1);
-    }
-
-    fn record_sync_flush(&mut self, bytes: usize, reason: SynchronizedOutputFlushReason) {
-        self.sync_frames_flushed = self.sync_frames_flushed.saturating_add(1);
-        self.sync_buffered_bytes = self
-            .sync_buffered_bytes
-            .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
-        match reason {
-            SynchronizedOutputFlushReason::Timeout => {
-                self.sync_timeout_flushes = self.sync_timeout_flushes.saturating_add(1);
-            }
-            SynchronizedOutputFlushReason::Capacity => {
-                self.sync_capacity_flushes = self.sync_capacity_flushes.saturating_add(1);
-            }
-            SynchronizedOutputFlushReason::Closed | SynchronizedOutputFlushReason::Shutdown => {}
-        }
-    }
-
-    fn record_snapshot(&mut self, elapsed: Duration) {
-        self.snapshot_samples = self.snapshot_samples.saturating_add(1);
-        self.snapshot_publications = self.snapshot_publications.saturating_add(1);
-        self.snapshot_total = self.snapshot_total.saturating_add(elapsed);
-        self.snapshot_max = self.snapshot_max.max(elapsed);
-    }
-
-    fn report_if_due(&mut self, engine: &ProjectionEngine) {
+    fn report_if_due(&mut self, session_id: SessionId, revision: u64) {
         let interval = self.interval_started.elapsed();
         if interval < Duration::from_secs(5) {
             return;
         }
-        let advance_average_ms =
-            duration_average_ms(self.advance_total, self.projection_advance_calls);
-        let snapshot_average_ms = duration_average_ms(self.snapshot_total, self.snapshot_samples);
-        let advance_max_ms = self.advance_max.as_secs_f64() * 1_000.0;
-        let snapshot_max_ms = self.snapshot_max.as_secs_f64() * 1_000.0;
-        let live_lines = engine.live_output_lines();
-        let retained_lines = engine.retained_output_lines();
-        let slow = advance_max_ms >= 8.0 || snapshot_max_ms >= 8.0;
-        if slow || live_lines >= 1_000 {
-            tracing::info!(
-                session_id = %engine.session_id(),
-                interval_ms = interval.as_millis(),
-                pty_read_chunks = self.pty_read_chunks,
-                pty_read_bytes = self.pty_read_bytes,
-                projection_advance_calls = self.projection_advance_calls,
-                projection_advance_bytes = self.projection_advance_bytes,
-                advance_average_ms,
-                advance_max_ms,
-                snapshot_samples = self.snapshot_samples,
-                snapshot_average_ms,
-                snapshot_max_ms,
-                sync_frames_started = self.sync_frames_started,
-                sync_frames_flushed = self.sync_frames_flushed,
-                sync_buffered_bytes = self.sync_buffered_bytes,
-                sync_timeout_flushes = self.sync_timeout_flushes,
-                sync_capacity_flushes = self.sync_capacity_flushes,
-                snapshot_publications = self.snapshot_publications,
-                frame_gate_requests = self.frame_gate_requests,
-                frame_gate_emitted = self.frame_gate_emitted,
-                frame_gate_coalesced = self.frame_gate_coalesced,
-                live_lines,
-                retained_lines,
-                "projection performance sample"
-            );
-        } else {
-            tracing::debug!(
-                session_id = %engine.session_id(),
-                interval_ms = interval.as_millis(),
-                pty_read_chunks = self.pty_read_chunks,
-                pty_read_bytes = self.pty_read_bytes,
-                projection_advance_calls = self.projection_advance_calls,
-                projection_advance_bytes = self.projection_advance_bytes,
-                advance_average_ms,
-                advance_max_ms,
-                snapshot_samples = self.snapshot_samples,
-                snapshot_average_ms,
-                snapshot_max_ms,
-                sync_frames_started = self.sync_frames_started,
-                sync_frames_flushed = self.sync_frames_flushed,
-                sync_buffered_bytes = self.sync_buffered_bytes,
-                sync_timeout_flushes = self.sync_timeout_flushes,
-                sync_capacity_flushes = self.sync_capacity_flushes,
-                snapshot_publications = self.snapshot_publications,
-                frame_gate_requests = self.frame_gate_requests,
-                frame_gate_emitted = self.frame_gate_emitted,
-                frame_gate_coalesced = self.frame_gate_coalesced,
-                live_lines,
-                retained_lines,
-                "projection performance sample"
-            );
-        }
+        tracing::debug!(
+            %session_id,
+            interval_ms = interval.as_millis(),
+            terminal_revision = revision,
+            pty_reads = self.pty_reads,
+            pty_bytes = self.pty_bytes,
+            terminal_batches = self.terminal_batches,
+            terminal_coalesced_reads = self.terminal_coalesced_reads,
+            terminal_parse_calls = self.terminal_parse_calls,
+            terminal_parse_bytes = self.terminal_parse_bytes,
+            semantic_forward_calls = self.semantic_forward_calls,
+            semantic_forward_bytes = self.semantic_forward_bytes,
+            sync_frames_started = self.sync_frames_started,
+            sync_frames_released = self.sync_frames_released,
+            sync_timeout_flushes = self.sync_timeout_flushes,
+            sync_capacity_flushes = self.sync_capacity_flushes,
+            wakeup_requests = self.wakeup_requests,
+            wakeup_coalesced = self.wakeup_coalesced,
+            active_live_transcript_materializations = 0u64,
+            running_output_projection_deltas = 0u64,
+            hidden_terminal_mirror_bytes = 0u64,
+            "authoritative terminal performance sample"
+        );
         *self = Self::default();
-    }
-}
-
-fn duration_average_ms(total: Duration, samples: u64) -> f64 {
-    if samples == 0 {
-        0.0
-    } else {
-        let bounded_samples = u32::try_from(samples).unwrap_or(u32::MAX);
-        total.as_secs_f64() * 1_000.0 / f64::from(bounded_samples)
     }
 }
 
@@ -236,9 +173,11 @@ pub struct SessionIo {
     pub session_id: SessionId,
     pub pane_id: PaneId,
     pub bootstrap_elapsed: Duration,
-    pub reader: Box<dyn Read + Send>,
-    pub terminal_render_active: Arc<AtomicBool>,
-    pub writer: Box<dyn Write + Send>,
+    /// The one authoritative terminal emulator for presentation.
+    pub terminal: TerminalSurfaceHandle,
+    /// Latest-wins, bounded presentation wakeups. The UI reads the newest terminal revision.
+    pub terminal_wakeups: flume::Receiver<TerminalWakeup>,
+    /// Ordered semantic/lifecycle snapshots. Ordinary running cells never travel through here.
     pub snapshots: flume::Receiver<ProjectionSnapshot>,
     pub events: flume::Receiver<SessionEvent>,
     pub handle: SessionHandle,
@@ -545,28 +484,54 @@ impl SessionManager {
             .map_err(SessionSpawnError::TakeWriter)?;
         let master: Arc<Mutex<Box<dyn MasterPty + Send>>> = Arc::new(Mutex::new(pair.master));
 
-        let terminal_render_active = Arc::new(AtomicBool::new(false));
-        let (terminal_tx, terminal_rx) = flume::bounded(BYTE_QUEUE_CAPACITY);
-        let (projection_tx, projection_rx) = flume::bounded(BYTE_QUEUE_CAPACITY);
+        let (raw_terminal_tx, raw_terminal_rx) = flume::bounded(BYTE_QUEUE_CAPACITY);
+        let (semantic_tx, semantic_rx) = flume::bounded(BYTE_QUEUE_CAPACITY);
         let (writer_tx, writer_rx) = flume::bounded::<Vec<u8>>(WRITE_QUEUE_CAPACITY);
         let (core_tx, core_rx) = flume::bounded(CORE_QUEUE_CAPACITY);
-        // Projection snapshots carry ordered output deltas while a command is running.
-        // They must not use latest-wins coalescing: dropping an intermediate delta would
-        // create a permanent hole in the virtual timeline. Publication cadence remains
-        // bounded by the projection worker, and transcript payloads are incremental/Arc-backed.
-        let (snapshot_tx, snapshot_rx) = flume::unbounded();
+        // Semantic/lifecycle snapshots are deliberately low-frequency and ordered. Running
+        // terminal cells live only in `terminal_surface` and never make this queue unbounded.
+        let (snapshot_tx, snapshot_rx) = flume::bounded(CORE_QUEUE_CAPACITY);
         let (event_tx, event_rx) = flume::bounded(EVENT_QUEUE_CAPACITY);
         let (resize_tx, resize_rx) = flume::bounded::<PtySize>(2);
         let resize_drain = resize_rx.clone();
+        let (frame_request_tx, frame_request_rx) =
+            flume::bounded::<TerminalWakeup>(TERMINAL_WAKEUP_QUEUE_CAPACITY);
+        let frame_request_drain = frame_request_rx.clone();
+        let (terminal_wakeup_tx, terminal_wakeup_rx) =
+            flume::bounded::<TerminalWakeup>(TERMINAL_WAKEUP_QUEUE_CAPACITY);
+        let terminal_wakeup_drain = terminal_wakeup_rx.clone();
+
+        let terminal_surface = TerminalSurfaceHandle::new_with_writer(
+            dimensions,
+            config.terminal.effective_scrollback_lines(),
+            writer_tx.clone(),
+        );
+        if !profile.startup_output.is_empty() {
+            terminal_surface.advance(&profile.startup_output);
+        }
 
         spawn_reader_worker(
             &session_id,
             &mut pty_reader,
-            terminal_tx,
-            projection_tx,
+            raw_terminal_tx,
             event_tx.clone(),
         );
         spawn_writer_worker(&session_id, &mut pty_writer, writer_rx, event_tx.clone());
+        spawn_terminal_model_worker(
+            session_id,
+            raw_terminal_rx,
+            semantic_tx,
+            terminal_surface.clone(),
+            frame_request_tx.clone(),
+            frame_request_drain.clone(),
+            event_tx.clone(),
+        );
+        spawn_terminal_frame_gate(
+            session_id,
+            frame_request_rx,
+            terminal_wakeup_tx,
+            terminal_wakeup_drain,
+        );
         spawn_projection_worker(
             session_id,
             pane_id,
@@ -577,13 +542,24 @@ impl SessionManager {
             config.blocks.max_live_lines,
             config.security.max_osc_payload_bytes,
             config.security.allow_file_links,
-            projection_rx,
+            semantic_rx,
             core_rx,
             snapshot_tx,
             writer_tx.clone(),
             event_tx.clone(),
+            terminal_surface.clone(),
+            frame_request_tx.clone(),
+            frame_request_drain.clone(),
         );
-        spawn_resize_worker(&session_id, master, resize_rx, event_tx.clone());
+        spawn_resize_worker(
+            &session_id,
+            master,
+            resize_rx,
+            event_tx.clone(),
+            terminal_surface.clone(),
+            frame_request_tx,
+            frame_request_drain,
+        );
         spawn_wait_worker(child, core_tx.clone(), event_tx);
 
         let control = Arc::new(SessionControl {
@@ -603,12 +579,8 @@ impl SessionManager {
             session_id,
             pane_id,
             bootstrap_elapsed,
-            reader: Box::new(ChannelReader::new_with_activity(
-                terminal_rx,
-                Arc::clone(&terminal_render_active),
-            )),
-            terminal_render_active,
-            writer: Box::new(ChannelWriter::new(writer_tx)),
+            terminal: terminal_surface,
+            terminal_wakeups: terminal_wakeup_rx,
             snapshots: snapshot_rx,
             events: event_rx,
             handle: SessionHandle { inner: control },
@@ -657,7 +629,6 @@ fn spawn_reader_worker(
     session_id: &SessionId,
     reader: &mut Box<dyn Read + Send>,
     terminal_tx: flume::Sender<Vec<u8>>,
-    projection_tx: flume::Sender<Vec<u8>>,
     event_tx: flume::Sender<SessionEvent>,
 ) {
     let session_id = *session_id;
@@ -673,10 +644,9 @@ fn spawn_reader_worker(
                         break;
                     }
                     Ok(amount) => {
-                        let chunk = buffer[..amount].to_vec();
-                        if projection_tx.send(chunk.clone()).is_err()
-                            || terminal_tx.send(chunk).is_err()
-                        {
+                        // One allocation, one downstream terminal model. The semantic observer is
+                        // fed only after DEC2026 has released the same presentation unit.
+                        if terminal_tx.send(buffer[..amount].to_vec()).is_err() {
                             break;
                         }
                     }
@@ -714,39 +684,354 @@ fn spawn_writer_worker(
         .expect("spawn PTY writer thread");
 }
 
-fn snapshot_publish_interval() -> Duration {
-    SNAPSHOT_FRAME_PERIOD
+#[derive(Debug)]
+struct TerminalReadBatch {
+    bytes: Vec<u8>,
+    reads: usize,
 }
 
-fn next_projection_wake_after<const N: usize>(
-    deadlines: [Option<Duration>; N],
-) -> Option<Duration> {
-    deadlines.into_iter().flatten().min()
+fn coalesce_terminal_reads(
+    first: Vec<u8>,
+    raw_rx: &flume::Receiver<Vec<u8>>,
+    metrics: &mut TerminalPerformanceMetrics,
+) -> TerminalReadBatch {
+    metrics.record_read(first.len());
+    let mut bytes = first;
+    let mut reads = 1usize;
+    while reads < TERMINAL_BURST_MAX_CHUNKS && bytes.len() < TERMINAL_BURST_MAX_BYTES {
+        let Ok(next) = raw_rx.try_recv() else {
+            break;
+        };
+        metrics.record_read(next.len());
+        bytes.extend_from_slice(&next);
+        reads = reads.saturating_add(1);
+    }
+    metrics.record_batch(reads);
+    TerminalReadBatch { bytes, reads }
 }
 
-fn apply_projection_frame(
-    frame: SynchronizedOutputFrame,
-    engine: &mut ProjectionEngine,
-    performance_metrics: &mut ProjectionPerformanceMetrics,
-    writer_tx: &flume::Sender<Vec<u8>>,
-) -> Option<SynchronizedOutputFlushReason> {
-    let (bytes, flush_reason) = match frame {
-        SynchronizedOutputFrame::Immediate(bytes) => (bytes, None),
-        SynchronizedOutputFrame::Synchronized { bytes, reason } => {
-            performance_metrics.record_sync_flush(bytes.len().saturating_sub(16), reason);
-            (bytes, Some(reason))
+fn terminal_wakeup_priority(reason: TerminalWakeupReason) -> u8 {
+    match reason {
+        TerminalWakeupReason::Output => 0,
+        TerminalWakeupReason::Resize => 1,
+        TerminalWakeupReason::SynchronizedOutput => 2,
+        TerminalWakeupReason::Lifecycle => 3,
+    }
+}
+
+fn merge_terminal_wakeup(left: TerminalWakeup, right: TerminalWakeup) -> TerminalWakeup {
+    let reason = if terminal_wakeup_priority(right.reason) >= terminal_wakeup_priority(left.reason)
+    {
+        right.reason
+    } else {
+        left.reason
+    };
+    TerminalWakeup {
+        revision: left.revision.max(right.revision),
+        reason,
+    }
+}
+
+fn send_latest_wakeup(
+    sender: &flume::Sender<TerminalWakeup>,
+    drain: &flume::Receiver<TerminalWakeup>,
+    wakeup: TerminalWakeup,
+) -> bool {
+    match sender.try_send(wakeup) {
+        Ok(()) | Err(flume::TrySendError::Disconnected(_)) => false,
+        Err(flume::TrySendError::Full(mut latest)) => {
+            if let Ok(pending) = drain.try_recv() {
+                latest = merge_terminal_wakeup(pending, latest);
+            }
+            let _ = sender.try_send(latest);
+            true
         }
+    }
+}
+
+fn request_terminal_wakeup(
+    sender: &flume::Sender<TerminalWakeup>,
+    drain: &flume::Receiver<TerminalWakeup>,
+    surface: &TerminalSurfaceHandle,
+    reason: TerminalWakeupReason,
+) -> bool {
+    send_latest_wakeup(
+        sender,
+        drain,
+        TerminalWakeup {
+            revision: surface.revision(),
+            reason,
+        },
+    )
+}
+
+fn apply_terminal_frame(
+    frame: SynchronizedOutputFrame,
+    terminal: &TerminalSurfaceHandle,
+    semantic_tx: &flume::Sender<Vec<u8>>,
+    frame_request_tx: &flume::Sender<TerminalWakeup>,
+    frame_request_drain: &flume::Receiver<TerminalWakeup>,
+    metrics: &mut TerminalPerformanceMetrics,
+) -> bool {
+    let (bytes, sync_reason) = match frame {
+        SynchronizedOutputFrame::Immediate(bytes) => (bytes, None),
+        SynchronizedOutputFrame::Synchronized { bytes, reason } => (bytes, Some(reason)),
     };
     if bytes.is_empty() {
-        return flush_reason;
+        return true;
     }
-    let advance_started = Instant::now();
-    engine.advance(&bytes);
-    performance_metrics.record_advance(bytes.len(), advance_started.elapsed());
-    for reply in engine.take_replies() {
-        let _ = writer_tx.try_send(reply);
+
+    terminal.advance(&bytes);
+    metrics.record_frame(bytes.len(), sync_reason);
+    // Semantic projection sees exactly the bytes that mutated the authoritative grid, in the same
+    // order, but it is not allowed to publish those live cells back to the renderer.
+    if semantic_tx.send(bytes).is_err() {
+        return false;
     }
-    flush_reason
+    let reason = if sync_reason.is_some() {
+        TerminalWakeupReason::SynchronizedOutput
+    } else {
+        TerminalWakeupReason::Output
+    };
+    metrics.wakeup_requests = metrics.wakeup_requests.saturating_add(1);
+    if request_terminal_wakeup(frame_request_tx, frame_request_drain, terminal, reason) {
+        metrics.wakeup_coalesced = metrics.wakeup_coalesced.saturating_add(1);
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_terminal_model_worker(
+    session_id: SessionId,
+    raw_rx: flume::Receiver<Vec<u8>>,
+    semantic_tx: flume::Sender<Vec<u8>>,
+    terminal: TerminalSurfaceHandle,
+    frame_request_tx: flume::Sender<TerminalWakeup>,
+    frame_request_drain: flume::Receiver<TerminalWakeup>,
+    event_tx: flume::Sender<SessionEvent>,
+) {
+    thread::Builder::new()
+        .name(format!("nexus-terminal-model-{session_id}"))
+        .spawn(move || {
+            let mut framer = SynchronizedOutputFramer::new(SynchronizedOutputConfig {
+                timeout: SYNCHRONIZED_OUTPUT_WATCHDOG,
+                max_buffer_bytes: SYNCHRONIZED_OUTPUT_MAX_BUFFER_BYTES,
+            });
+            let mut metrics = TerminalPerformanceMetrics::default();
+            let mut observed_sync_activations = framer.activation_count();
+
+            loop {
+                let first = match framer.remaining_timeout() {
+                    Some(wait) => match raw_rx.recv_timeout(wait) {
+                        Ok(bytes) => bytes,
+                        Err(flume::RecvTimeoutError::Timeout) => {
+                            if let Some(frame) = framer.flush_timeout() {
+                                let reason = match &frame {
+                                    SynchronizedOutputFrame::Synchronized { reason, .. } => {
+                                        Some(*reason)
+                                    }
+                                    SynchronizedOutputFrame::Immediate(_) => None,
+                                };
+                                if !apply_terminal_frame(
+                                    frame,
+                                    &terminal,
+                                    &semantic_tx,
+                                    &frame_request_tx,
+                                    &frame_request_drain,
+                                    &mut metrics,
+                                ) {
+                                    break;
+                                }
+                                tracing::warn!(
+                                    %session_id,
+                                    ?reason,
+                                    "DEC 2026 synchronized output watchdog released one coherent model frame"
+                                );
+                            }
+                            metrics.report_if_due(session_id, terminal.revision());
+                            continue;
+                        }
+                        Err(flume::RecvTimeoutError::Disconnected) => break,
+                    },
+                    None => match raw_rx.recv() {
+                        Ok(bytes) => bytes,
+                        Err(_) => break,
+                    },
+                };
+
+                let batch = coalesce_terminal_reads(first, &raw_rx, &mut metrics);
+                tracing::trace!(
+                    %session_id,
+                    input_reads = batch.reads,
+                    bytes = batch.bytes.len(),
+                    "coalesced PTY reads before authoritative terminal mutation"
+                );
+                let frames = framer.push(&batch.bytes);
+                let activations = framer.activation_count();
+                metrics.sync_frames_started = metrics.sync_frames_started.saturating_add(
+                    activations.saturating_sub(observed_sync_activations),
+                );
+                observed_sync_activations = activations;
+                for frame in frames {
+                    if !apply_terminal_frame(
+                        frame,
+                        &terminal,
+                        &semantic_tx,
+                        &frame_request_tx,
+                        &frame_request_drain,
+                        &mut metrics,
+                    ) {
+                        return;
+                    }
+                }
+                metrics.report_if_due(session_id, terminal.revision());
+            }
+
+            for frame in framer.finish() {
+                if !apply_terminal_frame(
+                    frame,
+                    &terminal,
+                    &semantic_tx,
+                    &frame_request_tx,
+                    &frame_request_drain,
+                    &mut metrics,
+                ) {
+                    break;
+                }
+            }
+            let _ = event_tx.try_send(SessionEvent::Warning(
+                "authoritative terminal model worker stopped".to_owned(),
+            ));
+        })
+        .expect("spawn authoritative terminal model thread");
+}
+
+fn spawn_terminal_frame_gate(
+    session_id: SessionId,
+    requests: flume::Receiver<TerminalWakeup>,
+    wakeups: flume::Sender<TerminalWakeup>,
+    wakeup_drain: flume::Receiver<TerminalWakeup>,
+) {
+    thread::Builder::new()
+        .name(format!("nexus-terminal-frame-gate-{session_id}"))
+        .spawn(move || {
+            let mut last_output_emit = Instant::now()
+                .checked_sub(TERMINAL_FRAME_PERIOD)
+                .unwrap_or_else(Instant::now);
+            let mut emitted = 0u64;
+            let mut coalesced = 0u64;
+            while let Ok(mut pending) = requests.recv() {
+                while let Ok(newer) = requests.try_recv() {
+                    pending = merge_terminal_wakeup(pending, newer);
+                    coalesced = coalesced.saturating_add(1);
+                }
+
+                if matches!(pending.reason, TerminalWakeupReason::Output) {
+                    loop {
+                        let remaining =
+                            TERMINAL_FRAME_PERIOD.saturating_sub(last_output_emit.elapsed());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        match requests.recv_timeout(remaining) {
+                            Ok(newer) => {
+                                pending = merge_terminal_wakeup(pending, newer);
+                                coalesced = coalesced.saturating_add(1);
+                                while let Ok(newer) = requests.try_recv() {
+                                    pending = merge_terminal_wakeup(pending, newer);
+                                    coalesced = coalesced.saturating_add(1);
+                                }
+                                if !matches!(pending.reason, TerminalWakeupReason::Output) {
+                                    break;
+                                }
+                            }
+                            Err(flume::RecvTimeoutError::Timeout) => break,
+                            Err(flume::RecvTimeoutError::Disconnected) => return,
+                        }
+                    }
+                }
+
+                if send_latest_wakeup(&wakeups, &wakeup_drain, pending) {
+                    coalesced = coalesced.saturating_add(1);
+                }
+                emitted = emitted.saturating_add(1);
+                if matches!(pending.reason, TerminalWakeupReason::Output) {
+                    last_output_emit = Instant::now();
+                }
+                if emitted % 300 == 0 {
+                    tracing::debug!(
+                        %session_id,
+                        emitted,
+                        coalesced,
+                        "terminal frame gate sample"
+                    );
+                }
+            }
+        })
+        .expect("spawn terminal frame gate thread");
+}
+
+fn coalesce_semantic_bytes(first: Vec<u8>, bytes_rx: &flume::Receiver<Vec<u8>>) -> Vec<u8> {
+    let mut bytes = first;
+    let mut chunks = 1usize;
+    while chunks < TERMINAL_BURST_MAX_CHUNKS && bytes.len() < TERMINAL_BURST_MAX_BYTES {
+        let Ok(next) = bytes_rx.try_recv() else {
+            break;
+        };
+        bytes.extend_from_slice(&next);
+        chunks = chunks.saturating_add(1);
+    }
+    bytes
+}
+
+fn freeze_surface_output(
+    engine: &mut ProjectionEngine,
+    terminal: &TerminalSurfaceHandle,
+    block_id: BlockId,
+    max_live_lines: usize,
+) {
+    let frame = terminal.frame_for_active_block(max_live_lines.max(1));
+    if frame.block_id != Some(block_id) {
+        tracing::warn!(
+            %block_id,
+            surface_block = ?frame.block_id,
+            "could not freeze completed output from the authoritative terminal anchor"
+        );
+        return;
+    }
+    let _ = engine.freeze_completed_output(
+        block_id,
+        frame.lines,
+        frame.output_start_line,
+        frame.output_total_lines,
+        frame.truncated_before,
+    );
+}
+
+fn reconcile_surface_block(
+    terminal: &TerminalSurfaceHandle,
+    before: Option<BlockId>,
+    after: Option<BlockId>,
+) -> bool {
+    if before == after {
+        return false;
+    }
+    if let Some(block_id) = before {
+        terminal.finish_block(block_id);
+    }
+    if let Some(block_id) = after {
+        terminal.begin_block(block_id);
+    }
+    true
+}
+
+fn publish_engine_snapshot(
+    sender: &flume::Sender<ProjectionSnapshot>,
+    engine: &mut ProjectionEngine,
+) {
+    // This channel carries semantic/lifecycle state only and is bounded. Backpressure here cannot
+    // duplicate or lose terminal bytes because the authoritative terminal model is upstream.
+    let _ = sender.send(engine.snapshot());
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -765,6 +1050,9 @@ fn spawn_projection_worker(
     snapshot_tx: flume::Sender<ProjectionSnapshot>,
     writer_tx: flume::Sender<Vec<u8>>,
     event_tx: flume::Sender<SessionEvent>,
+    terminal: TerminalSurfaceHandle,
+    frame_request_tx: flume::Sender<TerminalWakeup>,
+    frame_request_drain: flume::Receiver<TerminalWakeup>,
 ) {
     thread::Builder::new()
         .name(format!("nexus-projection-{pane_id}"))
@@ -780,51 +1068,23 @@ fn spawn_projection_worker(
                 );
                 engine.set_pane_kind(pane_kind);
                 if !startup_output.is_empty() {
-                    tracing::info!(
-                        %session_id,
-                        startup_output_bytes = startup_output.len(),
-                        "projecting captured terminal startup output"
-                    );
                     engine.advance(&startup_output);
                 }
-                let mut performance_metrics = ProjectionPerformanceMetrics::default();
-                let mut synchronized_output = SynchronizedOutputFramer::new(
-                    SynchronizedOutputConfig {
-                        timeout: SYNCHRONIZED_OUTPUT_WATCHDOG,
-                        max_buffer_bytes: SYNCHRONIZED_OUTPUT_MAX_BUFFER_BYTES,
-                    },
-                );
                 let started_at = Instant::now();
                 let mut integration_timed_out = false;
-                let mut snapshot_dirty = false;
                 let mut pending_unconfirmed: Option<(BlockId, Instant)> = None;
-                publish_engine_snapshot(
-                    &snapshot_tx,
-                    &mut engine,
-                    &mut performance_metrics,
-                );
-                let mut last_snapshot_publish = Instant::now();
+                publish_engine_snapshot(&snapshot_tx, &mut engine);
 
                 loop {
-                    let integration_deadline = (!integration_timed_out).then(|| {
-                        integration_timeout.saturating_sub(started_at.elapsed())
-                    });
+                    let integration_deadline = (!integration_timed_out)
+                        .then(|| integration_timeout.saturating_sub(started_at.elapsed()));
                     let confirmation_deadline = pending_unconfirmed.map(|(_, submitted_at)| {
                         submit_confirmation_timeout.saturating_sub(submitted_at.elapsed())
                     });
-                    let synchronized_deadline = synchronized_output.remaining_timeout();
-                    let snapshot_deadline = (snapshot_dirty
-                        && !synchronized_output.is_active())
-                        .then(|| {
-                            snapshot_publish_interval()
-                                .saturating_sub(last_snapshot_publish.elapsed())
-                        });
-                    let wait = next_projection_wake_after([
-                        integration_deadline,
-                        confirmation_deadline,
-                        snapshot_deadline,
-                        synchronized_deadline,
-                    ]);
+                    let wait = [integration_deadline, confirmation_deadline]
+                        .into_iter()
+                        .flatten()
+                        .min();
                     let selector = flume::Selector::new()
                         .recv(&bytes_rx, WorkerMessage::Bytes)
                         .recv(&core_rx, WorkerMessage::Command);
@@ -835,72 +1095,47 @@ fn spawn_projection_worker(
 
                     match message {
                         Some(WorkerMessage::Bytes(Ok(bytes))) => {
-                            performance_metrics.record_pty_read(bytes.len());
-                            let was_synchronized = synchronized_output.is_active();
-                            let frames = synchronized_output.push(&bytes);
-                            let completed_frames = frames
-                                .iter()
-                                .filter(|frame| {
-                                    matches!(frame, SynchronizedOutputFrame::Synchronized { .. })
-                                })
-                                .count();
-                            let mut new_frame_starts = completed_frames;
-                            if was_synchronized && new_frame_starts > 0 {
-                                // The first completed frame began in an earlier PTY read and was
-                                // counted when the framer entered Active.
-                                new_frame_starts = new_frame_starts.saturating_sub(1);
-                            }
-                            if synchronized_output.is_active()
-                                && (!was_synchronized || completed_frames > 0)
+                            let bytes = coalesce_semantic_bytes(bytes, &bytes_rx);
+                            let before = engine.active_block_id();
+                            let before_status = engine.active_block_status();
+                            engine.advance(&bytes);
+                            let after = engine.active_block_id();
+                            let after_status = engine.active_block_status();
+                            if let Some(block_id) = before
+                                && after != Some(block_id)
                             {
-                                new_frame_starts = new_frame_starts.saturating_add(1);
-                                tracing::trace!(
-                                    %session_id,
-                                    buffered_bytes = synchronized_output.buffered_bytes(),
-                                    "DEC 2026 synchronized output batch started before projection"
-                                );
-                            }
-                            performance_metrics.sync_frames_started = performance_metrics
-                                .sync_frames_started
-                                .saturating_add(
-                                    u64::try_from(new_frame_starts).unwrap_or(u64::MAX),
-                                );
-
-                            let mut synchronized_frame_completed = false;
-                            for frame in frames {
-                                synchronized_frame_completed |= apply_projection_frame(
-                                    frame,
+                                freeze_surface_output(
                                     &mut engine,
-                                    &mut performance_metrics,
-                                    &writer_tx,
-                                )
-                                .is_some();
-                                performance_metrics.record_frame_request(snapshot_dirty);
-                                snapshot_dirty = true;
+                                    &terminal,
+                                    block_id,
+                                    max_live_lines,
+                                );
                             }
-                            performance_metrics.report_if_due(&engine);
-
+                            let mut lifecycle_changed =
+                                reconcile_surface_block(&terminal, before, after);
+                            // A native submit creates the block before the shell echoes the command.
+                            // Trusted OSC 133;C arrives at the exact command-output boundary, so
+                            // re-anchor the same block there. This prevents wrapped/multiline command
+                            // echo rows from entering the active output surface.
+                            if before == after
+                                && before_status != Some(BlockStatus::Running)
+                                && after_status == Some(BlockStatus::Running)
+                                && let Some(block_id) = after
+                            {
+                                terminal.reanchor_block_at_cursor(block_id);
+                                lifecycle_changed = true;
+                            }
                             let critical_dirty = engine.take_critical_dirty();
-                            if synchronized_frame_completed && !synchronized_output.is_active() {
-                                publish_engine_snapshot(
-                                    &snapshot_tx,
-                                    &mut engine,
-                                    &mut performance_metrics,
+                            if lifecycle_changed || critical_dirty {
+                                publish_engine_snapshot(&snapshot_tx, &mut engine);
+                            }
+                            if lifecycle_changed {
+                                request_terminal_wakeup(
+                                    &frame_request_tx,
+                                    &frame_request_drain,
+                                    &terminal,
+                                    TerminalWakeupReason::Lifecycle,
                                 );
-                                last_snapshot_publish = Instant::now();
-                                snapshot_dirty = false;
-                                tracing::trace!(
-                                    %session_id,
-                                    "DEC 2026 synchronized output frame projected and published"
-                                );
-                            } else if critical_dirty && !synchronized_output.is_active() {
-                                publish_engine_snapshot(
-                                    &snapshot_tx,
-                                    &mut engine,
-                                    &mut performance_metrics,
-                                );
-                                last_snapshot_publish = Instant::now();
-                                snapshot_dirty = false;
                             }
                         }
                         Some(
@@ -911,23 +1146,22 @@ fn spawn_projection_worker(
                             command,
                             suppress_shell_history,
                         }))) => {
+                            let before = engine.active_block_id();
                             let block_id = engine.submit_command_with_history_policy(
                                 &command,
                                 suppress_shell_history,
                             );
+                            reconcile_surface_block(&terminal, before, Some(block_id));
                             pending_unconfirmed = Some((block_id, Instant::now()));
                             let bracketed_paste = engine.bracketed_paste_enabled();
-                            match writer_tx
-                                .try_send(encode_command(
-                                    command.text(),
-                                    bracketed_paste,
-                                    suppress_shell_history,
-                                ))
-                            {
+                            let bytes = encode_command(
+                                command.text(),
+                                bracketed_paste,
+                                suppress_shell_history,
+                            );
+                            match writer_tx.try_send(bytes) {
                                 Ok(()) => {}
                                 Err(flume::TrySendError::Full(bytes)) => {
-                                    // The worker is not the UI thread, so bounded waiting is
-                                    // acceptable. A full queue must still fail visibly.
                                     if writer_tx
                                         .send_timeout(bytes, Duration::from_millis(250))
                                         .is_err()
@@ -936,6 +1170,7 @@ fn spawn_projection_worker(
                                             block_id,
                                             "PTY write queue remained full while submitting command",
                                         );
+                                        terminal.finish_block(block_id);
                                         let _ = event_tx.try_send(SessionEvent::Warning(
                                             "Command was not submitted because the PTY write queue remained full"
                                                 .to_owned(),
@@ -947,21 +1182,24 @@ fn spawn_projection_worker(
                                         block_id,
                                         "PTY writer closed while submitting command",
                                     );
+                                    terminal.finish_block(block_id);
                                     let _ = event_tx.send(SessionEvent::Fatal(
                                         "PTY writer closed while submitting command".to_owned(),
                                     ));
                                 }
                             }
-                            tracing::debug!(%block_id, "queued command for PTY");
-                            publish_engine_snapshot(
-                                &snapshot_tx,
-                                &mut engine,
-                                &mut performance_metrics,
+                            publish_engine_snapshot(&snapshot_tx, &mut engine);
+                            request_terminal_wakeup(
+                                &frame_request_tx,
+                                &frame_request_drain,
+                                &terminal,
+                                TerminalWakeupReason::Lifecycle,
                             );
-                            snapshot_dirty = false;
                         }
                         Some(WorkerMessage::Command(Ok(CoreCommand::EmptyPrompt { source }))) => {
+                            let before = engine.active_block_id();
                             engine.record_empty_prompt(source);
+                            reconcile_surface_block(&terminal, before, engine.active_block_id());
                             pending_unconfirmed = None;
                             if writer_tx.try_send(vec![b'\r']).is_err() {
                                 let _ = event_tx.try_send(SessionEvent::Warning(
@@ -969,183 +1207,92 @@ fn spawn_projection_worker(
                                         .to_owned(),
                                 ));
                             }
-                            publish_engine_snapshot(
-                                &snapshot_tx,
-                                &mut engine,
-                                &mut performance_metrics,
+                            publish_engine_snapshot(&snapshot_tx, &mut engine);
+                            request_terminal_wakeup(
+                                &frame_request_tx,
+                                &frame_request_drain,
+                                &terminal,
+                                TerminalWakeupReason::Lifecycle,
                             );
-                            snapshot_dirty = false;
                         }
                         Some(WorkerMessage::Command(Ok(CoreCommand::Submit { command, ack }))) => {
+                            let before = engine.active_block_id();
                             let block_id = engine.submit_command(&command);
+                            reconcile_surface_block(&terminal, before, Some(block_id));
                             pending_unconfirmed = Some((block_id, Instant::now()));
                             let bracketed_paste = engine.bracketed_paste_enabled();
                             let _ = ack.send(SubmitAcknowledgement {
                                 block_id,
                                 bracketed_paste,
                             });
-                            publish_engine_snapshot(
-                                &snapshot_tx,
-                                &mut engine,
-                                &mut performance_metrics,
+                            publish_engine_snapshot(&snapshot_tx, &mut engine);
+                            request_terminal_wakeup(
+                                &frame_request_tx,
+                                &frame_request_drain,
+                                &terminal,
+                                TerminalWakeupReason::Lifecycle,
                             );
-                            snapshot_dirty = false;
                         }
                         Some(WorkerMessage::Command(Ok(CoreCommand::InterruptRequested))) => {
                             pending_unconfirmed = None;
                             engine.note_interrupt_requested();
-                            publish_engine_snapshot(
-                                &snapshot_tx,
-                                &mut engine,
-                                &mut performance_metrics,
-                            );
-                            snapshot_dirty = false;
+                            publish_engine_snapshot(&snapshot_tx, &mut engine);
                         }
                         Some(WorkerMessage::Command(Ok(CoreCommand::ClearVisualHistory))) => {
                             engine.clear_visual_history();
-                            publish_engine_snapshot(
-                                &snapshot_tx,
-                                &mut engine,
-                                &mut performance_metrics,
-                            );
-                            snapshot_dirty = false;
+                            publish_engine_snapshot(&snapshot_tx, &mut engine);
                         }
                         Some(WorkerMessage::Command(Ok(CoreCommand::RemoveBlock(block_id)))) => {
                             engine.remove_block(block_id);
-                            publish_engine_snapshot(
-                                &snapshot_tx,
-                                &mut engine,
-                                &mut performance_metrics,
-                            );
-                            snapshot_dirty = false;
+                            publish_engine_snapshot(&snapshot_tx, &mut engine);
                         }
                         Some(WorkerMessage::Command(Ok(CoreCommand::AcknowledgeClipboard(
                             request_id,
                         )))) => {
                             engine.acknowledge_clipboard_request(request_id);
-                            publish_engine_snapshot(
-                                &snapshot_tx,
-                                &mut engine,
-                                &mut performance_metrics,
-                            );
-                            snapshot_dirty = false;
+                            publish_engine_snapshot(&snapshot_tx, &mut engine);
                         }
                         Some(WorkerMessage::Command(Ok(CoreCommand::ChildExited(code)))) => {
                             pending_unconfirmed = None;
-                            for frame in synchronized_output.finish() {
-                                apply_projection_frame(
-                                    frame,
+                            let before = engine.active_block_id();
+                            if let Some(block_id) = before {
+                                freeze_surface_output(
                                     &mut engine,
-                                    &mut performance_metrics,
-                                    &writer_tx,
+                                    &terminal,
+                                    block_id,
+                                    max_live_lines,
                                 );
                             }
                             engine.child_exited(code);
-                            publish_engine_snapshot(
-                                &snapshot_tx,
-                                &mut engine,
-                                &mut performance_metrics,
+                            reconcile_surface_block(&terminal, before, None);
+                            publish_engine_snapshot(&snapshot_tx, &mut engine);
+                            request_terminal_wakeup(
+                                &frame_request_tx,
+                                &frame_request_drain,
+                                &terminal,
+                                TerminalWakeupReason::Lifecycle,
                             );
-                            snapshot_dirty = false;
                         }
                         Some(WorkerMessage::Command(Ok(CoreCommand::PublishSnapshot))) => {
-                            if synchronized_output.is_active() {
-                                // DEC 2026 owns presentation atomicity. A routine snapshot
-                                // request must not expose a half-frame while the producer is
-                                // still inside its synchronized batch; the bounded watchdog
-                                // remains the bounded escape hatch.
-                                snapshot_dirty = true;
-                            } else {
-                                publish_engine_snapshot(
-                                    &snapshot_tx,
-                                    &mut engine,
-                                    &mut performance_metrics,
-                                );
-                                last_snapshot_publish = Instant::now();
-                                snapshot_dirty = false;
-                            }
+                            publish_engine_snapshot(&snapshot_tx, &mut engine);
                         }
                         None => {}
                     }
 
                     if !integration_timed_out && started_at.elapsed() >= integration_timeout {
                         integration_timed_out = true;
-                        let fell_back = engine.integration_timeout();
-                        if fell_back {
-                            tracing::info!(
-                                %session_id,
-                                timeout_ms = integration_timeout.as_millis(),
-                                elapsed_ms = started_at.elapsed().as_millis(),
-                                "shell integration handshake timed out; switched to classic fallback"
-                            );
-                        } else {
-                            tracing::debug!(
-                                %session_id,
-                                elapsed_ms = started_at.elapsed().as_millis(),
-                                "shell integration warm-up deadline elapsed after the session was already ready"
-                            );
+                        if engine.integration_timeout() {
+                            publish_engine_snapshot(&snapshot_tx, &mut engine);
                         }
-                        snapshot_dirty |= fell_back;
                     }
                     if let Some((block_id, submitted_at)) = pending_unconfirmed
                         && submitted_at.elapsed() >= submit_confirmation_timeout
                     {
-                        let changed = engine.mark_running_unconfirmed(block_id);
+                        if engine.mark_running_unconfirmed(block_id) {
+                            publish_engine_snapshot(&snapshot_tx, &mut engine);
+                        }
                         pending_unconfirmed = None;
-                        snapshot_dirty |= changed;
                     }
-                    if let Some(frame) = synchronized_output.flush_timeout() {
-                        let reason = apply_projection_frame(
-                            frame,
-                            &mut engine,
-                            &mut performance_metrics,
-                            &writer_tx,
-                        );
-                        publish_engine_snapshot(
-                            &snapshot_tx,
-                            &mut engine,
-                            &mut performance_metrics,
-                        );
-                        last_snapshot_publish = Instant::now();
-                        snapshot_dirty = false;
-                        tracing::warn!(
-                            %session_id,
-                            reason = ?reason,
-                            watchdog_ms = SYNCHRONIZED_OUTPUT_WATCHDOG.as_millis(),
-                            "DEC 2026 synchronized output watchdog flushed buffered model work"
-                        );
-                    }
-                    if snapshot_dirty
-                        && !synchronized_output.is_active()
-                        && last_snapshot_publish.elapsed()
-                            >= snapshot_publish_interval()
-                    {
-                        performance_metrics.record_frame_emit();
-                        publish_engine_snapshot(
-                            &snapshot_tx,
-                            &mut engine,
-                            &mut performance_metrics,
-                        );
-                        last_snapshot_publish = Instant::now();
-                        snapshot_dirty = false;
-                    }
-                }
-
-                for frame in synchronized_output.finish() {
-                    apply_projection_frame(
-                        frame,
-                        &mut engine,
-                        &mut performance_metrics,
-                        &writer_tx,
-                    );
-                    snapshot_dirty = true;
-                }
-                if snapshot_dirty {
-                    publish_engine_snapshot(
-                        &snapshot_tx,
-                        &mut engine,
-                        &mut performance_metrics,
-                    );
                 }
 
                 let _ = event_tx.try_send(SessionEvent::Warning(
@@ -1162,11 +1309,15 @@ fn spawn_projection_worker(
         .expect("spawn projection thread");
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_resize_worker(
     session_id: &SessionId,
     master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
     resize_rx: flume::Receiver<PtySize>,
     event_tx: flume::Sender<SessionEvent>,
+    terminal: TerminalSurfaceHandle,
+    frame_request_tx: flume::Sender<TerminalWakeup>,
+    frame_request_drain: flume::Receiver<TerminalWakeup>,
 ) {
     let session_id = *session_id;
     thread::Builder::new()
@@ -1179,7 +1330,20 @@ fn spawn_resize_worker(
                 if let Err(error) = master.lock().resize(size) {
                     let _ = event_tx
                         .try_send(SessionEvent::Warning(format!("PTY resize failed: {error}")));
+                    continue;
                 }
+                terminal.resize(TerminalDimensions {
+                    cols: size.cols,
+                    rows: size.rows,
+                    pixel_width: size.pixel_width,
+                    pixel_height: size.pixel_height,
+                });
+                request_terminal_wakeup(
+                    &frame_request_tx,
+                    &frame_request_drain,
+                    &terminal,
+                    TerminalWakeupReason::Resize,
+                );
             }
         })
         .expect("spawn PTY resize thread");
@@ -1205,24 +1369,6 @@ fn spawn_wait_worker(
             }
         })
         .expect("spawn child wait thread");
-}
-
-fn publish_engine_snapshot(
-    sender: &flume::Sender<ProjectionSnapshot>,
-    engine: &mut ProjectionEngine,
-    performance_metrics: &mut ProjectionPerformanceMetrics,
-) {
-    let snapshot_started = Instant::now();
-    let snapshot = engine.snapshot();
-    performance_metrics.record_snapshot(snapshot_started.elapsed());
-    publish_snapshot(sender, snapshot);
-    performance_metrics.report_if_due(engine);
-}
-
-fn publish_snapshot(sender: &flume::Sender<ProjectionSnapshot>, snapshot: ProjectionSnapshot) {
-    // The channel is unbounded and publication is cadence-limited. Preserve ordering so
-    // incremental running-output slices can be merged losslessly by the GPUI timeline.
-    let _ = sender.send(snapshot);
 }
 
 fn prepare_command(command: &str, source: CommandSource) -> io::Result<PreparedCommand> {
@@ -1258,33 +1404,51 @@ mod tests {
     use super::*;
 
     #[test]
-    fn projection_worker_blocks_without_deadline() {
-        assert_eq!(next_projection_wake_after([None, None, None]), None);
-    }
-
-    #[test]
-    fn projection_worker_uses_earliest_deadline() {
-        assert_eq!(
-            next_projection_wake_after([
-                Some(Duration::from_secs(5)),
-                Some(Duration::from_millis(250)),
-                Some(Duration::from_millis(32)),
-            ]),
-            Some(Duration::from_millis(32))
-        );
-    }
-
-    #[test]
-    fn snapshot_publication_preserves_interactive_latency_budget() {
-        assert_eq!(SNAPSHOT_FRAME_PERIOD, Duration::from_micros(16_667));
-        assert!(SNAPSHOT_FRAME_PERIOD <= Duration::from_millis(17));
+    fn terminal_frame_gate_uses_warp_like_sixty_hz_ceiling() {
+        assert_eq!(TERMINAL_FRAME_PERIOD, Duration::from_micros(16_667));
+        assert!(TERMINAL_FRAME_PERIOD <= Duration::from_millis(17));
+        assert_eq!(TERMINAL_WAKEUP_QUEUE_CAPACITY, 1);
         assert_eq!(SYNCHRONIZED_OUTPUT_WATCHDOG, Duration::from_millis(150));
         assert_eq!(SYNCHRONIZED_OUTPUT_MAX_BUFFER_BYTES, 2 * 1024 * 1024);
     }
 
     #[test]
-    fn snapshot_publish_interval_is_stable_across_transcript_sizes() {
-        assert_eq!(snapshot_publish_interval(), SNAPSHOT_FRAME_PERIOD);
+    fn terminal_read_batch_coalesces_without_byte_loss() {
+        let (tx, rx) = flume::unbounded();
+        tx.send(b"def".to_vec()).unwrap();
+        tx.send(b"ghi".to_vec()).unwrap();
+        let mut metrics = TerminalPerformanceMetrics::default();
+        let batch = coalesce_terminal_reads(b"abc".to_vec(), &rx, &mut metrics);
+        assert_eq!(batch.bytes, b"abcdefghi");
+        assert_eq!(batch.reads, 3);
+        assert_eq!(metrics.pty_reads, 3);
+        assert_eq!(metrics.terminal_batches, 1);
+        assert_eq!(metrics.terminal_coalesced_reads, 2);
+    }
+
+    #[test]
+    fn latest_wakeup_keeps_newest_revision_and_strongest_reason() {
+        let (tx, rx) = flume::bounded(1);
+        tx.send(TerminalWakeup {
+            revision: 2,
+            reason: TerminalWakeupReason::Output,
+        })
+        .unwrap();
+        assert!(send_latest_wakeup(
+            &tx,
+            &rx,
+            TerminalWakeup {
+                revision: 4,
+                reason: TerminalWakeupReason::Lifecycle
+            },
+        ));
+        assert_eq!(
+            rx.recv().unwrap(),
+            TerminalWakeup {
+                revision: 4,
+                reason: TerminalWakeupReason::Lifecycle
+            }
+        );
     }
 
     #[test]

@@ -268,10 +268,16 @@ def terminal_core_contract() -> None:
         fail("terminal-core contract: nexus-ui must depend on workspace gpui-terminal")
 
     pane_source = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(errors="replace")
-    if "TerminalView" not in pane_source or "gpui_terminal" not in pane_source:
-        fail("terminal-core contract: pane adapter no longer imports gpui-terminal TerminalView")
-    if "TerminalView::new(" not in pane_source:
-        fail("terminal-core contract: pane adapter no longer constructs the authoritative terminal view")
+    session_source = (ROOT / "crates/nexus-session/src/session.rs").read_text(errors="replace")
+    surface_source = (ROOT / "crates/nexus-session/src/terminal_surface.rs").read_text(errors="replace")
+    if "TerminalSurfaceHandle" not in pane_source:
+        fail("terminal-core contract: pane adapter no longer consumes the authoritative terminal surface")
+    if "TerminalSurfaceHandle::new_with_writer" not in session_source:
+        fail("terminal-core contract: session no longer constructs one authoritative terminal surface")
+    if "Term<SurfaceEvents>" not in surface_source or "parser.advance(term, bytes)" not in surface_source:
+        fail("terminal-core contract: authoritative alacritty terminal surface is incomplete")
+    if "TerminalView::new(" in pane_source:
+        fail("terminal-core contract: a second gpui-terminal TerminalView must not be constructed")
 
     projection_docs = (ROOT / "crates/nexus-terminal/src/lib.rs").read_text(errors="replace")
     if "extracts only presentation-safe semantic metadata" not in projection_docs:

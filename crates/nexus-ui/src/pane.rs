@@ -1,11 +1,14 @@
 use crate::{
+    TerminalFallbackFontFamilies, TerminalGlyphPresentation,
     actions::*,
     desktop_notifications::DesktopNotificationRequest,
     normalized_font_family_names, resolve_runtime_terminal_font_family,
-    semantic_output::{IpSemanticColorReader, ipv4_ranges},
+    resolve_terminal_fallback_font_families,
+    semantic_output::ipv4_ranges,
     services::AppServices,
-    terminal_text_presentation_candidate,
-    theme::{Palette, domain_color, terminal_palette},
+    terminal_batch::TerminalPaintBatchCounter,
+    terminal_glyph_presentation, terminal_text_presentation_candidate,
+    theme::{Palette, domain_color},
 };
 use alacritty_terminal::term::TermMode;
 use gpui::{
@@ -24,9 +27,7 @@ use gpui_component::input::{
 };
 use gpui_component::scroll::{ScrollableElement, Scrollbar, ScrollbarHandle, ScrollbarShow};
 use gpui_component::spinner::Spinner;
-use gpui_terminal::{
-    TerminalConfig as GpuiTerminalConfig, TerminalView, input::keystroke_to_bytes,
-};
+use gpui_terminal::input::keystroke_to_bytes;
 use nexus_ai::{
     AiContextSnapshot, AiEvent, AiTurnControl, AiTurnRequest, parse_command_suggestion_json_result,
     sanitize_context_fragment,
@@ -78,7 +79,8 @@ use nexus_project_workspace::{
 };
 use nexus_session::{
     ResizeHandle, SessionCommand, SessionEvent, SessionHandle, SessionIo, SessionManager,
-    ShellProfile,
+    ShellProfile, TerminalSurfaceFrame, TerminalSurfaceHandle, TerminalWakeup,
+    TerminalWakeupReason,
 };
 use nexus_skills::{
     FileAccessKind, MiniAppRunResult, MiniAppRuntimeEvent, PackageKind, PermissionPrompt,
@@ -101,7 +103,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -328,12 +330,6 @@ impl TimelineOutputStorage {
 }
 
 #[derive(Clone, Debug)]
-struct PendingLiveLineRewrite {
-    absolute_line: usize,
-    line: StyledLine,
-}
-
-#[derive(Clone, Debug)]
 struct TimelineVirtualBlock {
     record: Arc<BlockRecord>,
     output: TimelineOutputStorage,
@@ -346,10 +342,6 @@ struct TimelineVirtualBlock {
     live_gap_before: usize,
     filter_query: Option<Arc<str>>,
     filter_source_lines: usize,
-    // Running TUI/progress renderers often publish `erase line` and its redraw in separate PTY
-    // reads. Quarantine a shrink-only rewrite for one subsequent non-empty output snapshot so
-    // the presentation never paints that transport boundary as a one-frame width flash.
-    pending_live_rewrites: Vec<PendingLiveLineRewrite>,
 }
 
 impl TimelineVirtualBlock {
@@ -776,6 +768,7 @@ struct TimelineRenderPhaseSnapshot {
     direct_paint_max_ns: u64,
     direct_paint_rows: u64,
     direct_paint_glyphs: u64,
+    direct_paint_glyph_groups: u64,
     direct_paint_background_spans: u64,
     direct_paint_selection_spans: u64,
     direct_paint_decoration_spans: u64,
@@ -801,6 +794,7 @@ struct TimelineRenderPhaseTelemetry {
     direct_paint_max_ns: AtomicU64,
     direct_paint_rows: AtomicU64,
     direct_paint_glyphs: AtomicU64,
+    direct_paint_glyph_groups: AtomicU64,
     direct_paint_background_spans: AtomicU64,
     direct_paint_selection_spans: AtomicU64,
     direct_paint_decoration_spans: AtomicU64,
@@ -856,6 +850,7 @@ impl TimelineRenderPhaseTelemetry {
         elapsed: Duration,
         rows: usize,
         glyphs: usize,
+        glyph_groups: usize,
         background_spans: usize,
         selection_spans: usize,
         decoration_spans: usize,
@@ -870,6 +865,10 @@ impl TimelineRenderPhaseTelemetry {
             .fetch_add(u64::try_from(rows).unwrap_or(u64::MAX), Ordering::Relaxed);
         self.direct_paint_glyphs
             .fetch_add(u64::try_from(glyphs).unwrap_or(u64::MAX), Ordering::Relaxed);
+        self.direct_paint_glyph_groups.fetch_add(
+            u64::try_from(glyph_groups).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
         self.direct_paint_background_spans.fetch_add(
             u64::try_from(background_spans).unwrap_or(u64::MAX),
             Ordering::Relaxed,
@@ -910,6 +909,7 @@ impl TimelineRenderPhaseTelemetry {
             direct_paint_max_ns: self.direct_paint_max_ns.swap(0, Ordering::Relaxed),
             direct_paint_rows: self.direct_paint_rows.swap(0, Ordering::Relaxed),
             direct_paint_glyphs: self.direct_paint_glyphs.swap(0, Ordering::Relaxed),
+            direct_paint_glyph_groups: self.direct_paint_glyph_groups.swap(0, Ordering::Relaxed),
             direct_paint_background_spans: self
                 .direct_paint_background_spans
                 .swap(0, Ordering::Relaxed),
@@ -1075,6 +1075,7 @@ impl TerminalGlyphAtlas {
     fn shape_dynamic_glyph(
         &mut self,
         glyph: &TerminalSceneGlyph,
+        base_font_id: FontId,
         state: &TimelineVirtualRenderState,
         window: &mut Window,
     ) -> Option<Arc<TerminalGlyphTemplate>> {
@@ -1092,7 +1093,11 @@ impl TerminalGlyphAtlas {
         let variant = TerminalFontVariant::ALL
             .get(usize::from(glyph.variant))
             .copied()?;
-        let make_font = || {
+        let preferred_presentation = terminal_glyph_presentation(glyph_text, glyph.cell_width);
+        let explicit_emoji = glyph_text.contains('\u{fe0f}')
+            || glyph_text.contains('\u{200d}')
+            || glyph_text.contains('\u{20e3}');
+        let make_base_font = || {
             let mut run_font = font(state.font_family.clone());
             if variant.bold {
                 run_font = run_font.bold();
@@ -1103,38 +1108,106 @@ impl TerminalGlyphAtlas {
             run_font
         };
         let text_len = glyph_text.len();
-        let shaped_text: SharedString = format!("{glyph_text} ").into();
-        let run = TextRun {
-            len: shaped_text.len(),
-            font: make_font(),
+        let base_text: SharedString = format!("{glyph_text} ").into();
+        let base_run = TextRun {
+            len: base_text.len(),
+            font: make_base_font(),
             color: Palette::terminal_foreground().into(),
             background_color: None,
             underline: None,
             strikethrough: None,
         };
         let started = Instant::now();
-        let mut shaped =
+        let base_shaped =
             window
                 .text_system()
-                .shape_line(shaped_text, px(state.font_size), &[run], None);
-        let mut effective_text_len = text_len;
-        let mut presentation_mode = "native";
+                .shape_line(base_text, px(state.font_size), &[base_run], None);
+        let mut has_base_glyph = false;
+        let mut base_stayed_in_family = true;
+        for run in &base_shaped.runs {
+            for candidate in run
+                .glyphs
+                .iter()
+                .filter(|candidate| candidate.index < text_len)
+            {
+                has_base_glyph = true;
+                if run.font_id != base_font_id {
+                    base_stayed_in_family = false;
+                }
+            }
+        }
+        let use_base = matches!(preferred_presentation, TerminalGlyphPresentation::Base)
+            || (!explicit_emoji && has_base_glyph && base_stayed_in_family);
 
-        // Warp-like terminal semantics: a plain, one-cell Unicode symbol should first behave as
-        // a text glyph in the terminal font/fallback stack. macOS/GPUI may otherwise choose a
-        // color-emoji face for characters such as U+23E9/U+23F3 even though the terminal model
-        // assigned one cell. Explicit VS16, ZWJ clusters and genuinely wide graphemes retain
-        // emoji presentation. Retry with VS15 only when the first shaping pass actually selected
-        // an emoji glyph, so ordinary alphabetic/script graphemes are untouched.
+        let presentation = if use_base {
+            TerminalGlyphPresentation::Base
+        } else {
+            preferred_presentation
+        };
+        let fallback_family = match presentation {
+            TerminalGlyphPresentation::TextSymbol => state.symbol_font_family.as_ref(),
+            TerminalGlyphPresentation::Emoji => state.emoji_font_family.as_ref(),
+            TerminalGlyphPresentation::NerdSymbol => state.nerd_font_family.as_ref(),
+            TerminalGlyphPresentation::Base => None,
+        };
+        let requested_family = fallback_family
+            .cloned()
+            .unwrap_or_else(|| state.font_family.clone());
+        let make_font = || {
+            let mut run_font = font(requested_family.clone());
+            // Noto symbol/emoji fallbacks intentionally stay regular. The bundled Hack Nerd
+            // Font fallback has all four faces, so styled PUA glyphs keep the terminal variant
+            // instead of silently falling back to another family.
+            if matches!(
+                presentation,
+                TerminalGlyphPresentation::Base | TerminalGlyphPresentation::NerdSymbol
+            ) {
+                if variant.bold {
+                    run_font = run_font.bold();
+                }
+                if variant.italic {
+                    run_font = run_font.italic();
+                }
+            }
+            run_font
+        };
+        let shaped_text: SharedString = format!("{glyph_text} ").into();
+        let mut shaped = if use_base {
+            base_shaped
+        } else {
+            let run = TextRun {
+                len: shaped_text.len(),
+                font: make_font(),
+                color: Palette::terminal_foreground().into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            window
+                .text_system()
+                .shape_line(shaped_text, px(state.font_size), &[run], None)
+        };
+        let mut effective_text_len = text_len;
+        let mut presentation_mode = presentation.label();
+
+        // For a text-symbol policy (or an otherwise unmapped base symbol), reject accidental
+        // platform color-emoji fallback by explicitly requesting VS15. Emoji-mapped ranges such as
+        // U+23E9..U+23F3 deliberately do not enter this retry; Warp maps them to Noto Color Emoji.
         let text_presentation_candidate =
-            terminal_text_presentation_candidate(glyph_text, glyph.cell_width);
+            matches!(presentation, TerminalGlyphPresentation::TextSymbol)
+                || (matches!(presentation, TerminalGlyphPresentation::Base)
+                    && terminal_text_presentation_candidate(glyph_text, glyph.cell_width));
         let initial_uses_emoji = shaped.runs.iter().any(|run| {
             run.glyphs
                 .iter()
                 .any(|candidate| candidate.index < text_len && candidate.is_emoji)
         });
         if text_presentation_candidate && initial_uses_emoji {
-            let retry_core = format!("{glyph_text}\u{fe0e}");
+            let retry_core = if glyph_text.contains('\u{fe0e}') {
+                glyph_text.to_owned()
+            } else {
+                format!("{glyph_text}\u{fe0e}")
+            };
             let retry_text_len = retry_core.len();
             let retry_text: SharedString = format!("{retry_core} ").into();
             let retry_run = TextRun {
@@ -1218,7 +1291,8 @@ impl TerminalGlyphAtlas {
                 target: "nexus::terminal_glyph",
                 codepoints = %codepoints,
                 model_cell_width = glyph.cell_width,
-                requested_family = %state.font_family,
+                base_family = %state.font_family,
+                requested_family = %requested_family,
                 presentation_mode,
                 shaped_fonts = ?shaped_fonts,
                 shaped_first_x = shaped_first_x.as_f32(),
@@ -1277,7 +1351,26 @@ impl TerminalGlyphAtlas {
                 let byte = glyph_text.as_bytes()[0];
                 prepared_variant.glyphs.get(usize::from(byte))?.clone()
             } else {
-                self.shape_dynamic_glyph(glyph, state, window)
+                let variant_index = usize::from(glyph.variant);
+                let variant = TerminalFontVariant::ALL.get(variant_index).copied()?;
+                let prepared_variant = if let Some(cached) = prepared_variants
+                    .get(variant_index)
+                    .and_then(|cached| cached.clone())
+                {
+                    cached
+                } else {
+                    let shaped = self.shape_variant(variant, state, window)?;
+                    *prepared_variants.get_mut(variant_index)? = Some(Arc::clone(&shaped));
+                    shaped
+                };
+                let base_font_id = prepared_variant
+                    .glyphs
+                    .get(usize::from(b'A'))?
+                    .as_ref()?
+                    .glyphs
+                    .first()?
+                    .font_id;
+                self.shape_dynamic_glyph(glyph, base_font_id, state, window)
             }?;
             prepared_glyphs.push(template);
         }
@@ -2391,11 +2484,6 @@ fn styled_line_display_width(line: &StyledLine) -> usize {
     column
 }
 
-fn live_line_rewrite_is_destructive(previous: &StyledLine, next: &StyledLine) -> bool {
-    let previous_width = styled_line_display_width(previous);
-    previous_width > 0 && styled_line_display_width(next) < previous_width
-}
-
 fn styled_line_cache_signature(line: &StyledLine) -> u64 {
     let mut hasher = DefaultHasher::new();
     line.wrapped.hash(&mut hasher);
@@ -2422,185 +2510,24 @@ fn styled_line_cache_signature(line: &StyledLine) -> u64 {
     hasher.finish()
 }
 
-fn merge_timeline_output(
-    cached: &mut TimelineVirtualBlock,
-    snapshot: &BlockRecord,
-    max_live_lines: usize,
+fn output_replacement_damage(
+    previous: &TimelineOutputStorage,
+    next: &[StyledLine],
 ) -> TimelineOutputMerge {
-    let old_len = cached.output.len();
-    if !snapshot.is_running() {
-        cached.pending_live_rewrites.clear();
-        let unchanged = matches!(&cached.output, TimelineOutputStorage::Shared(lines)
-            if Arc::ptr_eq(lines, &snapshot.output))
-            && cached.output_start_line == snapshot.output_start_line
-            && old_len == snapshot.output.len();
-        if unchanged {
-            cached.live_gap_before = 0;
-            return TimelineOutputMerge::default();
-        }
-        cached.output = TimelineOutputStorage::Shared(Arc::clone(&snapshot.output));
-        cached.output_start_line = snapshot.output_start_line;
-        cached.live_gap_before = 0;
+    let previous_len = previous.len();
+    let shared = previous_len.min(next.len());
+    let first_changed = (0..shared).find(|index| previous.get(*index) != next.get(*index));
+    if let Some(first_changed) = first_changed {
         let mut merge = TimelineOutputMerge::default();
-        merge.record_structural_reset(old_len, snapshot.output.len());
+        merge.record_range(first_changed, previous_len.max(next.len()));
         return merge;
     }
-
-    let incoming_start = snapshot.output_start_line;
-    let incoming_len = snapshot.output.len();
-    let incoming_end = incoming_start.saturating_add(incoming_len);
-    let mut merge = TimelineOutputMerge::default();
-    let mut pending_live_rewrites = std::mem::take(&mut cached.pending_live_rewrites);
-
-    match &mut cached.output {
-        TimelineOutputStorage::Shared(_) => {
-            cached.output =
-                TimelineOutputStorage::Live(Arc::new(snapshot.output.iter().cloned().collect()));
-            cached.output_start_line = incoming_start;
-            cached.live_gap_before = incoming_start;
-            pending_live_rewrites.clear();
-            merge.record_structural_reset(old_len, snapshot.output.len());
-        }
-        TimelineOutputStorage::Live(lines) => {
-            let lines = Arc::make_mut(lines);
-            let cached_start = cached.output_start_line;
-            let cached_end = cached_start.saturating_add(lines.len());
-            if incoming_len == 0 {
-                // Lifecycle-only snapshots must not erase already accumulated live output and do
-                // not age a quarantined destructive rewrite. The next output-bearing snapshot or
-                // completion is the meaningful presentation boundary.
-            } else if incoming_start > cached_end || incoming_end < cached_start {
-                lines.clear();
-                lines.extend(snapshot.output.iter().cloned());
-                cached.output_start_line = incoming_start;
-                cached.live_gap_before = incoming_start;
-                pending_live_rewrites.clear();
-                merge.record_structural_reset(old_len, snapshot.output.len());
-            } else if incoming_start < cached_start {
-                lines.clear();
-                lines.extend(snapshot.output.iter().cloned());
-                cached.output_start_line = incoming_start;
-                cached.live_gap_before = incoming_start;
-                pending_live_rewrites.clear();
-                merge.record_structural_reset(old_len, snapshot.output.len());
-            } else {
-                // If a shrink-only rewrite survived one later output-bearing snapshot without a
-                // redraw of the same row, treat it as stable and publish it now. This gives
-                // clear+redraw pairs one snapshot to coalesce while still allowing a genuinely
-                // shorter live line to become visible with bounded latency.
-                let mut retained_pending = Vec::with_capacity(pending_live_rewrites.len());
-                for pending in pending_live_rewrites.drain(..) {
-                    if pending.absolute_line >= incoming_start
-                        && pending.absolute_line < incoming_end
-                    {
-                        retained_pending.push(pending);
-                        continue;
-                    }
-                    if let Some(cached_index) = pending
-                        .absolute_line
-                        .checked_sub(cached_start)
-                        .filter(|index| *index < lines.len())
-                        && lines.get(cached_index) != Some(&pending.line)
-                    {
-                        lines[cached_index] = pending.line;
-                        merge.record_row(cached_index);
-                    }
-                }
-                pending_live_rewrites = retained_pending;
-
-                let cached_offset = incoming_start.saturating_sub(cached_start);
-                let overlap = incoming_len.min(lines.len().saturating_sub(cached_offset));
-                for incoming_index in 0..overlap {
-                    let cached_index = cached_offset.saturating_add(incoming_index);
-                    let absolute_line = incoming_start.saturating_add(incoming_index);
-                    let Some(incoming_line) = snapshot.output.get(incoming_index) else {
-                        continue;
-                    };
-
-                    if let Some(pending_index) = pending_live_rewrites
-                        .iter()
-                        .position(|pending| pending.absolute_line == absolute_line)
-                    {
-                        let pending_matches =
-                            pending_live_rewrites[pending_index].line.eq(incoming_line);
-                        let still_shrinking = lines.get(cached_index).is_some_and(|displayed| {
-                            live_line_rewrite_is_destructive(displayed, incoming_line)
-                        });
-                        if still_shrinking && !pending_matches {
-                            // Clear/redraw can span more than two PTY publications. Keep replacing
-                            // the quarantined intermediate with the newest still-shorter version
-                            // instead of briefly painting a partial redraw at another width.
-                            pending_live_rewrites[pending_index].line = incoming_line.clone();
-                            continue;
-                        }
-
-                        // Repeating the same shorter row makes it stable; a non-shrinking row is
-                        // the redraw barrier. Either case ends quarantine and publishes the newest
-                        // content directly, never the earlier erase/partial rewrite.
-                        pending_live_rewrites.swap_remove(pending_index);
-                        if lines.get(cached_index) != Some(incoming_line) {
-                            lines[cached_index] = incoming_line.clone();
-                            merge.record_row(cached_index);
-                        }
-                        continue;
-                    }
-
-                    let Some(previous_line) = lines.get(cached_index) else {
-                        continue;
-                    };
-                    if previous_line == incoming_line {
-                        continue;
-                    }
-                    if live_line_rewrite_is_destructive(previous_line, incoming_line) {
-                        pending_live_rewrites.push(PendingLiveLineRewrite {
-                            absolute_line,
-                            line: incoming_line.clone(),
-                        });
-                        continue;
-                    }
-
-                    lines[cached_index] = incoming_line.clone();
-                    merge.record_row(cached_index);
-                }
-                if incoming_end > cached_end {
-                    let append_from = cached_end.saturating_sub(incoming_start).min(incoming_len);
-                    let old_live_len = lines.len();
-                    lines.extend(snapshot.output.iter().skip(append_from).cloned());
-                    merge.record_range(old_live_len, lines.len());
-                }
-            }
-
-            // Keep the materialized row extent monotonic while a block is live. Rich/tqdm-style
-            // renderers commonly clear their live region and redraw it in a following PTY chunk.
-            // Publishing the intermediate erase as a shorter transcript used to splice rows out
-            // of the virtual list, which made Warp-style bottom anchoring visibly jump between
-            // the cleared and redrawn frames. The authoritative terminal grid may clear cells,
-            // but it does not delete scrollback merely because the live region is temporarily
-            // blank. Preserve the high-water row geometry until the block completes; the final
-            // non-running snapshot above replaces this live cache with the exact retained output.
-            // Shrink-only line rewrites are additionally quarantined for one output-bearing
-            // snapshot above, preventing erase/redraw transport boundaries from flashing a row at
-            // two widths on alternating frames.
-
-            if lines.len() > max_live_lines {
-                let remove = lines.len().saturating_sub(max_live_lines);
-                for _ in 0..remove {
-                    let _ = lines.pop_front();
-                }
-                cached.output_start_line = cached.output_start_line.saturating_add(remove);
-                cached.live_gap_before = cached.output_start_line;
-                pending_live_rewrites.retain(|pending| {
-                    pending.absolute_line >= cached.output_start_line
-                        && pending.absolute_line
-                            < cached.output_start_line.saturating_add(lines.len())
-                });
-                merge.record_structural_reset(old_len, lines.len());
-            }
-        }
+    if previous_len != next.len() {
+        let mut merge = TimelineOutputMerge::default();
+        merge.record_range(shared, previous_len.max(next.len()).max(1));
+        return merge;
     }
-
-    cached.pending_live_rewrites = pending_live_rewrites;
-    merge
+    TimelineOutputMerge::default()
 }
 
 fn virtual_output_total_lines(block: &BlockRecord) -> usize {
@@ -2623,6 +2550,9 @@ fn virtual_output_total_lines(block: &BlockRecord) -> usize {
 struct TimelineVirtualRenderState {
     pane: Entity<PaneView>,
     font_family: SharedString,
+    symbol_font_family: Option<SharedString>,
+    emoji_font_family: Option<SharedString>,
+    nerd_font_family: Option<SharedString>,
     font_size: f32,
     line_height: f32,
     ui_zoom: f32,
@@ -2665,6 +2595,14 @@ struct PanePerformanceMetrics {
     snapshot_output_only_updates: u64,
     terminal_frame_requests: u64,
     terminal_frame_requests_coalesced: u64,
+    terminal_wakeup_output: u64,
+    terminal_wakeup_synchronized: u64,
+    terminal_wakeup_resize: u64,
+    terminal_wakeup_lifecycle: u64,
+    terminal_requested_revision: u64,
+    terminal_paint_revision: u64,
+    terminal_model_revision_after_snapshot: u64,
+    terminal_revision_changed_during_snapshot: u64,
     output_damage_rows: u64,
     last_item_count: usize,
     materialized_items: usize,
@@ -2710,6 +2648,7 @@ struct PanePerformanceMetrics {
     direct_paint_max_ns: u64,
     direct_paint_rows: u64,
     direct_paint_glyphs: u64,
+    direct_paint_glyph_groups: u64,
     direct_paint_background_spans: u64,
     direct_paint_selection_spans: u64,
     direct_paint_decoration_spans: u64,
@@ -2744,6 +2683,14 @@ impl Default for PanePerformanceMetrics {
             snapshot_output_only_updates: 0,
             terminal_frame_requests: 0,
             terminal_frame_requests_coalesced: 0,
+            terminal_wakeup_output: 0,
+            terminal_wakeup_synchronized: 0,
+            terminal_wakeup_resize: 0,
+            terminal_wakeup_lifecycle: 0,
+            terminal_requested_revision: 0,
+            terminal_paint_revision: 0,
+            terminal_model_revision_after_snapshot: 0,
+            terminal_revision_changed_during_snapshot: 0,
             output_damage_rows: 0,
             last_item_count: 0,
             materialized_items: 0,
@@ -2789,6 +2736,7 @@ impl Default for PanePerformanceMetrics {
             direct_paint_max_ns: 0,
             direct_paint_rows: 0,
             direct_paint_glyphs: 0,
+            direct_paint_glyph_groups: 0,
             direct_paint_background_spans: 0,
             direct_paint_selection_spans: 0,
             direct_paint_decoration_spans: 0,
@@ -2872,11 +2820,37 @@ impl PanePerformanceMetrics {
         }
     }
 
-    fn record_terminal_frame_request(&mut self, coalesced: bool) {
+    fn record_terminal_wakeup(
+        &mut self,
+        wakeup: TerminalWakeup,
+        paint_revision: u64,
+        model_revision_after_snapshot: u64,
+    ) {
         self.terminal_frame_requests = self.terminal_frame_requests.saturating_add(1);
-        if coalesced {
-            self.terminal_frame_requests_coalesced =
-                self.terminal_frame_requests_coalesced.saturating_add(1);
+        match wakeup.reason {
+            TerminalWakeupReason::Output => {
+                self.terminal_wakeup_output = self.terminal_wakeup_output.saturating_add(1);
+            }
+            TerminalWakeupReason::SynchronizedOutput => {
+                self.terminal_wakeup_synchronized =
+                    self.terminal_wakeup_synchronized.saturating_add(1);
+            }
+            TerminalWakeupReason::Resize => {
+                self.terminal_wakeup_resize = self.terminal_wakeup_resize.saturating_add(1);
+            }
+            TerminalWakeupReason::Lifecycle => {
+                self.terminal_wakeup_lifecycle = self.terminal_wakeup_lifecycle.saturating_add(1);
+            }
+        }
+        self.terminal_requested_revision = self.terminal_requested_revision.max(wakeup.revision);
+        self.terminal_paint_revision = self.terminal_paint_revision.max(paint_revision);
+        self.terminal_model_revision_after_snapshot = self
+            .terminal_model_revision_after_snapshot
+            .max(model_revision_after_snapshot);
+        if model_revision_after_snapshot > paint_revision {
+            self.terminal_revision_changed_during_snapshot = self
+                .terminal_revision_changed_during_snapshot
+                .saturating_add(1);
         }
     }
 
@@ -3016,6 +2990,9 @@ impl PanePerformanceMetrics {
         self.direct_paint_glyphs = self
             .direct_paint_glyphs
             .saturating_add(snapshot.direct_paint_glyphs);
+        self.direct_paint_glyph_groups = self
+            .direct_paint_glyph_groups
+            .saturating_add(snapshot.direct_paint_glyph_groups);
         self.direct_paint_background_spans = self
             .direct_paint_background_spans
             .saturating_add(snapshot.direct_paint_background_spans);
@@ -3131,6 +3108,7 @@ impl PanePerformanceMetrics {
                 direct_paint_max_ms,
                 direct_paint_rows = self.direct_paint_rows,
                 direct_paint_glyphs = self.direct_paint_glyphs,
+                direct_paint_glyph_groups = self.direct_paint_glyph_groups,
                 direct_paint_background_spans = self.direct_paint_background_spans,
                 direct_paint_selection_spans = self.direct_paint_selection_spans,
                 direct_paint_decoration_spans = self.direct_paint_decoration_spans,
@@ -3161,6 +3139,14 @@ impl PanePerformanceMetrics {
                 snapshot_output_only_updates = self.snapshot_output_only_updates,
                 terminal_frame_requests = self.terminal_frame_requests,
                 terminal_frame_requests_coalesced = self.terminal_frame_requests_coalesced,
+                terminal_wakeup_output = self.terminal_wakeup_output,
+                terminal_wakeup_synchronized = self.terminal_wakeup_synchronized,
+                terminal_wakeup_resize = self.terminal_wakeup_resize,
+                terminal_wakeup_lifecycle = self.terminal_wakeup_lifecycle,
+                terminal_requested_revision = self.terminal_requested_revision,
+                terminal_paint_revision = self.terminal_paint_revision,
+                terminal_model_revision_after_snapshot = self.terminal_model_revision_after_snapshot,
+                terminal_revision_changed_during_snapshot = self.terminal_revision_changed_during_snapshot,
                 output_damage_rows = self.output_damage_rows,
                 pty_cols = dimensions.map_or(0, |value| value.cols),
                 pty_rows = dimensions.map_or(0, |value| value.rows),
@@ -3214,6 +3200,7 @@ impl PanePerformanceMetrics {
                 direct_paint_max_ms,
                 direct_paint_rows = self.direct_paint_rows,
                 direct_paint_glyphs = self.direct_paint_glyphs,
+                direct_paint_glyph_groups = self.direct_paint_glyph_groups,
                 direct_paint_background_spans = self.direct_paint_background_spans,
                 direct_paint_selection_spans = self.direct_paint_selection_spans,
                 direct_paint_decoration_spans = self.direct_paint_decoration_spans,
@@ -3244,6 +3231,14 @@ impl PanePerformanceMetrics {
                 snapshot_output_only_updates = self.snapshot_output_only_updates,
                 terminal_frame_requests = self.terminal_frame_requests,
                 terminal_frame_requests_coalesced = self.terminal_frame_requests_coalesced,
+                terminal_wakeup_output = self.terminal_wakeup_output,
+                terminal_wakeup_synchronized = self.terminal_wakeup_synchronized,
+                terminal_wakeup_resize = self.terminal_wakeup_resize,
+                terminal_wakeup_lifecycle = self.terminal_wakeup_lifecycle,
+                terminal_requested_revision = self.terminal_requested_revision,
+                terminal_paint_revision = self.terminal_paint_revision,
+                terminal_model_revision_after_snapshot = self.terminal_model_revision_after_snapshot,
+                terminal_revision_changed_during_snapshot = self.terminal_revision_changed_during_snapshot,
                 "pane performance sample"
             );
         }
@@ -3522,12 +3517,13 @@ pub struct PaneView {
     tab_lineage_id: TabLineageId,
     session_start_cwd: PathBuf,
     session: Option<SessionHandle>,
-    terminal: Option<Entity<TerminalView>>,
-    terminal_render_active: Option<Arc<AtomicBool>>,
+    terminal_surface: Option<TerminalSurfaceHandle>,
+    terminal_surface_frame: Option<TerminalSurfaceFrame>,
     pty_resize: Option<ResizeHandle>,
     pty_dimensions_state: Arc<Mutex<Option<TerminalDimensions>>>,
     last_pty_dimensions: Option<TerminalDimensions>,
     terminal_cell_width_px: f32,
+    terminal_fallback_fonts: TerminalFallbackFontFamilies,
     composer: Entity<InputState>,
     composer_enhanced: bool,
     composer_focused: bool,
@@ -3595,7 +3591,6 @@ pub struct PaneView {
     timeline_virtual_model: Rc<RefCell<TimelineVirtualModel>>,
     timeline_viewport_pipeline: Rc<RefCell<TimelineViewportPipeline>>,
     performance_metrics: PanePerformanceMetrics,
-    terminal_frame_request_pending: bool,
     render_phase_telemetry: Arc<TimelineRenderPhaseTelemetry>,
     pending_scroll_to_tail: bool,
     pending_submission_scroll_to_tail: bool,
@@ -3647,7 +3642,7 @@ impl std::fmt::Debug for PaneView {
             .field("interaction_mode", &self.snapshot.interaction_mode)
             .field("block_count", &self.snapshot.blocks.len())
             .field("has_session", &self.session.is_some())
-            .field("has_terminal", &self.terminal.is_some())
+            .field("has_terminal", &self.terminal_surface.is_some())
             .field("bootstrap_phase", &self.session_bootstrap_phase)
             .field("overlay_open", &self.overlay.is_some())
             .field("force_classic", &self.force_classic)
@@ -3656,7 +3651,10 @@ impl std::fmt::Debug for PaneView {
     }
 }
 
-fn apply_runtime_terminal_font_fallback(config: &mut AppConfig, window: &mut Window) {
+fn apply_runtime_terminal_font_fallback(
+    config: &mut AppConfig,
+    window: &mut Window,
+) -> TerminalFallbackFontFamilies {
     let installed_families = normalized_font_family_names(
         window
             .text_system()
@@ -3664,6 +3662,7 @@ fn apply_runtime_terminal_font_fallback(config: &mut AppConfig, window: &mut Win
             .into_iter()
             .map(|name| name.to_string()),
     );
+    let fallback_fonts = resolve_terminal_fallback_font_families(&installed_families);
     let requested_family = config.terminal.resolved_font_family().to_owned();
     let runtime_family =
         resolve_runtime_terminal_font_family(&requested_family, &installed_families);
@@ -3675,6 +3674,13 @@ fn apply_runtime_terminal_font_fallback(config: &mut AppConfig, window: &mut Win
         );
         config.terminal.font_family = runtime_family;
     }
+    tracing::debug!(
+        symbol_family = ?fallback_fonts.symbols.as_deref(),
+        emoji_family = ?fallback_fonts.emoji.as_deref(),
+        nerd_family = ?fallback_fonts.nerd.as_deref(),
+        "resolved deterministic terminal fallback families"
+    );
+    fallback_fonts
 }
 
 impl PaneView {
@@ -3862,7 +3868,7 @@ impl PaneView {
         archived_state: Option<(ProjectionSnapshot, String)>,
         spawn_session: bool,
     ) -> Self {
-        apply_runtime_terminal_font_fallback(&mut config, window);
+        let terminal_fallback_fonts = apply_runtime_terminal_font_fallback(&mut config, window);
         if let Some(context) = workspace_context.as_ref()
             && let Some(path) = context.path_environment.clone()
         {
@@ -3945,12 +3951,13 @@ impl PaneView {
             config: config.clone(),
             services,
             session: None,
-            terminal: None,
-            terminal_render_active: None,
+            terminal_surface: None,
+            terminal_surface_frame: None,
             pty_resize: None,
             pty_dimensions_state: Arc::new(Mutex::new(None)),
             last_pty_dimensions: None,
             terminal_cell_width_px: 0.0,
+            terminal_fallback_fonts,
             composer: composer.clone(),
             composer_enhanced: false,
             composer_focused: true,
@@ -4027,7 +4034,6 @@ impl PaneView {
             timeline_virtual_model: Rc::new(RefCell::new(TimelineVirtualModel::default())),
             timeline_viewport_pipeline: Rc::new(RefCell::new(TimelineViewportPipeline::default())),
             performance_metrics: PanePerformanceMetrics::default(),
-            terminal_frame_request_pending: false,
             render_phase_telemetry: Arc::new(TimelineRenderPhaseTelemetry::default()),
             pending_scroll_to_tail: true,
             pending_submission_scroll_to_tail: false,
@@ -4417,44 +4423,18 @@ impl PaneView {
         self.route_focus(self.effective_mode(), window, cx);
     }
 
-    fn sync_pty_dimensions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mode = self.effective_mode();
-        let capture_visible = self.tab_active
-            && (matches!(
-                mode,
-                InteractionMode::ClassicTerminalFallback | InteractionMode::AlternateScreenCapture
-            ) || inline_capture_visible_for(
-                mode,
-                self.inline_capture_expanded,
-                &self.snapshot.pane_kind,
-            ));
-        if let Some(render_active) = self.terminal_render_active.as_ref() {
-            render_active.store(capture_visible, Ordering::Release);
-        }
-        // TerminalView's capture callback runs inside its own entity render, so it cannot mutate
-        // PaneView directly. Pull the latest issued PTY winsize into the pane before deciding which
-        // surface owns geometry. This is also what makes capture -> block transitions resize back
-        // even when the new block dimensions equal the block dimensions from before the capture.
-        if let Some(dimensions) = *self.pty_dimensions_state.lock() {
-            self.last_pty_dimensions = Some(dimensions);
-        }
-        if capture_visible {
-            // TerminalView owns the geometry for real grid/capture surfaces. Sending a second,
-            // independently estimated resize from the block view causes resize oscillation.
-            return;
-        }
+    fn sync_pty_dimensions(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
         let Some(resize) = self.pty_resize.as_ref() else {
             return;
         };
 
+        // One geometry owner: PaneView measures terminal cells once and sends one latest-wins
+        // winsize. The session resize worker applies that same size to both the PTY and the one
+        // authoritative alacritty grid. There is no hidden TerminalView grid to synchronize.
         let viewport = self.timeline_list.viewport_bounds().size;
         if viewport.width <= px(1.0) || viewport.height <= px(1.0) {
-            // Wait for GPUI to measure the actual timeline viewport. The session's startup
-            // dimensions remain in force for this first frame; using the whole window here
-            // would include title/composer/sidebar chrome and create a visible resize oscillation.
             return;
         }
-        // Header/output use px_2 + px_3 on each side: 20 px per edge, 40 px total.
         let horizontal_inset = px(40.0);
         let vertical_inset = px(8.0);
         let usable_width = if viewport.width > horizontal_inset {
@@ -4496,40 +4476,17 @@ impl PaneView {
             pixel_height: ((usable_height / px(1.0)).round() as usize).clamp(1, u16::MAX as usize)
                 as u16,
         };
-        let tracked_pty_dimensions = *self.pty_dimensions_state.lock();
-        if tracked_pty_dimensions != Some(dimensions) {
+        if self.last_pty_dimensions != Some(dimensions) {
             tracing::debug!(
                 cols = dimensions.cols,
                 rows = dimensions.rows,
                 pixel_width = dimensions.pixel_width,
                 pixel_height = dimensions.pixel_height,
-                "resizing PTY from measured timeline viewport"
+                "resizing authoritative PTY/grid geometry"
             );
             resize.resize(dimensions);
             *self.pty_dimensions_state.lock() = Some(dimensions);
-        }
-        self.last_pty_dimensions = Some(dimensions);
-
-        // TerminalView remains the lossless terminal-state mirror while semantic blocks own the
-        // visible surface. Keep that hidden grid on the exact block-mode PTY rows/columns. If the
-        // mirror is left stale, a later alternate-screen takeover can measure a capture canvas
-        // that happens to match the stale grid; gpui-terminal then sees no internal size change
-        // and suppresses its PTY resize callback, leaving Vim/tmux with the old winsize.
-        // TerminalView::resize() changes only its mirror grid and does not invoke the PTY callback,
-        // so block mode keeps one resize owner. Once capture is visible, the early return above
-        // makes TerminalView's measured canvas the sole PTY geometry owner again.
-        if let Some(terminal) = self.terminal.clone() {
-            let (terminal_cols, terminal_rows) = terminal.read(cx).dimensions();
-            if terminal_grid_needs_sync(terminal_cols, terminal_rows, dimensions) {
-                terminal.update(cx, |terminal, _| {
-                    terminal.resize(usize::from(dimensions.cols), usize::from(dimensions.rows));
-                });
-                tracing::debug!(
-                    cols = dimensions.cols,
-                    rows = dimensions.rows,
-                    "synchronized hidden TerminalView grid with block-mode PTY geometry"
-                );
-            }
+            self.last_pty_dimensions = Some(dimensions);
         }
     }
 
@@ -4538,9 +4495,8 @@ impl PaneView {
             session_id,
             pane_id,
             bootstrap_elapsed,
-            reader,
-            terminal_render_active,
-            writer,
+            terminal,
+            terminal_wakeups,
             snapshots,
             events,
             handle,
@@ -4555,7 +4511,8 @@ impl PaneView {
             self.snapshot.cwd = Some(self.session_start_cwd.clone());
         }
         self.session = Some(handle.clone());
-        self.terminal_render_active = Some(terminal_render_active);
+        self.terminal_surface = Some(terminal.clone());
+        self.terminal_surface_frame = Some(terminal.frame_for_viewport());
         self.pty_resize = Some(resize.clone());
         *self.pty_dimensions_state.lock() = None;
         self.last_pty_dimensions = None;
@@ -4575,58 +4532,75 @@ impl PaneView {
         // Tree-sitter enhancement is deferred until a verified native prompt arrives,
         // so neither PTY attachment nor the initial shell handshake can stall tab UX.
 
-        let terminal_config = GpuiTerminalConfig {
-            font_family: self
-                .config
-                .terminal
-                .resolved_font_family()
-                .to_owned()
-                .into(),
-            font_size: px(self.config.effective_terminal_font_size()),
-            cols: 120,
-            rows: 36,
-            scrollback: self.config.terminal.effective_scrollback_lines(),
-            line_height_multiplier: self.config.terminal.line_height,
-            padding: Edges {
-                top: px(8.0),
-                right: px(12.0),
-                bottom: px(8.0),
-                left: px(12.0),
-            },
-            colors: terminal_palette(),
-        };
-        let interrupt_session = handle.clone();
-        let terminal_resize = resize.clone();
-        let terminal_dimensions_state = self.pty_dimensions_state.clone();
-        let terminal = cx.new(|cx| {
-            TerminalView::new(
-                writer,
-                Box::new(IpSemanticColorReader::new(reader)),
-                terminal_config,
-                cx,
-            )
-            .with_resize_callback(move |cols, rows| {
-                let dimensions = TerminalDimensions {
-                    cols: cols.min(u16::MAX as usize) as u16,
-                    rows: rows.min(u16::MAX as usize) as u16,
-                    pixel_width: 0,
-                    pixel_height: 0,
-                };
-                terminal_resize.resize(dimensions);
-                *terminal_dimensions_state.lock() = Some(dimensions);
-            })
-            .with_key_handler(move |event| {
-                if event.keystroke.modifiers.control
-                    && (event.keystroke.key == "c" || event.keystroke.key == "C")
+        let terminal_task = cx.spawn_in(window, async move |this, cx| {
+            while let Ok(wakeup) = terminal_wakeups.recv_async().await {
+                if this
+                    .update_in(cx, |this, _window, cx| {
+                        let Some(surface) = this.terminal_surface.clone() else {
+                            return;
+                        };
+                        let max_live_lines = this.config.blocks.max_live_lines.max(1);
+                        let capture_viewport = matches!(
+                            this.effective_mode(),
+                            InteractionMode::AlternateScreenCapture
+                                | InteractionMode::ClassicTerminalFallback
+                        );
+                        let frame = if surface.active_block().is_some() && !capture_viewport {
+                            surface.frame_for_active_block(max_live_lines)
+                        } else {
+                            surface.frame_for_viewport()
+                        };
+                        if this
+                            .terminal_surface_frame
+                            .as_ref()
+                            .is_some_and(|current| current.revision > frame.revision)
+                        {
+                            return;
+                        }
+                        let was_near_tail = this.pending_scroll_to_tail || this.timeline_at_tail();
+                        let changed_rows = if frame.damage.full {
+                            frame.lines.len()
+                        } else {
+                            frame.damage.rows.len()
+                        };
+                        let paint_revision = frame.revision;
+                        let model_revision_after_snapshot = surface.revision();
+                        this.performance_metrics.record_terminal_wakeup(
+                            wakeup,
+                            paint_revision,
+                            model_revision_after_snapshot,
+                        );
+                        this.terminal_surface_frame = Some(frame);
+                        let presentation_changed = this.sync_timeline_virtual_model();
+                        let urgent = !matches!(wakeup.reason, TerminalWakeupReason::Output);
+                        let repaint = urgent
+                            || was_near_tail
+                            || this.pending_scroll_to_tail
+                            || this.timeline_selection.is_some()
+                            || this.active_search_block.is_some();
+                        this.performance_metrics.record_snapshot_update(
+                            repaint,
+                            false,
+                            presentation_changed,
+                        );
+                        tracing::trace!(
+                            revision = wakeup.revision,
+                            ?wakeup.reason,
+                            changed_rows,
+                            repaint,
+                            "terminal frame gate delivered latest authoritative revision"
+                        );
+                        if repaint {
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
                 {
-                    let _ = interrupt_session.interrupt();
-                    return true;
+                    break;
                 }
-                false
-            })
-            .with_exit_callback(|_, _| {})
+            }
         });
-        self.terminal = Some(terminal);
+        self._tasks.push(terminal_task);
 
         let snapshot_task = cx.spawn_in(window, async move |this, cx| {
             while let Ok(snapshot) = snapshots.recv_async().await {
@@ -4805,10 +4779,10 @@ impl PaneView {
                             old_clipboard_request_id
                                 != this.snapshot.clipboard_request.as_ref().map(|request| request.id),
                         );
-                        // PTY output bytes change the virtual transcript, not shell history,
-                        // workspace startup, completion catalogs or Git state. Keep these semantic
-                        // services off the high-frequency running-output path; each remains driven
-                        // by the lifecycle or metadata transition that can actually affect it.
+                        // Ordinary PTY bytes mutate the authoritative terminal surface and arrive
+                        // here only as low-frequency semantic/lifecycle snapshots. Keep history,
+                        // workspace bootstrap, completion catalogs and Git off the terminal wakeup
+                        // path; each remains driven by metadata that can actually affect it.
                         if semantic_refresh.clipboard {
                             this.handle_clipboard_request(cx);
                         }
@@ -4831,10 +4805,9 @@ impl PaneView {
                         if semantic_refresh.git {
                             this.request_git_refresh(window, cx);
                         }
-                        // When the viewport is above the live tail, incoming progress updates are
-                        // merged into the lossless virtual model but do not repaint an occluded
-                        // bottom row. Scrolling itself will render the latest model, while command
-                        // lifecycle changes still wake the pane immediately.
+                        // Semantic snapshots no longer carry ordinary running cells. When the
+                        // viewport is above the live tail, terminal wakeups are suppressed by the
+                        // dedicated surface task; lifecycle/metadata changes still wake the pane.
                         let repaint = snapshot_repaint_required(
                             was_near_tail,
                             this.pending_scroll_to_tail,
@@ -4850,13 +4823,7 @@ impl PaneView {
                             presentation_changed,
                         );
                         if repaint {
-                            let coalesced = this.terminal_frame_request_pending;
-                            this.performance_metrics
-                                .record_terminal_frame_request(coalesced);
-                            if !coalesced {
-                                this.terminal_frame_request_pending = true;
-                                cx.notify();
-                            }
+                            cx.notify();
                         }
                     })
                     .is_err()
@@ -5465,11 +5432,6 @@ impl PaneView {
             return;
         }
         self.tab_active = active;
-        if !active {
-            if let Some(render_active) = self.terminal_render_active.as_ref() {
-                render_active.store(false, Ordering::Release);
-            }
-        }
         cx.notify();
     }
 
@@ -5533,7 +5495,7 @@ impl PaneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        apply_runtime_terminal_font_fallback(&mut config, window);
+        self.terminal_fallback_fonts = apply_runtime_terminal_font_fallback(&mut config, window);
         let ergonomics_was_enabled = self.config.ergonomics.enabled;
         let running_presentation_changed = self.config.terminal.running_command_presentation
             != config.terminal.running_command_presentation;
@@ -5746,6 +5708,12 @@ impl PaneView {
         self.foreground_input_active_for_mode(self.effective_mode())
     }
 
+    fn effective_terminal_modes(&self) -> TerminalModes {
+        self.terminal_surface_frame
+            .as_ref()
+            .map_or_else(|| self.snapshot.modes.clone(), |frame| frame.modes.clone())
+    }
+
     fn prompt_mode_label(&self) -> String {
         match &self.snapshot.pane_kind {
             PaneKind::Ssh {
@@ -5792,10 +5760,8 @@ impl PaneView {
                 .is_some_and(BlockRecord::is_running)
     }
 
-    fn focus_terminal(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(terminal) = &self.terminal {
-            terminal.read(cx).focus_handle().focus(window);
-        }
+    fn focus_terminal(&self, window: &mut Window, _cx: &mut Context<Self>) {
+        self.foreground_input_focus.focus(window);
     }
 
     fn collapse_inline_capture(&mut self, cx: &mut Context<Self>) {
@@ -11292,6 +11258,52 @@ impl PaneView {
     }
 
     fn render_capture(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let font_size = self.config.effective_terminal_font_size();
+        let line_height = px(font_size * self.config.terminal.line_height);
+        let lines = self
+            .terminal_surface_frame
+            .as_ref()
+            .map(|frame| Arc::clone(&frame.lines))
+            .unwrap_or_else(|| Arc::new(Vec::new()));
+        let rows = lines.iter().enumerate().map(|(line_index, line)| {
+            div()
+                .id(SharedString::from(format!(
+                    "terminal-capture-row-{line_index}"
+                )))
+                .flex()
+                .items_start()
+                .w_full()
+                .min_h(line_height)
+                .children(line.runs.iter().map(|run| {
+                    let foreground = if run.style.inverse {
+                        run.style
+                            .background
+                            .map_or(Palette::background(), domain_color)
+                    } else {
+                        run.style
+                            .foreground
+                            .map_or(Palette::terminal_foreground(), domain_color)
+                    };
+                    let background = if run.style.inverse {
+                        run.style
+                            .foreground
+                            .map(domain_color)
+                            .or(Some(Palette::foreground()))
+                    } else {
+                        run.style.background.map(domain_color)
+                    };
+                    div()
+                        .flex_shrink_0()
+                        .text_color(foreground)
+                        .when(run.style.bold, |this| this.font_weight(FontWeight::BOLD))
+                        .when(run.style.faint, |this| this.opacity(0.68))
+                        .when(run.style.underline, |this| {
+                            this.border_b_1().border_color(foreground)
+                        })
+                        .when_some(background, |this, background| this.bg(background))
+                        .child(run.text.clone())
+                }))
+        });
         div()
             .id("terminal-capture-surface")
             .key_context("NexusTerminalCapture")
@@ -11301,10 +11313,15 @@ impl PaneView {
             .min_h_0()
             .overflow_hidden()
             .bg(Palette::background())
+            .font_family(self.config.terminal.resolved_font_family().to_owned())
+            .text_size(px(font_size))
+            .line_height(line_height)
+            .px_3()
+            .py_2()
             .on_click(cx.listener(|this, _, window, cx| {
                 this.focus_terminal(window, cx);
             }))
-            .when_some(self.terminal.clone(), |this, terminal| this.child(terminal))
+            .children(rows)
     }
 
     fn render_forced_classic_capture(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -11455,7 +11472,13 @@ impl PaneView {
 
     fn sync_timeline_virtual_model(&mut self) -> bool {
         let started = Instant::now();
-        let source_generation = self.snapshot.generation;
+        // Semantic lifecycle and terminal pixels have independent clocks. A running frame must
+        // invalidate the virtual active-block view even when no semantic snapshot changed.
+        let terminal_revision = self
+            .terminal_surface_frame
+            .as_ref()
+            .map_or(0, |frame| frame.revision);
+        let source_generation = self.snapshot.generation.rotate_left(32) ^ terminal_revision;
         let structure_signature = self.timeline_structure_signature();
         let typography_signature = self.timeline_typography_signature();
         let wrap_columns = self.terminal_wrap_columns();
@@ -11492,7 +11515,7 @@ impl PaneView {
             .iter()
             .map(|block| block.id)
             .collect::<Vec<_>>();
-        let max_live_lines = self.config.blocks.max_live_lines.max(1_000);
+        let max_live_lines = self.config.blocks.max_live_lines.max(1);
 
         let mut model = self.timeline_virtual_model.borrow_mut();
         let old_item_count = model.item_count;
@@ -11642,12 +11665,46 @@ impl PaneView {
         presentation_changed
     }
 
+    fn live_surface_output(
+        &self,
+        block: &BlockRecord,
+    ) -> Option<(Arc<Vec<StyledLine>>, u64, usize, usize, bool)> {
+        if !block.is_running() {
+            return None;
+        }
+        let frame = self.terminal_surface_frame.as_ref()?;
+        (frame.block_id == Some(block.id)).then(|| {
+            (
+                Arc::clone(&frame.lines),
+                frame.revision,
+                frame.output_start_line,
+                frame.output_total_lines,
+                frame.truncated_before,
+            )
+        })
+    }
+
     fn refresh_virtual_block_output(
         &self,
         cached: &mut TimelineVirtualBlock,
         block: &BlockRecord,
-        max_live_lines: usize,
+        _max_live_lines: usize,
     ) -> TimelineOutputMerge {
+        let live_surface = self.live_surface_output(block);
+        let source = live_surface.as_ref().map_or_else(
+            || Arc::clone(&block.output),
+            |(lines, _, _, _, _)| Arc::clone(lines),
+        );
+        let source_start = live_surface
+            .as_ref()
+            .map_or(block.output_start_line, |(_, _, start, _, _)| *start);
+        let source_total = live_surface.as_ref().map_or_else(
+            || virtual_output_total_lines(block),
+            |(_, _, _, total, _)| *total,
+        );
+        let source_generation = live_surface
+            .as_ref()
+            .map_or(self.snapshot.generation, |(_, revision, _, _, _)| *revision);
         let query = self
             .block_search_queries
             .get(&block.id)
@@ -11655,65 +11712,43 @@ impl PaneView {
             .filter(|query| !query.is_empty());
         let case_sensitive = self.block_filter_case_sensitive.contains(&block.id);
         let regex_enabled = self.block_filter_regex.contains(&block.id);
-        cached.filter_source_lines = block.output.len();
+        cached.filter_source_lines = source.len();
 
         if let Some(query) = query {
             let matcher = BlockFilterMatcher::new(query, case_sensitive, regex_enabled);
             if matcher.is_valid() {
-                let previous_rows = cached.output.len();
-                let filtered = block
-                    .output
+                let filtered = source
                     .iter()
                     .filter(|line| matcher.matches(&line.plain_text()))
                     .cloned()
                     .collect::<Vec<_>>();
+                let merge = output_replacement_damage(&cached.output, &filtered);
                 cached.output = TimelineOutputStorage::Shared(Arc::new(filtered));
                 cached.output_start_line = 0;
-                cached.output_total_lines = virtual_output_total_lines(block);
+                cached.output_total_lines = source_total;
                 cached.live_gap_before = 0;
                 cached.filter_query = Some(Arc::from(query));
-                cached.pending_live_rewrites.clear();
-                cached.output_generation = cached.output_generation.wrapping_add(1).max(1);
-                let mut merge = TimelineOutputMerge::default();
-                merge.record_structural_reset(previous_rows, cached.output.len());
+                cached.output_generation = source_generation;
                 return merge;
             }
         }
 
-        let was_filtered = cached.filter_query.take().is_some();
-        if was_filtered {
-            let previous_rows = cached.output.len();
-            cached.output = if block.is_running() {
-                TimelineOutputStorage::Live(Arc::new(block.output.iter().cloned().collect()))
-            } else {
-                TimelineOutputStorage::Shared(Arc::clone(&block.output))
-            };
-            cached.output_start_line = block.output_start_line;
-            cached.output_total_lines = virtual_output_total_lines(block);
-            cached.live_gap_before = if block.is_running() {
-                block.output_start_line
-            } else {
-                0
-            };
-            cached.pending_live_rewrites.clear();
-            let mut merge = TimelineOutputMerge::default();
-            merge.record_structural_reset(previous_rows, cached.output.len());
-            return merge;
-        }
-
-        let merge = merge_timeline_output(cached, block, max_live_lines);
-        if merge.changed_from.is_some() {
-            cached.output_generation = cached.output_generation.wrapping_add(1).max(1);
-        }
-        let snapshot_total = virtual_output_total_lines(block);
-        cached.output_total_lines = if block.is_running() {
-            cached
-                .output_total_lines
-                .max(snapshot_total)
-                .max(cached.output_start_line.saturating_add(cached.output.len()))
+        let merge = output_replacement_damage(&cached.output, source.as_slice());
+        cached.filter_query = None;
+        cached.output = TimelineOutputStorage::Shared(source);
+        cached.output_start_line = source_start;
+        cached.output_total_lines = source_total;
+        cached.live_gap_before = if live_surface
+            .as_ref()
+            .is_some_and(|(_, _, _, _, truncated)| *truncated)
+        {
+            1
+        } else if block.is_running() && live_surface.is_none() {
+            block.output_start_line
         } else {
-            snapshot_total
+            0
         };
+        cached.output_generation = source_generation;
         merge
     }
 
@@ -11722,33 +11757,41 @@ impl PaneView {
         block: &BlockRecord,
         collapsed: bool,
     ) -> TimelineVirtualBlock {
-        let output = if block.is_running() {
-            TimelineOutputStorage::Live(Arc::new(block.output.iter().cloned().collect()))
-        } else {
-            TimelineOutputStorage::Shared(Arc::clone(&block.output))
-        };
+        let (output, output_start_line, output_total_lines, output_generation, live_gap_before) =
+            if let Some((lines, revision, start, total, truncated_before)) =
+                self.live_surface_output(block)
+            {
+                (lines, start, total, revision, usize::from(truncated_before))
+            } else {
+                (
+                    Arc::clone(&block.output),
+                    block.output_start_line,
+                    virtual_output_total_lines(block),
+                    self.snapshot.generation,
+                    if block.is_running() {
+                        block.output_start_line
+                    } else {
+                        0
+                    },
+                )
+            };
         let mut virtual_block = TimelineVirtualBlock {
             record: Arc::new(block.clone()),
-            output,
-            output_start_line: block.output_start_line,
-            output_total_lines: virtual_output_total_lines(block),
-            output_generation: 0,
+            output: TimelineOutputStorage::Shared(output),
+            output_start_line,
+            output_total_lines,
+            output_generation,
             item_start: 0,
             collapsed,
             presentation_signature: self.block_presentation_signature(block, collapsed),
-            live_gap_before: if block.is_running() {
-                block.output_start_line
-            } else {
-                0
-            },
+            live_gap_before,
             filter_query: None,
             filter_source_lines: block.output.len(),
-            pending_live_rewrites: Vec::new(),
         };
         self.refresh_virtual_block_output(
             &mut virtual_block,
             block,
-            self.config.blocks.max_live_lines.max(1_000),
+            self.config.blocks.max_live_lines.max(1),
         );
         virtual_block
     }
@@ -11814,6 +11857,9 @@ impl PaneView {
             .effective_terminal_font_size()
             .to_bits()
             .hash(&mut hasher);
+        self.terminal_fallback_fonts.symbols.hash(&mut hasher);
+        self.terminal_fallback_fonts.emoji.hash(&mut hasher);
+        self.terminal_fallback_fonts.nerd.hash(&mut hasher);
         hasher.finish()
     }
 
@@ -12085,6 +12131,21 @@ impl PaneView {
                 .resolved_font_family()
                 .to_owned()
                 .into(),
+            symbol_font_family: self
+                .terminal_fallback_fonts
+                .symbols
+                .clone()
+                .map(SharedString::from),
+            emoji_font_family: self
+                .terminal_fallback_fonts
+                .emoji
+                .clone()
+                .map(SharedString::from),
+            nerd_font_family: self
+                .terminal_fallback_fonts
+                .nerd
+                .clone()
+                .map(SharedString::from),
             font_size: self.config.effective_terminal_font_size(),
             line_height: self.config.terminal.line_height,
             ui_zoom: self.config.appearance.zoom,
@@ -14070,7 +14131,9 @@ impl PaneView {
             return;
         }
 
-        let Some(bytes) = foreground_keystroke_bytes(&event.keystroke, &self.snapshot.modes) else {
+        let Some(bytes) =
+            foreground_keystroke_bytes(&event.keystroke, &self.effective_terminal_modes())
+        else {
             return;
         };
         cx.stop_propagation();
@@ -14104,7 +14167,8 @@ impl PaneView {
             cx.notify();
             return;
         }
-        let bytes = foreground_paste_bytes(&normalized, self.snapshot.modes.bracketed_paste);
+        let bytes =
+            foreground_paste_bytes(&normalized, self.effective_terminal_modes().bracketed_paste);
         self.write_foreground_bytes(bytes, cx);
     }
 
@@ -17115,19 +17179,8 @@ impl PaneView {
     }
 }
 
-fn terminal_grid_needs_sync(
-    terminal_cols: usize,
-    terminal_rows: usize,
-    dimensions: TerminalDimensions,
-) -> bool {
-    terminal_cols != usize::from(dimensions.cols) || terminal_rows != usize::from(dimensions.rows)
-}
-
 impl Render for PaneView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // A rendered frame consumes the coalescing token. Snapshot callbacks that arrive before
-        // the next GPUI frame share one wakeup instead of each requesting a redundant repaint.
-        self.terminal_frame_request_pending = false;
         let render_started = Instant::now();
         self.sync_pty_dimensions(window, cx);
         let mode = self.effective_mode();
@@ -18651,6 +18704,7 @@ fn terminal_selection_spans_for_output_chunk(
 struct TerminalViewportPaintStats {
     rows: usize,
     glyphs: usize,
+    glyph_groups: usize,
     background_spans: usize,
     selection_spans: usize,
     decoration_spans: usize,
@@ -18660,6 +18714,7 @@ impl TerminalViewportPaintStats {
     fn merge(&mut self, other: Self) {
         self.rows = self.rows.saturating_add(other.rows);
         self.glyphs = self.glyphs.saturating_add(other.glyphs);
+        self.glyph_groups = self.glyph_groups.saturating_add(other.glyph_groups);
         self.background_spans = self.background_spans.saturating_add(other.background_spans);
         self.selection_spans = self.selection_spans.saturating_add(other.selection_spans);
         self.decoration_spans = self.decoration_spans.saturating_add(other.decoration_spans);
@@ -18670,17 +18725,16 @@ fn paint_terminal_scene_chunk_at_bounds(
     chunk: &TerminalScenePaintChunk,
     item_bounds: gpui::Bounds<Pixels>,
     selection_spans: &[TerminalSelectionSpan],
+    selection_row_base: u16,
+    line_height: Pixels,
+    font_size: Pixels,
+    horizontal_inset: Pixels,
+    content_bounds: gpui::Bounds<Pixels>,
     state: &TimelineVirtualRenderState,
     window: &mut Window,
 ) -> TerminalViewportPaintStats {
-    let line_height = px(state.font_size * state.line_height);
-    let font_size = px(state.font_size);
     let underline_height = px((state.font_size * 0.08).clamp(1.0, 2.0));
     let strike_height = px((state.font_size * 0.07).clamp(1.0, 2.0));
-    // The direct scene replaces nested `.px_2().px_3()` GPUI elements. Those utility spacings
-    // are rem-scaled, so preserve their 20 px-at-100%-zoom inset instead of hard-coding an
-    // unscaled pixel origin that would drift after Cmd +/- zoom.
-    let horizontal_inset = px(timeline_output_horizontal_padding_px(state.ui_zoom));
     let scene_origin = point(
         item_bounds.origin.x + horizontal_inset,
         item_bounds.origin.y,
@@ -18693,7 +18747,6 @@ fn paint_terminal_scene_chunk_at_bounds(
         px(0.0)
     };
     let scene_bounds = bounds(scene_origin, size(scene_width, scene_height));
-    let content_bounds = window.content_mask().bounds;
     let visible_top = content_bounds.origin.y.max(scene_bounds.origin.y);
     let visible_bottom = (content_bounds.origin.y + content_bounds.size.height)
         .min(scene_bounds.origin.y + scene_bounds.size.height);
@@ -18749,12 +18802,20 @@ fn paint_terminal_scene_chunk_at_bounds(
 
     let selection_color: Hsla = rgba_opacity_local(Palette::accent(), 0.30).into();
     let mut painted_selection_spans = 0usize;
+    let selection_row_end = selection_row_base.saturating_add(chunk.source.visual_row_count);
     for span in selection_spans {
-        let row = usize::from(span.row);
-        if row < first_row || row >= last_row || span.start_column >= span.end_column {
+        if span.row < selection_row_base
+            || span.row >= selection_row_end
+            || span.start_column >= span.end_column
+        {
             continue;
         }
-        let row_top = scene_bounds.origin.y + line_height * f32::from(span.row);
+        let local_row = span.row.saturating_sub(selection_row_base);
+        let row = usize::from(local_row);
+        if row < first_row || row >= last_row {
+            continue;
+        }
+        let row_top = scene_bounds.origin.y + line_height * f32::from(local_row);
         let left = scene_bounds.origin.x + chunk.cell_width * f32::from(span.start_column);
         let width = chunk.cell_width * f32::from(span.end_column - span.start_column);
         window.paint_quad(fill(
@@ -18765,6 +18826,7 @@ fn paint_terminal_scene_chunk_at_bounds(
     }
 
     let mut painted_glyphs = 0usize;
+    let mut glyph_batches = TerminalPaintBatchCounter::default();
     for row_index in first_row..last_row {
         let Some(span) = chunk.source.row_spans.get(row_index) else {
             continue;
@@ -18788,6 +18850,7 @@ fn paint_terminal_scene_chunk_at_bounds(
                 + (line_height - glyph_template.ascent - glyph_template.descent) / 2.0
                 + glyph_template.ascent;
             for glyph in glyph_template.glyphs.iter() {
+                glyph_batches.observe((glyph.font_id, glyph.is_emoji, cell.color_index));
                 let origin = point(glyph_x + glyph.position.x, baseline + glyph.position.y);
                 let result = if glyph.is_emoji {
                     window.paint_emoji(origin, glyph.font_id, glyph.glyph_id, font_size)
@@ -18826,6 +18889,7 @@ fn paint_terminal_scene_chunk_at_bounds(
     TerminalViewportPaintStats {
         rows: last_row.saturating_sub(first_row),
         glyphs: painted_glyphs,
+        glyph_groups: glyph_batches.stats().glyph_groups,
         background_spans: background_end.saturating_sub(background_start),
         selection_spans: painted_selection_spans,
         decoration_spans: decoration_end.saturating_sub(decoration_start),
@@ -18847,6 +18911,9 @@ fn render_terminal_viewport_scene_overlay(
             let started = Instant::now();
             let mut stats = TerminalViewportPaintStats::default();
             let line_height = px(state.font_size * state.line_height);
+            let font_size = px(state.font_size);
+            let horizontal_inset = px(timeline_output_horizontal_padding_px(state.ui_zoom));
+            let content_bounds = window.content_mask().bounds;
             for scene in scenes {
                 let mut visual_row_base = 0u16;
                 for segment in scene.group.segments.iter() {
@@ -18861,24 +18928,15 @@ fn render_terminal_viewport_scene_overlay(
                             line_height * f32::from(segment_rows),
                         ),
                     );
-                    let local_selection = scene
-                        .selection_spans
-                        .iter()
-                        .filter_map(|span| {
-                            let end = visual_row_base.saturating_add(segment_rows);
-                            (span.row >= visual_row_base && span.row < end).then_some(
-                                TerminalSelectionSpan {
-                                    row: span.row.saturating_sub(visual_row_base),
-                                    start_column: span.start_column,
-                                    end_column: span.end_column,
-                                },
-                            )
-                        })
-                        .collect::<Vec<_>>();
                     stats.merge(paint_terminal_scene_chunk_at_bounds(
                         segment,
                         segment_bounds,
-                        &local_selection,
+                        &scene.selection_spans,
+                        visual_row_base,
+                        line_height,
+                        font_size,
+                        horizontal_inset,
+                        content_bounds,
                         &state,
                         window,
                     ));
@@ -18890,6 +18948,7 @@ fn render_terminal_viewport_scene_overlay(
                     started.elapsed(),
                     stats.rows,
                     stats.glyphs,
+                    stats.glyph_groups,
                     stats.background_spans,
                     stats.selection_spans,
                     stats.decoration_spans,
@@ -24239,17 +24298,17 @@ mod tests {
         inline_suggestion_is_safe, internal_command_query, is_backspace_key, is_down_key,
         is_enter_key, is_escape_key, is_internal_command_draft, is_left_key,
         is_overlay_enter_artifact, is_right_key, is_tab_key, is_up_key, known_internal_command,
-        merge_timeline_output, move_picker_selection_by_wheel, normalize_foreground_paste,
-        output_line_offset_to_item_index, picker_is_composer_inverted, prompt_history_matches,
-        remove_inserted_newline_before_cursor, running_command_status,
+        move_picker_selection_by_wheel, normalize_foreground_paste,
+        output_line_offset_to_item_index, output_replacement_damage, picker_is_composer_inverted,
+        prompt_history_matches, remove_inserted_newline_before_cursor, running_command_status,
         selected_timeline_block_ids_for, shell_diagnostics_enabled, skill_gui_arguments,
         snapshot_has_meaningful_activity, snapshot_repaint_required, snapshot_semantic_refreshes,
         stabilized_bootstrap_phase, styled_line_display_width, styled_line_fits_terminal_row,
         styled_line_hard_wrap_ranges, styled_line_slice, syntax_highlight_ranges,
-        terminal_ascii_repertoire, terminal_ascii_row_source, terminal_grid_needs_sync,
-        terminal_hard_wrap_ranges, terminal_row_geometry, terminal_scene_source,
-        timeline_fallback_item_range, timeline_overdraw_pixels, timeline_selection_range_for,
-        timeline_text_drag_exceeded, transcript_line_selection_range, virtual_output_total_lines,
+        terminal_ascii_repertoire, terminal_ascii_row_source, terminal_hard_wrap_ranges,
+        terminal_row_geometry, terminal_scene_source, timeline_fallback_item_range,
+        timeline_overdraw_pixels, timeline_selection_range_for, timeline_text_drag_exceeded,
+        transcript_line_selection_range, virtual_output_total_lines,
         workspace_search_overlay_items, workspace_search_path_key, workspace_search_preview_status,
         workspace_search_row_presentation,
     };
@@ -24471,7 +24530,6 @@ mod tests {
             live_gap_before: 0,
             filter_query: None,
             filter_source_lines: 49,
-            pending_live_rewrites: Vec::new(),
         };
 
         assert_eq!(TIMELINE_OUTPUT_CHUNK_LINES, 24);
@@ -24636,21 +24694,6 @@ mod tests {
     }
 
     #[test]
-    fn hidden_terminal_grid_tracks_block_pty_before_capture_handoff() {
-        let dimensions = TerminalDimensions {
-            cols: 173,
-            rows: 52,
-            pixel_width: 1_440,
-            pixel_height: 900,
-        };
-
-        assert!(terminal_grid_needs_sync(120, 36, dimensions));
-        assert!(terminal_grid_needs_sync(173, 36, dimensions));
-        assert!(terminal_grid_needs_sync(120, 52, dimensions));
-        assert!(!terminal_grid_needs_sync(173, 52, dimensions));
-    }
-
-    #[test]
     fn exact_terminal_width_does_not_create_a_phantom_wrap_row() {
         let exact = terminal_hard_wrap_ranges("123456", 6);
         assert_eq!(exact, vec![0..6]);
@@ -24708,163 +24751,21 @@ mod tests {
     }
 
     #[test]
-    fn live_virtual_output_merges_rewrites_and_appends_without_rebuilding_history() {
-        let mut record = BlockRecord::submitted(
-            SessionId::new(),
-            PaneId::new(),
-            "progress".to_owned(),
-            CommandSource::Typed,
-            None,
-            0,
-        );
-        record.mark_running(true);
-        record.output = Arc::new(vec![test_styled_line("start"), test_styled_line("10%")]);
-        record.output_total_lines = 2;
-        let mut cached = TimelineVirtualBlock {
-            record: Arc::new(record.clone()),
-            output: TimelineOutputStorage::Live(Arc::new(record.output.iter().cloned().collect())),
-            output_start_line: 0,
-            output_total_lines: 2,
-            output_generation: 1,
-            item_start: 0,
-            collapsed: false,
-            presentation_signature: 0,
-            live_gap_before: 0,
-            filter_query: None,
-            filter_source_lines: 2,
-            pending_live_rewrites: Vec::new(),
-        };
-
-        record.output = Arc::new(vec![test_styled_line("20%"), test_styled_line("done")]);
-        record.output_start_line = 1;
-        record.output_total_lines = 3;
-        let merge = merge_timeline_output(&mut cached, &record, 1_000);
-
-        assert_eq!(merge.changed_from, Some(1));
-        assert_eq!(merge.changed_to, Some(3));
-        assert_eq!(merge.changed_rows(), 2);
-        assert_eq!(cached.output.len(), 3);
-        assert_eq!(
-            cached.output.get(0).map(StyledLine::plain_text).as_deref(),
-            Some("start")
-        );
-        assert_eq!(
-            cached.output.get(1).map(StyledLine::plain_text).as_deref(),
-            Some("20%")
-        );
-        assert_eq!(
-            cached.output.get(2).map(StyledLine::plain_text).as_deref(),
-            Some("done")
-        );
-
-        record.output = Arc::new(vec![StyledLine {
-            runs: Vec::new(),
-            wrapped: false,
-        }]);
-        record.output_start_line = 1;
-        record.output_total_lines = 3;
-        let erased = merge_timeline_output(&mut cached, &record, 1_000);
-        assert_eq!(erased.changed_from, None);
-        assert_eq!(cached.pending_live_rewrites.len(), 1);
-        assert_eq!(
-            cached.output.get(1).map(StyledLine::plain_text).as_deref(),
-            Some("20%")
-        );
-
-        record.output = Arc::new(Vec::new());
-        record.output_start_line = 1;
-        record.output_total_lines = 1;
-        let transient_erase = merge_timeline_output(&mut cached, &record, 1_000);
-        assert_eq!(transient_erase.changed_from, None);
-        assert_eq!(cached.pending_live_rewrites.len(), 1);
-        assert_eq!(cached.output.len(), 3);
-        assert_eq!(
-            cached.output.get(0).map(StyledLine::plain_text).as_deref(),
-            Some("start")
-        );
-        assert_eq!(
-            cached.output.get(1).map(StyledLine::plain_text).as_deref(),
-            Some("20%")
-        );
-        assert_eq!(
-            cached.output.get(2).map(StyledLine::plain_text).as_deref(),
-            Some("done")
-        );
-
-        // A partial redraw that is still narrower than the displayed row remains quarantined;
-        // multi-read clear/redraw sequences must not leak a second intermediate width.
-        record.output = Arc::new(vec![test_styled_line("2")]);
-        record.output_start_line = 1;
-        record.output_total_lines = 3;
-        let partial_redraw = merge_timeline_output(&mut cached, &record, 1_000);
-        assert_eq!(partial_redraw.changed_from, None);
-        assert_eq!(cached.pending_live_rewrites.len(), 1);
-        assert_eq!(cached.pending_live_rewrites[0].line.plain_text(), "2");
-        assert_eq!(
-            cached.output.get(1).map(StyledLine::plain_text).as_deref(),
-            Some("20%")
-        );
-
-        // A following redraw for the same absolute row is the coalescing barrier. The cached
-        // presentation jumps directly from the old content to the redraw and never publishes the
-        // transport-boundary erase as a one-frame, shorter line.
-        record.output = Arc::new(vec![
-            test_styled_line("30%"),
+    fn authoritative_surface_replacement_reports_only_changed_tail() {
+        let previous = TimelineOutputStorage::Shared(Arc::new(vec![
+            test_styled_line("stable"),
+            test_styled_line("10%"),
+            test_styled_line("done"),
+        ]));
+        let next = vec![
+            test_styled_line("stable"),
+            test_styled_line("20%"),
             test_styled_line("done again"),
-        ]);
-        record.output_start_line = 1;
-        record.output_total_lines = 3;
-        let redraw = merge_timeline_output(&mut cached, &record, 1_000);
-        assert_eq!(redraw.changed_from, Some(1));
-        assert_eq!(redraw.changed_to, Some(3));
-        assert!(cached.pending_live_rewrites.is_empty());
-        assert_eq!(cached.output.len(), 3);
-        assert_eq!(
-            cached.output.get(1).map(StyledLine::plain_text).as_deref(),
-            Some("30%")
-        );
-        assert_eq!(
-            cached.output.get(2).map(StyledLine::plain_text).as_deref(),
-            Some("done again")
-        );
-
-        // A genuinely shorter live line is still allowed. It is quarantined once, then becomes
-        // authoritative if the next output-bearing snapshot repeats the same shorter row instead
-        // of redrawing it to a wider value.
-        record.output = Arc::new(vec![test_styled_line("3%")]);
-        record.output_start_line = 1;
-        record.output_total_lines = 3;
-        let first_short = merge_timeline_output(&mut cached, &record, 1_000);
-        assert_eq!(first_short.changed_from, None);
-        assert_eq!(cached.pending_live_rewrites.len(), 1);
-        assert_eq!(
-            cached.output.get(1).map(StyledLine::plain_text).as_deref(),
-            Some("30%")
-        );
-
-        let stable_short = merge_timeline_output(&mut cached, &record, 1_000);
-        assert_eq!(stable_short.changed_from, Some(1));
-        assert_eq!(stable_short.changed_rows(), 1);
-        assert!(cached.pending_live_rewrites.is_empty());
-        assert_eq!(
-            cached.output.get(1).map(StyledLine::plain_text).as_deref(),
-            Some("3%")
-        );
-
-        // Completion is the synchronization barrier: the non-running snapshot is authoritative
-        // and may compact trailing rows that were kept only to stabilize live animation.
-        record.output = Arc::new(vec![test_styled_line("final")]);
-        record.output_start_line = 0;
-        record.output_total_lines = 1;
-        record.complete(Some(0), None);
-        let completed = merge_timeline_output(&mut cached, &record, 1_000);
-        assert_eq!(completed.changed_from, Some(0));
-        assert_eq!(completed.changed_rows(), 3);
-        assert_eq!(cached.output.len(), 1);
-        assert_eq!(
-            cached.output.get(0).map(StyledLine::plain_text).as_deref(),
-            Some("final")
-        );
+        ];
+        let damage = output_replacement_damage(&previous, &next);
+        assert_eq!(damage.changed_from, Some(1));
+        assert_eq!(damage.changed_to, Some(3));
+        assert_eq!(damage.changed_rows(), 2);
     }
 
     #[test]

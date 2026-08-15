@@ -10,6 +10,7 @@ ROWS = [
     ("fast-forward-vs16", "|19%|0:00:33|⏩\ufe0f|X"),
     ("hourglass", "|100%|0:00:00|⌛|X"),
     ("hourglass-flowing", "|100%|0:00:00|⏳|X"),
+    ("braille-spinner", "|5%|0:00:09|⠋|X"),
     ("cloud-text", "|50%|0:00:01|☁\ufe0e|X"),
     ("cloud-emoji", "|50%|0:00:01|☁\ufe0f|X"),
     ("two-adjacent", "|99%|0:00:00|☁\ufe0f☁\ufe0f|X"),

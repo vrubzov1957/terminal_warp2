@@ -53,10 +53,10 @@ impl ChannelReader {
         self.pending = first;
         self.cursor = 0;
 
-        // The semantic block renderer is authoritative during ordinary commands, but the
-        // hidden TerminalView still mirrors the byte stream so alternate-screen takeover is
-        // lossless. Coalesce that inactive mirror into bounded batches: this preserves every
-        // byte and terminal state while avoiding one GPUI terminal notification per PTY chunk.
+        // Legacy compatibility adapter only. Iteration 118 no longer constructs this reader in
+        // the live session path: PTY bytes enter the single authoritative TerminalSurfaceHandle.
+        // Keep passive coalescing here for downstream callers/tests that still use the public
+        // adapter, without implying a second terminal model or presentation authority.
         if self.render_active.load(Ordering::Acquire) {
             return true;
         }

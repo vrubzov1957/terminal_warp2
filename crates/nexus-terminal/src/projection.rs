@@ -3,7 +3,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use nexus_domain::{
     BlockId, BlockRecord, BlockStatus, CommandSource, IntegrationTrust, InteractionMode, PaneId,
     PaneKind, PreparedCommand, ProjectionSnapshot, RemoteCwdConfidence, RemoteInteractionMode,
-    SessionId, SessionStatus,
+    SessionId, SessionStatus, StyledLine,
 };
 use percent_encoding::percent_decode_str;
 use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
@@ -19,7 +19,6 @@ const MAX_STARTUP_SNAPSHOT_LINES: usize = 256;
 #[allow(clippy::large_enum_variant)] // Public API: boxing Snapshot would be a breaking type change.
 pub enum ProjectionEvent {
     Snapshot(ProjectionSnapshot),
-    TerminalReply(Vec<u8>),
     ProtocolWarning(String),
 }
 
@@ -29,8 +28,6 @@ pub enum ProjectionEvent {
 pub struct ProjectionEngine {
     parser: Parser,
     performer: SemanticPerformer,
-    snapshot_active_block: Option<BlockId>,
-    snapshot_output_cursor: usize,
 }
 
 impl std::fmt::Debug for ProjectionEngine {
@@ -59,14 +56,12 @@ impl ProjectionEngine {
                 session_id,
                 pane_id,
                 TranscriptLimits {
-                    max_lines: max_live_lines,
+                    max_lines: max_live_lines.min(1_000).max(1),
                     ..TranscriptLimits::default()
                 },
                 max_osc_payload_bytes.clamp(1_024, 1_048_576),
                 allow_file_links,
             ),
-            snapshot_active_block: None,
-            snapshot_output_cursor: 0,
         }
     }
 
@@ -151,7 +146,6 @@ impl ProjectionEngine {
         command: &PreparedCommand,
         private_submission: bool,
     ) -> BlockId {
-        self.performer.flush_active_output();
         let mut block = BlockRecord::submitted(
             self.performer.session_id,
             self.performer.snapshot.pane_id,
@@ -170,8 +164,6 @@ impl ProjectionEngine {
         let id = block.id;
         self.performer.snapshot.blocks.push(block);
         self.performer.snapshot.active_block = Some(id);
-        self.performer.active_transcript.clear();
-        self.performer.active_transcript.set_suppressed(false);
         self.performer.protocol_state = ProtocolState::Submitted;
         self.performer.snapshot.interaction_mode = InteractionMode::InlinePassthrough;
         self.performer.bump_generation(true);
@@ -179,7 +171,6 @@ impl ProjectionEngine {
     }
 
     pub fn record_empty_prompt(&mut self, source: CommandSource) -> BlockId {
-        self.performer.flush_active_output();
         let mut block = BlockRecord::submitted(
             self.performer.session_id,
             self.performer.snapshot.pane_id,
@@ -258,7 +249,6 @@ impl ProjectionEngine {
     }
 
     pub fn child_exited(&mut self, code: Option<i32>) {
-        self.performer.flush_active_output();
         let cwd = self.performer.snapshot.cwd.clone();
         if let Some(block) = self.performer.current_block_mut()
             && !matches!(
@@ -300,56 +290,84 @@ impl ProjectionEngine {
 
     #[must_use]
     pub fn retained_output_lines(&self) -> usize {
-        let active = self.performer.snapshot.active_block;
         self.performer
             .snapshot
             .blocks
             .iter()
-            .filter(|block| Some(block.id) != active)
             .map(|block| block.output.len())
             .sum::<usize>()
-            .saturating_add(if active.is_some() {
-                self.performer.active_transcript.line_count()
-            } else {
-                0
-            })
             .saturating_add(self.performer.startup_transcript.line_count())
     }
 
-    /// Number of logical rows currently changing on the live publication path.
-    /// Completed history is Arc-backed and virtualized, so it must not permanently force
-    /// later short commands onto the slowest snapshot cadence.
+    /// The semantic parser intentionally has no live-output transcript in iteration 118.
     #[must_use]
     pub fn live_output_lines(&self) -> usize {
         if self.performer.snapshot.active_block.is_some() {
-            self.performer.active_transcript.line_count()
+            0
         } else {
             self.performer.startup_transcript.line_count()
         }
     }
 
+    /// Semantic/lifecycle snapshot. Ordinary running terminal cells intentionally do not flow
+    /// through this object: the active block is painted from `TerminalSurfaceHandle`. A block's
+    /// `output` becomes immutable only when the semantic lifecycle completes it.
     #[must_use]
     pub fn snapshot(&mut self) -> ProjectionSnapshot {
-        let active_block = self.performer.snapshot.active_block;
-        if active_block != self.snapshot_active_block {
-            self.snapshot_active_block = active_block;
-            self.snapshot_output_cursor = self.performer.active_transcript.first_retained_line();
-        }
-
-        if active_block.is_some() {
-            self.snapshot_output_cursor = self
-                .performer
-                .flush_snapshot_output_from(self.snapshot_output_cursor);
-        } else {
-            self.snapshot_output_cursor = 0;
+        if self.performer.snapshot.active_block.is_none() {
             self.performer.flush_startup_snapshot();
         }
-
-        // Running output is already an ordered incremental slice and completed output is
-        // shared through Arc. The clone therefore duplicates metadata, not transcript data.
         self.performer
             .snapshot
             .bounded_clone(usize::MAX, usize::MAX)
+    }
+
+    #[must_use]
+    pub fn active_block_id(&self) -> Option<BlockId> {
+        self.performer.snapshot.active_block
+    }
+
+    /// Lifecycle status for the active semantic block. The session uses this only to move the
+    /// terminal start anchor from the pre-submit cursor to the trusted OSC 133;C boundary; live
+    /// terminal cells themselves never come from this semantic model.
+    #[must_use]
+    pub fn active_block_status(&self) -> Option<BlockStatus> {
+        let active = self.performer.snapshot.active_block?;
+        self.performer
+            .snapshot
+            .blocks
+            .iter()
+            .find(|block| block.id == active)
+            .map(|block| block.status)
+    }
+
+    /// Attach one immutable output snapshot captured from the authoritative terminal surface.
+    /// This is the only normal running-block -> historical `StyledLine` materialization boundary.
+    pub fn freeze_completed_output(
+        &mut self,
+        block_id: BlockId,
+        output: Arc<Vec<StyledLine>>,
+        output_start_line: usize,
+        output_total_lines: usize,
+        truncated_before: bool,
+    ) -> bool {
+        let Some(block) = self
+            .performer
+            .snapshot
+            .blocks
+            .iter_mut()
+            .find(|block| block.id == block_id)
+        else {
+            return false;
+        };
+        block.set_materialized_output(
+            output,
+            output_start_line,
+            output_total_lines,
+            truncated_before,
+        );
+        self.performer.bump_generation(true);
+        true
     }
 
     #[must_use]
@@ -357,16 +375,12 @@ impl ProjectionEngine {
         self.performer.snapshot.modes.bracketed_paste
     }
 
-    /// DEC synchronized-output mode (CSI ? 2026 h/l). PTY bytes keep mutating the
-    /// authoritative terminal projection while the session layer may defer presentation
-    /// snapshots until the batch closes or its watchdog expires.
+    /// Semantic observation of DEC synchronized-output mode (CSI ? 2026 h/l). The session
+    /// performs raw-byte framing before this observer and applies released bytes to the single
+    /// authoritative terminal surface; this flag is metadata only.
     #[must_use]
     pub fn synchronized_output_active(&self) -> bool {
         self.performer.snapshot.modes.synchronized_output
-    }
-
-    pub fn take_replies(&mut self) -> Vec<Vec<u8>> {
-        std::mem::take(&mut self.performer.replies)
     }
 
     pub fn take_critical_dirty(&mut self) -> bool {
@@ -390,12 +404,10 @@ enum ProtocolState {
 struct SemanticPerformer {
     session_id: SessionId,
     snapshot: ProjectionSnapshot,
-    active_transcript: TranscriptBuffer,
     startup_transcript: TranscriptBuffer,
     protocol_state: ProtocolState,
     in_prompt: bool,
     in_command_echo: bool,
-    replies: Vec<Vec<u8>>,
     max_osc_payload_bytes: usize,
     allow_file_links: bool,
     authorized_standard_marker: Option<String>,
@@ -413,7 +425,6 @@ impl SemanticPerformer {
         Self {
             session_id,
             snapshot: ProjectionSnapshot::empty(pane_id),
-            active_transcript: TranscriptBuffer::new(limits),
             startup_transcript: TranscriptBuffer::new(TranscriptLimits {
                 max_lines: 1_000,
                 ..limits
@@ -421,7 +432,6 @@ impl SemanticPerformer {
             protocol_state: ProtocolState::WaitingForIntegration,
             in_prompt: false,
             in_command_echo: false,
-            replies: Vec::new(),
             max_osc_payload_bytes,
             allow_file_links,
             authorized_standard_marker: None,
@@ -446,66 +456,11 @@ impl SemanticPerformer {
         self.snapshot.blocks.iter_mut().find(|block| block.id == id)
     }
 
-    fn output_buffer(&mut self) -> &mut TranscriptBuffer {
-        if self.snapshot.active_block.is_some() {
-            &mut self.active_transcript
-        } else {
-            &mut self.startup_transcript
-        }
-    }
-
-    fn flush_active_output(&mut self) {
-        let output = self.active_transcript.styled_lines();
-        let output_start_line = self.active_transcript.first_retained_line();
-        let output_total_lines = self.active_transcript.total_line_count();
-        let truncated = self.active_transcript.truncated_before();
-        if let Some(block) = self.current_block_mut() {
-            block.output = Arc::new(output);
-            block.output_start_line = output_start_line;
-            block.output_total_lines = output_total_lines;
-            block.flags.output_truncated_before = truncated;
-            block.plain_output_cache = None;
-        }
-        self.snapshot.startup_lines = self.startup_transcript.styled_lines();
-    }
-
-    fn flush_snapshot_output_from(&mut self, cursor: usize) -> usize {
-        let first_retained = self.active_transcript.first_retained_line();
-        let output_total_lines = self.active_transcript.total_line_count();
-        let dirty = self.active_transcript.dirty_absolute_range();
-        let (output_start_line, output_end_line) = match dirty {
-            Some(range) => {
-                let start = cursor
-                    .min(range.start)
-                    .max(first_retained)
-                    .min(output_total_lines);
-                let end = if cursor < output_total_lines {
-                    output_total_lines
-                } else {
-                    range.end.min(output_total_lines)
-                };
-                (start, end.max(start))
-            }
-            None if cursor < output_total_lines => (
-                cursor.max(first_retained).min(output_total_lines),
-                output_total_lines,
-            ),
-            None => (output_total_lines, output_total_lines),
-        };
-        let output = self
-            .active_transcript
-            .styled_lines_absolute_range(output_start_line, output_end_line);
-        self.active_transcript.mark_snapshot_clean();
-        let truncated = self.active_transcript.truncated_before();
-        if let Some(block) = self.current_block_mut() {
-            block.output = Arc::new(output);
-            block.output_start_line = output_start_line;
-            block.output_total_lines = output_total_lines;
-            block.flags.output_truncated_before = truncated;
-            block.plain_output_cache = None;
-        }
-        self.flush_startup_snapshot();
-        output_total_lines
+    fn startup_output_buffer(&mut self) -> Option<&mut TranscriptBuffer> {
+        self.snapshot
+            .active_block
+            .is_none()
+            .then_some(&mut self.startup_transcript)
     }
 
     fn flush_startup_snapshot(&mut self) {
@@ -523,7 +478,6 @@ impl SemanticPerformer {
         } else {
             TerminalWidthPolicy::StandardEmojiPresentation
         };
-        self.active_transcript.set_width_policy(policy);
         self.startup_transcript.set_width_policy(policy);
     }
 
@@ -813,7 +767,6 @@ impl SemanticPerformer {
         if let Some(block) = self.current_block_mut() {
             block.mark_running(true);
         }
-        self.active_transcript.clear();
         self.protocol_state = ProtocolState::Running;
         self.snapshot.interaction_mode = InteractionMode::InlinePassthrough;
     }
@@ -830,7 +783,6 @@ impl SemanticPerformer {
     }
 
     fn finish_active_block(&mut self, exit_code: Option<i32>, unreliable: bool) {
-        self.flush_active_output();
         let cwd = self.snapshot.cwd.clone();
         if let Some(block) = self.current_block_mut()
             && !matches!(
@@ -842,7 +794,6 @@ impl SemanticPerformer {
             block.complete(exit_code, cwd);
         }
         self.snapshot.active_block = None;
-        self.active_transcript.clear();
     }
 
     fn mark_desynchronized(&mut self, message: &str) {
@@ -901,7 +852,9 @@ impl SemanticPerformer {
             .and_then(|value| std::str::from_utf8(value).ok())
             .unwrap_or_default();
         if uri.is_empty() {
-            self.output_buffer().set_hyperlink(None);
+            if let Some(buffer) = self.startup_output_buffer() {
+                buffer.set_hyperlink(None);
+            }
             return;
         }
         let accepted = Url::parse(uri).ok().is_some_and(|url| {
@@ -909,8 +862,9 @@ impl SemanticPerformer {
                 || (url.scheme() == "file" && self.allow_file_links)
         });
         if accepted {
-            self.output_buffer()
-                .set_hyperlink(Some(uri.chars().take(2_048).collect()));
+            if let Some(buffer) = self.startup_output_buffer() {
+                buffer.set_hyperlink(Some(uri.chars().take(2_048).collect()));
+            }
         } else {
             self.push_diagnostic("Rejected unsupported OSC 8 hyperlink".to_owned());
         }
@@ -969,7 +923,6 @@ impl SemanticPerformer {
                     } else {
                         InteractionMode::ClassicTerminalFallback
                     };
-                    self.active_transcript.set_suppressed(enabled);
                     if let Some(block) = self.current_block_mut() {
                         block.flags.used_alternate_screen = true;
                         block.flags.interactive = true;
@@ -1014,8 +967,12 @@ impl Perform for SemanticPerformer {
             return;
         }
         self.ensure_unconfirmed_running_for_output();
-        self.output_buffer().print(character);
-        self.bump_generation(false);
+        // Running cells belong exclusively to the authoritative alacritty terminal surface.
+        // Only pre-block/startup output is retained by this metadata parser.
+        if let Some(buffer) = self.startup_output_buffer() {
+            buffer.print(character);
+            self.bump_generation(false);
+        }
     }
 
     fn execute(&mut self, byte: u8) {
@@ -1023,11 +980,14 @@ impl Perform for SemanticPerformer {
             return;
         }
         self.ensure_unconfirmed_running_for_output();
+        let Some(buffer) = self.startup_output_buffer() else {
+            return;
+        };
         match byte {
-            b'\n' | 0x0b | 0x0c => self.output_buffer().line_feed(),
-            b'\r' => self.output_buffer().carriage_return(),
-            0x08 => self.output_buffer().backspace(),
-            b'\t' => self.output_buffer().tab(),
+            b'\n' | 0x0b | 0x0c => buffer.line_feed(),
+            b'\r' => buffer.carriage_return(),
+            0x08 => buffer.backspace(),
+            b'\t' => buffer.tab(),
             _ => return,
         }
         self.bump_generation(false);
@@ -1052,42 +1012,48 @@ impl Perform for SemanticPerformer {
             return;
         }
         self.ensure_unconfirmed_running_for_output();
-        let first = values.first().copied().unwrap_or(1).max(1) as usize;
-        match action {
-            'A' => self.output_buffer().cursor_up(first),
-            'B' => self.output_buffer().cursor_down(first),
-            'C' => self.output_buffer().cursor_forward(first),
-            'D' => self.output_buffer().cursor_back(first),
-            'E' => {
-                self.output_buffer().cursor_down(first);
-                self.output_buffer().carriage_return();
-            }
-            'F' => {
-                self.output_buffer().cursor_up(first);
-                self.output_buffer().carriage_return();
-            }
-            'G' => self.output_buffer().cursor_position(1, first),
-            'H' | 'f' => {
-                let row = values.first().copied().unwrap_or(1).max(1) as usize;
-                let col = values.get(1).copied().unwrap_or(1).max(1) as usize;
-                self.output_buffer().cursor_position(row, col);
-            }
-            'J' => {
+
+        // Full-display clear is semantic because Nexus intentionally mirrors the terminal's
+        // visual-history clear into block visibility. All other active cursor/style operations
+        // are already represented by the authoritative terminal model and are ignored here.
+        if self.snapshot.active_block.is_some() {
+            if action == 'J' {
                 let mode = values.first().copied().unwrap_or(0);
-                self.output_buffer().erase_in_display(mode);
                 if matches!(mode, 2 | 3) && !self.snapshot.modes.alternate_screen {
-                    // Treat the terminal's own full-display erase sequence as the authoritative
-                    // visual-history clear signal. This covers `clear` without parsing command
-                    // text and leaves alternate-screen applications isolated from block history.
                     self.clear_visual_history();
                 }
             }
-            'K' => self
-                .output_buffer()
-                .erase_in_line(values.first().copied().unwrap_or(0)),
-            'm' => self.output_buffer().apply_sgr(&values),
-            's' => self.output_buffer().save_cursor(),
-            'u' => self.output_buffer().restore_cursor(),
+            return;
+        }
+
+        let first = values.first().copied().unwrap_or(1).max(1) as usize;
+        let Some(buffer) = self.startup_output_buffer() else {
+            return;
+        };
+        match action {
+            'A' => buffer.cursor_up(first),
+            'B' => buffer.cursor_down(first),
+            'C' => buffer.cursor_forward(first),
+            'D' => buffer.cursor_back(first),
+            'E' => {
+                buffer.cursor_down(first);
+                buffer.carriage_return();
+            }
+            'F' => {
+                buffer.cursor_up(first);
+                buffer.carriage_return();
+            }
+            'G' => buffer.cursor_position(1, first),
+            'H' | 'f' => {
+                let row = values.first().copied().unwrap_or(1).max(1) as usize;
+                let col = values.get(1).copied().unwrap_or(1).max(1) as usize;
+                buffer.cursor_position(row, col);
+            }
+            'J' => buffer.erase_in_display(values.first().copied().unwrap_or(0)),
+            'K' => buffer.erase_in_line(values.first().copied().unwrap_or(0)),
+            'm' => buffer.apply_sgr(&values),
+            's' => buffer.save_cursor(),
+            'u' => buffer.restore_cursor(),
             'n' => {}
             _ => return,
         }
@@ -1095,13 +1061,16 @@ impl Perform for SemanticPerformer {
     }
 
     fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
-        if self.in_prompt || self.in_command_echo {
+        if self.in_prompt || self.in_command_echo || self.snapshot.active_block.is_some() {
             return;
         }
+        let Some(buffer) = self.startup_output_buffer() else {
+            return;
+        };
         match (intermediates, byte) {
-            (_, b'7') => self.output_buffer().save_cursor(),
-            (_, b'8') => self.output_buffer().restore_cursor(),
-            (_, b'c') => self.output_buffer().reset_style(),
+            (_, b'7') => buffer.save_cursor(),
+            (_, b'8') => buffer.restore_cursor(),
+            (_, b'c') => buffer.reset_style(),
             _ => return,
         }
         self.bump_generation(false);
@@ -1163,11 +1132,24 @@ fn sanitize_catalog_value(value: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nexus_domain::{CommandSource, PaneKind, RemoteInteractionMode};
+    use nexus_domain::{CommandSource, PaneKind, RemoteInteractionMode, StyledRun, TextStyle};
     use std::path::Path;
 
     fn command(value: &str) -> PreparedCommand {
         PreparedCommand::prepare(value, CommandSource::Typed).expect("valid command")
+    }
+
+    fn plain_line(text: impl Into<String>) -> StyledLine {
+        let text = text.into();
+        StyledLine {
+            runs: vec![StyledRun {
+                cell_widths: vec![1; text.chars().count()],
+                text,
+                style: TextStyle::default(),
+                hyperlink: None,
+            }],
+            wrapped: false,
+        }
     }
 
     fn osc(value: &str) -> Vec<u8> {
@@ -1379,7 +1361,16 @@ mod tests {
         assert!(snapshot.shell_integration_detected());
         assert_eq!(snapshot.blocks.len(), 1);
         assert_eq!(snapshot.blocks[0].exit_code, Some(0));
-        assert_eq!(snapshot.blocks[0].plain_output(), "hello");
+        assert!(snapshot.blocks[0].output.is_empty());
+        let block_id = snapshot.blocks[0].id;
+        assert!(engine.freeze_completed_output(
+            block_id,
+            Arc::new(vec![plain_line("hello")]),
+            0,
+            1,
+            false,
+        ));
+        assert_eq!(engine.snapshot().blocks[0].plain_output(), "hello");
     }
 
     #[test]
@@ -1580,7 +1571,7 @@ mod tests {
     }
 
     #[test]
-    fn published_snapshot_materializes_only_incremental_running_output() {
+    fn running_snapshot_keeps_live_cells_out_of_semantic_payload() {
         let mut engine = ProjectionEngine::new(
             SessionId::new(),
             PaneId::new(),
@@ -1589,61 +1580,49 @@ mod tests {
             true,
         );
         engine.submit_command(&command("generate output"));
-        let initial = engine.snapshot();
-        assert!(initial.blocks[0].output.is_empty());
-
-        for index in 0..100 {
+        for index in 0..150 {
             engine.advance(format!("line {index}\r\n").as_bytes());
         }
+
         let first = engine.snapshot();
-        assert_eq!(first.blocks[0].output_start_line, 0);
-        assert_eq!(first.blocks[0].output_total_lines, 100);
-        assert_eq!(first.blocks[0].output.len(), 100);
-        assert!(!first.blocks[0].flags.output_truncated_before);
-
-        for index in 100..150 {
-            engine.advance(format!("line {index}\r\n").as_bytes());
-        }
         let second = engine.snapshot();
-        assert_eq!(second.blocks[0].output_start_line, 100);
-        assert_eq!(second.blocks[0].output_total_lines, 150);
-        assert_eq!(second.blocks[0].output.len(), 50);
-        assert_eq!(second.blocks[0].output[0].plain_text(), "line 100");
-        assert_eq!(second.blocks[0].output[49].plain_text(), "line 149");
-        assert!(engine.retained_output_lines() >= 150);
+        assert!(first.blocks[0].is_running());
+        assert!(first.blocks[0].output.is_empty());
+        assert_eq!(first.blocks[0].output_total_lines, 0);
+        assert!(second.blocks[0].output.is_empty());
+        assert_eq!(engine.live_output_lines(), 0);
 
-        engine.advance(b"\x1b[3A\r\x1b[2Krewritten 147");
-        let multi_line_rewrite = engine.snapshot();
-        assert_eq!(multi_line_rewrite.blocks[0].output_start_line, 147);
-        assert_eq!(multi_line_rewrite.blocks[0].output_total_lines, 150);
-        assert_eq!(multi_line_rewrite.blocks[0].output.len(), 1);
-        assert_eq!(
-            multi_line_rewrite.blocks[0].output[0].plain_text(),
-            "rewritten 147"
-        );
-
-        engine.advance(b"\x1b[149;1H\x1b[2K");
-        let erased_middle_row = engine.snapshot();
-        assert_eq!(erased_middle_row.blocks[0].output_start_line, 148);
-        assert_eq!(erased_middle_row.blocks[0].output_total_lines, 150);
-        assert_eq!(erased_middle_row.blocks[0].output.len(), 1);
-        assert!(erased_middle_row.blocks[0].output[0].runs.is_empty());
-
-        engine.advance(b"\x1b[151;1Hprogress 0%");
-        let progress = engine.snapshot();
-        assert_eq!(progress.blocks[0].output_start_line, 150);
-        assert_eq!(progress.blocks[0].output_total_lines, 151);
-        assert_eq!(progress.blocks[0].output.len(), 1);
-        engine.advance(b"\rprogress 100%");
-        let rewritten = engine.snapshot();
-        assert_eq!(rewritten.blocks[0].output_start_line, 150);
-        assert_eq!(rewritten.blocks[0].output_total_lines, 151);
-        assert_eq!(rewritten.blocks[0].output.len(), 1);
-        assert_eq!(rewritten.blocks[0].output[0].plain_text(), "progress 100%");
+        // The semantic parser never materializes running terminal cells. The session freezes one
+        // authoritative terminal-surface snapshot at completion and injects it exactly once.
+        let block_id = first.blocks[0].id;
+        engine.child_exited(Some(0));
+        let lines = (0..150)
+            .map(|index| plain_line(format!("line {index}")))
+            .collect::<Vec<_>>();
+        assert!(engine.freeze_completed_output(block_id, Arc::new(lines), 0, 150, false));
+        let completed = engine.snapshot();
+        assert!(!completed.blocks[0].is_running());
+        assert_eq!(completed.blocks[0].output.len(), 150);
+        assert_eq!(completed.blocks[0].output[0].plain_text(), "line 0");
+        assert_eq!(completed.blocks[0].output[149].plain_text(), "line 149");
     }
 
     #[test]
-    fn completed_snapshot_reuses_full_retained_output() {
+    fn active_plain_text_does_not_publish_running_output_generations() {
+        let mut engine = engine();
+        engine.submit_command(&command("stream"));
+        engine.advance(b"x");
+        let running_generation = engine.snapshot().generation;
+        engine.advance(&vec![b'x'; 16 * 1024]);
+        let after = engine.snapshot();
+        assert_eq!(after.generation, running_generation);
+        assert!(after.blocks[0].output.is_empty());
+        assert_eq!(after.blocks[0].output_total_lines, 0);
+        assert_eq!(engine.live_output_lines(), 0);
+    }
+
+    #[test]
+    fn completed_snapshot_reuses_authoritative_frozen_output_arc() {
         let mut engine = ProjectionEngine::new(
             SessionId::new(),
             PaneId::new(),
@@ -1653,7 +1632,7 @@ mod tests {
         );
         advance_trusted_marker(&mut engine, "A");
         advance_trusted_marker(&mut engine, "B");
-        engine.submit_command(&command("generate output"));
+        let block_id = engine.submit_command(&command("generate output"));
         advance_trusted_marker(&mut engine, "C");
         for index in 0..1_000 {
             engine.advance(format!("line {index}\r\n").as_bytes());
@@ -1661,6 +1640,10 @@ mod tests {
         let private_done = trusted_marker(&engine, "D");
         engine.advance(&private_done);
         engine.advance(&osc("133;D;0"));
+        let lines = (0..1_000)
+            .map(|index| plain_line(format!("line {index}")))
+            .collect::<Vec<_>>();
+        assert!(engine.freeze_completed_output(block_id, Arc::new(lines), 0, 1_000, false));
 
         let first = engine.snapshot();
         let second = engine.snapshot();

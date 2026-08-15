@@ -67,6 +67,8 @@ pub struct BlockRecord {
     pub exit_code: Option<i32>,
     pub signal: Option<i32>,
     pub duration_ms: Option<u64>,
+    /// Immutable output for completed/restored history. While a block is running this stays
+    /// empty; the UI reads live cells from the authoritative terminal surface for that pane.
     pub output: Arc<Vec<StyledLine>>,
     #[serde(default)]
     pub output_start_line: usize,
@@ -138,6 +140,28 @@ impl BlockRecord {
         self.completed_at = Some(completed);
         let started = self.started_at.unwrap_or(self.created_at);
         self.duration_ms = (completed - started).whole_milliseconds().try_into().ok();
+        self.refresh_plain_output_cache();
+    }
+
+    /// Install the immutable output frozen from the authoritative terminal surface. Running
+    /// blocks intentionally keep `output` empty; this method is called only at a lifecycle
+    /// materialization boundary or while restoring persisted history.
+    pub fn set_materialized_output(
+        &mut self,
+        output: Arc<Vec<StyledLine>>,
+        output_start_line: usize,
+        output_total_lines: usize,
+        truncated_before: bool,
+    ) {
+        self.output = output;
+        self.output_start_line = output_start_line;
+        self.output_total_lines =
+            output_total_lines.max(self.output_start_line.saturating_add(self.output.len()));
+        self.flags.output_truncated_before = truncated_before || self.output_start_line > 0;
+        self.refresh_plain_output_cache();
+    }
+
+    fn refresh_plain_output_cache(&mut self) {
         let estimated_bytes = self
             .output
             .iter()

@@ -1,0 +1,27 @@
+# Iteration 118 deterministic terminal fallback pack.
+# Replace placeholder files with the exact downloaded payloads before the target-macOS build.
+# Runtime registration validates every sfnt payload before advertising deterministic fallback.
+payload_state = "placeholders"
+
+[[family]]
+role = "nerd_pua"
+family = "Hack Nerd Font"
+required = true
+faces = [
+  "HackNerdFont-Regular.ttf",
+  "HackNerdFont-Bold.ttf",
+  "HackNerdFont-Italic.ttf",
+  "HackNerdFont-BoldItalic.ttf",
+]
+
+[[family]]
+role = "color_emoji"
+family = "Noto Color Emoji"
+required = true
+faces = ["NotoColorEmoji-Regular.ttf"]
+
+[[family]]
+role = "symbols2"
+family = "Noto Sans Symbols 2"
+required = true
+faces = ["NotoSansSymbols2-Regular.ttf"]

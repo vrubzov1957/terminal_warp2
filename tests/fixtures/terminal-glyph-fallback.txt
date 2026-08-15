@@ -1,0 +1,16 @@
+# Iteration 118 terminal glyph/fallback acceptance fixture.
+# Keep ASCII neighbors so terminal cell origins can be compared frame-to-frame.
+ASCII |A|0|_|/|-|
+FAST_FORWARD plain: X⏩Y
+FAST_FORWARD VS15: X⏩︎Y
+FAST_FORWARD VS16: X⏩️Y
+HOURGLASS plain: X⏳Y
+HOURGLASS VS15: X⏳︎Y
+HOURGLASS VS16: X⏳️Y
+BRAILLE: X⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏Y
+WARNING_CHECK_REFRESH: X⚠Y X✅Y X🔄Y
+NERD_PUA: XY
+ZWJ: X👩‍💻Y
+MODIFIER: X👍🏽Y
+FLAG: X🇷🇴Y
+RIGHT_EDGE_PAD: ............................................................|⏩|⠋|⏳|END

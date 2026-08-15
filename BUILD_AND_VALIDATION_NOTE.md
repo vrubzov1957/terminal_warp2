@@ -1,3 +1,25 @@
+# Iteration 117 validation note
+
+Iteration 117 continues from authoritative `archive_v116.zip`. The remaining Rich flicker is treated as a producer/presentation-boundary problem: ordinary multi-row redraw bytes may cross PTY read boundaries, while a semantic snapshot freezes the state at publication time. The projection worker now drains bounded already-queued PTY bursts before framing/projection and gives ordinary unsynchronized output a 2 ms quiet-window, force-publishing within 17 ms under continuous output. The same iteration adds deterministic symbol/emoji/Nerd fallback selection and removes small per-row direct-paint allocation overhead.
+
+The packaging host still has no Rust toolchain, `just`, `zsh`, macOS GPUI runtime or Instruments. Run on the target Mac before promotion:
+
+```bash
+./scripts/bootstrap-macos.sh
+just verify-gpui-patch
+cargo fmt --all -- --check
+./scripts/cargo-nexus.sh check --workspace --all-targets --all-features
+./scripts/cargo-nexus.sh clippy --workspace --all-targets --all-features -- -D warnings
+./scripts/cargo-nexus.sh test --workspace --all-features
+./scripts/cargo-nexus.sh build --release --workspace --all-features
+python3 scripts/static-validate.py
+python3 scripts/validate-iteration-117.py
+./scripts/perf-iteration-117.sh
+just run
+```
+
+Live acceptance must repeat the exact user Rich workload and compare the 1.png–6.png behavior against Warp at matched geometry. Record `pty_read_chunks`, `projection_read_batches`, `projection_coalesced_chunks`, frame-gate counters, direct-paint/glyph counters, CPU and PTY-to-frame p95. The ordinary tiny-write fixture and `--dec2026` fixture must both remain coherent; plain technical/Braille glyphs should use the resolved text-symbol family when available while explicit VS16 remains emoji.
+
 # Iteration 116 validation note
 
 Iteration 116 is based on the authoritative `archive_v15.zip` snapshot and implements the iteration-116 renderer research plan: stable ordinary frame pacing, row-local live-output cache revisions, direct fixed-cell selection overlay, centralized ambiguous-symbol presentation, atomic fixed-geometry font picker, validated line-height editing, and terminal-busy mascot suppression.
@@ -1340,3 +1362,10 @@ Focused acceptance:
 8. In `Matches` and `Full`, verify all expected matched areas remain highlighted. Rapidly switch result files and toggle modes while tracing: stale preview generations must not replace the active file, filesystem reads/match discovery must remain in the preview worker, and idle/scroll paint must not become a continuous rerender loop.
 9. Test repeated UTF-8/Cyrillic matches. Highlight byte ranges must not split code points or panic.
 10. Test a high-result query and rapidly press Tab. Interaction should remain immediate; grouping is one-pass over the bounded result set and must not exhibit result-count-squared latency.
+
+## Iteration 118 authoritative terminal surface and Rich coherence
+
+Iteration 118 intentionally supersedes the live-output implementation mechanics from iterations 67–69 and 115–117. Running cells are sourced from one `TerminalSurfaceHandle` / `alacritty_terminal::Term`; semantic snapshots no longer carry ordinary running cells. Presentation uses a capacity-1 latest-wins wakeup and ~60 Hz gate. The 2 ms settle and pending live-row rewrite quarantine are removed.
+
+Dependency-free gate: `python3 scripts/validate-iteration-118.py`.
+Target native gates remain `cargo fmt --all -- --check`, workspace check, Clippy `-D warnings`, workspace tests and release build. Fallback TTF slots may be empty in source handoff; replace all six files under `assets/fonts/fallback/` with the real payloads before visual parity testing.

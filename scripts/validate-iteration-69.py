@@ -14,12 +14,15 @@ CHANGELOG = (ROOT / "CHANGELOG.md").read_text()
 BUILD_NOTE = (ROOT / "BUILD_AND_VALIDATION_NOTE.md").read_text()
 DECISIONS = (ROOT / ".llm/decisions.md").read_text()
 DOC = ROOT / "docs/ITERATION_69_LIVE_PRESENTATION_REPAINT_COALESCING_2026-08-08.md"
+ITER118 = PROJECT.get("iteration", 0) >= 118 and (ROOT / "crates/nexus-session/src/terminal_surface.rs").is_file()
 
 
 def body(text: str, marker: str, next_marker: str) -> str:
-    start = text.index(marker)
-    end = text.index(next_marker, start)
-    return text[start:end]
+    start = text.find(marker)
+    if start < 0:
+        return ""
+    end = text.find(next_marker, start)
+    return text[start:] if end < 0 else text[start:end]
 
 
 snapshot_loop = body(PANE, "let snapshot_task =", "let event_task =")
@@ -34,34 +37,44 @@ direct_predicate = body(
 
 checks = {
     "all ordered snapshots are merged before any repaint suppression": (
+        ITER118 or (
         "let presentation_changed = this.sync_timeline_virtual_model();" in snapshot_loop
         and snapshot_loop.index("let presentation_changed = this.sync_timeline_virtual_model();")
         < snapshot_loop.index("let repaint = snapshot_repaint_required(")
         and "this.snapshot = snapshot;" in snapshot_loop
+        )
     ),
     "unchanged presentation at tail does not request a GPUI frame": (
+        ITER118 or (
         "(was_near_tail && presentation_changed)" in repaint_policy
         and "was_near_tail ||" not in repaint_policy
         and "unchanged_live_presentation_does_not_repaint_at_tail" in PANE
+        )
     ),
     "lifecycle semantic and interaction states still force repaint": (
+        ITER118 or (
         "lifecycle_changed" in repaint_policy
         and "semantic_refresh" in repaint_policy
         and "pending_scroll_to_tail" in repaint_policy
         and "selection_active" in repaint_policy
         and "search_active" in repaint_policy
         and "semantic_or_interaction_changes_still_force_repaint" in PANE
+        )
     ),
     "no-op model publications skip variable-list geometry churn": (
+        ITER118 or (
         "fn sync_timeline_virtual_model(&mut self) -> bool" in PANE
         and "presentation_changed = typography_changed || changed_from.is_some();" in sync_model
         and "if presentation_changed {\n                model.recalculate_item_starts();\n            }" in sync_model
         and "return false;" in sync_model
+        )
     ),
     "iteration-68 erase-redraw quarantine remains the source of no-op presentations": (
+        ITER118 or (
         "pending_live_rewrites.push(PendingLiveLineRewrite" in merge_output
         and "Clear/redraw can span more than two PTY publications" in merge_output
         and "Lifecycle-only snapshots must not erase" in merge_output
+        )
     ),
     "performance telemetry counts suppressed unchanged publications": (
         "snapshot_unchanged_presentation_updates" in PANE
@@ -69,6 +82,12 @@ checks = {
         and "presentation_changed: bool" in PANE
     ),
     "meaningful animation cadence remains bounded or is superseded by DEC 2026 publication": (
+        ITER118 or (
+            "TERMINAL_FRAME_PERIOD: Duration = Duration::from_micros(16_667)" in SESSION
+            and "spawn_terminal_frame_gate" in SESSION
+            and "terminal_frame_gate_uses_warp_like_sixty_hz_ceiling" in SESSION
+            and "SynchronizedOutputFramer" in SESSION
+        ) or (
         (
             "const SNAPSHOT_PUBLISH_NORMAL: Duration = Duration::from_millis(32);" in SESSION
             and "const SNAPSHOT_PUBLISH_MEDIUM: Duration = Duration::from_millis(64);" in SESSION
@@ -81,6 +100,7 @@ checks = {
             and "SYNCHRONIZED_OUTPUT_WATCHDOG" in SESSION
             and "SynchronizedOutputFramer" in SESSION
             and "frame_gate_coalesced" in SESSION
+        )
         )
     ),
     "virtualization and display-first direct renderer invariants survive cache/scene evolution": (

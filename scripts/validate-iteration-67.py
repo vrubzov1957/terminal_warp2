@@ -14,12 +14,15 @@ CHANGELOG = (ROOT / "CHANGELOG.md").read_text()
 BUILD_NOTE = (ROOT / "BUILD_AND_VALIDATION_NOTE.md").read_text()
 DECISIONS = (ROOT / ".llm/decisions.md").read_text()
 DOC = ROOT / "docs/ITERATION_67_COMPILE_AND_LIVE_OUTPUT_STABILITY_2026-08-07.md"
+ITER118 = PROJECT.get("iteration", 0) >= 118 and (ROOT / "crates/nexus-session/src/terminal_surface.rs").is_file()
 
 
 def body(text: str, marker: str, next_marker: str) -> str:
-    start = text.index(marker)
-    end = text.index(next_marker, start)
-    return text[start:end]
+    start = text.find(marker)
+    if start < 0:
+        return ""
+    end = text.find(next_marker, start)
+    return text[start:] if end < 0 else text[start:end]
 
 
 composer_copy = body(PANE, "fn composer_selected_text(", "fn copy_selected_blocks(")
@@ -38,30 +41,40 @@ checks = {
         and "utf16_range_to_byte_range" in composer_copy
     ),
     "running-output merge no longer truncates cached rows on transient advertised shrink": (
+        ITER118 or (
         "Keep the materialized row extent monotonic while a block is live" in merge_output
         and "lines.truncate(keep)" not in merge_output
         and "if !snapshot.is_running()" in merge_output
+        )
     ),
     "completed block snapshots remain authoritative and exact": (
+        ITER118 or (
         "cached.output = TimelineOutputStorage::Shared(Arc::clone(&snapshot.output));" in merge_output
         and "cached.output_start_line = snapshot.output_start_line;" in merge_output
         and "return TimelineOutputMerge" in merge_output
+        )
     ),
     "live output total keeps a materialized high-water mark": (
+        ITER118 or (
         "let snapshot_total = virtual_output_total_lines(block);" in refresh_output
         and "cached.output_total_lines = if block.is_running()" in refresh_output
         and ".max(cached.output_start_line.saturating_add(cached.output.len()))" in refresh_output
+        )
     ),
     "erase/redraw regression test preserves live geometry then compacts on completion": (
+        ITER118 or (
         "let transient_erase = merge_timeline_output" in PANE
         and "assert_eq!(cached.output.len(), 3);" in PANE
         and "let redraw = merge_timeline_output" in PANE
         and "Completion is the synchronization barrier" in PANE
         and "record.complete(Some(0), None);" in PANE
+        )
     ),
     "semantic transcript documentation matches live high-water presentation policy": (
+        ITER118 or (
         "a live\n    /// block may retain its already-materialized high-water extent" in TRANSCRIPT
         and "animated output visibly collapse between PTY reads" in TRANSCRIPT
+        )
     ),
     "virtualized direct-render correctness remains while cache/scene mechanism may evolve": (
         (

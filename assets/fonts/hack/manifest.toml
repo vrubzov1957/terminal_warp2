@@ -1,25 +1,31 @@
 family = "Hack"
 upstream_version = "3.003"
 source = "official Source Foundry Hack release"
-payload_state = "placeholder"
+payload_state = "bundled"
 
 [[face]]
 style = "Regular"
 path = "Hack-Regular.ttf"
+sha256 = "15f55cc0c85a2988d2b4b3a8cdb5d77fdfbaf319e1bb5309d725db9818fb7125"
+size_bytes = 309408
 
 [[face]]
 style = "Bold"
 path = "Hack-Bold.ttf"
+sha256 = "5bbf531eff7f8a0c2559c9a0656718e2828a012a9b1f60b5f54006d59a4de8d4"
+size_bytes = 317628
 
 [[face]]
 style = "Italic"
 path = "Hack-Italic.ttf"
+sha256 = "096fb67a2b85f3c866e9cb3e965b27c2c10b977315f4d3d7f095674be35091c1"
+size_bytes = 316156
 
 [[face]]
 style = "Bold Italic"
 path = "Hack-BoldItalic.ttf"
+sha256 = "64f74a079700b7dfe128551a1e28875d5ba980971e55f5e0f0596e37bdc6a6bc"
+size_bytes = 322288
 
-# Packaging host could not reach the upstream release. The four TTF paths are
-# intentionally zero-byte placeholders permitted by the iteration request.
-# Replace all four with a single verified official release and add its complete
-# license texts before distributing the real font binaries.
+# The iteration-116 archive already contains non-empty Hack 3.003 faces. Runtime registration
+# remains guarded in nexus-app so an empty/corrupt future package cannot be advertised as bundled.

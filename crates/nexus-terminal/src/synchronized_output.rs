@@ -53,6 +53,7 @@ pub struct SynchronizedOutputFramer {
     /// and CLOSE are meaningful.
     pending: Vec<u8>,
     last_activated_at: Option<Instant>,
+    activation_count: u64,
 }
 
 impl SynchronizedOutputFramer {
@@ -64,6 +65,7 @@ impl SynchronizedOutputFramer {
             payload: Vec::new(),
             pending: Vec::with_capacity(OPEN_MARKER.len().saturating_sub(1)),
             last_activated_at: None,
+            activation_count: 0,
         }
     }
 
@@ -75,6 +77,12 @@ impl SynchronizedOutputFramer {
     #[must_use]
     pub fn buffered_bytes(&self) -> usize {
         self.payload.len().saturating_add(self.pending.len())
+    }
+
+    /// Monotonic count of DEC 2026 synchronized frames opened by the byte stream.
+    #[must_use]
+    pub fn activation_count(&self) -> u64 {
+        self.activation_count
     }
 
     #[must_use]
@@ -152,6 +160,7 @@ impl SynchronizedOutputFramer {
                 .saturating_add(position)
                 .saturating_add(OPEN_MARKER.len());
             self.active = true;
+            self.activation_count = self.activation_count.saturating_add(1);
             self.last_activated_at = Some(Instant::now());
             return;
         }
