@@ -20,7 +20,13 @@ def sha256(path: str) -> str:
 
 pane = read("crates/nexus-ui/src/pane.rs")
 font_support = read("crates/nexus-ui/src/font_support.rs")
-fallback = (read("crates/nexus-ui/src/font_fallback_map.rs") + "\n" + read("crates/nexus-domain/src/terminal_glyph.rs"))
+fallback = (
+    read("crates/nexus-ui/src/font_fallback_map.rs")
+    + "\n"
+    + read("crates/nexus-domain/src/terminal_glyph.rs")
+    + "\n"
+    + read("crates/nexus-domain/src/terminal_glyph_ranges.rs")
+)
 session = read("crates/nexus-session/src/session.rs")
 terminal_surface = read("crates/nexus-session/src/terminal_surface.rs")
 project = json.loads(read(".llm/project.json"))
@@ -36,7 +42,7 @@ font_hashes = {
 
 checks = {
     "Warp emoji supplementary policy is represented by explicit ranges rather than a broad plane catch-all": (
-        "WARP_EMOJI_SUPPLEMENTARY_RANGES" in fallback
+        ("WARP_EMOJI_SUPPLEMENTARY_RANGES" in fallback or "WARP_EMOJI_RANGES" in fallback)
         and "(0x1F4FF, 0x1F53D)" in fallback
         and "(0x1FAF0, 0x1FAF8)" in fallback
         and "0x1F000..=0x1FAFF" not in fallback

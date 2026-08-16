@@ -16,7 +16,13 @@ def read(path: str) -> str:
 pane = read("crates/nexus-ui/src/pane.rs")
 session = read("crates/nexus-session/src/session.rs")
 font_support = read("crates/nexus-ui/src/font_support.rs")
-fallback = (read("crates/nexus-ui/src/font_fallback_map.rs") + "\n" + read("crates/nexus-domain/src/terminal_glyph.rs"))
+fallback = (
+    read("crates/nexus-ui/src/font_fallback_map.rs")
+    + "\n"
+    + read("crates/nexus-domain/src/terminal_glyph.rs")
+    + "\n"
+    + read("crates/nexus-domain/src/terminal_glyph_ranges.rs")
+)
 project = json.loads(read(".llm/project.json"))
 check = read("scripts/check.sh")
 fixture = read("tests/fixtures/rich-geometry-stability-123.py")

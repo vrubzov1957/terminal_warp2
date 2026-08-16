@@ -6,6 +6,7 @@ pub mod session;
 pub mod shell;
 pub mod style;
 pub mod terminal_glyph;
+mod terminal_glyph_ranges;
 pub mod text;
 
 pub use block::*;

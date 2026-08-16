@@ -1,3 +1,11 @@
+# Iteration 127 — generated Warp fallback routing and stable one-cell presentation
+
+- Replaced broad hand-written terminal symbol/emoji/Nerd Unicode buckets with generated exact ranges imported from the supplied Warp `font_fallback.rs` snapshot.
+- Added a reproducible importer pinned to the reference source SHA-256; Nexus imports only Noto Sans Symbols 2, Hack Nerd Font and Noto Color Emoji ranges because those are the deterministic fallback families already present in the project.
+- Corrected U+26A1 `⚡` to Warp's Hack Nerd Font role; plain mapped fallback scalars may use one semantic-block presentation cell without changing PTY/model width, Unicode scalars or glyph raster scale.
+- Explicit VS16/ZWJ/keycap sequences and ordinary CJK/wide text remain model-width. Classic/alternate viewport remains literal model geometry.
+- Added fallback-role sampled diagnostics plus iteration-127 fixture/validator and forward-compatible historical validators.
+
 ## 0.3.117 — 2026-08-13
 
 - Coalesced already-queued PTY reads into bounded raw-byte projection bursts before the DEC2026 framer, increased the reader chunk to 64 KiB, and added a 2 ms ordinary-output settle window with a 17 ms force deadline so multi-row Rich redraws are less likely to be frozen at arbitrary kernel-read boundaries without becoming a 30 FPS throttle.

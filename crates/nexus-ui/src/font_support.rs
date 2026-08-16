@@ -213,6 +213,10 @@ mod tests {
             TerminalGlyphPresentation::Emoji
         );
         assert_eq!(
+            terminal_glyph_presentation("⚡", 1),
+            TerminalGlyphPresentation::NerdSymbol
+        );
+        assert_eq!(
             terminal_glyph_presentation("⠋", 1),
             TerminalGlyphPresentation::TextSymbol
         );

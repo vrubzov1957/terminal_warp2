@@ -15,7 +15,11 @@ def read(path: str) -> str:
 
 pane = read("crates/nexus-ui/src/pane.rs")
 surface = read("crates/nexus-session/src/terminal_surface.rs")
-domain_glyph = read("crates/nexus-domain/src/terminal_glyph.rs")
+domain_glyph = (
+    read("crates/nexus-domain/src/terminal_glyph.rs")
+    + "\n"
+    + read("crates/nexus-domain/src/terminal_glyph_ranges.rs")
+)
 ui_fallback = read("crates/nexus-ui/src/font_fallback_map.rs")
 project = json.loads(read(".llm/project.json"))
 check = read("scripts/check.sh")
@@ -48,11 +52,12 @@ checks = {
         and 'terminal_presentation_cell_width("界", 2), 2' in domain_glyph
     ),
     "block snapshots use compact presentation while classic viewport preserves model cells": (
-        "compact_plain_emoji: bool" in surface
+        ("compact_plain_emoji: bool" in surface or "compact_reference_fallback: bool" in surface)
         and "terminal_presentation_cell_width(&text, model_width)" in surface
         and "styled_line_from_grid(" in surface
         and "false," in surface[surface.index("fn snapshot_viewport_rows"):surface.index("fn styled_line_from_grid")]
-        and "block_snapshot_compacts_plain_emoji_but_viewport_keeps_model_cells" in surface
+        and ("block_snapshot_compacts_plain_emoji_but_viewport_keeps_model_cells" in surface
+             or "block_snapshot_compacts_reference_fallback_glyphs_but_viewport_keeps_model_cells" in surface)
         and "[1, 2, 1, 2, 1, 2, 1]" in surface
     ),
     "plain emoji scalar and artwork are never rewritten or scaled": (

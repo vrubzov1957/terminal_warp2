@@ -9,7 +9,7 @@ surface=read('crates/nexus-session/src/terminal_surface.rs')
 projection=read('crates/nexus-terminal/src/projection.rs')
 pane=read('crates/nexus-ui/src/pane.rs')
 fonts=read('crates/nexus-ui/src/font_support.rs')
-fmap=(read('crates/nexus-ui/src/font_fallback_map.rs') + '\n' + read('crates/nexus-domain/src/terminal_glyph.rs'))
+fmap=(read('crates/nexus-ui/src/font_fallback_map.rs') + '\n' + read('crates/nexus-domain/src/terminal_glyph.rs') + '\n' + read('crates/nexus-domain/src/terminal_glyph_ranges.rs'))
 main=read('crates/nexus-app/src/main.rs')
 block=read('crates/nexus-domain/src/block.rs')
 project=json.loads(read('.llm/project.json'))
@@ -32,7 +32,7 @@ checks={
  'DEC2026 is bounded and instrumented': 'SynchronizedOutputFramer' in session and 'sync_frames_started' in session and 'sync_frames_released' in session,
  'frame revision telemetry exists': 'terminal_paint_revision' in pane and 'terminal_revision_changed_during_snapshot' in pane,
  'glyph batch boundary exists': 'TerminalPaintBatchCounter' in read('crates/nexus-ui/src/terminal_batch.rs') and 'direct_paint_glyph_groups' in pane,
- 'Warp-compatible key fallback ranges exist': '0x23E9, 0x23F3' in fmap and '0x2800, 0x28FF' in fmap and '0xE000, 0xF8FF' in fmap,
+ 'Warp-compatible key fallback ranges exist': '0x23E9, 0x23F3' in fmap and '0x2800, 0x28FF' in fmap and '0xE0B0, 0xE0C8' in fmap,
  'base-font-first shaping is explicit': 'base_stayed_in_family' in pane and 'has_base_glyph' in pane and 'explicit_emoji' in pane,
  'exact minimal fallback families are registered': all(name in main for name in needed) and 'register_terminal_fallback_pack' in main,
  'minimal fallback payload set is complete when present and Mono/Propo variants are absent': (all((fb/name).exists() for name in needed) or all(not (fb/name).exists() for name in needed)) and all(not (fb/name).exists() for name in forbidden),

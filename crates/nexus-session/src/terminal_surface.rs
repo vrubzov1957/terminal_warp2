@@ -17,7 +17,7 @@ use alacritty_terminal::{
 };
 use nexus_domain::{
     BlockId, RgbColor, StyledLine, StyledRun, TerminalDimensions, TerminalModes, TerminalPalette,
-    TextStyle, terminal_presentation_cell_width,
+    TextStyle, fallback_role_for_grapheme, terminal_presentation_cell_width,
 };
 use parking_lot::Mutex;
 use std::{
@@ -152,7 +152,8 @@ fn trace_terminal_presentation_width_adjustment(grapheme: &str, model_width: u8,
             codepoints = %codepoints,
             model_cell_width = model_width,
             presentation_cell_width = visual_width,
-            "terminal block presentation compacted a plain emoji without changing the PTY scalar"
+            fallback_role = ?fallback_role_for_grapheme(grapheme),
+            "terminal block presentation compacted a Warp-mapped fallback glyph without changing the PTY scalar"
         );
     }
 }
@@ -510,7 +511,7 @@ fn snapshot_rows(
     end_line: i32,
     max_lines: usize,
     trim_trailing_blank_rows: bool,
-    compact_plain_emoji: bool,
+    compact_reference_fallback: bool,
 ) -> (Vec<StyledLine>, i32) {
     if max_lines == 0 {
         return (Vec::new(), start_line);
@@ -528,7 +529,7 @@ fn snapshot_rows(
         .max(earliest);
 
     let mut lines = (bounded_start..=requested_end)
-        .map(|line| styled_line_from_grid(term, line, compact_plain_emoji))
+        .map(|line| styled_line_from_grid(term, line, compact_reference_fallback))
         .collect::<Vec<_>>();
 
     if trim_trailing_blank_rows {
@@ -551,7 +552,7 @@ fn snapshot_viewport_rows(term: &Term<SurfaceEvents>) -> Vec<StyledLine> {
 fn styled_line_from_grid(
     term: &Term<SurfaceEvents>,
     line: i32,
-    compact_plain_emoji: bool,
+    compact_reference_fallback: bool,
 ) -> StyledLine {
     let grid = term.grid();
     let mut runs = Vec::<StyledRun>::new();
@@ -580,12 +581,12 @@ fn styled_line_from_grid(
         } else {
             1
         };
-        let width = if compact_plain_emoji {
+        let width = if compact_reference_fallback {
             terminal_presentation_cell_width(&text, model_width)
         } else {
             model_width
         };
-        if compact_plain_emoji {
+        if compact_reference_fallback {
             trace_terminal_presentation_width_adjustment(&text, model_width, width);
         }
         let style = style_from_cell(cell);
@@ -763,7 +764,7 @@ mod tests {
     }
 
     #[test]
-    fn block_snapshot_compacts_plain_emoji_but_viewport_keeps_model_cells() {
+    fn block_snapshot_compacts_reference_fallback_glyphs_but_viewport_keeps_model_cells() {
         let surface = TerminalSurfaceHandle::new(
             TerminalDimensions {
                 cols: 16,
@@ -785,7 +786,7 @@ mod tests {
             .iter()
             .flat_map(|run| run.cell_widths.iter().copied())
             .collect::<Vec<_>>();
-        // Block presentation compacts plain fallback emoji; real CJK wide characters stay wide.
+        // Block presentation compacts plain Warp-mapped fallback glyphs; real CJK wide characters stay wide.
         assert!(block_widths.starts_with(&[1, 1, 1, 1, 1, 2, 1]));
 
         let viewport = surface.frame_for_viewport();
@@ -796,6 +797,36 @@ mod tests {
             .collect::<Vec<_>>();
         // Classic/alternate-screen painting remains a literal view of alacritty's cursor grid.
         assert!(viewport_widths.starts_with(&[1, 2, 1, 2, 1, 2, 1]));
+    }
+
+    #[test]
+    fn block_snapshot_compacts_warp_nerd_lightning_without_changing_viewport_model_width() {
+        let surface = TerminalSurfaceHandle::new(
+            TerminalDimensions {
+                cols: 8,
+                rows: 3,
+                ..TerminalDimensions::default()
+            },
+            1_000,
+        );
+        let block = BlockId::new();
+        surface.begin_block(block);
+        surface.reanchor_block_at_cursor(block);
+        surface.advance("A⚡B".as_bytes());
+
+        let block_widths = surface.frame_for_active_block(100).lines[0]
+            .runs
+            .iter()
+            .flat_map(|run| run.cell_widths.iter().copied())
+            .collect::<Vec<_>>();
+        assert!(block_widths.starts_with(&[1, 1, 1]));
+
+        let viewport_widths = surface.frame_for_viewport().lines[0]
+            .runs
+            .iter()
+            .flat_map(|run| run.cell_widths.iter().copied())
+            .collect::<Vec<_>>();
+        assert!(viewport_widths.starts_with(&[1, 2, 1]));
     }
 
     #[test]
