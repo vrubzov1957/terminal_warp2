@@ -296,6 +296,14 @@ fn init_tracing() {
             std::env::var("NEXUS_SEMANTIC_PAINT_TRACE").as_deref(),
             Ok("1")
         )
+        || matches!(
+            std::env::var("NEXUS_TERMINAL_GLYPH_TRACE").as_deref(),
+            Ok("1")
+        )
+        || matches!(
+            std::env::var("NEXUS_TERMINAL_LAYOUT_TRACE").as_deref(),
+            Ok("1")
+        )
     {
         // File/line + tracing targets + generation/turn IDs identify AI/Cactus and semantic
         // input pipelines. Thread-name formatting pads to the longest worker name (for example a

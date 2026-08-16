@@ -17,12 +17,15 @@ use alacritty_terminal::{
 };
 use nexus_domain::{
     BlockId, RgbColor, StyledLine, StyledRun, TerminalDimensions, TerminalModes, TerminalPalette,
-    TextStyle,
+    TextStyle, terminal_presentation_cell_width,
 };
 use parking_lot::Mutex;
 use std::{
     collections::{HashMap, VecDeque},
-    sync::Arc,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -114,6 +117,45 @@ struct BlockAnchor {
 
 const TERMINAL_REPLY_EVENT_LIMIT: usize = 64;
 const TERMINAL_REPLY_BYTES_LIMIT: usize = 64 * 1024;
+const TERMINAL_PRESENTATION_WIDTH_LOG_INTERVAL: u64 = 512;
+const TERMINAL_PRESENTATION_WIDTH_TRACE_INTERVAL: u64 = 128;
+static TERMINAL_PRESENTATION_WIDTH_ADJUSTMENTS: AtomicU64 = AtomicU64::new(0);
+static TERMINAL_LAYOUT_TRACE_ENABLED: OnceLock<bool> = OnceLock::new();
+
+fn terminal_layout_trace_enabled() -> bool {
+    *TERMINAL_LAYOUT_TRACE_ENABLED.get_or_init(|| {
+        matches!(
+            std::env::var("NEXUS_TERMINAL_LAYOUT_TRACE").as_deref(),
+            Ok("1")
+        )
+    })
+}
+
+fn trace_terminal_presentation_width_adjustment(grapheme: &str, model_width: u8, visual_width: u8) {
+    if model_width == visual_width {
+        return;
+    }
+    let count = TERMINAL_PRESENTATION_WIDTH_ADJUSTMENTS.fetch_add(1, Ordering::Relaxed) + 1;
+    let explicit_trace = terminal_layout_trace_enabled();
+    if count == 1
+        || count % TERMINAL_PRESENTATION_WIDTH_LOG_INTERVAL == 0
+        || (explicit_trace && count % TERMINAL_PRESENTATION_WIDTH_TRACE_INTERVAL == 0)
+    {
+        let codepoints = grapheme
+            .chars()
+            .map(|character| format!("U+{:04X}", u32::from(character)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        tracing::debug!(
+            target: "nexus::terminal_layout",
+            adjustments = count,
+            codepoints = %codepoints,
+            model_cell_width = model_width,
+            presentation_cell_width = visual_width,
+            "terminal block presentation compacted a plain emoji without changing the PTY scalar"
+        );
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 struct SurfaceEvents {
@@ -392,6 +434,7 @@ impl TerminalSurfaceHandle {
             end_line,
             max_live_lines.max(1),
             trim_trailing_blank_rows,
+            true,
         );
         let first_absolute = history.saturating_add(i64::from(first_grid_line));
         let anchor_absolute = anchor.map_or(first_absolute, |anchor| anchor.absolute_line);
@@ -467,6 +510,7 @@ fn snapshot_rows(
     end_line: i32,
     max_lines: usize,
     trim_trailing_blank_rows: bool,
+    compact_plain_emoji: bool,
 ) -> (Vec<StyledLine>, i32) {
     if max_lines == 0 {
         return (Vec::new(), start_line);
@@ -484,7 +528,7 @@ fn snapshot_rows(
         .max(earliest);
 
     let mut lines = (bounded_start..=requested_end)
-        .map(|line| styled_line_from_grid(term, line))
+        .map(|line| styled_line_from_grid(term, line, compact_plain_emoji))
         .collect::<Vec<_>>();
 
     if trim_trailing_blank_rows {
@@ -500,11 +544,15 @@ fn snapshot_rows(
 
 fn snapshot_viewport_rows(term: &Term<SurfaceEvents>) -> Vec<StyledLine> {
     (0..term.screen_lines())
-        .map(|line| styled_line_from_grid(term, i32::try_from(line).unwrap_or(i32::MAX)))
+        .map(|line| styled_line_from_grid(term, i32::try_from(line).unwrap_or(i32::MAX), false))
         .collect()
 }
 
-fn styled_line_from_grid(term: &Term<SurfaceEvents>, line: i32) -> StyledLine {
+fn styled_line_from_grid(
+    term: &Term<SurfaceEvents>,
+    line: i32,
+    compact_plain_emoji: bool,
+) -> StyledLine {
     let grid = term.grid();
     let mut runs = Vec::<StyledRun>::new();
     let mut wrapped = false;
@@ -527,11 +575,19 @@ fn styled_line_from_grid(term: &Term<SurfaceEvents>, line: i32) -> StyledLine {
         } else {
             text.push(' ');
         }
-        let width = if cell.flags.contains(Flags::WIDE_CHAR) {
+        let model_width = if cell.flags.contains(Flags::WIDE_CHAR) {
             2
         } else {
             1
         };
+        let width = if compact_plain_emoji {
+            terminal_presentation_cell_width(&text, model_width)
+        } else {
+            model_width
+        };
+        if compact_plain_emoji {
+            trace_terminal_presentation_width_adjustment(&text, model_width, width);
+        }
         let style = style_from_cell(cell);
         let hyperlink = cell.hyperlink().map(|link| link.uri().to_owned());
         if let Some(last) = runs.last_mut()
@@ -704,6 +760,42 @@ mod tests {
             .find(|run| run.text.contains("red"))
             .and_then(|run| run.style.foreground);
         assert_eq!(red, Some(TerminalPalette::ansi(1)));
+    }
+
+    #[test]
+    fn block_snapshot_compacts_plain_emoji_but_viewport_keeps_model_cells() {
+        let surface = TerminalSurfaceHandle::new(
+            TerminalDimensions {
+                cols: 16,
+                rows: 4,
+                ..TerminalDimensions::default()
+            },
+            1_000,
+        );
+        let block = BlockId::new();
+        surface.begin_block(block);
+        surface.reanchor_block_at_cursor(block);
+        surface.advance("A✅B🔄C界D".as_bytes());
+
+        let block_frame = surface.frame_for_active_block(100);
+        let block_line = &block_frame.lines[0];
+        assert_eq!(block_line.plain_text().trim_end(), "A✅B🔄C界D");
+        let block_widths = block_line
+            .runs
+            .iter()
+            .flat_map(|run| run.cell_widths.iter().copied())
+            .collect::<Vec<_>>();
+        // Block presentation compacts plain fallback emoji; real CJK wide characters stay wide.
+        assert!(block_widths.starts_with(&[1, 1, 1, 1, 1, 2, 1]));
+
+        let viewport = surface.frame_for_viewport();
+        let viewport_widths = viewport.lines[0]
+            .runs
+            .iter()
+            .flat_map(|run| run.cell_widths.iter().copied())
+            .collect::<Vec<_>>();
+        // Classic/alternate-screen painting remains a literal view of alacritty's cursor grid.
+        assert!(viewport_widths.starts_with(&[1, 2, 1, 2, 1, 2, 1]));
     }
 
     #[test]

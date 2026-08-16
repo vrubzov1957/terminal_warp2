@@ -89,7 +89,14 @@ checks = {
         and "terminate_session" in WORKSPACE
     ),
     "display-first renderer remains authoritative during ordinary clicks": (
-        "state.rich_output_block != Some(record.id)" in direct_predicate
+        (
+            "state.rich_output_block != Some(record.id)" in direct_predicate
+            or (
+                "rich_output_block" not in direct_predicate
+                and "hovered_output_target" not in direct_predicate
+                and "timeline_output_target_at_virtual_position" in PANE
+            )
+        )
         and "selected_block_ids" not in direct_predicate
         and "pending_block_click" not in direct_predicate
         and "timeline_selection" not in direct_predicate
@@ -107,12 +114,19 @@ checks = {
         and "TIMELINE_OUTPUT_CHUNK_LINES" in PANE
     ),
     "semantic enrichment transitions are logged but still platform-modifier scoped": (
-        "event.modifiers.platform.then_some(hovered).flatten()" in PANE
-        and PANE.count('"timeline semantic enrichment changed"') >= 2
-        and 'reason = "platform modifier semantic hover"' in PANE
-        and 'from = "display-first"' in PANE
-        and 'to = "direct-selection-overlay"' in PANE
-        and 'to = "rich-selection"' not in PANE
+        (
+            "event.modifiers.platform.then_some(hovered).flatten()" in PANE
+            and PANE.count('"timeline semantic enrichment changed"') >= 2
+            and 'reason = "platform modifier semantic hover"' in PANE
+            and 'from = "display-first"' in PANE
+            and 'to = "direct-selection-overlay"' in PANE
+            and 'to = "rich-selection"' not in PANE
+        )
+        or (
+            "event.modifiers.platform && !event.dragging()" in PANE
+            and '"terminal Cmd-hover target changed without changing output layout"' in PANE
+            and "direct_scene_preserved = true" in PANE
+        )
     ),
     "historical iteration 58-65 architecture contracts remain wired": all(
         f"python3 scripts/validate-iteration-{n}.py" in CHECK for n in range(58, 66)

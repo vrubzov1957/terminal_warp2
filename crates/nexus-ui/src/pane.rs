@@ -651,11 +651,6 @@ struct TerminalGlyphTemplate {
     glyphs: Arc<[TerminalPaintGlyph]>,
     ascent: Pixels,
     descent: Pixels,
-    /// Natural shaped advance for a plain single-scalar color emoji. This is artwork metadata
-    /// only: terminal occupancy remains owned by the authoritative grid. GPUI exposes color
-    /// emoji as a separate paint primitive, so we may scale that artwork to the monospace cell
-    /// without changing columns or substituting the scalar.
-    compact_emoji_advance: Option<Pixels>,
 }
 
 const TERMINAL_ASCII_GLYPH_TABLE_LEN: usize = 128;
@@ -1000,6 +995,16 @@ fn terminal_glyph_trace_enabled() -> bool {
     })
 }
 
+fn terminal_layout_trace_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        matches!(
+            std::env::var("NEXUS_TERMINAL_LAYOUT_TRACE").as_deref(),
+            Ok("1")
+        )
+    })
+}
+
 impl TerminalGlyphAtlas {
     fn reset_for_typography(&mut self, typography_signature: u64) {
         if self.typography_signature == Some(typography_signature) {
@@ -1110,7 +1115,6 @@ impl TerminalGlyphAtlas {
                     glyphs: positioned.into(),
                     ascent: shaped.ascent,
                     descent: shaped.descent,
-                    compact_emoji_advance: None,
                 }));
             }
         }
@@ -1144,9 +1148,6 @@ impl TerminalGlyphAtlas {
         let explicit_emoji = glyph_text.contains('\u{fe0f}')
             || glyph_text.contains('\u{200d}')
             || glyph_text.contains('\u{20e3}');
-        let explicit_text = glyph_text.contains('\u{fe0e}');
-        let plain_single_scalar =
-            !explicit_emoji && !explicit_text && glyph_text.chars().count() == 1;
         let make_base_font = || {
             let mut run_font = font(state.font_family.clone());
             if variant.bold {
@@ -1239,51 +1240,13 @@ impl TerminalGlyphAtlas {
         };
         let mut effective_text_len = text_len;
         let mut presentation_mode = presentation.label();
-        let mut effective_requested_family = requested_family.clone();
+        let effective_requested_family = requested_family.clone();
 
-        // Warp resolves fallback at the font-cache boundary and always keeps the original scalar.
-        // GPUI exposes color emoji as a separate renderer path, so for a plain single scalar we
-        // first probe the configured terminal Symbols face with VS15. This is capability-driven:
-        // there is no codepoint replacement/range exception here. If the exact scalar has no text
-        // glyph, the normal emoji fallback remains authoritative. Explicit VS16/ZWJ/keycap input is
-        // never downgraded to text presentation.
-        if matches!(presentation, TerminalGlyphPresentation::Emoji) && plain_single_scalar {
-            if let Some(symbol_family) = state.symbol_font_family.as_ref() {
-                let probe_core = format!("{glyph_text}\u{fe0e}");
-                let probe_text_len = probe_core.len();
-                let probe_text: SharedString = format!("{probe_core} ").into();
-                let probe_run = TextRun {
-                    len: probe_text.len(),
-                    font: font(symbol_family.clone()),
-                    color: Palette::terminal_foreground().into(),
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let probe = window.text_system().shape_line(
-                    probe_text,
-                    px(state.font_size),
-                    &[probe_run],
-                    None,
-                );
-                let probe_has_glyph = probe.runs.iter().any(|run| {
-                    run.glyphs
-                        .iter()
-                        .any(|candidate| candidate.index < probe_text_len)
-                });
-                let probe_uses_emoji = probe.runs.iter().any(|run| {
-                    run.glyphs
-                        .iter()
-                        .any(|candidate| candidate.index < probe_text_len && candidate.is_emoji)
-                });
-                if probe_has_glyph && !probe_uses_emoji {
-                    shaped = probe;
-                    effective_text_len = probe_text_len;
-                    presentation_mode = "plain-symbol-probe";
-                    effective_requested_family = symbol_family.clone();
-                }
-            }
-        }
+        // Warp keeps the fallback role selected for the same scalar: emoji-mapped scalars stay
+        // in the emoji family unless the input explicitly requests text presentation (VS15). Do
+        // not probe a different fallback family merely because it also happens to contain the
+        // codepoint; that changes the artwork relative to Warp and is exactly what made some
+        // symbols look unexpectedly small in iteration 124.
 
         // For an explicit text-symbol policy (or an otherwise unmapped one-cell base symbol),
         // reject accidental platform color-emoji fallback by explicitly requesting VS15. This
@@ -1297,10 +1260,7 @@ impl TerminalGlyphAtlas {
                 .iter()
                 .any(|candidate| candidate.index < text_len && candidate.is_emoji)
         });
-        if presentation_mode != "plain-symbol-probe"
-            && text_presentation_candidate
-            && initial_uses_emoji
-        {
+        if text_presentation_candidate && initial_uses_emoji {
             let retry_core = if glyph_text.contains('\u{fe0e}') {
                 glyph_text.to_owned()
             } else {
@@ -1367,11 +1327,6 @@ impl TerminalGlyphAtlas {
         for glyph in &mut positioned {
             glyph.position.x -= shaped_first_x;
         }
-        let shaped_advance = shaped.x_for_index(effective_text_len) - start_x;
-        let compact_emoji_advance = (plain_single_scalar
-            && positioned.iter().any(|glyph| glyph.is_emoji)
-            && shaped_advance > px(0.0))
-        .then_some(shaped_advance);
         if terminal_glyph_trace_enabled() {
             let codepoints = glyph_text
                 .chars()
@@ -1397,10 +1352,6 @@ impl TerminalGlyphAtlas {
                 base_family = %state.font_family,
                 requested_family = %effective_requested_family,
                 presentation_mode,
-                plain_single_scalar,
-                compact_emoji_advance_px = ?compact_emoji_advance.map(|advance| advance.as_f32()),
-                compact_emoji_paint_scale = ?compact_emoji_advance
-                    .map(|advance| terminal_plain_emoji_paint_scale(advance, state.terminal_cell_width)),
                 shaped_fonts = ?shaped_fonts,
                 shaped_first_x = shaped_first_x.as_f32(),
                 normalized_first_x = positioned.first().map_or(0.0, |glyph| glyph.position.x.as_f32()),
@@ -1412,7 +1363,6 @@ impl TerminalGlyphAtlas {
                 glyphs: positioned.into(),
                 ascent: shaped.ascent,
                 descent: shaped.descent,
-                compact_emoji_advance,
             })
         });
         self.dynamic_glyphs.insert(key.clone(), prepared.clone());
@@ -2718,7 +2668,6 @@ struct TimelineVirtualRenderState {
     transcript: Option<Arc<TimelineTranscript>>,
     active_block: Option<BlockId>,
     warp_running: bool,
-    rich_output_block: Option<BlockId>,
     hovered_output_target: Option<OutputTargetKey>,
     pane_kind: PaneKind,
     block_search: Entity<InputState>,
@@ -3757,7 +3706,6 @@ pub struct PaneView {
     pending_block_footer_reveal_passes: u8,
     hovered_timeline_block: Option<BlockId>,
     hovered_scroll_to_bottom_block: Option<BlockId>,
-    rich_output_block: Option<BlockId>,
     background_completion_attention: BackgroundCompletionAttention,
     timeline_selection: Option<TimelineSelection>,
     timeline_selection_transcript: Option<Arc<TimelineTranscript>>,
@@ -4201,7 +4149,6 @@ impl PaneView {
             pending_block_footer_reveal_passes: 0,
             hovered_timeline_block: None,
             hovered_scroll_to_bottom_block: None,
-            rich_output_block: None,
             background_completion_attention,
             timeline_selection: None,
             timeline_selection_transcript: None,
@@ -12140,6 +12087,106 @@ impl PaneView {
             .block_id_for_item(index)
     }
 
+    fn timeline_output_target_at_virtual_position(
+        &self,
+        position: Point<Pixels>,
+    ) -> Option<(
+        OutputTargetKey,
+        OutputTargetCandidate,
+        OutputActivationContext,
+    )> {
+        // Hit-test the already materialized terminal row directly. Cmd-hover must be metadata
+        // over the exact cell geometry used by the direct terminal scene; building the global
+        // transcript here would both duplicate layout work on every mouse move and risk
+        // reintroducing the interaction-dependent reflow fixed in iteration 126.
+        let (item_index, bounds) = self.timeline_virtual_item_at_position(position)?;
+        let model = self.timeline_virtual_model.borrow();
+        let item = model.item(item_index)?;
+        let TimelineVirtualItem::BlockOutputChunk {
+            block,
+            line_offset,
+            line_count,
+            ..
+        } = item
+        else {
+            return None;
+        };
+
+        let line_height = px((self.config.effective_terminal_font_size()
+            * self.config.terminal.line_height)
+            .max(1.0));
+        let relative_y = (position.y - bounds.origin.y).max(px(0.0));
+        let wrap_columns = direct_output_wrap_columns(
+            block.record.is_running(),
+            block.filter_query.is_some(),
+            block.terminal_columns,
+            model.wrap_columns,
+        );
+        let physical_rows = direct_output_uses_physical_rows(
+            block.record.is_running(),
+            block.filter_query.is_some(),
+            block.terminal_columns,
+        );
+
+        let mut row_cursor = 0usize;
+        let mut selected = None;
+        for offset in 0..line_count {
+            let source_index = line_offset.saturating_add(offset);
+            let styled = block.output.get(source_index)?;
+            let ranges = styled_line_visual_ranges(styled, wrap_columns, physical_rows);
+            let visual_rows = ranges.len().max(1);
+            let start_y = line_height * row_cursor as f32;
+            let end_y = start_y + line_height * visual_rows as f32;
+            if relative_y < end_y || offset.saturating_add(1) == line_count {
+                let within = ((relative_y - start_y) / line_height).floor().max(0.0) as usize;
+                let range = ranges
+                    .get(within.min(ranges.len().saturating_sub(1)))?
+                    .clone();
+                selected = Some((source_index, styled, range));
+                break;
+            }
+            row_cursor = row_cursor.saturating_add(visual_rows);
+        }
+        let (source_index, styled, range) = selected?;
+        let text = styled.plain_text();
+        let row_text = text.get(range.clone())?;
+        let body_left = bounds.origin.x + px(TIMELINE_BLOCK_TEXT_INSET);
+        let cell_width = px(if self.terminal_cell_width_px > 1.0 {
+            self.terminal_cell_width_px
+        } else {
+            (self.config.effective_terminal_font_size() * 0.60).max(1.0)
+        });
+        let raw_column = ((position.x - body_left) / cell_width).floor();
+        let column = raw_column.max(0.0) as usize;
+        let local_offset = styled_line_slice(styled, range.clone()).map_or_else(
+            || byte_offset_for_terminal_column(row_text, column),
+            |slice| byte_offset_for_styled_line_column(&slice, column),
+        );
+        let line_offset_bytes = range.start.saturating_add(local_offset).min(text.len());
+        let line = TranscriptLine {
+            text,
+            start: 0,
+            end: 0,
+            kind: TranscriptLineKind::Output,
+            styled: None,
+        };
+        let target = output_targets_for_line(&line, Some(styled))
+            .into_iter()
+            .find(|target| {
+                line_offset_bytes >= target.range.start && line_offset_bytes < target.range.end
+            })?;
+        let key = OutputTargetKey {
+            block_id: block.record.id,
+            // A block-local physical/source row is stable across Cmd-hover frames and avoids
+            // requiring a global transcript byte offset merely to identify the same target.
+            line_start: block.output_start_line.saturating_add(source_index),
+            target_start: target.range.start,
+            target_end: target.range.end,
+        };
+        let context = virtual_output_activation_context(&self.snapshot.pane_kind, &block.record);
+        Some((key, target, context))
+    }
+
     fn timeline_block_needs_scroll_to_bottom(&self, block_id: BlockId) -> bool {
         let model = self.timeline_virtual_model.borrow();
         let Some(footer_index) = model.footer_index_for_block(block_id) else {
@@ -12421,7 +12468,6 @@ impl PaneView {
             transcript,
             active_block: self.snapshot.active_block,
             warp_running,
-            rich_output_block: self.rich_output_block,
             hovered_output_target: self.hovered_output_target.clone(),
             pane_kind: self.snapshot.pane_kind.clone(),
             block_search: self.block_search.clone(),
@@ -12550,6 +12596,16 @@ impl PaneView {
                     .on_action(cx.listener(Self::paste_foreground_input))
             })
             .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                if event.button == MouseButton::Left
+                    && event.modifiers.platform
+                    && !event.modifiers.shift
+                    && let Some((_, target, context)) =
+                        this.timeline_output_target_at_virtual_position(event.position)
+                {
+                    cx.stop_propagation();
+                    this.activate_output_target(target, context, cx);
+                    return;
+                }
                 if event.button == MouseButton::Left && this.foreground_input_active() {
                     this.foreground_input_focus.focus(window);
                 }
@@ -12624,50 +12680,58 @@ impl PaneView {
                         let hover_changed = this.hovered_timeline_block != hovered;
                         this.hovered_timeline_block = hovered;
 
-                        // Keep the display list flat during normal motion. Holding the platform
-                        // modifier opts the single hovered block into rich semantic elements so
-                        // URL/path hover and activation remain available without taxing scroll.
-                        let rich_output_block =
-                            event.modifiers.platform.then_some(hovered).flatten();
-                        let rich_changed = this.rich_output_block != rich_output_block;
-                        if rich_changed {
-                            tracing::info!(
-                                previous = ?this.rich_output_block,
-                                next = ?rich_output_block,
-                                reason = "platform modifier semantic hover",
-                                "timeline semantic enrichment changed"
-                            );
-                            this.rich_output_block = rich_output_block;
-                            this.hovered_output_target = None;
+                        // Cmd-hover is interaction metadata over the direct terminal scene. Never
+                        // replace the block with rich GPUI text elements: that second layout path
+                        // can wrap at different byte/cell boundaries and was the source of the
+                        // extra lines reported in iteration 125.
+                        let resolved_target = if event.modifiers.platform && !event.dragging() {
+                            this.timeline_output_target_at_virtual_position(event.position)
+                        } else {
+                            None
+                        };
+                        let next_target = resolved_target.as_ref().map(|(key, _, _)| key.clone());
+                        let target_changed = this.hovered_output_target != next_target;
+                        if target_changed {
+                            let had_target = this.hovered_output_target.is_some();
+                            this.hovered_output_target = next_target;
+                            if let Some((_, target, _)) = resolved_target.as_ref() {
+                                this.status_message = Some(output_target_hint(target));
+                            } else if had_target {
+                                // The status hint belongs to Cmd-hover. Clear it when the pointer
+                                // leaves the resolved target, but do not touch unrelated messages
+                                // on ordinary mouse movement.
+                                this.status_message = None;
+                            }
+                            if terminal_layout_trace_enabled() {
+                                tracing::debug!(
+                                    target: "nexus::terminal_layout",
+                                    block = ?hovered,
+                                    output_target = ?this.hovered_output_target,
+                                    direct_scene_preserved = true,
+                                    "terminal Cmd-hover target changed without changing output layout"
+                                );
+                            }
                         }
-
                         let selection_changed = event.dragging()
                             && event.pressed_button == Some(MouseButton::Left)
                             && this.extend_timeline_selection_from_pointer(event.position);
-                        if hover_changed || rich_changed || selection_changed {
+                        if hover_changed || target_changed || selection_changed {
                             cx.notify();
                         }
                     }))
                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                         if !*hovered {
                             let hover_changed = this.hovered_timeline_block.take().is_some();
-                            let previous_rich = this.rich_output_block.take();
-                            let rich_changed = previous_rich.is_some();
-                            if rich_changed {
-                                tracing::info!(
-                                    previous = ?previous_rich,
-                                    next = ?Option::<BlockId>::None,
-                                    reason = "pointer left timeline semantic hover surface",
-                                    "timeline semantic enrichment changed"
-                                );
-                            }
                             let target_changed = this.hovered_output_target.take().is_some();
+                            if target_changed {
+                                this.status_message = None;
+                            }
                             // Do not clear `hovered_scroll_to_bottom_block` here. GPUI may report
                             // the parent timeline as not hovered while the pointer is over its
                             // absolute/occluding scroll control. The control owns that lock and
                             // clears it from its own `on_hover(false)` path, which prevents the
                             // button from destroying the very hover state that keeps it visible.
-                            if hover_changed || rich_changed || target_changed {
+                            if hover_changed || target_changed {
                                 cx.notify();
                             }
                         }
@@ -13238,12 +13302,6 @@ impl PaneView {
             .capture_any_mouse_down(cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                 match event.button {
                     MouseButton::Left => {
-                        if event.modifiers.platform
-                            && !event.modifiers.shift
-                            && this.hovered_output_target.is_some()
-                        {
-                            return;
-                        }
                         if event.modifiers.platform || event.modifiers.shift {
                             cx.stop_propagation();
                             this.select_block_with_modifiers(
@@ -18152,11 +18210,6 @@ fn timeline_direct_output_chunk_allowed(
     search_query.is_none()
         && syntax_mode == BlockSyntaxMode::Text
         && !state.styled_blocks.contains(&record.id)
-        && state.rich_output_block != Some(record.id)
-        && !state
-            .hovered_output_target
-            .as_ref()
-            .is_some_and(|target| target.block_id == record.id)
 }
 
 fn render_timeline_virtual_output_chunk(
@@ -18231,12 +18284,6 @@ fn render_timeline_virtual_output_chunk(
             &pane_for_mouse,
             move |this, event: &MouseDownEvent, _, cx| match event.button {
                 MouseButton::Left => {
-                    if event.modifiers.platform
-                        && !event.modifiers.shift
-                        && this.hovered_output_target.is_some()
-                    {
-                        return;
-                    }
                     if event.modifiers.platform || event.modifiers.shift {
                         cx.stop_propagation();
                         this.select_block_with_modifiers(
@@ -18494,9 +18541,9 @@ fn for_each_terminal_ascii_cell(
     let mut column = 0usize;
     for run in &line.runs {
         let style = run.style;
-        // Hyperlinks are interaction metadata, not visual complexity. They are activated by the
-        // one-block rich overlay on Cmd-hover, so they must not eject normal output from the
-        // display-first renderer. Cell backgrounds/decorations still use the rich fallback until
+        // Hyperlinks are interaction metadata, not visual complexity. Cmd-hover/click hit-tests
+        // the already materialized terminal rows directly, so links must not eject normal output
+        // from the display-first renderer. Cell backgrounds/decorations still use the rich fallback until
         // the direct painter gains equivalent primitives.
         if style.background.is_some() || style.inverse || style.underline || style.strikethrough {
             return None;
@@ -19000,18 +19047,6 @@ impl TerminalViewportPaintStats {
     }
 }
 
-fn terminal_plain_emoji_paint_scale(advance: Pixels, cell_width: Pixels) -> f32 {
-    let advance = advance.as_f32();
-    let cell_width = cell_width.as_f32();
-    if !advance.is_finite() || !cell_width.is_finite() || advance <= 0.0 || cell_width <= 0.0 {
-        return 1.0;
-    }
-    // Artwork-only normalization for GPUI's dedicated color-emoji raster path. The terminal
-    // model keeps its 1/2-cell occupancy; only the painted bitmap is capped to one monospace
-    // cell for plain single-scalar emoji, matching the compact terminal-glyph feel of Warp.
-    (cell_width / advance).clamp(0.25, 1.0)
-}
-
 fn paint_terminal_scene_chunk_at_bounds(
     chunk: &TerminalScenePaintChunk,
     item_bounds: gpui::Bounds<Pixels>,
@@ -19144,15 +19179,11 @@ fn paint_terminal_scene_chunk_at_bounds(
                 glyph_batches.observe((glyph.font_id, glyph.is_emoji, cell.color_index));
                 let origin = point(glyph_x + glyph.position.x, baseline + glyph.position.y);
                 let result = if glyph.is_emoji {
-                    let paint_scale = glyph_template.compact_emoji_advance.map_or(1.0, |advance| {
-                        terminal_plain_emoji_paint_scale(advance, chunk.cell_width)
-                    });
-                    window.paint_emoji(
-                        origin,
-                        glyph.font_id,
-                        glyph.glyph_id,
-                        font_size * paint_scale,
-                    )
+                    // Warp submits fallback emoji at the configured terminal font size and lets
+                    // the terminal grid, not glyph advance, own the next cell origin. GPUI must
+                    // follow the same contract: a glyph may visually overhang its 1/2-cell span,
+                    // but it never shifts later cells or changes TUI layout.
+                    window.paint_emoji(origin, glyph.font_id, glyph.glyph_id, font_size)
                 } else {
                     window.paint_glyph(origin, glyph.font_id, glyph.glyph_id, font_size, *color)
                 };
@@ -24619,9 +24650,9 @@ mod tests {
         stabilized_terminal_columns, styled_line_display_width, styled_line_fits_terminal_row,
         styled_line_hard_wrap_ranges, styled_line_slice, syntax_highlight_ranges,
         terminal_ascii_repertoire, terminal_ascii_row_source, terminal_hard_wrap_ranges,
-        terminal_plain_emoji_paint_scale, terminal_row_geometry, terminal_scene_source,
-        timeline_fallback_item_range, timeline_overdraw_pixels, timeline_selection_range_for,
-        timeline_text_drag_exceeded, transcript_line_selection_range, virtual_output_total_lines,
+        terminal_row_geometry, terminal_scene_source, timeline_fallback_item_range,
+        timeline_overdraw_pixels, timeline_selection_range_for, timeline_text_drag_exceeded,
+        transcript_line_selection_range, virtual_output_total_lines,
         workspace_search_overlay_items, workspace_search_path_key, workspace_search_preview_status,
         workspace_search_row_presentation,
     };
@@ -24654,10 +24685,49 @@ mod tests {
     use uuid::Uuid;
 
     #[test]
-    fn plain_color_emoji_artwork_is_capped_to_one_terminal_cell_without_changing_occupancy() {
-        assert_eq!(terminal_plain_emoji_paint_scale(px(16.0), px(8.0)), 0.5);
-        assert_eq!(terminal_plain_emoji_paint_scale(px(8.0), px(8.0)), 1.0);
-        assert_eq!(terminal_plain_emoji_paint_scale(px(6.0), px(8.0)), 1.0);
+    fn terminal_scene_keeps_model_width_independent_from_emoji_artwork() {
+        let wide_line = StyledLine {
+            runs: vec![StyledRun {
+                text: "A✅B".to_owned(),
+                style: TextStyle::default(),
+                hyperlink: None,
+                cell_widths: vec![1, 2, 1],
+            }],
+            wrapped: false,
+        };
+        let wide_output = TimelineOutputStorage::Shared(Arc::new(vec![wide_line]));
+        let wide_source =
+            terminal_scene_source(&wide_output, 0, 1, 16, true).expect("wide scene source");
+        let wide_columns = wide_source
+            .cells
+            .iter()
+            .map(|cell| usize::from(cell.column))
+            .collect::<Vec<_>>();
+        assert_eq!(wide_columns, vec![0, 1, 3]);
+        assert_eq!(wide_source.glyphs[1].cell_width, 2);
+
+        // Warp does not use raster advance to move the grid. If a terminal model reports a
+        // presentation glyph as one cell, its bitmap may visually overhang, but the following
+        // character still begins in the immediately adjacent model column.
+        let narrow_line = StyledLine {
+            runs: vec![StyledRun {
+                text: "A⚠B".to_owned(),
+                style: TextStyle::default(),
+                hyperlink: None,
+                cell_widths: vec![1, 1, 1],
+            }],
+            wrapped: false,
+        };
+        let narrow_output = TimelineOutputStorage::Shared(Arc::new(vec![narrow_line]));
+        let narrow_source =
+            terminal_scene_source(&narrow_output, 0, 1, 16, true).expect("narrow scene source");
+        let narrow_columns = narrow_source
+            .cells
+            .iter()
+            .map(|cell| usize::from(cell.column))
+            .collect::<Vec<_>>();
+        assert_eq!(narrow_columns, vec![0, 1, 2]);
+        assert_eq!(narrow_source.glyphs[1].cell_width, 1);
     }
 
     #[test]

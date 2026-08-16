@@ -16,7 +16,7 @@ def read(path: str) -> str:
 pane = read("crates/nexus-ui/src/pane.rs")
 session = read("crates/nexus-session/src/session.rs")
 font_support = read("crates/nexus-ui/src/font_support.rs")
-fallback = read("crates/nexus-ui/src/font_fallback_map.rs")
+fallback = (read("crates/nexus-ui/src/font_fallback_map.rs") + "\n" + read("crates/nexus-domain/src/terminal_glyph.rs"))
 project = json.loads(read(".llm/project.json"))
 check = read("scripts/check.sh")
 fixture = read("tests/fixtures/rich-geometry-stability-123.py")
@@ -54,7 +54,7 @@ checks = {
         and "normal_cell_width" not in pane
         and "TerminalGlyphVariant { glyphs, cell_width" not in pane
     ),
-    "plain media controls keep compact GPUI terminal artwork while explicit emoji stays emoji": (
+    "plain media controls keep reference fallback semantics without changing terminal geometry": (
         (
             "pub fn terminal_renderer_presentation" in font_support
             and "0x23E9..=0x23F3" in font_support
@@ -63,6 +63,10 @@ checks = {
             'presentation_mode = "plain-symbol-probe"' in pane
             and "plain_single_scalar" in pane
             and "explicit_emoji" in pane
+        )
+        or (
+            "Warp keeps the fallback role selected for the same scalar" in pane
+            and "window.paint_emoji(origin, glyph.font_id, glyph.glyph_id, font_size)" in pane
         )
     ),
     "source fallback map remains Warp-compatible and cell occupancy stays model-owned": (

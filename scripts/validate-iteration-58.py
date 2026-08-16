@@ -46,8 +46,13 @@ checks = {
     )),
     "direct renderer remains interaction scoped": (
         "timeline_direct_output_chunk_allowed" in PANE
-        and "state.rich_output_block != Some(record.id)" in PANE
-        and "target.block_id == record.id" in PANE
+        and (
+            ("state.rich_output_block != Some(record.id)" in PANE and "target.block_id == record.id" in PANE)
+            or (
+                "timeline_output_target_at_virtual_position" in PANE
+                and "terminal Cmd-hover target changed without changing output layout" in PANE
+            )
+        )
     ),
     "fallback renderer is not the default for wrapped ansi": (
         "columns > wrap_columns" not in PANE[PANE.find("fn terminal_scene_source("):PANE.find("fn terminal_ascii_repertoire(")]

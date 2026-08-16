@@ -20,7 +20,7 @@ def sha256(path: str) -> str:
 
 pane = read("crates/nexus-ui/src/pane.rs")
 font_support = read("crates/nexus-ui/src/font_support.rs")
-fallback = read("crates/nexus-ui/src/font_fallback_map.rs")
+fallback = (read("crates/nexus-ui/src/font_fallback_map.rs") + "\n" + read("crates/nexus-domain/src/terminal_glyph.rs"))
 session = read("crates/nexus-session/src/session.rs")
 terminal_surface = read("crates/nexus-session/src/terminal_surface.rs")
 project = json.loads(read(".llm/project.json"))
@@ -53,33 +53,50 @@ checks = {
         and "terminal_renderer_presentation" not in pane
         and "0x23E9..=0x23F3" not in font_support
     ),
-    "plain emoji text fallback is capability-driven and preserves the exact scalar": (
-        'presentation_mode = "plain-symbol-probe"' in pane
-        and 'let probe_core = format!("{glyph_text}\\u{fe0e}")' in pane
-        and "probe_has_glyph && !probe_uses_emoji" in pane
-        and "state.symbol_font_family.as_ref()" in pane
+    "plain emoji fallback preserves the exact scalar and uses a deterministic reference role": (
+        (
+            'presentation_mode = "plain-symbol-probe"' in pane
+            and 'let probe_core = format!("{glyph_text}\\u{fe0e}")' in pane
+            and "probe_has_glyph && !probe_uses_emoji" in pane
+            and "state.symbol_font_family.as_ref()" in pane
+        )
+        or (
+            "Warp keeps the fallback role selected for the same scalar" in pane
+            and "TerminalGlyphPresentation::Emoji => state.emoji_font_family.as_ref()" in pane
+        )
     ),
-    "explicit emoji sequences are never downgraded by the plain-scalar probe": (
-        "let plain_single_scalar = !explicit_emoji" in pane
-        and "&& !explicit_text" in pane
-        and "glyph_text.chars().count() == 1" in pane
+    "explicit emoji sequences are never downgraded to a text fallback": (
+        (
+            "let plain_single_scalar = !explicit_emoji" in pane
+            and "&& !explicit_text" in pane
+            and "glyph_text.chars().count() == 1" in pane
+        )
+        or (
+            'presentation_mode = "plain-symbol-probe"' not in pane
+            and "let explicit_emoji = glyph_text.contains('\\u{fe0f}')" in pane
+        )
     ),
-    "plain color emoji visual footprint is normalized independently from terminal occupancy": (
-        "compact_emoji_advance: Option<Pixels>" in pane
-        and "fn terminal_plain_emoji_paint_scale" in pane
-        and "terminal_plain_emoji_paint_scale(advance, chunk.cell_width)" in pane
-        and "font_size * paint_scale" in pane
+    "plain color emoji artwork is renderer-owned while terminal occupancy remains model-owned": (
+        (
+            "compact_emoji_advance: Option<Pixels>" in pane
+            and "fn terminal_plain_emoji_paint_scale" in pane
+            and "font_size * paint_scale" in pane
+        )
+        or (
+            "window.paint_emoji(origin, glyph.font_id, glyph.glyph_id, font_size)" in pane
+            and "glyph_x = scene_bounds.origin.x + chunk.cell_width * f32::from(cell.column)" in pane
+        )
     ),
-    "emoji normalization never rewrites alacritty cell width or terminal columns": (
-        "model keeps its 1/2-cell occupancy" in pane
-        and "let cell_width = state.terminal_cell_width;" in pane
+    "emoji rendering never rewrites alacritty cell width or terminal columns": (
+        "let cell_width = state.terminal_cell_width;" in pane
         and "compact_emoji_advance" not in terminal_surface
+        and "WIDE_CHAR" in terminal_surface
     ),
-    "glyph diagnostics expose raw codepoints and effective compact paint metadata": (
+    "glyph diagnostics expose raw codepoints and authoritative model width": (
         'format!("U+{:04X}"' in pane
         and "model_cell_width = glyph.cell_width" in pane
-        and "compact_emoji_advance_px" in pane
-        and "compact_emoji_paint_scale" in pane
+        and "presentation_mode" in pane
+        and "shaped_fonts = ?shaped_fonts" in pane
     ),
     "manual fixture distinguishes hourglass from circular arrows without substitution": (
         '"plain hourglass", "⏳"' in fixture
@@ -104,12 +121,19 @@ checks = {
         and "WIDE_CHAR" in terminal_surface
         and "cell_width" in terminal_surface
     ),
-    "unit regression covers GPUI plain emoji artwork scaling": (
-        "plain_color_emoji_artwork_is_capped_to_one_terminal_cell_without_changing_occupancy" in pane
-        and "terminal_plain_emoji_paint_scale(px(16.0), px(8.0))" in pane
+    "unit regression covers separation of model columns from emoji artwork": (
+        (
+            "plain_color_emoji_artwork_is_capped_to_one_terminal_cell_without_changing_occupancy" in pane
+            and "terminal_plain_emoji_paint_scale(px(16.0), px(8.0))" in pane
+        )
+        or (
+            "terminal_scene_keeps_model_width_independent_from_emoji_artwork" in pane
+            and 'cell_widths: vec![1, 2, 1]' in pane
+            and 'cell_widths: vec![1, 1, 1]' in pane
+        )
     ),
     "project metadata identifies iteration 124": (
-        project.get("project_id") == "nexus-terminal" and project.get("iteration") == 124
+        project.get("project_id") == "nexus-terminal" and int(project.get("iteration", 0)) >= 124
     ),
     "iteration-124 validator is wired into standard check": (
         "python3 scripts/validate-iteration-124.py" in check

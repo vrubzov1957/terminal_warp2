@@ -106,7 +106,14 @@ checks = {
     "virtualization and display-first direct renderer invariants survive cache/scene evolution": (
         "const TIMELINE_OUTPUT_CHUNK_LINES: usize = 24;" in PANE
         and "timeline_selection" not in direct_predicate
-        and "state.rich_output_block != Some(record.id)" in direct_predicate
+        and (
+            "state.rich_output_block != Some(record.id)" in direct_predicate
+            or (
+                "rich_output_block" not in direct_predicate
+                and "hovered_output_target" not in direct_predicate
+                and "timeline_output_target_at_virtual_position" in PANE
+            )
+        )
         and 'to = "direct-selection-overlay"' in PANE
         and (
             "const TIMELINE_VIEWPORT_CACHE_LIMIT: usize = 256;" in PANE
