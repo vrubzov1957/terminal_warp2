@@ -20,7 +20,10 @@ use std::{
 use tempfile::TempDir;
 use thiserror::Error;
 
-const PTY_CHUNK_SIZE: usize = 64 * 1024;
+// Match Warp's 256 KiB PTY read buffer so one immediately available Rich redraw is less likely
+// to be split by the reader->model thread boundary. This is transport batching only; presentation
+// correctness still comes from the authoritative model + coalesced wakeup, never from a quiet timer.
+const PTY_CHUNK_SIZE: usize = 256 * 1024;
 const TERMINAL_BURST_MAX_BYTES: usize = 256 * 1024;
 const TERMINAL_BURST_MAX_CHUNKS: usize = 32;
 const BYTE_QUEUE_CAPACITY: usize = 128;
@@ -990,7 +993,7 @@ fn freeze_surface_output(
     block_id: BlockId,
     max_live_lines: usize,
 ) {
-    let frame = terminal.frame_for_active_block(max_live_lines.max(1));
+    let frame = terminal.frame_for_completed_block(max_live_lines.max(1));
     if frame.block_id != Some(block_id) {
         tracing::warn!(
             %block_id,
@@ -1005,6 +1008,7 @@ fn freeze_surface_output(
         frame.output_start_line,
         frame.output_total_lines,
         frame.truncated_before,
+        Some(frame.columns),
     );
 }
 

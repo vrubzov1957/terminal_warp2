@@ -350,6 +350,7 @@ impl ProjectionEngine {
         output_start_line: usize,
         output_total_lines: usize,
         truncated_before: bool,
+        terminal_columns: Option<u16>,
     ) -> bool {
         let Some(block) = self
             .performer
@@ -365,6 +366,7 @@ impl ProjectionEngine {
             output_start_line,
             output_total_lines,
             truncated_before,
+            terminal_columns,
         );
         self.performer.bump_generation(true);
         true
@@ -1369,8 +1371,13 @@ mod tests {
             0,
             1,
             false,
+            Some(80),
         ));
         assert_eq!(engine.snapshot().blocks[0].plain_output(), "hello");
+        assert_eq!(
+            engine.snapshot().blocks[0].output_terminal_columns,
+            Some(80)
+        );
     }
 
     #[test]
@@ -1599,7 +1606,9 @@ mod tests {
         let lines = (0..150)
             .map(|index| plain_line(format!("line {index}")))
             .collect::<Vec<_>>();
-        assert!(engine.freeze_completed_output(block_id, Arc::new(lines), 0, 150, false));
+        assert!(
+            engine.freeze_completed_output(block_id, Arc::new(lines), 0, 150, false, Some(80),)
+        );
         let completed = engine.snapshot();
         assert!(!completed.blocks[0].is_running());
         assert_eq!(completed.blocks[0].output.len(), 150);
@@ -1643,7 +1652,14 @@ mod tests {
         let lines = (0..1_000)
             .map(|index| plain_line(format!("line {index}")))
             .collect::<Vec<_>>();
-        assert!(engine.freeze_completed_output(block_id, Arc::new(lines), 0, 1_000, false));
+        assert!(engine.freeze_completed_output(
+            block_id,
+            Arc::new(lines),
+            0,
+            1_000,
+            false,
+            Some(80),
+        ));
 
         let first = engine.snapshot();
         let second = engine.snapshot();

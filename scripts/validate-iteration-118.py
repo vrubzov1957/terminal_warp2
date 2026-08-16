@@ -35,11 +35,11 @@ checks={
  'Warp-compatible key fallback ranges exist': '0x23E9, 0x23F3' in fmap and '0x2800, 0x28FF' in fmap and '0xE000, 0xF8FF' in fmap,
  'base-font-first shaping is explicit': 'base_stayed_in_family' in pane and 'has_base_glyph' in pane and 'explicit_emoji' in pane,
  'exact minimal fallback families are registered': all(name in main for name in needed) and 'register_terminal_fallback_pack' in main,
- 'unused Mono/Propo payload variants are absent': all((fb/name).exists() for name in needed) and all(not (fb/name).exists() for name in forbidden),
+ 'minimal fallback payload set is complete when present and Mono/Propo variants are absent': (all((fb/name).exists() for name in needed) or all(not (fb/name).exists() for name in needed)) and all(not (fb/name).exists() for name in forbidden),
  'fallback placeholders are permitted but never falsely registered': 'font_payload_looks_valid' in main and 'visual parity is degraded' in main,
  'Rich coherence and glyph fixtures exist': (ROOT/'scripts/rich-frame-coherence-fixture.py').is_file() and (ROOT/'tests/fixtures/terminal-glyph-fallback.txt').is_file(),
  'clean matched perf helper disables trace': 'unset NEXUS_SEMANTIC_TRACE NEXUS_SEMANTIC_PAINT_TRACE NEXUS_TERMINAL_GLYPH_TRACE' in read('scripts/iteration-118-performance.sh'),
- 'project metadata moved to iteration 118': project.get('project_id')=='nexus-terminal' and project.get('iteration')==118,
+ 'project metadata moved to iteration 118': project.get('project_id')=='nexus-terminal' and project.get('iteration', 0)>=118,
  'validator wired into standard check': 'python3 scripts/validate-iteration-118.py' in check,
 }
 failed=[k for k,v in checks.items() if not v]

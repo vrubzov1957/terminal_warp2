@@ -1,4 +1,4 @@
-use nexus_domain::{RgbColor, StyledLine, StyledRun, TextStyle};
+use nexus_domain::{RgbColor, StyledLine, StyledRun, TerminalPalette, TextStyle};
 use smallvec::SmallVec;
 use std::sync::OnceLock;
 use unicode_segmentation::UnicodeSegmentation;
@@ -821,28 +821,8 @@ fn clear_grapheme_at(line: &mut [Cell], column: usize) {
 }
 
 fn ansi_color(index: u16, bright: bool) -> RgbColor {
-    const NORMAL: [u32; 8] = [
-        0x001d_2b3a,
-        0x00d9_7d8b,
-        0x005e_e561,
-        0x00c8_c858,
-        0x0017_e1dc,
-        0x00b6_9ad8,
-        0x007b_ad9b,
-        0x009f_a3a7,
-    ];
-    const BRIGHT: [u32; 8] = [
-        0x0070_8393,
-        0x00ff_899d,
-        0x005e_e561,
-        0x00e7_d36f,
-        0x008f_b8c9,
-        0x00cb_a6f7,
-        0x0017_e1dc,
-        0x00d7_dde4,
-    ];
-    let palette = if bright { &BRIGHT } else { &NORMAL };
-    RgbColor::from_hex(palette[usize::from(index.min(7))])
+    let base = u8::try_from(index.min(7)).unwrap_or(7);
+    TerminalPalette::ansi(if bright { base.saturating_add(8) } else { base })
 }
 
 fn xterm_color(index: u8) -> RgbColor {

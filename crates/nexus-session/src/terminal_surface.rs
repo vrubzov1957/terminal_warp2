@@ -16,7 +16,8 @@ use alacritty_terminal::{
     vte::ansi::{Color, Processor},
 };
 use nexus_domain::{
-    BlockId, RgbColor, StyledLine, StyledRun, TerminalDimensions, TerminalModes, TextStyle,
+    BlockId, RgbColor, StyledLine, StyledRun, TerminalDimensions, TerminalModes, TerminalPalette,
+    TextStyle,
 };
 use parking_lot::Mutex;
 use std::{
@@ -56,6 +57,10 @@ pub struct TerminalSurfaceFrame {
     pub revision: u64,
     pub block_id: Option<BlockId>,
     pub lines: Arc<Vec<StyledLine>>,
+    /// Authoritative column count used by the terminal emulator for these physical grid rows.
+    /// The live renderer must not rewrap the already-wrapped grid using an independently rounded
+    /// UI width, otherwise a one-column geometry disagreement creates a phantom extra row.
+    pub columns: u16,
     /// Zero-based logical line offset from the block's original terminal anchor to the first
     /// retained row in `lines`. Non-zero means scrollback/max-live retention truncated a prefix.
     pub output_start_line: usize,
@@ -98,6 +103,12 @@ impl Dimensions for TerminalSize {
 #[derive(Clone, Copy, Debug)]
 struct BlockAnchor {
     absolute_line: i64,
+    /// Furthest terminal row reached while the block is live. Rich/TUI redraws commonly erase
+    /// the bottom rows and rebuild them a few writes later; shrinking the presentation to the
+    /// last currently-nonblank row in that interval makes the block visibly lose rows. Warp keeps
+    /// an active grid extent based on the maximum cursor point and truncates unused rows only at
+    /// the immutable completion boundary. Keep the same invariant here.
+    max_absolute_line: i64,
     geometry_epoch: u64,
 }
 
@@ -215,6 +226,28 @@ impl TerminalSurfaceHandle {
             let mut state = self.inner.lock();
             let TerminalSurfaceState { term, parser, .. } = &mut *state;
             parser.advance(term, bytes);
+            let history = i64::try_from(state.term.grid().history_size()).unwrap_or(i64::MAX);
+            let cursor_absolute =
+                history.saturating_add(i64::from(state.term.grid().cursor.point.line.0));
+            // Rich and other cursor-addressed renderers may finish a PTY chunk by moving the
+            // cursor back to the top of the region. Use the terminal's parser-owned damage rows
+            // as well as the final cursor so the live extent records rows touched anywhere in the
+            // chunk without rescanning the whole grid or inventing a second terminal parser.
+            let damaged_absolute = match state.term.damage() {
+                TermDamage::Full => None,
+                TermDamage::Partial(rows) => rows
+                    .map(|bounds| {
+                        history.saturating_add(i64::try_from(bounds.line).unwrap_or(i64::MAX))
+                    })
+                    .max(),
+            };
+            let reached_absolute =
+                damaged_absolute.map_or(cursor_absolute, |damaged| damaged.max(cursor_absolute));
+            if let Some(block_id) = state.active_block
+                && let Some(anchor) = state.anchors.get_mut(&block_id)
+            {
+                anchor.max_absolute_line = anchor.max_absolute_line.max(reached_absolute);
+            }
             state.revision = state.revision.wrapping_add(1).max(1);
             state.revision
         };
@@ -243,6 +276,7 @@ impl TerminalSurfaceHandle {
         // trusted OSC 133;C boundary arrives, the conservative output anchor is the next row.
         let anchor = BlockAnchor {
             absolute_line: history.saturating_add(cursor_line).saturating_add(1),
+            max_absolute_line: history.saturating_add(cursor_line).saturating_add(1),
             geometry_epoch: state.geometry_epoch,
         };
         state.active_block = Some(block_id);
@@ -262,6 +296,7 @@ impl TerminalSurfaceHandle {
             block_id,
             BlockAnchor {
                 absolute_line: history.saturating_add(cursor_line),
+                max_absolute_line: history.saturating_add(cursor_line),
                 geometry_epoch,
             },
         );
@@ -314,15 +349,50 @@ impl TerminalSurfaceHandle {
     /// this authoritative terminal range at lifecycle completion; it is not copied every frame.
     #[must_use]
     pub fn frame_for_active_block(&self, max_live_lines: usize) -> TerminalSurfaceFrame {
+        self.frame_for_block(max_live_lines, false)
+    }
+
+    /// Materialize the authoritative block at its immutable lifecycle boundary. Active output
+    /// deliberately retains its maximum reached row so erase/redraw phases cannot collapse the
+    /// block. Completion is the one safe point to trim trailing blank rows, matching Warp's
+    /// active-grid/finished-grid split.
+    #[must_use]
+    pub fn frame_for_completed_block(&self, max_live_lines: usize) -> TerminalSurfaceFrame {
+        self.frame_for_block(max_live_lines, true)
+    }
+
+    fn frame_for_block(
+        &self,
+        max_live_lines: usize,
+        trim_trailing_blank_rows: bool,
+    ) -> TerminalSurfaceFrame {
         let mut state = self.inner.lock();
         let active_block = state.active_block;
         let anchor = active_block.and_then(|block_id| state.anchors.get(&block_id).copied());
         let (start_line, anchor_truncated) = anchor
             .map(|anchor| resolve_anchor_line(&state, anchor))
             .unwrap_or((0, false));
-        let (lines, first_grid_line) =
-            snapshot_rows(&state.term, start_line, max_live_lines.max(1));
         let history = i64::try_from(state.term.grid().history_size()).unwrap_or(i64::MAX);
+        let end_line = anchor.map_or(state.term.grid().cursor.point.line.0, |anchor| {
+            if anchor.geometry_epoch != state.geometry_epoch {
+                state.term.grid().cursor.point.line.0
+            } else {
+                i32::try_from(anchor.max_absolute_line.saturating_sub(history)).unwrap_or(
+                    if anchor.max_absolute_line < history {
+                        i32::MIN
+                    } else {
+                        i32::MAX
+                    },
+                )
+            }
+        });
+        let (lines, first_grid_line) = snapshot_rows(
+            &state.term,
+            start_line,
+            end_line,
+            max_live_lines.max(1),
+            trim_trailing_blank_rows,
+        );
         let first_absolute = history.saturating_add(i64::from(first_grid_line));
         let anchor_absolute = anchor.map_or(first_absolute, |anchor| anchor.absolute_line);
         let output_start_line =
@@ -336,6 +406,7 @@ impl TerminalSurfaceHandle {
             revision: state.revision,
             block_id: active_block,
             lines: Arc::new(lines),
+            columns: u16::try_from(state.term.columns()).unwrap_or(u16::MAX),
             output_start_line,
             output_total_lines,
             modes,
@@ -356,6 +427,7 @@ impl TerminalSurfaceHandle {
             output_start_line: 0,
             output_total_lines: lines.len(),
             lines: Arc::new(lines),
+            columns: u16::try_from(state.term.columns()).unwrap_or(u16::MAX),
             modes,
             damage,
             truncated_before: false,
@@ -392,7 +464,9 @@ fn resolve_anchor_line(state: &TerminalSurfaceState, anchor: BlockAnchor) -> (i3
 fn snapshot_rows(
     term: &Term<SurfaceEvents>,
     start_line: i32,
+    end_line: i32,
     max_lines: usize,
+    trim_trailing_blank_rows: bool,
 ) -> (Vec<StyledLine>, i32) {
     if max_lines == 0 {
         return (Vec::new(), start_line);
@@ -401,20 +475,25 @@ fn snapshot_rows(
     let earliest = history.saturating_neg();
     let last_visible = i32::try_from(term.screen_lines().saturating_sub(1)).unwrap_or(i32::MAX);
     let requested_start = start_line.clamp(earliest, last_visible.max(earliest));
-    let bounded_start = last_visible
+    let requested_end = end_line
+        .clamp(earliest, last_visible.max(earliest))
+        .max(requested_start);
+    let bounded_start = requested_end
         .saturating_sub(i32::try_from(max_lines.saturating_sub(1)).unwrap_or(i32::MAX))
         .max(requested_start)
         .max(earliest);
 
-    let mut lines = (bounded_start..=last_visible)
+    let mut lines = (bounded_start..=requested_end)
         .map(|line| styled_line_from_grid(term, line))
         .collect::<Vec<_>>();
 
-    while lines
-        .last()
-        .is_some_and(|line| line.runs.iter().all(|run| run.text.trim().is_empty()))
-    {
-        lines.pop();
+    if trim_trailing_blank_rows {
+        while lines
+            .last()
+            .is_some_and(|line| line.runs.iter().all(|run| run.text.trim().is_empty()))
+        {
+            lines.pop();
+        }
     }
     (lines, bounded_start)
 }
@@ -487,11 +566,13 @@ fn style_from_cell(cell: &Cell) -> TextStyle {
     TextStyle {
         foreground,
         background,
-        bold: cell
-            .flags
-            .intersects(Flags::BOLD | Flags::BOLD_ITALIC | Flags::DIM_BOLD),
-        faint: cell.flags.intersects(Flags::DIM | Flags::DIM_BOLD),
-        italic: cell.flags.intersects(Flags::ITALIC | Flags::BOLD_ITALIC),
+        // `BOLD_ITALIC` and `DIM_BOLD` in alacritty_terminal are composite bitflag aliases,
+        // not independent bits. Using `intersects` with those aliases broadens the mask and makes
+        // a single BOLD bit look italic+faint (and a single ITALIC/DIM bit look bold). Read the
+        // primitive attribute bits directly so SGR 1/2/3 remain independent, like a real terminal.
+        bold: cell.flags.contains(Flags::BOLD),
+        faint: cell.flags.contains(Flags::DIM),
+        italic: cell.flags.contains(Flags::ITALIC),
         underline: cell.flags.intersects(Flags::ALL_UNDERLINES),
         inverse,
         strikethrough: cell.flags.contains(Flags::STRIKEOUT),
@@ -510,29 +591,8 @@ fn terminal_color(color: Color) -> Option<RgbColor> {
 }
 
 fn xterm_color(index: u8) -> RgbColor {
-    const ANSI: [(u8, u8, u8); 16] = [
-        (0, 0, 0),
-        (205, 49, 49),
-        (13, 188, 121),
-        (229, 229, 16),
-        (36, 114, 200),
-        (188, 63, 188),
-        (17, 168, 205),
-        (229, 229, 229),
-        (102, 102, 102),
-        (241, 76, 76),
-        (35, 209, 139),
-        (245, 245, 67),
-        (59, 142, 234),
-        (214, 112, 214),
-        (41, 184, 219),
-        (255, 255, 255),
-    ];
     match index {
-        0..=15 => {
-            let (r, g, b) = ANSI[usize::from(index)];
-            RgbColor::new(r, g, b)
-        }
+        0..=15 => TerminalPalette::ansi(index),
         16..=231 => {
             let value = index - 16;
             let r = value / 36;
@@ -586,6 +646,90 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sgr_text_attributes_do_not_cross_contaminate_composite_bitflags() {
+        let style_for = |flags: Flags| {
+            style_from_cell(&Cell {
+                flags,
+                ..Cell::default()
+            })
+        };
+
+        let bold = style_for(Flags::BOLD);
+        assert!(bold.bold);
+        assert!(!bold.faint);
+        assert!(!bold.italic);
+
+        let dim = style_for(Flags::DIM);
+        assert!(!dim.bold);
+        assert!(dim.faint);
+        assert!(!dim.italic);
+
+        let italic = style_for(Flags::ITALIC);
+        assert!(!italic.bold);
+        assert!(!italic.faint);
+        assert!(italic.italic);
+
+        let bold_italic = style_for(Flags::BOLD_ITALIC);
+        assert!(bold_italic.bold);
+        assert!(!bold_italic.faint);
+        assert!(bold_italic.italic);
+
+        let dim_bold = style_for(Flags::DIM_BOLD);
+        assert!(dim_bold.bold);
+        assert!(dim_bold.faint);
+        assert!(!dim_bold.italic);
+    }
+
+    #[test]
+    fn authoritative_frame_preserves_terminal_columns_and_nexus_ansi_palette() {
+        let surface = TerminalSurfaceHandle::new(
+            TerminalDimensions {
+                cols: 37,
+                rows: 6,
+                ..TerminalDimensions::default()
+            },
+            1_000,
+        );
+        let block = BlockId::new();
+        surface.begin_block(block);
+        surface.reanchor_block_at_cursor(block);
+        surface.advance(b"\x1b[31mred\x1b[0m");
+
+        let frame = surface.frame_for_active_block(100);
+        assert_eq!(frame.columns, 37);
+        let red = frame
+            .lines
+            .iter()
+            .flat_map(|line| line.runs.iter())
+            .find(|run| run.text.contains("red"))
+            .and_then(|run| run.style.foreground);
+        assert_eq!(red, Some(TerminalPalette::ansi(1)));
+    }
+
+    #[test]
+    fn exact_width_crlf_does_not_create_a_phantom_physical_row() {
+        let surface = TerminalSurfaceHandle::new(
+            TerminalDimensions {
+                cols: 6,
+                rows: 4,
+                ..TerminalDimensions::default()
+            },
+            1_000,
+        );
+        surface.advance(b"123456\r\nabcdef");
+
+        let frame = surface.frame_for_viewport();
+        let rows = frame
+            .lines
+            .iter()
+            .map(StyledLine::plain_text)
+            .collect::<Vec<_>>();
+        assert_eq!(rows[0], "123456");
+        assert_eq!(rows[1], "abcdef");
+        assert!(rows[2].trim().is_empty());
+    }
+
+    #[test]
     fn progress_carriage_return_mutates_one_authoritative_row() {
         let surface = TerminalSurfaceHandle::new(
             TerminalDimensions {
@@ -612,6 +756,56 @@ mod tests {
                 .iter()
                 .any(|line| line.plain_text().contains("progress 10%"))
         );
+    }
+
+    #[test]
+    fn active_rich_extent_does_not_collapse_during_erase_redraw_phase() {
+        let surface = TerminalSurfaceHandle::new(
+            TerminalDimensions {
+                cols: 24,
+                rows: 8,
+                ..TerminalDimensions::default()
+            },
+            1_000,
+        );
+        let block = BlockId::new();
+        surface.begin_block(block);
+        surface.reanchor_block_at_cursor(block);
+        surface.advance(b"one\r\ntwo\r\nthree");
+        assert_eq!(surface.frame_for_active_block(100).lines.len(), 3);
+
+        // Rich-style refreshes erase rows before writing their replacements. The active block
+        // must retain its maximum reached grid extent instead of disappearing for this transport
+        // intermediate state.
+        surface.advance(b"\r\x1b[2K\x1b[1A\r\x1b[2K");
+        let active = surface.frame_for_active_block(100);
+        assert_eq!(active.lines.len(), 3);
+        assert_eq!(active.lines[0].plain_text(), "one");
+
+        // The immutable boundary is allowed to discard those now-unused blank tail rows.
+        let completed = surface.frame_for_completed_block(100);
+        assert_eq!(completed.lines.len(), 1);
+        assert_eq!(completed.lines[0].plain_text(), "one");
+    }
+
+    #[test]
+    fn active_extent_uses_damage_when_chunk_returns_cursor_to_region_top() {
+        let surface = TerminalSurfaceHandle::new(
+            TerminalDimensions {
+                cols: 24,
+                rows: 8,
+                ..TerminalDimensions::default()
+            },
+            1_000,
+        );
+        let block = BlockId::new();
+        surface.begin_block(block);
+        surface.reanchor_block_at_cursor(block);
+        surface.advance(b"one\r\ntwo\r\nthree\x1b[2A\r");
+
+        let frame = surface.frame_for_active_block(100);
+        assert_eq!(frame.lines.len(), 3);
+        assert_eq!(frame.lines[2].plain_text(), "three");
     }
 
     #[test]

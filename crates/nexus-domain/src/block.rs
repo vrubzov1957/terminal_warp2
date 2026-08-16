@@ -74,6 +74,12 @@ pub struct BlockRecord {
     pub output_start_line: usize,
     #[serde(default)]
     pub output_total_lines: usize,
+    /// Terminal column geometry captured when immutable output was frozen directly from the
+    /// authoritative terminal grid. `Some` means every `StyledLine` is already one physical
+    /// terminal row and must not be hard-wrapped again by the UI. Legacy/restored synthetic
+    /// records deserialize as `None` and retain the adaptive history layout.
+    #[serde(default)]
+    pub output_terminal_columns: Option<u16>,
     pub plain_output_cache: Option<String>,
     pub flags: BlockFlags,
     pub collapsed: bool,
@@ -110,6 +116,7 @@ impl BlockRecord {
             output: Arc::new(Vec::new()),
             output_start_line: 0,
             output_total_lines: 0,
+            output_terminal_columns: None,
             plain_output_cache: None,
             flags: BlockFlags::default(),
             collapsed: false,
@@ -152,11 +159,13 @@ impl BlockRecord {
         output_start_line: usize,
         output_total_lines: usize,
         truncated_before: bool,
+        terminal_columns: Option<u16>,
     ) {
         self.output = output;
         self.output_start_line = output_start_line;
         self.output_total_lines =
             output_total_lines.max(self.output_start_line.saturating_add(self.output.len()));
+        self.output_terminal_columns = terminal_columns.filter(|columns| *columns > 0);
         self.flags.output_truncated_before = truncated_before || self.output_start_line > 0;
         self.refresh_plain_output_cache();
     }
@@ -236,6 +245,7 @@ impl BlockRecord {
             output_total_lines: self
                 .output_total_lines
                 .max(self.output_start_line.saturating_add(self.output.len())),
+            output_terminal_columns: self.output_terminal_columns,
             plain_output_cache: if start == 0 {
                 self.plain_output_cache.clone()
             } else {

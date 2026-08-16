@@ -1,18 +1,19 @@
 # Nexus terminal fallback pack
 
-Iteration 118 uses the smallest set from the supplied downloads that reproduces the Warp reference roles:
+The bundled set is deliberately small and mirrors the fallback roles used by the Warp reference:
 
 - `HackNerdFont-Regular.ttf`, `HackNerdFont-Bold.ttf`, `HackNerdFont-Italic.ttf`,
   `HackNerdFont-BoldItalic.ttf` — family **Hack Nerd Font**, used for terminal PUA/Nerd glyphs.
-  These four faces match Warp's referenced family and preserve bold/italic style without substituting
-  the Mono or Propo distributions.
-- `NotoColorEmoji-Regular.ttf` — deterministic color-emoji fallback, including U+23E9..U+23F3.
-- `NotoSansSymbols2-Regular.ttf` — Braille and technical-symbol fallback.
+- `NotoColorEmoji-Regular.ttf` — deterministic color-emoji fallback for explicit emoji presentation
+  and pictographic ranges.
+- `NotoSansSymbols2-Regular.ttf` — Braille and technical symbols, plus capability-driven
+  presentation-neutral fallback when the same plain scalar is available as a text glyph. Explicit
+  VS16/ZWJ/keycap sequences remain color emoji.
 
-`HackNerdFontMono-*` and `HackNerdFontPropo-*` are intentionally not part of the application pack:
-the reference uses `Hack Nerd Font`, and bundling three parallel distributions would be dead weight.
-Base terminal text continues to use Hack 3.003 from `../hack/`.
+`HackNerdFontMono-*` and `HackNerdFontPropo-*` are intentionally not bundled: the reference uses
+`Hack Nerd Font`, and carrying three parallel distributions would be dead weight. Base terminal text
+continues to use Hack 3.003 from `../hack/`.
 
-The six TTFs in this source package may be zero-byte placeholders. Replace them with the real downloaded
-files **without renaming**. Startup validates each sfnt payload. Missing/empty/corrupt faces are not
-registered and the diagnostics report degraded system fallback instead of falsely claiming parity.
+`manifest.toml` records exact byte sizes and SHA-256 values for the bundled payloads. Startup still
+validates the SFNT headers before registration so a damaged package degrades explicitly rather than
+silently selecting a different system font.

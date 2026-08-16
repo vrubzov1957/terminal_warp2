@@ -602,6 +602,7 @@ def iteration_22_contracts() -> None:
     workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(errors="replace")
     theme = (ROOT / "crates/nexus-ui/src/theme.rs").read_text(errors="replace")
     transcript = (ROOT / "crates/nexus-terminal/src/transcript.rs").read_text(errors="replace")
+    domain_style = (ROOT / "crates/nexus-domain/src/style.rs").read_text(errors="replace")
     app = (ROOT / "crates/nexus-app/src/main.rs").read_text(errors="replace")
     mascot = (ROOT / "crates/nexus-mascot/src/lib.rs").read_text(errors="replace")
     mascot_asset_path = ROOT / "assets/mascot/nexus-mascot.toml"
@@ -630,15 +631,15 @@ def iteration_22_contracts() -> None:
         if marker not in workspace:
             fail(f"iteration-22 contract: workspace UX lost marker {marker!r}")
 
-    # Iteration 47 deliberately retunes ANSI colors toward the Warp reference while
-    # preserving the original pastel teal UI token and grid/projection synchronization.
-    for marker in ("PASTEL_TEAL_HEX", ".blue(0x17, 0xe1, 0xdc)", ".bright_cyan(0x17, 0xe1, 0xdc)"):
-        if marker not in theme:
-            fail(f"iteration-22/47 contract: live terminal palette lost marker {marker!r}")
-    transcript_literal_view = transcript.replace("_", "")
-    for marker in ("7bad9b", "17e1dc"):
-        if marker not in transcript_literal_view:
-            fail(f"iteration-22/47 contract: transcript palette lost color marker {marker!r}")
+    # Iteration 119 keeps ANSI 0-15 in one domain-level palette so the authoritative
+    # alacritty surface, completed transcript and GPUI renderer cannot drift independently.
+    if "PASTEL_TEAL_HEX" not in theme:
+        fail("iteration-22/47 contract: pastel teal UI token is missing")
+    for marker in ("pub struct TerminalPalette", "0x007b_ad9b", "0x0017_e1dc"):
+        if marker not in domain_style:
+            fail(f"iteration-22/47/119 contract: shared terminal palette lost marker {marker!r}")
+    if "TerminalPalette::ansi" not in transcript:
+        fail("iteration-119 contract: completed transcript no longer consumes the shared ANSI palette")
     if "standard_ansi_colors_match_the_warp_like_terminal_palette" not in transcript:
         fail("iteration-22/47 contract: transcript palette synchronization test is missing")
 

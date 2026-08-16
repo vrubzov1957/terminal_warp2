@@ -12,7 +12,7 @@ use crate::{
 };
 use alacritty_terminal::term::TermMode;
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Edges, Entity, EntityInputHandler, ExternalPaths,
+    AnyElement, App, ClipboardItem, Context, Entity, EntityInputHandler, ExternalPaths,
     FocusHandle, FontId, FontWeight, GlyphId, HighlightStyle, Hsla, IntoElement, KeyDownEvent,
     Keystroke, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, Pixels, Point, Render, ScrollHandle, ScrollWheelEvent, SharedString,
@@ -294,38 +294,23 @@ impl BlockSyntaxMode {
 }
 
 #[derive(Clone, Debug)]
-enum TimelineOutputStorage {
-    Shared(Arc<Vec<StyledLine>>),
-    Live(Arc<VecDeque<StyledLine>>),
-}
+struct TimelineOutputStorage(Arc<Vec<StyledLine>>);
 
 impl TimelineOutputStorage {
     fn len(&self) -> usize {
-        match self {
-            Self::Shared(lines) => lines.len(),
-            Self::Live(lines) => lines.len(),
-        }
+        self.0.len()
     }
 
     fn get(&self, index: usize) -> Option<&StyledLine> {
-        match self {
-            Self::Shared(lines) => lines.get(index),
-            Self::Live(lines) => lines.get(index),
-        }
+        self.0.get(index)
     }
 
     fn to_arc(&self) -> Arc<Vec<StyledLine>> {
-        match self {
-            Self::Shared(lines) => Arc::clone(lines),
-            Self::Live(lines) => Arc::new(lines.iter().cloned().collect()),
-        }
+        Arc::clone(&self.0)
     }
 
     fn cache_identity(&self) -> usize {
-        match self {
-            Self::Shared(lines) => Arc::as_ptr(lines) as usize,
-            Self::Live(lines) => Arc::as_ptr(lines) as usize,
-        }
+        Arc::as_ptr(&self.0) as usize
     }
 }
 
@@ -336,6 +321,10 @@ struct TimelineVirtualBlock {
     output_start_line: usize,
     output_total_lines: usize,
     output_generation: u64,
+    /// Column geometry of the authoritative live terminal grid. Running rows are already
+    /// physically wrapped by alacritty_terminal and must not be rewrapped with a separately
+    /// rounded UI width. Completed/synthetic output leaves this unset and keeps responsive wrap.
+    terminal_columns: Option<u16>,
     item_start: usize,
     collapsed: bool,
     presentation_signature: u64,
@@ -515,9 +504,69 @@ const TIMELINE_TERMINAL_SOURCE_LRU_TOUCH_LIMIT: usize = TIMELINE_TERMINAL_SOURCE
 const TIMELINE_TERMINAL_PAINT_LRU_TOUCH_LIMIT: usize = TIMELINE_TERMINAL_PAINT_CACHE_LIMIT * 4;
 const TIMELINE_OUTPUT_CHUNK_LINES: usize = 24;
 const TIMELINE_OUTPUT_HORIZONTAL_PADDING_AT_100_PCT_PX: f32 = 20.0;
+const TERMINAL_COLUMN_HYSTERESIS_PX: f32 = 1.0;
 
 fn timeline_output_horizontal_padding_px(ui_zoom: f32) -> f32 {
     TIMELINE_OUTPUT_HORIZONTAL_PADDING_AT_100_PCT_PX * ui_zoom
+}
+
+/// Warp derives PTY columns and grid paint from one pixel-snapped monospace advance.
+/// Keep the same invariant here: sub-pixel shaping differences must never become a second
+/// terminal geometry or make Rich see alternating column counts across adjacent frames.
+fn snapped_terminal_cell_width_px(measured_px: f32, font_size: f32) -> f32 {
+    let fallback = (font_size * 0.60).max(5.0);
+    let width = if measured_px > 1.0 {
+        measured_px
+    } else {
+        fallback
+    };
+    width.round().max(1.0)
+}
+
+fn stabilized_terminal_columns(
+    previous: Option<u16>,
+    usable_width_px: f32,
+    cell_width_px: f32,
+) -> u16 {
+    let cell_width_px = cell_width_px.max(1.0);
+    let candidate =
+        ((usable_width_px / cell_width_px).floor() as usize).clamp(20, u16::MAX as usize) as u16;
+    let Some(previous) = previous else {
+        return candidate;
+    };
+    if previous.abs_diff(candidate) != 1 {
+        return candidate;
+    }
+
+    // A one-pixel dead-band is enough to reject scrollbar/subpixel layout noise while a real
+    // resize still crosses the next cell boundary immediately after leaving the dead-band.
+    if candidate > previous {
+        let boundary = f32::from(candidate) * cell_width_px;
+        if usable_width_px < boundary + TERMINAL_COLUMN_HYSTERESIS_PX {
+            return previous;
+        }
+    } else {
+        let boundary = f32::from(previous) * cell_width_px;
+        if usable_width_px >= boundary - TERMINAL_COLUMN_HYSTERESIS_PX {
+            return previous;
+        }
+    }
+    candidate
+}
+
+fn pty_resize_is_material(
+    previous: TerminalDimensions,
+    next: TerminalDimensions,
+    cell_width_px: f32,
+    cell_height_px: f32,
+) -> bool {
+    if previous.cols != next.cols || previous.rows != next.rows {
+        return true;
+    }
+    let width_delta = previous.pixel_width.abs_diff(next.pixel_width);
+    let height_delta = previous.pixel_height.abs_diff(next.pixel_height);
+    width_delta >= cell_width_px.round().max(1.0) as u16
+        || height_delta >= cell_height_px.round().max(1.0) as u16
 }
 const NEXT_COMMAND_OUTPUT_TOP_LINES: usize = 100;
 const NEXT_COMMAND_OUTPUT_BOTTOM_LINES: usize = 200;
@@ -602,6 +651,11 @@ struct TerminalGlyphTemplate {
     glyphs: Arc<[TerminalPaintGlyph]>,
     ascent: Pixels,
     descent: Pixels,
+    /// Natural shaped advance for a plain single-scalar color emoji. This is artwork metadata
+    /// only: terminal occupancy remains owned by the authoritative grid. GPUI exposes color
+    /// emoji as a separate paint primitive, so we may scale that artwork to the monospace cell
+    /// without changing columns or substituting the scalar.
+    compact_emoji_advance: Option<Pixels>,
 }
 
 const TERMINAL_ASCII_GLYPH_TABLE_LEN: usize = 128;
@@ -609,7 +663,6 @@ const TERMINAL_ASCII_GLYPH_TABLE_LEN: usize = 128;
 #[derive(Clone, Debug)]
 struct TerminalGlyphVariant {
     glyphs: [Option<Arc<TerminalGlyphTemplate>>; TERMINAL_ASCII_GLYPH_TABLE_LEN],
-    cell_width: Pixels,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1040,14 +1093,8 @@ impl TerminalGlyphAtlas {
 
         let mut glyphs: [Option<Arc<TerminalGlyphTemplate>>; TERMINAL_ASCII_GLYPH_TABLE_LEN] =
             std::array::from_fn(|_| None);
-        let mut normal_cell_width = None;
         for (index, byte) in indexed_bytes {
             let start_x = shaped.x_for_index(index);
-            let end_x = shaped.x_for_index(index.saturating_add(1));
-            let advance = end_x - start_x;
-            if byte == b'0' && advance > px(1.0) {
-                normal_cell_width = Some(advance);
-            }
             let Some(source_glyphs) = glyphs_by_index.remove(&index) else {
                 continue;
             };
@@ -1063,11 +1110,11 @@ impl TerminalGlyphAtlas {
                     glyphs: positioned.into(),
                     ascent: shaped.ascent,
                     descent: shaped.descent,
+                    compact_emoji_advance: None,
                 }));
             }
         }
-        let cell_width = normal_cell_width.unwrap_or_else(|| px((state.font_size * 0.60).max(5.0)));
-        let shaped_variant = Arc::new(TerminalGlyphVariant { glyphs, cell_width });
+        let shaped_variant = Arc::new(TerminalGlyphVariant { glyphs });
         self.variants[variant_index] = Some(Arc::clone(&shaped_variant));
         Some(shaped_variant)
     }
@@ -1097,6 +1144,9 @@ impl TerminalGlyphAtlas {
         let explicit_emoji = glyph_text.contains('\u{fe0f}')
             || glyph_text.contains('\u{200d}')
             || glyph_text.contains('\u{20e3}');
+        let explicit_text = glyph_text.contains('\u{fe0e}');
+        let plain_single_scalar =
+            !explicit_emoji && !explicit_text && glyph_text.chars().count() == 1;
         let make_base_font = || {
             let mut run_font = font(state.font_family.clone());
             if variant.bold {
@@ -1125,10 +1175,10 @@ impl TerminalGlyphAtlas {
         let mut has_base_glyph = false;
         let mut base_stayed_in_family = true;
         for run in &base_shaped.runs {
-            for candidate in run
+            if run
                 .glyphs
                 .iter()
-                .filter(|candidate| candidate.index < text_len)
+                .any(|candidate| candidate.index < text_len)
             {
                 has_base_glyph = true;
                 if run.font_id != base_font_id {
@@ -1189,10 +1239,55 @@ impl TerminalGlyphAtlas {
         };
         let mut effective_text_len = text_len;
         let mut presentation_mode = presentation.label();
+        let mut effective_requested_family = requested_family.clone();
 
-        // For a text-symbol policy (or an otherwise unmapped base symbol), reject accidental
-        // platform color-emoji fallback by explicitly requesting VS15. Emoji-mapped ranges such as
-        // U+23E9..U+23F3 deliberately do not enter this retry; Warp maps them to Noto Color Emoji.
+        // Warp resolves fallback at the font-cache boundary and always keeps the original scalar.
+        // GPUI exposes color emoji as a separate renderer path, so for a plain single scalar we
+        // first probe the configured terminal Symbols face with VS15. This is capability-driven:
+        // there is no codepoint replacement/range exception here. If the exact scalar has no text
+        // glyph, the normal emoji fallback remains authoritative. Explicit VS16/ZWJ/keycap input is
+        // never downgraded to text presentation.
+        if matches!(presentation, TerminalGlyphPresentation::Emoji) && plain_single_scalar {
+            if let Some(symbol_family) = state.symbol_font_family.as_ref() {
+                let probe_core = format!("{glyph_text}\u{fe0e}");
+                let probe_text_len = probe_core.len();
+                let probe_text: SharedString = format!("{probe_core} ").into();
+                let probe_run = TextRun {
+                    len: probe_text.len(),
+                    font: font(symbol_family.clone()),
+                    color: Palette::terminal_foreground().into(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let probe = window.text_system().shape_line(
+                    probe_text,
+                    px(state.font_size),
+                    &[probe_run],
+                    None,
+                );
+                let probe_has_glyph = probe.runs.iter().any(|run| {
+                    run.glyphs
+                        .iter()
+                        .any(|candidate| candidate.index < probe_text_len)
+                });
+                let probe_uses_emoji = probe.runs.iter().any(|run| {
+                    run.glyphs
+                        .iter()
+                        .any(|candidate| candidate.index < probe_text_len && candidate.is_emoji)
+                });
+                if probe_has_glyph && !probe_uses_emoji {
+                    shaped = probe;
+                    effective_text_len = probe_text_len;
+                    presentation_mode = "plain-symbol-probe";
+                    effective_requested_family = symbol_family.clone();
+                }
+            }
+        }
+
+        // For an explicit text-symbol policy (or an otherwise unmapped one-cell base symbol),
+        // reject accidental platform color-emoji fallback by explicitly requesting VS15. This
+        // preserves Unicode presentation semantics without changing the original scalar.
         let text_presentation_candidate =
             matches!(presentation, TerminalGlyphPresentation::TextSymbol)
                 || (matches!(presentation, TerminalGlyphPresentation::Base)
@@ -1202,7 +1297,10 @@ impl TerminalGlyphAtlas {
                 .iter()
                 .any(|candidate| candidate.index < text_len && candidate.is_emoji)
         });
-        if text_presentation_candidate && initial_uses_emoji {
+        if presentation_mode != "plain-symbol-probe"
+            && text_presentation_candidate
+            && initial_uses_emoji
+        {
             let retry_core = if glyph_text.contains('\u{fe0e}') {
                 glyph_text.to_owned()
             } else {
@@ -1269,6 +1367,11 @@ impl TerminalGlyphAtlas {
         for glyph in &mut positioned {
             glyph.position.x -= shaped_first_x;
         }
+        let shaped_advance = shaped.x_for_index(effective_text_len) - start_x;
+        let compact_emoji_advance = (plain_single_scalar
+            && positioned.iter().any(|glyph| glyph.is_emoji)
+            && shaped_advance > px(0.0))
+        .then_some(shaped_advance);
         if terminal_glyph_trace_enabled() {
             let codepoints = glyph_text
                 .chars()
@@ -1292,8 +1395,12 @@ impl TerminalGlyphAtlas {
                 codepoints = %codepoints,
                 model_cell_width = glyph.cell_width,
                 base_family = %state.font_family,
-                requested_family = %requested_family,
+                requested_family = %effective_requested_family,
                 presentation_mode,
+                plain_single_scalar,
+                compact_emoji_advance_px = ?compact_emoji_advance.map(|advance| advance.as_f32()),
+                compact_emoji_paint_scale = ?compact_emoji_advance
+                    .map(|advance| terminal_plain_emoji_paint_scale(advance, state.terminal_cell_width)),
                 shaped_fonts = ?shaped_fonts,
                 shaped_first_x = shaped_first_x.as_f32(),
                 normalized_first_x = positioned.first().map_or(0.0, |glyph| glyph.position.x.as_f32()),
@@ -1305,6 +1412,7 @@ impl TerminalGlyphAtlas {
                 glyphs: positioned.into(),
                 ascent: shaped.ascent,
                 descent: shaped.descent,
+                compact_emoji_advance,
             })
         });
         self.dynamic_glyphs.insert(key.clone(), prepared.clone());
@@ -1327,7 +1435,9 @@ impl TerminalGlyphAtlas {
     ) -> Option<Arc<TerminalScenePaintChunk>> {
         self.reset_for_typography(state.glyph_typography_signature);
         let normal_variant = self.shape_variant(TerminalFontVariant::NORMAL, state, window)?;
-        let cell_width = normal_variant.cell_width;
+        // Cell geometry is owned by PaneView/PTTY sizing and pixel-snapped once. Shaped glyph
+        // advances only affect artwork inside a cell; they never redefine the terminal grid.
+        let cell_width = state.terminal_cell_width;
         let mut prepared_variants: [Option<Arc<TerminalGlyphVariant>>;
             TERMINAL_GLYPH_ATLAS_VARIANT_LIMIT] = std::array::from_fn(|_| None);
         prepared_variants[TerminalFontVariant::NORMAL.atlas_index()] = Some(normal_variant);
@@ -1462,6 +1572,10 @@ struct TerminalChunkSourceKey {
     line_offset: u32,
     line_count: u16,
     wrap_columns: u16,
+    /// Live authoritative terminal rows are already physical grid rows. They must never be
+    /// reflowed a second time in the GPUI scene builder, even if reconstructed styled metadata
+    /// happens to measure one cell beyond the terminal margin.
+    physical_rows: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -1505,7 +1619,7 @@ struct TimelineViewportPipeline {
     paint_chunk_cache: HashMap<TerminalChunkPaintKey, TerminalPaintCacheEntry>,
     source_cache_lru: VecDeque<(TerminalChunkSourceKey, u64)>,
     paint_cache_lru: VecDeque<(TerminalChunkPaintKey, u64)>,
-    active_row_source_keys: HashMap<(BlockId, u32, u16), TerminalChunkSourceKey>,
+    active_row_source_keys: HashMap<(BlockId, u32, u16, bool), TerminalChunkSourceKey>,
     source_cache_bytes: usize,
     paint_cache_bytes: usize,
     cache_clock: u64,
@@ -1607,7 +1721,18 @@ impl TimelineViewportPipeline {
             return Some(TimelineOutputChunkPresentation::Rich);
         }
 
-        let Ok(wrap_columns) = u16::try_from(state.wrap_columns) else {
+        let wrap_columns = direct_output_wrap_columns(
+            block.record.is_running(),
+            block.filter_query.is_some(),
+            block.terminal_columns,
+            state.wrap_columns,
+        );
+        let physical_rows = direct_output_uses_physical_rows(
+            block.record.is_running(),
+            block.filter_query.is_some(),
+            block.terminal_columns,
+        );
+        let Ok(wrap_columns) = u16::try_from(wrap_columns) else {
             self.record_terminal_scene_reject(TerminalSceneRejectReason::Capacity);
             return Some(TimelineOutputChunkPresentation::DisplayFallback);
         };
@@ -1638,6 +1763,7 @@ impl TimelineViewportPipeline {
                     line_offset: key_line_offset,
                     line_count: 1,
                     wrap_columns,
+                    physical_rows,
                 };
                 self.install_active_row_source_key(source_key, state.glyph_typography_signature);
                 let Some(chunk) = self.cached_terminal_paint_chunk(
@@ -1690,6 +1816,7 @@ impl TimelineViewportPipeline {
             line_offset: key_line_offset,
             line_count: key_line_count,
             wrap_columns,
+            physical_rows,
         };
         let Some(chunk) = self.cached_terminal_paint_chunk(
             source_key,
@@ -1719,7 +1846,12 @@ impl TimelineViewportPipeline {
         key: TerminalChunkSourceKey,
         typography_signature: u64,
     ) {
-        let row_identity = (key.block_id, key.line_offset, key.wrap_columns);
+        let row_identity = (
+            key.block_id,
+            key.line_offset,
+            key.wrap_columns,
+            key.physical_rows,
+        );
         let Some(previous) = self.active_row_source_keys.insert(row_identity, key) else {
             return;
         };
@@ -1811,6 +1943,7 @@ impl TimelineViewportPipeline {
                 source_line_offset,
                 source_line_count,
                 usize::from(source_key.wrap_columns),
+                source_key.physical_rows,
             );
             state.render_phase_telemetry.record_source_build(
                 started.elapsed(),
@@ -2440,22 +2573,34 @@ impl TimelineOutputMerge {
         self.changed_to = Some(self.changed_to.map_or(end, |value| value.max(end)));
     }
 
-    fn record_row(&mut self, row: usize) {
-        self.record_range(row, row.saturating_add(1));
-    }
-
-    fn record_structural_reset(&mut self, previous_rows: usize, next_rows: usize) {
-        // A structural replacement must remain observable even when the replacement is empty.
-        // The damaged extent also includes removed rows so viewport/cache invalidation cannot
-        // leave stale terminal geometry behind after a clear or block completion.
-        self.record_range(0, previous_rows.max(next_rows).max(1));
-    }
-
     fn changed_rows(self) -> usize {
         self.changed_from
             .zip(self.changed_to)
             .map_or(0, |(start, end)| end.saturating_sub(start))
     }
+}
+
+fn direct_output_wrap_columns(
+    _is_running: bool,
+    is_filtered: bool,
+    terminal_columns: Option<u16>,
+    layout_wrap_columns: usize,
+) -> usize {
+    if !is_filtered {
+        terminal_columns
+            .map_or(layout_wrap_columns, usize::from)
+            .max(1)
+    } else {
+        layout_wrap_columns.max(1)
+    }
+}
+
+fn direct_output_uses_physical_rows(
+    _is_running: bool,
+    is_filtered: bool,
+    terminal_columns: Option<u16>,
+) -> bool {
+    !is_filtered && terminal_columns.is_some()
 }
 
 fn terminal_grapheme_cell_width(grapheme: &str) -> usize {
@@ -2465,6 +2610,7 @@ fn terminal_grapheme_cell_width(grapheme: &str) -> usize {
     UnicodeWidthStr::width(grapheme).clamp(1, 2)
 }
 
+#[cfg(test)]
 fn styled_line_display_width(line: &StyledLine) -> usize {
     let mut column = 0usize;
     for run in &line.runs {
@@ -2556,6 +2702,7 @@ struct TimelineVirtualRenderState {
     font_size: f32,
     line_height: f32,
     ui_zoom: f32,
+    terminal_cell_width: Pixels,
     glyph_typography_signature: u64,
     wrap_columns: usize,
     search_queries: HashMap<BlockId, String>,
@@ -2820,12 +2967,7 @@ impl PanePerformanceMetrics {
         }
     }
 
-    fn record_terminal_wakeup(
-        &mut self,
-        wakeup: TerminalWakeup,
-        paint_revision: u64,
-        model_revision_after_snapshot: u64,
-    ) {
+    fn record_terminal_wakeup_request(&mut self, wakeup: TerminalWakeup) {
         self.terminal_frame_requests = self.terminal_frame_requests.saturating_add(1);
         match wakeup.reason {
             TerminalWakeupReason::Output => {
@@ -2843,6 +2985,18 @@ impl PanePerformanceMetrics {
             }
         }
         self.terminal_requested_revision = self.terminal_requested_revision.max(wakeup.revision);
+    }
+
+    fn record_terminal_wakeup_coalesced(&mut self) {
+        self.terminal_frame_requests_coalesced =
+            self.terminal_frame_requests_coalesced.saturating_add(1);
+    }
+
+    fn record_terminal_paint_revision(
+        &mut self,
+        paint_revision: u64,
+        model_revision_after_snapshot: u64,
+    ) {
         self.terminal_paint_revision = self.terminal_paint_revision.max(paint_revision);
         self.terminal_model_revision_after_snapshot = self
             .terminal_model_revision_after_snapshot
@@ -3519,6 +3673,11 @@ pub struct PaneView {
     session: Option<SessionHandle>,
     terminal_surface: Option<TerminalSurfaceHandle>,
     terminal_surface_frame: Option<TerminalSurfaceFrame>,
+    /// Latest coalesced redraw hint. PTY/model mutation owns terminal state; a wakeup must never
+    /// freeze terminal contents. The authoritative frame is sampled at GPUI render time so every
+    /// presented row comes from the newest single model revision, like Warp's throttled wakeup
+    /// channel + paint-time model lock.
+    pending_terminal_wakeup: Option<TerminalWakeup>,
     pty_resize: Option<ResizeHandle>,
     pty_dimensions_state: Arc<Mutex<Option<TerminalDimensions>>>,
     last_pty_dimensions: Option<TerminalDimensions>,
@@ -3953,6 +4112,7 @@ impl PaneView {
             session: None,
             terminal_surface: None,
             terminal_surface_frame: None,
+            pending_terminal_wakeup: None,
             pty_resize: None,
             pty_dimensions_state: Arc::new(Mutex::new(None)),
             last_pty_dimensions: None,
@@ -4428,14 +4588,16 @@ impl PaneView {
             return;
         };
 
-        // One geometry owner: PaneView measures terminal cells once and sends one latest-wins
-        // winsize. The session resize worker applies that same size to both the PTY and the one
-        // authoritative alacritty grid. There is no hidden TerminalView grid to synchronize.
+        // One geometry owner. Warp measures one monospace cell, pixel-snaps the horizontal
+        // advance and uses that exact value for both PTY sizing and grid paint. Do the same here:
+        // Rich must never observe columns derived from one sub-pixel metric while GPUI paints
+        // cells with another.
         let viewport = self.timeline_list.viewport_bounds().size;
         if viewport.width <= px(1.0) || viewport.height <= px(1.0) {
             return;
         }
-        let horizontal_inset = px(40.0);
+        let horizontal_inset =
+            px(timeline_output_horizontal_padding_px(self.config.appearance.zoom) * 2.0);
         let vertical_inset = px(8.0);
         let usable_width = if viewport.width > horizontal_inset {
             viewport.width - horizontal_inset
@@ -4448,7 +4610,7 @@ impl PaneView {
             px(80.0)
         };
         let measured_cell_width = single_line_text_width(
-            "M",
+            "m",
             self.config
                 .terminal
                 .resolved_font_family()
@@ -4457,18 +4619,22 @@ impl PaneView {
             self.config.effective_terminal_font_size(),
             window,
         );
-        let cell_width = if measured_cell_width > px(1.0) {
-            measured_cell_width
-        } else {
-            px((self.config.effective_terminal_font_size() * 0.60).max(5.0))
-        };
-        self.terminal_cell_width_px = cell_width.as_f32();
-        let cell_height = px((self.config.effective_terminal_font_size()
+        let cell_width_px = snapped_terminal_cell_width_px(
+            measured_cell_width.as_f32(),
+            self.config.effective_terminal_font_size(),
+        );
+        self.terminal_cell_width_px = cell_width_px;
+        let cell_height_px = (self.config.effective_terminal_font_size()
             * self.config.terminal.line_height)
-            .max(8.0));
+            .max(8.0);
+        let cell_height = px(cell_height_px);
+        let cols = stabilized_terminal_columns(
+            self.last_pty_dimensions.map(|dimensions| dimensions.cols),
+            usable_width.as_f32(),
+            cell_width_px,
+        );
         let dimensions = TerminalDimensions {
-            cols: ((usable_width / cell_width).floor() as usize).clamp(20, u16::MAX as usize)
-                as u16,
+            cols,
             rows: ((usable_height / cell_height).floor() as usize).clamp(4, u16::MAX as usize)
                 as u16,
             pixel_width: ((usable_width / px(1.0)).round() as usize).clamp(1, u16::MAX as usize)
@@ -4476,17 +4642,28 @@ impl PaneView {
             pixel_height: ((usable_height / px(1.0)).round() as usize).clamp(1, u16::MAX as usize)
                 as u16,
         };
-        if self.last_pty_dimensions != Some(dimensions) {
+        let materially_changed = self.last_pty_dimensions.map_or(true, |previous| {
+            pty_resize_is_material(previous, dimensions, cell_width_px, cell_height_px)
+        });
+        if materially_changed {
             tracing::debug!(
                 cols = dimensions.cols,
                 rows = dimensions.rows,
                 pixel_width = dimensions.pixel_width,
                 pixel_height = dimensions.pixel_height,
+                cell_width_px,
                 "resizing authoritative PTY/grid geometry"
             );
             resize.resize(dimensions);
             *self.pty_dimensions_state.lock() = Some(dimensions);
             self.last_pty_dimensions = Some(dimensions);
+        } else if self.last_pty_dimensions != Some(dimensions) {
+            tracing::trace!(
+                previous = ?self.last_pty_dimensions,
+                candidate = ?dimensions,
+                cell_width_px,
+                "suppressed sub-cell PTY geometry jitter"
+            );
         }
     }
 
@@ -4513,6 +4690,7 @@ impl PaneView {
         self.session = Some(handle.clone());
         self.terminal_surface = Some(terminal.clone());
         self.terminal_surface_frame = Some(terminal.frame_for_viewport());
+        self.pending_terminal_wakeup = None;
         self.pty_resize = Some(resize.clone());
         *self.pty_dimensions_state.lock() = None;
         self.last_pty_dimensions = None;
@@ -4536,59 +4714,32 @@ impl PaneView {
             while let Ok(wakeup) = terminal_wakeups.recv_async().await {
                 if this
                     .update_in(cx, |this, _window, cx| {
-                        let Some(surface) = this.terminal_surface.clone() else {
-                            return;
-                        };
-                        let max_live_lines = this.config.blocks.max_live_lines.max(1);
-                        let capture_viewport = matches!(
-                            this.effective_mode(),
-                            InteractionMode::AlternateScreenCapture
-                                | InteractionMode::ClassicTerminalFallback
-                        );
-                        let frame = if surface.active_block().is_some() && !capture_viewport {
-                            surface.frame_for_active_block(max_live_lines)
-                        } else {
-                            surface.frame_for_viewport()
-                        };
-                        if this
-                            .terminal_surface_frame
-                            .as_ref()
-                            .is_some_and(|current| current.revision > frame.revision)
-                        {
+                        if this.terminal_surface.is_none() {
                             return;
                         }
                         let was_near_tail = this.pending_scroll_to_tail || this.timeline_at_tail();
-                        let changed_rows = if frame.damage.full {
-                            frame.lines.len()
-                        } else {
-                            frame.damage.rows.len()
-                        };
-                        let paint_revision = frame.revision;
-                        let model_revision_after_snapshot = surface.revision();
-                        this.performance_metrics.record_terminal_wakeup(
-                            wakeup,
-                            paint_revision,
-                            model_revision_after_snapshot,
-                        );
-                        this.terminal_surface_frame = Some(frame);
-                        let presentation_changed = this.sync_timeline_virtual_model();
+                        this.performance_metrics
+                            .record_terminal_wakeup_request(wakeup);
+                        if this.pending_terminal_wakeup.is_some() {
+                            this.performance_metrics.record_terminal_wakeup_coalesced();
+                        }
+                        if this
+                            .pending_terminal_wakeup
+                            .is_none_or(|pending| pending.revision <= wakeup.revision)
+                        {
+                            this.pending_terminal_wakeup = Some(wakeup);
+                        }
                         let urgent = !matches!(wakeup.reason, TerminalWakeupReason::Output);
                         let repaint = urgent
                             || was_near_tail
                             || this.pending_scroll_to_tail
                             || this.timeline_selection.is_some()
                             || this.active_search_block.is_some();
-                        this.performance_metrics.record_snapshot_update(
-                            repaint,
-                            false,
-                            presentation_changed,
-                        );
                         tracing::trace!(
                             revision = wakeup.revision,
                             ?wakeup.reason,
-                            changed_rows,
                             repaint,
-                            "terminal frame gate delivered latest authoritative revision"
+                            "terminal frame gate delivered coalesced redraw hint"
                         );
                         if repaint {
                             cx.notify();
@@ -11005,6 +11156,17 @@ impl PaneView {
                 let relative_y = (position.y - bounds.origin.y).max(px(0.0));
                 let mut row_cursor = 0usize;
                 let mut selected_line = None;
+                let wrap_columns = direct_output_wrap_columns(
+                    block.record.is_running(),
+                    block.filter_query.is_some(),
+                    block.terminal_columns,
+                    model.wrap_columns,
+                );
+                let physical_rows = direct_output_uses_physical_rows(
+                    block.record.is_running(),
+                    block.filter_query.is_some(),
+                    block.terminal_columns,
+                );
                 for offset in 0..line_count {
                     let transcript_line = transcript_block.lines.get(
                         transcript_block
@@ -11013,8 +11175,14 @@ impl PaneView {
                             .saturating_add(offset),
                     )?;
                     let ranges = transcript_line.styled.as_ref().map_or_else(
-                        || terminal_hard_wrap_ranges(&transcript_line.text, model.wrap_columns),
-                        |styled| styled_line_hard_wrap_ranges(styled, model.wrap_columns),
+                        || {
+                            if physical_rows {
+                                vec![0..transcript_line.text.len()]
+                            } else {
+                                terminal_hard_wrap_ranges(&transcript_line.text, wrap_columns)
+                            }
+                        },
+                        |styled| styled_line_visual_ranges(styled, wrap_columns, physical_rows),
                     );
                     let visual_rows = ranges.len().max(1);
                     let start_y = line_height * row_cursor as f32;
@@ -11665,10 +11833,61 @@ impl PaneView {
         presentation_changed
     }
 
+    /// Refresh the visible terminal frame from the authoritative model at the presentation
+    /// boundary, not when the throttled wakeup happens to be delivered. A wakeup only means
+    /// "model changed"; sampling here prevents Nexus from holding an intermediate Rich redraw
+    /// for the whole GPUI frame while newer rows are already present in the terminal model.
+    fn refresh_terminal_surface_frame_for_render(&mut self) -> bool {
+        let Some(surface) = self.terminal_surface.clone() else {
+            self.pending_terminal_wakeup = None;
+            return false;
+        };
+        let model_revision_before_snapshot = surface.revision();
+        let current_revision = self
+            .terminal_surface_frame
+            .as_ref()
+            .map_or(0, |frame| frame.revision);
+        if self.pending_terminal_wakeup.is_none()
+            && current_revision >= model_revision_before_snapshot
+        {
+            return false;
+        }
+
+        let max_live_lines = self.config.blocks.max_live_lines.max(1);
+        let capture_viewport = matches!(
+            self.effective_mode(),
+            InteractionMode::AlternateScreenCapture | InteractionMode::ClassicTerminalFallback
+        );
+        let frame = if surface.active_block().is_some() && !capture_viewport {
+            surface.frame_for_active_block(max_live_lines)
+        } else {
+            surface.frame_for_viewport()
+        };
+        if self
+            .terminal_surface_frame
+            .as_ref()
+            .is_some_and(|current| current.revision > frame.revision)
+        {
+            return false;
+        }
+
+        let paint_revision = frame.revision;
+        let model_revision_after_snapshot = surface.revision();
+        self.performance_metrics
+            .record_terminal_paint_revision(paint_revision, model_revision_after_snapshot);
+        self.pending_terminal_wakeup = None;
+        let changed = self
+            .terminal_surface_frame
+            .as_ref()
+            .is_none_or(|current| current.revision != paint_revision);
+        self.terminal_surface_frame = Some(frame);
+        changed
+    }
+
     fn live_surface_output(
         &self,
         block: &BlockRecord,
-    ) -> Option<(Arc<Vec<StyledLine>>, u64, usize, usize, bool)> {
+    ) -> Option<(Arc<Vec<StyledLine>>, u64, usize, usize, bool, u16)> {
         if !block.is_running() {
             return None;
         }
@@ -11680,6 +11899,7 @@ impl PaneView {
                 frame.output_start_line,
                 frame.output_total_lines,
                 frame.truncated_before,
+                frame.columns,
             )
         })
     }
@@ -11693,18 +11913,20 @@ impl PaneView {
         let live_surface = self.live_surface_output(block);
         let source = live_surface.as_ref().map_or_else(
             || Arc::clone(&block.output),
-            |(lines, _, _, _, _)| Arc::clone(lines),
+            |(lines, _, _, _, _, _)| Arc::clone(lines),
         );
         let source_start = live_surface
             .as_ref()
-            .map_or(block.output_start_line, |(_, _, start, _, _)| *start);
+            .map_or(block.output_start_line, |(_, _, start, _, _, _)| *start);
         let source_total = live_surface.as_ref().map_or_else(
             || virtual_output_total_lines(block),
-            |(_, _, _, total, _)| *total,
+            |(_, _, _, total, _, _)| *total,
         );
         let source_generation = live_surface
             .as_ref()
-            .map_or(self.snapshot.generation, |(_, revision, _, _, _)| *revision);
+            .map_or(self.snapshot.generation, |(_, revision, _, _, _, _)| {
+                *revision
+            });
         let query = self
             .block_search_queries
             .get(&block.id)
@@ -11722,8 +11944,11 @@ impl PaneView {
                     .filter(|line| matcher.matches(&line.plain_text()))
                     .cloned()
                     .collect::<Vec<_>>();
-                let merge = output_replacement_damage(&cached.output, &filtered);
-                cached.output = TimelineOutputStorage::Shared(Arc::new(filtered));
+                let mut merge = output_replacement_damage(&cached.output, &filtered);
+                if cached.terminal_columns.take().is_some() {
+                    merge.record_range(0, cached.output.len().max(filtered.len()).max(1));
+                }
+                cached.output = TimelineOutputStorage(Arc::new(filtered));
                 cached.output_start_line = 0;
                 cached.output_total_lines = source_total;
                 cached.live_gap_before = 0;
@@ -11733,14 +11958,22 @@ impl PaneView {
             }
         }
 
-        let merge = output_replacement_damage(&cached.output, source.as_slice());
+        let mut merge = output_replacement_damage(&cached.output, source.as_slice());
+        let next_terminal_columns = live_surface
+            .as_ref()
+            .map(|(_, _, _, _, _, columns)| *columns)
+            .or(block.output_terminal_columns);
+        if cached.terminal_columns != next_terminal_columns {
+            merge.record_range(0, cached.output.len().max(source.len()).max(1));
+        }
+        cached.terminal_columns = next_terminal_columns;
         cached.filter_query = None;
-        cached.output = TimelineOutputStorage::Shared(source);
+        cached.output = TimelineOutputStorage(source);
         cached.output_start_line = source_start;
         cached.output_total_lines = source_total;
         cached.live_gap_before = if live_surface
             .as_ref()
-            .is_some_and(|(_, _, _, _, truncated)| *truncated)
+            .is_some_and(|(_, _, _, _, truncated, _)| *truncated)
         {
             1
         } else if block.is_running() && live_surface.is_none() {
@@ -11757,30 +11990,45 @@ impl PaneView {
         block: &BlockRecord,
         collapsed: bool,
     ) -> TimelineVirtualBlock {
-        let (output, output_start_line, output_total_lines, output_generation, live_gap_before) =
-            if let Some((lines, revision, start, total, truncated_before)) =
-                self.live_surface_output(block)
-            {
-                (lines, start, total, revision, usize::from(truncated_before))
-            } else {
-                (
-                    Arc::clone(&block.output),
-                    block.output_start_line,
-                    virtual_output_total_lines(block),
-                    self.snapshot.generation,
-                    if block.is_running() {
-                        block.output_start_line
-                    } else {
-                        0
-                    },
-                )
-            };
-        let mut virtual_block = TimelineVirtualBlock {
-            record: Arc::new(block.clone()),
-            output: TimelineOutputStorage::Shared(output),
+        let (
+            output,
             output_start_line,
             output_total_lines,
             output_generation,
+            live_gap_before,
+            terminal_columns,
+        ) = if let Some((lines, revision, start, total, truncated_before, columns)) =
+            self.live_surface_output(block)
+        {
+            (
+                lines,
+                start,
+                total,
+                revision,
+                usize::from(truncated_before),
+                Some(columns),
+            )
+        } else {
+            (
+                Arc::clone(&block.output),
+                block.output_start_line,
+                virtual_output_total_lines(block),
+                self.snapshot.generation,
+                if block.is_running() {
+                    block.output_start_line
+                } else {
+                    0
+                },
+                block.output_terminal_columns,
+            )
+        };
+        let mut virtual_block = TimelineVirtualBlock {
+            record: Arc::new(block.clone()),
+            output: TimelineOutputStorage(output),
+            output_start_line,
+            output_total_lines,
+            output_generation,
+            terminal_columns,
             item_start: 0,
             collapsed,
             presentation_signature: self.block_presentation_signature(block, collapsed),
@@ -11857,6 +12105,10 @@ impl PaneView {
             .effective_terminal_font_size()
             .to_bits()
             .hash(&mut hasher);
+        // Prepared terminal chunks embed the snapped grid cell width. Include it in the
+        // typography generation so a display-scale/font-metric transition cannot reuse a scene
+        // prepared for a different horizontal grid.
+        self.terminal_cell_width_px.to_bits().hash(&mut hasher);
         self.terminal_fallback_fonts.symbols.hash(&mut hasher);
         self.terminal_fallback_fonts.emoji.hash(&mut hasher);
         self.terminal_fallback_fonts.nerd.hash(&mut hasher);
@@ -12149,6 +12401,7 @@ impl PaneView {
             font_size: self.config.effective_terminal_font_size(),
             line_height: self.config.terminal.line_height,
             ui_zoom: self.config.appearance.zoom,
+            terminal_cell_width: px(self.terminal_cell_width_px.max(1.0)),
             glyph_typography_signature: self.terminal_glyph_typography_signature(),
             wrap_columns: self.terminal_wrap_columns(),
             search_queries: self.block_search_queries.clone(),
@@ -17183,6 +17436,7 @@ impl Render for PaneView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let render_started = Instant::now();
         self.sync_pty_dimensions(window, cx);
+        self.refresh_terminal_surface_frame_for_render();
         let mode = self.effective_mode();
         let inline_capture_visible = inline_capture_visible_for(
             mode,
@@ -18390,6 +18644,7 @@ fn terminal_scene_source(
     line_offset: usize,
     line_count: usize,
     wrap_columns: usize,
+    physical_rows: bool,
 ) -> Result<Arc<TerminalSceneSource>, TerminalSceneRejectReason> {
     if line_count == 0 || line_count > usize::from(u8::MAX) {
         return Err(TerminalSceneRejectReason::Capacity);
@@ -18413,7 +18668,7 @@ fn terminal_scene_source(
             .ok_or(TerminalSceneRejectReason::MissingLine)?;
         let mut column = 0usize;
 
-        for run in &line.runs {
+        'physical_row: for run in &line.runs {
             let style = run.style;
             let variant = u8::try_from(TerminalFontVariant::from_style(style).atlas_index())
                 .map_err(|_| TerminalSceneRejectReason::Capacity)?;
@@ -18425,6 +18680,9 @@ fn terminal_scene_source(
 
             for (grapheme_index, grapheme) in run.text.graphemes(true).enumerate() {
                 if grapheme == "\n" {
+                    if physical_rows {
+                        return Err(TerminalSceneRejectReason::UnsupportedControl);
+                    }
                     finish_terminal_scene_row(&cells, &mut row_start, &mut row_spans)?;
                     visual_row = visual_row.saturating_add(1);
                     column = 0;
@@ -18434,6 +18692,9 @@ fn terminal_scene_source(
                     let mut remaining = 4 - (column % 4);
                     while remaining > 0 {
                         if column == wrap_columns {
+                            if physical_rows {
+                                break 'physical_row;
+                            }
                             finish_terminal_scene_row(&cells, &mut row_start, &mut row_spans)?;
                             visual_row = visual_row.saturating_add(1);
                             column = 0;
@@ -18488,6 +18749,13 @@ fn terminal_scene_source(
                     return Err(TerminalSceneRejectReason::Capacity);
                 }
                 if column > 0 && column.saturating_add(width) > wrap_columns {
+                    if physical_rows {
+                        // A live surface line already represents one physical terminal row.
+                        // Never synthesize a continuation row here: that is the double-wrap path
+                        // that turns Rich's exact-width padding into a blank extra line. A true
+                        // terminal continuation is already present as the next StyledLine.
+                        break 'physical_row;
+                    }
                     finish_terminal_scene_row(&cells, &mut row_start, &mut row_spans)?;
                     visual_row = visual_row.saturating_add(1);
                     column = 0;
@@ -18655,6 +18923,17 @@ fn terminal_selection_spans_for_output_chunk(
 
     let mut spans = Vec::new();
     let mut visual_row = 0usize;
+    let wrap_columns = direct_output_wrap_columns(
+        block.record.is_running(),
+        block.filter_query.is_some(),
+        block.terminal_columns,
+        state.wrap_columns,
+    );
+    let physical_rows = direct_output_uses_physical_rows(
+        block.record.is_running(),
+        block.filter_query.is_some(),
+        block.terminal_columns,
+    );
     for relative in 0..line_count {
         let source_line_offset = line_offset.saturating_add(relative);
         let Some(styled_line) = block.output.get(source_line_offset) else {
@@ -18667,7 +18946,7 @@ fn terminal_selection_spans_for_output_chunk(
             continue;
         };
         let selected = transcript_line_selection_range(transcript_line, selection);
-        let ranges = styled_line_hard_wrap_ranges(styled_line, state.wrap_columns);
+        let ranges = styled_line_visual_ranges(styled_line, wrap_columns, physical_rows);
         for range in ranges {
             if let Some(selected) = selected.as_ref() {
                 let start = selected.start.max(range.start);
@@ -18719,6 +18998,18 @@ impl TerminalViewportPaintStats {
         self.selection_spans = self.selection_spans.saturating_add(other.selection_spans);
         self.decoration_spans = self.decoration_spans.saturating_add(other.decoration_spans);
     }
+}
+
+fn terminal_plain_emoji_paint_scale(advance: Pixels, cell_width: Pixels) -> f32 {
+    let advance = advance.as_f32();
+    let cell_width = cell_width.as_f32();
+    if !advance.is_finite() || !cell_width.is_finite() || advance <= 0.0 || cell_width <= 0.0 {
+        return 1.0;
+    }
+    // Artwork-only normalization for GPUI's dedicated color-emoji raster path. The terminal
+    // model keeps its 1/2-cell occupancy; only the painted bitmap is capped to one monospace
+    // cell for plain single-scalar emoji, matching the compact terminal-glyph feel of Warp.
+    (cell_width / advance).clamp(0.25, 1.0)
 }
 
 fn paint_terminal_scene_chunk_at_bounds(
@@ -18853,7 +19144,15 @@ fn paint_terminal_scene_chunk_at_bounds(
                 glyph_batches.observe((glyph.font_id, glyph.is_emoji, cell.color_index));
                 let origin = point(glyph_x + glyph.position.x, baseline + glyph.position.y);
                 let result = if glyph.is_emoji {
-                    window.paint_emoji(origin, glyph.font_id, glyph.glyph_id, font_size)
+                    let paint_scale = glyph_template.compact_emoji_advance.map_or(1.0, |advance| {
+                        terminal_plain_emoji_paint_scale(advance, chunk.cell_width)
+                    });
+                    window.paint_emoji(
+                        origin,
+                        glyph.font_id,
+                        glyph.glyph_id,
+                        font_size * paint_scale,
+                    )
                 } else {
                     window.paint_glyph(origin, glyph.font_id, glyph.glyph_id, font_size, *color)
                 };
@@ -22519,6 +22818,19 @@ fn syntax_tone_color(tone: SyntaxTone) -> gpui::Rgba {
     }
 }
 
+fn styled_line_visual_ranges(
+    line: &StyledLine,
+    max_columns: usize,
+    physical_row: bool,
+) -> Vec<std::ops::Range<usize>> {
+    if physical_row {
+        let text_len = line.runs.iter().map(|run| run.text.len()).sum();
+        vec![0..text_len]
+    } else {
+        styled_line_hard_wrap_ranges(line, max_columns)
+    }
+}
+
 fn styled_line_hard_wrap_ranges(
     line: &StyledLine,
     max_columns: usize,
@@ -24300,15 +24612,16 @@ mod tests {
         is_overlay_enter_artifact, is_right_key, is_tab_key, is_up_key, known_internal_command,
         move_picker_selection_by_wheel, normalize_foreground_paste,
         output_line_offset_to_item_index, output_replacement_damage, picker_is_composer_inverted,
-        prompt_history_matches, remove_inserted_newline_before_cursor, running_command_status,
-        selected_timeline_block_ids_for, shell_diagnostics_enabled, skill_gui_arguments,
-        snapshot_has_meaningful_activity, snapshot_repaint_required, snapshot_semantic_refreshes,
-        stabilized_bootstrap_phase, styled_line_display_width, styled_line_fits_terminal_row,
+        prompt_history_matches, pty_resize_is_material, remove_inserted_newline_before_cursor,
+        running_command_status, selected_timeline_block_ids_for, shell_diagnostics_enabled,
+        skill_gui_arguments, snapped_terminal_cell_width_px, snapshot_has_meaningful_activity,
+        snapshot_repaint_required, snapshot_semantic_refreshes, stabilized_bootstrap_phase,
+        stabilized_terminal_columns, styled_line_display_width, styled_line_fits_terminal_row,
         styled_line_hard_wrap_ranges, styled_line_slice, syntax_highlight_ranges,
         terminal_ascii_repertoire, terminal_ascii_row_source, terminal_hard_wrap_ranges,
-        terminal_row_geometry, terminal_scene_source, timeline_fallback_item_range,
-        timeline_overdraw_pixels, timeline_selection_range_for, timeline_text_drag_exceeded,
-        transcript_line_selection_range, virtual_output_total_lines,
+        terminal_plain_emoji_paint_scale, terminal_row_geometry, terminal_scene_source,
+        timeline_fallback_item_range, timeline_overdraw_pixels, timeline_selection_range_for,
+        timeline_text_drag_exceeded, transcript_line_selection_range, virtual_output_total_lines,
         workspace_search_overlay_items, workspace_search_path_key, workspace_search_preview_status,
         workspace_search_row_presentation,
     };
@@ -24339,6 +24652,66 @@ mod tests {
         sync::Arc,
     };
     use uuid::Uuid;
+
+    #[test]
+    fn plain_color_emoji_artwork_is_capped_to_one_terminal_cell_without_changing_occupancy() {
+        assert_eq!(terminal_plain_emoji_paint_scale(px(16.0), px(8.0)), 0.5);
+        assert_eq!(terminal_plain_emoji_paint_scale(px(8.0), px(8.0)), 1.0);
+        assert_eq!(terminal_plain_emoji_paint_scale(px(6.0), px(8.0)), 1.0);
+    }
+
+    #[test]
+    fn terminal_cell_width_is_pixel_snapped_like_the_reference_grid() {
+        assert_eq!(snapped_terminal_cell_width_px(7.49, 13.0), 7.0);
+        assert_eq!(snapped_terminal_cell_width_px(7.51, 13.0), 8.0);
+        assert_eq!(snapped_terminal_cell_width_px(0.0, 14.0), 8.0);
+    }
+
+    #[test]
+    fn terminal_columns_ignore_one_pixel_threshold_noise() {
+        assert_eq!(stabilized_terminal_columns(Some(120), 968.5, 8.0), 120);
+        assert_eq!(stabilized_terminal_columns(Some(120), 969.5, 8.0), 121);
+        assert_eq!(stabilized_terminal_columns(Some(120), 959.5, 8.0), 120);
+        assert_eq!(stabilized_terminal_columns(Some(120), 958.5, 8.0), 119);
+        assert_eq!(stabilized_terminal_columns(Some(120), 944.0, 8.0), 118);
+    }
+
+    #[test]
+    fn pty_resize_suppresses_sub_cell_pixel_only_jitter() {
+        let previous = TerminalDimensions {
+            cols: 120,
+            rows: 40,
+            pixel_width: 960,
+            pixel_height: 640,
+        };
+        assert!(!pty_resize_is_material(
+            previous,
+            TerminalDimensions {
+                pixel_width: 963,
+                ..previous
+            },
+            8.0,
+            16.0,
+        ));
+        assert!(pty_resize_is_material(
+            previous,
+            TerminalDimensions {
+                pixel_width: 968,
+                ..previous
+            },
+            8.0,
+            16.0,
+        ));
+        assert!(pty_resize_is_material(
+            previous,
+            TerminalDimensions {
+                cols: 121,
+                ..previous
+            },
+            8.0,
+            16.0,
+        ));
+    }
 
     #[test]
     fn timeline_tail_hit_test_fallback_covers_the_visible_tail_window() {
@@ -24517,13 +24890,14 @@ mod tests {
                 .collect(),
         );
         record.output_total_lines = record.output.len();
-        let output = TimelineOutputStorage::Shared(Arc::clone(&record.output));
+        let output = TimelineOutputStorage(Arc::clone(&record.output));
         let block = TimelineVirtualBlock {
             record: Arc::new(record),
             output,
             output_start_line: 100,
             output_total_lines: 49,
             output_generation: 1,
+            terminal_columns: None,
             item_start: 7,
             collapsed: false,
             presentation_signature: 11,
@@ -24537,7 +24911,7 @@ mod tests {
         assert_eq!(block.output_chunk_range(0), 0..24);
         assert_eq!(block.output_chunk_range(1), 24..48);
         assert_eq!(block.output_chunk_range(2), 48..49);
-        let first_source = terminal_scene_source(&block.output, 0, 24, 153)
+        let first_source = terminal_scene_source(&block.output, 0, 24, 153, false)
             .expect("visible chunk should be prepared lazily");
         assert_eq!(first_source.row_spans.len(), 24);
         assert_eq!(first_source.row_spans[0].start, 0);
@@ -24546,7 +24920,8 @@ mod tests {
             Some(first_source.cells.len())
         );
         assert_eq!(
-            terminal_scene_source(&block.output, 48, 1, 153).map(|chunk| chunk.visual_row_count),
+            terminal_scene_source(&block.output, 48, 1, 153, false)
+                .map(|chunk| chunk.visual_row_count),
             Ok(1)
         );
         assert_eq!(block.item_count(), 5);
@@ -24597,12 +24972,12 @@ mod tests {
 
     #[test]
     fn terminal_chunk_source_is_built_only_for_requested_slice() {
-        let output = TimelineOutputStorage::Shared(Arc::new(
+        let output = TimelineOutputStorage(Arc::new(
             (0..50)
                 .map(|index| test_styled_line(&format!("line-{index}")))
                 .collect(),
         ));
-        let middle = terminal_scene_source(&output, 24, 24, 153)
+        let middle = terminal_scene_source(&output, 24, 24, 153, false)
             .expect("requested viewport chunk should be eligible");
         assert_eq!(middle.visual_row_count, 24);
         assert!(middle.cells.len() < 24 * 153);
@@ -24612,15 +24987,15 @@ mod tests {
     fn hyperlink_metadata_keeps_visual_chunk_on_direct_path() {
         let mut linked = test_styled_line("https://example.test");
         linked.runs[0].hyperlink = Some("https://example.test".to_owned());
-        let output = TimelineOutputStorage::Shared(Arc::new(vec![linked]));
-        assert!(terminal_scene_source(&output, 0, 1, 153).is_ok());
+        let output = TimelineOutputStorage(Arc::new(vec![linked]));
+        assert!(terminal_scene_source(&output, 0, 1, 153, false).is_ok());
 
         let mut decorated = test_styled_line("inverse");
         decorated.runs[0].style.inverse = true;
         decorated.runs[0].style.underline = true;
         decorated.runs[0].style.strikethrough = true;
-        let output = TimelineOutputStorage::Shared(Arc::new(vec![decorated]));
-        let source = terminal_scene_source(&output, 0, 1, 153)
+        let output = TimelineOutputStorage(Arc::new(vec![decorated]));
+        let source = terminal_scene_source(&output, 0, 1, 153, false)
             .expect("visual decorations stay on the terminal scene path");
         assert_eq!(source.visual_row_count, 1);
         assert!(!source.background_spans.is_empty());
@@ -24628,17 +25003,53 @@ mod tests {
     }
 
     #[test]
+    fn running_authoritative_rows_keep_the_terminal_column_geometry() {
+        assert_eq!(direct_output_wrap_columns(true, false, Some(134), 132), 134);
+        assert_eq!(direct_output_wrap_columns(true, true, Some(134), 132), 132);
+        assert_eq!(
+            direct_output_wrap_columns(false, false, Some(134), 132),
+            134
+        );
+    }
+
+    #[test]
+    fn running_authoritative_rows_use_physical_scene_layout_only() {
+        assert!(direct_output_uses_physical_rows(true, false, Some(134)));
+        assert!(!direct_output_uses_physical_rows(true, true, Some(134)));
+        assert!(direct_output_uses_physical_rows(false, false, Some(134)));
+        assert!(!direct_output_uses_physical_rows(true, false, None));
+    }
+
+    #[test]
+    fn authoritative_physical_terminal_rows_are_never_reflowed_twice() {
+        let output = TimelineOutputStorage(Arc::new(vec![test_styled_line("123456 ")]));
+
+        let synthetic = terminal_scene_source(&output, 0, 1, 6, false)
+            .expect("synthetic history lines may reflow to the layout width");
+        assert_eq!(synthetic.visual_row_count, 2);
+        assert_eq!(synthetic.row_spans.len(), 2);
+
+        let physical = terminal_scene_source(&output, 0, 1, 6, true)
+            .expect("authoritative terminal rows stay one physical row");
+        assert_eq!(physical.visual_row_count, 1);
+        assert_eq!(physical.row_spans.len(), 1);
+        assert_eq!(physical.cells.len(), 6);
+        let row = output.get(0).expect("row");
+        assert_eq!(styled_line_visual_ranges(row, 6, true), vec![0..7]);
+    }
+
+    #[test]
     fn terminal_scene_accepts_terminal_soft_wrap_metadata() {
         let mut line = test_styled_line("wrapped-row");
         line.wrapped = true;
-        let output = TimelineOutputStorage::Shared(Arc::new(vec![line]));
-        assert!(terminal_scene_source(&output, 0, 1, 20).is_ok());
+        let output = TimelineOutputStorage(Arc::new(vec![line]));
+        assert!(terminal_scene_source(&output, 0, 1, 20, false).is_ok());
     }
 
     #[test]
     fn terminal_scene_wraps_long_lines_without_display_fallback() {
-        let output = TimelineOutputStorage::Shared(Arc::new(vec![test_styled_line("123456")]));
-        let source = terminal_scene_source(&output, 0, 1, 5)
+        let output = TimelineOutputStorage(Arc::new(vec![test_styled_line("123456")]));
+        let source = terminal_scene_source(&output, 0, 1, 5, false)
             .expect("long visual rows must stay on the direct scene path");
         assert_eq!(source.visual_row_count, 2);
         assert_eq!(source.row_spans.len(), 2);
@@ -24659,8 +25070,8 @@ mod tests {
         let line = test_styled_line(text);
         assert_eq!(styled_line_display_width(&line), 6);
 
-        let output = TimelineOutputStorage::Shared(Arc::new(vec![line]));
-        let source = terminal_scene_source(&output, 0, 1, 6)
+        let output = TimelineOutputStorage(Arc::new(vec![line]));
+        let source = terminal_scene_source(&output, 0, 1, 6, false)
             .expect("complex emoji must stay on the direct terminal scene path");
         assert_eq!(source.visual_row_count, 1);
         assert_eq!(source.cells.len(), 3);
@@ -24676,8 +25087,8 @@ mod tests {
 
     #[test]
     fn terminal_scene_accepts_unicode_graphemes() {
-        let output = TimelineOutputStorage::Shared(Arc::new(vec![test_styled_line("λ🙂界")]));
-        let source = terminal_scene_source(&output, 0, 1, 20)
+        let output = TimelineOutputStorage(Arc::new(vec![test_styled_line("λ🙂界")]));
+        let source = terminal_scene_source(&output, 0, 1, 20, false)
             .expect("printable unicode must stay on the direct scene path");
         assert_eq!(source.visual_row_count, 1);
         assert_eq!(source.glyphs.len(), 3);
@@ -24686,9 +25097,9 @@ mod tests {
 
     #[test]
     fn terminal_scene_rejects_only_unsupported_controls() {
-        let output = TimelineOutputStorage::Shared(Arc::new(vec![test_styled_line("ok\u{0007}")]));
+        let output = TimelineOutputStorage(Arc::new(vec![test_styled_line("ok\u{0007}")]));
         assert_eq!(
-            terminal_scene_source(&output, 0, 1, 20).unwrap_err(),
+            terminal_scene_source(&output, 0, 1, 20, false).unwrap_err(),
             TerminalSceneRejectReason::UnsupportedControl
         );
     }
@@ -24752,7 +25163,7 @@ mod tests {
 
     #[test]
     fn authoritative_surface_replacement_reports_only_changed_tail() {
-        let previous = TimelineOutputStorage::Shared(Arc::new(vec![
+        let previous = TimelineOutputStorage(Arc::new(vec![
             test_styled_line("stable"),
             test_styled_line("10%"),
             test_styled_line("done"),
@@ -26501,6 +26912,7 @@ mod tests {
             line_offset,
             line_count: 24,
             wrap_columns: 120,
+            physical_rows: false,
         }
     }
 
@@ -26511,7 +26923,6 @@ mod tests {
         viewport.glyph_atlas.variants[TerminalFontVariant::NORMAL.atlas_index()] =
             Some(Arc::new(TerminalGlyphVariant {
                 glyphs: std::array::from_fn(|_| None),
-                cell_width: px(8.0),
             }));
         let source_key = test_source_key(BlockId::new(), 5);
         viewport.source_chunk_cache.insert(
@@ -26607,6 +27018,7 @@ mod tests {
             line_offset: 7,
             line_count: 1,
             wrap_columns: 120,
+            physical_rows: false,
         };
         let new = super::TerminalChunkSourceKey {
             output_generation: 12,
@@ -26636,7 +27048,7 @@ mod tests {
         viewport.paint_cache_bytes = 1;
         viewport
             .active_row_source_keys
-            .insert((block_id, 7, 120), old);
+            .insert((block_id, 7, 120, false), old);
 
         viewport.install_active_row_source_key(new, 3);
 
@@ -26645,7 +27057,9 @@ mod tests {
         assert_eq!(viewport.source_cache_bytes, 0);
         assert_eq!(viewport.paint_cache_bytes, 0);
         assert_eq!(
-            viewport.active_row_source_keys.get(&(block_id, 7, 120)),
+            viewport
+                .active_row_source_keys
+                .get(&(block_id, 7, 120, false)),
             Some(&new)
         );
 
@@ -26675,7 +27089,7 @@ mod tests {
         assert!(
             !viewport
                 .active_row_source_keys
-                .contains_key(&(block_id, 7, 120))
+                .contains_key(&(block_id, 7, 120, false))
         );
         assert!(!viewport.source_chunk_cache.contains_key(&new));
         assert!(!viewport.paint_chunk_cache.contains_key(&new_paint));

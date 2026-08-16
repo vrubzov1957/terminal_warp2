@@ -1,4 +1,5 @@
-//! Deterministic terminal fallback policy, modeled after Warp's generated Unicode fallback map.
+//! Deterministic terminal fallback policy, derived from Warp's generated range strategy and the
+//! supplied visual acceptance capture.
 //!
 //! This layer selects artwork only. Terminal cell occupancy remains owned by the authoritative
 //! `alacritty_terminal` grid. The bundled fallback pack is intentionally small: Noto Color Emoji,
@@ -90,10 +91,79 @@ const WARP_EMOJI_BMP_RANGES: &[(u32, u32)] = &[
     (0x3297, 0x3297),
     (0x3299, 0x3299),
 ];
+const WARP_EMOJI_SUPPLEMENTARY_RANGES: &[(u32, u32)] = &[
+    (0x1F004, 0x1F004),
+    (0x1F0CF, 0x1F0CF),
+    (0x1F170, 0x1F171),
+    (0x1F17E, 0x1F17F),
+    (0x1F18E, 0x1F18E),
+    (0x1F191, 0x1F19A),
+    (0x1F1E6, 0x1F1FF),
+    (0x1F201, 0x1F202),
+    (0x1F21A, 0x1F21A),
+    (0x1F22F, 0x1F22F),
+    (0x1F232, 0x1F23A),
+    (0x1F250, 0x1F251),
+    (0x1F300, 0x1F321),
+    (0x1F324, 0x1F393),
+    (0x1F396, 0x1F397),
+    (0x1F399, 0x1F39B),
+    (0x1F39E, 0x1F3F0),
+    (0x1F3F3, 0x1F3F5),
+    (0x1F3F7, 0x1F4FD),
+    (0x1F4FF, 0x1F53D),
+    (0x1F549, 0x1F54E),
+    (0x1F550, 0x1F567),
+    (0x1F56F, 0x1F570),
+    (0x1F573, 0x1F57A),
+    (0x1F587, 0x1F587),
+    (0x1F58A, 0x1F58D),
+    (0x1F590, 0x1F590),
+    (0x1F595, 0x1F596),
+    (0x1F5A4, 0x1F5A5),
+    (0x1F5A8, 0x1F5A8),
+    (0x1F5B1, 0x1F5B2),
+    (0x1F5BC, 0x1F5BC),
+    (0x1F5C2, 0x1F5C4),
+    (0x1F5D1, 0x1F5D3),
+    (0x1F5DC, 0x1F5DE),
+    (0x1F5E1, 0x1F5E1),
+    (0x1F5E3, 0x1F5E3),
+    (0x1F5E8, 0x1F5E8),
+    (0x1F5EF, 0x1F5EF),
+    (0x1F5F3, 0x1F5F3),
+    (0x1F5FA, 0x1F64F),
+    (0x1F680, 0x1F6C5),
+    (0x1F6CB, 0x1F6D2),
+    (0x1F6D5, 0x1F6D7),
+    (0x1F6DC, 0x1F6E5),
+    (0x1F6E9, 0x1F6E9),
+    (0x1F6EB, 0x1F6EC),
+    (0x1F6F0, 0x1F6F0),
+    (0x1F6F3, 0x1F6FC),
+    (0x1F7E0, 0x1F7EB),
+    (0x1F7F0, 0x1F7F0),
+    (0x1F90C, 0x1F93A),
+    (0x1F93C, 0x1F945),
+    (0x1F947, 0x1F9FF),
+    (0x1FA70, 0x1FA7C),
+    (0x1FA80, 0x1FA88),
+    (0x1FA90, 0x1FABD),
+    (0x1FABF, 0x1FAC5),
+    (0x1FACE, 0x1FADB),
+    (0x1FAE0, 0x1FAE8),
+    (0x1FAF0, 0x1FAF8),
+    (0xE0030, 0xE0039),
+    (0xE0061, 0xE007A),
+    (0xE007F, 0xE007F),
+    (0xFE4E5, 0xFE4EE),
+    (0xFE82C, 0xFE82C),
+    (0xFE82E, 0xFE837),
+];
 
 const SYMBOLS2_RANGES: &[(u32, u32)] = &[
-    // Arrows, mathematical/technical glyphs and control pictures. Emoji-specific scalars are
-    // checked first, so e.g. U+23E9 still resolves to Noto Color Emoji.
+    // Arrows, mathematical/technical glyphs and control pictures. Emoji-preferred subranges are
+    // resolved first, exactly as in Warp's generated fallback table; Braille remains Symbols 2.
     (0x2190, 0x22FF),
     (0x2300, 0x27FF),
     (0x2800, 0x28FF), // Braille spinner/dots.
@@ -118,11 +188,7 @@ fn scalar_in_ranges(scalar: u32, ranges: &[(u32, u32)]) -> bool {
 
 fn scalar_prefers_emoji(scalar: u32) -> bool {
     scalar_in_ranges(scalar, WARP_EMOJI_BMP_RANGES)
-        // Warp's generated map routes the modern pictographic planes to Noto Color Emoji. The
-        // exact generated file is much larger; this compact supplementary span covers the terminal
-        // emoji workloads while the BMP table above preserves the important text/emoji boundary.
-        || (0x1F000..=0x1FAFF).contains(&scalar)
-        || (0xE0020..=0xE007F).contains(&scalar)
+        || scalar_in_ranges(scalar, WARP_EMOJI_SUPPLEMENTARY_RANGES)
 }
 
 #[must_use]
@@ -182,7 +248,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reference_problem_glyphs_resolve_like_warp() {
+    fn reference_problem_glyphs_match_warp_fallback_policy() {
         assert_eq!(
             fallback_role_for_grapheme("⏩"),
             Some(TerminalFallbackRole::Emoji)
@@ -214,6 +280,32 @@ mod tests {
         assert_eq!(
             fallback_role_for_grapheme("\u{e0b0}"),
             Some(TerminalFallbackRole::Nerd)
+        );
+    }
+
+    #[test]
+    fn supplementary_emoji_ranges_follow_the_reference_instead_of_a_broad_plane_catch_all() {
+        assert_eq!(
+            fallback_role_for_scalar('🔄'),
+            Some(TerminalFallbackRole::Emoji)
+        );
+        assert_eq!(
+            fallback_role_for_scalar('🀄'),
+            Some(TerminalFallbackRole::Emoji)
+        );
+        // U+1F322 is deliberately absent from the supplied Warp Noto Color Emoji map.
+        assert_eq!(fallback_role_for_scalar('🌢'), None);
+    }
+
+    #[test]
+    fn fallback_policy_never_substitutes_one_scalar_for_another() {
+        assert_eq!(
+            fallback_role_for_grapheme("🔄"),
+            Some(TerminalFallbackRole::Emoji)
+        );
+        assert_eq!(
+            fallback_role_for_grapheme("⏳"),
+            Some(TerminalFallbackRole::Emoji)
         );
     }
 

@@ -1,16 +1,19 @@
-use std::{
-    io::{self, Read},
-    net::Ipv4Addr,
-    ops::Range,
-};
+use std::{net::Ipv4Addr, ops::Range};
+
+#[cfg(test)]
+use std::io::{self, Read};
 
 /// Bright-magenta semantic target from the Nexus terminal palette.
 ///
 /// This is injected only into the GPUI terminal reader. The session projection
 /// and persisted block model continue to consume the original PTY byte stream.
+#[cfg(test)]
 const IP_FOREGROUND: &[u8] = b"\x1b[38;2;203;166;247m";
+#[cfg(test)]
 const DEFAULT_FOREGROUND: &[u8] = b"\x1b[39m";
+#[cfg(test)]
 const READ_CHUNK: usize = 32 * 1024;
+#[cfg(test)]
 const MAX_CANDIDATE_BYTES: usize = 64;
 
 /// Read adapter used exclusively by the GPUI terminal surface.
@@ -21,6 +24,7 @@ const MAX_CANDIDATE_BYTES: usize = 64;
 /// foreground. OSC/DCS/APC/PM payloads and CSI bytes are passed through without
 /// semantic scanning. At most one short address candidate is retained across
 /// PTY read boundaries; scrollback is never rescanned.
+#[cfg(test)]
 pub(crate) struct IpSemanticColorReader {
     inner: Box<dyn Read + Send>,
     queued: Vec<u8>,
@@ -30,6 +34,7 @@ pub(crate) struct IpSemanticColorReader {
     eof: bool,
 }
 
+#[cfg(test)]
 impl IpSemanticColorReader {
     pub(crate) fn new(inner: Box<dyn Read + Send>) -> Self {
         Self {
@@ -75,6 +80,7 @@ impl IpSemanticColorReader {
     }
 }
 
+#[cfg(test)]
 impl Read for IpSemanticColorReader {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         if buffer.is_empty() {
@@ -96,6 +102,7 @@ impl Read for IpSemanticColorReader {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg(test)]
 enum EscapeState {
     #[default]
     Ground,
@@ -108,6 +115,7 @@ enum EscapeState {
 }
 
 #[derive(Clone, Debug, Default)]
+#[cfg(test)]
 enum Foreground {
     #[default]
     Default,
@@ -116,6 +124,7 @@ enum Foreground {
     Rgb(u8, u8, u8),
 }
 
+#[cfg(test)]
 impl Foreground {
     fn write_restore(&self, output: &mut Vec<u8>) {
         match *self {
@@ -144,6 +153,7 @@ impl Foreground {
 }
 
 #[derive(Default)]
+#[cfg(test)]
 struct AnsiIpv4Colorizer {
     state: EscapeState,
     csi: Vec<u8>,
@@ -152,6 +162,7 @@ struct AnsiIpv4Colorizer {
     foreground: Foreground,
 }
 
+#[cfg(test)]
 impl AnsiIpv4Colorizer {
     fn feed(&mut self, input: &[u8], output: &mut Vec<u8>) {
         for &byte in input {
@@ -396,6 +407,7 @@ fn is_address_word_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.')
 }
 
+#[cfg(test)]
 fn is_ipv4_bytes(candidate: &[u8]) -> bool {
     std::str::from_utf8(candidate)
         .ok()
