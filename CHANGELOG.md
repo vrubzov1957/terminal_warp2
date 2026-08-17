@@ -1,3 +1,20 @@
+# Iteration 127 — generated Warp fallback routing and stable one-cell presentation
+
+- Replaced broad hand-written terminal symbol/emoji/Nerd Unicode buckets with generated exact ranges imported from the supplied Warp `font_fallback.rs` snapshot.
+- Added a reproducible importer pinned to the reference source SHA-256; Nexus imports only Noto Sans Symbols 2, Hack Nerd Font and Noto Color Emoji ranges because those are the deterministic fallback families already present in the project.
+- Corrected U+26A1 `⚡` to Warp's Hack Nerd Font role; plain mapped fallback scalars may use one semantic-block presentation cell without changing PTY/model width, Unicode scalars or glyph raster scale.
+- Explicit VS16/ZWJ/keycap sequences and ordinary CJK/wide text remain model-width. Classic/alternate viewport remains literal model geometry.
+- Added fallback-role sampled diagnostics plus iteration-127 fixture/validator and forward-compatible historical validators.
+
+## 0.3.117 — 2026-08-13
+
+- Coalesced already-queued PTY reads into bounded raw-byte projection bursts before the DEC2026 framer, increased the reader chunk to 64 KiB, and added a 2 ms ordinary-output settle window with a 17 ms force deadline so multi-row Rich redraws are less likely to be frozen at arbitrary kernel-read boundaries without becoming a 30 FPS throttle.
+- Added projection-burst telemetry and unit contracts for lossless ordering/bounds while preserving the 16.667 ms presentation gate, immediate lifecycle paths and pre-projection synchronized-output semantics.
+- Removed one per-live-row selection allocation and hoisted pane-level direct-paint geometry/content-mask sampling out of row-segment paint calls.
+- Added deterministic terminal fallback-family resolution for text symbols/Braille, explicit emoji and Nerd/PUA glyphs while keeping terminal-model cell widths and cell-origin placement authoritative.
+- Corrected the stale Hack manifest: the authoritative v116 archive contains four non-empty Hack 3.003 faces, now recorded with size/SHA-256 metadata.
+- Added tiny-write ordinary/DEC2026 atomicity fixture, iteration-117 performance protocol, validator, architecture note and target-Mac acceptance gates.
+
 ## 0.3.116 — 2026-08-13
 
 - Replaced transcript-size publication tiers with one 16.667 ms ordinary-output frame gate while preserving pre-projection DEC 2026 synchronization and immediate lifecycle safety boundaries.
@@ -1049,3 +1066,12 @@
 - Added optional bounded mini-app completion blocks through `[skills].emit_completion_block`, including a fallback completion message for output-free actions.
 - Kept agent skills visible but excluded them from the Luau GUI action until Agent Runtime activation is implemented.
 - Restored the single-owner terminal scroll layout with a shrinking flex spacer so short block histories remain anchored above the composer.
+
+## 0.3.118 — 2026-08-14
+
+- Live terminal output переведён на один authoritative `alacritty_terminal::Term`; hidden `TerminalView` mirror и running transcript framebuffer удалены из session/UI hot path.
+- Добавлен bounded latest-wins terminal wakeup + единый ~60 Hz presentation gate; удалены 2 ms settle и shrink-only live rewrite quarantine.
+- Завершение блока теперь один раз freeze/materialize текущий terminal range в immutable history output.
+- Добавлен deterministic Warp-compatible fallback policy и минимальный font pack contract: Hack Nerd Font 4 faces, Noto Color Emoji, Noto Sans Symbols 2.
+- Добавлены Rich coherence/glyph fixtures, revision/damage/wakeup/batch telemetry и iteration-118 dependency-free validator.
+- Native macOS compile/performance acceptance остаётся обязательным до SUCCESS.

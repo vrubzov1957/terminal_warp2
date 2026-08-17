@@ -103,9 +103,18 @@ checks = {
         and "this.activate_output_target(" in PANE
     ),
     "PTY full-display erase clears semantic history outside alternate screen": (
-        "matches!(mode, 2 | 3)" in CSI_J
-        and "!self.snapshot.modes.alternate_screen" in CSI_J
-        and "self.clear_visual_history();" in CSI_J
+        (
+            (
+                "matches!(mode, 2 | 3)" in CSI_J
+                and "!self.snapshot.modes.alternate_screen" in CSI_J
+                and "self.clear_visual_history();" in CSI_J
+            )
+            or (
+                "if action == 'J'" in PROJECTION
+                and "matches!(mode, 2 | 3) && !self.snapshot.modes.alternate_screen" in PROJECTION
+                and "self.clear_visual_history();" in PROJECTION
+            )
+        )
         and "self.snapshot.visual_epoch = self.snapshot.visual_epoch.wrapping_add(1);" in PROJECTION
         and "fn full_display_erase_clears_semantic_block_history_from_pty_signal()" in PROJECTION
         and "fn alternate_screen_erase_does_not_clear_semantic_history()" in PROJECTION

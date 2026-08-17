@@ -4046,6 +4046,7 @@ dependencies = [
 name = "nexus-session"
 version = "0.3.0"
 dependencies = [
+ "alacritty_terminal",
  "anyhow",
  "directories",
  "flume 0.12.0",

@@ -21,6 +21,49 @@ impl RgbColor {
             b: (hex & 0xff) as u8,
         }
     }
+
+    #[must_use]
+    pub const fn to_hex(self) -> u32 {
+        u32::from_le_bytes([self.b, self.g, self.r, 0])
+    }
+}
+
+/// Product terminal palette shared by the authoritative terminal model and GPUI renderer.
+///
+/// ANSI indices are terminal semantics, not a UI implementation detail. Keeping the first 16
+/// colors here prevents the one-model terminal surface from silently falling back to stock xterm
+/// colors while completed/history output still uses the Nexus palette.
+#[derive(Clone, Copy, Debug)]
+pub struct TerminalPalette;
+
+impl TerminalPalette {
+    pub const BACKGROUND: RgbColor = RgbColor::from_hex(0x002a_3b4d);
+    pub const FOREGROUND: RgbColor = RgbColor::from_hex(0x009f_a3a7);
+    pub const CURSOR: RgbColor = RgbColor::from_hex(0x0017_e1dc);
+
+    pub const ANSI: [RgbColor; 16] = [
+        RgbColor::from_hex(0x001d_2b3a),
+        RgbColor::from_hex(0x00d9_7d8b),
+        RgbColor::from_hex(0x005e_e561),
+        RgbColor::from_hex(0x00c8_c858),
+        RgbColor::from_hex(0x0017_e1dc),
+        RgbColor::from_hex(0x00b6_9ad8),
+        RgbColor::from_hex(0x007b_ad9b),
+        RgbColor::from_hex(0x009f_a3a7),
+        RgbColor::from_hex(0x0070_8393),
+        RgbColor::from_hex(0x00ff_899d),
+        RgbColor::from_hex(0x005e_e561),
+        RgbColor::from_hex(0x00e7_d36f),
+        RgbColor::from_hex(0x008f_b8c9),
+        RgbColor::from_hex(0x00cb_a6f7),
+        RgbColor::from_hex(0x0017_e1dc),
+        RgbColor::from_hex(0x00d7_dde4),
+    ];
+
+    #[must_use]
+    pub fn ansi(index: u8) -> RgbColor {
+        Self::ANSI[usize::from(index.min(15))]
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -58,5 +101,18 @@ impl StyledLine {
     #[must_use]
     pub fn plain_text(&self) -> String {
         self.runs.iter().map(|run| run.text.as_str()).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_palette_has_stable_product_defaults() {
+        assert_eq!(TerminalPalette::BACKGROUND.to_hex(), 0x002a_3b4d);
+        assert_eq!(TerminalPalette::FOREGROUND.to_hex(), 0x009f_a3a7);
+        assert_eq!(TerminalPalette::ansi(4).to_hex(), 0x0017_e1dc);
+        assert_eq!(TerminalPalette::ansi(14).to_hex(), 0x0017_e1dc);
     }
 }

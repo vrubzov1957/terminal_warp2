@@ -1,0 +1,30 @@
+# Iteration 119 deterministic terminal fallback pack.
+# These payloads are bundled; this manifest pins exact bytes/hashes while startup rejects invalid SFNT headers before GPUI registration.
+payload_state = "bundled"
+
+[[family]]
+role = "nerd_pua"
+family = "Hack Nerd Font"
+required = true
+faces = [
+  { file = "HackNerdFont-Regular.ttf", bytes = 2753768, sha256 = "0b4da1253399c686cd1c060021d710dc4eebaa4a4e9d76cac9c62a287c9569ce" },
+  { file = "HackNerdFont-Bold.ttf", bytes = 2762164, sha256 = "b15a33b0328a17737bc736c52e7508f0f1a7c328b51cc7418fdab9a2c8f97aff" },
+  { file = "HackNerdFont-Italic.ttf", bytes = 2761208, sha256 = "9daf976dd2a05cd43c19c2cb5dc1f01e8c5f79b6da86049fa06ea62fbb0a0616" },
+  { file = "HackNerdFont-BoldItalic.ttf", bytes = 2767840, sha256 = "b502d33b1fda2253e0d908e9d08ef65edd926429fdfee317df8a57bb350af3ec" },
+]
+
+[[family]]
+role = "color_emoji"
+family = "Noto Color Emoji"
+required = true
+faces = [
+  { file = "NotoColorEmoji-Regular.ttf", bytes = 23746536, sha256 = "105802ccd26ef5ef5ddb3bfa7ea43052d55eaaf09f74381320d044184931725a" },
+]
+
+[[family]]
+role = "symbols2"
+family = "Noto Sans Symbols 2"
+required = true
+faces = [
+  { file = "NotoSansSymbols2-Regular.ttf", bytes = 1210572, sha256 = "eef366001e4ac2bbccd9833dbbf388a80d7fbd87966f5026ec2d9883263f5ee9" },
+]

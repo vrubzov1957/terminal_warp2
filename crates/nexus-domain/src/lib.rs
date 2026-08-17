@@ -5,6 +5,8 @@ pub mod ids;
 pub mod session;
 pub mod shell;
 pub mod style;
+pub mod terminal_glyph;
+mod terminal_glyph_ranges;
 pub mod text;
 
 pub use block::*;
@@ -14,4 +16,5 @@ pub use ids::*;
 pub use session::*;
 pub use shell::*;
 pub use style::*;
+pub use terminal_glyph::*;
 pub use text::*;

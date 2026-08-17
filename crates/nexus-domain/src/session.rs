@@ -153,10 +153,10 @@ pub struct ProjectionSnapshot {
 impl ProjectionSnapshot {
     #[must_use]
     pub fn bounded_clone(&self, _max_output_lines: usize, _max_lines_per_block: usize) -> Self {
-        // Completed output is immutable and Arc-backed. Running output is already an
-        // incremental ordered slice produced by ProjectionEngine. Cloning the block list
-        // therefore preserves every published line without rebuilding or truncating the
-        // transcript on the publication path.
+        // Completed output is immutable and Arc-backed. Running BlockRecord.output is
+        // intentionally empty in iteration 118: live cells are owned by the session's
+        // authoritative terminal surface and never transported through ProjectionSnapshot.
+        // This clone therefore carries only semantic/lifecycle state plus frozen history.
         let blocks = self.blocks.clone();
         let startup_retain = self.startup_lines.len().min(256);
         Self {

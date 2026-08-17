@@ -31,6 +31,14 @@ if [[ -z "${RUST_LOG:-}" ]]; then
     TRACE_FILTER+=",nexus::composer_semantic_paint=trace"
     echo "[nexus-semantic-input] per-frame semantic paint TRACE enabled; do not use this mode for latency measurements" >&2
   fi
+  if [[ "${NEXUS_TERMINAL_GLYPH_TRACE:-0}" == "1" ]]; then
+    TRACE_FILTER+=",nexus::terminal_glyph=debug"
+    echo "[nexus-terminal] bounded glyph diagnostics enabled; disable for performance measurements" >&2
+  fi
+  if [[ "${NEXUS_TERMINAL_LAYOUT_TRACE:-0}" == "1" ]]; then
+    TRACE_FILTER+=",nexus::terminal_layout=debug"
+    echo "[nexus-terminal] sampled layout/Cmd-hover diagnostics enabled; disable for performance measurements" >&2
+  fi
   export RUST_LOG="$TRACE_FILTER"
 fi
 exec "$ROOT/scripts/cargo-nexus.sh" run -p nexus-app

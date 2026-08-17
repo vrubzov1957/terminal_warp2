@@ -26,6 +26,7 @@ fn main() -> anyhow::Result<()> {
     application.run(|cx: &mut App| {
         gpui_component::init(cx);
         register_bundled_hack(cx);
+        register_terminal_fallback_pack(cx);
         nexus_ui::init(cx);
         configure_native_application(cx);
         open_main_window(cx).expect("failed to open Nexus Terminal window");
@@ -43,7 +44,7 @@ fn register_bundled_hack(cx: &mut App) {
         include_bytes!("../../../assets/fonts/hack/Hack-Italic.ttf"),
         include_bytes!("../../../assets/fonts/hack/Hack-BoldItalic.ttf"),
     ];
-    if FACES.iter().any(|face| face.is_empty()) {
+    if FACES.iter().any(|face| !font_payload_looks_valid(face)) {
         tracing::info!(
             "bundled Hack font slots are placeholders; using an installed Hack family or runtime fallback"
         );
@@ -57,6 +58,70 @@ fn register_bundled_hack(cx: &mut App) {
         tracing::warn!(%error, "bundled Hack fonts could not be registered");
     } else {
         tracing::info!("registered bundled Hack terminal font family");
+    }
+}
+
+fn font_payload_looks_valid(payload: &[u8]) -> bool {
+    payload.len() >= 12
+        && (payload.starts_with(b"\x00\x01\x00\x00")
+            || payload.starts_with(b"OTTO")
+            || payload.starts_with(b"ttcf")
+            || payload.starts_with(b"true")
+            || payload.starts_with(b"typ1"))
+}
+
+fn register_terminal_fallback_pack(cx: &mut App) {
+    const HACK_NERD_FACES: [&[u8]; 4] = [
+        include_bytes!("../../../assets/fonts/fallback/HackNerdFont-Regular.ttf"),
+        include_bytes!("../../../assets/fonts/fallback/HackNerdFont-Bold.ttf"),
+        include_bytes!("../../../assets/fonts/fallback/HackNerdFont-Italic.ttf"),
+        include_bytes!("../../../assets/fonts/fallback/HackNerdFont-BoldItalic.ttf"),
+    ];
+    const SINGLE_FACES: [(&str, &[u8]); 2] = [
+        (
+            "Noto Color Emoji",
+            include_bytes!("../../../assets/fonts/fallback/NotoColorEmoji-Regular.ttf"),
+        ),
+        (
+            "Noto Sans Symbols 2",
+            include_bytes!("../../../assets/fonts/fallback/NotoSansSymbols2-Regular.ttf"),
+        ),
+    ];
+
+    let mut fonts = Vec::<Cow<'static, [u8]>>::new();
+    let mut missing = Vec::<&'static str>::new();
+    if HACK_NERD_FACES
+        .iter()
+        .all(|payload| font_payload_looks_valid(payload))
+    {
+        fonts.extend(HACK_NERD_FACES.into_iter().map(Cow::Borrowed));
+    } else {
+        missing.push("Hack Nerd Font");
+    }
+    for (family, payload) in SINGLE_FACES {
+        if font_payload_looks_valid(payload) {
+            fonts.push(Cow::Borrowed(payload));
+        } else {
+            missing.push(family);
+        }
+    }
+
+    let registered_faces = fonts.len();
+    if !fonts.is_empty() {
+        if let Err(error) = cx.text_system().add_fonts(fonts) {
+            tracing::warn!(%error, "terminal fallback font pack could not be registered");
+        } else {
+            tracing::info!(
+                registered_faces,
+                "registered deterministic Warp-compatible terminal fallback font payloads"
+            );
+        }
+    }
+    if !missing.is_empty() {
+        tracing::warn!(
+            missing_families = ?missing,
+            "terminal fallback pack is incomplete/placeholders; visual parity is degraded until the real payloads are installed"
+        );
     }
 }
 
@@ -229,6 +294,14 @@ fn init_tracing() {
         || matches!(std::env::var("NEXUS_SEMANTIC_TRACE").as_deref(), Ok("1"))
         || matches!(
             std::env::var("NEXUS_SEMANTIC_PAINT_TRACE").as_deref(),
+            Ok("1")
+        )
+        || matches!(
+            std::env::var("NEXUS_TERMINAL_GLYPH_TRACE").as_deref(),
+            Ok("1")
+        )
+        || matches!(
+            std::env::var("NEXUS_TERMINAL_LAYOUT_TRACE").as_deref(),
             Ok("1")
         )
     {

@@ -159,7 +159,13 @@ checks = {
         "const TIMELINE_OUTPUT_CHUNK_LINES: usize = 24;" in PANE
         and "timeline_selection" in PANE
         and 'to = "direct-selection-overlay"' in PANE
-        and "state.rich_output_block != Some(record.id)" in PANE
+        and (
+            "state.rich_output_block != Some(record.id)" in PANE
+            or (
+                "timeline_output_target_at_virtual_position" in PANE
+                and "terminal Cmd-hover target changed without changing output layout" in PANE
+            )
+        )
         and "snapshot_unchanged_presentation_updates" in PANE
         and ".plain_output(" not in output_excerpt
         and (
