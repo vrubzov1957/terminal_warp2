@@ -21,7 +21,11 @@ BUNDLE="$ROOT/target/dev/$APP_NAME.app"
 CONTENTS="$BUNDLE/Contents"
 
 "$ROOT/scripts/cargo-nexus.sh" build -p nexus-app
-python3 scripts/generate-icons.py >/dev/null
+# Icons are committed artifacts; regenerate only when absent (auxiliary tooling in tools/icons).
+if [[ ! -s assets/icons/NexusTerminal.icns ]]; then
+  echo "[nexus-dev] app icon missing; regenerating via tools/icons" >&2
+  uv run --project tools/icons python tools/icons/generate_icons.py >/dev/null
+fi
 
 rm -rf "$BUNDLE"
 mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources"

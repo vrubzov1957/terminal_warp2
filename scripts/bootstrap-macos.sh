@@ -31,7 +31,11 @@ else
   echo "Homebrew is not installed; ensure cmake and pkg-config are available." >&2
 fi
 
-python3 scripts/generate-icons.py
+command -v uv >/dev/null 2>&1 || {
+  echo "uv is required for the icon tooling. Install it with: brew install uv" >&2
+  exit 1
+}
+uv run --project tools/icons python tools/icons/generate_icons.py
 ./scripts/prepare-gpui-component-semantic-patch.sh >/dev/null
 ./scripts/verify-gpui-component-resolution.sh
 

@@ -118,8 +118,14 @@ release:
 package-macos:
     ./scripts/package-macos.sh
 
+# Regenerate deterministic app icons into assets/icons via the repo-local
+# tools/icons uv environment (never global site-packages).
 icons:
-    python3 scripts/generate-icons.py
+    uv run --project tools/icons python tools/icons/generate_icons.py
+
+# Fail when committed icons drift from deterministic regeneration.
+icons-check:
+    uv run --project tools/icons python tools/icons/generate_icons.py --check
 
 stress mode="lines":
     ./scripts/stress.sh {{mode}}

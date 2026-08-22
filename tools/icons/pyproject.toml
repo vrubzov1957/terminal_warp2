@@ -1,0 +1,11 @@
+[project]
+name = "nexus-icon-tooling"
+version = "0.1.0"
+description = "Deterministic raster and ICNS icon generation for Nexus Terminal"
+requires-python = ">=3.11"
+dependencies = [
+  "Pillow==12.3.0",
+]
+
+[tool.uv]
+package = false

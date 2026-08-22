@@ -26,3 +26,5 @@ dist/
 /assets/cactus/windows/
 
 __pycache__
+.venv/
+

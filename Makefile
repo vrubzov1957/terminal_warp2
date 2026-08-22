@@ -1,4 +1,4 @@
-.PHONY: bootstrap setup-cactus static fmt check test clippy qa run release package-macos icons
+.PHONY: bootstrap setup-cactus static fmt check test clippy qa run release package-macos icons icons-check
 
 bootstrap:
 	./scripts/bootstrap-macos.sh
@@ -23,5 +23,7 @@ release:
 package-macos:
 	./scripts/package-macos.sh
 icons:
-	python3 scripts/generate-icons.py
+	uv run --project tools/icons python tools/icons/generate_icons.py
+icons-check:
+	uv run --project tools/icons python tools/icons/generate_icons.py --check
 

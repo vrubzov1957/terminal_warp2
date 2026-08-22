@@ -7,15 +7,43 @@ BUNDLE="$ROOT/dist/$APP_NAME.app"
 CONTENTS="$BUNDLE/Contents"
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
-  echo "macOS packaging must run on macOS" >&2
+  echo "[package-macos] FAIL: macOS packaging must run on macOS (found $(uname -s))" >&2
+  echo "[package-macos] Fix: run on a Mac with Xcode command-line tools installed." >&2
   exit 1
 fi
+
+fail() {
+  echo "[package-macos] FAIL: $1" >&2
+  echo "[package-macos] Fix: $2" >&2
+  exit 1
+}
+
+require_file() {
+  [[ -s "$ROOT/$1" ]] || fail "required input '$1' is missing or empty" "$2"
+}
+
+require_dir() {
+  [[ -d "$ROOT/$1" ]] || fail "required input directory '$1' is missing" "$2"
+}
+
+# Fail-fast preflight. Packaging only consumes prepared inputs; it never
+# generates repository state. Every failure names the recipe that produces it.
+require_file "assets/icons/NexusTerminal.icns" \
+  "app icon is a generated artifact; regenerate with \`just icons\` (or \`make icons\`)"
+for asset in assets/themes assets/shell-integration assets/skills; do
+  require_dir "$asset" "tracked bundle asset is missing; restore with \`git restore $asset\`"
+done
+require_file "packaging/macos/Info.plist" \
+  "tracked bundle metadata is missing; restore with \`git restore packaging/macos/Info.plist\`"
+require_file "third_party/cactus/LICENSE-CACTUS" \
+  "tracked license file is missing; restore with \`git restore third_party/cactus/LICENSE-CACTUS\`"
+require_file "third_party/needle/LICENSE-NEEDLE" \
+  "tracked license file is missing; restore with \`git restore third_party/needle/LICENSE-NEEDLE\`"
 
 cd "$ROOT"
 if ! "$ROOT/scripts/prepare-cactus-needle.sh"; then
   echo "[nexus-cactus] packaging without local command tips" >&2
 fi
-python3 scripts/generate-icons.py
 "$ROOT/scripts/cargo-nexus.sh" build -p nexus-app --release
 
 rm -rf "$BUNDLE"
@@ -34,13 +62,15 @@ if [[ -d assets/models/needle-cq4 ]]; then
   mkdir -p "$CONTENTS/Resources/models"
   cp -R assets/models/needle-cq4 "$CONTENTS/Resources/models/needle-cq4"
 else
-  echo "Warning: Needle CQ4 model not staged; run scripts/setup-cactus-needle.sh for local command tips" >&2
+  echo "Warning: Needle CQ4 model not staged; local command tips will gracefully remain unavailable" >&2
+  echo "         optional fix: make setup-cactus" >&2
 fi
 if [[ -d assets/cactus/macos ]]; then
   mkdir -p "$CONTENTS/Resources/cactus"
   cp -R assets/cactus/macos/. "$CONTENTS/Resources/cactus/"
 else
   echo "Warning: Cactus macOS runtime not staged; local command tips will gracefully remain unavailable" >&2
+  echo "         optional fix: make setup-cactus" >&2
 fi
 mkdir -p "$CONTENTS/Resources/licenses"
 cp third_party/cactus/LICENSE-CACTUS "$CONTENTS/Resources/licenses/Cactus-Engine-LICENSE.txt"
@@ -51,4 +81,3 @@ mkdir -p dist
 
 ditto -c -k --sequesterRsrc --keepParent "$BUNDLE" "dist/Nexus-Terminal-macos-unsigned.zip"
 echo "Created dist/Nexus-Terminal-macos-unsigned.zip"
-
