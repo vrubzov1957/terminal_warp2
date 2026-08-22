@@ -509,8 +509,16 @@ impl SessionManager {
             config.terminal.effective_scrollback_lines(),
             writer_tx.clone(),
         );
-        if !profile.startup_output.is_empty() {
-            terminal_surface.advance(&profile.startup_output);
+        // Forced welcome restoration replays the captured SSH MOTD into both the
+        // authoritative terminal surface and the block projection. When disabled,
+        // remote startup output is never restored and blocks stay clean.
+        let restored_startup_output = if config.ssh.restore_welcome_blocks {
+            profile.startup_output.clone()
+        } else {
+            Vec::new()
+        };
+        if !restored_startup_output.is_empty() {
+            terminal_surface.advance(&restored_startup_output);
         }
 
         spawn_reader_worker(
@@ -539,7 +547,7 @@ impl SessionManager {
             session_id,
             pane_id,
             profile.pane_kind.clone(),
-            profile.startup_output.clone(),
+            restored_startup_output,
             profile.integration_timeout,
             Duration::from_millis(config.blocks.submit_confirmation_timeout_ms),
             config.blocks.max_live_lines,

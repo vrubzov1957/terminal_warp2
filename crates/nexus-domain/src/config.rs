@@ -1011,6 +1011,10 @@ pub struct SshConfig {
     pub transfer_chunk_bytes: usize,
     pub default_remote_mode: String,
     pub accept_new_hosts: bool,
+    /// Replay the captured SSH login banner/MOTD as a forced welcome block at
+    /// session bootstrap. Disable to keep the classic flow where remote startup
+    /// output is never restored into blocks.
+    pub restore_welcome_blocks: bool,
 }
 
 impl Default for SshConfig {
@@ -1029,6 +1033,7 @@ impl Default for SshConfig {
             transfer_chunk_bytes: 64 * 1024,
             default_remote_mode: "classic".to_owned(),
             accept_new_hosts: false,
+            restore_welcome_blocks: false,
         }
     }
 }

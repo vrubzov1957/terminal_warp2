@@ -360,6 +360,11 @@ const SETTINGS_SEARCH_ENTRIES: &[SettingsSearchEntry] = &[
         keywords: "text bash python presentation header control",
     },
     SettingsSearchEntry {
+        section: SettingsSection::Terminal,
+        title: "Restore SSH welcome",
+        keywords: "ssh motd banner welcome block remote restoration",
+    },
+    SettingsSearchEntry {
         section: SettingsSection::ShellIntegration,
         title: "Enable semantic blocks",
         keywords: "osc shell hooks command boundaries",
@@ -8061,6 +8066,21 @@ impl WorkspaceView {
                     cx.listener(|this, _, window, cx| {
                         this.config.blocks.show_syntax_selector =
                             !this.config.blocks.show_syntax_selector;
+                        this.save_config(window, cx);
+                    }),
+                ))
+                .child(toggle_row(
+                    "Restore SSH welcome",
+                    "Replay the captured SSH login banner as a forced welcome block on connect. Disabled keeps classic blocks without welcome restoration.",
+                    self.config.ssh.restore_welcome_blocks,
+                    "terminal-ssh-welcome-toggle",
+                    cx.listener(|this, _, window, cx| {
+                        this.config.ssh.restore_welcome_blocks =
+                            !this.config.ssh.restore_welcome_blocks;
+                        this.settings_notice = Some(
+                            "SSH welcome setting saved; new connections use the updated behavior."
+                                .to_owned(),
+                        );
                         this.save_config(window, cx);
                     }),
                 )),
