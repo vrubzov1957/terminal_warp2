@@ -26,8 +26,10 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     env,
     ffi::OsString,
+    io::Read,
     path::{Path, PathBuf},
-    sync::Arc,
+    process::{Command, Stdio},
+    sync::{Arc, OnceLock},
     thread,
     time::{Duration, Instant},
 };
@@ -38,6 +40,7 @@ const COMPLETION_QUEUE_CAPACITY: usize = 64;
 const COMPLETION_RESULT_CAPACITY: usize = 8;
 const MAX_ACTIVE_COMPLETION_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ENVIRONMENT_PATH_CACHES: usize = 64;
+const SHELL_PATH_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ErgonomicsMode {
@@ -2186,34 +2189,108 @@ fn typed_directory_prefix(query: &str) -> &str {
 }
 
 fn read_path_executables() -> Vec<String> {
-    let Some(path) = env::var_os("PATH") else {
-        return Vec::new();
-    };
-    read_path_executables_from(&path)
+    let mut values = HashSet::new();
+    if let Some(path) = env::var_os("PATH") {
+        collect_executables(&mut values, &path);
+    }
+    // GUI-launched .app bundles inherit macOS's minimal launchd PATH
+    // (/usr/bin:/bin:/usr/sbin:/sbin), so user-installed tools such as uv or
+    // cargo stay invisible to command highlighting even though the spawned
+    // login shell sees them. Merge the user shell's own PATH into the default
+    // catalog; on any probe failure the process-PATH-only behavior remains.
+    if let Some(shell_path) = login_shell_path() {
+        collect_executables(&mut values, shell_path);
+    }
+    let mut values = values.into_iter().collect::<Vec<_>>();
+    values.sort();
+    values
 }
 
 fn read_path_executables_from(path: &OsString) -> Vec<String> {
     let mut values = HashSet::new();
+    collect_executables(&mut values, path);
+    let mut values = values.into_iter().collect::<Vec<_>>();
+    values.sort();
+    values
+}
+
+fn collect_executables(values: &mut HashSet<String>, path: &OsString) {
     for directory in env::split_paths(path) {
         let Ok(entries) = std::fs::read_dir(directory) else {
             continue;
         };
         for entry in entries.filter_map(Result::ok).take(100_000) {
-            let path = entry.path();
-            let Ok(metadata) = std::fs::metadata(&path) else {
+            let entry_path = entry.path();
+            let Ok(metadata) = std::fs::metadata(&entry_path) else {
                 continue;
             };
             if metadata.is_file()
                 && metadata_is_executable(&metadata)
-                && let Some(name) = path.file_name().and_then(|value| value.to_str())
+                && let Some(name) = entry_path.file_name().and_then(|value| value.to_str())
             {
                 values.insert(name.to_owned());
             }
         }
     }
-    let mut values = values.into_iter().collect::<Vec<_>>();
-    values.sort();
-    values
+}
+
+/// The user shell's own PATH, resolved once per process.
+///
+/// Cached because the probe spawns the user's interactive shell; completion
+/// workers and tests construct catalogs repeatedly and must not multiply
+/// shells.
+fn login_shell_path() -> Option<&'static OsString> {
+    static CACHE: OnceLock<Option<OsString>> = OnceLock::new();
+    CACHE.get_or_init(query_login_shell_path).as_ref()
+}
+
+fn query_login_shell_path() -> Option<OsString> {
+    let shell = env::var_os("SHELL")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/bin/zsh"));
+    let mut child = Command::new(&shell)
+        .args(["-l", "-i", "-c", "printf '%s' \"$PATH\""])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .inspect_err(|error| {
+            tracing::warn!(shell = %shell.display(), %error, "login-shell PATH probe failed to spawn")
+        })
+        .ok()?;
+    let deadline = Instant::now() + SHELL_PATH_PROBE_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                tracing::warn!(
+                    shell = %shell.display(),
+                    "login-shell PATH probe timed out; command highlighting falls back to process PATH"
+                );
+                return None;
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(20)),
+            Err(error) => {
+                tracing::warn!(shell = %shell.display(), %error, "login-shell PATH probe wait failed");
+                return None;
+            }
+        }
+    };
+    if !status.success() {
+        tracing::warn!(
+            shell = %shell.display(),
+            "login-shell PATH probe exited non-zero; command highlighting falls back to process PATH"
+        );
+        return None;
+    }
+    let mut stdout = Vec::new();
+    child.stdout.take()?.read_to_end(&mut stdout).ok()?;
+    if stdout.is_empty() {
+        return None;
+    }
+    Some(OsString::from(String::from_utf8_lossy(&stdout).as_ref()))
 }
 
 #[cfg(unix)]
@@ -2753,6 +2830,33 @@ mod tests {
             Some("semantic-test"),
         );
         assert_eq!(missing[0].state, CommandValidityState::Missing);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn collect_executables_scans_directories_and_tolerates_missing_ones() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("nexus-path-catalog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("nexus-fake-tool"), "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(
+            bin.join("nexus-fake-tool"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        std::fs::write(bin.join("nexus-fake-data"), "not executable").unwrap();
+
+        let paths = env::join_paths([bin.as_path(), &root.join("missing")]).unwrap();
+        let mut values = HashSet::new();
+        collect_executables(&mut values, &paths);
+
+        assert!(values.contains("nexus-fake-tool"));
+        assert!(!values.contains("nexus-fake-data"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

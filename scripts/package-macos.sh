@@ -28,6 +28,10 @@ require_dir() {
 
 # Fail-fast preflight. Packaging only consumes prepared inputs; it never
 # generates repository state. Every failure names the recipe that produces it.
+if [[ -n "${CARGO_TARGET_DIR:-}" && "${CARGO_TARGET_DIR}" != "$ROOT/target" ]]; then
+  fail "CARGO_TARGET_DIR='$CARGO_TARGET_DIR' redirects build artifacts away from \$ROOT/target" \
+    "unset CARGO_TARGET_DIR (e.g. remove its export from ~/.zshrc) so the bundle can pick up target/release/nexus-terminal"
+fi
 require_file "assets/icons/NexusTerminal.icns" \
   "app icon is a generated artifact; regenerate with \`just icons\` (or \`make icons\`)"
 for asset in assets/themes assets/shell-integration assets/skills; do
