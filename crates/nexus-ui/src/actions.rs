@@ -17,6 +17,12 @@ actions!(
         ClearPromptInput,
         InterruptRunningCommand,
         PasteForegroundInput,
+        // gpui-component's Root widget binds plain "tab"/"shift-tab" under the "Root"
+        // context, which sits on every dispatch path. Without foreground-scoped
+        // bindings those keystrokes become actions before they can reach the pane as
+        // KeyDownEvents, so a fullscreen TUI never receives them.
+        ForegroundTab,
+        ForegroundShiftTab,
         PreviousCommand,
         NextCommand,
         PickerNext,
@@ -91,6 +97,14 @@ pub fn init(cx: &mut App) {
         KeyBinding::new(
             "cmd-v",
             PasteForegroundInput,
+            Some("NexusForegroundProcess"),
+        ),
+        // Depth-3 context match beats gpui-component's depth-1 Root bindings, so Tab
+        // reaches the foreground program instead of the UI focus cycle.
+        KeyBinding::new("tab", ForegroundTab, Some("NexusForegroundProcess")),
+        KeyBinding::new(
+            "shift-tab",
+            ForegroundShiftTab,
             Some("NexusForegroundProcess"),
         ),
         KeyBinding::new("ctrl-a", SelectAllTerminalText, Some("NexusPane")),

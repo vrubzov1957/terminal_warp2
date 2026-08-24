@@ -590,7 +590,11 @@ mod tests {
     #[test]
     fn hash_mismatch_and_platform_signature_failure_never_stage() {
         let (mut source, installer) = fixture();
-        source.asset = b"tampered update fixture".to_vec();
+        // Keep the declared byte size: size validation runs before hashing by contract
+        // (`byte_size_mismatch_is_rejected_before_hashing_or_staging`), so a resized
+        // payload would report SizeMismatch and never reach the hash stage under test.
+        source.asset = b"tigned update fixture".to_vec();
+        debug_assert_eq!(source.asset.len(), b"signed update fixture".len());
         let mut coordinator = UpdateCoordinator::new(
             source,
             installer,

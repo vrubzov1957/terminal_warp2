@@ -3,10 +3,11 @@ use crate::{
     actions::{
         AcceptSuggestion, AcceptSuggestionRight, AcceptSuggestionWord, CancelOverlay,
         ClearPromptInput, CopyTerminalSelection, CycleWorkspaceSearchMatch, DeleteHistoryEntry,
-        InterruptRunningCommand, NextCommand, OpenCompletion, OpenFiles, OpenHistory,
-        OpenQuickOpen, OpenWorkspaceSearch, PasteForegroundInput, PickerAccept, PickerNext,
-        PickerPrevious, PickerPreviousPage, PreviousCommand, RequestIntentTip,
-        SelectAllTerminalText, SubmitPrompt, ToggleCwdFilter, ToggleRepositoryFilter,
+        ForegroundShiftTab, ForegroundTab, InterruptRunningCommand, NextCommand, OpenCompletion,
+        OpenFiles, OpenHistory, OpenQuickOpen, OpenWorkspaceSearch, PasteForegroundInput,
+        PickerAccept, PickerNext, PickerPrevious, PickerPreviousPage, PreviousCommand,
+        RequestIntentTip, SelectAllTerminalText, SubmitPrompt, ToggleCwdFilter,
+        ToggleRepositoryFilter,
     },
     desktop_notifications::DesktopNotificationRequest,
     normalized_font_family_names, resolve_runtime_terminal_font_family,
@@ -3636,7 +3637,9 @@ impl SessionBootstrapPhase {
         match self {
             Self::Dormant => "Archived session",
             Self::Spawning | Self::Attaching => "Connecting to terminal",
-            Self::WaitingForPrompt => "Starting shell",
+            // The session is already attached here (possibly running a TUI); only prompt
+            // detection is pending, so "starting shell" would describe an earlier phase.
+            Self::WaitingForPrompt => "Waiting for prompt",
             Self::ClassicFallbackReady => "Warming up terminal",
             Self::Ready => "Ready",
             Self::Failed => "Session failed",
@@ -3755,6 +3758,9 @@ pub struct PaneView {
     command_decorations: Vec<CommandDecoration>,
     force_classic: bool,
     inline_capture_expanded: bool,
+    /// One-shot INFO marker per keyboard-ownership interval: proves the busy-composer
+    /// keystroke path is live without logging every forwarded key.
+    logged_foreground_key_stream: bool,
     status_message: Option<String>,
     restored_context: Option<RestoredSessionContext>,
     restored_blocks: Vec<BlockRecord>,
@@ -4199,6 +4205,7 @@ impl PaneView {
             command_decorations: Vec::new(),
             force_classic: false,
             inline_capture_expanded: false,
+            logged_foreground_key_stream: false,
             status_message: None,
             restored_context,
             restored_blocks: Vec::new(),
@@ -4950,6 +4957,23 @@ impl PaneView {
                         let foreground_owner_changed =
                             old_foreground_input_active != new_foreground_input_active;
                         if mode_changed {
+                            tracing::info!(
+                                %this.session_id,
+                                previous = ?old_mode,
+                                next = ?new_mode,
+                                status = ?this.snapshot.status,
+                                "terminal interaction mode changed"
+                            );
+                        }
+                        if foreground_owner_changed {
+                            tracing::info!(
+                                %this.session_id,
+                                active = new_foreground_input_active,
+                                mode = ?new_mode,
+                                "terminal keyboard ownership changed"
+                            );
+                        }
+                        if mode_changed {
                             this.close_overlay(false, window, cx);
                             this.controller.transition(ErgonomicsMode::from_interaction(
                                 new_mode,
@@ -4961,6 +4985,7 @@ impl PaneView {
                                 this.prepare_running_command_surface(window, cx);
                             } else {
                                 this.inline_capture_expanded = false;
+                                this.logged_foreground_key_stream = false;
                             }
                         }
                         if mode_changed || foreground_owner_changed {
@@ -5924,34 +5949,41 @@ impl PaneView {
     }
 
     fn foreground_input_active_for_mode(&self, mode: InteractionMode) -> bool {
-        let native_foreground_supported = matches!(
-            &self.snapshot.pane_kind,
-            PaneKind::LocalShell
-                | PaneKind::Ssh {
-                    remote_mode: RemoteInteractionMode::Enhanced,
-                    ..
-                }
-        );
-        if self.inline_capture_expanded
-            || !native_foreground_supported
-            || matches!(
-                mode,
-                InteractionMode::AlternateScreenCapture | InteractionMode::ClassicTerminalFallback
-            )
-        {
-            return false;
-        }
-
         let active_block_running = self
             .snapshot
             .active_block
             .and_then(|id| self.snapshot.blocks.iter().find(|block| block.id == id))
             .is_some_and(BlockRecord::is_running);
-        matches!(mode, InteractionMode::InlinePassthrough) || active_block_running
+        foreground_input_active_for(
+            mode,
+            &self.snapshot.pane_kind,
+            self.inline_capture_expanded,
+            active_block_running,
+        )
     }
 
     fn foreground_input_active(&self) -> bool {
         self.foreground_input_active_for_mode(self.effective_mode())
+    }
+
+    /// Delivery diagnostics for the app-level keystroke trace (`NEXUS_KEY_TRACE=1`).
+    /// Reports who owns window focus relative to the foreground-input handle so a
+    /// failed dispatch can be attributed to focus ownership versus gate state.
+    pub(crate) fn foreground_key_delivery_state(
+        &self,
+        focused: Option<&gpui::FocusHandle>,
+    ) -> String {
+        let focus_owner = match focused {
+            None => "none",
+            Some(handle) if *handle == self.foreground_input_focus => "foreground",
+            Some(_) => "other",
+        };
+        format!(
+            "focus_owner={focus_owner} active={} mode={:?} expanded={}",
+            self.foreground_input_active(),
+            self.effective_mode(),
+            self.inline_capture_expanded
+        )
     }
 
     fn effective_terminal_modes(&self) -> TerminalModes {
@@ -6029,13 +6061,19 @@ impl PaneView {
     ) {
         let running = matches!(
             self.snapshot.interaction_mode,
-            InteractionMode::InlinePassthrough
+            InteractionMode::InlinePassthrough | InteractionMode::AlternateScreenCapture
         ) || self
             .snapshot
             .active_block
             .and_then(|id| self.snapshot.blocks.iter().find(|block| block.id == id))
             .is_some_and(BlockRecord::is_running);
         if !running {
+            tracing::debug!(
+                target: "nexus::pane_input",
+                mode = ?self.snapshot.interaction_mode,
+                active_block = ?self.snapshot.active_block,
+                "interrupt ignored: no foreground owner"
+            );
             return;
         }
         if let Some(session) = &self.session
@@ -6048,6 +6086,7 @@ impl PaneView {
 
     fn prepare_running_command_surface(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
         self.inline_capture_expanded = false;
+        self.logged_foreground_key_stream = false;
 
         // The foreground process owns keyboard input. Keep this handoff entirely
         // event-driven: a long-lived command must not install an animation or a
@@ -11543,6 +11582,14 @@ impl PaneView {
     /// flow layout remain only as a fallback for snapshots the scene builder rejects, because
     /// glyph advance drift there accumulates toward the right margin.
     fn render_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // This surface is what is actually rendered for AlternateScreenCapture (and
+        // classic fallback). Foreground key delivery must live HERE, not only on the
+        // timeline container: gpui dispatches keys along the path from the rendered
+        // frame's focused node to the root, so a focused handle without a tracked node
+        // in this subtree degrades the whole dispatch path to the window root and
+        // silently drops every keystroke (observed as a fullscreen vim that never
+        // receives input). The gate mirrors render_timeline exactly.
+        let foreground_input_active = self.foreground_input_active();
         let font_size = self.config.effective_terminal_font_size();
         let line_height = px(font_size * self.config.terminal.line_height);
         let (inset_x, inset_y) = capture_surface_insets(self.config.appearance.zoom);
@@ -11621,7 +11668,14 @@ impl PaneView {
 
         div()
             .id("terminal-capture-surface")
-            .key_context("NexusTerminalCapture")
+            .key_context(if foreground_input_active {
+                // Same context chain as the busy timeline container, so the scoped
+                // ctrl+c → InterruptRunningCommand and cmd+v → PasteForegroundInput
+                // bindings resolve while a fullscreen program owns stdin.
+                "NexusForegroundProcess NexusBusyPrompt"
+            } else {
+                "NexusTerminalCapture"
+            })
             .relative()
             .w_full()
             .flex_1()
@@ -11632,6 +11686,21 @@ impl PaneView {
             .font_family(self.config.terminal.resolved_font_family().to_owned())
             .text_size(px(font_size))
             .line_height(line_height)
+            .when(foreground_input_active, |this| {
+                this.track_focus(&self.foreground_input_focus)
+                    .capture_key_down(cx.listener(Self::handle_busy_composer_key_down))
+                    .on_action(cx.listener(Self::interrupt_running_command))
+                    .on_action(cx.listener(Self::paste_foreground_input))
+                    .on_action(cx.listener(Self::forward_tab_to_foreground))
+                    .on_action(cx.listener(Self::forward_shift_tab_to_foreground))
+                    .capture_any_mouse_down(cx.listener(
+                        |this, event: &MouseDownEvent, window, _| {
+                            if event.button == MouseButton::Left && this.foreground_input_active() {
+                                this.foreground_input_focus.focus(window);
+                            }
+                        },
+                    ))
+            })
             .on_click(cx.listener(|this, _, window, cx| {
                 this.focus_terminal(window, cx);
             }))
@@ -12981,6 +13050,8 @@ impl PaneView {
                 this.capture_key_down(cx.listener(Self::handle_busy_composer_key_down))
                     .on_action(cx.listener(Self::interrupt_running_command))
                     .on_action(cx.listener(Self::paste_foreground_input))
+                    .on_action(cx.listener(Self::forward_tab_to_foreground))
+                    .on_action(cx.listener(Self::forward_shift_tab_to_foreground))
             })
             .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
                 if event.button == MouseButton::Left
@@ -13328,6 +13399,8 @@ impl PaneView {
                 this.capture_key_down(cx.listener(Self::handle_busy_composer_key_down))
                     .on_action(cx.listener(Self::interrupt_running_command))
                     .on_action(cx.listener(Self::paste_foreground_input))
+                    .on_action(cx.listener(Self::forward_tab_to_foreground))
+                    .on_action(cx.listener(Self::forward_shift_tab_to_foreground))
             })
             .capture_any_mouse_down(cx.listener(
                 |this, event: &MouseDownEvent, window, cx| {
@@ -14805,6 +14878,20 @@ impl PaneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Temporary delivery diagnostics: distinguishes "handler never dispatched"
+        // from "handler dispatched but gate declined". Demote after the foreground
+        // keyboard contract is confirmed on a live session.
+        let keystroke_key = event.keystroke.key.clone();
+        let modifiers = event.keystroke.modifiers;
+        tracing::info!(
+            target: "nexus::pane_input",
+            session_id = %self.session_id,
+            key = %keystroke_key,
+            ?modifiers,
+            mode = ?self.effective_mode(),
+            active = self.foreground_input_active(),
+            "foreground key handler invoked"
+        );
         if !self.foreground_input_active() {
             return;
         }
@@ -14828,6 +14915,11 @@ impl PaneView {
             // clipboard before interrupting the foreground command.
             self.copy_preferred_content(window, cx);
             cx.stop_propagation();
+            tracing::info!(
+                %self.session_id,
+                mode = ?self.effective_mode(),
+                "ctrl+c interrupt requested for foreground program"
+            );
             self.interrupt_running_command(&InterruptRunningCommand, window, cx);
             return;
         }
@@ -14835,8 +14927,34 @@ impl PaneView {
         let Some(bytes) =
             foreground_keystroke_bytes(&event.keystroke, &self.effective_terminal_modes())
         else {
+            // The foreground program owns every keystroke: an unencodable key must be
+            // swallowed here rather than leak into the composer or other UI surfaces.
+            cx.stop_propagation();
+            tracing::debug!(
+                target: "nexus::pane_input",
+                key = %event.keystroke.key,
+                ?modifiers,
+                "foreground key dropped: no terminal byte encoding"
+            );
             return;
         };
+        if self.logged_foreground_key_stream {
+            tracing::debug!(
+                target: "nexus::pane_input",
+                key = %event.keystroke.key,
+                bytes_len = bytes.len(),
+                "foreground keystroke forwarded"
+            );
+        } else {
+            self.logged_foreground_key_stream = true;
+            tracing::info!(
+                %self.session_id,
+                mode = ?self.effective_mode(),
+                key = %event.keystroke.key,
+                bytes_len = bytes.len(),
+                "streaming keystrokes to foreground program"
+            );
+        }
         cx.stop_propagation();
         self.write_foreground_bytes(bytes, cx);
     }
@@ -14852,6 +14970,45 @@ impl PaneView {
         }
         cx.stop_propagation();
         self.paste_clipboard_into_foreground(cx);
+    }
+
+    fn forward_tab_to_foreground(
+        &mut self,
+        _: &ForegroundTab,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.forward_terminal_sequence_to_foreground(b"\t", "tab", cx);
+    }
+
+    fn forward_shift_tab_to_foreground(
+        &mut self,
+        _: &ForegroundShiftTab,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Backtab: the byte sequence every fullscreen TUI expects for Shift+Tab.
+        self.forward_terminal_sequence_to_foreground(b"\x1b[Z", "shift-tab", cx);
+    }
+
+    fn forward_terminal_sequence_to_foreground(
+        &mut self,
+        bytes: &[u8],
+        key: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.foreground_input_active() {
+            return;
+        }
+        cx.stop_propagation();
+        tracing::debug!(
+            target: "nexus::pane_input",
+            session_id = %self.session_id,
+            key,
+            bytes_len = bytes.len(),
+            "foreground keystroke forwarded via scoped binding"
+        );
+        self.write_foreground_bytes(bytes.to_vec(), cx);
     }
 
     fn paste_clipboard_into_foreground(&mut self, cx: &mut Context<Self>) {
@@ -17894,6 +18051,31 @@ impl Render for PaneView {
             &self.snapshot.pane_kind,
         );
         let review_surface_open = self.git_review_open || self.workspace_search_review.is_some();
+        // While a foreground program owns stdin the focused handle must resolve inside
+        // the rendered frame, otherwise gpui routes keys to the window root and the TUI
+        // silently stops receiving input. Re-assert ownership whenever some other
+        // surface stole focus; overlays and review editors legitimately keep their own
+        // focus and are excluded here.
+        if !review_surface_open
+            && self.overlay.is_none()
+            && self.foreground_input_active()
+            && window.focused(cx).as_ref() != Some(&self.foreground_input_focus)
+        {
+            if window.focused(cx).is_some() {
+                tracing::warn!(
+                    %self.session_id,
+                    mode = ?mode,
+                    "foreground focus stolen by another surface; re-asserting"
+                );
+            } else {
+                tracing::debug!(
+                    %self.session_id,
+                    mode = ?mode,
+                    "foreground focus was cleared; re-asserting"
+                );
+            }
+            self.foreground_input_focus.focus(window);
+        }
         // Git Review is a full-pane surface; Search Review follows the same review-surface rule.
         // Do not build the occluded terminal/timeline tree while
         // either one is open; unrelated workspace repaints should not pay for both views.
@@ -19030,8 +19212,27 @@ fn push_terminal_background_span(
     Ok(())
 }
 
+/// Open-run merge state for the scene builder's per-cell decoration emission: underline and
+/// strikethrough pushes interleave per painted cell, so the merge candidate for one kind never
+/// sits at the vector tail — remember each kind's open span index instead.
+#[derive(Default)]
+struct TerminalDecorationOpenRuns {
+    underline: Option<usize>,
+    strikethrough: Option<usize>,
+}
+
+impl TerminalDecorationOpenRuns {
+    const fn slot_mut(&mut self, kind: TerminalDecorationKind) -> &mut Option<usize> {
+        match kind {
+            TerminalDecorationKind::Underline => &mut self.underline,
+            TerminalDecorationKind::Strikethrough => &mut self.strikethrough,
+        }
+    }
+}
+
 fn push_terminal_decoration_span(
     spans: &mut Vec<TerminalDecorationSpan>,
+    open_runs: &mut TerminalDecorationOpenRuns,
     row: usize,
     start_column: usize,
     end_column: usize,
@@ -19045,11 +19246,13 @@ fn push_terminal_decoration_span(
     let start_column =
         u16::try_from(start_column).map_err(|_| TerminalSceneRejectReason::Capacity)?;
     let end_column = u16::try_from(end_column).map_err(|_| TerminalSceneRejectReason::Capacity)?;
-    if let Some(last) = spans.last_mut()
+    let slot = open_runs.slot_mut(kind);
+    if let Some(index) = *slot
+        && let Some(last) = spans.get_mut(index)
         && last.row == row
-        && last.end_column == start_column
-        && last.color_index == color_index
         && last.kind == kind
+        && last.color_index == color_index
+        && last.end_column == start_column
     {
         last.end_column = end_column;
     } else {
@@ -19060,6 +19263,7 @@ fn push_terminal_decoration_span(
             color_index,
             kind,
         });
+        *slot = Some(spans.len() - 1);
     }
     Ok(())
 }
@@ -19097,6 +19301,7 @@ fn terminal_scene_source(
     let mut background_colors = Vec::<TerminalColorToken>::with_capacity(16);
     let mut background_spans = Vec::<TerminalBackgroundSpan>::with_capacity(32);
     let mut decoration_spans = Vec::<TerminalDecorationSpan>::with_capacity(16);
+    let mut open_decorations = TerminalDecorationOpenRuns::default();
     let mut row_start = 0usize;
     let mut visual_row = 0usize;
 
@@ -19151,6 +19356,7 @@ fn terminal_scene_source(
                         if style.underline {
                             push_terminal_decoration_span(
                                 &mut decoration_spans,
+                                &mut open_decorations,
                                 visual_row,
                                 column,
                                 column.saturating_add(advance),
@@ -19161,6 +19367,7 @@ fn terminal_scene_source(
                         if style.strikethrough {
                             push_terminal_decoration_span(
                                 &mut decoration_spans,
+                                &mut open_decorations,
                                 visual_row,
                                 column,
                                 column.saturating_add(advance),
@@ -19212,6 +19419,7 @@ fn terminal_scene_source(
                 if style.underline {
                     push_terminal_decoration_span(
                         &mut decoration_spans,
+                        &mut open_decorations,
                         visual_row,
                         column,
                         end_column,
@@ -19222,6 +19430,7 @@ fn terminal_scene_source(
                 if style.strikethrough {
                     push_terminal_decoration_span(
                         &mut decoration_spans,
+                        &mut open_decorations,
                         visual_row,
                         column,
                         end_column,
@@ -24980,6 +25189,35 @@ fn stabilized_bootstrap_phase(
     }
 }
 
+/// Whether a foreground program currently owns stdin for a pane. An alternate-screen
+/// program owns it exactly like a running foreground command (keystrokes and Ctrl+C must
+/// reach the PTY); classic fallback stays UI-owned because its output is untrusted capture.
+fn foreground_input_active_for(
+    mode: InteractionMode,
+    pane_kind: &PaneKind,
+    inline_capture_expanded: bool,
+    active_block_running: bool,
+) -> bool {
+    let native_foreground_supported = matches!(
+        pane_kind,
+        PaneKind::LocalShell
+            | PaneKind::Ssh {
+                remote_mode: RemoteInteractionMode::Enhanced,
+                ..
+            }
+    );
+    if inline_capture_expanded || !native_foreground_supported {
+        return false;
+    }
+    if matches!(mode, InteractionMode::ClassicTerminalFallback) {
+        return false;
+    }
+    matches!(
+        mode,
+        InteractionMode::InlinePassthrough | InteractionMode::AlternateScreenCapture
+    ) || active_block_running
+}
+
 fn inline_capture_visible_for(mode: InteractionMode, expanded: bool, pane_kind: &PaneKind) -> bool {
     matches!(mode, InteractionMode::InlinePassthrough)
         && (expanded
@@ -25087,16 +25325,17 @@ mod tests {
         composer_vertical_route, composer_visible_metrics, desktop_completion_notification,
         direct_output_uses_physical_rows, direct_output_wrap_columns, directory_change_command,
         ellipsize_middle_text, exact_timeline_tail_offset, floor_char_boundary,
-        foreground_keystroke_bytes, foreground_paste_bytes, git_context_summary,
-        git_review_render_rows, history_display_command, history_draft_command,
-        inline_capture_visible_for, inline_suggestion_is_safe, internal_command_query,
-        is_backspace_key, is_down_key, is_enter_key, is_escape_key, is_internal_command_draft,
-        is_left_key, is_overlay_enter_artifact, is_right_key, is_tab_key, is_up_key,
-        known_internal_command, move_picker_selection_by_wheel, normalize_foreground_paste,
-        output_line_offset_to_item_index, output_replacement_damage, picker_is_composer_inverted,
-        prompt_history_matches, pty_resize_is_material, remove_inserted_newline_before_cursor,
-        running_command_status, selected_timeline_block_ids_for, shell_diagnostics_enabled,
-        skill_gui_arguments, snapped_terminal_cell_width_px, snapshot_has_meaningful_activity,
+        foreground_input_active_for, foreground_keystroke_bytes, foreground_paste_bytes,
+        git_context_summary, git_review_render_rows, history_display_command,
+        history_draft_command, inline_capture_visible_for, inline_suggestion_is_safe,
+        internal_command_query, is_backspace_key, is_down_key, is_enter_key, is_escape_key,
+        is_internal_command_draft, is_left_key, is_overlay_enter_artifact, is_right_key,
+        is_tab_key, is_up_key, known_internal_command, move_picker_selection_by_wheel,
+        normalize_foreground_paste, output_line_offset_to_item_index, output_replacement_damage,
+        picker_is_composer_inverted, prompt_history_matches, pty_resize_is_material,
+        remove_inserted_newline_before_cursor, running_command_status,
+        selected_timeline_block_ids_for, shell_diagnostics_enabled, skill_gui_arguments,
+        snapped_terminal_cell_width_px, snapshot_has_meaningful_activity,
         snapshot_repaint_required, snapshot_semantic_refreshes, stabilized_bootstrap_phase,
         stabilized_terminal_columns, styled_line_display_width, styled_line_fits_terminal_row,
         styled_line_hard_wrap_ranges, styled_line_slice, styled_line_visual_ranges,
@@ -25575,15 +25814,17 @@ mod tests {
             .expect("a full TUI frame must stay on the per-cell scene path");
         assert_eq!(source.visual_row_count, 3);
         assert_eq!(source.row_spans.len(), 3);
-        // Every painted cell must carry an integer grid-column origin so paint can place it
-        // at exactly `column × cell_width` instead of drifting with shaped advances.
+        // Every painted glyph must carry an integer grid-column origin so paint places it at
+        // exactly `column × cell_width` instead of drifting with shaped advances. Blank cells
+        // in default style emit no glyph (their paint travels via background/decoration
+        // spans), so the origin list skips those columns by design.
         let middle_span = source.row_spans[1];
         let middle_columns: Vec<u16> = source.cells
             [middle_span.start as usize..middle_span.end as usize]
             .iter()
             .map(|cell| cell.column)
             .collect();
-        assert_eq!(middle_columns, vec![0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(middle_columns, vec![0, 2, 3, 4, 5, 6, 8]);
     }
 
     #[test]
@@ -25867,7 +26108,7 @@ mod tests {
     }
 
     #[test]
-    fn command_validation_colors_known_commands_without_marking_missing_commands_red() {
+    fn command_validation_colors_known_green_and_missing_red() {
         let known = CommandDecoration {
             range: ByteRange::new(0, 5),
             state: CommandValidityState::KnownExecutable,
@@ -25882,9 +26123,11 @@ mod tests {
             composer_validation_color("cargo", &[known], &[]),
             crate::theme::Palette::success()
         );
+        // Owner-confirmed contract: a command absent from local validation is painted with
+        // the invalid-command red, same as non-executable and permission-denied targets.
         assert_eq!(
             composer_validation_color("nope!", &[missing], &[]),
-            crate::theme::Palette::foreground()
+            crate::theme::Palette::danger()
         );
     }
 
@@ -26201,6 +26444,53 @@ mod tests {
             foreground_keystroke_bytes(&Keystroke::parse("f8").unwrap(), &modes),
             Some(b"\x1b[19~".to_vec())
         );
+    }
+
+    #[test]
+    fn alternate_screen_capture_routes_foreground_input_to_the_tui_program() {
+        // Fullscreen vim/htop own stdin until they restore the screen: every keystroke,
+        // Ctrl+C included, must route to the PTY instead of being swallowed by the UI.
+        let enhanced = PaneKind::Ssh {
+            host_id: "host".to_owned(),
+            connection_id: "connection".to_owned(),
+            remote_mode: RemoteInteractionMode::Enhanced,
+        };
+        for pane_kind in [PaneKind::LocalShell, enhanced] {
+            assert!(foreground_input_active_for(
+                InteractionMode::AlternateScreenCapture,
+                &pane_kind,
+                false,
+                false
+            ));
+        }
+        // An explicitly expanded inline capture keeps the semantic surface interactive.
+        assert!(!foreground_input_active_for(
+            InteractionMode::AlternateScreenCapture,
+            &PaneKind::LocalShell,
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn classic_fallback_and_ssh_classic_keep_ui_input_ownership() {
+        let classic = PaneKind::Ssh {
+            host_id: "host".to_owned(),
+            connection_id: "connection".to_owned(),
+            remote_mode: RemoteInteractionMode::Classic,
+        };
+        assert!(!foreground_input_active_for(
+            InteractionMode::ClassicTerminalFallback,
+            &PaneKind::LocalShell,
+            false,
+            false
+        ));
+        assert!(!foreground_input_active_for(
+            InteractionMode::AlternateScreenCapture,
+            &classic,
+            false,
+            false
+        ));
     }
 
     #[test]

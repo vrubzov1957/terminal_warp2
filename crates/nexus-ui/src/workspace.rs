@@ -909,6 +909,7 @@ pub struct WorkspaceView {
     remote_browser_error: Option<String>,
     remote_browser_generation: u64,
     tasks: Vec<Task<()>>,
+    _keystroke_trace: Option<gpui::Subscription>,
 }
 
 impl std::fmt::Debug for WorkspaceView {
@@ -1283,6 +1284,30 @@ impl WorkspaceView {
             remote_browser_error: None,
             remote_browser_generation: 0,
             tasks: Vec::new(),
+            _keystroke_trace: std::env::var_os("NEXUS_KEY_TRACE").is_some().then(|| {
+                // Delivery diagnostics (`NEXUS_KEY_TRACE=1`): logs every resolved
+                // keystroke with the active pane's focus/ownership state. An entry
+                // without a matching pane handler log means the dispatch path
+                // excluded the pane; a missing entry means the event was consumed
+                // upstream or never dispatched.
+                cx.observe_keystrokes(|this, event, window, cx| {
+                    let focused = window.focused(cx);
+                    let pane_state = this.tabs.get(this.active_tab).map_or_else(
+                        || "no-active-pane".to_owned(),
+                        |tab| {
+                            tab.pane
+                                .read(cx)
+                                .foreground_key_delivery_state(focused.as_ref())
+                        },
+                    );
+                    tracing::info!(
+                        target: "nexus::key_trace",
+                        keystroke = %event.keystroke,
+                        action_dispatched = event.action.is_some(),
+                        state = %pane_state
+                    );
+                })
+            }),
         };
 
         let events = services.ssh.events();
