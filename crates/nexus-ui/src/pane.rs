@@ -338,7 +338,6 @@ struct TimelineVirtualBlock {
     item_start: usize,
     collapsed: bool,
     presentation_signature: u64,
-    live_gap_before: usize,
     filter_query: Option<Arc<str>>,
     filter_source_lines: usize,
 }
@@ -2539,10 +2538,36 @@ impl BackgroundCompletionAttention {
     }
 }
 
+/// Maximum characters of a compacted completion-notification fragment before it is
+/// ellipsized. Desktop notifications stay readable only while they carry one informative
+/// line, mirroring how Warp previews the tail of finished command output.
+const NOTIFICATION_PREVIEW_LIMIT: usize = 120;
+
+fn compact_notification_preview(raw: &str) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= NOTIFICATION_PREVIEW_LIMIT {
+        return collapsed;
+    }
+    let mut truncated: String = collapsed.chars().take(NOTIFICATION_PREVIEW_LIMIT).collect();
+    truncated.push('…');
+    truncated
+}
+
+fn last_non_empty_output_line(block: &BlockRecord) -> Option<String> {
+    block
+        .output
+        .iter()
+        .rev()
+        .map(StyledLine::plain_text)
+        .find(|text| !text.trim().is_empty())
+        .map(|text| compact_notification_preview(&text))
+}
+
 fn desktop_completion_notification(
     window_active: bool,
     previous: Option<(BlockId, BlockStatus, Option<i32>)>,
     current: Option<(BlockId, BlockStatus, Option<i32>)>,
+    blocks: &[BlockRecord],
 ) -> Option<DesktopNotificationRequest> {
     if window_active {
         return None;
@@ -2556,18 +2581,36 @@ fn desktop_completion_notification(
     if previous_id != current_id || !was_running {
         return None;
     }
-    let body = match (current_status, exit_code) {
-        (BlockStatus::Completed, Some(code)) if code != 0 => {
-            format!("Command finished with exit code {code}")
+    let record = blocks.iter().find(|block| block.id == current_id);
+    let mut body = String::new();
+    if let Some(record) = record {
+        let command = compact_notification_preview(record.command.trim());
+        if !command.is_empty() {
+            body.push_str(&command);
+            body.push_str(" — ");
         }
-        (BlockStatus::Completed, _) => "Command completed successfully".to_owned(),
-        (BlockStatus::Cancelled, _) => "Command was cancelled".to_owned(),
-        (BlockStatus::Interrupted, _) => "Command was interrupted".to_owned(),
-        (BlockStatus::FailedToSubmit, _) => "Command failed to start".to_owned(),
+    }
+    match (current_status, exit_code) {
+        (BlockStatus::Completed, Some(code)) if code != 0 => {
+            body.push_str("finished with exit code ");
+            body.push_str(&code.to_string());
+        }
+        (BlockStatus::Completed, _) => body.push_str("completed successfully"),
+        (BlockStatus::Cancelled, _) => body.push_str("was cancelled"),
+        (BlockStatus::Interrupted, _) => body.push_str("was interrupted"),
+        (BlockStatus::FailedToSubmit, _) => body.push_str("failed to start"),
         (BlockStatus::Submitted | BlockStatus::Running | BlockStatus::RunningUnconfirmed, _) => {
             return None;
         }
-    };
+    }
+    // The tail of the output is what the user actually wants to see when they were away,
+    // so finish with the last meaningful line instead of a bare lifecycle phrase.
+    if !matches!(current_status, BlockStatus::FailedToSubmit)
+        && let Some(line) = record.and_then(last_non_empty_output_line)
+    {
+        body.push_str(": ");
+        body.push_str(&line);
+    }
     Some(DesktopNotificationRequest::terminal_completion(body))
 }
 
@@ -3893,7 +3936,6 @@ struct LiveSurfaceOutput {
     revision: u64,
     start_line: usize,
     total_lines: usize,
-    truncated_before: bool,
     columns: u16,
 }
 
@@ -5000,6 +5042,7 @@ impl PaneView {
                             window.is_window_active(),
                             old_last_block_state,
                             new_last_block_state,
+                            &this.snapshot.blocks,
                         ) {
                             this.services.desktop_notifications.notify(notification);
                         }
@@ -12301,7 +12344,6 @@ impl PaneView {
             revision: frame.revision,
             start_line: frame.output_start_line,
             total_lines: frame.output_total_lines,
-            truncated_before: frame.truncated_before,
             columns: frame.columns,
         })
     }
@@ -12350,7 +12392,6 @@ impl PaneView {
                 cached.output = TimelineOutputStorage(Arc::new(filtered));
                 cached.output_start_line = 0;
                 cached.output_total_lines = source_total;
-                cached.live_gap_before = 0;
                 cached.filter_query = Some(Arc::from(query));
                 cached.output_generation = source_generation;
                 return merge;
@@ -12370,16 +12411,6 @@ impl PaneView {
         cached.output = TimelineOutputStorage(source);
         cached.output_start_line = source_start;
         cached.output_total_lines = source_total;
-        cached.live_gap_before = if live_surface
-            .as_ref()
-            .is_some_and(|live| live.truncated_before)
-        {
-            1
-        } else if block.is_running() && live_surface.is_none() {
-            block.output_start_line
-        } else {
-            0
-        };
         cached.output_generation = source_generation;
         merge
     }
@@ -12389,36 +12420,24 @@ impl PaneView {
         block: &BlockRecord,
         collapsed: bool,
     ) -> TimelineVirtualBlock {
-        let (
-            output,
-            output_start_line,
-            output_total_lines,
-            output_generation,
-            live_gap_before,
-            terminal_columns,
-        ) = if let Some(live) = self.live_surface_output(block) {
-            (
-                live.lines,
-                live.start_line,
-                live.total_lines,
-                live.revision,
-                usize::from(live.truncated_before),
-                Some(live.columns),
-            )
-        } else {
-            (
-                Arc::clone(&block.output),
-                block.output_start_line,
-                virtual_output_total_lines(block),
-                self.snapshot.generation,
-                if block.is_running() {
-                    block.output_start_line
-                } else {
-                    0
-                },
-                block.output_terminal_columns,
-            )
-        };
+        let (output, output_start_line, output_total_lines, output_generation, terminal_columns) =
+            if let Some(live) = self.live_surface_output(block) {
+                (
+                    live.lines,
+                    live.start_line,
+                    live.total_lines,
+                    live.revision,
+                    Some(live.columns),
+                )
+            } else {
+                (
+                    Arc::clone(&block.output),
+                    block.output_start_line,
+                    virtual_output_total_lines(block),
+                    self.snapshot.generation,
+                    block.output_terminal_columns,
+                )
+            };
         let mut virtual_block = TimelineVirtualBlock {
             record: Arc::new(block.clone()),
             output: TimelineOutputStorage(output),
@@ -12429,7 +12448,6 @@ impl PaneView {
             item_start: 0,
             collapsed,
             presentation_signature: self.block_presentation_signature(block, collapsed),
-            live_gap_before,
             filter_query: None,
             filter_source_lines: block.output.len(),
         };
@@ -14298,26 +14316,13 @@ impl PaneView {
                                     div()
                                         .mt_2()
                                         .text_size(px(10.0))
-                                        .text_color(Palette::warning())
+                                        .text_color(Palette::muted())
                                         .child(
                                             "Output was truncated by the configured retention limit",
                                         ),
                                 )
                             },
-                        )
-                        .when(block.flags.used_alternate_screen, |this| {
-                            this.child(
-                                div()
-                                    .mt_2()
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_md()
-                                    .bg(Palette::surface_muted())
-                                    .text_size(px(10.0))
-                                    .text_color(Palette::muted())
-                                    .child("Interactive alternate-screen session completed"),
-                            )
-                        }),
+                        ),
                 )
             })
     }
@@ -14878,20 +14883,6 @@ impl PaneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Temporary delivery diagnostics: distinguishes "handler never dispatched"
-        // from "handler dispatched but gate declined". Demote after the foreground
-        // keyboard contract is confirmed on a live session.
-        let keystroke_key = event.keystroke.key.clone();
-        let modifiers = event.keystroke.modifiers;
-        tracing::info!(
-            target: "nexus::pane_input",
-            session_id = %self.session_id,
-            key = %keystroke_key,
-            ?modifiers,
-            mode = ?self.effective_mode(),
-            active = self.foreground_input_active(),
-            "foreground key handler invoked"
-        );
         if !self.foreground_input_active() {
             return;
         }
@@ -19935,18 +19926,8 @@ fn render_timeline_virtual_block_footer(
         }),
         (block.filter_query.is_none() && retained_after > 0)
             .then(|| format!("{retained_after} retained output lines are not materialized")),
-        (block.filter_query.is_none() && block.live_gap_before > 0).then(|| {
-            format!(
-                "Live rendering attached after {} earlier lines; retained output remains bounded",
-                block.live_gap_before
-            )
-        }),
         (record.flags.output_truncated_after)
             .then(|| "Output ended beyond the configured retention limit".to_owned()),
-        record
-            .flags
-            .used_alternate_screen
-            .then(|| "Interactive alternate-screen session completed".to_owned()),
         block
             .collapsed
             .then(|| format!("{} output lines collapsed", block.output.len())),
@@ -20050,7 +20031,7 @@ fn render_timeline_virtual_block_footer(
                     div()
                         .pt_1()
                         .text_size(px(9.5))
-                        .text_color(Palette::warning())
+                        .text_color(Palette::muted())
                         .child(notice)
                 })),
         )
@@ -25309,33 +25290,34 @@ mod tests {
     use super::{
         BLOCK_FILTER_CONTROL_HEIGHT, BLOCK_FILTER_POPOVER_WIDTH, BLOCK_FILTER_TEXT_SIZE,
         BlockFilterMatcher, BlockSyntaxMode, COMPOSER_CHROME_HEIGHT, COMPOSER_MIN_EDITOR_HEIGHT,
-        ComposerVerticalRoute, GitReviewLayout, GitReviewRenderRow, OverlayPayload,
-        PromptHistoryNavigation, PromptHistoryStep, SessionBootstrapPhase, SnapshotSemanticRefresh,
-        SyntaxTone, TERMINAL_GLYPH_ATLAS_VARIANT_LIMIT, TIMELINE_OUTPUT_CHUNK_LINES,
-        TerminalColorToken, TerminalFontVariant, TerminalGlyphVariant, TerminalPaintColor,
-        TerminalScenePaintCell, TerminalScenePaintChunk, TerminalSceneRejectReason,
-        TerminalSceneRowSpan, TerminalSceneSource, TimelineOutputStorage, TimelineSelection,
-        TimelineTranscript, TimelineViewportPipeline, TimelineVirtualBlock, TimelineVirtualItem,
-        TimelineVirtualModel, TranscriptBlock, TranscriptLine, TranscriptLineKind,
-        WARP_RUNNING_BLOCK_MIN_HEIGHT, WARP_RUNNING_FOOTER_RESERVE, bootstrap_phase_for_snapshot,
-        brief_status, build_workspace_search_preview, byte_offset_for_styled_line_column,
+        ComposerVerticalRoute, GitReviewLayout, GitReviewRenderRow, NOTIFICATION_PREVIEW_LIMIT,
+        OverlayPayload, PromptHistoryNavigation, PromptHistoryStep, SessionBootstrapPhase,
+        SnapshotSemanticRefresh, SyntaxTone, TERMINAL_GLYPH_ATLAS_VARIANT_LIMIT,
+        TIMELINE_OUTPUT_CHUNK_LINES, TerminalColorToken, TerminalFontVariant, TerminalGlyphVariant,
+        TerminalPaintColor, TerminalScenePaintCell, TerminalScenePaintChunk,
+        TerminalSceneRejectReason, TerminalSceneRowSpan, TerminalSceneSource,
+        TimelineOutputStorage, TimelineSelection, TimelineTranscript, TimelineViewportPipeline,
+        TimelineVirtualBlock, TimelineVirtualItem, TimelineVirtualModel, TranscriptBlock,
+        TranscriptLine, TranscriptLineKind, WARP_RUNNING_BLOCK_MIN_HEIGHT,
+        WARP_RUNNING_FOOTER_RESERVE, bootstrap_phase_for_snapshot, brief_status,
+        build_workspace_search_preview, byte_offset_for_styled_line_column,
         byte_offset_for_terminal_column, byte_range_to_input_positions, capture_surface_insets,
-        command_display_name, composer_auto_grow_max_rows, composer_height_limit,
-        composer_input_content_height, composer_metrics, composer_validation_color,
-        composer_vertical_route, composer_visible_metrics, desktop_completion_notification,
-        direct_output_uses_physical_rows, direct_output_wrap_columns, directory_change_command,
-        ellipsize_middle_text, exact_timeline_tail_offset, floor_char_boundary,
-        foreground_input_active_for, foreground_keystroke_bytes, foreground_paste_bytes,
-        git_context_summary, git_review_render_rows, history_display_command,
-        history_draft_command, inline_capture_visible_for, inline_suggestion_is_safe,
-        internal_command_query, is_backspace_key, is_down_key, is_enter_key, is_escape_key,
-        is_internal_command_draft, is_left_key, is_overlay_enter_artifact, is_right_key,
-        is_tab_key, is_up_key, known_internal_command, move_picker_selection_by_wheel,
-        normalize_foreground_paste, output_line_offset_to_item_index, output_replacement_damage,
-        picker_is_composer_inverted, prompt_history_matches, pty_resize_is_material,
-        remove_inserted_newline_before_cursor, running_command_status,
-        selected_timeline_block_ids_for, shell_diagnostics_enabled, skill_gui_arguments,
-        snapped_terminal_cell_width_px, snapshot_has_meaningful_activity,
+        command_display_name, compact_notification_preview, composer_auto_grow_max_rows,
+        composer_height_limit, composer_input_content_height, composer_metrics,
+        composer_validation_color, composer_vertical_route, composer_visible_metrics,
+        desktop_completion_notification, direct_output_uses_physical_rows,
+        direct_output_wrap_columns, directory_change_command, ellipsize_middle_text,
+        exact_timeline_tail_offset, floor_char_boundary, foreground_input_active_for,
+        foreground_keystroke_bytes, foreground_paste_bytes, git_context_summary,
+        git_review_render_rows, history_display_command, history_draft_command,
+        inline_capture_visible_for, inline_suggestion_is_safe, internal_command_query,
+        is_backspace_key, is_down_key, is_enter_key, is_escape_key, is_internal_command_draft,
+        is_left_key, is_overlay_enter_artifact, is_right_key, is_tab_key, is_up_key,
+        known_internal_command, move_picker_selection_by_wheel, normalize_foreground_paste,
+        output_line_offset_to_item_index, output_replacement_damage, picker_is_composer_inverted,
+        prompt_history_matches, pty_resize_is_material, remove_inserted_newline_before_cursor,
+        running_command_status, selected_timeline_block_ids_for, shell_diagnostics_enabled,
+        skill_gui_arguments, snapped_terminal_cell_width_px, snapshot_has_meaningful_activity,
         snapshot_repaint_required, snapshot_semantic_refreshes, stabilized_bootstrap_phase,
         stabilized_terminal_columns, styled_line_display_width, styled_line_fits_terminal_row,
         styled_line_hard_wrap_ranges, styled_line_slice, styled_line_visual_ranges,
@@ -25662,7 +25644,6 @@ mod tests {
             item_start: 7,
             collapsed: false,
             presentation_signature: 11,
-            live_gap_before: 0,
             filter_query: None,
             filter_source_lines: 49,
         };
@@ -27610,30 +27591,123 @@ mod tests {
         let completed = Some((block_id, BlockStatus::Completed, Some(0)));
 
         assert_eq!(
-            desktop_completion_notification(true, running, completed),
+            desktop_completion_notification(true, running, completed, &[]),
             None
         );
         assert_eq!(
-            desktop_completion_notification(false, completed, completed),
+            desktop_completion_notification(false, completed, completed, &[]),
             None
         );
         assert_eq!(
-            desktop_completion_notification(false, running, completed).map(|request| request.body),
-            Some("Command completed successfully".to_owned())
+            desktop_completion_notification(false, running, completed, &[])
+                .map(|request| request.body),
+            Some("completed successfully".to_owned())
         );
     }
 
     #[test]
-    fn desktop_completion_notification_reports_nonzero_exit_without_command_text() {
+    fn desktop_completion_notification_reports_nonzero_exit_without_record() {
         let block_id = BlockId::new();
         let notification = desktop_completion_notification(
             false,
             Some((block_id, BlockStatus::RunningUnconfirmed, None)),
             Some((block_id, BlockStatus::Completed, Some(17))),
+            &[],
         )
         .expect("inactive completion notification");
-        assert_eq!(notification.body, "Command finished with exit code 17");
+        assert_eq!(notification.body, "finished with exit code 17");
         assert!(notification.play_sound);
+    }
+
+    #[test]
+    fn completion_notification_previews_command_and_last_output_line_like_warp() {
+        let mut block = BlockRecord::submitted(
+            SessionId::new(),
+            nexus_domain::PaneId::new(),
+            "make run".to_owned(),
+            CommandSource::Typed,
+            None,
+            0,
+        );
+        block.mark_running(true);
+        block.output = Arc::new(vec![
+            test_styled_line("Compiling nexus-ui"),
+            test_styled_line("make: *** [run] Error 1"),
+        ]);
+        block.complete(Some(2), None);
+
+        let request = desktop_completion_notification(
+            false,
+            Some((block.id, BlockStatus::Running, None)),
+            Some((block.id, BlockStatus::Completed, Some(2))),
+            std::slice::from_ref(&block),
+        )
+        .expect("inactive completion notification");
+        assert_eq!(
+            request.body,
+            "make run — finished with exit code 2: make: *** [run] Error 1"
+        );
+
+        // A successful command still previews its output tail instead of a bare phrase.
+        block.complete(Some(0), None);
+        let request = desktop_completion_notification(
+            false,
+            Some((block.id, BlockStatus::Running, None)),
+            Some((block.id, BlockStatus::Completed, Some(0))),
+            std::slice::from_ref(&block),
+        )
+        .expect("inactive completion notification");
+        assert_eq!(
+            request.body,
+            "make run — completed successfully: make: *** [run] Error 1"
+        );
+    }
+
+    #[test]
+    fn completion_notification_without_output_keeps_the_status_phrase_only() {
+        let mut block = BlockRecord::submitted(
+            SessionId::new(),
+            nexus_domain::PaneId::new(),
+            "sleep 5".to_owned(),
+            CommandSource::Typed,
+            None,
+            0,
+        );
+        block.mark_running(true);
+        block.complete(Some(0), None);
+        let request = desktop_completion_notification(
+            false,
+            Some((block.id, BlockStatus::Running, None)),
+            Some((block.id, BlockStatus::Completed, Some(0))),
+            std::slice::from_ref(&block),
+        )
+        .expect("inactive completion notification");
+        assert_eq!(request.body, "sleep 5 — completed successfully");
+
+        // Interrupted commands preview their tail too.
+        block.flags.interrupted = true;
+        block.output = Arc::new(vec![test_styled_line("received SIGINT, shutting down")]);
+        block.complete(Some(130), None);
+        let request = desktop_completion_notification(
+            false,
+            Some((block.id, BlockStatus::Running, None)),
+            Some((block.id, BlockStatus::Interrupted, Some(130))),
+            std::slice::from_ref(&block),
+        )
+        .expect("inactive completion notification");
+        assert_eq!(
+            request.body,
+            "sleep 5 — was interrupted: received SIGINT, shutting down"
+        );
+    }
+
+    #[test]
+    fn notification_preview_collapses_whitespace_and_is_bounded() {
+        assert_eq!(compact_notification_preview("a\nb   c\t d"), "a b c d");
+        let long = "x".repeat(NOTIFICATION_PREVIEW_LIMIT * 3);
+        let preview = compact_notification_preview(&long);
+        assert_eq!(preview.chars().count(), NOTIFICATION_PREVIEW_LIMIT + 1);
+        assert!(preview.ends_with('…'));
     }
 
     #[test]

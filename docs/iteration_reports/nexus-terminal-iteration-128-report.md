@@ -118,6 +118,59 @@ TUI (включая `2J`) сразу демотировал только что 
 тест переименован в `command_validation_colors_known_green_and_missing_red` и закрепляет
 текущее поведение. Палитра `SEMANTIC_COMMAND_INVALID` сохранена.
 
+### 8. Приемочный круг: презентация завершенных блоков, ресайз, нотификации
+
+После живой приемки (задачи #7/#8) владелец зафиксировал три дефекта; все устранены по
+модели Warp, сверенной по снапшоту исходников `.warp` (`crates/warp_tui/src/alt_screen_view.rs`,
+`app/src/terminal/model/terminal_model.rs`: alt-screen — отдельная сетка, блоки пишут в свою
+output-сетку, на `command_finished` Warp делает force `exit_alt_screen(true)` и никогда не
+копирует TUI-буфер в транскрипт).
+
+8.1. Замерший vim-интерфейс в завершенном блоке. Промежуточное решение (подмораживание
+финального TUI-кадра как `AlternateScreenTail`) отклонено владельцем — убрано полностью.
+Итоговый контракт `frame_for_completed_block`: завершенный блок содержит только primary-вывод
+(до входа в alt + после выхода), crash-path (программа умерла, не выпустив экран) отдает
+только пережитый carry-over и честно помечает вывод bounded вместо предъявления мертвого
+интерфейса. Тесты: `completed_alternate_screen_block_keeps_only_primary_output_like_warp`,
+`crashed_alternate_screen_freeze_drops_the_unreachable_tui_surface`.
+
+8.2. Корень «желтых плашек» для TUI-блоков: advance() сворачивал alt-координаты (history=0)
+в primary-якорь → `min_absolute_line` утаскивался к 0, freeze читал мусорный диапазон после
+`?1049l`. Введен `BlockAnchor.alt_entry_absolute` (граница входа в TUI в primary-координатах,
+фиксируется до swap), min/max обновляются только вне alt-screen.
+Тест: `alternate_screen_damage_does_not_corrupt_the_block_anchor`.
+
+8.3. Схлопывание блока лог-программы при ресайзе («81 older lines were dropped…»).
+Корень: bump `geometry_epoch` инвалидировал якоря → `resolve_anchor_line` отдавал
+консервативную потерю, блок сжимался до строки курсора. Решение по модели Warp (у них
+контент блока живет в своей модели): `resize()` теперь (а) до reflow фиксирует еще
+разрешимый диапазон блока в `ReflowCarryover`, (б) после reflow переякоривает активный блок
+на курсор. Carry-over превюшится к каждому кадру блока до freeze/очистки жизненным циклом;
+строки на курсоре сознательно не захватываются (in-flight строка переживает reflow под
+переякоренным курсором). Тесты: `resize_preserves_streamed_output_of_running_block`,
+`resize_between_log_phases_still_freezes_full_pre_tui_output`,
+`resize_without_active_block_stays_loss_free_for_the_next_lifecycle`.
+
+8.4. Футеры. Удалены уведомления «Live rendering attached after N earlier lines…» и чип
+«Interactive alternate-screen session completed» (виртуальный и обычный футеры); поле
+`TimelineVirtualBlock.live_gap_before` и `LiveSurfaceOutput.truncated_before` удалены как
+мертвые. Оставшиеся retention-плашки переведены из `Palette::warning()` в muted — потеря
+ретенции больше не выглядит ошибкой.
+
+8.5. Нотификация завершения (#8). `desktop_completion_notification(+blocks: &[BlockRecord])`
+собирает тело как Warp: команда — статус — компактный хвост последней непустой строки вывода
+(`make run — finished with exit code 2: make: *** [run] Error 1`); фрагменты ограничены
+120 символами (`compact_notification_preview`, схлопывание whitespace, '…'); без записи —
+прежние фразы статуса. Файрится только при неактивном окне на переходе Running→терминал.
+Тесты: `completion_notification_previews_command_and_last_output_line_like_warp`,
+`completion_notification_without_output_keeps_the_status_phrase_only`,
+`notification_preview_collapses_whitespace_and_is_bounded`,
+`desktop_completion_notification_reports_nonzero_exit_without_record`.
+
+8.6. Демонтаж временной диагностики клавиатуры: безусловный INFO
+«foreground key handler invoked» удален (контракт подтвержден живой приемкой);
+env-гейтнутый наблюдатель `NEXUS_KEY_TRACE=1` (workspace.rs) сохранен.
+
 ## Измененные файлы
 
 - `.cargo/config.toml` — [patch.crates-io]/[resolver]
@@ -153,7 +206,7 @@ TUI (включая `2J`) сразу демотировал только что 
 ./scripts/cargo-nexus.sh check --workspace --all-targets --all-features        → Finished, 0 errors
 ./scripts/cargo-nexus.sh clippy --workspace --all-targets --all-features -- -D warnings
                                                                                → Finished, 0 warnings
-./scripts/cargo-nexus.sh test  --workspace --all-features                      → TOTAL passed=554 failed=0
+./scripts/cargo-nexus.sh test  --workspace --all-features                      → TOTAL passed=562 failed=0
 ```
 
 До итерации: clippy на `nexus-ui` падал (13×E0599, потерянный patch-path), тесты — 9 FAIL
@@ -178,6 +231,19 @@ HEAD как докоммитные и починены в этой итерац�
 4. Остальное: ресайз окна поверх vim/htop → полный размер; правый край без дрейфа;
    скролл vim вверх + целость истории; CPU-сравнение под нагрузкой TUI; красная
    подсветка отсутствующих команд в композере.
+
+Приемочный круг п. 8 — протокол repro для владельца:
+
+1. `vim file`, поредактировать, `:wq` → блок vim НЕ содержит замершего интерфейса:
+   только команда (и pre-TUI вывод, если был). Аналогично htop/less.
+2. Программа, печатающая лог (например `ping` или цикл echo), при работающем процессе
+   изменить размер окна в обе стороны → блок НЕ схлопывается, плашек «N older lines were
+   dropped» / «Live rendering attached…» нет, все строки на месте и после завершения.
+3. `make run` (падающий) при неактивном окне приложения → системная нотификация вида
+   «make run — finished with exit code N: make: *** [run] Error 1»; успешная команда —
+   «<команда> — completed successfully: <последняя строка>».
+4. Ретенционные плашки (если вообще воспроизвести >100k строк) — приглушенного цвета,
+   не желтые.
 
 ## Известные ограничения
 

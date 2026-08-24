@@ -568,6 +568,7 @@ impl SessionManager {
             resize_rx,
             event_tx.clone(),
             terminal_surface.clone(),
+            config.blocks.max_live_lines,
             frame_request_tx,
             frame_request_drain,
         );
@@ -1328,6 +1329,7 @@ fn spawn_resize_worker(
     resize_rx: flume::Receiver<PtySize>,
     event_tx: flume::Sender<SessionEvent>,
     terminal: TerminalSurfaceHandle,
+    max_live_lines: usize,
     frame_request_tx: flume::Sender<TerminalWakeup>,
     frame_request_drain: flume::Receiver<TerminalWakeup>,
 ) {
@@ -1344,12 +1346,15 @@ fn spawn_resize_worker(
                         .try_send(SessionEvent::Warning(format!("PTY resize failed: {error}")));
                     continue;
                 }
-                terminal.resize(TerminalDimensions {
-                    cols: size.cols,
-                    rows: size.rows,
-                    pixel_width: size.pixel_width,
-                    pixel_height: size.pixel_height,
-                });
+                terminal.resize(
+                    TerminalDimensions {
+                        cols: size.cols,
+                        rows: size.rows,
+                        pixel_width: size.pixel_width,
+                        pixel_height: size.pixel_height,
+                    },
+                    max_live_lines,
+                );
                 request_terminal_wakeup(
                     &frame_request_tx,
                     &frame_request_drain,
