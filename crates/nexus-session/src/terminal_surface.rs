@@ -70,8 +70,17 @@ pub struct TerminalSurfaceFrame {
     /// Logical line count observed for the block through the last retained non-blank row.
     pub output_total_lines: usize,
     pub modes: TerminalModes,
+    /// Hardware cursor position, zero-based and viewport-relative. Alacritty keeps the grid
+    /// cursor inside the screen area, so this is always a paintable cell.
+    pub cursor: TerminalCursorPosition,
     pub damage: TerminalDamageSnapshot,
     pub truncated_before: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TerminalCursorPosition {
+    pub row: u16,
+    pub column: u16,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -112,6 +121,11 @@ struct BlockAnchor {
     /// an active grid extent based on the maximum cursor point and truncates unused rows only at
     /// the immutable completion boundary. Keep the same invariant here.
     max_absolute_line: i64,
+    /// Earliest terminal row the live block is known to have touched. Damage-driven
+    /// renderers may redraw rows above the submit anchor before any newline advances
+    /// the cursor (carriage-return progress bars are the common case), so the active
+    /// extent grows upward from damage exactly like it grows downward.
+    min_absolute_line: i64,
     geometry_epoch: u64,
 }
 
@@ -138,8 +152,8 @@ fn trace_terminal_presentation_width_adjustment(grapheme: &str, model_width: u8,
     let count = TERMINAL_PRESENTATION_WIDTH_ADJUSTMENTS.fetch_add(1, Ordering::Relaxed) + 1;
     let explicit_trace = terminal_layout_trace_enabled();
     if count == 1
-        || count % TERMINAL_PRESENTATION_WIDTH_LOG_INTERVAL == 0
-        || (explicit_trace && count % TERMINAL_PRESENTATION_WIDTH_TRACE_INTERVAL == 0)
+        || count.is_multiple_of(TERMINAL_PRESENTATION_WIDTH_LOG_INTERVAL)
+        || (explicit_trace && count.is_multiple_of(TERMINAL_PRESENTATION_WIDTH_TRACE_INTERVAL))
     {
         let codepoints = grapheme
             .chars()
@@ -221,7 +235,7 @@ impl std::fmt::Debug for TerminalSurfaceHandle {
         f.debug_struct("TerminalSurfaceHandle")
             .field("revision", &state.revision)
             .field("active_block", &state.active_block)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -245,10 +259,15 @@ impl TerminalSurfaceHandle {
         scrollback_lines: usize,
         pty_writer: Option<flume::Sender<Vec<u8>>>,
     ) -> Self {
-        let mut config = AlacrittyConfig::default();
-        config.scrolling_history = scrollback_lines;
+        let config = AlacrittyConfig {
+            scrolling_history: scrollback_lines,
+            ..AlacrittyConfig::default()
+        };
         let events = SurfaceEvents::default();
-        let term = Term::new(config, &TerminalSize::from(dimensions), events.clone());
+        let mut term = Term::new(config, &TerminalSize::from(dimensions), events.clone());
+        // A freshly built grid reports Full damage once for state nobody observed. Reset it
+        // here so the first live chunk yields Partial rows for the active-extent tracker.
+        term.reset_damage();
         Self {
             inner: Arc::new(Mutex::new(TerminalSurfaceState {
                 term,
@@ -264,6 +283,9 @@ impl TerminalSurfaceHandle {
     }
 
     /// Apply one already-released presentation unit to the single terminal emulator.
+    /// The returned revision is advisory: callers observe updates through wakeups, so
+    /// ignoring it is the norm rather than a bug.
+    #[allow(clippy::must_use_candidate)]
     pub fn advance(&self, bytes: &[u8]) -> u64 {
         let revision = {
             let mut state = self.inner.lock();
@@ -276,20 +298,34 @@ impl TerminalSurfaceHandle {
             // cursor back to the top of the region. Use the terminal's parser-owned damage rows
             // as well as the final cursor so the live extent records rows touched anywhere in the
             // chunk without rescanning the whole grid or inventing a second terminal parser.
-            let damaged_absolute = match state.term.damage() {
-                TermDamage::Full => None,
-                TermDamage::Partial(rows) => rows
-                    .map(|bounds| {
-                        history.saturating_add(i64::try_from(bounds.line).unwrap_or(i64::MAX))
-                    })
-                    .max(),
-            };
-            let reached_absolute =
-                damaged_absolute.map_or(cursor_absolute, |damaged| damaged.max(cursor_absolute));
+            let mut damaged_min_absolute: Option<i64> = None;
+            let mut damaged_max_absolute: Option<i64> = None;
+            match state.term.damage() {
+                TermDamage::Full => {}
+                TermDamage::Partial(rows) => {
+                    for bounds in rows {
+                        let absolute =
+                            history.saturating_add(i64::try_from(bounds.line).unwrap_or(i64::MAX));
+                        damaged_min_absolute = Some(match damaged_min_absolute {
+                            Some(current) => current.min(absolute),
+                            None => absolute,
+                        });
+                        damaged_max_absolute = Some(match damaged_max_absolute {
+                            Some(current) => current.max(absolute),
+                            None => absolute,
+                        });
+                    }
+                }
+            }
+            let reached_absolute = damaged_max_absolute
+                .map_or(cursor_absolute, |damaged| damaged.max(cursor_absolute));
+            let reached_min_absolute = damaged_min_absolute
+                .map_or(cursor_absolute, |damaged| damaged.min(cursor_absolute));
             if let Some(block_id) = state.active_block
                 && let Some(anchor) = state.anchors.get_mut(&block_id)
             {
                 anchor.max_absolute_line = anchor.max_absolute_line.max(reached_absolute);
+                anchor.min_absolute_line = anchor.min_absolute_line.min(reached_min_absolute);
             }
             state.revision = state.revision.wrapping_add(1).max(1);
             state.revision
@@ -320,10 +356,15 @@ impl TerminalSurfaceHandle {
         let anchor = BlockAnchor {
             absolute_line: history.saturating_add(cursor_line).saturating_add(1),
             max_absolute_line: history.saturating_add(cursor_line).saturating_add(1),
+            min_absolute_line: history.saturating_add(cursor_line).saturating_add(1),
             geometry_epoch: state.geometry_epoch,
         };
         state.active_block = Some(block_id);
         state.anchors.insert(block_id, anchor);
+        // Anchor points are lifecycle boundaries: damage observed before them belongs to the
+        // prompt/echo phase, not to this block's output extent. Drop it so the next advance
+        // tracks only rows written under the new anchor.
+        state.term.reset_damage();
     }
 
     /// Move an already-active block to the exact trusted command-output boundary. OSC 133;C is
@@ -340,9 +381,13 @@ impl TerminalSurfaceHandle {
             BlockAnchor {
                 absolute_line: history.saturating_add(cursor_line),
                 max_absolute_line: history.saturating_add(cursor_line),
+                min_absolute_line: history.saturating_add(cursor_line),
                 geometry_epoch,
             },
         );
+        // Same lifecycle-boundary rule as `begin_block`: pre-reanchor damage (the echoed
+        // command line above the trusted output boundary) must not extend this block upward.
+        state.term.reset_damage();
     }
 
     pub fn finish_block(&self, block_id: BlockId) {
@@ -353,6 +398,8 @@ impl TerminalSurfaceHandle {
         state.anchors.remove(&block_id);
     }
 
+    /// The returned revision is advisory, like [`TerminalSurfaceHandle::advance`].
+    #[allow(clippy::must_use_candidate)]
     pub fn resize(&self, dimensions: TerminalDimensions) -> u64 {
         let mut state = self.inner.lock();
         let size = TerminalSize::from(dimensions);
@@ -362,6 +409,9 @@ impl TerminalSurfaceHandle {
             return state.revision;
         }
         state.term.resize(size);
+        // Reflow marks the whole grid damaged; no observer saw that state, so reset it to
+        // keep the next chunk's Partial rows meaningful for the active-extent tracker.
+        state.term.reset_damage();
         state.geometry_epoch = state.geometry_epoch.wrapping_add(1).max(1);
         state.revision = state.revision.wrapping_add(1).max(1);
         state.revision
@@ -412,14 +462,24 @@ impl TerminalSurfaceHandle {
         let mut state = self.inner.lock();
         let active_block = state.active_block;
         let anchor = active_block.and_then(|block_id| state.anchors.get(&block_id).copied());
-        let (start_line, anchor_truncated) = anchor
-            .map(|anchor| resolve_anchor_line(&state, anchor))
-            .unwrap_or((0, false));
+        let (start_line, anchor_truncated) =
+            anchor.map_or((0, false), |anchor| resolve_anchor_line(&state, anchor));
         let history = i64::try_from(state.term.grid().history_size()).unwrap_or(i64::MAX);
+        let start_line = match anchor {
+            Some(anchor) if anchor.geometry_epoch == state.geometry_epoch => {
+                let relative_min = anchor.min_absolute_line.saturating_sub(history);
+                let candidate =
+                    i32::try_from(relative_min).unwrap_or(if relative_min.is_negative() {
+                        i32::MIN
+                    } else {
+                        i32::MAX
+                    });
+                start_line.min(candidate)
+            }
+            _ => start_line,
+        };
         let end_line = anchor.map_or(state.term.grid().cursor.point.line.0, |anchor| {
-            if anchor.geometry_epoch != state.geometry_epoch {
-                state.term.grid().cursor.point.line.0
-            } else {
+            if anchor.geometry_epoch == state.geometry_epoch {
                 i32::try_from(anchor.max_absolute_line.saturating_sub(history)).unwrap_or(
                     if anchor.max_absolute_line < history {
                         i32::MIN
@@ -427,6 +487,8 @@ impl TerminalSurfaceHandle {
                         i32::MAX
                     },
                 )
+            } else {
+                state.term.grid().cursor.point.line.0
             }
         });
         let (lines, first_grid_line) = snapshot_rows(
@@ -445,6 +507,7 @@ impl TerminalSurfaceHandle {
         let output_total_lines = output_start_line.saturating_add(lines.len());
         let truncated_before = anchor_truncated || output_start_line > 0;
         let modes = terminal_modes(*state.term.mode());
+        let cursor = terminal_cursor_position(&state.term);
         let damage = take_damage(&mut state.term);
         TerminalSurfaceFrame {
             revision: state.revision,
@@ -454,6 +517,7 @@ impl TerminalSurfaceHandle {
             output_start_line,
             output_total_lines,
             modes,
+            cursor,
             damage,
             truncated_before,
         }
@@ -464,6 +528,7 @@ impl TerminalSurfaceHandle {
         let mut state = self.inner.lock();
         let lines = snapshot_viewport_rows(&state.term);
         let modes = terminal_modes(*state.term.mode());
+        let cursor = terminal_cursor_position(&state.term);
         let damage = take_damage(&mut state.term);
         TerminalSurfaceFrame {
             revision: state.revision,
@@ -473,6 +538,7 @@ impl TerminalSurfaceHandle {
             lines: Arc::new(lines),
             columns: u16::try_from(state.term.columns()).unwrap_or(u16::MAX),
             modes,
+            cursor,
             damage,
             truncated_before: false,
         }
@@ -558,23 +624,43 @@ fn styled_line_from_grid(
     let mut runs = Vec::<StyledRun>::new();
     let mut wrapped = false;
 
+    // Trailing cells only disappear visually when they carry no paint of their own. Blank
+    // unpainted filler after the last written cell is dropped before run construction, while
+    // a TUI status bar drawn as background-colored or inverse spaces survives the trim and
+    // keeps its fill to the right margin.
+    let mut visible_end = 0usize;
     for column in 0..term.columns() {
+        let cell = &grid[Point::new(Line(line), Column(column))];
+        if cell.flags.contains(Flags::WRAPLINE) {
+            wrapped = true;
+        }
+        let rendered_blank =
+            cell.flags.contains(Flags::HIDDEN) || (cell.c == ' ' && cell.zerowidth().is_none());
+        let carries_paint = !rendered_blank
+            || style_from_cell(cell) != TextStyle::default()
+            || cell.hyperlink().is_some();
+        if carries_paint {
+            visible_end = column + 1;
+        }
+    }
+
+    for column in 0..visible_end {
         let cell = &grid[Point::new(Line(line), Column(column))];
         if cell
             .flags
-            .contains(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
         {
             continue;
         }
         wrapped |= cell.flags.contains(Flags::WRAPLINE);
         let mut text = String::new();
-        if !cell.flags.contains(Flags::HIDDEN) {
+        if cell.flags.contains(Flags::HIDDEN) {
+            text.push(' ');
+        } else {
             text.push(cell.c);
             if let Some(zerowidth) = cell.zerowidth() {
                 text.extend(zerowidth.iter().copied());
             }
-        } else {
-            text.push(' ');
         }
         let model_width = if cell.flags.contains(Flags::WIDE_CHAR) {
             2
@@ -607,12 +693,6 @@ fn styled_line_from_grid(
         }
     }
 
-    while runs
-        .last()
-        .is_some_and(|run| run.text.chars().all(char::is_whitespace))
-    {
-        runs.pop();
-    }
     StyledLine { runs, wrapped }
 }
 
@@ -674,6 +754,22 @@ fn terminal_modes(mode: TermMode) -> TerminalModes {
         mouse_reporting: mode.intersects(TermMode::MOUSE_MODE),
         focus_reporting: mode.contains(TermMode::FOCUS_IN_OUT),
         synchronized_output: false,
+        // alacritty_terminal does not model DECTCEM; the projection layer refines this
+        // from the same byte stream, so the surface-side default stays "visible".
+        cursor_visible: true,
+    }
+}
+
+/// Zero-based viewport-relative grid cursor cell, clamped into the screen like a renderer
+/// would clamp a pending-wrap cursor sitting one column past the margin.
+fn terminal_cursor_position(term: &Term<SurfaceEvents>) -> TerminalCursorPosition {
+    let cursor = &term.grid().cursor.point;
+    let last_row = i32::try_from(term.screen_lines().saturating_sub(1)).unwrap_or(i32::MAX);
+    let row = cursor.line.0.clamp(0, last_row);
+    let column = cursor.column.0.min(term.columns().saturating_sub(1));
+    TerminalCursorPosition {
+        row: u16::try_from(row).unwrap_or(u16::MAX),
+        column: u16::try_from(column).unwrap_or(u16::MAX),
     }
 }
 
@@ -929,6 +1025,57 @@ mod tests {
         let frame = surface.frame_for_active_block(100);
         assert_eq!(frame.lines.len(), 3);
         assert_eq!(frame.lines[2].plain_text(), "three");
+    }
+
+    #[test]
+    fn frame_reports_the_hardware_cursor_cell() {
+        let surface = TerminalSurfaceHandle::new(
+            TerminalDimensions {
+                cols: 20,
+                rows: 6,
+                ..TerminalDimensions::default()
+            },
+            1_000,
+        );
+        surface.advance(b"hello");
+        let frame = surface.frame_for_viewport();
+        assert_eq!(frame.cursor, TerminalCursorPosition { row: 0, column: 5 });
+
+        // Crossing the right margin must land the cursor on the wrapped row, still inside
+        // the grid — a TUI paints its cursor from this cell verbatim.
+        surface.advance(&[b'x'; 25]);
+        let wrapped = surface.frame_for_viewport();
+        assert_eq!(
+            wrapped.cursor,
+            TerminalCursorPosition { row: 1, column: 10 }
+        );
+    }
+
+    #[test]
+    fn trailing_painted_spaces_survive_row_trim() {
+        let surface = TerminalSurfaceHandle::new(
+            TerminalDimensions {
+                cols: 24,
+                rows: 4,
+                ..TerminalDimensions::default()
+            },
+            1_000,
+        );
+        // A TUI status bar is drawn as background-colored spaces to the right margin.
+        surface.advance(b"hi\x1b[44m   \x1b[0m");
+        let frame = surface.frame_for_viewport();
+        let last = frame.lines[0].runs.last().expect("painted run");
+        assert!(last.text.chars().all(char::is_whitespace));
+        assert_eq!(last.style.background, Some(TerminalPalette::ansi(4)));
+
+        // Unpainted trailing spaces keep disappearing like before.
+        surface.advance(b"\r\nplain   ");
+        let trimmed = surface.frame_for_viewport();
+        let plain = &trimmed.lines[1];
+        assert_eq!(
+            plain.runs.last().map(|run| run.text.as_str()),
+            Some("plain")
+        );
     }
 
     #[test]

@@ -146,5 +146,5 @@ impl Palette {
 
 #[must_use]
 pub fn domain_color(value: RgbColor) -> Rgba {
-    rgb(((value.r as u32) << 16) | ((value.g as u32) << 8) | value.b as u32)
+    rgb((u32::from(value.r) << 16) | (u32::from(value.g) << 8) | u32::from(value.b))
 }

@@ -877,13 +877,13 @@ fn spawn_terminal_model_worker(
                     bytes = batch.bytes.len(),
                     "coalesced PTY reads before authoritative terminal mutation"
                 );
-                let frames = framer.push(&batch.bytes);
+                let flushed = framer.push(&batch.bytes);
                 let activations = framer.activation_count();
                 metrics.sync_frames_started = metrics.sync_frames_started.saturating_add(
                     activations.saturating_sub(observed_sync_activations),
                 );
                 observed_sync_activations = activations;
-                for frame in frames {
+                for frame in flushed {
                     if !apply_terminal_frame(
                         frame,
                         &terminal,
@@ -969,7 +969,7 @@ fn spawn_terminal_frame_gate(
                 if matches!(pending.reason, TerminalWakeupReason::Output) {
                     last_output_emit = Instant::now();
                 }
-                if emitted % 300 == 0 {
+                if emitted.is_multiple_of(300) {
                     tracing::debug!(
                         %session_id,
                         emitted,

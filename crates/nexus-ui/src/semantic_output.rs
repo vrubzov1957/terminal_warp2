@@ -330,7 +330,13 @@ impl AnsiIpv4Colorizer {
             };
             match value {
                 0 | 39 => self.foreground = Foreground::Default,
-                30..=37 | 90..=97 => self.foreground = Foreground::Basic(value as u8),
+                30..=37 | 90..=97 => {
+                    // Match arms above bound `value` to 30..=97, so the cast cannot truncate.
+                    #[allow(clippy::cast_possible_truncation)]
+                    {
+                        self.foreground = Foreground::Basic(value as u8);
+                    }
+                }
                 38 => match values.get(index + 1).copied().flatten() {
                     Some(5) => {
                         if let Some(color) = values.get(index + 2).copied().flatten()
@@ -551,7 +557,7 @@ mod tests {
     fn segmenter_validates_addresses_and_boundaries() {
         let segments = ipv4_segments("from 95.182.114.99:22 to 10.0.0.1");
         assert_eq!(segments.iter().filter(|(_, ip)| *ip).count(), 2);
-        assert_eq!(ipv4_segments("version 1.2.3.4.5")[0].1, false);
+        assert!(!ipv4_segments("version 1.2.3.4.5")[0].1);
         assert_eq!(ipv4_ranges("α 10.0.0.1")[0], 3..11);
     }
 }

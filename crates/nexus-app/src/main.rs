@@ -8,6 +8,9 @@ use nexus_ui::{WorkspaceView, normalized_font_family_names, resolve_runtime_term
 use std::{borrow::Cow, sync::Arc};
 use tracing_subscriber::EnvFilter;
 
+// `Result` is kept for process-exit semantics and future `?` propagation even though
+// every current path returns `Ok`.
+#[allow(clippy::unnecessary_wraps)]
 fn main() -> anyhow::Result<()> {
     if nexus_ssh::maybe_run_askpass_helper() {
         return Ok(());
@@ -16,10 +19,10 @@ fn main() -> anyhow::Result<()> {
 
     let application = Application::new();
     application.on_reopen(|cx| {
-        if cx.windows().is_empty() {
-            if let Err(error) = open_main_window(cx) {
-                tracing::error!(%error, "failed to reopen Nexus Terminal window");
-            }
+        if cx.windows().is_empty()
+            && let Err(error) = open_main_window(cx)
+        {
+            tracing::error!(%error, "failed to reopen Nexus Terminal window");
         }
         cx.activate(true);
     });
@@ -176,7 +179,7 @@ fn open_main_window(cx: &mut App) -> anyhow::Result<()> {
             let weak_workspace = workspace.downgrade();
             window.on_window_should_close(cx, move |_window, cx| {
                 weak_workspace
-                    .update(cx, |workspace, cx| workspace.should_close_window(cx))
+                    .update(cx, nexus_ui::WorkspaceView::should_close_window)
                     .unwrap_or(true)
             });
             cx.new(|cx| Root::new(workspace, window, cx))
@@ -186,12 +189,7 @@ fn open_main_window(cx: &mut App) -> anyhow::Result<()> {
 }
 
 fn configure_theme(config: &AppConfig, cx: &mut App) {
-    let installed_families = normalized_font_family_names(
-        cx.text_system()
-            .all_font_names()
-            .into_iter()
-            .map(|name| name.to_string()),
-    );
+    let installed_families = normalized_font_family_names(cx.text_system().all_font_names());
     let requested_family = config.terminal.resolved_font_family();
     let runtime_family =
         resolve_runtime_terminal_font_family(requested_family, &installed_families);

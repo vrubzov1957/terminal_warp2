@@ -56,7 +56,7 @@ impl ProjectionEngine {
                 session_id,
                 pane_id,
                 TranscriptLimits {
-                    max_lines: max_live_lines.min(1_000).max(1),
+                    max_lines: max_live_lines.clamp(1, 1_000),
                     ..TranscriptLimits::default()
                 },
                 max_osc_payload_bytes.clamp(1_024, 1_048_576),
@@ -227,7 +227,7 @@ impl ProjectionEngine {
         block.mark_running(false);
         block.flags.metadata_unreliable = true;
         self.performer.protocol_state = ProtocolState::Running;
-        self.performer.snapshot.interaction_mode = InteractionMode::InlinePassthrough;
+        self.performer.set_inline_mode_unless_alternate_capture();
         self.performer.push_diagnostic(
             "OSC 133;C was not received before the submit watchdog; execution continues with unconfirmed metadata"
                 .to_owned(),
@@ -930,6 +930,7 @@ impl SemanticPerformer {
                         block.flags.interactive = true;
                     }
                 }
+                25 => self.snapshot.modes.cursor_visible = enabled,
                 66 => self.snapshot.modes.application_keypad = enabled,
                 1000 | 1002 | 1003 | 1006 => self.snapshot.modes.mouse_reporting = enabled,
                 1004 => self.snapshot.modes.focus_reporting = enabled,
@@ -949,6 +950,19 @@ impl SemanticPerformer {
         self.bump_generation(true);
     }
 
+    /// An unconfirmed-running transition downgrades the trusted prompt flow to inline
+    /// passthrough, but an alternate-screen app owns the display regardless of command
+    /// metadata: TUIs emit ordinary output (including full-screen erases) immediately
+    /// after DECSET ?47/?1047/?1049, and that output must not demote the capture mode.
+    fn set_inline_mode_unless_alternate_capture(&mut self) {
+        if !matches!(
+            self.snapshot.interaction_mode,
+            InteractionMode::AlternateScreenCapture
+        ) {
+            self.snapshot.interaction_mode = InteractionMode::InlinePassthrough;
+        }
+    }
+
     fn ensure_unconfirmed_running_for_output(&mut self) {
         if matches!(self.protocol_state, ProtocolState::Submitted) {
             if let Some(block) = self.current_block_mut() {
@@ -957,7 +971,7 @@ impl SemanticPerformer {
             }
             self.protocol_state = ProtocolState::Running;
             self.in_command_echo = false;
-            self.snapshot.interaction_mode = InteractionMode::InlinePassthrough;
+            self.set_inline_mode_unless_alternate_capture();
             self.bump_generation(true);
         }
     }
@@ -1193,6 +1207,19 @@ mod tests {
             .map(StyledLine::plain_text)
             .collect::<String>();
         assert!(startup.contains("beforesynchronizedafter"));
+    }
+
+    #[test]
+    fn dec_private_mode_25_tracks_cursor_visibility() {
+        let mut engine = engine();
+        assert!(engine.snapshot().modes.cursor_visible);
+        engine.advance(b"\x1b[?25l");
+        assert!(!engine.snapshot().modes.cursor_visible);
+        // Split across parser chunks like a real PTY stream can deliver it.
+        engine.advance(b"vim\x1b[?2");
+        assert!(!engine.snapshot().modes.cursor_visible);
+        engine.advance(b"5h");
+        assert!(engine.snapshot().modes.cursor_visible);
     }
 
     #[test]
@@ -1444,6 +1471,18 @@ mod tests {
         assert_eq!(
             snapshot.interaction_mode,
             InteractionMode::InlinePassthrough
+        );
+    }
+
+    #[test]
+    fn alternate_screen_capture_survives_the_submit_watchdog() {
+        let mut engine = engine();
+        let block_id = engine.submit_command(&command("htop"));
+        engine.advance(b"\x1b[?1049h");
+        assert!(engine.mark_running_unconfirmed(block_id));
+        assert_eq!(
+            engine.snapshot().interaction_mode,
+            InteractionMode::AlternateScreenCapture
         );
     }
 

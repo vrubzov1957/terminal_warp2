@@ -1,6 +1,6 @@
 //! Narrow platform hooks for titlebar gesture ownership.
 //!
-//! The GPUI 0.2.2 macOS backend lets AppKit own transparent-titlebar movement.
+//! The GPUI 0.2.2 macOS backend lets `AppKit` own transparent-titlebar movement.
 //! During a tab gesture we temporarily revoke that one native capability so the
 //! same mouse drag cannot move both a tab and the containing window.
 

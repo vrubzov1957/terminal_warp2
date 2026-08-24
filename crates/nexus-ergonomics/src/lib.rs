@@ -430,6 +430,7 @@ impl CompletionBroker {
         Ok(receiver)
     }
 
+    #[must_use]
     pub fn update_shell_catalog(&self, catalog: ShellCatalog) -> bool {
         let mut current = self.catalog.write();
         if *current == catalog {
@@ -2245,9 +2246,7 @@ fn login_shell_path() -> Option<&'static OsString> {
 }
 
 fn query_login_shell_path() -> Option<OsString> {
-    let shell = env::var_os("SHELL")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/bin/zsh"));
+    let shell = env::var_os("SHELL").map_or_else(|| PathBuf::from("/bin/zsh"), PathBuf::from);
     let mut child = Command::new(&shell)
         .args(["-l", "-i", "-c", "printf '%s' \"$PATH\""])
         .stdin(Stdio::null())
@@ -2255,7 +2254,7 @@ fn query_login_shell_path() -> Option<OsString> {
         .stderr(Stdio::null())
         .spawn()
         .inspect_err(|error| {
-            tracing::warn!(shell = %shell.display(), %error, "login-shell PATH probe failed to spawn")
+            tracing::warn!(shell = %shell.display(), %error, "login-shell PATH probe failed to spawn");
         })
         .ok()?;
     let deadline = Instant::now() + SHELL_PATH_PROBE_TIMEOUT;
@@ -2920,7 +2919,7 @@ mod tests {
     #[test]
     fn shell_alias_is_exact_command_semantic_and_not_a_subcommand() {
         let broker = semantic_test_broker(&[]);
-        broker.update_shell_catalog(ShellCatalog::from_lists(
+        assert!(broker.update_shell_catalog(ShellCatalog::from_lists(
             ShellFamily::Zsh,
             Some("test".to_owned()),
             ["github-backup".to_owned()],
@@ -2928,7 +2927,7 @@ mod tests {
             Vec::<String>::new(),
             Vec::<String>::new(),
             Vec::<String>::new(),
-        ));
+        )));
         let editor = semantic_test_snapshot("github-backup");
         let decorations =
             broker.command_decorations_for_environment(&editor, Some("semantic-test"));

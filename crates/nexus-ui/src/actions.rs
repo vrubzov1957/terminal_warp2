@@ -59,6 +59,8 @@ actions!(
     ]
 );
 
+#[allow(clippy::large_stack_arrays)]
+// gpui::App::bind_keys takes the binding table as a fixed array.
 pub fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("ctrl-r", OpenHistory, Some("NexusPrompt")),

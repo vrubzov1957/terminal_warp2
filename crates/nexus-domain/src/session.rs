@@ -109,7 +109,7 @@ impl Default for TerminalDimensions {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct TerminalModes {
     pub alternate_screen: bool,
@@ -119,6 +119,29 @@ pub struct TerminalModes {
     pub mouse_reporting: bool,
     pub focus_reporting: bool,
     pub synchronized_output: bool,
+    /// DECTCEM (CSI ?25h/?25l). Defaults to visible: `alacritty_terminal` does not track this
+    /// mode, so the projection layer is the sole authority and absent data means "shown".
+    #[serde(default = "default_cursor_visible")]
+    pub cursor_visible: bool,
+}
+
+impl Default for TerminalModes {
+    fn default() -> Self {
+        Self {
+            alternate_screen: false,
+            bracketed_paste: false,
+            application_cursor: false,
+            application_keypad: false,
+            mouse_reporting: false,
+            focus_reporting: false,
+            synchronized_output: false,
+            cursor_visible: true,
+        }
+    }
+}
+
+fn default_cursor_visible() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -219,4 +242,27 @@ pub struct ShellCatalog {
     pub functions: Vec<String>,
     pub builtins: Vec<String>,
     pub environment_names: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_visible_defaults_to_true_and_tolerates_legacy_snapshots() {
+        assert!(TerminalModes::default().cursor_visible);
+        // Snapshots persisted before DECTCEM tracking have no cursor_visible field;
+        // absent data must mean "shown", not silently hide the hardware cursor.
+        let legacy: TerminalModes = serde_json::from_str(
+            "{\"alternate_screen\":true,\"bracketed_paste\":false,\
+             \"application_cursor\":false,\"application_keypad\":false,\
+             \"mouse_reporting\":false,\"focus_reporting\":false,\
+             \"synchronized_output\":false}",
+        )
+        .expect("legacy modes json");
+        assert!(legacy.alternate_screen);
+        assert!(legacy.cursor_visible);
+        let round_trip = serde_json::to_string(&legacy).expect("serialize");
+        assert!(round_trip.contains("\"cursor_visible\":true"));
+    }
 }

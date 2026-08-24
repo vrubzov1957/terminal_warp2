@@ -2939,9 +2939,9 @@ mod tests {
         let path = directory.path().join("history.sqlite3");
         prepare_database(&path).expect("prepare");
         let host_a_session = SessionId::new();
-        let host_b_session = SessionId::new();
+        let other_host_session = SessionId::new();
         let host_a_tab = TabLineageId::new();
-        let host_b_tab = TabLineageId::new();
+        let other_host_tab = TabLineageId::new();
         let mut connection = open_writer(&path).expect("writer");
         let mut writer = PersistentTransitionWriter::default();
 
@@ -2951,14 +2951,19 @@ mod tests {
         let mut host_a_next =
             persistent_transition_draft("host-a-next", host_a_session, host_a_tab, true, 2);
         host_a_next.session_template_id = Some("ssh:host-a".to_owned());
-        let mut host_b_anchor =
-            persistent_transition_draft("cargo check", host_b_session, host_b_tab, true, 3);
-        host_b_anchor.session_template_id = Some("ssh:host-b".to_owned());
-        let mut host_b_next =
-            persistent_transition_draft("host-b-next", host_b_session, host_b_tab, true, 4);
-        host_b_next.session_template_id = Some("ssh:host-b".to_owned());
+        let mut other_host_anchor =
+            persistent_transition_draft("cargo check", other_host_session, other_host_tab, true, 3);
+        other_host_anchor.session_template_id = Some("ssh:host-b".to_owned());
+        let mut other_host_next =
+            persistent_transition_draft("host-b-next", other_host_session, other_host_tab, true, 4);
+        other_host_next.session_template_id = Some("ssh:host-b".to_owned());
 
-        for draft in [host_a_anchor, host_a_next, host_b_anchor, host_b_next] {
+        for draft in [
+            host_a_anchor,
+            host_a_next,
+            other_host_anchor,
+            other_host_next,
+        ] {
             writer
                 .observe(Some(&mut connection), &draft)
                 .expect("observe remote transition");

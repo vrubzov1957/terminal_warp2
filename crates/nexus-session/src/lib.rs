@@ -15,6 +15,6 @@ pub use session::{
 };
 
 pub use terminal_surface::{
-    TerminalDamageRow, TerminalDamageSnapshot, TerminalSurfaceFrame, TerminalSurfaceHandle,
-    TerminalWakeup, TerminalWakeupReason,
+    TerminalCursorPosition, TerminalDamageRow, TerminalDamageSnapshot, TerminalSurfaceFrame,
+    TerminalSurfaceHandle, TerminalWakeup, TerminalWakeupReason,
 };

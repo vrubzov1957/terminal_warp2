@@ -323,7 +323,6 @@ impl<S: UpdateSource, I: UpdateInstaller> UpdateCoordinator<S, I> {
     }
 }
 
-#[must_use]
 pub fn verify_byte_size(path: &Path, expected: u64) -> Result<(), UpdateError> {
     let actual = fs::metadata(path)
         .map_err(|error| UpdateError::Source(error.to_string()))?
@@ -335,7 +334,6 @@ pub fn verify_byte_size(path: &Path, expected: u64) -> Result<(), UpdateError> {
     }
 }
 
-#[must_use]
 pub fn verify_sha256(path: &Path, expected: &str) -> Result<(), UpdateError> {
     validate_sha256_text(expected)?;
     let mut file = File::open(path).map_err(|error| UpdateError::Source(error.to_string()))?;

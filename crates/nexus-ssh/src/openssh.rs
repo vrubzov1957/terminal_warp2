@@ -232,7 +232,7 @@ fn parse_bash_probe_output(stdout: &str, stderr: &str) -> anyhow::Result<BashPro
     }) {
         anyhow::bail!("Bash probe returned an unsafe version string");
     }
-    let mut startup_output = filtered_connection_welcome(stdout[..marker_offset].as_bytes());
+    let mut startup_output = filtered_connection_welcome(&stdout.as_bytes()[..marker_offset]);
     append_startup_output(
         &mut startup_output,
         &filtered_connection_welcome(stderr.as_bytes()),

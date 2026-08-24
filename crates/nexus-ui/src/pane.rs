@@ -1,6 +1,13 @@
 use crate::{
     TerminalFallbackFontFamilies, TerminalGlyphPresentation,
-    actions::*,
+    actions::{
+        AcceptSuggestion, AcceptSuggestionRight, AcceptSuggestionWord, CancelOverlay,
+        ClearPromptInput, CopyTerminalSelection, CycleWorkspaceSearchMatch, DeleteHistoryEntry,
+        InterruptRunningCommand, NextCommand, OpenCompletion, OpenFiles, OpenHistory,
+        OpenQuickOpen, OpenWorkspaceSearch, PasteForegroundInput, PickerAccept, PickerNext,
+        PickerPrevious, PickerPreviousPage, PreviousCommand, RequestIntentTip,
+        SelectAllTerminalText, SubmitPrompt, ToggleCwdFilter, ToggleRepositoryFilter,
+    },
     desktop_notifications::DesktopNotificationRequest,
     normalized_font_family_names, resolve_runtime_terminal_font_family,
     resolve_terminal_fallback_font_families,
@@ -12,7 +19,7 @@ use crate::{
 };
 use alacritty_terminal::term::TermMode;
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Entity, EntityInputHandler, ExternalPaths,
+    AnyElement, App, Bounds, ClipboardItem, Context, Entity, EntityInputHandler, ExternalPaths,
     FocusHandle, FontId, FontWeight, GlyphId, HighlightStyle, Hsla, IntoElement, KeyDownEvent,
     Keystroke, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, Pixels, Point, Render, ScrollHandle, ScrollWheelEvent, SharedString,
@@ -95,7 +102,7 @@ use nexus_workspace_search::{
 use parking_lot::Mutex;
 use regex::{Regex, RegexBuilder};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet, VecDeque, hash_map::DefaultHasher},
     fs,
     hash::{Hash, Hasher},
@@ -220,6 +227,8 @@ struct MiniAppLaunchState {
 }
 
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
+// UI state machine cloned rarely; boxing variants adds allocation churn.
 enum MiniAppPanelState {
     Launch(MiniAppLaunchState),
     Preparing {
@@ -322,7 +331,7 @@ struct TimelineVirtualBlock {
     output_total_lines: usize,
     output_generation: u64,
     /// Column geometry of the authoritative live terminal grid. Running rows are already
-    /// physically wrapped by alacritty_terminal and must not be rewrapped with a separately
+    /// physically wrapped by `alacritty_terminal` and must not be rewrapped with a separately
     /// rounded UI width. Completed/synthetic output leaves this unset and keeps responsive wrap.
     terminal_columns: Option<u16>,
     item_start: usize,
@@ -505,6 +514,18 @@ const TIMELINE_TERMINAL_PAINT_LRU_TOUCH_LIMIT: usize = TIMELINE_TERMINAL_PAINT_C
 const TIMELINE_OUTPUT_CHUNK_LINES: usize = 24;
 const TIMELINE_OUTPUT_HORIZONTAL_PADDING_AT_100_PCT_PX: f32 = 20.0;
 const TERMINAL_COLUMN_HYSTERESIS_PX: f32 = 1.0;
+/// Breathing room around the alternate-screen/classic capture grid. The measurer canvas and
+/// the scene paint canvas carry the identical insets, so the measured surface bounds are
+/// exactly the grid paint area — one geometry owner for PTY sizing and per-cell paint.
+const CAPTURE_SURFACE_INSET_X_AT_100_PCT_PX: f32 = 12.0;
+const CAPTURE_SURFACE_INSET_Y_AT_100_PCT_PX: f32 = 8.0;
+
+fn capture_surface_insets(ui_zoom: f32) -> (Pixels, Pixels) {
+    (
+        px(CAPTURE_SURFACE_INSET_X_AT_100_PCT_PX * ui_zoom),
+        px(CAPTURE_SURFACE_INSET_Y_AT_100_PCT_PX * ui_zoom),
+    )
+}
 
 fn timeline_output_horizontal_padding_px(ui_zoom: f32) -> f32 {
     TIMELINE_OUTPUT_HORIZONTAL_PADDING_AT_100_PCT_PX * ui_zoom
@@ -523,6 +544,7 @@ fn snapped_terminal_cell_width_px(measured_px: f32, font_size: f32) -> f32 {
     width.round().max(1.0)
 }
 
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn stabilized_terminal_columns(
     previous: Option<u16>,
     usable_width_px: f32,
@@ -554,6 +576,7 @@ fn stabilized_terminal_columns(
     candidate
 }
 
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn pty_resize_is_material(
     previous: TerminalDimensions,
     next: TerminalDimensions,
@@ -760,6 +783,26 @@ struct TerminalScenePaintGroup {
     visual_row_count: u16,
 }
 
+/// Prepared alternate-screen/classic capture surface: one authoritative grid snapshot turned
+/// into a per-cell paint chunk, cached by frame revision so idle TUI frames repaint quads
+/// without re-shaping or re-preparing anything.
+#[derive(Clone, Debug)]
+struct CaptureScenePaint {
+    frame_revision: u64,
+    typography_signature: u64,
+    cell_width_px: f32,
+    columns: u16,
+    chunk: Arc<TerminalScenePaintChunk>,
+    cursor: Option<TerminalCursorOverlay>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TerminalCursorOverlay {
+    row: u16,
+    column: u16,
+    color: Hsla,
+}
+
 #[derive(Clone, Debug)]
 enum TimelineOutputChunkPresentation {
     Direct(Arc<TerminalScenePaintGroup>),
@@ -893,6 +936,7 @@ impl TimelineRenderPhaseTelemetry {
             .fetch_max(elapsed_ns, Ordering::Relaxed);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_direct_paint(
         &self,
         elapsed: Duration,
@@ -1400,7 +1444,7 @@ impl TerminalGlyphAtlas {
                 let variant = TerminalFontVariant::ALL.get(variant_index).copied()?;
                 let prepared_variant = if let Some(cached) = prepared_variants
                     .get(variant_index)
-                    .and_then(|cached| cached.clone())
+                    .and_then(std::clone::Clone::clone)
                 {
                     cached
                 } else {
@@ -1415,7 +1459,7 @@ impl TerminalGlyphAtlas {
                 let variant = TerminalFontVariant::ALL.get(variant_index).copied()?;
                 let prepared_variant = if let Some(cached) = prepared_variants
                     .get(variant_index)
-                    .and_then(|cached| cached.clone())
+                    .and_then(std::clone::Clone::clone)
                 {
                     cached
                 } else {
@@ -1897,7 +1941,7 @@ impl TimelineViewportPipeline {
             );
             state.render_phase_telemetry.record_source_build(
                 started.elapsed(),
-                prepared.as_ref().ok().map(|source| source.as_ref()),
+                prepared.as_ref().ok().map(std::convert::AsRef::as_ref),
             );
             let estimated_bytes = terminal_scene_source_estimated_bytes(&prepared);
             self.source_cache_bytes = self.source_cache_bytes.saturating_add(estimated_bytes);
@@ -1938,6 +1982,37 @@ impl TimelineViewportPipeline {
         self.touch_paint_cache(paint_key, cache_clock);
         self.prune_paint_cache();
         Some(prepared)
+    }
+
+    /// Prepare one capture-surface chunk outside the block-keyed LRU caches. The pane keeps a
+    /// single-entry revision-keyed cache for this surface, so routing it through the timeline
+    /// cache would only evict live timeline chunks on every alternate-screen frame.
+    fn prepare_capture_chunk(
+        &mut self,
+        output: &TimelineOutputStorage,
+        line_count: usize,
+        wrap_columns: usize,
+        state: &TimelineVirtualRenderState,
+        window: &mut Window,
+    ) -> Option<Arc<TerminalScenePaintChunk>> {
+        let started = Instant::now();
+        let prepared = terminal_scene_source(output, 0, line_count, wrap_columns, true);
+        state.render_phase_telemetry.record_source_build(
+            started.elapsed(),
+            prepared.as_ref().ok().map(std::convert::AsRef::as_ref),
+        );
+        let source = match prepared {
+            Ok(source) => source,
+            Err(reason) => {
+                self.record_terminal_scene_reject(reason);
+                return None;
+            }
+        };
+        let Some(chunk) = self.glyph_atlas.prepare_chunk(&source, state, window) else {
+            self.record_terminal_scene_reject(TerminalSceneRejectReason::MissingGlyph);
+            return None;
+        };
+        Some(chunk)
     }
 
     fn touch_source_cache(&mut self, key: TerminalChunkSourceKey, stamp: u64) {
@@ -1988,10 +2063,10 @@ impl TimelineViewportPipeline {
                 }
                 continue;
             };
-            if !self
+            if self
                 .source_chunk_cache
                 .get(&key)
-                .is_some_and(|entry| entry.last_used == stamp)
+                .is_none_or(|entry| entry.last_used != stamp)
             {
                 continue;
             }
@@ -2027,10 +2102,10 @@ impl TimelineViewportPipeline {
                 }
                 continue;
             };
-            if !self
+            if self
                 .paint_chunk_cache
                 .get(&key)
-                .is_some_and(|entry| entry.last_used == stamp)
+                .is_none_or(|entry| entry.last_used != stamp)
             {
                 continue;
             }
@@ -2188,13 +2263,16 @@ impl TimelineViewportPipeline {
     fn materialized_item_count(&self) -> usize {
         self.last_materialized
             .as_ref()
-            .map_or(0, |range| range.len())
+            .map_or(0, std::iter::ExactSizeIterator::len)
     }
 
     fn visible_item_count(&self) -> usize {
-        self.last_visible.as_ref().map_or(0, |range| range.len())
+        self.last_visible
+            .as_ref()
+            .map_or(0, std::iter::ExactSizeIterator::len)
     }
 
+    #[allow(clippy::unused_self)]
     fn cache_item_count(&self) -> usize {
         0
     }
@@ -2329,6 +2407,7 @@ fn terminal_scene_paint_estimated_bytes(chunk: &TerminalScenePaintChunk) -> usiz
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[allow(clippy::struct_excessive_bools)]
 struct SnapshotSemanticRefresh {
     clipboard: bool,
     history: bool,
@@ -2343,6 +2422,7 @@ impl SnapshotSemanticRefresh {
     }
 }
 
+#[allow(clippy::fn_params_excessive_bools)]
 fn snapshot_semantic_refreshes(
     lifecycle_changed: bool,
     block_lifecycle_changed: bool,
@@ -2359,6 +2439,7 @@ fn snapshot_semantic_refreshes(
     }
 }
 
+#[allow(clippy::fn_params_excessive_bools)]
 fn snapshot_repaint_required(
     was_near_tail: bool,
     pending_scroll_to_tail: bool,
@@ -2536,12 +2617,12 @@ fn direct_output_wrap_columns(
     terminal_columns: Option<u16>,
     layout_wrap_columns: usize,
 ) -> usize {
-    if !is_filtered {
+    if is_filtered {
+        layout_wrap_columns.max(1)
+    } else {
         terminal_columns
             .map_or(layout_wrap_columns, usize::from)
             .max(1)
-    } else {
-        layout_wrap_columns.max(1)
     }
 }
 
@@ -2866,6 +2947,7 @@ impl PanePerformanceMetrics {
         self.last_item_count = item_count;
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_viewport(
         &mut self,
         materialized_items: usize,
@@ -3107,6 +3189,7 @@ impl PanePerformanceMetrics {
             .saturating_add(snapshot.direct_paint_decoration_spans);
     }
 
+    #[allow(clippy::cast_precision_loss)]
     fn report_if_due(&mut self, session_id: SessionId, dimensions: Option<TerminalDimensions>) {
         let interval = self.interval_started.elapsed();
         if interval < Duration::from_secs(5) {
@@ -3349,6 +3432,7 @@ impl PanePerformanceMetrics {
     }
 }
 
+#[allow(clippy::cast_precision_loss)]
 fn duration_average_ms(total: Duration, samples: u64) -> f64 {
     if samples == 0 {
         0.0
@@ -3357,6 +3441,7 @@ fn duration_average_ms(total: Duration, samples: u64) -> f64 {
     }
 }
 
+#[allow(clippy::cast_precision_loss)]
 fn nanoseconds_average_ms(total_ns: u64, samples: u64) -> f64 {
     if samples == 0 {
         0.0
@@ -3365,6 +3450,7 @@ fn nanoseconds_average_ms(total_ns: u64, samples: u64) -> f64 {
     }
 }
 
+#[allow(clippy::cast_precision_loss)]
 fn nanoseconds_ms(value_ns: u64) -> f64 {
     value_ns as f64 / 1_000_000.0
 }
@@ -3612,6 +3698,8 @@ impl PathValidationCache {
     }
 }
 
+#[allow(clippy::struct_excessive_bools)]
+// Terminal/pane state mirrors many independent UI toggles by design.
 pub struct PaneView {
     config: AppConfig,
     services: Arc<AppServices>,
@@ -3630,6 +3718,15 @@ pub struct PaneView {
     pty_resize: Option<ResizeHandle>,
     pty_dimensions_state: Arc<Mutex<Option<TerminalDimensions>>>,
     last_pty_dimensions: Option<TerminalDimensions>,
+    /// Bounds of the element that actually paints PTY content while the pane is in
+    /// alternate-screen/classic capture. Warp measures the PTY-content element itself
+    /// (`TerminalSizeElement`); the timeline `ListState` is not laid out in capture mode, so
+    /// its stale viewport must never drive PTY geometry. Written by the capture measurer
+    /// canvas during prepaint, read by `sync_pty_dimensions` on the following frame.
+    capture_surface_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Cached per-cell paint chunk for the capture surface, rebuilt only when the frame
+    /// revision, typography, or cell geometry changes.
+    capture_scene: Option<CaptureScenePaint>,
     terminal_cell_width_px: f32,
     terminal_fallback_fonts: TerminalFallbackFontFamilies,
     composer: Entity<InputState>,
@@ -3737,8 +3834,8 @@ pub struct PaneView {
     user_command_submitted: bool,
     workspace_context: Option<WorkspacePaneContext>,
     workspace_bootstrap: Option<WorkspaceBootstrapRuntime>,
-    _subscriptions: Vec<Subscription>,
-    _tasks: Vec<Task<()>>,
+    subscriptions: Vec<Subscription>,
+    tasks: Vec<Task<()>>,
 }
 
 impl std::fmt::Debug for PaneView {
@@ -3762,13 +3859,7 @@ fn apply_runtime_terminal_font_fallback(
     config: &mut AppConfig,
     window: &mut Window,
 ) -> TerminalFallbackFontFamilies {
-    let installed_families = normalized_font_family_names(
-        window
-            .text_system()
-            .all_font_names()
-            .into_iter()
-            .map(|name| name.to_string()),
-    );
+    let installed_families = normalized_font_family_names(window.text_system().all_font_names());
     let fallback_fonts = resolve_terminal_fallback_font_families(&installed_families);
     let requested_family = config.terminal.resolved_font_family().to_owned();
     let runtime_family =
@@ -3788,6 +3879,16 @@ fn apply_runtime_terminal_font_fallback(
         "resolved deterministic terminal fallback families"
     );
     fallback_fonts
+}
+
+/// Live terminal-surface projection for a running block, consumed by the capture scene.
+struct LiveSurfaceOutput {
+    lines: Arc<Vec<StyledLine>>,
+    revision: u64,
+    start_line: usize,
+    total_lines: usize,
+    truncated_before: bool,
+    columns: u16,
 }
 
 impl PaneView {
@@ -3939,6 +4040,7 @@ impl PaneView {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn new_archived(
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -3963,6 +4065,7 @@ impl PaneView {
         )
     }
 
+    #[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
     fn new_with_command(
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -4064,6 +4167,8 @@ impl PaneView {
             pty_resize: None,
             pty_dimensions_state: Arc::new(Mutex::new(None)),
             last_pty_dimensions: None,
+            capture_surface_bounds: Rc::new(Cell::new(None)),
+            capture_scene: None,
             terminal_cell_width_px: 0.0,
             terminal_fallback_fonts,
             composer: composer.clone(),
@@ -4182,8 +4287,8 @@ impl PaneView {
             user_command_submitted: false,
             workspace_context,
             workspace_bootstrap,
-            _subscriptions: Vec::new(),
-            _tasks: Vec::new(),
+            subscriptions: Vec::new(),
+            tasks: Vec::new(),
         };
 
         let resize_subscription = cx.observe_window_bounds(window, |_this, window, cx| {
@@ -4197,7 +4302,7 @@ impl PaneView {
                 });
             });
         });
-        view._subscriptions.push(resize_subscription);
+        view.subscriptions.push(resize_subscription);
 
         if !archived_draft.is_empty() {
             composer.update(cx, |input, cx| {
@@ -4258,7 +4363,7 @@ impl PaneView {
                             cx.notify();
                         });
                     });
-                    view._tasks.push(bootstrap_task);
+                    view.tasks.push(bootstrap_task);
                 }
                 Err(error) => {
                     view.status_message =
@@ -4339,7 +4444,7 @@ impl PaneView {
                     }
                 }
             });
-            view._tasks.push(timeout_task);
+            view.tasks.push(timeout_task);
         }
         view.prefetch_shell_history(window, cx);
         view
@@ -4359,7 +4464,10 @@ impl PaneView {
                     // growth and shrink. Upstream normally updates AutoGrow during text replacement,
                     // but an explicit reconciliation here also covers programmatic/IME paths and
                     // makes clearing a wrapped draft deterministically collapse back to one row.
-                    state.update(cx, |input, cx| input.nexus_reconcile_auto_grow_rows(cx));
+                    state.update(
+                        cx,
+                        gpui_component::input::InputState::nexus_reconcile_auto_grow_rows,
+                    );
                     let new_text = state.read(cx).value().to_string();
                     this.invalidate_intent_tip(IntentTipSuppressReason::Stale);
                     let previous_text = this.last_editor_text.clone();
@@ -4530,6 +4638,7 @@ impl PaneView {
         self.route_focus(self.effective_mode(), window, cx);
     }
 
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     fn sync_pty_dimensions(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
         let Some(resize) = self.pty_resize.as_ref() else {
             return;
@@ -4539,22 +4648,38 @@ impl PaneView {
         // advance and uses that exact value for both PTY sizing and grid paint. Do the same here:
         // Rich must never observe columns derived from one sub-pixel metric while GPUI paints
         // cells with another.
-        let viewport = self.timeline_list.viewport_bounds().size;
-        if viewport.width <= px(1.0) || viewport.height <= px(1.0) {
-            return;
-        }
-        let horizontal_inset =
-            px(timeline_output_horizontal_padding_px(self.config.appearance.zoom) * 2.0);
-        let vertical_inset = px(8.0);
-        let usable_width = if viewport.width > horizontal_inset {
-            viewport.width - horizontal_inset
+        //
+        // The measuring element must be the one that paints PTY content (Warp's
+        // `TerminalSizeElement` contract). Alternate-screen/classic capture replaces the
+        // timeline in the element tree, so the ListState viewport keeps a stale last-layout
+        // bounds there; the capture measurer canvas is the authority in that mode instead.
+        let (usable_width, usable_height) = if self.capture_surface_active() {
+            let Some(capture_bounds) = self.capture_surface_bounds.get() else {
+                // The capture measurer has not painted yet (first frame after the mode
+                // switch). Keep the current geometry for this frame; the measurer schedules
+                // a follow-up frame that applies the real surface size.
+                return;
+            };
+            (capture_bounds.size.width, capture_bounds.size.height)
         } else {
-            px(160.0)
-        };
-        let usable_height = if viewport.height > vertical_inset {
-            viewport.height - vertical_inset
-        } else {
-            px(80.0)
+            let viewport = self.timeline_list.viewport_bounds().size;
+            if viewport.width <= px(1.0) || viewport.height <= px(1.0) {
+                return;
+            }
+            let horizontal_inset =
+                px(timeline_output_horizontal_padding_px(self.config.appearance.zoom) * 2.0);
+            let vertical_inset = px(8.0);
+            let width = if viewport.width > horizontal_inset {
+                viewport.width - horizontal_inset
+            } else {
+                px(160.0)
+            };
+            let height = if viewport.height > vertical_inset {
+                viewport.height - vertical_inset
+            } else {
+                px(80.0)
+            };
+            (width, height)
         };
         let measured_cell_width = single_line_text_width(
             "m",
@@ -4589,7 +4714,7 @@ impl PaneView {
             pixel_height: ((usable_height / px(1.0)).round() as usize).clamp(1, u16::MAX as usize)
                 as u16,
         };
-        let materially_changed = self.last_pty_dimensions.map_or(true, |previous| {
+        let materially_changed = self.last_pty_dimensions.is_none_or(|previous| {
             pty_resize_is_material(previous, dimensions, cell_width_px, cell_height_px)
         });
         if materially_changed {
@@ -4641,6 +4766,7 @@ impl PaneView {
         self.pty_resize = Some(resize.clone());
         *self.pty_dimensions_state.lock() = None;
         self.last_pty_dimensions = None;
+        self.capture_scene = None;
         let attached_at = Instant::now();
         let ui_elapsed = self.session_bootstrap_started_at.elapsed();
         self.session_bootstrap_phase = SessionBootstrapPhase::Attaching;
@@ -4698,7 +4824,7 @@ impl PaneView {
                 }
             }
         });
-        self._tasks.push(terminal_task);
+        self.tasks.push(terminal_task);
 
         let snapshot_task = cx.spawn_in(window, async move |this, cx| {
             while let Ok(snapshot) = snapshots.recv_async().await {
@@ -4745,7 +4871,7 @@ impl PaneView {
                             blocks.extend(this.restored_blocks.iter().cloned());
                             blocks.extend(snapshot.blocks);
                             blocks.extend(this.mini_app_blocks.iter().cloned());
-                            blocks.sort_by(|left, right| left.created_at.cmp(&right.created_at));
+                            blocks.sort_by_key(|left| left.created_at);
                             blocks.dedup_by_key(|block| block.id);
                             snapshot.blocks = blocks;
                         }
@@ -4930,7 +5056,7 @@ impl PaneView {
                 }
             }
         });
-        self._tasks.push(snapshot_task);
+        self.tasks.push(snapshot_task);
 
         let event_task = cx.spawn_in(window, async move |this, cx| {
             while let Ok(event) = events.recv_async().await {
@@ -4945,7 +5071,7 @@ impl PaneView {
                 }
             }
         });
-        self._tasks.push(event_task);
+        self.tasks.push(event_task);
         self.session_bootstrap_phase = SessionBootstrapPhase::WaitingForPrompt;
         self.status_message = Some("PTY connected · starting shell…".to_owned());
         self.update_editor_snapshot(window, cx);
@@ -5117,6 +5243,26 @@ impl PaneView {
         matches!(
             self.effective_mode(),
             InteractionMode::AlternateScreenCapture
+        )
+    }
+
+    /// True when `render_capture` is the element painting PTY content this frame. Must stay
+    /// in sync with the render-tree conditions in `Render::render`: capture replaces the
+    /// timeline for alternate-screen, classic-fallback, and expanded-inline modes whenever no
+    /// review surface occludes the pane.
+    fn capture_surface_active(&self) -> bool {
+        let review_surface_open = self.git_review_open || self.workspace_search_review.is_some();
+        if review_surface_open {
+            return false;
+        }
+        let mode = self.effective_mode();
+        matches!(
+            mode,
+            InteractionMode::AlternateScreenCapture | InteractionMode::ClassicTerminalFallback
+        ) || inline_capture_visible_for(
+            mode,
+            self.inline_capture_expanded,
+            &self.snapshot.pane_kind,
         )
     }
 
@@ -5323,7 +5469,7 @@ impl PaneView {
             let bytes = block
                 .plain_output_cache
                 .as_ref()
-                .map_or_else(|| block.plain_output().len(), |value| value.len());
+                .map_or_else(|| block.plain_output().len(), std::string::String::len);
             if bytes <= remaining {
                 remaining = remaining.saturating_sub(bytes);
             } else {
@@ -5337,6 +5483,7 @@ impl PaneView {
         snapshot
     }
 
+    #[allow(clippy::needless_pass_by_value)]
     pub fn seed_restored_snapshot(
         &mut self,
         snapshot: ProjectionSnapshot,
@@ -5430,6 +5577,7 @@ impl PaneView {
             .is_some_and(|code| code != 0)
     }
 
+    #[allow(clippy::cast_possible_wrap)]
     #[must_use]
     pub fn recent_exit_failed(&self, max_age: Duration) -> Option<bool> {
         let block = self
@@ -5548,10 +5696,10 @@ impl PaneView {
     }
 
     pub fn clear_visual_history(&mut self, cx: &mut Context<Self>) {
-        if let Some(session) = &self.session {
-            if let Err(error) = session.clear_visual_history() {
-                self.status_message = Some(error.to_string());
-            }
+        if let Some(session) = &self.session
+            && let Err(error) = session.clear_visual_history()
+        {
+            self.status_message = Some(error.to_string());
         }
         self.hidden_blocks.clear();
         self.selected_blocks.clear();
@@ -5807,9 +5955,14 @@ impl PaneView {
     }
 
     fn effective_terminal_modes(&self) -> TerminalModes {
-        self.terminal_surface_frame
+        let mut modes = self
+            .terminal_surface_frame
             .as_ref()
-            .map_or_else(|| self.snapshot.modes.clone(), |frame| frame.modes.clone())
+            .map_or_else(|| self.snapshot.modes.clone(), |frame| frame.modes.clone());
+        // alacritty_terminal does not model DECTCEM; the projection parses the same byte
+        // stream and stays the cursor-visibility authority.
+        modes.cursor_visible = self.snapshot.modes.cursor_visible;
+        modes
     }
 
     fn prompt_mode_label(&self) -> String {
@@ -5903,6 +6056,7 @@ impl PaneView {
         self.foreground_input_focus.focus(window);
     }
 
+    #[allow(clippy::needless_pass_by_value)]
     fn submit(
         &mut self,
         command: String,
@@ -6452,6 +6606,7 @@ impl PaneView {
         self.intent_tip_task = Some(task);
     }
 
+    #[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
     fn schedule_online_cactus_fallback(
         &mut self,
         generation: u64,
@@ -6972,7 +7127,7 @@ impl PaneView {
                 });
             }
         });
-        self._tasks.push(task);
+        self.tasks.push(task);
     }
 
     fn prefetch_shell_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -7044,7 +7199,7 @@ impl PaneView {
                     cx.notify();
                 });
             });
-            self._tasks.push(task);
+            self.tasks.push(task);
             return;
         }
 
@@ -7070,7 +7225,7 @@ impl PaneView {
                 });
             }
         });
-        self._tasks.push(task);
+        self.tasks.push(task);
     }
 
     fn refresh_shell_catalog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -7222,7 +7377,7 @@ impl PaneView {
                 });
             }
         });
-        self._tasks.push(task);
+        self.tasks.push(task);
     }
 
     fn open_git_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -7332,7 +7487,7 @@ impl PaneView {
                 cx.notify();
             });
         });
-        self._tasks.push(task);
+        self.tasks.push(task);
         cx.notify();
     }
 
@@ -7814,15 +7969,13 @@ impl PaneView {
                 }
             });
         });
-        self._tasks.push(task);
+        self.tasks.push(task);
     }
 
     fn validate_current_contextual_suggestion(&mut self) -> Option<NextCommandCandidate> {
         let mut excluded = HashSet::<String>::new();
         for _ in 0..MAX_RANKED_CONTEXTUAL_CANDIDATES {
-            let Some(suggestion) = self.controller.suggestion.clone() else {
-                return None;
-            };
+            let suggestion = self.controller.suggestion.clone()?;
             if !matches!(
                 suggestion.source,
                 CompletionSource::ContextualHistory | CompletionSource::ContextualPrefix
@@ -8218,7 +8371,7 @@ impl PaneView {
             picker: PickerState::new(
                 OverlayKind::History,
                 draft.clone(),
-                input_cursor_byte(&self.composer.read(cx)),
+                input_cursor_byte(self.composer.read(cx)),
             ),
             request_generation: self.controller.overlay_generation.saturating_add(1),
             cwd_filter: false,
@@ -8241,7 +8394,7 @@ impl PaneView {
         self.open_block_menu = None;
         let input = self.composer.read(cx);
         let draft = input.value().to_string();
-        let cursor = input_cursor_byte(&input);
+        let cursor = input_cursor_byte(input);
         let cwd = self.effective_cwd();
         let token = token_at_cursor(
             &draft,
@@ -8322,7 +8475,7 @@ impl PaneView {
                         }
                     }
                 });
-                self._tasks.push(task);
+                self.tasks.push(task);
             }
             Err(error) => self.status_message = Some(error.to_string()),
         }
@@ -8343,7 +8496,7 @@ impl PaneView {
             return;
         }
         let draft = self.composer.read(cx).value().to_string();
-        let cursor = input_cursor_byte(&self.composer.read(cx));
+        let cursor = input_cursor_byte(self.composer.read(cx));
         let request_generation = self.controller.overlay_generation.saturating_add(1);
         let mut picker = PickerState::new(OverlayKind::Files, draft, cursor);
         if let Some(parent) = root.parent() {
@@ -8412,7 +8565,7 @@ impl PaneView {
                         }
                     }
                 });
-                self._tasks.push(task);
+                self.tasks.push(task);
             }
             Err(error) => self.status_message = Some(error.to_string()),
         }
@@ -8425,7 +8578,7 @@ impl PaneView {
         }
         let input = self.composer.read(cx);
         let draft = input.value().to_string();
-        let cursor = input_cursor_byte(&input);
+        let cursor = input_cursor_byte(input);
         if internal_command_query(&draft).is_none() {
             return;
         }
@@ -8474,7 +8627,7 @@ impl PaneView {
         let cwd = self.effective_cwd().to_path_buf();
         self.services.skills.refresh_for_workspace(Some(&cwd));
         let request_generation = self.controller.overlay_generation.saturating_add(1);
-        let cursor = input_cursor_byte(&self.composer.read(cx));
+        let cursor = input_cursor_byte(self.composer.read(cx));
         let mut picker = PickerState::new(OverlayKind::Skills, draft.clone(), cursor);
         picker.replace_items(
             self.services
@@ -8580,7 +8733,7 @@ impl PaneView {
                 cx.notify();
             });
         });
-        self._tasks.push(task);
+        self.tasks.push(task);
         cx.notify();
     }
 
@@ -8770,7 +8923,7 @@ impl PaneView {
                 }
             });
         });
-        self._tasks.push(task);
+        self.tasks.push(task);
     }
 
     fn remove_skill_gui_path(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -8783,6 +8936,7 @@ impl PaneView {
         }
     }
 
+    #[allow(clippy::needless_pass_by_value)]
     fn prepare_skill_with_arguments(
         &mut self,
         summary: SkillSummary,
@@ -8840,7 +8994,7 @@ impl PaneView {
                 cx.notify();
             });
         });
-        self._tasks.push(task);
+        self.tasks.push(task);
         cx.notify();
     }
 
@@ -8877,6 +9031,7 @@ impl PaneView {
         cx.notify();
     }
 
+    #[allow(clippy::needless_pass_by_value)]
     fn run_prepared_skill(
         &mut self,
         prepared: Arc<PreparedSkillAction>,
@@ -8944,7 +9099,7 @@ impl PaneView {
                 }
             }
         });
-        self._tasks.push(task);
+        self.tasks.push(task);
         cx.notify();
     }
 
@@ -9009,9 +9164,7 @@ impl PaneView {
             .push("Synthetic mini-app completion block".to_owned());
         self.mini_app_blocks.push(block.clone());
         self.snapshot.blocks.push(block);
-        self.snapshot
-            .blocks
-            .sort_by(|left, right| left.created_at.cmp(&right.created_at));
+        self.snapshot.blocks.sort_by_key(|left| left.created_at);
         self.pending_scroll_to_tail = true;
     }
 
@@ -9069,7 +9222,7 @@ impl PaneView {
         }
         let input = self.composer.read(cx);
         let shell_draft = input.value().to_string();
-        let cursor = input_cursor_byte(&input);
+        let cursor = input_cursor_byte(input);
         let search_draft = if self.config.omnibox.preserve_mode_drafts {
             self.workspace_search_draft.clone()
         } else {
@@ -9199,7 +9352,7 @@ impl PaneView {
                 }
             }
         });
-        self._tasks.push(task);
+        self.tasks.push(task);
         cx.notify();
     }
 
@@ -9314,6 +9467,7 @@ impl PaneView {
         cx.notify();
     }
 
+    #[allow(clippy::cast_precision_loss)]
     fn request_workspace_search_preview(
         &mut self,
         selected_index: usize,
@@ -9399,13 +9553,13 @@ impl PaneView {
                     Ok(Err(error)) => review.preview_error = Some(error),
                     Err(_) => {
                         review.preview_error =
-                            Some("Search preview worker stopped unexpectedly".to_owned())
+                            Some("Search preview worker stopped unexpectedly".to_owned());
                     }
                 }
                 cx.notify();
             });
         });
-        self._tasks.push(task);
+        self.tasks.push(task);
     }
 
     fn close_workspace_search_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -9471,6 +9625,7 @@ impl PaneView {
         }
     }
 
+    #[allow(clippy::cast_precision_loss)]
     fn toggle_workspace_search_review_full_file(&mut self, cx: &mut Context<Self>) {
         let Some(review) = self.workspace_search_review.as_mut() else {
             return;
@@ -9509,7 +9664,7 @@ impl PaneView {
         self.open_block_menu = None;
         let input = self.composer.read(cx);
         let draft = input.value().to_string();
-        let cursor = input_cursor_byte(&input);
+        let cursor = input_cursor_byte(input);
         let cwd = self.effective_cwd().to_path_buf();
         let request_generation = self.controller.overlay_generation.saturating_add(1);
         self.overlay = Some(OverlayModel {
@@ -9591,7 +9746,7 @@ impl PaneView {
                         }
                     }
                 });
-                self._tasks.push(task);
+                self.tasks.push(task);
             }
             Err(error) => self.status_message = Some(error.to_string()),
         }
@@ -9723,7 +9878,7 @@ impl PaneView {
                 }
             }
         });
-        self._tasks.push(task);
+        self.tasks.push(task);
     }
 
     fn apply_file_batch(&mut self, batch: FileScanBatch, replacement: ByteRange, token_raw: &str) {
@@ -9853,7 +10008,7 @@ impl PaneView {
         let (buffer, cursor_at_end) = {
             let composer = self.composer.read(cx);
             let buffer = composer.value().to_string();
-            let cursor_at_end = input_cursor_byte(&composer) == buffer.len();
+            let cursor_at_end = input_cursor_byte(composer) == buffer.len();
             (buffer, cursor_at_end)
         };
         let resolved = cursor_at_end.then(|| self.resolved_suggestion()).flatten();
@@ -10103,7 +10258,7 @@ impl PaneView {
             }
             let (current, cursor_byte) = {
                 let input = self.composer.read(cx);
-                (input.value().to_string(), input_cursor_byte(&input))
+                (input.value().to_string(), input_cursor_byte(input))
             };
             let hot_host_history =
                 match (&self.snapshot.pane_kind, self.history_session_template_id()) {
@@ -10119,8 +10274,7 @@ impl PaneView {
                         .into_iter()
                         .map(|entry| history_draft_command(&entry.command))
                         .collect::<Vec<_>>(),
-                    (PaneKind::Ssh { .. }, None) => Vec::new(),
-                    (PaneKind::LocalShell, _) => Vec::new(),
+                    (PaneKind::Ssh { .. }, None) | (PaneKind::LocalShell, _) => Vec::new(),
                 };
             let values = prompt_history_matches(
                 self.snapshot
@@ -10194,7 +10348,7 @@ impl PaneView {
     }
 
     /// Leave history browsing while keeping the preview text editable. Horizontal caret movement
-    /// and mouse placement call this before InputState performs the actual cursor change.
+    /// and mouse placement call this before `InputState` performs the actual cursor change.
     fn edit_prompt_history_preview(&mut self) -> bool {
         self.accept_prompt_history_preview()
     }
@@ -10596,7 +10750,7 @@ impl PaneView {
             let blocks = model.transcript_blocks();
             return build_timeline_transcript(blocks.iter());
         }
-        build_timeline_transcript(self.selectable_timeline_blocks().into_iter())
+        build_timeline_transcript(self.selectable_timeline_blocks())
     }
 
     fn begin_timeline_pointer_interaction(&mut self, block_id: BlockId, position: Point<Pixels>) {
@@ -10808,10 +10962,10 @@ impl PaneView {
             self.restore_running_block_selection_state(block_id);
             return;
         }
-        if !self.selected_blocks.contains(&block_id) {
-            self.select_single_block(block_id);
-        } else {
+        if self.selected_blocks.contains(&block_id) {
             self.focused_block = Some(block_id);
+        } else {
+            self.select_single_block(block_id);
         }
     }
 
@@ -11028,6 +11182,11 @@ impl PaneView {
             .visible_item_at_position(position)
     }
 
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss
+    )]
     fn timeline_text_offset_at_position(&self, position: Point<Pixels>) -> Option<usize> {
         if std::env::var_os("NEXUS_LEGACY_TIMELINE").is_some() {
             return self.legacy_timeline_text_offset_at_position(position);
@@ -11124,7 +11283,7 @@ impl PaneView {
                     let ranges = transcript_line.styled.as_ref().map_or_else(
                         || {
                             if physical_rows {
-                                vec![0..transcript_line.text.len()]
+                                std::iter::once(0..transcript_line.text.len()).collect::<Vec<_>>()
                             } else {
                                 terminal_hard_wrap_ranges(&transcript_line.text, wrap_columns)
                             }
@@ -11172,6 +11331,11 @@ impl PaneView {
         }
     }
 
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss
+    )]
     fn legacy_timeline_text_offset_at_position(&self, position: Point<Pixels>) -> Option<usize> {
         let (block_id, bounds) = self.timeline_block_at_position(position)?;
         let block = self
@@ -11189,7 +11353,7 @@ impl PaneView {
         let visible_start = block
             .output
             .len()
-            .saturating_sub(self.effective_materialized_line_limit(&block));
+            .saturating_sub(self.effective_materialized_line_limit(block));
         let filter_query = self
             .block_search_queries
             .get(&block_id)
@@ -11320,6 +11484,7 @@ impl PaneView {
         true
     }
 
+    #[allow(clippy::needless_pass_by_value)]
     fn rerun(&mut self, command: String, cx: &mut Context<Self>) {
         if let Some(session) = &self.session {
             let result = if self.history_incognito {
@@ -11368,18 +11533,121 @@ impl PaneView {
                 cx.notify();
             });
         });
-        self._tasks.push(task);
+        self.tasks.push(task);
         cx.notify();
     }
 
-    fn render_capture(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Alternate-screen / classic capture surface. The grid is painted per cell at exact
+    /// `column × cell_width` origins through the shared glyph-atlas scene pipeline — the same
+    /// contract as the timeline viewport scenes and Warp's grid renderer. Shaped text runs in
+    /// flow layout remain only as a fallback for snapshots the scene builder rejects, because
+    /// glyph advance drift there accumulates toward the right margin.
+    fn render_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let font_size = self.config.effective_terminal_font_size();
         let line_height = px(font_size * self.config.terminal.line_height);
+        let (inset_x, inset_y) = capture_surface_insets(self.config.appearance.zoom);
+        let scene = self.prepare_capture_scene(window, cx);
+
+        // Warp's TerminalSizeElement contract: publish the laid-out PTY-content surface each
+        // frame and let the view consume it outside layout/paint. The timeline ListState is
+        // not laid out in this mode, so this measurer is the sole geometry authority.
+        let measurer_bounds = Rc::clone(&self.capture_surface_bounds);
+        let measurer = canvas(
+            move |bounds, window, _cx| {
+                let previous = measurer_bounds.get();
+                measurer_bounds.set(Some(bounds));
+                if previous != Some(bounds) {
+                    // Re-run sync on the next frame with the settled surface bounds. The
+                    // notification targets exactly the view that owns this canvas.
+                    window.request_animation_frame();
+                }
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .left(inset_x)
+        .top(inset_y)
+        .right(inset_x)
+        .bottom(inset_y);
+
+        let has_scene = scene.is_some();
+        let paint_layer = scene.map(|scene| {
+            let state = self.capture_render_state(cx);
+            let telemetry = Arc::clone(&self.render_phase_telemetry);
+            canvas(
+                |_, _, _| (),
+                move |bounds, (), window, _cx| {
+                    let started = Instant::now();
+                    let line_height = px(state.font_size * state.line_height);
+                    let content_bounds = window.content_mask().bounds;
+                    let paint_stats = paint_terminal_scene_chunk_at_bounds(
+                        &scene.chunk,
+                        bounds,
+                        &[],
+                        0,
+                        scene.cursor,
+                        line_height,
+                        px(state.font_size),
+                        px(0.0),
+                        content_bounds,
+                        &state,
+                        window,
+                    );
+                    if paint_stats.rows > 0 {
+                        telemetry.record_direct_paint(
+                            started.elapsed(),
+                            paint_stats.rows,
+                            paint_stats.glyphs,
+                            paint_stats.glyph_groups,
+                            paint_stats.background_spans,
+                            paint_stats.selection_spans,
+                            paint_stats.decoration_spans,
+                        );
+                    }
+                },
+            )
+            .absolute()
+            .left(inset_x)
+            .top(inset_y)
+            .right(inset_x)
+            .bottom(inset_y)
+        });
+
+        let fallback_rows = if has_scene {
+            None
+        } else {
+            Some(self.render_capture_fallback_rows(line_height))
+        };
+
+        div()
+            .id("terminal-capture-surface")
+            .key_context("NexusTerminalCapture")
+            .relative()
+            .w_full()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .bg(Palette::background())
+            .font_family(self.config.terminal.resolved_font_family().to_owned())
+            .text_size(px(font_size))
+            .line_height(line_height)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.focus_terminal(window, cx);
+            }))
+            .child(measurer)
+            .when_some(paint_layer, gpui::ParentElement::child)
+            .when_some(fallback_rows, gpui::ParentElement::child)
+    }
+
+    /// Legacy flow-text capture rows. Only used when the scene pipeline rejects the frame
+    /// (unsupported controls, capacity, glyph shaping failure); kept pixel-compatible with
+    /// the previous renderer.
+    fn render_capture_fallback_rows(&self, line_height: Pixels) -> impl IntoElement {
         let lines = self
             .terminal_surface_frame
             .as_ref()
-            .map(|frame| Arc::clone(&frame.lines))
-            .unwrap_or_else(|| Arc::new(Vec::new()));
+            .map_or_else(|| Arc::new(Vec::new()), |frame| Arc::clone(&frame.lines));
         let rows = lines.iter().enumerate().map(|(line_index, line)| {
             div()
                 .id(SharedString::from(format!(
@@ -11415,31 +11683,154 @@ impl PaneView {
                         .when(run.style.underline, |this| {
                             this.border_b_1().border_color(foreground)
                         })
-                        .when_some(background, |this, background| this.bg(background))
+                        .when_some(background, gpui::Styled::bg)
                         .child(run.text.clone())
                 }))
         });
         div()
-            .id("terminal-capture-surface")
-            .key_context("NexusTerminalCapture")
+            .id("terminal-capture-fallback-rows")
             .w_full()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .overflow_hidden()
-            .bg(Palette::background())
-            .font_family(self.config.terminal.resolved_font_family().to_owned())
-            .text_size(px(font_size))
-            .line_height(line_height)
             .px_3()
             .py_2()
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.focus_terminal(window, cx);
-            }))
             .children(rows)
     }
 
-    fn render_forced_classic_capture(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Build the render-state slice the glyph atlas and scene painter need for the capture
+    /// surface. Search/selection/block metadata stays empty: the capture grid is a literal
+    /// view of the authoritative terminal screen.
+    fn capture_render_state(&self, cx: &mut Context<Self>) -> Arc<TimelineVirtualRenderState> {
+        let columns = self
+            .terminal_surface_frame
+            .as_ref()
+            .map_or(self.terminal_wrap_columns(), |frame| {
+                usize::from(frame.columns).max(1)
+            });
+        Arc::new(TimelineVirtualRenderState {
+            pane: cx.entity(),
+            font_family: self
+                .config
+                .terminal
+                .resolved_font_family()
+                .to_owned()
+                .into(),
+            symbol_font_family: self
+                .terminal_fallback_fonts
+                .symbols
+                .clone()
+                .map(SharedString::from),
+            emoji_font_family: self
+                .terminal_fallback_fonts
+                .emoji
+                .clone()
+                .map(SharedString::from),
+            nerd_font_family: self
+                .terminal_fallback_fonts
+                .nerd
+                .clone()
+                .map(SharedString::from),
+            font_size: self.config.effective_terminal_font_size(),
+            line_height: self.config.terminal.line_height,
+            ui_zoom: self.config.appearance.zoom,
+            terminal_cell_width: px(self.terminal_cell_width_px.max(1.0)),
+            glyph_typography_signature: self.terminal_glyph_typography_signature(),
+            wrap_columns: columns,
+            search_queries: HashMap::new(),
+            filter_case_sensitive: HashSet::new(),
+            filter_regex: HashSet::new(),
+            active_search_block: None,
+            show_syntax_selector: false,
+            syntax_modes: HashMap::new(),
+            styled_blocks: HashSet::new(),
+            focused_block: None,
+            selected_block_ids: HashSet::new(),
+            selection_range: None,
+            transcript: None,
+            active_block: None,
+            warp_running: false,
+            hovered_output_target: None,
+            pane_kind: self.snapshot.pane_kind.clone(),
+            block_search: self.block_search.clone(),
+            startup_line_count: 0,
+            render_phase_telemetry: Arc::clone(&self.render_phase_telemetry),
+        })
+    }
+
+    /// Prepare (or reuse) the per-cell paint chunk for the current capture frame. Rebuilt only
+    /// when the frame revision, typography, cell width, or grid columns change, so an idle
+    /// fullscreen TUI repaints cached quads instead of re-shaping text every frame.
+    fn prepare_capture_scene(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<CaptureScenePaint> {
+        let frame = self.terminal_surface_frame.as_ref()?;
+        if frame.lines.is_empty() {
+            self.capture_scene = None;
+            return None;
+        }
+        let typography_signature = self.terminal_glyph_typography_signature();
+        let cell_width_px = self.terminal_cell_width_px.max(1.0);
+        let columns = frame.columns;
+        // Pixel-exact equality below is intentional: both widths come from the same
+        // whole-physical-pixel snap, so any inequality must force a rebuild.
+        #[allow(clippy::float_cmp)]
+        if let Some(scene) = self.capture_scene.as_ref()
+            && scene.frame_revision == frame.revision
+            && scene.typography_signature == typography_signature
+            && scene.cell_width_px == cell_width_px
+            && scene.columns == columns
+        {
+            return Some(scene.clone());
+        }
+
+        let state = self.capture_render_state(cx);
+        let storage = TimelineOutputStorage(Arc::clone(&frame.lines));
+        let chunk = self
+            .timeline_viewport_pipeline
+            .borrow_mut()
+            .prepare_capture_chunk(
+                &storage,
+                frame.lines.len(),
+                usize::from(columns.max(1)),
+                &state,
+                window,
+            );
+        let Some(chunk) = chunk else {
+            self.capture_scene = None;
+            return None;
+        };
+
+        // DECTCEM lives in the projection snapshot (alacritty_terminal does not model it);
+        // everything else about the frame comes from the authoritative surface.
+        let cursor = if self.snapshot.modes.cursor_visible
+            && usize::from(frame.cursor.row) < frame.lines.len()
+            && frame.cursor.column < columns
+        {
+            Some(TerminalCursorOverlay {
+                row: frame.cursor.row,
+                column: frame.cursor.column,
+                color: Palette::terminal_foreground().into(),
+            })
+        } else {
+            None
+        };
+        let scene = CaptureScenePaint {
+            frame_revision: frame.revision,
+            typography_signature,
+            cell_width_px,
+            columns,
+            chunk,
+            cursor,
+        };
+        self.capture_scene = Some(scene.clone());
+        Some(scene)
+    }
+
+    fn render_forced_classic_capture(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         div()
             .flex()
             .flex_col()
@@ -11474,12 +11865,12 @@ impl PaneView {
                         }),
                     )),
             )
-            .child(self.render_capture(cx))
+            .child(self.render_capture(window, cx))
     }
 
     fn render_inline_capture(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let block = self
@@ -11582,7 +11973,7 @@ impl PaneView {
                             }),
                     ),
             )
-            .child(self.render_capture(cx))
+            .child(self.render_capture(window, cx))
     }
 
     fn sync_timeline_virtual_model(&mut self) -> bool {
@@ -11831,23 +12222,18 @@ impl PaneView {
         changed
     }
 
-    fn live_surface_output(
-        &self,
-        block: &BlockRecord,
-    ) -> Option<(Arc<Vec<StyledLine>>, u64, usize, usize, bool, u16)> {
+    fn live_surface_output(&self, block: &BlockRecord) -> Option<LiveSurfaceOutput> {
         if !block.is_running() {
             return None;
         }
         let frame = self.terminal_surface_frame.as_ref()?;
-        (frame.block_id == Some(block.id)).then(|| {
-            (
-                Arc::clone(&frame.lines),
-                frame.revision,
-                frame.output_start_line,
-                frame.output_total_lines,
-                frame.truncated_before,
-                frame.columns,
-            )
+        (frame.block_id == Some(block.id)).then(|| LiveSurfaceOutput {
+            lines: Arc::clone(&frame.lines),
+            revision: frame.revision,
+            start_line: frame.output_start_line,
+            total_lines: frame.output_total_lines,
+            truncated_before: frame.truncated_before,
+            columns: frame.columns,
         })
     }
 
@@ -11858,22 +12244,19 @@ impl PaneView {
         _max_live_lines: usize,
     ) -> TimelineOutputMerge {
         let live_surface = self.live_surface_output(block);
-        let source = live_surface.as_ref().map_or_else(
-            || Arc::clone(&block.output),
-            |(lines, _, _, _, _, _)| Arc::clone(lines),
-        );
+        let source = live_surface
+            .as_ref()
+            .map_or_else(|| Arc::clone(&block.output), |live| Arc::clone(&live.lines));
         let source_start = live_surface
             .as_ref()
-            .map_or(block.output_start_line, |(_, _, start, _, _, _)| *start);
+            .map_or(block.output_start_line, |live| live.start_line);
         let source_total = live_surface.as_ref().map_or_else(
             || virtual_output_total_lines(block),
-            |(_, _, _, total, _, _)| *total,
+            |live| live.total_lines,
         );
         let source_generation = live_surface
             .as_ref()
-            .map_or(self.snapshot.generation, |(_, revision, _, _, _, _)| {
-                *revision
-            });
+            .map_or(self.snapshot.generation, |live| live.revision);
         let query = self
             .block_search_queries
             .get(&block.id)
@@ -11908,7 +12291,7 @@ impl PaneView {
         let mut merge = output_replacement_damage(&cached.output, source.as_slice());
         let next_terminal_columns = live_surface
             .as_ref()
-            .map(|(_, _, _, _, _, columns)| *columns)
+            .map(|live| live.columns)
             .or(block.output_terminal_columns);
         if cached.terminal_columns != next_terminal_columns {
             merge.record_range(0, cached.output.len().max(source.len()).max(1));
@@ -11920,7 +12303,7 @@ impl PaneView {
         cached.output_total_lines = source_total;
         cached.live_gap_before = if live_surface
             .as_ref()
-            .is_some_and(|(_, _, _, _, truncated, _)| *truncated)
+            .is_some_and(|live| live.truncated_before)
         {
             1
         } else if block.is_running() && live_surface.is_none() {
@@ -11944,16 +12327,14 @@ impl PaneView {
             output_generation,
             live_gap_before,
             terminal_columns,
-        ) = if let Some((lines, revision, start, total, truncated_before, columns)) =
-            self.live_surface_output(block)
-        {
+        ) = if let Some(live) = self.live_surface_output(block) {
             (
-                lines,
-                start,
-                total,
-                revision,
-                usize::from(truncated_before),
-                Some(columns),
+                live.lines,
+                live.start_line,
+                live.total_lines,
+                live.revision,
+                usize::from(live.truncated_before),
+                Some(live.columns),
             )
         } else {
             (
@@ -12062,6 +12443,7 @@ impl PaneView {
         hasher.finish()
     }
 
+    #[allow(clippy::unused_self)]
     fn block_presentation_signature(&self, block: &BlockRecord, collapsed: bool) -> u64 {
         let mut hasher = DefaultHasher::new();
         block.id.hash(&mut hasher);
@@ -12087,6 +12469,11 @@ impl PaneView {
             .block_id_for_item(index)
     }
 
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss
+    )]
     fn timeline_output_target_at_virtual_position(
         &self,
         position: Point<Pixels>,
@@ -12800,7 +13187,7 @@ impl PaneView {
                         )
                     }),
             )
-            .when_some(footer, |this, footer| this.child(footer))
+            .when_some(footer, gpui::ParentElement::child)
             .when(self.open_block_menu.is_some(), |this| {
                 // Deferred paint keeps pane-local menus above the absolute right panel.
                 this.child(
@@ -13109,7 +13496,7 @@ impl PaneView {
                             .flex_shrink_0(),
                     ),
             )
-            .when_some(footer, |this, footer| this.child(footer))
+            .when_some(footer, gpui::ParentElement::child)
             .when(self.open_block_menu.is_some(), |this| {
                 // Deferred paint keeps pane-local menus above the absolute right panel.
                 this.child(
@@ -13172,6 +13559,7 @@ impl PaneView {
             .clamp(20, 4_096)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_block(
         &self,
         index: usize,
@@ -13861,6 +14249,8 @@ impl PaneView {
             })
     }
 
+    #[allow(clippy::cast_precision_loss)]
+    #[allow(clippy::needless_pass_by_value)]
     fn render_block_menu_overlay(
         &self,
         menu: BlockMenuState,
@@ -14283,7 +14673,7 @@ impl PaneView {
         }
         let has_terminal_suggestion = {
             let input = self.composer.read(cx);
-            input_cursor_byte(&input) == input.value().len() && self.resolved_suggestion().is_some()
+            input_cursor_byte(input) == input.value().len() && self.resolved_suggestion().is_some()
         };
         if has_terminal_suggestion {
             cx.stop_propagation();
@@ -14496,7 +14886,7 @@ impl PaneView {
         self.overlay.as_ref().is_some_and(|overlay| {
             let input = self.composer.read(cx);
             let value = input.value();
-            let cursor = input_cursor_byte(&input);
+            let cursor = input_cursor_byte(input);
             match overlay.picker.kind {
                 OverlayKind::WorkspaceSearch => value.is_empty() || cursor == 0,
                 OverlayKind::Commands => value == "/" || cursor <= 1,
@@ -14606,7 +14996,7 @@ impl PaneView {
             }
             let has_terminal_suggestion = {
                 let input = self.composer.read(cx);
-                input_cursor_byte(&input) == input.value().len()
+                input_cursor_byte(input) == input.value().len()
                     && self.resolved_suggestion().is_some()
             };
             if has_terminal_suggestion {
@@ -14645,6 +15035,7 @@ impl PaneView {
         }
     }
 
+    #[allow(clippy::needless_pass_by_value)]
     fn render_composer(
         &self,
         cwd: String,
@@ -15749,7 +16140,7 @@ impl PaneView {
                     let mut value = request.arguments.join(" ");
                     if value.len() > 240 {
                         value.truncate(237);
-                        value.push_str("…");
+                        value.push('…');
                     }
                     value
                 });
@@ -16109,6 +16500,7 @@ impl PaneView {
             )
     }
 
+    #[allow(clippy::cast_precision_loss)]
     fn render_overlay(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(overlay) = self.overlay.as_ref() else {
             return div().id("empty-overlay");
@@ -17537,14 +17929,14 @@ impl Render for PaneView {
                 !review_surface_open
                     && matches!(mode, InteractionMode::ClassicTerminalFallback)
                     && self.force_classic,
-                |this| this.child(self.render_forced_classic_capture(cx)),
+                |this| this.child(self.render_forced_classic_capture(window, cx)),
             )
             .when(
                 !review_surface_open
                     && ((matches!(mode, InteractionMode::ClassicTerminalFallback)
                         && !self.force_classic)
                         || matches!(mode, InteractionMode::AlternateScreenCapture)),
-                |this| this.child(self.render_capture(cx)),
+                |this| this.child(self.render_capture(window, cx)),
             )
             .when(!review_surface_open && inline_capture_visible, |this| {
                 this.child(self.render_inline_capture(window, cx))
@@ -17638,7 +18030,7 @@ fn render_timeline_virtual_item(
                 .mx_3()
                 .bg(Palette::surface_muted())
                 .px_3()
-                .when(is_last, |this| this.pb_3())
+                .when(is_last, gpui::Styled::pb_3)
                 .child(render_output_line(
                     ("startup-virtual-line", *index),
                     line,
@@ -17735,7 +18127,7 @@ fn render_timeline_virtual_block_header(
                     state,
                     false,
                     false,
-                    SharedString::from(format!("virtual-command-{}-{line_index}", id)),
+                    SharedString::from(format!("virtual-command-{id}-{line_index}")),
                     window,
                 )
             })
@@ -17748,8 +18140,7 @@ fn render_timeline_virtual_block_header(
             .map(|(line_index, line)| {
                 div()
                     .id(SharedString::from(format!(
-                        "virtual-command-{}-{line_index}",
-                        id
+                        "virtual-command-{id}-{line_index}"
                     )))
                     .w_full()
                     .min_w_0()
@@ -18401,7 +18792,7 @@ fn render_timeline_virtual_display_line(
                         .when(run.style.underline, |this| {
                             this.border_b_1().border_color(foreground)
                         })
-                        .when_some(background, |this, background| this.bg(background))
+                        .when_some(background, gpui::Styled::bg)
                         .child(run.text)
                 }))
         })
@@ -18442,7 +18833,7 @@ fn render_timeline_virtual_output_line(
         .map(|query| BlockFilterMatcher::new(query, filter_case_sensitive, filter_regex));
     let semantic_enrichment =
         !record.flags.output_truncated_before && block.output_total_lines <= 64;
-    let output_id = SharedString::from(format!("virtual-output-{}-{absolute_line}", block_id));
+    let output_id = SharedString::from(format!("virtual-output-{block_id}-{absolute_line}"));
     let text = line.plain_text();
     let transcript_line = state
         .transcript
@@ -18490,7 +18881,7 @@ fn styled_line_fits_terminal_row(line: &StyledLine, max_columns: usize) -> bool 
 fn terminal_row_geometry(text: &str, max_columns: usize) -> TerminalRowGeometry {
     if text.is_empty() {
         return TerminalRowGeometry {
-            wrap_ranges: vec![0..0].into(),
+            wrap_ranges: std::iter::once(0..0).collect::<Vec<_>>().into(),
             fits_terminal_row: true,
         };
     }
@@ -18935,6 +19326,7 @@ fn terminal_fast_background(color: TerminalColorToken) -> Hsla {
     terminal_fast_color(color).into()
 }
 
+#[allow(clippy::needless_pass_by_value)]
 fn render_timeline_virtual_terminal_scene_chunk(
     group: Arc<TerminalScenePaintGroup>,
     state: &TimelineVirtualRenderState,
@@ -19047,11 +19439,18 @@ impl TerminalViewportPaintStats {
     }
 }
 
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss
+)]
+#[allow(clippy::too_many_arguments)]
 fn paint_terminal_scene_chunk_at_bounds(
     chunk: &TerminalScenePaintChunk,
     item_bounds: gpui::Bounds<Pixels>,
     selection_spans: &[TerminalSelectionSpan],
     selection_row_base: u16,
+    cursor: Option<TerminalCursorOverlay>,
     line_height: Pixels,
     font_size: Pixels,
     horizontal_inset: Pixels,
@@ -19151,6 +19550,19 @@ fn paint_terminal_scene_chunk_at_bounds(
         painted_selection_spans = painted_selection_spans.saturating_add(1);
     }
 
+    // Hardware cursor sits under the glyphs (block-cursor look): cell backgrounds and
+    // selection must not cover it, but the cell's own glyph must stay readable on top.
+    if let Some(cursor) = cursor
+        && usize::from(cursor.row) < chunk.source.row_spans.len()
+    {
+        let row_top = scene_bounds.origin.y + line_height * f32::from(cursor.row);
+        let left = scene_bounds.origin.x + chunk.cell_width * f32::from(cursor.column);
+        window.paint_quad(fill(
+            bounds(point(left, row_top), size(chunk.cell_width, line_height)),
+            cursor.color,
+        ));
+    }
+
     let mut painted_glyphs = 0usize;
     let mut glyph_batches = TerminalPaintBatchCounter::default();
     for row_index in first_row..last_row {
@@ -19239,7 +19651,7 @@ fn render_terminal_viewport_scene_overlay(
                 return;
             }
             let started = Instant::now();
-            let mut stats = TerminalViewportPaintStats::default();
+            let mut paint_stats = TerminalViewportPaintStats::default();
             let line_height = px(state.font_size * state.line_height);
             let font_size = px(state.font_size);
             let horizontal_inset = px(timeline_output_horizontal_padding_px(state.ui_zoom));
@@ -19258,11 +19670,12 @@ fn render_terminal_viewport_scene_overlay(
                             line_height * f32::from(segment_rows),
                         ),
                     );
-                    stats.merge(paint_terminal_scene_chunk_at_bounds(
+                    paint_stats.merge(paint_terminal_scene_chunk_at_bounds(
                         segment,
                         segment_bounds,
                         &scene.selection_spans,
                         visual_row_base,
+                        None,
                         line_height,
                         font_size,
                         horizontal_inset,
@@ -19273,15 +19686,15 @@ fn render_terminal_viewport_scene_overlay(
                     visual_row_base = visual_row_base.saturating_add(segment_rows);
                 }
             }
-            if stats.rows > 0 {
+            if paint_stats.rows > 0 {
                 telemetry.record_direct_paint(
                     started.elapsed(),
-                    stats.rows,
-                    stats.glyphs,
-                    stats.glyph_groups,
-                    stats.background_spans,
-                    stats.selection_spans,
-                    stats.decoration_spans,
+                    paint_stats.rows,
+                    paint_stats.glyphs,
+                    paint_stats.glyph_groups,
+                    paint_stats.background_spans,
+                    paint_stats.selection_spans,
+                    paint_stats.decoration_spans,
                 );
                 let mut viewport = pipeline.borrow_mut();
                 viewport.glyph_atlas.activity.terminal_chunk_layers = viewport
@@ -19435,6 +19848,7 @@ fn render_timeline_virtual_block_footer(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_timeline_virtual_transcript_line(
     block: &BlockRecord,
     line: &TranscriptLine,
@@ -19494,6 +19908,7 @@ fn render_timeline_virtual_transcript_line(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_timeline_virtual_transcript_row(
     block: &BlockRecord,
     line: &TranscriptLine,
@@ -19591,13 +20006,16 @@ fn render_timeline_virtual_transcript_row(
             } else if let Some(syntax_color) = syntax_color {
                 syntax_color
             } else {
-                style.foreground.map(domain_color).unwrap_or_else(|| {
-                    if line.kind == TranscriptLineKind::Command {
-                        Palette::success()
-                    } else {
-                        Palette::terminal_foreground()
-                    }
-                })
+                style.foreground.map_or_else(
+                    || {
+                        if line.kind == TranscriptLineKind::Command {
+                            Palette::success()
+                        } else {
+                            Palette::terminal_foreground()
+                        }
+                    },
+                    domain_color,
+                )
             };
             let background = if style.inverse {
                 style
@@ -19637,7 +20055,7 @@ fn render_timeline_virtual_transcript_row(
                         .when(style.underline, |this| {
                             this.border_b_1().border_color(color)
                         })
-                        .when_some(background, |this, background| this.bg(background))
+                        .when_some(background, gpui::Styled::bg)
                         .when(hovered, |this| {
                             this.cursor_pointer()
                                 .border_b_1()
@@ -19716,7 +20134,7 @@ fn render_timeline_virtual_transcript_row(
                         .when(style.underline, |this| {
                             this.border_b_1().border_color(color)
                         })
-                        .when_some(background, |this, background| this.bg(background))
+                        .when_some(background, gpui::Styled::bg)
                         .child(text)
                         .on_mouse_move(window.listener_for(&pane_for_clear, |this, _, _, cx| {
                             if this.hovered_output_target.take().is_some() {
@@ -19805,6 +20223,7 @@ fn virtual_block_status_text(block: &BlockRecord) -> String {
     }
 }
 
+#[allow(clippy::needless_pass_by_value)]
 fn render_workspace_search_preview(
     preview: Arc<WorkspaceSearchPreview>,
     content_scroll: &ScrollHandle,
@@ -20138,6 +20557,7 @@ fn workspace_search_highlight_segments(
         .collect()
 }
 
+#[allow(clippy::needless_pass_by_value)]
 fn render_overlay_match_text(
     text: String,
     mut match_ranges: Vec<ByteRange>,
@@ -21048,14 +21468,20 @@ fn render_shell_command_preview(command: String, font_family: SharedString) -> i
             ));
         }
         let color = match span.kind {
-            SyntaxKind::Command | SyntaxKind::AliasOrFunction => Palette::success(),
-            SyntaxKind::Option | SyntaxKind::GitRef => Palette::accent(),
-            SyntaxKind::String | SyntaxKind::Escape => Palette::warning(),
-            SyntaxKind::Variable | SyntaxKind::CommandSubstitution => Palette::accent(),
-            SyntaxKind::Pipe | SyntaxKind::Operator | SyntaxKind::Redirection => Palette::warning(),
+            SyntaxKind::Command | SyntaxKind::AliasOrFunction | SyntaxKind::ExistingPath => {
+                Palette::success()
+            }
+            SyntaxKind::Option
+            | SyntaxKind::GitRef
+            | SyntaxKind::Variable
+            | SyntaxKind::CommandSubstitution => Palette::accent(),
+            SyntaxKind::String
+            | SyntaxKind::Escape
+            | SyntaxKind::Pipe
+            | SyntaxKind::Operator
+            | SyntaxKind::Redirection => Palette::warning(),
             SyntaxKind::Comment => Palette::faint(),
             SyntaxKind::ParseError => Palette::danger(),
-            SyntaxKind::ExistingPath => Palette::success(),
             SyntaxKind::Argument | SyntaxKind::Glob => Palette::foreground(),
         };
         segments.push((command[span.range.start..span.range.end].to_owned(), color));
@@ -21436,11 +21862,14 @@ fn workspace_search_row_presentation(
         (Some(start), Some(end)) if end > start && start >= leading_bytes => {
             let start = start.saturating_sub(leading_bytes);
             let end = end.saturating_sub(leading_bytes);
-            (end <= trimmed_preview.len()
+            if end <= trimmed_preview.len()
                 && trimmed_preview.is_char_boundary(start)
-                && trimmed_preview.is_char_boundary(end))
-            .then(|| vec![ByteRange::new(start, end)])
-            .unwrap_or_default()
+                && trimmed_preview.is_char_boundary(end)
+            {
+                vec![ByteRange::new(start, end)]
+            } else {
+                Vec::new()
+            }
         }
         _ => Vec::new(),
     };
@@ -21895,6 +22324,7 @@ fn validate_gui_path_argument(
     }
 }
 
+#[allow(clippy::cast_possible_truncation)]
 fn build_workspace_search_preview(
     root: &Path,
     relative_path: &Path,
@@ -22236,10 +22666,10 @@ fn utf16_range_to_byte_range(value: &str, start: usize, end: usize) -> Option<By
 }
 
 fn semantic_debug_preview(value: &str, sensitive: bool) -> String {
+    const MAX_CHARS: usize = 160;
     if sensitive {
         return format!("<redacted:{} bytes>", value.len());
     }
-    const MAX_CHARS: usize = 160;
     let mut preview = value.chars().take(MAX_CHARS).collect::<String>();
     if value.chars().count() > MAX_CHARS {
         preview.push('…');
@@ -22302,6 +22732,7 @@ fn file_name_query(value: &str) -> String {
         .unwrap_or_default()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn single_line_text_width(
     text: &str,
     font_family: SharedString,
@@ -22328,6 +22759,7 @@ fn single_line_text_width(
 }
 
 impl PaneView {
+    #[allow(clippy::too_many_arguments)]
     fn render_interactive_output_line(
         &self,
         id: impl Into<gpui::ElementId>,
@@ -22368,6 +22800,7 @@ impl PaneView {
         )
     }
 
+    #[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
     fn render_interactive_transcript_line(
         &self,
         id: impl Into<gpui::ElementId>,
@@ -22424,6 +22857,7 @@ impl PaneView {
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_interactive_transcript_row(
         &self,
         id: impl Into<gpui::ElementId>,
@@ -22519,13 +22953,16 @@ impl PaneView {
                 } else if let Some(syntax_color) = syntax_color {
                     syntax_color
                 } else {
-                    style.foreground.map(domain_color).unwrap_or_else(|| {
-                        if line.kind == TranscriptLineKind::Command {
-                            Palette::success()
-                        } else {
-                            Palette::muted()
-                        }
-                    })
+                    style.foreground.map_or_else(
+                        || {
+                            if line.kind == TranscriptLineKind::Command {
+                                Palette::success()
+                            } else {
+                                Palette::muted()
+                            }
+                        },
+                        domain_color,
+                    )
                 };
                 let background = if style.inverse {
                     style
@@ -22559,7 +22996,7 @@ impl PaneView {
                             .text_color(if hovered { Palette::accent() } else { color })
                             .when(segment_bold, |this| this.font_weight(FontWeight::BOLD))
                             .when(style.faint, |this| this.opacity(0.68))
-                            .when_some(background, |this, background| this.bg(background))
+                            .when_some(background, gpui::Styled::bg)
                             .when(hovered, |this| {
                                 this.cursor_pointer()
                                     .border_b_1()
@@ -22629,7 +23066,7 @@ impl PaneView {
                             .text_color(color)
                             .when(segment_bold, |this| this.font_weight(FontWeight::BOLD))
                             .when(style.faint, |this| this.opacity(0.68))
-                            .when_some(background, |this, background| this.bg(background))
+                            .when_some(background, gpui::Styled::bg)
                             .child(text)
                             .on_mouse_move(cx.listener(|this, _, _, cx| {
                                 if this.hovered_output_target.take().is_some() {
@@ -22674,6 +23111,7 @@ impl PaneView {
         }
     }
 
+    #[allow(clippy::needless_pass_by_value)]
     fn activate_output_target(
         &mut self,
         target: OutputTargetCandidate,
@@ -22686,7 +23124,7 @@ impl PaneView {
                 if let Some(host_id) = context.remote_host {
                     resolve_remote_output_path(&path, context.cwd.as_deref())
                         .and_then(|path| {
-                            nexus_ssh::RemotePath::new(path).map_err(|error| error.to_string())
+                            nexus_ssh::RemotePath::new(path).map_err(|error| error.clone())
                         })
                         .and_then(|path| {
                             self.services
@@ -22856,7 +23294,7 @@ fn styled_line_visual_ranges(
 ) -> Vec<std::ops::Range<usize>> {
     if physical_row {
         let text_len = line.runs.iter().map(|run| run.text.len()).sum();
-        vec![0..text_len]
+        std::iter::once(0..text_len).collect::<Vec<_>>()
     } else {
         styled_line_hard_wrap_ranges(line, max_columns)
     }
@@ -23288,7 +23726,6 @@ fn composer_input_color(text: &str) -> gpui::Rgba {
     match analysis.spans.first().map(|span| span.kind) {
         Some(SyntaxKind::Comment) => Palette::faint(),
         Some(SyntaxKind::ParseError) => Palette::danger(),
-        Some(SyntaxKind::Command | SyntaxKind::AliasOrFunction) => Palette::foreground(),
         _ => Palette::foreground(),
     }
 }
@@ -23792,13 +24229,12 @@ impl BlockFilterMatcher {
 
     fn matches(&self, text: &str) -> bool {
         match self {
-            Self::MatchAll => true,
+            // Invalid regular expressions are intentionally non-destructive: like MatchAll
+            // they keep the original blocks visible while the popover reports the mode.
+            Self::MatchAll | Self::InvalidRegex => true,
             Self::LiteralSensitive(query) => text.contains(query),
             Self::LiteralInsensitive(query) => text.to_lowercase().contains(query),
             Self::Regex(regex) => regex.is_match(text),
-            // Invalid regular expressions are intentionally non-destructive: keep the
-            // original block visible while the compact popover reports the invalid mode.
-            Self::InvalidRegex => true,
         }
     }
 
@@ -23985,7 +24421,7 @@ fn transcript_line_selection_range(
 
     let local_start = floor_char_boundary(&line.text, local_start);
     let local_end = floor_char_boundary(&line.text, local_end);
-    (local_start < local_end).then(|| local_start..local_end)
+    (local_start < local_end).then_some(local_start..local_end)
 }
 
 const COMPOSER_CHROME_HEIGHT: f32 = 56.0;
@@ -24229,7 +24665,7 @@ fn is_escape_key(key: &str) -> bool {
 fn is_backspace_key(key: &str) -> bool {
     let normalized = key
         .bytes()
-        .filter(|byte| byte.is_ascii_alphanumeric())
+        .filter(u8::is_ascii_alphanumeric)
         .map(|byte| byte.to_ascii_lowercase())
         .collect::<Vec<_>>();
     matches!(
@@ -24289,6 +24725,7 @@ struct ComposerMetrics {
     total_height: f32,
 }
 
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn composer_auto_grow_max_rows(font_size: f32, line_height: f32, viewport_height: f32) -> usize {
     let row_height = (font_size * line_height).max(1.0);
     let usable_editor_height = (composer_height_limit(viewport_height)
@@ -24298,6 +24735,7 @@ fn composer_auto_grow_max_rows(font_size: f32, line_height: f32, viewport_height
     (usable_editor_height / row_height).floor().max(1.0) as usize
 }
 
+#[allow(clippy::cast_precision_loss)]
 fn composer_input_content_height(
     font_size: f32,
     line_height: f32,
@@ -24313,6 +24751,7 @@ fn composer_input_content_height(
     (row_height * rows.max(1) as f32).min(available_height)
 }
 
+#[allow(clippy::cast_precision_loss)]
 fn composer_metrics(font_size: f32, line_height: f32, rows: usize) -> ComposerMetrics {
     let row_height = font_size * line_height;
     let editor_height = (row_height * rows.max(1) as f32 + COMPOSER_EDITOR_VERTICAL_PADDING)
@@ -24374,7 +24813,7 @@ fn render_output_line(
                     } else if linked {
                         Palette::accent()
                     } else {
-                        run.style.foreground.map(domain_color).unwrap_or(fallback)
+                        run.style.foreground.map_or(fallback, domain_color)
                     };
                     let background = if run.style.inverse {
                         run.style
@@ -24392,7 +24831,7 @@ fn render_output_line(
                         .when(run.style.underline, |this| {
                             this.border_b_1().border_color(foreground)
                         })
-                        .when_some(background, |this, background| this.bg(background))
+                        .when_some(background, gpui::Styled::bg)
                         .child(run.text)
                 }))
         });
@@ -24434,6 +24873,7 @@ fn byte_range_to_input_positions(
     )
 }
 
+#[allow(clippy::cast_possible_truncation)]
 fn byte_offset_to_input_position(text: &str, offset: usize) -> Position {
     let prefix = &text[..offset];
     let line = prefix.bytes().filter(|byte| *byte == b'\n').count() as u32;
@@ -24483,6 +24923,7 @@ fn git_context_summary(git: &GitContext, include_ahead_behind: bool) -> String {
     }
 }
 
+#[allow(clippy::cast_precision_loss)]
 fn format_duration(milliseconds: u64) -> String {
     if milliseconds < 1_000 {
         format!("{milliseconds} ms")
@@ -24618,6 +25059,15 @@ fn on_off(value: bool) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    // These suites deliberately pin layout constants with constant expressions,
+    // compare pixel math exactly against snapped literals, and spell expected
+    // wrap tables as explicit single-range literals.
+    #![allow(
+        clippy::assertions_on_constants,
+        clippy::float_cmp,
+        clippy::single_range_in_vec_init
+    )]
+
     use super::{
         BLOCK_FILTER_CONTROL_HEIGHT, BLOCK_FILTER_POPOVER_WIDTH, BLOCK_FILTER_TEXT_SIZE,
         BlockFilterMatcher, BlockSyntaxMode, COMPOSER_CHROME_HEIGHT, COMPOSER_MIN_EDITOR_HEIGHT,
@@ -24631,26 +25081,28 @@ mod tests {
         TimelineVirtualModel, TranscriptBlock, TranscriptLine, TranscriptLineKind,
         WARP_RUNNING_BLOCK_MIN_HEIGHT, WARP_RUNNING_FOOTER_RESERVE, bootstrap_phase_for_snapshot,
         brief_status, build_workspace_search_preview, byte_offset_for_styled_line_column,
-        byte_offset_for_terminal_column, byte_range_to_input_positions, command_display_name,
-        composer_auto_grow_max_rows, composer_height_limit, composer_input_content_height,
-        composer_metrics, composer_validation_color, composer_vertical_route,
-        composer_visible_metrics, directory_change_command, ellipsize_middle_text,
-        exact_timeline_tail_offset, floor_char_boundary, foreground_keystroke_bytes,
-        foreground_paste_bytes, git_context_summary, git_review_render_rows,
-        history_display_command, history_draft_command, inline_capture_visible_for,
-        inline_suggestion_is_safe, internal_command_query, is_backspace_key, is_down_key,
-        is_enter_key, is_escape_key, is_internal_command_draft, is_left_key,
-        is_overlay_enter_artifact, is_right_key, is_tab_key, is_up_key, known_internal_command,
-        move_picker_selection_by_wheel, normalize_foreground_paste,
+        byte_offset_for_terminal_column, byte_range_to_input_positions, capture_surface_insets,
+        command_display_name, composer_auto_grow_max_rows, composer_height_limit,
+        composer_input_content_height, composer_metrics, composer_validation_color,
+        composer_vertical_route, composer_visible_metrics, desktop_completion_notification,
+        direct_output_uses_physical_rows, direct_output_wrap_columns, directory_change_command,
+        ellipsize_middle_text, exact_timeline_tail_offset, floor_char_boundary,
+        foreground_keystroke_bytes, foreground_paste_bytes, git_context_summary,
+        git_review_render_rows, history_display_command, history_draft_command,
+        inline_capture_visible_for, inline_suggestion_is_safe, internal_command_query,
+        is_backspace_key, is_down_key, is_enter_key, is_escape_key, is_internal_command_draft,
+        is_left_key, is_overlay_enter_artifact, is_right_key, is_tab_key, is_up_key,
+        known_internal_command, move_picker_selection_by_wheel, normalize_foreground_paste,
         output_line_offset_to_item_index, output_replacement_damage, picker_is_composer_inverted,
         prompt_history_matches, pty_resize_is_material, remove_inserted_newline_before_cursor,
         running_command_status, selected_timeline_block_ids_for, shell_diagnostics_enabled,
         skill_gui_arguments, snapped_terminal_cell_width_px, snapshot_has_meaningful_activity,
         snapshot_repaint_required, snapshot_semantic_refreshes, stabilized_bootstrap_phase,
         stabilized_terminal_columns, styled_line_display_width, styled_line_fits_terminal_row,
-        styled_line_hard_wrap_ranges, styled_line_slice, syntax_highlight_ranges,
-        terminal_ascii_repertoire, terminal_ascii_row_source, terminal_hard_wrap_ranges,
-        terminal_row_geometry, terminal_scene_source, timeline_fallback_item_range,
+        styled_line_hard_wrap_ranges, styled_line_slice, styled_line_visual_ranges,
+        syntax_highlight_ranges, terminal_ascii_repertoire, terminal_ascii_row_source,
+        terminal_hard_wrap_ranges, terminal_row_geometry, terminal_scene_source,
+        timeline_fallback_item_range, timeline_output_horizontal_padding_px,
         timeline_overdraw_pixels, timeline_selection_range_for, timeline_text_drag_exceeded,
         transcript_line_selection_range, virtual_output_total_lines,
         workspace_search_overlay_items, workspace_search_path_key, workspace_search_preview_status,
@@ -24695,7 +25147,7 @@ mod tests {
             }],
             wrapped: false,
         };
-        let wide_output = TimelineOutputStorage::Shared(Arc::new(vec![wide_line]));
+        let wide_output = TimelineOutputStorage(Arc::new(vec![wide_line]));
         let wide_source =
             terminal_scene_source(&wide_output, 0, 1, 16, true).expect("wide scene source");
         let wide_columns = wide_source
@@ -24718,7 +25170,7 @@ mod tests {
             }],
             wrapped: false,
         };
-        let narrow_output = TimelineOutputStorage::Shared(Arc::new(vec![narrow_line]));
+        let narrow_output = TimelineOutputStorage(Arc::new(vec![narrow_line]));
         let narrow_source =
             terminal_scene_source(&narrow_output, 0, 1, 16, true).expect("narrow scene source");
         let narrow_columns = narrow_source
@@ -25106,6 +25558,42 @@ mod tests {
         assert_eq!(physical.cells.len(), 6);
         let row = output.get(0).expect("row");
         assert_eq!(styled_line_visual_ranges(row, 6, true), vec![0..7]);
+    }
+
+    #[test]
+    fn capture_surface_scene_keeps_every_grid_row_physical_at_model_width() {
+        // The capture surface feeds `terminal_scene_source(output, 0, line_count,
+        // frame.columns, true)`: the authoritative grid is painted exactly as the PTY
+        // laid it out — no reflow to an independently rounded UI width.
+        let lines = vec![
+            test_styled_line("neko box top"),
+            test_styled_line("| cells |"),
+            test_styled_line("neko box bottom"),
+        ];
+        let output = TimelineOutputStorage(Arc::new(lines));
+        let source = terminal_scene_source(&output, 0, 3, 11, true)
+            .expect("a full TUI frame must stay on the per-cell scene path");
+        assert_eq!(source.visual_row_count, 3);
+        assert_eq!(source.row_spans.len(), 3);
+        // Every painted cell must carry an integer grid-column origin so paint can place it
+        // at exactly `column × cell_width` instead of drifting with shaped advances.
+        let middle_span = source.row_spans[1];
+        let middle_columns: Vec<u16> = source.cells
+            [middle_span.start as usize..middle_span.end as usize]
+            .iter()
+            .map(|cell| cell.column)
+            .collect();
+        assert_eq!(middle_columns, vec![0, 1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn capture_surface_insets_scale_with_ui_zoom() {
+        let (x, y) = capture_surface_insets(1.0);
+        assert_eq!(x, px(12.0));
+        assert_eq!(y, px(8.0));
+        let (zoomed_x, zoomed_y) = capture_surface_insets(2.0);
+        assert_eq!(zoomed_x, px(24.0));
+        assert_eq!(zoomed_y, px(16.0));
     }
 
     #[test]
@@ -27042,8 +27530,10 @@ mod tests {
 
     #[test]
     fn virtual_index_invalidation_preserves_stable_terminal_content_caches() {
-        let mut viewport = super::TimelineViewportPipeline::default();
-        viewport.known_item_count = 100;
+        let mut viewport = super::TimelineViewportPipeline {
+            known_item_count: 100,
+            ..super::TimelineViewportPipeline::default()
+        };
         let source_key = test_source_key(BlockId::new(), 24);
         viewport.source_chunk_cache.insert(
             source_key,

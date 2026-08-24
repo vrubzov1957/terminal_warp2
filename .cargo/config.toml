@@ -9,3 +9,15 @@ rustflags = ["-C", "link-arg=-Wl,-dead_strip"]
 
 [target.x86_64-apple-darwin]
 rustflags = ["-C", "link-arg=-Wl,-dead_strip"]
+
+# Authoritative dependency wiring for the exact patched gpui-component 0.5.1.
+# `scripts/cargo-nexus.sh` passes an equivalent generated config explicitly, but this
+# checked-in section keeps direct Cargo invocations (clippy included) on the prepared
+# local source instead of silently resolving to the crates.io InputState.
+# Cargo resolves config-file patch paths against the invocation working directory, so
+# this assumes the canonical entry points that run from the repository root.
+[patch.crates-io]
+gpui-component = { path = "target/nexus-third-party/gpui-component-0.5.1" }
+
+[resolver]
+lockfile-path = "target/nexus-third-party/Cargo.lock"

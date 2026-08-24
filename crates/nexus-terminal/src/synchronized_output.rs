@@ -189,9 +189,10 @@ impl SynchronizedOutputFramer {
         let close = find_subslice(remaining, CLOSE_MARKER);
         let next = match (open, close) {
             (Some(open), Some(close)) if open <= close => Some((open, true)),
-            (Some(_), Some(close)) => Some((close, false)),
+            // A close marker wins whenever it precedes any open marker (or no open exists):
+            // the payload between them belongs to the frame that is about to close.
+            (Some(_) | None, Some(close)) => Some((close, false)),
             (Some(open), None) => Some((open, true)),
-            (None, Some(close)) => Some((close, false)),
             (None, None) => None,
         };
 
@@ -264,10 +265,10 @@ impl SynchronizedOutputFramer {
         if consumed > 0 {
             self.payload.extend_from_slice(&bytes[..consumed]);
         }
-        if consumed < bytes.len() || self.buffered_bytes() >= self.max_buffer_bytes() {
-            if let Some(frame) = self.flush_active(SynchronizedOutputFlushReason::Capacity) {
-                frames.push(frame);
-            }
+        if (consumed < bytes.len() || self.buffered_bytes() >= self.max_buffer_bytes())
+            && let Some(frame) = self.flush_active(SynchronizedOutputFlushReason::Capacity)
+        {
+            frames.push(frame);
         }
         consumed
     }
@@ -372,9 +373,9 @@ mod tests {
         let mut framer = SynchronizedOutputFramer::new(SynchronizedOutputConfig::default());
         assert!(framer.push(b"\x1b[?2026hone").is_empty());
         assert!(framer.push(b"\x1b[?2026htwo").is_empty());
-        let frames = framer.push(b"\x1b[?2026l");
+        let flushed = framer.push(b"\x1b[?2026l");
         assert!(matches!(
-            &frames[0],
+            &flushed[0],
             SynchronizedOutputFrame::Synchronized { bytes, .. }
                 if bytes == b"\x1b[?2026honetwo\x1b[?2026l"
         ));
@@ -383,17 +384,17 @@ mod tests {
     #[test]
     fn multiple_frames_in_one_pty_read_are_iterative_and_ordered() {
         let mut framer = SynchronizedOutputFramer::new(SynchronizedOutputConfig::default());
-        let frames = framer.push(b"a\x1b[?2026hone\x1b[?2026lb\x1b[?2026htwo\x1b[?2026lc");
-        assert_eq!(frames.len(), 5);
-        assert!(matches!(&frames[0], SynchronizedOutputFrame::Immediate(bytes) if bytes == b"a"));
+        let flushed = framer.push(b"a\x1b[?2026hone\x1b[?2026lb\x1b[?2026htwo\x1b[?2026lc");
+        assert_eq!(flushed.len(), 5);
+        assert!(matches!(&flushed[0], SynchronizedOutputFrame::Immediate(bytes) if bytes == b"a"));
         assert!(
-            matches!(&frames[1], SynchronizedOutputFrame::Synchronized { bytes, reason: SynchronizedOutputFlushReason::Closed } if bytes == b"\x1b[?2026hone\x1b[?2026l")
+            matches!(&flushed[1], SynchronizedOutputFrame::Synchronized { bytes, reason: SynchronizedOutputFlushReason::Closed } if bytes == b"\x1b[?2026hone\x1b[?2026l")
         );
-        assert!(matches!(&frames[2], SynchronizedOutputFrame::Immediate(bytes) if bytes == b"b"));
+        assert!(matches!(&flushed[2], SynchronizedOutputFrame::Immediate(bytes) if bytes == b"b"));
         assert!(
-            matches!(&frames[3], SynchronizedOutputFrame::Synchronized { bytes, reason: SynchronizedOutputFlushReason::Closed } if bytes == b"\x1b[?2026htwo\x1b[?2026l")
+            matches!(&flushed[3], SynchronizedOutputFrame::Synchronized { bytes, reason: SynchronizedOutputFlushReason::Closed } if bytes == b"\x1b[?2026htwo\x1b[?2026l")
         );
-        assert!(matches!(&frames[4], SynchronizedOutputFrame::Immediate(bytes) if bytes == b"c"));
+        assert!(matches!(&flushed[4], SynchronizedOutputFrame::Immediate(bytes) if bytes == b"c"));
     }
 
     #[test]
@@ -402,14 +403,14 @@ mod tests {
             timeout: Duration::from_secs(5),
             max_buffer_bytes: 4,
         });
-        let frames = framer.push(b"\x1b[?2026habcde");
-        assert_eq!(frames.len(), 2);
+        let flushed = framer.push(b"\x1b[?2026habcde");
+        assert_eq!(flushed.len(), 2);
         assert!(matches!(
-            &frames[0],
+            &flushed[0],
             SynchronizedOutputFrame::Synchronized { bytes, reason: SynchronizedOutputFlushReason::Capacity }
                 if bytes == b"\x1b[?2026habcd\x1b[?2026l"
         ));
-        assert!(matches!(&frames[1], SynchronizedOutputFrame::Immediate(bytes) if bytes == b"e"));
+        assert!(matches!(&flushed[1], SynchronizedOutputFrame::Immediate(bytes) if bytes == b"e"));
         assert!(!framer.is_active());
         assert_eq!(framer.buffered_bytes(), 0);
     }

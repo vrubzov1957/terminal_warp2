@@ -15,7 +15,7 @@ pub struct SessionCommand {
     pub integration_timeout: Duration,
     /// Trusted-by-boundary bytes that should be projected before the child PTY emits its
     /// first byte. SSH uses this for the connection-level server Banner consumed by the
-    /// ControlMaster handshake so it remains visible as remote startup output.
+    /// `ControlMaster` handshake so it remains visible as remote startup output.
     pub startup_output: Vec<u8>,
     bootstrap_guard: Option<Arc<TempDir>>,
 }

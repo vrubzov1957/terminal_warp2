@@ -1,7 +1,16 @@
 use crate::{
-    PaneView, RestoredSessionContext, actions::*, font_family_available, native_window,
-    normalized_font_family_names, resolve_runtime_terminal_font_family, services::AppServices,
-    terminal_font_family_name_is_usable, theme::Palette,
+    PaneView, RestoredSessionContext,
+    actions::{
+        ClearVisualHistory, CloseTab, DecreaseTextSize, DuplicateTab, IncreaseTextSize,
+        MoveTabLeft, MoveTabRight, NewTab, NextBlock, NextTab, OpenAiPanel, OpenSessionLauncher,
+        OpenSettings, PreviousBlock, PreviousTab, ReopenClosedTab, ResetTextSize, ToggleFullScreen,
+        TogglePinTab, ToggleSidePanel,
+    },
+    font_family_available, native_window, normalized_font_family_names,
+    resolve_runtime_terminal_font_family,
+    services::AppServices,
+    terminal_font_family_name_is_usable,
+    theme::Palette,
 };
 use gpui::{
     AnyElement, ClipboardItem, Context, DragMoveEvent, Entity, ExternalPaths, IntoElement,
@@ -125,6 +134,7 @@ impl WorkspaceBackgroundMetrics {
     }
 }
 
+#[allow(clippy::cast_precision_loss)]
 fn duration_average_ms(total: Duration, samples: u64) -> f64 {
     if samples == 0 {
         0.0
@@ -734,6 +744,8 @@ struct PendingPersistedActivation {
 }
 
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
+// Outcome built once per open request; boxing adds churn without a hot path.
 enum ProjectWorkspaceOpenOutcome {
     Review(ProjectWorkspaceDefinition),
     Ready {
@@ -800,6 +812,8 @@ impl SystemFontCatalog {
     }
 }
 
+// Workspace state mirrors many independent UI toggles by design.
+#[allow(clippy::struct_excessive_bools)]
 pub struct WorkspaceView {
     config: AppConfig,
     services: Arc<AppServices>,
@@ -894,7 +908,7 @@ pub struct WorkspaceView {
     remote_browser_loading: bool,
     remote_browser_error: Option<String>,
     remote_browser_generation: u64,
-    _tasks: Vec<Task<()>>,
+    tasks: Vec<Task<()>>,
 }
 
 impl std::fmt::Debug for WorkspaceView {
@@ -1007,13 +1021,8 @@ impl WorkspaceView {
 
     pub fn new_with_config(window: &mut Window, cx: &mut Context<Self>, config: AppConfig) -> Self {
         window.set_rem_size(px(16.0 * config.appearance.zoom));
-        let installed_font_names = normalized_font_family_names(
-            window
-                .text_system()
-                .all_font_names()
-                .into_iter()
-                .map(|name| name.to_string()),
-        );
+        let installed_font_names =
+            normalized_font_family_names(window.text_system().all_font_names());
         let system_font_catalog = SystemFontCatalog::new(installed_font_names);
         let install_mode = std::env::current_exe()
             .ok()
@@ -1273,7 +1282,7 @@ impl WorkspaceView {
             remote_browser_loading: false,
             remote_browser_error: None,
             remote_browser_generation: 0,
-            _tasks: Vec::new(),
+            tasks: Vec::new(),
         };
 
         let events = services.ssh.events();
@@ -1290,7 +1299,7 @@ impl WorkspaceView {
                 }
             }
         });
-        view._tasks.push(event_task);
+        view.tasks.push(event_task);
         view.refresh_project_workspaces(window, cx);
 
         if let Ok(hosts) = services.ssh.list_hosts() {
@@ -1305,7 +1314,7 @@ impl WorkspaceView {
                     });
                 }
             });
-            view._tasks.push(host_task);
+            view.tasks.push(host_task);
         }
         view.sync_tab_activity(cx);
         view.ensure_font_catalog_scan(window, cx);
@@ -1401,7 +1410,7 @@ impl WorkspaceView {
                 }
             }
         });
-        self._tasks.push(task);
+        self.tasks.push(task);
     }
 
     fn render_terminal_font_picker(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1643,21 +1652,21 @@ impl WorkspaceView {
                         return false;
                     }
 
-                    let notified = if state != this.mascot_last_state {
+                    let notified = if state == this.mascot_last_state {
+                        let current = frame_for(state, this.mascot_tick, false);
+                        this.mascot_tick = this.mascot_tick.wrapping_add(1);
+                        let next = frame_for(state, this.mascot_tick, false);
+                        if current.face == next.face {
+                            false
+                        } else {
+                            cx.notify();
+                            true
+                        }
+                    } else {
                         this.mascot_last_state = state;
                         this.mascot_tick = 0;
                         cx.notify();
                         true
-                    } else {
-                        let current = frame_for(state, this.mascot_tick, false);
-                        this.mascot_tick = this.mascot_tick.wrapping_add(1);
-                        let next = frame_for(state, this.mascot_tick, false);
-                        if current.face != next.face {
-                            cx.notify();
-                            true
-                        } else {
-                            false
-                        }
                     };
                     this.background_metrics
                         .record_mascot(started.elapsed(), notified);
@@ -1668,7 +1677,7 @@ impl WorkspaceView {
                 }
             }
         });
-        self._tasks.push(mascot_task);
+        self.tasks.push(mascot_task);
     }
 
     fn ensure_topology_clock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1713,7 +1722,7 @@ impl WorkspaceView {
                 poll_interval = next_interval;
             }
         });
-        self._tasks.push(task);
+        self.tasks.push(task);
     }
 
     fn topology_signature(&self, cx: &gpui::App) -> u64 {
@@ -1943,7 +1952,7 @@ impl WorkspaceView {
                 cx.notify();
             });
         });
-        self._tasks.push(task);
+        self.tasks.push(task);
     }
 
     fn refresh_ssh_hosts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1959,7 +1968,7 @@ impl WorkspaceView {
                     });
                 }
             });
-            self._tasks.push(host_task);
+            self.tasks.push(host_task);
         }
     }
 
@@ -2058,12 +2067,12 @@ impl WorkspaceView {
             cx.notify();
             return;
         }
-        if !key.is_empty() {
-            if let Err(error) = self.services.ai.store_api_key(&runtime, &key) {
-                self.ai_notice = Some(error.to_string());
-                cx.notify();
-                return;
-            }
+        if !key.is_empty()
+            && let Err(error) = self.services.ai.store_api_key(&runtime, &key)
+        {
+            self.ai_notice = Some(error.to_string());
+            cx.notify();
+            return;
         }
         self.config.ai = candidate;
         self.ai_provider_form_open = false;
@@ -2190,7 +2199,7 @@ impl WorkspaceView {
 
     fn current_ai_context(&self, cx: &Context<Self>) -> nexus_ai::AiContextSnapshot {
         if self.ai_mode == AiMode::Ask && !self.ai_include_latest_block {
-            return Default::default();
+            return nexus_ai::AiContextSnapshot::default();
         }
         let mut context = self
             .tabs
@@ -2293,7 +2302,7 @@ impl WorkspaceView {
                 }
             }
         });
-        self._tasks.push(task);
+        self.tasks.push(task);
         cx.notify();
     }
 
@@ -2433,7 +2442,7 @@ impl WorkspaceView {
                 cx.notify();
             });
         });
-        self._tasks.push(task);
+        self.tasks.push(task);
         cx.notify();
     }
 
@@ -2473,6 +2482,7 @@ impl WorkspaceView {
         self.request_project_workspace(expanded, create_if_missing, create_name, window, cx);
     }
 
+    #[allow(clippy::needless_pass_by_value)]
     fn open_project_workspace_config(&mut self, config_path: PathBuf, cx: &mut Context<Self>) {
         match open_local_target(&config_path, TargetLocation::default()) {
             Ok(()) => {
@@ -2547,10 +2557,11 @@ impl WorkspaceView {
                 cx.notify();
             });
         });
-        self._tasks.push(task);
+        self.tasks.push(task);
         cx.notify();
     }
 
+    #[allow(clippy::needless_pass_by_value)]
     fn create_project_workspace_tab(
         &mut self,
         definition: ProjectWorkspaceDefinition,
@@ -2703,6 +2714,7 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    #[allow(clippy::needless_pass_by_value)]
     fn create_ssh_tab(
         &mut self,
         host_id: SshHostId,
@@ -2904,6 +2916,7 @@ impl WorkspaceView {
         self.push_ssh_log(host_id, message);
     }
 
+    #[allow(clippy::needless_pass_by_value)]
     fn replace_ssh_tab(
         &mut self,
         index: usize,
@@ -3020,7 +3033,7 @@ impl WorkspaceView {
                 }
             });
         });
-        self._tasks.push(task);
+        self.tasks.push(task);
         cx.notify();
     }
 
@@ -3157,15 +3170,7 @@ impl WorkspaceView {
                         1
                     }
                 };
-                (
-                    priority,
-                    if *index == self.active_tab {
-                        0usize
-                    } else {
-                        1usize
-                    },
-                    *index,
-                )
+                (priority, usize::from(*index != self.active_tab), *index)
             })
             .map(|(index, _)| index);
         let Some(index) = preferred else {
@@ -3252,7 +3257,7 @@ impl WorkspaceView {
                 }
             });
         });
-        self._tasks.push(task);
+        self.tasks.push(task);
     }
 
     fn begin_new_ssh_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3359,7 +3364,7 @@ impl WorkspaceView {
                 });
             }
         });
-        self._tasks.push(task);
+        self.tasks.push(task);
     }
 
     fn delete_ssh_host(&mut self, host_id: SshHostId, window: &mut Window, cx: &mut Context<Self>) {
@@ -3419,7 +3424,7 @@ impl WorkspaceView {
                 cx.notify();
             });
         });
-        self._tasks.push(task);
+        self.tasks.push(task);
     }
 
     fn import_ssh_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3446,7 +3451,7 @@ impl WorkspaceView {
                 });
             }
         });
-        self._tasks.push(task);
+        self.tasks.push(task);
     }
 
     fn open_ssh_configuration_folder(&mut self, cx: &mut Context<Self>) {
@@ -3499,10 +3504,10 @@ impl WorkspaceView {
             .and_then(|index| self.remote_history.get(index))
             != Some(&path)
         {
+            const MAX_REMOTE_HISTORY: usize = 128;
             let keep = self.remote_history_index.map_or(0, |index| index + 1);
             self.remote_history.truncate(keep);
             self.remote_history.push(path.clone());
-            const MAX_REMOTE_HISTORY: usize = 128;
             if self.remote_history.len() > MAX_REMOTE_HISTORY {
                 let remove = self.remote_history.len() - MAX_REMOTE_HISTORY;
                 self.remote_history.drain(..remove);
@@ -3569,7 +3574,7 @@ impl WorkspaceView {
                 cx.notify();
             });
         });
-        self._tasks.push(task);
+        self.tasks.push(task);
         cx.notify();
     }
 
@@ -3645,6 +3650,7 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    #[allow(clippy::needless_pass_by_value)]
     fn edit_remote_file(
         &mut self,
         host_id: SshHostId,
@@ -3682,6 +3688,7 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    #[allow(clippy::needless_pass_by_value)]
     fn retry_transfer(&mut self, transfer: TransferSnapshot, cx: &mut Context<Self>) {
         let request = match transfer.direction {
             TransferDirection::Upload => TransferRequest::upload(
@@ -3706,6 +3713,7 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    #[allow(clippy::needless_pass_by_value)]
     fn queue_dropped_uploads(
         &mut self,
         host_id: SshHostId,
@@ -3907,7 +3915,7 @@ impl WorkspaceView {
                 }
             }
             SshEvent::Warning(message) => {
-                self.push_notification("SSH warning", message, NotificationLevel::Warning)
+                self.push_notification("SSH warning", message, NotificationLevel::Warning);
             }
         }
     }
@@ -4184,7 +4192,7 @@ impl WorkspaceView {
     ) {
         if let Some(tab) = self.tabs.get(self.active_tab) {
             tab.pane
-                .update(cx, |pane, cx| pane.clear_visual_history(cx));
+                .update(cx, super::pane::PaneView::clear_visual_history);
         }
     }
 
@@ -4826,6 +4834,7 @@ impl WorkspaceView {
             )
     }
 
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     fn render_ssh_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         // Traceability: the pencil + green check replace the former "Edit" / "Save changes" labels.
         let query = self.ssh_filter.read(cx).value().to_lowercase();
@@ -5395,7 +5404,7 @@ impl WorkspaceView {
                                                             operable
                                                                 && kind
                                                                     == nexus_ssh::RemoteFileKind::Directory,
-                                                            |this| this.cursor_pointer(),
+                                                            gpui::Styled::cursor_pointer,
                                                         )
                                                         .text_size(px(10.5))
                                                         .text_color(if operable {
@@ -5417,8 +5426,7 @@ impl WorkspaceView {
                                                                 }
                                                                 if kind
                                                                     == nexus_ssh::RemoteFileKind::Directory
-                                                                {
-                                                                    if let Some(host_id) =
+                                                                    && let Some(host_id) =
                                                                         remote_browser_host
                                                                     {
                                                                         this.browse_remote_path(
@@ -5428,7 +5436,6 @@ impl WorkspaceView {
                                                                             cx,
                                                                         );
                                                                     }
-                                                                }
                                                             },
                                                         )),
                                                 )
@@ -6268,6 +6275,7 @@ impl WorkspaceView {
             }))
     }
 
+    #[allow(clippy::cast_possible_truncation)]
     fn render_notifications(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let items = self
             .notifications
@@ -6402,6 +6410,7 @@ impl WorkspaceView {
             )
     }
 
+    #[allow(clippy::cast_precision_loss)]
     fn render_top_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active_tab = self.active_tab;
         let fullscreen = window.is_fullscreen();
@@ -7396,6 +7405,7 @@ impl WorkspaceView {
             .into_any_element()
     }
 
+    #[allow(clippy::unused_self)]
     fn render_menu(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .absolute()
@@ -7556,6 +7566,7 @@ impl WorkspaceView {
             )
     }
 
+    #[allow(clippy::unused_self)]
     fn render_settings_search_results(
         &mut self,
         search: &str,
@@ -8040,7 +8051,7 @@ impl WorkspaceView {
                                 this.config.terminal.line_height = TERMINAL_LINE_HEIGHT_DEFAULT;
                                 set_input_value(
                                     &this.terminal_line_height_input,
-                                    format!("{:.2}", TERMINAL_LINE_HEIGHT_DEFAULT),
+                                    format!("{TERMINAL_LINE_HEIGHT_DEFAULT:.2}"),
                                     window,
                                     cx,
                                 );
@@ -8823,7 +8834,7 @@ impl WorkspaceView {
                     cx.notify();
                 });
             });
-            self._tasks.push(task);
+            self.tasks.push(task);
             return;
         }
 
@@ -8922,7 +8933,7 @@ impl WorkspaceView {
                 cx.notify();
             });
         });
-        self._tasks.push(task);
+        self.tasks.push(task);
     }
 
     fn render_project_workspace_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -9650,7 +9661,8 @@ impl Render for WorkspaceView {
                 if event.button == MouseButton::Left
                     && let Some(tab) = this.tabs.get(this.active_tab)
                 {
-                    tab.pane.update(cx, |pane, cx| pane.clear_focused_block(cx));
+                    tab.pane
+                        .update(cx, super::pane::PaneView::clear_focused_block);
                 }
             }))
             .on_action(cx.listener(Self::new_tab_action))
@@ -11025,6 +11037,7 @@ fn transfer_display_name(transfer: &TransferSnapshot) -> String {
     }
 }
 
+#[allow(clippy::cast_precision_loss)]
 fn transfer_progress_fraction(transfer: &TransferSnapshot) -> f64 {
     if transfer.state == TransferState::Completed {
         return 1.0;
@@ -11092,6 +11105,11 @@ fn auth_prompt_title(kind: AuthPromptKind) -> &'static str {
     }
 }
 
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss
+)]
 fn format_bytes(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
     const MIB: f64 = KIB * 1024.0;
@@ -11120,7 +11138,6 @@ mod tests {
     use nexus_domain::AiProviderProfile;
     use nexus_mascot::MascotState;
     use nexus_ssh::{ConnectionStatus, RemotePath};
-    use nexus_update::{InstallMode, detect_install_mode};
 
     #[test]
     fn alternate_screen_temporarily_suppresses_side_panel_without_changing_normal_modes() {

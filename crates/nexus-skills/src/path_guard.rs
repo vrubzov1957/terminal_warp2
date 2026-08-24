@@ -595,7 +595,14 @@ mod tests {
         fs::create_dir(root.path().join("out")).expect("out");
         let guard = WorkspacePathGuard::new(root.path()).expect("guard");
         let target = guard.resolve_output("out/result.txt").expect("target");
-        assert_eq!(target.path(), root.path().join("out/result.txt"));
+        // The guard canonicalizes the workspace root, so on macOS the tempdir prefix gains
+        // its /private alias. Compare against the canonical existing parent instead.
+        let expected_parent = root
+            .path()
+            .join("out")
+            .canonicalize()
+            .expect("canonical output parent");
+        assert_eq!(target.path(), expected_parent.join("result.txt"));
     }
     #[test]
     fn nested_nonexistent_parent_path_is_classified_outside_workspace() {
