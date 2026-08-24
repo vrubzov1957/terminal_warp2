@@ -116,7 +116,7 @@ use std::{
     time::{Duration, Instant},
 };
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::UnicodeWidthChar;
 
 #[derive(Clone, Debug)]
 enum OverlayPayload {
@@ -2679,26 +2679,148 @@ fn direct_output_uses_physical_rows(
 }
 
 fn terminal_grapheme_cell_width(grapheme: &str) -> usize {
-    // Fallback used only for synthetic/non-terminal lines. Transcript-backed output carries
-    // authoritative per-grapheme widths from nexus-terminal, including shell-specific VS16
-    // compatibility, and the renderer must never recreate that policy.
-    UnicodeWidthStr::width(grapheme).clamp(1, 2)
+    // Fallback for synthetic/non-terminal lines, and the cell-group counter for grid-backed
+    // runs. It replicates the emulator's own accounting: alacritty consumes one grid cell per
+    // non-zero-width char and attaches zero-width chars (VS16/ZWJ/combining marks) to the
+    // previous cell, so a cluster's footprint is the SUM of its per-char widths — e.g. the ZWJ
+    // sequence "🧑‍💻" spans four cells even though it is one grapheme. UnicodeWidthStr::width
+    // must not be used here: its UAX#11 cluster value collapses that same sequence to two
+    // columns, which desyncs every later column on the row from the real grid.
+    grapheme
+        .chars()
+        .map(|ch| UnicodeWidthChar::width(ch).unwrap_or(0))
+        .sum::<usize>()
+        .max(1)
+}
+
+/// Per-cluster column footprints of a run, aligned 1:1 with `run.text.graphemes(true)` and
+/// returned as `(byte_offset, grapheme, cells)`.
+///
+/// Grid-backed runs store ONE `cell_widths` entry per CELL, and a grapheme cluster may span
+/// several cells (ZWJ emoji sequences). Entries must therefore be consumed by cell groups
+/// inside each cluster instead of being zipped against cluster indices: zipping handed a
+/// multi-cell cluster only its lead cell's width, which shifted every later glyph on the row
+/// (direct scene) and every later wrap boundary in the block (hard wrap), contaminating rows
+/// without any emoji. Runs without usable metadata fall back to emulator accounting.
+fn styled_run_grapheme_spans(run: &StyledRun) -> Vec<(usize, &str, usize)> {
+    let mut spans = Vec::new();
+    let mut offset = 0usize;
+    let mut widths = run.cell_widths.iter().copied();
+    let mut authoritative = !run.cell_widths.is_empty();
+    for grapheme in run.text.graphemes(true) {
+        let cells = grapheme
+            .chars()
+            .filter(|ch| UnicodeWidthChar::width(*ch) != Some(0))
+            .count();
+        let mut width = 0usize;
+        if authoritative {
+            for _ in 0..cells.max(1) {
+                let Some(entry) = widths.next() else {
+                    // Metadata ran out mid-run (synthetic or hand-built line): the rest of
+                    // this run falls back to emulator accounting.
+                    authoritative = false;
+                    break;
+                };
+                width = width.saturating_add(usize::from(entry));
+            }
+        }
+        if !authoritative || width == 0 {
+            width = terminal_grapheme_cell_width(grapheme);
+        }
+        spans.push((offset, grapheme, width));
+        offset = offset.saturating_add(grapheme.len());
+    }
+    spans
+}
+
+/// Grid-faithful layout fragments for element-based terminal rendering.
+///
+/// Warp paints every glyph at `column × cell_width` and discards shaped advances entirely;
+/// our DOM fallback paths shape text with natural font advances, where an emoji advance
+/// (~1–1.45 em) disagrees with two ~0.6 em cells and drags the rest of the row off-grid.
+/// Splitting at every cluster whose advance cannot be trusted lets those paths pin each such
+/// fragment to its exact grid span while narrow monospace text keeps flowing naturally.
+enum TerminalRunFragment {
+    /// Narrow base text: monospace advances equal cell widths, natural layout is exact.
+    Text(String),
+    /// A wide/symbol cluster pinned to `cells` grid columns; artwork may overhang the box,
+    /// but later content always starts on its own grid column (Warp's paint contract).
+    Pinned { text: String, cells: usize },
+}
+
+fn terminal_grid_fragments(text: &str) -> Vec<TerminalRunFragment> {
+    let mut fragments = Vec::new();
+    let mut plain = String::new();
+    for grapheme in text.graphemes(true) {
+        let cells = terminal_grapheme_cell_width(grapheme);
+        let presentation =
+            terminal_glyph_presentation(grapheme, u8::try_from(cells).unwrap_or(u8::MAX));
+        if cells == 1 && presentation == TerminalGlyphPresentation::Base {
+            plain.push_str(grapheme);
+            continue;
+        }
+        if !plain.is_empty() {
+            fragments.push(TerminalRunFragment::Text(std::mem::take(&mut plain)));
+        }
+        fragments.push(TerminalRunFragment::Pinned {
+            text: grapheme.to_owned(),
+            cells,
+        });
+    }
+    if !plain.is_empty() {
+        fragments.push(TerminalRunFragment::Text(plain));
+    }
+    fragments
+}
+
+impl TerminalRunFragment {
+    /// Layout pinning for a fragment: `None` keeps natural flow, `Some(width)` fixes the box
+    /// to `cells × cell_width` so the following content stays on its grid column even when
+    /// the shaped advance disagrees with the grid.
+    fn layout_width(&self, cell_width: Pixels) -> Option<Pixels> {
+        match self {
+            Self::Text(_) => None,
+            Self::Pinned { cells, .. } => {
+                Some(cell_width * f32::from(u16::try_from(*cells).unwrap_or(u16::MAX)))
+            }
+        }
+    }
+
+    /// Element for a fragment. A pinned box carries its artwork as an absolutely positioned
+    /// child: the box then contributes exactly `cells × cell_width` to layout — Taffy's
+    /// automatic minimum size cannot grow it back to the shaped advance — while the artwork
+    /// overhangs the box like Warp's painter, which likewise discards shaped advances.
+    fn into_element(self, cell_width: Pixels) -> AnyElement {
+        match self {
+            Self::Text(text) => div().child(text).into_any_element(),
+            Self::Pinned { text, cells } => div()
+                .relative()
+                .min_w(px(0.))
+                .w(cell_width * f32::from(u16::try_from(cells).unwrap_or(u16::MAX)))
+                .flex_shrink_0()
+                .child(div().absolute().top_0().left_0().child(text))
+                .into_any_element(),
+        }
+    }
+}
+
+/// Fragment children shared by every element-based terminal renderer.
+fn terminal_grid_fragment_children(text: &str, cell_width: Pixels) -> Vec<AnyElement> {
+    terminal_grid_fragments(text)
+        .into_iter()
+        .map(|fragment| fragment.into_element(cell_width))
+        .collect()
 }
 
 #[cfg(test)]
 fn styled_line_display_width(line: &StyledLine) -> usize {
     let mut column = 0usize;
     for run in &line.runs {
-        for (index, grapheme) in run.text.graphemes(true).enumerate() {
+        for (_offset, grapheme, width) in styled_run_grapheme_spans(run) {
             if grapheme == "\t" {
                 column = column.saturating_add(4 - (column % 4));
             } else {
-                let width = run
-                    .cell_widths
-                    .get(index)
-                    .copied()
-                    .map_or_else(|| terminal_grapheme_cell_width(grapheme), usize::from);
-                column = column.saturating_add(width.clamp(1, 2));
+                column = column.saturating_add(width);
             }
         }
     }
@@ -18939,7 +19061,7 @@ fn render_timeline_virtual_display_line(
                 .w_full()
                 .min_w_0()
                 .min_h(px(state.font_size * state.line_height))
-                .children(row.runs.into_iter().map(|run| {
+                .children(row.runs.into_iter().flat_map(|run| {
                     let foreground = if run.style.inverse {
                         run.style
                             .background
@@ -18957,16 +19079,30 @@ fn render_timeline_virtual_display_line(
                     } else {
                         run.style.background.map(domain_color)
                     };
-                    div()
-                        .flex_shrink_0()
-                        .text_color(foreground)
-                        .when(run.style.bold, |this| this.font_weight(FontWeight::BOLD))
-                        .when(run.style.faint, |this| this.opacity(0.68))
-                        .when(run.style.underline, |this| {
-                            this.border_b_1().border_color(foreground)
+                    let style = run.style;
+                    let cell_width = state.terminal_cell_width;
+                    terminal_grid_fragments(&run.text)
+                        .into_iter()
+                        .map(move |fragment| {
+                            let pinned = fragment.layout_width(cell_width).is_some();
+                            let styled = div()
+                                .text_color(foreground)
+                                .when(style.bold, |this| this.font_weight(FontWeight::BOLD))
+                                .when(style.faint, |this| this.opacity(0.68))
+                                .when(style.underline, |this| {
+                                    this.border_b_1().border_color(foreground)
+                                })
+                                .when_some(background, gpui::Styled::bg)
+                                .child(fragment.into_element(cell_width));
+                            // The fragment box owns grid pinning (flex_shrink_0 + explicit
+                            // width); this wrapper only carries run styling and keeps the
+                            // row's flow on the grid.
+                            if pinned {
+                                styled.min_w(px(0.)).flex_shrink_0()
+                            } else {
+                                styled.flex_shrink_0()
+                            }
                         })
-                        .when_some(background, gpui::Styled::bg)
-                        .child(run.text)
                 }))
         })
         .collect::<Vec<_>>();
@@ -19312,7 +19448,7 @@ fn terminal_scene_source(
                 .map(|color| terminal_intern(&mut background_colors, color))
                 .transpose()?;
 
-            for (grapheme_index, grapheme) in run.text.graphemes(true).enumerate() {
+            for (_offset, grapheme, width) in styled_run_grapheme_spans(run) {
                 if grapheme == "\n" {
                     if physical_rows {
                         return Err(TerminalSceneRejectReason::UnsupportedControl);
@@ -19375,12 +19511,6 @@ fn terminal_scene_source(
                     return Err(TerminalSceneRejectReason::UnsupportedControl);
                 }
 
-                let width = run
-                    .cell_widths
-                    .get(grapheme_index)
-                    .copied()
-                    .map_or_else(|| terminal_grapheme_cell_width(grapheme), usize::from)
-                    .clamp(1, 2);
                 if width > wrap_columns {
                     return Err(TerminalSceneRejectReason::Capacity);
                 }
@@ -20251,7 +20381,10 @@ fn render_timeline_virtual_transcript_row(
                                 .border_b_1()
                                 .border_color(Palette::accent())
                         })
-                        .child(text)
+                        .children(terminal_grid_fragment_children(
+                            &text,
+                            state.terminal_cell_width,
+                        ))
                         .on_mouse_move(window.listener_for(
                             &pane_for_hover,
                             move |this, event: &MouseMoveEvent, _, cx| {
@@ -20311,7 +20444,10 @@ fn render_timeline_virtual_transcript_row(
                     div()
                         .bg(Palette::accent())
                         .text_color(Palette::background())
-                        .child(text)
+                        .children(terminal_grid_fragment_children(
+                            &text,
+                            state.terminal_cell_width,
+                        ))
                         .into_any_element(),
                 )
             } else {
@@ -20325,7 +20461,10 @@ fn render_timeline_virtual_transcript_row(
                             this.border_b_1().border_color(color)
                         })
                         .when_some(background, gpui::Styled::bg)
-                        .child(text)
+                        .children(terminal_grid_fragment_children(
+                            &text,
+                            state.terminal_cell_width,
+                        ))
                         .on_mouse_move(window.listener_for(&pane_for_clear, |this, _, _, cx| {
                             if this.hovered_output_target.take().is_some() {
                                 cx.notify();
@@ -23192,7 +23331,10 @@ impl PaneView {
                                     .border_b_1()
                                     .border_color(Palette::accent())
                             })
-                            .child(text)
+                            .children(terminal_grid_fragment_children(
+                                &text,
+                                px(self.terminal_cell_width_px.max(1.0)),
+                            ))
                             .on_mouse_move(cx.listener(
                                 move |this, event: &MouseMoveEvent, _, cx| {
                                     if event.modifiers.platform && !event.dragging() {
@@ -23247,7 +23389,10 @@ impl PaneView {
                         div()
                             .bg(Palette::accent())
                             .text_color(Palette::background())
-                            .child(text)
+                            .children(terminal_grid_fragment_children(
+                                &text,
+                                px(self.terminal_cell_width_px.max(1.0)),
+                            ))
                             .into_any_element(),
                     )
                 } else {
@@ -23257,7 +23402,10 @@ impl PaneView {
                             .when(segment_bold, |this| this.font_weight(FontWeight::BOLD))
                             .when(style.faint, |this| this.opacity(0.68))
                             .when_some(background, gpui::Styled::bg)
-                            .child(text)
+                            .children(terminal_grid_fragment_children(
+                                &text,
+                                px(self.terminal_cell_width_px.max(1.0)),
+                            ))
                             .on_mouse_move(cx.listener(|this, _, _, cx| {
                                 if this.hovered_output_target.take().is_some() {
                                     cx.notify();
@@ -23501,9 +23649,7 @@ fn styled_line_hard_wrap_ranges(
     let mut run_start = 0usize;
 
     for run in &line.runs {
-        for (grapheme_index, (local_offset, grapheme)) in
-            run.text.grapheme_indices(true).enumerate()
-        {
+        for (local_offset, grapheme, width) in styled_run_grapheme_spans(run) {
             let offset = run_start.saturating_add(local_offset);
             if grapheme.contains('\n') {
                 ranges.push(row_start..offset);
@@ -23514,11 +23660,7 @@ fn styled_line_hard_wrap_ranges(
             let width = if grapheme == "\t" {
                 4 - (columns % 4)
             } else {
-                run.cell_widths
-                    .get(grapheme_index)
-                    .copied()
-                    .map_or_else(|| terminal_grapheme_cell_width(grapheme), usize::from)
-                    .clamp(1, 2)
+                width
             };
             if columns > 0 && columns.saturating_add(width) > max_columns {
                 ranges.push(row_start..offset);
@@ -23538,17 +23680,11 @@ fn byte_offset_for_styled_line_column(line: &StyledLine, target_column: usize) -
     let mut column = 0usize;
     let mut run_start = 0usize;
     for run in &line.runs {
-        for (grapheme_index, (local_offset, grapheme)) in
-            run.text.grapheme_indices(true).enumerate()
-        {
+        for (local_offset, grapheme, width) in styled_run_grapheme_spans(run) {
             let width = if grapheme == "\t" {
                 4 - (column % 4)
             } else {
-                run.cell_widths
-                    .get(grapheme_index)
-                    .copied()
-                    .map_or_else(|| terminal_grapheme_cell_width(grapheme), usize::from)
-                    .clamp(1, 2)
+                width
             };
             if column.saturating_add(width) > target_column {
                 return run_start.saturating_add(local_offset);
@@ -23565,9 +23701,7 @@ fn styled_line_column_for_byte(line: &StyledLine, target_byte: usize) -> usize {
     let mut column = 0usize;
     let mut run_start = 0usize;
     for run in &line.runs {
-        for (grapheme_index, (local_offset, grapheme)) in
-            run.text.grapheme_indices(true).enumerate()
-        {
+        for (local_offset, grapheme, width) in styled_run_grapheme_spans(run) {
             let absolute_offset = run_start.saturating_add(local_offset);
             if absolute_offset >= target_byte {
                 return column;
@@ -23575,11 +23709,7 @@ fn styled_line_column_for_byte(line: &StyledLine, target_byte: usize) -> usize {
             let width = if grapheme == "\t" {
                 4 - (column % 4)
             } else {
-                run.cell_widths
-                    .get(grapheme_index)
-                    .copied()
-                    .map_or_else(|| terminal_grapheme_cell_width(grapheme), usize::from)
-                    .clamp(1, 2)
+                width
             };
             column = column.saturating_add(width);
         }
@@ -25294,7 +25424,7 @@ mod tests {
         OverlayPayload, PromptHistoryNavigation, PromptHistoryStep, SessionBootstrapPhase,
         SnapshotSemanticRefresh, SyntaxTone, TERMINAL_GLYPH_ATLAS_VARIANT_LIMIT,
         TIMELINE_OUTPUT_CHUNK_LINES, TerminalColorToken, TerminalFontVariant, TerminalGlyphVariant,
-        TerminalPaintColor, TerminalScenePaintCell, TerminalScenePaintChunk,
+        TerminalPaintColor, TerminalRunFragment, TerminalScenePaintCell, TerminalScenePaintChunk,
         TerminalSceneRejectReason, TerminalSceneRowSpan, TerminalSceneSource,
         TimelineOutputStorage, TimelineSelection, TimelineTranscript, TimelineViewportPipeline,
         TimelineVirtualBlock, TimelineVirtualItem, TimelineVirtualModel, TranscriptBlock,
@@ -25321,13 +25451,13 @@ mod tests {
         snapshot_repaint_required, snapshot_semantic_refreshes, stabilized_bootstrap_phase,
         stabilized_terminal_columns, styled_line_display_width, styled_line_fits_terminal_row,
         styled_line_hard_wrap_ranges, styled_line_slice, styled_line_visual_ranges,
-        syntax_highlight_ranges, terminal_ascii_repertoire, terminal_ascii_row_source,
-        terminal_hard_wrap_ranges, terminal_row_geometry, terminal_scene_source,
-        timeline_fallback_item_range, timeline_output_horizontal_padding_px,
-        timeline_overdraw_pixels, timeline_selection_range_for, timeline_text_drag_exceeded,
-        transcript_line_selection_range, virtual_output_total_lines,
-        workspace_search_overlay_items, workspace_search_path_key, workspace_search_preview_status,
-        workspace_search_row_presentation,
+        styled_run_grapheme_spans, syntax_highlight_ranges, terminal_ascii_repertoire,
+        terminal_ascii_row_source, terminal_grid_fragments, terminal_hard_wrap_ranges,
+        terminal_row_geometry, terminal_scene_source, timeline_fallback_item_range,
+        timeline_output_horizontal_padding_px, timeline_overdraw_pixels,
+        timeline_selection_range_for, timeline_text_drag_exceeded, transcript_line_selection_range,
+        virtual_output_total_lines, workspace_search_overlay_items, workspace_search_path_key,
+        workspace_search_preview_status, workspace_search_row_presentation,
     };
     use crate::semantic_output::ipv4_segments;
     use gpui::{Keystroke, bounds, point, px, size};
@@ -25845,15 +25975,18 @@ mod tests {
     }
 
     #[test]
-    fn complex_emoji_sequences_use_terminal_cell_width_not_scalar_count() {
+    fn complex_emoji_sequences_consume_every_grid_cell_like_the_emulator() {
+        // The emulator gives each component of these sequences its own wide cell: 🧑🏿‍🦰 spans six
+        // columns, 👩‍🦲 four and 🧔🏿‍♂️ five. The renderer must reproduce that footprint (Warp's
+        // model), not UnicodeWidthStr's collapsed per-cluster value.
         let text = "🧑🏿‍🦰👩‍🦲🧔🏿‍♂️";
         let line = test_styled_line(text);
-        assert_eq!(styled_line_display_width(&line), 6);
+        assert_eq!(styled_line_display_width(&line), 15);
 
         let output = TimelineOutputStorage(Arc::new(vec![line]));
         let source = terminal_scene_source(&output, 0, 1, 6, false)
             .expect("complex emoji must stay on the direct terminal scene path");
-        assert_eq!(source.visual_row_count, 1);
+        assert_eq!(source.visual_row_count, 3);
         assert_eq!(source.cells.len(), 3);
         assert_eq!(
             source
@@ -25861,8 +25994,46 @@ mod tests {
                 .iter()
                 .map(|cell| cell.column)
                 .collect::<Vec<_>>(),
-            vec![0, 2, 4]
+            vec![0, 0, 0]
         );
+        assert_eq!(
+            source
+                .glyphs
+                .iter()
+                .map(|glyph| usize::from(glyph.cell_width))
+                .collect::<Vec<_>>(),
+            vec![6, 4, 5]
+        );
+    }
+
+    #[test]
+    fn zwj_sequence_consumes_authoritative_multi_cell_widths_in_scene_source() {
+        // Grid-backed run: "🧑‍💻" occupies two wide cells (entries [2, 2]) and must consume four
+        // columns so the following glyph lands on column 4. Zipping one entry per cluster used
+        // to stop at two and shifted every later cell on the row.
+        let line = StyledLine {
+            runs: vec![StyledRun {
+                text: "🧑‍💻X".to_owned(),
+                style: TextStyle::default(),
+                hyperlink: None,
+                cell_widths: vec![2, 2],
+            }],
+            wrapped: false,
+        };
+        let output = TimelineOutputStorage(Arc::new(vec![line]));
+        let source = terminal_scene_source(&output, 0, 1, 20, true)
+            .expect("grid-backed emoji must stay on the direct scene path");
+        assert_eq!(source.visual_row_count, 1);
+        assert_eq!(
+            source
+                .cells
+                .iter()
+                .map(|cell| cell.column)
+                .collect::<Vec<_>>(),
+            vec![0, 4]
+        );
+        let zwj_glyph = &source.glyphs[usize::from(source.cells[0].glyph_index)];
+        assert_eq!(usize::from(zwj_glyph.cell_width), 4);
     }
 
     #[test]
@@ -25924,13 +26095,27 @@ mod tests {
         assert_eq!(tabbed.wrap_ranges.as_ref(), [0..3]);
         assert!(tabbed.fits_terminal_row);
 
-        let emoji = terminal_row_geometry("a👩🏽‍💻b", 4);
-        assert_eq!(emoji.wrap_ranges.as_ref(), [0.."a👩🏽‍💻b".len()]);
-        assert!(emoji.fits_terminal_row);
+        // 👩🏽‍💻 spans six grid cells (three wide components), so with a four-column row only "a"
+        // fits before the wrap and the sequence itself overflows its row like a long word.
+        let emoji_text = "a👩🏽‍💻b";
+        let emoji = terminal_row_geometry(emoji_text, 4);
+        let emoji_slices = emoji
+            .wrap_ranges
+            .iter()
+            .map(|range| &emoji_text[range.clone()])
+            .collect::<Vec<_>>();
+        assert_eq!(emoji_slices, ["a", "👩🏽‍💻", "b"]);
+        assert!(!emoji.fits_terminal_row);
 
-        let complex_emoji = terminal_row_geometry("🧑🏿‍🦰👩‍🦲🧔🏿‍♂️", 6);
-        assert_eq!(complex_emoji.wrap_ranges.as_ref(), [0.."🧑🏿‍🦰👩‍🦲🧔🏿‍♂️".len()]);
-        assert!(complex_emoji.fits_terminal_row);
+        let complex_text = "🧑🏿‍🦰👩‍🦲🧔🏿‍♂️";
+        let complex_emoji = terminal_row_geometry(complex_text, 6);
+        let complex_slices = complex_emoji
+            .wrap_ranges
+            .iter()
+            .map(|range| &complex_text[range.clone()])
+            .collect::<Vec<_>>();
+        assert_eq!(complex_slices, ["🧑🏿‍🦰", "👩‍🦲", "🧔🏿‍♂️"]);
+        assert!(!complex_emoji.fits_terminal_row);
 
         let multiline = terminal_row_geometry("a\nb", 20);
         assert_eq!(multiline.wrap_ranges.as_ref(), [0..1, 2..3]);
@@ -27422,21 +27607,28 @@ mod tests {
 
     #[test]
     fn terminal_wrap_keeps_emoji_clusters_intact() {
+        // The family emoji consumes eight grid cells; wrapping keeps it as one unbreakable
+        // cluster instead of splitting mid-sequence.
         let text = "ab👨‍👩‍👧‍👦cd";
         let ranges = terminal_hard_wrap_ranges(text, 4);
-        assert_eq!(ranges.len(), 2);
-        assert_eq!(&text[ranges[0].clone()], "ab👨‍👩‍👧‍👦");
-        assert_eq!(&text[ranges[1].clone()], "cd");
+        let slices = ranges
+            .iter()
+            .map(|range| &text[range.clone()])
+            .collect::<Vec<_>>();
+        assert_eq!(slices, ["ab", "👨‍👩‍👧‍👦", "cd"]);
     }
 
     #[test]
     fn terminal_column_hit_testing_never_splits_emoji_cluster() {
+        // 👍🏽 occupies four grid cells (columns 1..5), so columns inside that span resolve to
+        // the cluster's start and "B" begins at column 5.
         let text = "A👍🏽B";
         let emoji_start = text.find('👍').expect("emoji start");
         assert_eq!(byte_offset_for_terminal_column(text, 1), emoji_start);
         assert_eq!(byte_offset_for_terminal_column(text, 2), emoji_start);
+        assert_eq!(byte_offset_for_terminal_column(text, 3), emoji_start);
         assert_eq!(
-            byte_offset_for_terminal_column(text, 3),
+            byte_offset_for_terminal_column(text, 5),
             text.find('B').expect("B")
         );
     }
@@ -27483,6 +27675,95 @@ mod tests {
         let slice = styled_line_slice(&line, start..end).expect("styled slice");
         assert_eq!(slice.plain_text(), "☁️");
         assert_eq!(slice.runs[0].cell_widths, vec![2]);
+    }
+
+    #[test]
+    fn styled_run_grapheme_spans_consume_cell_widths_by_grid_groups() {
+        // cell_widths carries ONE entry per CELL; the ZWJ sequence owns two of them and must
+        // consume both instead of zipping against its single cluster index.
+        let run = StyledRun {
+            text: "x🧑‍💻y".to_owned(),
+            style: TextStyle::default(),
+            hyperlink: None,
+            cell_widths: vec![1, 2, 2, 1],
+        };
+        let spans = styled_run_grapheme_spans(&run);
+        assert_eq!(
+            spans
+                .iter()
+                .map(|(offset, grapheme, width)| (*offset, *grapheme, *width))
+                .collect::<Vec<_>>(),
+            vec![(0, "x", 1), (1, "🧑‍💻", 4), (12, "y", 1)]
+        );
+    }
+
+    #[test]
+    fn styled_run_grapheme_spans_fall_back_to_emulator_accounting_without_metadata() {
+        let run = StyledRun {
+            text: "🔥x".to_owned(),
+            style: TextStyle::default(),
+            hyperlink: None,
+            cell_widths: Vec::new(),
+        };
+        assert_eq!(
+            styled_run_grapheme_spans(&run),
+            vec![(0, "🔥", 2), (4, "x", 1)]
+        );
+    }
+
+    #[test]
+    fn multi_cell_cluster_keeps_later_wrap_boundaries_on_the_grid() {
+        // Regression for the cross-row contamination from iteration 128: counting the ZWJ
+        // sequence as two columns made this whole line look five columns wide and merged its
+        // wrap row, dragging every later boundary of the block off the grid.
+        let line = StyledLine {
+            runs: vec![StyledRun {
+                text: "A🧑‍💻BCDEF".to_owned(),
+                style: TextStyle::default(),
+                hyperlink: None,
+                cell_widths: vec![1, 2, 2],
+            }],
+            wrapped: false,
+        };
+        let text = line.plain_text();
+        let ranges = styled_line_hard_wrap_ranges(&line, 5);
+        let slices = ranges
+            .iter()
+            .map(|range| &text[range.clone()])
+            .collect::<Vec<_>>();
+        assert_eq!(slices, ["A🧑‍💻", "BCDEF"]);
+    }
+
+    #[test]
+    fn terminal_grid_fragments_pin_wide_clusters_and_symbols() {
+        let fragments = terminal_grid_fragments("ab🔥c");
+        assert_eq!(fragments.len(), 3);
+        assert_eq!(
+            fragments
+                .iter()
+                .map(|fragment| match fragment {
+                    TerminalRunFragment::Text(text) => (text.as_str(), 1usize),
+                    TerminalRunFragment::Pinned { text, cells } => (text.as_str(), *cells),
+                })
+                .collect::<Vec<_>>(),
+            vec![("ab", 1), ("🔥", 2), ("c", 1)]
+        );
+
+        // A VS16 symbol pair stays one grid cell but still pins: symbol-font advances are not
+        // guaranteed to equal the monospace cell width.
+        let fragments = terminal_grid_fragments("⚙️!");
+        assert_eq!(fragments.len(), 2);
+        assert!(matches!(
+            &fragments[0],
+            TerminalRunFragment::Pinned { cells: 1, .. }
+        ));
+
+        // A ZWJ sequence pins to its full four-cell footprint.
+        let fragments = terminal_grid_fragments("a🧑‍💻");
+        assert!(matches!(
+            &fragments[1],
+            TerminalRunFragment::Pinned { cells: 4, .. }
+        ));
     }
 
     #[test]

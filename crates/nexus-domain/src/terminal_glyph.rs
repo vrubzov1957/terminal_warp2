@@ -1,9 +1,10 @@
 //! Shared terminal glyph/fallback policy derived from the supplied Warp reference snapshot.
 //!
-//! The authoritative emulator still owns PTY cursor and wrapping. Semantic block presentation may
-//! narrow a plain, single-scalar fallback glyph when the emulator's Unicode table marks it wide but
-//! the reference fallback is a monospace/symbol cell. This never rewrites the Unicode scalar and it
-//! never applies to explicit VS16/ZWJ/keycap sequences or ordinary CJK/wide text.
+//! The authoritative emulator still owns PTY cursor, wrapping, and every cell width: fallback
+//! roles decide only WHICH bundled font draws a grapheme, never how many grid cells it occupies.
+//! Presentation concerns (font choice, glyph overhang) must not rewrite layout — programs pad
+//! their rows against their own width tables, so any producer-side narrowing shifts every later
+//! column exactly like the emoji-width bug this module's old compaction policy caused.
 
 use std::cmp::Ordering;
 
@@ -82,38 +83,6 @@ pub fn fallback_role_for_grapheme(grapheme: &str) -> Option<TerminalFallbackRole
         fallback_role_for_scalar(first)
     } else {
         None
-    }
-}
-
-/// Returns the cell span used by Nexus semantic-block presentation for a terminal grapheme.
-///
-/// Warp resolves many plain symbols (including U+26A1 HIGH VOLTAGE SIGN) to a terminal-oriented
-/// fallback family, while the supplied Warp visual reference does not show the extra semantic-block
-/// column observed in Nexus for those cases. Keep the emulator authoritative for PTY state,
-/// but let the semantic block use one presentation cell for a *plain single scalar* that is covered
-/// by one of the deterministic Warp-compatible fallback families Nexus actually bundles.
-///
-/// The glyph is painted at normal terminal font size and may overhang the cell. Explicit emoji
-/// sequences and unmapped wide text keep the model width.
-#[must_use]
-pub fn terminal_presentation_cell_width(grapheme: &str, model_cell_width: u8) -> u8 {
-    if model_cell_width <= 1 {
-        return model_cell_width.max(1);
-    }
-    if grapheme.contains('\u{fe0f}')
-        || grapheme.contains('\u{200d}')
-        || grapheme.contains('\u{20e3}')
-    {
-        return model_cell_width;
-    }
-    let mut characters = grapheme.chars();
-    let Some(first) = characters.next() else {
-        return model_cell_width;
-    };
-    if characters.next().is_none() && fallback_role_for_scalar(first).is_some() {
-        1
-    } else {
-        model_cell_width
     }
 }
 
@@ -212,21 +181,6 @@ mod tests {
             fallback_role_for_grapheme("👩‍💻"),
             Some(TerminalFallbackRole::Emoji)
         );
-    }
-
-    #[test]
-    fn plain_reference_fallback_glyphs_compact_without_touching_wide_text_or_sequences() {
-        assert_eq!(terminal_presentation_cell_width("✅", 2), 1);
-        assert_eq!(terminal_presentation_cell_width("⏩", 2), 1);
-        assert_eq!(terminal_presentation_cell_width("⏳", 2), 1);
-        assert_eq!(terminal_presentation_cell_width("🔄", 2), 1);
-        assert_eq!(terminal_presentation_cell_width("⚡", 2), 1);
-        assert_eq!(terminal_presentation_cell_width("⌘", 2), 1);
-        assert_eq!(terminal_presentation_cell_width("👩‍💻", 2), 2);
-        assert_eq!(terminal_presentation_cell_width("✅\u{fe0f}", 2), 2);
-        assert_eq!(terminal_presentation_cell_width("界", 2), 2);
-        assert_eq!(terminal_presentation_cell_width("⎰", 2), 2);
-        assert_eq!(terminal_presentation_cell_width("⠋", 1), 1);
     }
 
     #[test]

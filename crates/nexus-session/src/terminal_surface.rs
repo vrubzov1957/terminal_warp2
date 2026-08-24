@@ -17,15 +17,12 @@ use alacritty_terminal::{
 };
 use nexus_domain::{
     BlockId, RgbColor, StyledLine, StyledRun, TerminalDimensions, TerminalModes, TerminalPalette,
-    TextStyle, fallback_role_for_grapheme, terminal_presentation_cell_width,
+    TextStyle,
 };
 use parking_lot::Mutex;
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{
-        Arc, OnceLock,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -150,46 +147,6 @@ struct ReflowCarryover {
 
 const TERMINAL_REPLY_EVENT_LIMIT: usize = 64;
 const TERMINAL_REPLY_BYTES_LIMIT: usize = 64 * 1024;
-const TERMINAL_PRESENTATION_WIDTH_LOG_INTERVAL: u64 = 512;
-const TERMINAL_PRESENTATION_WIDTH_TRACE_INTERVAL: u64 = 128;
-static TERMINAL_PRESENTATION_WIDTH_ADJUSTMENTS: AtomicU64 = AtomicU64::new(0);
-static TERMINAL_LAYOUT_TRACE_ENABLED: OnceLock<bool> = OnceLock::new();
-
-fn terminal_layout_trace_enabled() -> bool {
-    *TERMINAL_LAYOUT_TRACE_ENABLED.get_or_init(|| {
-        matches!(
-            std::env::var("NEXUS_TERMINAL_LAYOUT_TRACE").as_deref(),
-            Ok("1")
-        )
-    })
-}
-
-fn trace_terminal_presentation_width_adjustment(grapheme: &str, model_width: u8, visual_width: u8) {
-    if model_width == visual_width {
-        return;
-    }
-    let count = TERMINAL_PRESENTATION_WIDTH_ADJUSTMENTS.fetch_add(1, Ordering::Relaxed) + 1;
-    let explicit_trace = terminal_layout_trace_enabled();
-    if count == 1
-        || count.is_multiple_of(TERMINAL_PRESENTATION_WIDTH_LOG_INTERVAL)
-        || (explicit_trace && count.is_multiple_of(TERMINAL_PRESENTATION_WIDTH_TRACE_INTERVAL))
-    {
-        let codepoints = grapheme
-            .chars()
-            .map(|character| format!("U+{:04X}", u32::from(character)))
-            .collect::<Vec<_>>()
-            .join(" ");
-        tracing::debug!(
-            target: "nexus::terminal_layout",
-            adjustments = count,
-            codepoints = %codepoints,
-            model_cell_width = model_width,
-            presentation_cell_width = visual_width,
-            fallback_role = ?fallback_role_for_grapheme(grapheme),
-            "terminal block presentation compacted a Warp-mapped fallback glyph without changing the PTY scalar"
-        );
-    }
-}
 
 #[derive(Clone, Debug, Default)]
 struct SurfaceEvents {
@@ -569,7 +526,6 @@ impl TerminalSurfaceHandle {
                     i32::try_from(end_relative).unwrap_or(i32::MAX),
                     pre_budget,
                     true,
-                    true,
                 );
                 let first_absolute = history.saturating_add(i64::from(first_grid_line));
                 let front_loss =
@@ -689,7 +645,6 @@ fn frame_for_block_locked(
         end_line,
         grid_budget,
         trim_trailing_blank_rows,
-        true,
     );
     let first_absolute = history.saturating_add(i64::from(first_grid_line));
     let anchor_absolute = anchor.map_or(first_absolute, |anchor| anchor.absolute_line);
@@ -758,7 +713,6 @@ fn capture_reflow_carryover(state: &mut TerminalSurfaceState, max_live_lines: us
         end_line,
         max_live_lines.max(1),
         true,
-        true,
     );
     let truncated_before = first_grid_line > start_line;
     match state.reflow_carryover.take() {
@@ -817,7 +771,6 @@ fn snapshot_rows(
     end_line: i32,
     max_lines: usize,
     trim_trailing_blank_rows: bool,
-    compact_reference_fallback: bool,
 ) -> (Vec<StyledLine>, i32) {
     if max_lines == 0 {
         return (Vec::new(), start_line);
@@ -835,7 +788,7 @@ fn snapshot_rows(
         .max(earliest);
 
     let mut lines = (bounded_start..=requested_end)
-        .map(|line| styled_line_from_grid(term, line, compact_reference_fallback))
+        .map(|line| styled_line_from_grid(term, line))
         .collect::<Vec<_>>();
 
     if trim_trailing_blank_rows {
@@ -851,15 +804,11 @@ fn snapshot_rows(
 
 fn snapshot_viewport_rows(term: &Term<SurfaceEvents>) -> Vec<StyledLine> {
     (0..term.screen_lines())
-        .map(|line| styled_line_from_grid(term, i32::try_from(line).unwrap_or(i32::MAX), false))
+        .map(|line| styled_line_from_grid(term, i32::try_from(line).unwrap_or(i32::MAX)))
         .collect()
 }
 
-fn styled_line_from_grid(
-    term: &Term<SurfaceEvents>,
-    line: i32,
-    compact_reference_fallback: bool,
-) -> StyledLine {
+fn styled_line_from_grid(term: &Term<SurfaceEvents>, line: i32) -> StyledLine {
     let grid = term.grid();
     let mut runs = Vec::<StyledRun>::new();
     let mut wrapped = false;
@@ -902,19 +851,16 @@ fn styled_line_from_grid(
                 text.extend(zerowidth.iter().copied());
             }
         }
-        let model_width = if cell.flags.contains(Flags::WIDE_CHAR) {
+        // The grid is the single source of layout truth, exactly like Warp: every cell
+        // contributes its emulator width (wide pairs count both halves even though the
+        // spacer half is skipped as text), so programs that padded lines against their
+        // own width tables keep their columns aligned here. Presentation concerns —
+        // which font draws a glyph, or whether it may overhang — never rewrite layout.
+        let width = if cell.flags.contains(Flags::WIDE_CHAR) {
             2
         } else {
             1
         };
-        let width = if compact_reference_fallback {
-            terminal_presentation_cell_width(&text, model_width)
-        } else {
-            model_width
-        };
-        if compact_reference_fallback {
-            trace_terminal_presentation_width_adjustment(&text, model_width, width);
-        }
         let style = style_from_cell(cell);
         let hyperlink = cell.hyperlink().map(|link| link.uri().to_owned());
         if let Some(last) = runs.last_mut()
@@ -1300,7 +1246,7 @@ mod tests {
     }
 
     #[test]
-    fn block_snapshot_compacts_reference_fallback_glyphs_but_viewport_keeps_model_cells() {
+    fn block_snapshot_keeps_model_cells_for_every_glyph_class_like_the_viewport() {
         let surface = TerminalSurfaceHandle::new(
             TerminalDimensions {
                 cols: 16,
@@ -1314,29 +1260,27 @@ mod tests {
         surface.reanchor_block_at_cursor(block);
         surface.advance("A✅B🔄C界D".as_bytes());
 
-        let block_frame = surface.frame_for_active_block(100);
-        let block_line = &block_frame.lines[0];
-        assert_eq!(block_line.plain_text().trim_end(), "A✅B🔄C界D");
-        let block_widths = block_line
+        // Block frames and viewport frames must agree with the emulator grid: fallback
+        // fonts may change which glyph is drawn, never how many cells it occupies. A
+        // program padding its rows against modern width tables (rich, Python wcwidth)
+        // otherwise loses a column after every fallback-armed emoji.
+        let block_widths = surface.frame_for_active_block(100).lines[0]
             .runs
             .iter()
             .flat_map(|run| run.cell_widths.iter().copied())
             .collect::<Vec<_>>();
-        // Block presentation compacts plain Warp-mapped fallback glyphs; real CJK wide characters stay wide.
-        assert!(block_widths.starts_with(&[1, 1, 1, 1, 1, 2, 1]));
+        assert!(block_widths.starts_with(&[1, 2, 1, 2, 1, 2, 1]));
 
-        let viewport = surface.frame_for_viewport();
-        let viewport_widths = viewport.lines[0]
+        let viewport_widths = surface.frame_for_viewport().lines[0]
             .runs
             .iter()
             .flat_map(|run| run.cell_widths.iter().copied())
             .collect::<Vec<_>>();
-        // Classic/alternate-screen painting remains a literal view of alacritty's cursor grid.
         assert!(viewport_widths.starts_with(&[1, 2, 1, 2, 1, 2, 1]));
     }
 
     #[test]
-    fn block_snapshot_compacts_warp_nerd_lightning_without_changing_viewport_model_width() {
+    fn completed_block_freeze_keeps_model_cells_too() {
         let surface = TerminalSurfaceHandle::new(
             TerminalDimensions {
                 cols: 8,
@@ -1348,21 +1292,59 @@ mod tests {
         let block = BlockId::new();
         surface.begin_block(block);
         surface.reanchor_block_at_cursor(block);
-        surface.advance("A⚡B".as_bytes());
+        surface.advance("A⚡B\r\n".as_bytes());
 
-        let block_widths = surface.frame_for_active_block(100).lines[0]
+        let widths = surface.frame_for_completed_block(100).lines[0]
             .runs
             .iter()
             .flat_map(|run| run.cell_widths.iter().copied())
             .collect::<Vec<_>>();
-        assert!(block_widths.starts_with(&[1, 1, 1]));
+        assert!(widths.starts_with(&[1, 2, 1]));
+    }
 
-        let viewport_widths = surface.frame_for_viewport().lines[0]
-            .runs
-            .iter()
-            .flat_map(|run| run.cell_widths.iter().copied())
-            .collect::<Vec<_>>();
-        assert!(viewport_widths.starts_with(&[1, 2, 1]));
+    #[test]
+    fn wide_emoji_mid_line_keeps_following_columns_on_the_grid() {
+        use unicode_width::UnicodeWidthChar;
+
+        let surface = TerminalSurfaceHandle::new(
+            TerminalDimensions {
+                cols: 12,
+                rows: 3,
+                ..TerminalDimensions::default()
+            },
+            1_000,
+        );
+        let block = BlockId::new();
+        surface.begin_block(block);
+        surface.reanchor_block_at_cursor(block);
+        // Grid layout: A@0, 🔥@1(+spacer@2), B@3, |@4 — the pipe must stay at the
+        // emulator's column 4, matching what a program assuming a 2-cell emoji expects.
+        surface.advance("A🔥B|".as_bytes());
+
+        let line = &surface.frame_for_active_block(100).lines[0];
+        let mut columns = Vec::new();
+        let mut col = 0usize;
+        for run in &line.runs {
+            let mut widths = run.cell_widths.iter();
+            for (_off, cluster) in
+                unicode_segmentation::UnicodeSegmentation::grapheme_indices(run.text.as_str(), true)
+            {
+                let cells = cluster
+                    .chars()
+                    .filter(|c| c.width().unwrap_or(0) > 0)
+                    .count()
+                    .max(1);
+                let span: usize = (0..cells)
+                    .map(|_| widths.next().map_or(1, |&v| usize::from(v)))
+                    .sum();
+                if cluster == "|" {
+                    columns.push(col);
+                }
+                col += span;
+            }
+        }
+        assert_eq!(columns, vec![4]);
+        assert_eq!(line.plain_text(), "A🔥B|");
     }
 
     #[test]

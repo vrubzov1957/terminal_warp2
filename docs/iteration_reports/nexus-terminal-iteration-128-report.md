@@ -5,7 +5,7 @@
 **DONE (код) + ручная приемка на живом приложении за пользователем**
 
 Все четыре нативные проверки проходят на рабочем дереве: `fmt`, `check`, `clippy -D warnings`,
-`test --workspace` — **554 passed / 0 failed** (до итерации падали 9 тестов в трех крейтах и
+`test --workspace` — **567 passed / 0 failed** (до итерации падали 9 тестов в трех крейтах и
 clippy был технически невозможен на `nexus-ui`). Исправлены обе целевые ошибки итерации
 (рассинхрон размера фуллскрин-TUI при ресайзе; дрейф символьных позиций у правого края),
 а также найдена и устранена блокировка клавиатурного ввода для фуллскрин vim-подобных
@@ -171,14 +171,142 @@ output-сетку, на `command_finished` Warp делает force `exit_alt_scr
 «foreground key handler invoked» удален (контракт подтвержден живой приемкой);
 env-гейтнутый наблюдатель `NEXUS_KEY_TRACE=1` (workspace.rs) сохранен.
 
+## 9. Ширина строк с эмодзи-глифами (пост-приемочный круг)
+
+Симптом владельца (term_emo1.png): в rich/Live-выводе строки с эмодзи сдвигаются на 1–4
+колонки, и через 1–2 кадра перерисовки «едет» ширина СОСЕДНИХ строк без единого глифа —
+хвосты строк, правое выравнивание, переносы.
+
+История диагноза честно: раунд 1 (рендер, §9.2) был НЕОБХОДИМ, но после него владелец
+подтвердил «ничего не поменялось», и логи показали 100% direct-кадров при нуле фолбэков —
+значит, виноват не путь отрисовки. Настоящий корень найден во втором раунде (§9.3–9.4):
+НАШ СОБСТВЕННЫЙ ПРОДЮСЕР кадров понижал ширины ячеек для «презентационной компакции».
+
+### 9.1. Принцип Warp (сверено по `_agent/.warp`): геометрия сетки священна
+
+Warp стабилен потому, что у него ОДИН терминальный путь рендеринга, и тот — сеточный,
+и НИКТО не переписывает сеточную геометрию ради презентации:
+- ширина ячейки решается один раз эмулятором: `cell_width = 1 + WIDE_CHAR`
+  (`warp_terminal/src/model/grid/flat_storage/grapheme.rs:44`);
+- размер ячейки в пикселях — advance глифа «m», округленный, `.max(1.)`
+  (`app/src/terminal/grid_size_util.rs`);
+- `paint_line` ставит КАЖДЫЙ глиф в `character_index_to_cell_map[index] × cell_width`
+  (`app/src/terminal/grid_renderer.rs:1495-1518`) — shaped advances ОТБРАСЫВАЮТСЯ;
+  пути с «естественными» метриками шрифта не существует в принципе.
+Контракт: глиф может визуально переехать свою полосу, но никогда не двигает соседние
+ячейки и не меняет TUI-верстку.
+
+Знаменитый VS16-апгрейд Warp'а (`ansi_handler.rs:184-250`: zero-width глиф с
+`raw_content().width()==2` → WIDE_CHAR + спейсер) — МЕРТВЫЙ КОД в продакшене: приложение
+сидит на unicode-width 0.1.x (`Cargo.toml:341` → lockfile 0.1.14), где `"⚙️".width()==1`
+(нет sequence-awareness), условие апгрейда никогда не стреляет; zsh-гейт
+(`block.rs:2623: supports_emoji_presentation_selector = shell_type != Zsh`) тем более
+неактуален. Апстримного «фикса таблиц» не существует: alacritty PR #8932 (ретроактивное
+расширение VS16-пар) ЗАКРЫТ без мержа. Поэтому вендорить/патчить alacritty_terminal
+не потребовалось вовсе — сетка была права всегда (решающая эмпирика в §9.3).
+
+### 9.2. Раунд 1 — рендер (необходим, но недостаточен)
+
+Эмпирика: rich 14.2 `cell_len` совпадает с alacritty/unicode-width по всем эмодзи из
+скриншота → рассинхрон таблиц ширин ИСКЛЮЧЕН.
+
+Дефект А — зип кластеров с ячейками. `styled_line_from_grid` пишет текст ячеек подряд,
+а `cell_widths` — ПО ЗАПИСИ НА ЯЧЕЙКУ. ZWJ-последовательность «🧑‍💻» — это ОДИН графемный
+кластер на ДВУХ широких ячейках (`cell_widths=[2,2]`). Все потребители зиповали
+`graphemes().enumerate()` c `cell_widths.get(cluster_index)` + `.clamp(1,2)` → кластер
+получал ширину только ведущей ячейки:
+- прямая сцена ставила следующий глиф на колонку +2 вместо +4 → горизонтальный сдвиг;
+- жесткий перенос считал строку короче → границы переносов последующих строк съезжали —
+  в т.ч. строк БЕЗ эмодзи;
+- байт↔колонка мэппинги (выделение, клик) дрейфовали так же.
+
+Дефект В — естественные advances в DOM-путях: advance эмодзи (~1–1.45 em) ≠ ровно
+2 ячейки → та же арифметика съезжала после scene-reject и на завершенных блоках.
+
+Исправление раунда 1: единая формула ширины кластера = СУММА per-char unicode-width
+(«🧑‍💻»=4, «⚙️»=1, «🔥»=2); `styled_run_grapheme_spans(run)` потребляет авторитетные
+`cell_widths` ПО ГРУППАМ ЯЧЕЕК кластера (fallback на формулу при десинке); все
+потребители переведены (сцена, hard-wrap, оба мэппинга); grid-faithful фрагменты
+`terminal_grid_fragments` для DOM-путей — узкие base-фрагменты текут моноширинно,
+широкие кластеры пинятся боксом ровно `cells × cell_width_px`, арт — absolute-ребенком.
+
+Тесты раунда 1: `zwj_sequence_consumes_authoritative_multi_cell_widths_in_scene_source`,
+`styled_run_grapheme_spans_consume_cell_widths_by_grid_groups`,
+`styled_run_grapheme_spans_fall_back_to_emulator_accounting_without_metadata`,
+`multi_cell_cluster_keeps_later_wrap_boundaries_on_the_grid`,
+`terminal_grid_fragments_pin_wide_clusters_and_symbols`; обновлены под сеточную истину
+`complex_emoji_sequences_consume_every_grid_cell_like_the_emulator`,
+кейсы `terminal_row_geometry_computes_wraps_and_fit_together`,
+`terminal_wrap_keeps_emoji_clusters_intact`,
+`terminal_column_hit_testing_never_splits_emoji_cluster`.
+
+### 9.3. Почему после раунда 1 ничего не изменилось
+
+Рендер стал сеточно-верным — но кадры ему готовил ПРОДЮСЕР, который сам искажал сетку.
+`styled_line_from_grid` принимал флаг `compact_reference_fallback`, и при нем вызывал
+`terminal_presentation_cell_width` (nexus-domain): одиночный скалярный глиф из fallback-армии
+Warp (✅⏩⏳🔄⚡⌘…) с модельной шириной 2 ПОНИЖАЛСЯ до 1 («презентационная компакция»).
+Флаг передавали ВСЕ ТРИ блочных пути кадров — активный кадр, заморозка завершенного блока,
+reflow carry-over; только viewport-путь (`snapshot_viewport_rows`) оставался модельным.
+Итог: каждая строка блока с mid-line wide-эмодзи становилась короче на одну ячейку в
+`cell_widths`, сеточно-верный рендер честно сдвигал хвост влево; перенос/мэппинги,
+считающие по тем же `cell_widths`, разъезжались на строках БЕЗ глифов (rich перерисовывает
+Live тиками целиком) — механика «заражения соседей» через кадры.
+
+Решающая эмпирика (воспроизводима): реальный PTY-поток rich Progress владельца (306 КБ)
++ реплей через ванильный `alacritty_terminal::Term` 131×32 → разделители `|` всех строк на
+колонках `[0,126,128]`. Тот же поток через наш `TerminalSurfaceHandle` ДО фикса → 🔥-строка
+на `[0,125,127]`, `cell_widths` все единичные (компакция съела ячейку). ПОСЛЕ фикса — все
+строки `[0,126,128]`, у рана с 🔥 ширина 2. Сетка невиновна всегда; виноват был продюсер.
+
+### 9.4. Исправление раунда 2: продюсер больше не трогает геометрию
+
+- Удалена `terminal_presentation_cell_width` (nexus-domain/src/terminal_glyph.rs) вместе с
+  кодифицирующим тестом и всей телеметрией компакции в nexus-session (статические счетчики,
+  OnceLock-трассировка, интервалы логирования).
+- `snapshot_rows` / `styled_line_from_grid` потеряли параметр `compact_reference_fallback`;
+  ширина каждой ячейки теперь безусловно модельная: `WIDE_CHAR → 2`, иначе `1` (спейсерные
+  половины wide-пар пропускаются как текст, но их ячейка учтена в `cell_widths` пары).
+  Все три места вызова приведены к новой сигнатуре.
+- Док-контракты переписаны под принцип «сетка священна»: роли fallback выбирают ШРИФТ,
+  никогда — число ячеек (nexus-domain/src/terminal_glyph.rs, terminal_surface.rs).
+- Два теста, закреплявших компакцию
+  (`block_snapshot_compacts_reference_fallback_glyphs_but_viewport_keeps_model_cells`,
+  `block_snapshot_compacts_warp_nerd_lightning_without_changing_viewport_model_width`),
+  переписаны в инвариант модельных ширин на ОБОИХ путях:
+  `block_snapshot_keeps_model_cells_for_every_glyph_class_like_the_viewport`
+  («A✅B🔄C界D» → `[1,2,1,2,1,2,1]` в блоке и viewport), `completed_block_freeze_keeps_model_cells_too`.
+- Новая регрессия колоночной целостности:
+  `wide_emoji_mid_line_keeps_following_columns_on_the_grid` — «A🔥B|» держит `|` ровно на
+  колонке 4 сетки.
+- Replay-харнесс вынесен из тестового модуля в постоянный инструмент
+  `crates/nexus-session/examples/replay_probe.rs` (поток × колонки × маркер-символ →
+  клеточные колонки маркера) — тот же замер, что и ванильной сеткой.
+
+### 9.5. Ограничение честности (без изменений)
+
+Расхождение «программа насчитала ≠ сетка» (например, wcwidth считает «⚙️»=2 против сеточной 1)
+существует и в Warp — это баг программы, не рендерера; мы теперь гарантированно показываем
+РОВНО то, что лежит в сетке, на всех путях, и продюсер это тоже гарантирует тестами.
+
 ## Измененные файлы
 
 - `.cargo/config.toml` — [patch.crates-io]/[resolver]
-- `crates/nexus-session/src/terminal_surface.rs` — intersects, cell-level trim, damage-extents
+- `crates/nexus-session/src/terminal_surface.rs` — intersects, cell-level trim, damage-extents;
+  раунд 2: удалена компакция презентации (`compact_reference_fallback`, телеметрия), модельные
+  ширины безусловно на всех путях кадров, тесты-инварианты
+- `crates/nexus-domain/src/terminal_glyph.rs` — раунд 2: удалена
+  `terminal_presentation_cell_width`; роли fallback = только выбор шрифта; док-контракт
+- `crates/nexus-session/Cargo.toml` — dev-deps unicode-segmentation/unicode-width
+  (тесты инвариантов ширины и `replay_probe`)
+- `crates/nexus-session/examples/replay_probe.rs` — НОВЫЙ: реплей PTY-потока через продакшн-
+  поверхность с печатью клеточных колонок маркера (инструмент регрессий верстки)
 - `crates/nexus-session/src/{lib,session,profile}.rs` — сопутствующие правки/тесты
 - `crates/nexus-terminal/src/projection.rs` — alt-capture preservation, DECTCEM, clamp, тесты
 - `crates/nexus-terminal/src/synchronized_output.rs` — clippy-полировка
-- `crates/nexus-ui/src/pane.rs` — ввод TUI, decoration-merge, label, LiveSurfaceOutput, тесты
+- `crates/nexus-ui/src/pane.rs` — ввод TUI, decoration-merge, label, LiveSurfaceOutput,
+  grid-faithful ширина глифов: `styled_run_grapheme_spans`, фрагменты-пины для DOM-путей,
+  тесты
 - `crates/nexus-ui/src/{workspace,actions,native_window,semantic_output,theme}.rs` — pedantic
 - `crates/nexus-domain/src/session.rs`, `crates/nexus-history/src/lib.rs` — полировка
 - `crates/nexus-ssh/src/{model,openssh}.rs` — полировка
@@ -206,8 +334,11 @@ env-гейтнутый наблюдатель `NEXUS_KEY_TRACE=1` (workspace.rs)
 ./scripts/cargo-nexus.sh check --workspace --all-targets --all-features        → Finished, 0 errors
 ./scripts/cargo-nexus.sh clippy --workspace --all-targets --all-features -- -D warnings
                                                                                → Finished, 0 warnings
-./scripts/cargo-nexus.sh test  --workspace --all-features                      → TOTAL passed=562 failed=0
+./scripts/cargo-nexus.sh test  --workspace --all-features                      → TOTAL passed=567 failed=0
 ```
+
+(После фикса п. 9 батарея прогонена заново в полном составе — те же четыре команды,
+итог 567 passed / 0 failed; до п. 9 было 562.)
 
 До итерации: clippy на `nexus-ui` падал (13×E0599, потерянный patch-path), тесты — 9 FAIL
 (4×terminal_surface, 4×pane, 1×projection) + 1×nexus-update; все атрибутированы A/B против
@@ -244,6 +375,23 @@ HEAD как докоммитные и починены в этой итерац�
    «<команда> — completed successfully: <последняя строка>».
 4. Ретенционные плашки (если вообще воспроизвести >100k строк) — приглушенного цвета,
    не желтые.
+
+Протокол repro для фикса п. 9 (ширина эмодзи; требует пересборки и перезапуска):
+
+1. rich/Live-вывод с эмодзи в строках (как в term_emo1.png: прогресс-бары, 🔥/⌛/🧑‍💻 в
+   именах): хвосты строк с эмодзи НЕ сдвинуты относительно соседних; бар и правое
+   выравнивание (`100% | 0:00:00`) на одних колонках во всех строках — включая активный
+   (живой) блок, а не только завершенный.
+2. Строки БЕЗ глифов в том же блоке не меняют ширину/переносы от кадра к кадру, когда
+   rich обновляет соседние строки с эмодзи.
+3. Завершенный блок с эмодзи-строками (Rich-путь) — та же колоночная целостность.
+4. Выделение мышью и Cmd-клик по путям в строках с ZWJ-эмодзи попадают в правильные
+   байты (мэппинг колонок исправлен).
+5. Косметика пинов на приемке: цветные фоны run'ов вокруг эмодзи покрывают ровно
+   ячейки сетки; сам глиф может выступать за свою полосу — это контракт Warp.
+6. Инструментальная проверка без GUI: `cargo run -p nexus-session --example replay_probe --
+   <поток.bin> <колонки> "|"` — клеточные колонки маркера обязаны совпадать с реплеем того же
+   потока через ванильный alacritty (для потока из term_emo1.png: `[0,126,128]` на всех строках).
 
 ## Известные ограничения
 
