@@ -1636,6 +1636,10 @@ struct TimelineViewportPipeline {
     cache_evictions: u64,
     reported_cache_misses: u64,
     reported_cache_evictions: u64,
+    /// Bounded event log of direct-scene rejects since the previous performance sample.
+    /// Counters say how often the direct path fell back; the ordered events say what
+    /// happened around each fallback, which is what a one-frame flicker repro needs.
+    recent_scene_rejects: std::collections::VecDeque<TerminalSceneRejectReason>,
 }
 
 impl TimelineViewportPipeline {
@@ -2133,6 +2137,11 @@ impl TimelineViewportPipeline {
     }
 
     fn record_terminal_scene_reject(&mut self, reason: TerminalSceneRejectReason) {
+        const RECENT_SCENE_REJECT_LIMIT: usize = 16;
+        if self.recent_scene_rejects.len() >= RECENT_SCENE_REJECT_LIMIT {
+            self.recent_scene_rejects.pop_front();
+        }
+        self.recent_scene_rejects.push_back(reason);
         let activity = &mut self.glyph_atlas.activity;
         activity.terminal_chunk_fallbacks = activity.terminal_chunk_fallbacks.saturating_add(1);
         activity.terminal_chunk_source_fallbacks =
@@ -2332,6 +2341,12 @@ impl TimelineViewportPipeline {
 
     fn take_glyph_activity(&mut self) -> TimelineGlyphActivity {
         self.glyph_atlas.take_activity()
+    }
+
+    fn take_recent_scene_rejects(
+        &mut self,
+    ) -> std::collections::VecDeque<TerminalSceneRejectReason> {
+        std::mem::take(&mut self.recent_scene_rejects)
     }
 
     fn requested_or_materialized_range(&self) -> Option<std::ops::Range<usize>> {
@@ -2872,16 +2887,32 @@ fn output_replacement_damage(
     next: &[StyledLine],
 ) -> TimelineOutputMerge {
     let previous_len = previous.len();
-    let shared = previous_len.min(next.len());
-    let first_changed = (0..shared).find(|index| previous.get(*index) != next.get(*index));
-    if let Some(first_changed) = first_changed {
+    let next_len = next.len();
+    let shared = previous_len.min(next_len);
+    if let Some(first_changed) = (0..shared).find(|index| previous.get(*index) != next.get(*index))
+    {
+        // Progress-style redraws rewrite a handful of trailing rows out of a long tail, so
+        // trim the unchanged back edge instead of invalidating every chunk after the first
+        // change. Rows between the two edges stay inside the recorded range even when
+        // individually equal; their content-keyed paint caches absorb that without rebuilding.
+        let last_changed = (first_changed..shared)
+            .rev()
+            .find(|index| previous.get(*index) != next.get(*index))
+            .map_or(first_changed, |index| index + 1);
         let mut merge = TimelineOutputMerge::default();
-        merge.record_range(first_changed, previous_len.max(next.len()));
+        let end = if previous_len == next_len {
+            last_changed
+        } else {
+            // A length change can shift every row after the first edit; keep the full tail.
+            previous_len.max(next_len)
+        };
+        merge.record_range(first_changed, end);
         return merge;
     }
-    if previous_len != next.len() {
+    // Pure append (or pure shrink): every shared row is byte-identical.
+    if previous_len != next_len {
         let mut merge = TimelineOutputMerge::default();
-        merge.record_range(shared, previous_len.max(next.len()).max(1));
+        merge.record_range(shared, previous_len.max(next_len).max(1));
         return merge;
     }
     TimelineOutputMerge::default()
@@ -2987,6 +3018,10 @@ struct PanePerformanceMetrics {
     terminal_source_reject_control: u64,
     terminal_source_reject_capacity: u64,
     terminal_source_reject_glyph: u64,
+    /// Bounded event log of scene rejects since the previous performance sample. Counters
+    /// say how often the direct path fell back; this says what happened around each
+    /// fallback, which is the evidence a one-frame flicker repro needs.
+    recent_scene_rejects: std::collections::VecDeque<TerminalSceneRejectReason>,
     source_build_samples: u64,
     source_build_total_ns: u64,
     source_build_max_ns: u64,
@@ -3075,6 +3110,7 @@ impl Default for PanePerformanceMetrics {
             terminal_source_reject_control: 0,
             terminal_source_reject_capacity: 0,
             terminal_source_reject_glyph: 0,
+            recent_scene_rejects: std::collections::VecDeque::new(),
             source_build_samples: 0,
             source_build_total_ns: 0,
             source_build_max_ns: 0,
@@ -3369,6 +3405,13 @@ impl PanePerformanceMetrics {
             .saturating_add(snapshot.direct_paint_decoration_spans);
     }
 
+    fn note_scene_rejects(
+        &mut self,
+        rejects: std::collections::VecDeque<TerminalSceneRejectReason>,
+    ) {
+        self.recent_scene_rejects.extend(rejects);
+    }
+
     #[allow(clippy::cast_precision_loss)]
     fn report_if_due(&mut self, session_id: SessionId, dimensions: Option<TerminalDimensions>) {
         let interval = self.interval_started.elapsed();
@@ -3426,8 +3469,12 @@ impl PanePerformanceMetrics {
             || self.dynamic_glyph_shape_samples > 0
             || self.source_build_samples > 0
             || self.direct_paint_samples > 0;
+        // Drain per interval so each sample reports exactly the rejects that happened since
+        // the previous one, in order.
+        let recent_scene_rejects = std::mem::take(&mut self.recent_scene_rejects);
         if slow || terminal_chunk_activity {
             tracing::info!(
+                ?recent_scene_rejects,
                 %session_id,
                 interval_ms = interval.as_millis(),
                 virtual_items = self.last_item_count,
@@ -3521,6 +3568,7 @@ impl PanePerformanceMetrics {
         } else {
             tracing::debug!(
                 %session_id,
+                ?recent_scene_rejects,
                 interval_ms = interval.as_millis(),
                 virtual_items = self.last_item_count,
                 materialized_items = self.materialized_items,
@@ -4072,6 +4120,15 @@ fn apply_runtime_terminal_font_fallback(
     fallback_fonts
 }
 
+/// Incremental lineage published by a live surface frame. The renderer applies it instead
+/// of an O(N) equality walk only after validating it against its own cached base.
+#[derive(Clone, Debug)]
+struct TerminalFrameDelta {
+    parent_revision: u64,
+    previous_line_count: usize,
+    changed_rows: std::ops::Range<usize>,
+}
+
 /// Live terminal-surface projection for a running block, consumed by the capture scene.
 struct LiveSurfaceOutput {
     lines: Arc<Vec<StyledLine>>,
@@ -4079,6 +4136,29 @@ struct LiveSurfaceOutput {
     start_line: usize,
     total_lines: usize,
     columns: u16,
+    delta: Option<TerminalFrameDelta>,
+}
+
+/// Turn a validated frame delta into the merge range it covers, or `None` when the cached
+/// base cannot consume it (broken revision chain, base shape mismatch, or window shrink)
+/// and the caller must fall back to a full equality walk.
+fn incremental_merge_range(
+    delta: &TerminalFrameDelta,
+    cached_start_line: usize,
+    cached_len: usize,
+    source_start_line: usize,
+    source_len: usize,
+) -> Option<std::ops::Range<usize>> {
+    if cached_start_line != source_start_line || cached_len != delta.previous_line_count {
+        return None;
+    }
+    if source_len < delta.previous_line_count {
+        // The retained window slid forward; index positions shifted underneath the cache.
+        return None;
+    }
+    let start = delta.changed_rows.start.min(source_len);
+    let end = delta.changed_rows.end.min(source_len).max(start);
+    Some(start..end)
 }
 
 impl PaneView {
@@ -12488,6 +12568,14 @@ impl PaneView {
             start_line: frame.output_start_line,
             total_lines: frame.output_total_lines,
             columns: frame.columns,
+            delta: frame
+                .changed_rows
+                .clone()
+                .map(|changed_rows| TerminalFrameDelta {
+                    parent_revision: frame.parent_revision,
+                    previous_line_count: frame.previous_line_count,
+                    changed_rows,
+                }),
         })
     }
 
@@ -12541,7 +12629,34 @@ impl PaneView {
             }
         }
 
-        let mut merge = output_replacement_damage(&cached.output, source.as_slice());
+        // The surface publishes changed-row lineage for consecutive live frames. When the
+        // cached base chains up to it, the merge range comes straight from the delta and
+        // skips the full equality walk — an animation tick usually rewrites a handful of
+        // trailing rows out of thousands. Anything that breaks the chain (filter query,
+        // revision gap, base shape mismatch, window slide) falls back to the full walk.
+        let mut merge = live_surface
+            .as_ref()
+            .and_then(|live| live.delta.as_ref())
+            .filter(|_| cached.filter_query.is_none())
+            // The cached base must be exactly the frame this delta was computed against.
+            .filter(|delta| cached.output_generation == delta.parent_revision)
+            .and_then(|delta| {
+                incremental_merge_range(
+                    delta,
+                    cached.output_start_line,
+                    cached.output.len(),
+                    source_start,
+                    source.len(),
+                )
+            })
+            .map_or_else(
+                || output_replacement_damage(&cached.output, source.as_slice()),
+                |range| {
+                    let mut merge = TimelineOutputMerge::default();
+                    merge.record_range(range.start, range.end);
+                    merge
+                },
+            );
         let next_terminal_columns = live_surface
             .as_ref()
             .map(|live| live.columns)
@@ -12964,6 +13079,8 @@ impl PaneView {
             let (cache_preparations, cache_evictions, cache_maintenance_passes) =
                 viewport.take_cache_activity();
             let glyph_activity = viewport.take_glyph_activity();
+            let scene_rejects = viewport.take_recent_scene_rejects();
+            self.performance_metrics.note_scene_rejects(scene_rejects);
             self.performance_metrics.record_viewport(
                 viewport.materialized_item_count(),
                 viewport.visible_item_count(),
@@ -25562,12 +25679,12 @@ mod tests {
         ComposerVerticalRoute, GitReviewLayout, GitReviewRenderRow, NOTIFICATION_PREVIEW_LIMIT,
         OverlayPayload, PromptHistoryNavigation, PromptHistoryStep, SessionBootstrapPhase,
         SnapshotSemanticRefresh, SyntaxTone, TERMINAL_GLYPH_ATLAS_VARIANT_LIMIT,
-        TIMELINE_OUTPUT_CHUNK_LINES, TerminalColorToken, TerminalFontVariant, TerminalGlyphVariant,
-        TerminalPaintColor, TerminalRunFragment, TerminalScenePaintCell, TerminalScenePaintChunk,
-        TerminalSceneRejectReason, TerminalSceneRowSpan, TerminalSceneSource,
-        TimelineOutputStorage, TimelineSelection, TimelineTranscript, TimelineViewportPipeline,
-        TimelineVirtualBlock, TimelineVirtualItem, TimelineVirtualModel, TranscriptBlock,
-        TranscriptLine, TranscriptLineKind, WARP_RUNNING_BLOCK_MIN_HEIGHT,
+        TIMELINE_OUTPUT_CHUNK_LINES, TerminalColorToken, TerminalFontVariant, TerminalFrameDelta,
+        TerminalGlyphVariant, TerminalPaintColor, TerminalRunFragment, TerminalScenePaintCell,
+        TerminalScenePaintChunk, TerminalSceneRejectReason, TerminalSceneRowSpan,
+        TerminalSceneSource, TimelineOutputStorage, TimelineSelection, TimelineTranscript,
+        TimelineViewportPipeline, TimelineVirtualBlock, TimelineVirtualItem, TimelineVirtualModel,
+        TranscriptBlock, TranscriptLine, TranscriptLineKind, WARP_RUNNING_BLOCK_MIN_HEIGHT,
         WARP_RUNNING_FOOTER_RESERVE, bootstrap_phase_for_snapshot, brief_status,
         build_workspace_search_preview, byte_offset_for_styled_line_column,
         byte_offset_for_terminal_column, byte_range_to_input_positions, capture_surface_insets,
@@ -25579,14 +25696,15 @@ mod tests {
         exact_timeline_tail_offset, floor_char_boundary, foreground_input_active_for,
         foreground_keystroke_bytes, foreground_paste_bytes, git_context_summary,
         git_review_render_rows, history_display_command, history_draft_command,
-        inline_capture_visible_for, inline_suggestion_is_safe, internal_command_query,
-        is_backspace_key, is_down_key, is_enter_key, is_escape_key, is_internal_command_draft,
-        is_left_key, is_overlay_enter_artifact, is_right_key, is_tab_key, is_up_key,
-        known_internal_command, move_picker_selection_by_wheel, normalize_foreground_paste,
-        output_line_offset_to_item_index, output_replacement_damage, picker_is_composer_inverted,
-        prompt_history_matches, pty_resize_is_material, remove_inserted_newline_before_cursor,
-        running_command_status, selected_timeline_block_ids_for, shell_diagnostics_enabled,
-        skill_gui_arguments, snapped_terminal_cell_width_px, snapshot_has_meaningful_activity,
+        incremental_merge_range, inline_capture_visible_for, inline_suggestion_is_safe,
+        internal_command_query, is_backspace_key, is_down_key, is_enter_key, is_escape_key,
+        is_internal_command_draft, is_left_key, is_overlay_enter_artifact, is_right_key,
+        is_tab_key, is_up_key, known_internal_command, move_picker_selection_by_wheel,
+        normalize_foreground_paste, output_line_offset_to_item_index, output_replacement_damage,
+        picker_is_composer_inverted, prompt_history_matches, pty_resize_is_material,
+        remove_inserted_newline_before_cursor, running_command_status,
+        selected_timeline_block_ids_for, shell_diagnostics_enabled, skill_gui_arguments,
+        snapped_terminal_cell_width_px, snapshot_has_meaningful_activity,
         snapshot_repaint_required, snapshot_semantic_refreshes, stabilized_bootstrap_phase,
         stabilized_terminal_columns, styled_line_display_width, styled_line_fits_terminal_row,
         styled_line_hard_wrap_ranges, styled_line_slice, styled_line_visual_ranges,
@@ -26347,6 +26465,60 @@ mod tests {
         assert_eq!(damage.changed_from, Some(1));
         assert_eq!(damage.changed_to, Some(3));
         assert_eq!(damage.changed_rows(), 2);
+    }
+
+    #[test]
+    fn replacement_damage_trims_unchanged_rows_after_the_last_edit() {
+        let previous = TimelineOutputStorage(Arc::new(vec![
+            test_styled_line("one"),
+            test_styled_line("two"),
+            test_styled_line("three"),
+            test_styled_line("stable"),
+            test_styled_line("also stable"),
+        ]));
+        let next = vec![
+            test_styled_line("one"),
+            test_styled_line("two"),
+            test_styled_line("edited"),
+            test_styled_line("stable"),
+            test_styled_line("also stable"),
+        ];
+        let damage = output_replacement_damage(&previous, &next);
+        assert_eq!(damage.changed_from, Some(2));
+        assert_eq!(damage.changed_to, Some(3));
+        assert_eq!(damage.changed_rows(), 1);
+    }
+
+    #[test]
+    fn incremental_merge_range_rejects_bases_it_cannot_be_applied_to() {
+        let delta = TerminalFrameDelta {
+            parent_revision: 7,
+            previous_line_count: 4,
+            changed_rows: 2..3,
+        };
+        // Matching base consumes the delta directly.
+        assert_eq!(
+            incremental_merge_range(&delta, 0, 4, 0, 5),
+            Some(2..3),
+            "appended tail beyond the delta stays outside the recorded range"
+        );
+        // Start-line mismatch between the cached base and this frame means indices moved.
+        assert_eq!(incremental_merge_range(&delta, 1, 4, 0, 5), None);
+        // Cached base shorter/longer than the delta's parent: full walk.
+        assert_eq!(incremental_merge_range(&delta, 0, 3, 0, 5), None);
+        assert_eq!(incremental_merge_range(&delta, 0, 6, 0, 6), None);
+        // The retained window slid forward (source shrank below the parent): full walk.
+        assert_eq!(incremental_merge_range(&delta, 0, 4, 0, 3), None);
+        // Delta ranges are clamped into the actual source length.
+        let overshooting = TerminalFrameDelta {
+            parent_revision: 7,
+            previous_line_count: 2,
+            changed_rows: 0..9,
+        };
+        assert_eq!(
+            incremental_merge_range(&overshooting, 0, 2, 0, 4),
+            Some(0..4)
+        );
     }
 
     #[test]

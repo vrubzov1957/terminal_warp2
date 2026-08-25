@@ -72,6 +72,17 @@ pub struct TerminalSurfaceFrame {
     pub cursor: TerminalCursorPosition,
     pub damage: TerminalDamageSnapshot,
     pub truncated_before: bool,
+    /// Rows (indices into `lines`) whose materialized content differs from the directly
+    /// preceding live frame of this surface, or `None` when no trustworthy incremental
+    /// lineage exists (first frame, post-resize, viewport/completion snapshots). Consumers
+    /// must validate [`TerminalSurfaceFrame::parent_revision`] and
+    /// [`TerminalSurfaceFrame::previous_line_count`] against their cached base before
+    /// applying the delta instead of a full equality walk.
+    pub changed_rows: Option<std::ops::Range<usize>>,
+    /// Revision of the preceding live frame referenced by `changed_rows`.
+    pub parent_revision: u64,
+    /// Line count of that preceding live frame.
+    pub previous_line_count: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -148,6 +159,77 @@ struct ReflowCarryover {
 const TERMINAL_REPLY_EVENT_LIMIT: usize = 64;
 const TERMINAL_REPLY_BYTES_LIMIT: usize = 64 * 1024;
 
+/// Upper bound on memoized row materializations. Long sessions keep appending rows to
+/// scrollback; past this cap the memo clears and the next frame rebuilds from scratch,
+/// which is exactly today's behavior, so correctness never depends on the cap.
+const TERMINAL_ROW_MEMO_ENTRY_LIMIT: usize = 128 * 1024;
+
+/// Above this captured-row count the post-reflow relocation scan stops being negligible
+/// during interactive drags; those carries keep the exact frozen shapes.
+const RELOCATION_ROW_LIMIT: usize = 512;
+/// Narrowing can grow the physical extent past the captured row count; allow this much
+/// slack before giving up on relocation instead of mislocating.
+const RELOCATION_ROW_SLACK: usize = 32;
+
+/// Memoized materialization of primary-screen rows keyed by absolute line index
+/// (scrollback height + grid row), which stays stable as lines scroll into history.
+/// This is what makes repeated live frames cheap: an animation tick rewrites a handful of
+/// damaged rows while the unchanged tail is cloned from the memo instead of re-walking
+/// every grid cell. Validity is deliberately conservative:
+/// - a geometry change (resize/reflow) resets everything (absolute ids are reflowed),
+/// - entering or leaving the alternate screen resets everything (alt scrolling does not
+///   advance history, so alt rows have no stable absolute identity),
+/// - full damage clears everything,
+/// - partial damage drops exactly those absolute rows so the next build rematerializes them.
+struct RowMaterializationMemo {
+    geometry_epoch: u64,
+    alt_screen: bool,
+    entries: HashMap<i64, Arc<StyledLine>>,
+}
+
+impl RowMaterializationMemo {
+    fn new(geometry_epoch: u64, alt_screen: bool) -> Self {
+        Self {
+            geometry_epoch,
+            alt_screen,
+            entries: HashMap::new(),
+        }
+    }
+
+    /// Drop every entry whose validity context (geometry generation or screen buffer)
+    /// no longer matches the live terminal state.
+    fn sync_context(&mut self, geometry_epoch: u64, alt_screen: bool) {
+        if self.geometry_epoch != geometry_epoch || self.alt_screen != alt_screen {
+            *self = Self::new(geometry_epoch, alt_screen);
+        }
+    }
+
+    fn mark_damage(&mut self, full: bool, damaged_absolute: impl IntoIterator<Item = i64>) {
+        if full {
+            self.entries.clear();
+            return;
+        }
+        for absolute in damaged_absolute {
+            self.entries.remove(&absolute);
+        }
+        if self.entries.len() > TERMINAL_ROW_MEMO_ENTRY_LIMIT {
+            self.entries.clear();
+        }
+    }
+}
+
+/// Lineage metadata of the most recent live incremental frame, used by the next build to
+/// publish `TerminalSurfaceFrame::changed_rows` that a renderer can trust.
+#[derive(Clone, Copy)]
+struct LastIncrementalFrame {
+    block_id: Option<BlockId>,
+    geometry_epoch: u64,
+    revision: u64,
+    prefix_len: usize,
+    line_count: usize,
+    alt_screen: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 struct SurfaceEvents {
     replies: Arc<Mutex<VecDeque<Vec<u8>>>>,
@@ -197,6 +279,8 @@ struct TerminalSurfaceState {
     active_block: Option<BlockId>,
     anchors: HashMap<BlockId, BlockAnchor>,
     reflow_carryover: Option<ReflowCarryover>,
+    row_memo: RowMaterializationMemo,
+    last_incremental_frame: Option<LastIncrementalFrame>,
 }
 
 #[derive(Clone)]
@@ -271,6 +355,8 @@ impl TerminalSurfaceHandle {
                 active_block: None,
                 anchors: HashMap::new(),
                 reflow_carryover: None,
+                row_memo: RowMaterializationMemo::new(1, false),
+                last_incremental_frame: None,
             })),
             pty_writer,
             events,
@@ -299,22 +385,43 @@ impl TerminalSurfaceHandle {
             // chunk without rescanning the whole grid or inventing a second terminal parser.
             let mut damaged_min_absolute: Option<i64> = None;
             let mut damaged_max_absolute: Option<i64> = None;
-            match state.term.damage() {
-                TermDamage::Full => {}
-                TermDamage::Partial(rows) => {
-                    for bounds in rows {
-                        let absolute =
-                            history.saturating_add(i64::try_from(bounds.line).unwrap_or(i64::MAX));
-                        damaged_min_absolute = Some(match damaged_min_absolute {
-                            Some(current) => current.min(absolute),
-                            None => absolute,
-                        });
-                        damaged_max_absolute = Some(match damaged_max_absolute {
-                            Some(current) => current.max(absolute),
-                            None => absolute,
-                        });
+            let (damage_full, damaged_rows_absolute) = {
+                let mut absolutes = Vec::new();
+                let full = match state.term.damage() {
+                    TermDamage::Full => true,
+                    TermDamage::Partial(rows) => {
+                        for bounds in rows {
+                            let absolute = history
+                                .saturating_add(i64::try_from(bounds.line).unwrap_or(i64::MAX));
+                            absolutes.push(absolute);
+                            damaged_min_absolute = Some(match damaged_min_absolute {
+                                Some(current) => current.min(absolute),
+                                None => absolute,
+                            });
+                            damaged_max_absolute = Some(match damaged_max_absolute {
+                                Some(current) => current.max(absolute),
+                                None => absolute,
+                            });
+                        }
+                        false
                     }
-                }
+                };
+                (full, absolutes)
+            };
+            // Row-memo invalidation happens exactly where mutations happen: parser chunks here,
+            // reflow in `resize`. A context flip (geometry epoch or screen buffer) already wiped
+            // every entry, and damage recorded in the same chunk as the flip is expressed in the
+            // NEW context while the wipe covers it wholesale, so folding is skipped there.
+            let alt_screen_flipped = state.row_memo.alt_screen != alt_screen_after;
+            let current_geometry_epoch = state.geometry_epoch;
+            let geometry_epoch_changed = state.row_memo.geometry_epoch != current_geometry_epoch;
+            state
+                .row_memo
+                .sync_context(current_geometry_epoch, alt_screen_after);
+            if !alt_screen_flipped && !geometry_epoch_changed {
+                state
+                    .row_memo
+                    .mark_damage(damage_full, damaged_rows_absolute.iter().copied());
             }
             let reached_absolute = damaged_max_absolute
                 .map_or(cursor_absolute, |damaged| damaged.max(cursor_absolute));
@@ -425,11 +532,21 @@ impl TerminalSurfaceHandle {
         {
             return state.revision;
         }
-        capture_reflow_carryover(&mut state, max_live_lines);
+        let planned_carryover = plan_reflow_carryover(&mut state, max_live_lines);
         state.term.resize(size);
         // Reflow marks the whole grid damaged; no observer saw that state, so reset it to
         // keep the next chunk's Partial rows meaningful for the active-extent tracker.
-        state.term.reset_damage();
+        // `Term::resize` also resets the damage tracker's cursor baseline to row 0, so
+        // re-sync it here: without that the next `damage()` publishes a phantom hit on row
+        // 0, which drags the block anchor above its carry-over seam and duplicates rows in
+        // every post-resize frame.
+        sync_damage_tracker_baseline(&mut state.term);
+        // The reflowed grid is authoritative for everything still adjacent to the cursor:
+        // relocate the captured rows there so widening takes effect for already-streamed
+        // content too (a real terminal unwraps history), falling back to the frozen shapes
+        // only when the sequence cannot be found unambiguously.
+        let carryover = materialize_reflow_carryover(&mut state, planned_carryover);
+        merge_reflow_carryover(&mut state, carryover, max_live_lines);
         state.geometry_epoch = state.geometry_epoch.wrapping_add(1).max(1);
         if let Some(block_id) = state.active_block
             && !state.term.mode().contains(TermMode::ALT_SCREEN)
@@ -558,6 +675,10 @@ impl TerminalSurfaceHandle {
             cursor,
             damage,
             truncated_before,
+            // Completion freezes once from authoritative state; there is no delta lineage.
+            changed_rows: None,
+            parent_revision: 0,
+            previous_line_count: 0,
         }
     }
 
@@ -588,6 +709,10 @@ impl TerminalSurfaceHandle {
             cursor,
             damage,
             truncated_before: false,
+            // Capture-mode snapshots have their own single-entry revision cache upstream.
+            changed_rows: None,
+            parent_revision: 0,
+            previous_line_count: 0,
         }
     }
 }
@@ -639,8 +764,25 @@ fn frame_for_block_locked(
         }
     });
     let grid_budget = max_live_lines.max(1).saturating_sub(carried_lines.len());
-    let (grid_lines, first_grid_line) = snapshot_rows(
-        &state.term,
+    // Live frames rebuild many times per second while an animation ticks, so reuse memoized
+    // rows for everything the parser has not damaged since their last materialization and
+    // rebuild only the rest. The published changed-row range lets the renderer replace its
+    // full O(N) equality walk with a direct delta whenever its cached base chains up.
+    let previous_incremental = state.last_incremental_frame.take();
+    let alt_screen_active = state.term.mode().contains(TermMode::ALT_SCREEN);
+    state
+        .row_memo
+        .sync_context(state.geometry_epoch, alt_screen_active);
+    // A screen-buffer flip resets the memo wholesale, so the first frame on each side of a
+    // transition rebuilds everything and publishes no delta lineage.
+    let lineage_valid = previous_incremental.as_ref().is_some_and(|previous| {
+        previous.block_id == active_block
+            && previous.geometry_epoch == state.geometry_epoch
+            && previous.alt_screen == alt_screen_active
+            && !trim_trailing_blank_rows
+    });
+    let (grid_lines, first_grid_line, grid_changed) = snapshot_rows_incremental(
+        state,
         start_line,
         end_line,
         grid_budget,
@@ -653,9 +795,54 @@ fn frame_for_block_locked(
     // With a carry-over prefix every line in front of the resolvable range already
     // materialized; only an unprefixed frame reports a numeric front gap.
     let output_start_line = if has_prefix { 0 } else { front_loss };
+    let prefix_len = carried_lines.len();
     let mut lines = carried_lines;
     lines.extend(grid_lines);
-    let output_total_lines = output_start_line.saturating_add(lines.len());
+    let total_line_count = lines.len();
+    let output_total_lines = output_start_line.saturating_add(total_line_count);
+
+    let changed_rows = if lineage_valid {
+        let previous = previous_incremental.expect("lineage_valid guarantees a predecessor");
+        let mut changed_start = usize::MAX;
+        let mut changed_end = 0usize;
+        // The carry-over is frozen within one geometry generation, so an unchanged prefix
+        // length means byte-identical leading rows. A length change means a new capture.
+        if previous.prefix_len != prefix_len {
+            changed_start = 0;
+            changed_end = prefix_len;
+        }
+        if let Some((start, end)) = grid_changed {
+            changed_start = changed_start.min(prefix_len.saturating_add(start));
+            changed_end = changed_end.max(prefix_len.saturating_add(end));
+        }
+        if previous.line_count > total_line_count {
+            // The retained window slid forward; index-shifted bases cannot consume deltas.
+            Some(0..total_line_count)
+        } else if changed_start == usize::MAX {
+            Some(0..0)
+        } else {
+            let start = changed_start.min(total_line_count);
+            let end = changed_end.min(total_line_count).max(start);
+            Some(start..end)
+        }
+    } else {
+        None
+    };
+    let (parent_revision, previous_line_count) = if changed_rows.is_some() {
+        previous_incremental.map_or((0, 0), |previous| (previous.revision, previous.line_count))
+    } else {
+        (0, 0)
+    };
+    if !trim_trailing_blank_rows {
+        state.last_incremental_frame = Some(LastIncrementalFrame {
+            block_id: active_block,
+            geometry_epoch: state.geometry_epoch,
+            revision: state.revision,
+            prefix_len,
+            line_count: total_line_count,
+            alt_screen: alt_screen_active,
+        });
+    }
     let truncated_before = anchor_truncated || carry_truncated || (!has_prefix && front_loss > 0);
     let modes = terminal_modes(*state.term.mode());
     let cursor = terminal_cursor_position(&state.term);
@@ -671,6 +858,9 @@ fn frame_for_block_locked(
         cursor,
         damage,
         truncated_before,
+        changed_rows,
+        parent_revision,
+        previous_line_count,
     }
 }
 
@@ -678,20 +868,32 @@ fn frame_for_block_locked(
 /// grid. Rows at and below the cursor are excluded on purpose: they hold the in-flight
 /// partial line that reflow keeps under the re-anchored cursor, so capturing them here
 /// would duplicate the seam once rendering resumes.
-fn capture_reflow_carryover(state: &mut TerminalSurfaceState, max_live_lines: usize) {
-    let Some(block_id) = state.active_block else {
-        return;
-    };
+///
+/// The capture runs in three phases inside [`TerminalSurfaceHandle::resize`]: plan (read the
+/// still-resolvable range off the pre-reflow grid), reflow, then relocate — the same logical
+/// sequence is searched directly above the reflowed cursor and re-materialized from the NEW
+/// grid, so widening applies to already-streamed content exactly like a real terminal.
+/// When the sequence cannot be found unambiguously the frozen pre-reflow shapes are kept,
+/// which is always content-correct and merely width-stale.
+struct PlannedCarryover {
+    block_id: BlockId,
+    lines: Vec<StyledLine>,
+    truncated_before: bool,
+}
+
+fn plan_reflow_carryover(
+    state: &mut TerminalSurfaceState,
+    max_live_lines: usize,
+) -> Option<PlannedCarryover> {
+    let block_id = state.active_block?;
     if state.term.mode().contains(TermMode::ALT_SCREEN) {
         // Alt-grid rows are never transcript content; an earlier primary carry-over stays valid.
-        return;
+        return None;
     }
-    let Some(anchor) = state.anchors.get(&block_id).copied() else {
-        return;
-    };
+    let anchor = state.anchors.get(&block_id).copied()?;
     if anchor.geometry_epoch != state.geometry_epoch {
         // A previous carry-over in this same block already covers everything resolvable.
-        return;
+        return None;
     }
     let history = i64::try_from(state.term.grid().history_size()).unwrap_or(i64::MAX);
     let cursor_row = i64::from(state.term.grid().cursor.point.line.0);
@@ -701,11 +903,11 @@ fn capture_reflow_carryover(state: &mut TerminalSurfaceState, max_live_lines: us
         .saturating_sub(history)
         .min(history.saturating_add(cursor_row).saturating_sub(1));
     let Ok(start_line) = i32::try_from(start_relative) else {
-        return;
+        return None;
     };
     let end_line = i32::try_from(end_relative).unwrap_or(i32::MAX);
     if end_line < start_line {
-        return;
+        return None;
     }
     let (captured, first_grid_line) = snapshot_rows(
         &state.term,
@@ -715,28 +917,135 @@ fn capture_reflow_carryover(state: &mut TerminalSurfaceState, max_live_lines: us
         true,
     );
     let truncated_before = first_grid_line > start_line;
+    Some(PlannedCarryover {
+        block_id,
+        lines: captured,
+        truncated_before,
+    })
+}
+
+/// Concatenate physical rows into logical-line texts using the grid's wrap flag: a row
+/// marked wrapped continues into the next row, so the same logical content yields the same
+/// unit sequence no matter how reflow distributed it across physical rows.
+fn logical_unit_texts(rows: &[StyledLine]) -> Vec<String> {
+    let mut units = Vec::new();
+    let mut current = String::new();
+    for line in rows {
+        current.push_str(&line.plain_text());
+        if !line.wrapped {
+            units.push(current.trim_end().to_owned());
+            current.clear();
+        }
+    }
+    if !current.is_empty() {
+        // A chain whose final row still claims continuation ran out of captured rows;
+        // its partial text still participates in the comparison.
+        units.push(current.trim_end().to_owned());
+    }
+    units
+}
+
+/// Re-materialize the planned rows from the reflowed grid when their exact logical sequence
+/// sits flush above the cursor there. Reflow moves content with the cursor, so the block tail
+/// stays adjacent to it; matching the full logical sequence makes a false positive require
+/// foreign content duplicating the whole captured block.
+fn materialize_reflow_carryover(
+    state: &mut TerminalSurfaceState,
+    planned: Option<PlannedCarryover>,
+) -> Option<PlannedCarryover> {
+    let planned = planned?;
+    if state.term.mode().contains(TermMode::ALT_SCREEN) {
+        // Alt-grid rows are never transcript content; keep the primary shapes as captured.
+        return Some(planned);
+    }
+    let term = &mut state.term;
+    if planned.lines.is_empty() || planned.lines.len() > RELOCATION_ROW_LIMIT {
+        return Some(planned);
+    }
+    // Reflow changes how many physical rows the same logical lines occupy (widening merges
+    // soft-wrapped rows, narrowing splits them), so sequences are compared as LOGICAL units:
+    // consecutive physical rows chained by the wrap flag concatenate into one unit.
+    let expected_text = logical_unit_texts(&planned.lines).join("\u{1}");
+    let cursor_row = i64::from(term.grid().cursor.point.line.0);
+    // Never scan into scrollback rows alacritty has not allocated; indexing those panics.
+    let lowest_line = i64::from(term.grid().topmost_line().0);
+    let scan_rows = planned.lines.len().saturating_mul(2) + RELOCATION_ROW_SLACK;
+    let Ok(scan_limit) = i64::try_from(scan_rows) else {
+        return Some(planned);
+    };
+    let mut window: Vec<StyledLine> = Vec::with_capacity(scan_rows);
+    let mut matched_extent: Option<i64> = None;
+    for offset in 1..=scan_limit {
+        let raw_line = cursor_row.saturating_sub(offset);
+        if raw_line < lowest_line {
+            break;
+        }
+        let grid_line = i32::try_from(raw_line).unwrap_or(i32::MIN);
+        window.insert(0, styled_line_from_grid(term, grid_line));
+        // The window only grows, so once its text exceeds the target no further extension
+        // can match.
+        let joined = logical_unit_texts(&window).join("\u{1}");
+        if joined == expected_text {
+            matched_extent = Some(offset);
+            break;
+        }
+        if joined.len() > expected_text.len() {
+            break;
+        }
+    }
+    let Some(extent) = matched_extent else {
+        return Some(planned);
+    };
+    let first_row = i32::try_from(cursor_row.saturating_sub(extent)).unwrap_or(i32::MIN);
+    let relocated = (first_row..i32::try_from(cursor_row).unwrap_or(i32::MAX))
+        .map(|grid_line| styled_line_from_grid(term, grid_line))
+        .collect::<Vec<_>>();
+    Some(PlannedCarryover {
+        block_id: planned.block_id,
+        lines: relocated,
+        truncated_before: planned.truncated_before,
+    })
+}
+
+fn merge_reflow_carryover(
+    state: &mut TerminalSurfaceState,
+    carryover: Option<PlannedCarryover>,
+    max_live_lines: usize,
+) {
+    let Some(carryover) = carryover else {
+        return;
+    };
     match state.reflow_carryover.take() {
-        Some(mut carry) if carry.block_id == block_id => {
-            carry.lines.extend(captured);
+        Some(mut carry) if carry.block_id == carryover.block_id => {
+            carry.lines.extend(carryover.lines);
             if carry.lines.len() > max_live_lines.max(1) {
                 let excess = carry.lines.len() - max_live_lines.max(1);
                 carry.lines.drain(..excess);
                 carry.truncated_before = true;
             }
-            carry.truncated_before |= truncated_before;
+            carry.truncated_before |= carryover.truncated_before;
             state.reflow_carryover = Some(carry);
         }
         _ => {
-            if captured.is_empty() && !truncated_before {
+            if carryover.lines.is_empty() && !carryover.truncated_before {
                 return;
             }
             state.reflow_carryover = Some(ReflowCarryover {
-                block_id,
-                lines: captured,
-                truncated_before,
+                block_id: carryover.block_id,
+                lines: carryover.lines,
+                truncated_before: carryover.truncated_before,
             });
         }
     }
+}
+
+/// Realign alacritty's damage bookkeeping after operations that invalidate it. `Term::resize`
+/// resets the tracker's cursor baseline to row 0 and `reset_damage` does not restore it, so
+/// the next `damage()` would publish a phantom hit on row 0; reading and clearing once here
+/// makes subsequent Partial damage start from the real cursor position.
+fn sync_damage_tracker_baseline(term: &mut Term<SurfaceEvents>) {
+    let _ = term.damage();
+    term.reset_damage();
 }
 
 fn resolve_anchor_line(state: &TerminalSurfaceState, anchor: BlockAnchor) -> (i32, bool) {
@@ -800,6 +1109,74 @@ fn snapshot_rows(
         }
     }
     (lines, bounded_start)
+}
+
+/// Memo-aware variant of [`snapshot_rows`] for the hot live-frame path. Rows whose memo
+/// entry survived since their last materialization are cloned instead of re-walked; the
+/// returned range reports which positions were rebuilt (relative to the returned vec,
+/// after any trailing-blank trim clamps it back into bounds).
+fn snapshot_rows_incremental(
+    state: &mut TerminalSurfaceState,
+    start_line: i32,
+    end_line: i32,
+    max_lines: usize,
+    trim_trailing_blank_rows: bool,
+) -> (Vec<StyledLine>, i32, Option<(usize, usize)>) {
+    if max_lines == 0 {
+        return (Vec::new(), start_line, None);
+    }
+    let absolute_history = i64::try_from(state.term.grid().history_size()).unwrap_or(i64::MAX);
+    let term = &state.term;
+    let history = i32::try_from(term.grid().history_size()).unwrap_or(i32::MAX);
+    let earliest = history.saturating_neg();
+    let last_visible = i32::try_from(term.screen_lines().saturating_sub(1)).unwrap_or(i32::MAX);
+    let requested_start = start_line.clamp(earliest, last_visible.max(earliest));
+    let requested_end = end_line
+        .clamp(earliest, last_visible.max(earliest))
+        .max(requested_start);
+    let bounded_start = requested_end
+        .saturating_sub(i32::try_from(max_lines.saturating_sub(1)).unwrap_or(i32::MAX))
+        .max(requested_start)
+        .max(earliest);
+
+    let mut lines = Vec::with_capacity(
+        usize::try_from(requested_end.saturating_sub(bounded_start)).map_or(0, |count| count + 1),
+    );
+    let mut changed: Option<(usize, usize)> = None;
+    for grid_line in bounded_start..=requested_end {
+        let absolute = absolute_history.saturating_add(i64::from(grid_line));
+        if let Some(cached) = state.row_memo.entries.get(&absolute) {
+            lines.push((**cached).clone());
+            continue;
+        }
+        let line = styled_line_from_grid(term, grid_line);
+        state
+            .row_memo
+            .entries
+            .insert(absolute, Arc::new(line.clone()));
+        if state.row_memo.entries.len() > TERMINAL_ROW_MEMO_ENTRY_LIMIT {
+            state.row_memo.entries.clear();
+        }
+        let index = lines.len();
+        match &mut changed {
+            Some((_, end)) => *end = index + 1,
+            None => changed = Some((index, index + 1)),
+        }
+        lines.push(line);
+    }
+
+    if trim_trailing_blank_rows {
+        while lines
+            .last()
+            .is_some_and(|line| line.runs.iter().all(|run| run.text.trim().is_empty()))
+        {
+            lines.pop();
+        }
+        if let Some((_, end)) = &mut changed {
+            *end = (*end).min(lines.len());
+        }
+    }
+    (lines, bounded_start, changed)
 }
 
 fn snapshot_viewport_rows(term: &Term<SurfaceEvents>) -> Vec<StyledLine> {
@@ -1046,6 +1423,192 @@ mod tests {
     }
 
     #[test]
+    fn live_frames_publish_changed_row_lineage_for_undamaged_tails() {
+        let surface = TerminalSurfaceHandle::new(
+            TerminalDimensions {
+                cols: 24,
+                rows: 6,
+                ..TerminalDimensions::default()
+            },
+            1_000,
+        );
+        let block = BlockId::new();
+        surface.begin_block(block);
+        surface.reanchor_block_at_cursor(block);
+        surface.advance(b"alpha\r\nbeta\r\ngamma");
+
+        let first = surface.frame_for_active_block(100);
+        // No predecessor: the first frame publishes no delta lineage.
+        assert_eq!(first.changed_rows, None);
+
+        // Rich-style cursor-addressed redraw of one middle row leaves every other row
+        // byte-identical, so the next frame's delta must cover only that row.
+        surface.advance(b"\x1b[2;1HBETA");
+        let second = surface.frame_for_active_block(100);
+        let changed = second
+            .changed_rows
+            .clone()
+            .expect("a chained live frame publishes its changed-row range");
+        assert_eq!(
+            second.parent_revision, first.revision,
+            "the delta names the revision its base was built from"
+        );
+        assert_eq!(second.previous_line_count, first.lines.len());
+        assert!(
+            !changed.is_empty(),
+            "the rewritten row must be reported: {changed:?}"
+        );
+        // The renderer's contract: rows OUTSIDE the published delta are byte-identical to
+        // the base frame, so it may skip them entirely. Rows inside may conservatively
+        // over-report.
+        for index in 0..second.lines.len() {
+            if !changed.contains(&index) {
+                assert_eq!(
+                    first.lines.get(index),
+                    second.lines.get(index),
+                    "row {index} changed without being reported in the delta {changed:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resize_breaks_incremental_lineage_until_the_next_frame_rebuilds() {
+        let surface = TerminalSurfaceHandle::new(
+            TerminalDimensions {
+                cols: 24,
+                rows: 6,
+                ..TerminalDimensions::default()
+            },
+            1_000,
+        );
+        let block = BlockId::new();
+        surface.begin_block(block);
+        surface.advance(b"before resize\r\nsecond row");
+        let _ = surface.frame_for_active_block(100);
+
+        surface.resize(
+            TerminalDimensions {
+                cols: 20,
+                rows: 6,
+                pixel_width: 0,
+                pixel_height: 0,
+            },
+            100,
+        );
+        let after_resize = surface.frame_for_active_block(100);
+        assert_eq!(
+            after_resize.changed_rows, None,
+            "absolute row identities are reflowed; no trustworthy delta exists"
+        );
+
+        surface.advance(b"tail");
+        let chained = surface.frame_for_active_block(100);
+        assert!(
+            chained.changed_rows.is_some(),
+            "post-resize frames re-establish lineage for later deltas"
+        );
+    }
+
+    #[test]
+    fn alternate_screen_transitions_never_serve_stale_primary_memo_rows() {
+        let surface = TerminalSurfaceHandle::new(
+            TerminalDimensions {
+                cols: 24,
+                rows: 6,
+                ..TerminalDimensions::default()
+            },
+            1_000,
+        );
+        let block = BlockId::new();
+        surface.begin_block(block);
+        surface.advance(b"primary output");
+        let primary_frame = surface.frame_for_active_block(100);
+
+        surface.advance(b"\x1b[?1049h\x1b[2J\x1b[Halt screen content");
+        let alt_frame = surface.frame_for_active_block(100);
+        assert_eq!(
+            alt_frame.changed_rows, None,
+            "alt rows have no stable absolute identity; the memo resets on transition"
+        );
+        assert!(
+            !alt_frame
+                .lines
+                .iter()
+                .any(|line| line.plain_text().contains("primary output")),
+            "stale primary memo rows must not leak into the alt-screen frame"
+        );
+
+        surface.advance(b"\x1b[?1049l");
+        let restored = surface.frame_for_active_block(100);
+        assert_eq!(
+            restored.changed_rows, None,
+            "leaving alt resets the memo again before any new lineage"
+        );
+        let plain = restored
+            .lines
+            .iter()
+            .map(|line| line.plain_text().trim_end().to_owned())
+            .collect::<Vec<_>>();
+        assert!(
+            plain.iter().any(|line| line.contains("primary output")),
+            "the restored primary grid must show real grid content"
+        );
+        assert!(
+            !plain.iter().any(|line| line.contains("alt screen content")),
+            "alt content must not survive into the restored primary frame"
+        );
+        let _ = primary_frame;
+    }
+
+    #[test]
+    fn scrolling_output_keeps_frames_consistent_with_the_grid() {
+        let surface = TerminalSurfaceHandle::new(
+            TerminalDimensions {
+                cols: 24,
+                rows: 3,
+                ..TerminalDimensions::default()
+            },
+            1_000,
+        );
+        let block = BlockId::new();
+        surface.begin_block(block);
+        surface.advance(b"one\r\n");
+        let _ = surface.frame_for_active_block(100);
+        surface.advance(b"two\r\n");
+        let _ = surface.frame_for_active_block(100);
+        surface.advance(b"three\r\n");
+        let scrolled_mid = surface.frame_for_active_block(100);
+        surface.advance(b"four\r\nfive");
+        let final_frame = surface.frame_for_active_block(100);
+
+        // Rows scroll into history while absolute identities stay stable; a stale-memo bug
+        // would resurface old text at shifted positions. The block's live extent spans its
+        // scrolled-back rows, so assert on ordered content rather than exact row counts.
+        let joined = |frame: &TerminalSurfaceFrame| {
+            frame
+                .lines
+                .iter()
+                .map(|line| line.plain_text().trim_end().to_owned())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let final_text = joined(&final_frame);
+        let mut cursor = 0usize;
+        for token in ["one", "two", "three", "four", "five"] {
+            let found = final_text[cursor..].find(token).unwrap_or_else(|| {
+                panic!("token {token:?} missing or out of order in {final_text:?}")
+            });
+            cursor += found + token.len();
+        }
+        let mid_text = joined(&scrolled_mid);
+        assert!(
+            mid_text.contains("three"),
+            "the mid frame must reflect the grid after the third line: {mid_text:?}"
+        );
+    }
+
+    #[test]
     fn completed_alternate_screen_block_keeps_only_primary_output_like_warp() {
         let surface = TerminalSurfaceHandle::new(
             TerminalDimensions {
@@ -1167,12 +1730,9 @@ mod tests {
 
         let frame = surface.frame_for_active_block(100);
         assert_eq!(frame.block_id, Some(block));
-        let text = frame
-            .lines
-            .iter()
-            .map(StyledLine::plain_text)
-            .collect::<Vec<_>>()
-            .join("\n");
+        // Narrowing rewraps history like any real terminal, so logical lines may occupy more
+        // physical rows than before; compare on wrap-aware logical units, not raw rows.
+        let text = logical_unit_texts(&frame.lines).join("\n");
         assert!(text.contains("first line of output"), "{text}");
         assert!(text.contains("second line"), "{text}");
         assert!(text.contains("third line"), "{text}");
@@ -1583,5 +2143,115 @@ mod tests {
         assert_eq!(frame.block_id, Some(block));
         assert!(!frame.truncated_before);
         assert_eq!(frame.output_start_line, 0);
+    }
+
+    fn frame_plain_lines(surface: &TerminalSurfaceHandle, max_live_lines: usize) -> Vec<String> {
+        surface
+            .frame_for_active_block(max_live_lines)
+            .lines
+            .iter()
+            .map(|line| line.plain_text().trim_end().to_owned())
+            .collect()
+    }
+
+    // A streaming program (tail -f, a build log) keeps printing while the user drags the
+    // window edge wider. Warp widens the live output immediately; nothing may keep serving
+    // rows wrapped at the stale width, and the frozen prefix must not duplicate or drop the
+    // seam row that was still in flight when the pty resized.
+    #[test]
+    fn streaming_output_follows_a_widened_grid_without_stale_clipping() {
+        let surface = TerminalSurfaceHandle::new(
+            TerminalDimensions {
+                cols: 40,
+                rows: 6,
+                ..TerminalDimensions::default()
+            },
+            1_000,
+        );
+        let block = BlockId::new();
+        surface.begin_block(block);
+        surface.reanchor_block_at_cursor(block);
+        surface.advance(b"marker-before-resize\r\n");
+        let _ = surface.frame_for_active_block(200);
+
+        surface.resize(
+            TerminalDimensions {
+                cols: 80,
+                rows: 6,
+                pixel_width: 0,
+                pixel_height: 0,
+            },
+            200,
+        );
+        surface.advance(b"marker-after-resize\r\n");
+        let plain = frame_plain_lines(&surface, 200);
+
+        assert!(
+            plain
+                .iter()
+                .any(|line| line.contains("marker-after-resize")),
+            "output streamed after widening must appear in frames: {plain:?}"
+        );
+        assert_eq!(
+            plain
+                .iter()
+                .filter(|line| line.contains("marker-before-resize"))
+                .count(),
+            1,
+            "the carry-over seam must not duplicate pre-resize rows: {plain:?}"
+        );
+    }
+
+    // Real terminals (and Warp) re-wrap history when the window widens: a line that was
+    // hard-wrapped at 40 columns becomes a single physical row at 80. Freezing the old
+    // wrap into the transcript is exactly the “clipped at the stale width” regression the
+    // user observes against Warp during interactive drags.
+    #[test]
+    fn widening_unwraps_pre_resize_wrapped_history_like_a_real_terminal() {
+        let surface = TerminalSurfaceHandle::new(
+            TerminalDimensions {
+                cols: 40,
+                rows: 8,
+                ..TerminalDimensions::default()
+            },
+            1_000,
+        );
+        let block = BlockId::new();
+        surface.begin_block(block);
+        surface.reanchor_block_at_cursor(block);
+        let long_line = format!("{}\r\n", "A".repeat(45));
+        surface.advance(long_line.as_bytes());
+        surface.advance(b"tail-marker\r\n");
+        let before = frame_plain_lines(&surface, 200);
+        let wrapped_rows = before.iter().filter(|line| line.contains('A')).count();
+        assert!(
+            wrapped_rows >= 2,
+            "the 45-char line must be wrapped at 40 columns first: {before:?}"
+        );
+
+        surface.resize(
+            TerminalDimensions {
+                cols: 80,
+                rows: 8,
+                pixel_width: 0,
+                pixel_height: 0,
+            },
+            200,
+        );
+        let after = frame_plain_lines(&surface, 200);
+        let unwrapped_rows = after.iter().filter(|line| line.contains('A')).count();
+        assert_eq!(
+            unwrapped_rows, 1,
+            "after widening to 80 columns the same line is one physical row: {after:?}"
+        );
+        let full_row = after
+            .iter()
+            .find(|line| line.contains('A'))
+            .expect("the long line survives the reflow");
+        assert_eq!(
+            full_row.len(),
+            45,
+            "no content may stay clipped at the stale width: {full_row:?}"
+        );
     }
 }

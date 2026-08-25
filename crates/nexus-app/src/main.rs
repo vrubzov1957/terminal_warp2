@@ -16,6 +16,7 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     init_tracing();
+    install_signal_watchdog();
 
     let application = Application::new();
     application.on_reopen(|cx| {
@@ -32,10 +33,53 @@ fn main() -> anyhow::Result<()> {
         register_terminal_fallback_pack(cx);
         nexus_ui::init(cx);
         configure_native_application(cx);
+        // Closing the last window must terminate the process so a developer shell that
+        // launched the binary (just dev / run-dev.sh) regains its prompt instead of
+        // silently keeping a windowless app alive.
+        cx.on_window_closed(|cx| {
+            if cx.windows().is_empty() {
+                tracing::info!("last window closed; quitting Nexus Terminal");
+                cx.quit();
+            }
+        })
+        .detach();
         open_main_window(cx).expect("failed to open Nexus Terminal window");
     });
 
     Ok(())
+}
+
+/// Ctrl+C / SIGTERM / SIGHUP sent to the launching terminal must always terminate the
+/// app: a GUI process that survives its controlling terminal's interrupt strands the
+/// developer shell that launched `just dev`. Funnel all termination signals into one
+/// watchdog thread and exit deterministically. `signal-hook::iterator` registers the
+/// handlers and blocks the signals before any platform thread exists (this runs at the
+/// very start of `main`), so delivery cannot race GPUI's executor startup. Closing the
+/// PTY master fds during exit delivers SIGHUP to the managed shell sessions — exactly
+/// what happens when a physical terminal window closes.
+fn install_signal_watchdog() {
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+    let mut signals = match signal_hook::iterator::Signals::new([SIGHUP, SIGINT, SIGTERM]) {
+        Ok(signals) => signals,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "termination-signal watchdog unavailable; relying on default dispositions"
+            );
+            return;
+        }
+    };
+    std::thread::Builder::new()
+        .name("nexus-signal-watchdog".to_owned())
+        .spawn(move || {
+            // The first delivered termination signal ends the process; there is no
+            // recovery path to resume iterating for further signals.
+            if let Some(signo) = signals.forever().next() {
+                tracing::warn!(signo, "termination signal received; exiting Nexus Terminal");
+                std::process::exit(128 + signo);
+            }
+        })
+        .expect("failed to spawn the Nexus signal watchdog thread");
 }
 
 actions!(nexus_terminal, [QuitNexus]);
