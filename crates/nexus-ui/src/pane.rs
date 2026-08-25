@@ -20,12 +20,12 @@ use crate::{
 };
 use alacritty_terminal::term::TermMode;
 use gpui::{
-    AnyElement, App, Bounds, ClipboardItem, Context, Entity, EntityInputHandler, ExternalPaths,
-    FocusHandle, FontId, FontWeight, GlyphId, HighlightStyle, Hsla, IntoElement, KeyDownEvent,
-    Keystroke, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, Render, ScrollHandle, ScrollWheelEvent, SharedString,
-    Subscription, Task, TextRun, Timer, UniformListScrollHandle, Window, bounds, canvas, deferred,
-    div, fill, font, list, point, prelude::*, px, size, uniform_list,
+    AnyElement, App, Bounds, ClipboardItem, ContentMask, Context, Entity, EntityInputHandler,
+    ExternalPaths, FocusHandle, FontId, FontWeight, GlyphId, HighlightStyle, Hsla, IntoElement,
+    KeyDownEvent, Keystroke, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle, ScrollWheelEvent,
+    SharedString, Subscription, Task, TextRun, Timer, UniformListScrollHandle, Window, bounds,
+    canvas, deferred, div, fill, font, list, point, prelude::*, px, size, uniform_list,
 };
 use gpui_component::PixelsExt;
 use gpui_component::input::{
@@ -1768,6 +1768,20 @@ impl TimelineViewportPipeline {
                     state,
                     window,
                 ) else {
+                    // A live row that falls back to the DOM renderer paints with natural font
+                    // advances instead of snapped grid columns, which shows up as a brief
+                    // one-row horizontal shift (reported as a "lost space"). Trace the reject
+                    // so an interactive repro identifies the exact trigger.
+                    if terminal_layout_trace_enabled() {
+                        tracing::debug!(
+                            target: "nexus::terminal_layout",
+                            block = ?block.record.id,
+                            line_offset = source_line_offset,
+                            wrap_columns,
+                            physical_rows,
+                            "live terminal row rejected from the direct scene; DOM fallback"
+                        );
+                    }
                     return Some(TimelineOutputChunkPresentation::DisplayFallback);
                 };
                 visual_rows =
@@ -3896,6 +3910,12 @@ pub struct PaneView {
     /// revision, typography, or cell geometry changes.
     capture_scene: Option<CaptureScenePaint>,
     terminal_cell_width_px: f32,
+    /// Memoized monospace advance measurement. `single_line_text_width` shapes text through
+    /// the platform font system; rich animation wakes the pane many times per second and a
+    /// cell advance only depends on (family, size), so re-measuring it every render burned
+    /// font-system calls for an invariant value.
+    terminal_cell_measure_key: Option<(String, u32)>,
+    terminal_cell_measured_px: f32,
     terminal_fallback_fonts: TerminalFallbackFontFamilies,
     composer: Entity<InputState>,
     composer_enhanced: bool,
@@ -4340,6 +4360,8 @@ impl PaneView {
             capture_surface_bounds: Rc::new(Cell::new(None)),
             capture_scene: None,
             terminal_cell_width_px: 0.0,
+            terminal_cell_measure_key: None,
+            terminal_cell_measured_px: 0.0,
             terminal_fallback_fonts,
             composer: composer.clone(),
             composer_enhanced: false,
@@ -4852,18 +4874,17 @@ impl PaneView {
             };
             (width, height)
         };
-        let measured_cell_width = single_line_text_width(
-            "m",
-            self.config
-                .terminal
-                .resolved_font_family()
-                .to_owned()
-                .into(),
-            self.config.effective_terminal_font_size(),
-            window,
-        );
+        let font_family = self.config.terminal.resolved_font_family().to_owned();
+        let font_size = self.config.effective_terminal_font_size();
+        let measure_key = Some((font_family.clone(), font_size.to_bits()));
+        if self.terminal_cell_measure_key != measure_key {
+            let measured_cell_width =
+                single_line_text_width("m", font_family.clone().into(), font_size, window);
+            self.terminal_cell_measured_px = measured_cell_width.as_f32();
+            self.terminal_cell_measure_key = measure_key;
+        }
         let cell_width_px = snapped_terminal_cell_width_px(
-            measured_cell_width.as_f32(),
+            self.terminal_cell_measured_px,
             self.config.effective_terminal_font_size(),
         );
         self.terminal_cell_width_px = cell_width_px;
@@ -13334,6 +13355,28 @@ impl PaneView {
                             }
                         }
                     }))
+                    .when_some(self.pty_resize.clone(), |this, resize| {
+                        // Declared before the list so this frame's final container bounds reach
+                        // the PTY during prepaint, before any timeline item materializes.
+                        let fallback_cell_width = (self
+                            .config
+                            .effective_terminal_font_size()
+                            * 0.60)
+                            .max(1.0);
+                        this.child(terminal_size_authority_element(
+                            resize,
+                            Arc::clone(&self.pty_dimensions_state),
+                            if self.terminal_cell_width_px > 1.0 {
+                                self.terminal_cell_width_px
+                            } else {
+                                fallback_cell_width
+                            },
+                            (self.config.effective_terminal_font_size()
+                                * self.config.terminal.line_height)
+                                .max(8.0),
+                            self.config.appearance.zoom,
+                        ))
+                    })
                     .child(virtual_list)
                     .child(terminal_viewport_scene)
                     .child(
@@ -18263,6 +18306,76 @@ impl Render for PaneView {
     }
 }
 
+/// Warp resizes its PTY and grid model from `TerminalSizeElement::after_layout`, so the
+/// emulator observes the exact pixel size of the very frame that first paints it and a
+/// program like Rich can never query columns that disagree with the visible viewport.
+/// gpui 0.2 has no `after_layout`, but element prepaint still runs after this frame's
+/// layout is final: measuring the timeline container there and dispatching the PTY resize
+/// synchronously reproduces Warp's same-frame contract for every layout-driven width change
+/// (window drag, sidebar toggle, zoom, composer growth), not only platform bounds events.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn terminal_size_authority_element(
+    resize: ResizeHandle,
+    applied: Arc<Mutex<Option<TerminalDimensions>>>,
+    cell_width_px: f32,
+    cell_height_px: f32,
+    ui_zoom: f32,
+) -> AnyElement {
+    canvas(
+        move |bounds, _, _| {
+            let horizontal_inset = px(timeline_output_horizontal_padding_px(ui_zoom) * 2.0);
+            let usable_width = if bounds.size.width > horizontal_inset {
+                bounds.size.width - horizontal_inset
+            } else {
+                return;
+            };
+            let vertical_inset = px(8.0);
+            let usable_height = if bounds.size.height > vertical_inset {
+                bounds.size.height - vertical_inset
+            } else {
+                return;
+            };
+            let cell_width_px = cell_width_px.max(1.0);
+            // The shared applied-dimensions state is the one geometry authority for both this
+            // prepaint path and the render-time fallback in `sync_pty_dimensions`: hysteresis
+            // reads whatever was applied most recently, so neither source can oscillate.
+            let mut applied = applied.lock();
+            let cols = stabilized_terminal_columns(
+                applied.map(|dimensions| dimensions.cols),
+                usable_width.as_f32(),
+                cell_width_px,
+            );
+            let dimensions = TerminalDimensions {
+                cols,
+                rows: (((usable_height / px(cell_height_px)).floor() as usize)
+                    .clamp(4, usize::from(u16::MAX))) as u16,
+                pixel_width: ((usable_width / px(1.0)).round() as usize)
+                    .clamp(1, usize::from(u16::MAX)) as u16,
+                pixel_height: ((usable_height / px(1.0)).round() as usize)
+                    .clamp(1, usize::from(u16::MAX)) as u16,
+            };
+            let materially_changed = applied.is_none_or(|previous| {
+                pty_resize_is_material(previous, dimensions, cell_width_px, cell_height_px)
+            });
+            if materially_changed {
+                tracing::debug!(
+                    cols = dimensions.cols,
+                    rows = dimensions.rows,
+                    pixel_width = dimensions.pixel_width,
+                    pixel_height = dimensions.pixel_height,
+                    "prepaint PTY/grid geometry sync"
+                );
+                resize.resize(dimensions);
+                *applied = Some(dimensions);
+            }
+        },
+        |_, (), _, _| {},
+    )
+    .absolute()
+    .inset_0()
+    .into_any_element()
+}
+
 fn render_timeline_virtual_item(
     item: &TimelineVirtualItem,
     output_presentation: Option<TimelineOutputChunkPresentation>,
@@ -19438,7 +19551,7 @@ fn terminal_scene_source(
             .ok_or(TerminalSceneRejectReason::MissingLine)?;
         let mut column = 0usize;
 
-        'physical_row: for run in &line.runs {
+        for run in &line.runs {
             let style = run.style;
             let variant = u8::try_from(TerminalFontVariant::from_style(style).atlas_index())
                 .map_err(|_| TerminalSceneRejectReason::Capacity)?;
@@ -19461,10 +19574,7 @@ fn terminal_scene_source(
                 if grapheme == "\t" {
                     let mut remaining = 4 - (column % 4);
                     while remaining > 0 {
-                        if column == wrap_columns {
-                            if physical_rows {
-                                break 'physical_row;
-                            }
+                        if column == wrap_columns && !physical_rows {
                             finish_terminal_scene_row(&cells, &mut row_start, &mut row_spans)?;
                             visual_row = visual_row.saturating_add(1);
                             column = 0;
@@ -19514,14 +19624,17 @@ fn terminal_scene_source(
                 if width > wrap_columns {
                     return Err(TerminalSceneRejectReason::Capacity);
                 }
-                if column > 0 && column.saturating_add(width) > wrap_columns {
-                    if physical_rows {
-                        // A live surface line already represents one physical terminal row.
-                        // Never synthesize a continuation row here: that is the double-wrap path
-                        // that turns Rich's exact-width padding into a blank extra line. A true
-                        // terminal continuation is already present as the next StyledLine.
-                        break 'physical_row;
-                    }
+                // A live surface line already represents one physical terminal row. Never
+                // synthesize a continuation row for it: that is the double-wrap path that turns
+                // Rich's exact-width padding into a blank extra line. A true terminal
+                // continuation is already present as the next StyledLine.
+                //
+                // Physical rows must also never DROP their tail when their absolute columns
+                // exceed the current grid width — a reflow carry-over prefix keeps pre-resize
+                // rows at their original width after a shrink, and clipping them here silently
+                // erased every element past the new right margin (the item box clips overflow
+                // visually instead, exactly like a real terminal's viewport).
+                if !physical_rows && column > 0 && column.saturating_add(width) > wrap_columns {
                     finish_terminal_scene_row(&cells, &mut row_start, &mut row_spans)?;
                     visual_row = visual_row.saturating_add(1);
                     column = 0;
@@ -19838,125 +19951,151 @@ fn paint_terminal_scene_chunk_at_bounds(
         .decoration_spans
         .partition_point(|span| usize::from(span.row) < last_row);
 
-    for span in &chunk.source.background_spans[background_start..background_end] {
-        let Some(color) = chunk
-            .background_colors
-            .get(usize::from(span.color_index))
-            .copied()
-        else {
-            continue;
-        };
-        let row_top = scene_bounds.origin.y + line_height * f32::from(span.row);
-        let left = scene_bounds.origin.x + chunk.cell_width * f32::from(span.start_column);
-        let width = chunk.cell_width * f32::from(span.end_column.saturating_sub(span.start_column));
-        window.paint_quad(fill(
-            bounds(point(left, row_top), size(width, line_height)),
-            color,
-        ));
-    }
-
-    let selection_color: Hsla = rgba_opacity_local(Palette::accent(), 0.30).into();
+    // Physical rows may legitimately hold cells past the scene's right edge (a reflow
+    // carry-over prefix keeps pre-resize width). The overlay canvas is a sibling of the list
+    // items, so item-level overflow clipping does not apply here: mask every quad and glyph to
+    // the scene/content intersection instead of letting the tail paint over padding or the
+    // scrollbar.
+    let clip_bounds = content_bounds.intersect(&scene_bounds);
     let mut painted_selection_spans = 0usize;
-    let selection_row_end = selection_row_base.saturating_add(chunk.source.visual_row_count);
-    for span in selection_spans {
-        if span.row < selection_row_base
-            || span.row >= selection_row_end
-            || span.start_column >= span.end_column
-        {
-            continue;
-        }
-        let local_row = span.row.saturating_sub(selection_row_base);
-        let row = usize::from(local_row);
-        if row < first_row || row >= last_row {
-            continue;
-        }
-        let row_top = scene_bounds.origin.y + line_height * f32::from(local_row);
-        let left = scene_bounds.origin.x + chunk.cell_width * f32::from(span.start_column);
-        let width = chunk.cell_width * f32::from(span.end_column - span.start_column);
-        window.paint_quad(fill(
-            bounds(point(left, row_top), size(width, line_height)),
-            selection_color,
-        ));
-        painted_selection_spans = painted_selection_spans.saturating_add(1);
-    }
-
-    // Hardware cursor sits under the glyphs (block-cursor look): cell backgrounds and
-    // selection must not cover it, but the cell's own glyph must stay readable on top.
-    if let Some(cursor) = cursor
-        && usize::from(cursor.row) < chunk.source.row_spans.len()
-    {
-        let row_top = scene_bounds.origin.y + line_height * f32::from(cursor.row);
-        let left = scene_bounds.origin.x + chunk.cell_width * f32::from(cursor.column);
-        window.paint_quad(fill(
-            bounds(point(left, row_top), size(chunk.cell_width, line_height)),
-            cursor.color,
-        ));
-    }
-
     let mut painted_glyphs = 0usize;
     let mut glyph_batches = TerminalPaintBatchCounter::default();
-    for row_index in first_row..last_row {
-        let Some(span) = chunk.source.row_spans.get(row_index) else {
-            continue;
-        };
-        let Some(cells) = chunk.source.cells.get(
-            usize::try_from(span.start).unwrap_or(usize::MAX)
-                ..usize::try_from(span.end).unwrap_or(usize::MAX),
-        ) else {
-            continue;
-        };
-        let row_top = scene_bounds.origin.y + line_height * row_index as f32;
-        for cell in cells {
-            let Some(glyph_template) = chunk.glyphs.get(usize::from(cell.glyph_index)) else {
-                continue;
-            };
-            let Some(color) = chunk.foreground_colors.get(usize::from(cell.color_index)) else {
-                continue;
-            };
-            let glyph_x = scene_bounds.origin.x + chunk.cell_width * f32::from(cell.column);
-            let baseline = row_top
-                + (line_height - glyph_template.ascent - glyph_template.descent) / 2.0
-                + glyph_template.ascent;
-            for glyph in glyph_template.glyphs.iter() {
-                glyph_batches.observe((glyph.font_id, glyph.is_emoji, cell.color_index));
-                let origin = point(glyph_x + glyph.position.x, baseline + glyph.position.y);
-                let result = if glyph.is_emoji {
-                    // Warp submits fallback emoji at the configured terminal font size and lets
-                    // the terminal grid, not glyph advance, own the next cell origin. GPUI must
-                    // follow the same contract: a glyph may visually overhang its 1/2-cell span,
-                    // but it never shifts later cells or changes TUI layout.
-                    window.paint_emoji(origin, glyph.font_id, glyph.glyph_id, font_size)
-                } else {
-                    window.paint_glyph(origin, glyph.font_id, glyph.glyph_id, font_size, *color)
+    window.with_content_mask(
+        Some(ContentMask {
+            bounds: clip_bounds,
+        }),
+        |window| {
+            for span in &chunk.source.background_spans[background_start..background_end] {
+                let Some(color) = chunk
+                    .background_colors
+                    .get(usize::from(span.color_index))
+                    .copied()
+                else {
+                    continue;
                 };
-                if let Err(error) = result {
-                    tracing::debug!(%error, "failed to paint cached terminal glyph");
-                } else {
-                    painted_glyphs = painted_glyphs.saturating_add(1);
+                let row_top = scene_bounds.origin.y + line_height * f32::from(span.row);
+                let left = scene_bounds.origin.x + chunk.cell_width * f32::from(span.start_column);
+                let width =
+                    chunk.cell_width * f32::from(span.end_column.saturating_sub(span.start_column));
+                window.paint_quad(fill(
+                    bounds(point(left, row_top), size(width, line_height)),
+                    color,
+                ));
+            }
+
+            let selection_color: Hsla = rgba_opacity_local(Palette::accent(), 0.30).into();
+            let selection_row_end =
+                selection_row_base.saturating_add(chunk.source.visual_row_count);
+            for span in selection_spans {
+                if span.row < selection_row_base
+                    || span.row >= selection_row_end
+                    || span.start_column >= span.end_column
+                {
+                    continue;
+                }
+                let local_row = span.row.saturating_sub(selection_row_base);
+                let row = usize::from(local_row);
+                if row < first_row || row >= last_row {
+                    continue;
+                }
+                let row_top = scene_bounds.origin.y + line_height * f32::from(local_row);
+                let left = scene_bounds.origin.x + chunk.cell_width * f32::from(span.start_column);
+                let width = chunk.cell_width * f32::from(span.end_column - span.start_column);
+                window.paint_quad(fill(
+                    bounds(point(left, row_top), size(width, line_height)),
+                    selection_color,
+                ));
+                painted_selection_spans = painted_selection_spans.saturating_add(1);
+            }
+
+            // Hardware cursor sits under the glyphs (block-cursor look): cell backgrounds and
+            // selection must not cover it, but the cell's own glyph must stay readable on top.
+            if let Some(cursor) = cursor
+                && usize::from(cursor.row) < chunk.source.row_spans.len()
+            {
+                let row_top = scene_bounds.origin.y + line_height * f32::from(cursor.row);
+                let left = scene_bounds.origin.x + chunk.cell_width * f32::from(cursor.column);
+                window.paint_quad(fill(
+                    bounds(point(left, row_top), size(chunk.cell_width, line_height)),
+                    cursor.color,
+                ));
+            }
+
+            for row_index in first_row..last_row {
+                let Some(span) = chunk.source.row_spans.get(row_index) else {
+                    continue;
+                };
+                let Some(cells) = chunk.source.cells.get(
+                    usize::try_from(span.start).unwrap_or(usize::MAX)
+                        ..usize::try_from(span.end).unwrap_or(usize::MAX),
+                ) else {
+                    continue;
+                };
+                let row_top = scene_bounds.origin.y + line_height * row_index as f32;
+                for cell in cells {
+                    let Some(glyph_template) = chunk.glyphs.get(usize::from(cell.glyph_index))
+                    else {
+                        continue;
+                    };
+                    let Some(color) = chunk.foreground_colors.get(usize::from(cell.color_index))
+                    else {
+                        continue;
+                    };
+                    let glyph_x = scene_bounds.origin.x + chunk.cell_width * f32::from(cell.column);
+                    let baseline = row_top
+                        + (line_height - glyph_template.ascent - glyph_template.descent) / 2.0
+                        + glyph_template.ascent;
+                    for glyph in glyph_template.glyphs.iter() {
+                        glyph_batches.observe((glyph.font_id, glyph.is_emoji, cell.color_index));
+                        let origin = point(glyph_x + glyph.position.x, baseline + glyph.position.y);
+                        let result = if glyph.is_emoji {
+                            // Warp submits fallback emoji at the configured terminal font size and
+                            // lets the terminal grid, not glyph advance, own the next cell origin.
+                            // GPUI must follow the same contract: a glyph may visually overhang its
+                            // 1/2-cell span, but it never shifts later cells or changes TUI layout.
+                            window.paint_emoji(origin, glyph.font_id, glyph.glyph_id, font_size)
+                        } else {
+                            window.paint_glyph(
+                                origin,
+                                glyph.font_id,
+                                glyph.glyph_id,
+                                font_size,
+                                *color,
+                            )
+                        };
+                        if let Err(error) = result {
+                            tracing::debug!(%error, "failed to paint cached terminal glyph");
+                        } else {
+                            painted_glyphs = painted_glyphs.saturating_add(1);
+                        }
+                    }
                 }
             }
-        }
-    }
 
-    for span in &chunk.source.decoration_spans[decoration_start..decoration_end] {
-        let Some(color) = chunk
-            .foreground_colors
-            .get(usize::from(span.color_index))
-            .copied()
-        else {
-            continue;
-        };
-        let row_top = scene_bounds.origin.y + line_height * f32::from(span.row);
-        let left = scene_bounds.origin.x + chunk.cell_width * f32::from(span.start_column);
-        let width = chunk.cell_width * f32::from(span.end_column.saturating_sub(span.start_column));
-        let (top, height) = match span.kind {
-            TerminalDecorationKind::Underline => {
-                (row_top + line_height - underline_height, underline_height)
+            for span in &chunk.source.decoration_spans[decoration_start..decoration_end] {
+                let Some(color) = chunk
+                    .foreground_colors
+                    .get(usize::from(span.color_index))
+                    .copied()
+                else {
+                    continue;
+                };
+                let row_top = scene_bounds.origin.y + line_height * f32::from(span.row);
+                let left = scene_bounds.origin.x + chunk.cell_width * f32::from(span.start_column);
+                let width =
+                    chunk.cell_width * f32::from(span.end_column.saturating_sub(span.start_column));
+                let (top, height) = match span.kind {
+                    TerminalDecorationKind::Underline => {
+                        (row_top + line_height - underline_height, underline_height)
+                    }
+                    TerminalDecorationKind::Strikethrough => {
+                        (row_top + line_height * 0.55, strike_height)
+                    }
+                };
+                window.paint_quad(fill(bounds(point(left, top), size(width, height)), color));
             }
-            TerminalDecorationKind::Strikethrough => (row_top + line_height * 0.55, strike_height),
-        };
-        window.paint_quad(fill(bounds(point(left, top), size(width, height)), color));
-    }
+        },
+    );
 
     TerminalViewportPaintStats {
         rows: last_row.saturating_sub(first_row),
@@ -25531,6 +25670,72 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(narrow_columns, vec![0, 1, 2]);
         assert_eq!(narrow_source.glyphs[1].cell_width, 1);
+    }
+
+    #[test]
+    fn physical_scene_rows_keep_tail_cells_beyond_the_current_grid_width() {
+        // A reflow carry-over prefix stores rows at their pre-resize width. After a shrink the
+        // live frame reports the NEW grid width while those prefix rows still span the OLD one;
+        // painting them must place every glyph at its absolute column (the item box clips the
+        // overflow visually) instead of silently dropping the tail past the new margin.
+        let long_line = StyledLine {
+            runs: vec![StyledRun {
+                text: "ABCDEFGHIJKLMNOPQRST".to_owned(),
+                style: TextStyle::default(),
+                hyperlink: None,
+                cell_widths: vec![1; 20],
+            }],
+            wrapped: false,
+        };
+        let output = TimelineOutputStorage(Arc::new(vec![long_line]));
+        let source = terminal_scene_source(&output, 0, 1, 12, true).expect("physical source");
+        assert_eq!(source.visual_row_count, 1);
+        let columns = source
+            .cells
+            .iter()
+            .map(|cell| usize::from(cell.column))
+            .collect::<Vec<_>>();
+        assert_eq!(columns, (0..20).collect::<Vec<_>>());
+
+        // The non-physical path keeps its word-free hard wrap: 20 cells at 12 columns make two
+        // visual rows there, so this guard cannot regress into wrapping physical rows too.
+        let wrapped_line = StyledLine {
+            runs: vec![StyledRun {
+                text: "ABCDEFGHIJKLMNOPQRST".to_owned(),
+                style: TextStyle::default(),
+                hyperlink: None,
+                cell_widths: vec![1; 20],
+            }],
+            wrapped: false,
+        };
+        let wrapped_output = TimelineOutputStorage(Arc::new(vec![wrapped_line]));
+        let wrapped =
+            terminal_scene_source(&wrapped_output, 0, 1, 12, false).expect("wrapped source");
+        assert_eq!(wrapped.visual_row_count, 2);
+    }
+
+    #[test]
+    fn physical_scene_rows_place_a_boundary_wide_glyph_at_its_absolute_column() {
+        // A wide cluster whose second half would land past the last column used to trigger the
+        // same physical-row truncation and erased the rest of the carried row.
+        let boundary_line = StyledLine {
+            runs: vec![StyledRun {
+                text: "AB🔥CD".to_owned(),
+                style: TextStyle::default(),
+                hyperlink: None,
+                cell_widths: vec![1, 1, 2, 1, 1],
+            }],
+            wrapped: false,
+        };
+        let output = TimelineOutputStorage(Arc::new(vec![boundary_line]));
+        let source = terminal_scene_source(&output, 0, 1, 4, true).expect("boundary source");
+        assert_eq!(source.visual_row_count, 1);
+        let columns = source
+            .cells
+            .iter()
+            .map(|cell| usize::from(cell.column))
+            .collect::<Vec<_>>();
+        assert_eq!(columns, vec![0, 1, 2, 4, 5]);
     }
 
     #[test]

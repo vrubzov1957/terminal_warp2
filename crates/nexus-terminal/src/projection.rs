@@ -859,7 +859,7 @@ impl SemanticPerformer {
             }
             return;
         }
-        let accepted = Url::parse(uri).ok().is_some_and(|url| {
+        let accepted = Url::parse(uri).is_ok_and(|url| {
             matches!(url.scheme(), "http" | "https" | "mailto")
                 || (url.scheme() == "file" && self.allow_file_links)
         });
