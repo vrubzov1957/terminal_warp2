@@ -734,8 +734,27 @@ const TERMINAL_COLUMN_HYSTERESIS_PX: f32 = 1.0;
 /// waits out this window from attach and takes the final target once.
 const PANE_OWNED_REFLOW_STARTUP_SETTLE: std::time::Duration =
     std::time::Duration::from_millis(1_500);
+/// Hard ceiling for the startup settle wait. Sessions whose shell integration never
+/// completes stay in `ClassicFallbackReady` forever; their history must still follow the
+/// live column count, just later than an integrated session's.
+const PANE_OWNED_REFLOW_SETTLE_CAP: std::time::Duration = std::time::Duration::from_millis(8_000);
 /// Upper bound for the synchronous visible-region re-wrap per resize frame.
 const PANE_OWNED_INLINE_REFLOW_LINE_BUDGET: usize = 12_000;
+
+/// Whether a wrap-columns target may reshape pane-owned history: the fixed settle window
+/// has elapsed AND the bootstrap reached its steady prompt phase (`Ready`) — or the cap
+/// expired. The warm-up dance moves the grid through transient geometries (native measure,
+/// classic-fallback capture surface, back to native prompt); applying per flap is what
+/// produced the visible one-off text shuffle shortly after launch.
+fn pane_owned_reflow_geometry_settled(
+    attached_elapsed: std::time::Duration,
+    phase_ready: bool,
+) -> bool {
+    if attached_elapsed >= PANE_OWNED_REFLOW_SETTLE_CAP {
+        return true;
+    }
+    attached_elapsed >= PANE_OWNED_REFLOW_STARTUP_SETTLE && phase_ready
+}
 /// Breathing room around the alternate-screen/classic capture grid. The measurer canvas and
 /// the scene paint canvas carry the identical insets, so the measured surface bounds are
 /// exactly the grid paint area — one geometry owner for PTY sizing and per-cell paint.
@@ -12572,37 +12591,77 @@ impl PaneView {
         ids
     }
 
+    fn pane_owned_reflow_settled(&self) -> bool {
+        let attached_at = self
+            .session_runtime_attached_at
+            .unwrap_or(self.session_bootstrap_started_at);
+        pane_owned_reflow_geometry_settled(
+            attached_at.elapsed(),
+            matches!(self.session_bootstrap_phase, SessionBootstrapPhase::Ready),
+        )
+    }
+
     /// Entry point from the typography-changed sync branch: reshape pane-owned history to
     /// `columns` the way Warp reshapes finished blocks — synchronously for the visible
     /// region once session geometry has settled, and deferred to a single post-settle pass
-    /// while startup still flaps the PTY column count.
+    /// while startup still flaps the PTY column count (native measure → classic-fallback
+    /// capture surface → native prompt).
     fn apply_or_defer_pane_owned_reflow(&mut self, columns: u16, cx: &mut Context<Self>) {
         if columns == 0 {
             return;
         }
-        let attached_at = self
-            .session_runtime_attached_at
-            .unwrap_or(self.session_bootstrap_started_at);
-        if attached_at.elapsed() < PANE_OWNED_REFLOW_STARTUP_SETTLE {
+        if !self.pane_owned_reflow_settled() {
             self.pane_deferred_wrap_columns = Some(columns);
-            if !self.pane_startup_settle_armed {
-                self.pane_startup_settle_armed = true;
-                cx.spawn(async move |this, cx| {
-                    cx.background_executor()
-                        .timer(PANE_OWNED_REFLOW_STARTUP_SETTLE)
-                        .await;
-                    // The pane may be gone before the settle timer fires; that is fine.
-                    let _ = this.update(cx, |this, cx| {
-                        this.pane_startup_settle_armed = false;
-                        if let Some(columns) = this.pane_deferred_wrap_columns.take() {
-                            this.schedule_pane_owned_reflow(columns, cx);
-                        }
-                    });
-                })
-                .detach();
-            }
+            self.arm_pane_owned_reflow_settle_timer(cx);
             return;
         }
+        self.reflow_pane_owned_history_now(columns, cx);
+    }
+
+    /// Apply the newest startup target once geometry actually settled. Runs on every model
+    /// sync while a deferred target exists — the settling transition into `Ready` may not
+    /// move any signature, so the typography gate alone would never release it.
+    fn apply_deferred_pane_owned_reflow_if_settled(&mut self, cx: &mut Context<Self>) {
+        let Some(columns) = self.pane_deferred_wrap_columns else {
+            return;
+        };
+        if !self.pane_owned_reflow_settled() {
+            return;
+        }
+        self.pane_deferred_wrap_columns = None;
+        self.reflow_pane_owned_history_now(columns, cx);
+    }
+
+    /// Backup trigger for sessions that reach `Ready` without any further signature flap:
+    /// without it a deferred target could wait until the user's next resize.
+    fn arm_pane_owned_reflow_settle_timer(&mut self, cx: &mut Context<Self>) {
+        if self.pane_startup_settle_armed {
+            return;
+        }
+        self.pane_startup_settle_armed = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(PANE_OWNED_REFLOW_STARTUP_SETTLE)
+                .await;
+            // The pane may be gone before the settle timer fires; that is fine.
+            let applied = this.update(cx, |this, cx| {
+                this.pane_startup_settle_armed = false;
+                let had_deferred = this.pane_deferred_wrap_columns.is_some();
+                this.apply_deferred_pane_owned_reflow_if_settled(cx);
+                had_deferred
+            });
+            if applied.unwrap_or(false) {
+                // The apply path runs outside a paint cycle here; wake the UI so the next
+                // frame's model sync splices the refreshed rows in.
+                let _ = this.update(cx, |_, cx| cx.notify());
+            }
+        })
+        .detach();
+    }
+
+    /// The settled-geometry pass: same-frame re-wrap of the visible records plus the
+    /// coalesced background pass for the rest of the history.
+    fn reflow_pane_owned_history_now(&mut self, columns: u16, cx: &mut Context<Self>) {
         let top_item_ix = self.timeline_list.logical_scroll_top().item_ix;
         let visible = self.viewport_timeline_block_ids(top_item_ix);
         let reshaped = reflow_visible_pane_owned_records(
@@ -12613,6 +12672,9 @@ impl PaneView {
             PANE_OWNED_INLINE_REFLOW_LINE_BUDGET,
         );
         if reshaped > 0 {
+            // The epoch bump keeps the early-out in `sync_timeline_virtual_model` from
+            // swallowing the refreshed rows when no signature moved with them.
+            self.pane_outputs_epoch = self.pane_outputs_epoch.wrapping_add(1);
             tracing::debug!(
                 columns,
                 entries = reshaped,
@@ -12709,6 +12771,12 @@ impl PaneView {
         let structure_signature = self.timeline_structure_signature();
         let typography_signature = self.timeline_typography_signature();
         let wrap_columns = self.terminal_wrap_columns();
+        // A deferred startup target releases the moment geometry settles, independent of
+        // the signature gate below: the transition into `Ready` can move no signature, and
+        // this check must run even on otherwise-early-out frames.
+        if self.pane_deferred_wrap_columns.is_some() {
+            self.apply_deferred_pane_owned_reflow_if_settled(cx);
+        }
         {
             let model = self.timeline_virtual_model.borrow();
             if model.source_generation == source_generation
@@ -26098,8 +26166,9 @@ mod tests {
         BLOCK_FILTER_CONTROL_HEIGHT, BLOCK_FILTER_POPOVER_WIDTH, BLOCK_FILTER_TEXT_SIZE,
         BlockFilterMatcher, BlockSyntaxMode, COMPOSER_CHROME_HEIGHT, COMPOSER_MIN_EDITOR_HEIGHT,
         ComposerVerticalRoute, GitReviewLayout, GitReviewRenderRow, NOTIFICATION_PREVIEW_LIMIT,
-        OverlayPayload, PANE_OWNED_INLINE_REFLOW_LINE_BUDGET, PromptHistoryNavigation,
-        PromptHistoryStep, SessionBootstrapPhase, SnapshotSemanticRefresh, SyntaxTone,
+        OverlayPayload, PANE_OWNED_INLINE_REFLOW_LINE_BUDGET, PANE_OWNED_REFLOW_SETTLE_CAP,
+        PANE_OWNED_REFLOW_STARTUP_SETTLE, PromptHistoryNavigation, PromptHistoryStep,
+        SessionBootstrapPhase, SnapshotSemanticRefresh, SyntaxTone,
         TERMINAL_GLYPH_ATLAS_VARIANT_LIMIT, TIMELINE_OUTPUT_CHUNK_LINES, TerminalColorToken,
         TerminalFontVariant, TerminalFrameDelta, TerminalGlyphVariant, TerminalPaintColor,
         TerminalRunFragment, TerminalScenePaintCell, TerminalScenePaintChunk,
@@ -26124,8 +26193,8 @@ mod tests {
         is_overlay_enter_artifact, is_right_key, is_tab_key, is_up_key, known_internal_command,
         move_picker_selection_by_wheel, normalize_foreground_paste,
         output_line_offset_to_item_index, output_replacement_damage, pane_owned_reflow_candidates,
-        picker_is_composer_inverted, prompt_history_matches, pty_resize_is_material,
-        reflow_visible_pane_owned_records, remap_timeline_chunk_index,
+        pane_owned_reflow_geometry_settled, picker_is_composer_inverted, prompt_history_matches,
+        pty_resize_is_material, reflow_visible_pane_owned_records, remap_timeline_chunk_index,
         remove_inserted_newline_before_cursor, restore_timeline_scroll_anchor,
         running_command_status, selected_timeline_block_ids_for, shell_diagnostics_enabled,
         skill_gui_arguments, snapped_terminal_cell_width_px, snapshot_has_meaningful_activity,
@@ -26854,6 +26923,37 @@ mod tests {
                 .output_terminal_columns,
             Some(80)
         );
+    }
+
+    #[test]
+    fn pane_owned_reflow_waits_for_steady_bootstrap_geometry() {
+        use std::time::Duration;
+        // During the settle window nothing reshapes history, even in the steady phase.
+        assert!(!pane_owned_reflow_geometry_settled(
+            Duration::from_millis(100),
+            false
+        ));
+        assert!(!pane_owned_reflow_geometry_settled(
+            Duration::from_millis(100),
+            true
+        ));
+        // Window elapsed but the shell integration warm-up is still cycling the grid
+        // through transient classic-fallback geometry: keep waiting.
+        assert!(!pane_owned_reflow_geometry_settled(
+            PANE_OWNED_REFLOW_STARTUP_SETTLE,
+            false
+        ));
+        // Steady phase after the window: apply.
+        assert!(pane_owned_reflow_geometry_settled(
+            PANE_OWNED_REFLOW_STARTUP_SETTLE,
+            true
+        ));
+        // Sessions whose integration never completes (permanent classic fallback) must not
+        // freeze history at its capture width forever: the cap releases them.
+        assert!(pane_owned_reflow_geometry_settled(
+            PANE_OWNED_REFLOW_SETTLE_CAP,
+            false
+        ));
     }
 
     #[test]
