@@ -405,6 +405,10 @@ struct TimelineVirtualModel {
     structure_signature: u64,
     typography_signature: u64,
     wrap_columns: usize,
+    /// Value of `PaneView::pane_outputs_epoch` this model was built from. Background reflow
+    /// results bump the pane epoch without changing any signature, so comparing it keeps the
+    /// sync from early-returning while refreshed rows still need to be spliced in.
+    pane_outputs_epoch: u64,
 }
 
 impl TimelineVirtualModel {
@@ -503,6 +507,216 @@ impl TimelineVirtualModel {
     }
 }
 
+/// Semantic location of the viewport top inside one timeline block. Captured before a
+/// virtual-model reset destroys GPUI's scroll offset and resolved against the rebuilt model
+/// afterwards, mirroring Warp's resize behavior: geometry changes (reflow, filter, collapse)
+/// keep the viewport pinned to the same content instead of snapping to the list tail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TimelineAnchorItem {
+    BlockHeader,
+    OutputChunk { index: usize },
+    BlockFooter,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TimelineScrollAnchor {
+    block_id: BlockId,
+    /// Position of the anchor's block in the model it was captured from; only used as a
+    /// fallback hint when the block itself no longer exists after the reset.
+    block_hint: usize,
+    item: TimelineAnchorItem,
+    old_chunk_count: usize,
+    offset_in_item: Pixels,
+}
+
+/// Map a chunk index from an `old_chunk_count`-chunk layout into a `new_chunk_count`-chunk
+/// layout, preserving the relative position via midpoint sampling. Re-wrapping changes how
+/// many physical rows — and therefore chunks — an output occupies, so a raw index would
+/// drift toward either end of long outputs.
+fn remap_timeline_chunk_index(
+    index: usize,
+    old_chunk_count: usize,
+    new_chunk_count: usize,
+) -> usize {
+    if old_chunk_count == 0 || new_chunk_count == 0 {
+        return 0;
+    }
+    ((index.saturating_mul(2).saturating_add(1)).saturating_mul(new_chunk_count)
+        / old_chunk_count.saturating_mul(2))
+    .min(new_chunk_count.saturating_sub(1))
+}
+
+/// Snapshot where the viewport top sits, expressed against block content rather than raw
+/// item indices (which reflow reshuffles). The bottom sentinel and prefix content resolve
+/// to follow-the-tail semantics, which `ListState::reset` preserves on its own — exactly
+/// Warp's `FollowsBottomOfMostRecentBlock`.
+fn capture_timeline_scroll_anchor(
+    list: &ListState,
+    model: &TimelineVirtualModel,
+) -> Option<TimelineScrollAnchor> {
+    let saved = list.logical_scroll_top();
+    if saved.item_ix < model.prefix_item_count() || saved.item_ix >= model.item_count {
+        return None;
+    }
+    let block_index = model
+        .blocks
+        .partition_point(|block| block.item_start <= saved.item_ix)
+        .checked_sub(1)?;
+    let block = model.blocks.get(block_index)?;
+    let local_index = saved.item_ix.checked_sub(block.item_start)?;
+    let chunk_count = block.visible_output_chunk_len();
+    let item = if local_index == 0 {
+        TimelineAnchorItem::BlockHeader
+    } else if local_index <= chunk_count {
+        TimelineAnchorItem::OutputChunk {
+            index: local_index - 1,
+        }
+    } else {
+        TimelineAnchorItem::BlockFooter
+    };
+    Some(TimelineScrollAnchor {
+        block_id: block.record.id,
+        block_hint: block_index,
+        item,
+        old_chunk_count: chunk_count,
+        offset_in_item: saved.offset_in_item,
+    })
+}
+
+/// Resolve a captured anchor against the rebuilt model and pin the viewport back onto the
+/// same content. Blocks that vanished (filter/collapse) fall back to the nearest surviving
+/// predecessor so the reading position stays above the removed content; with no survivor at
+/// all the scroll state is left alone and follows the tail, like Warp's clamped fallback.
+fn restore_timeline_scroll_anchor(
+    list: &ListState,
+    anchor: TimelineScrollAnchor,
+    model: &TimelineVirtualModel,
+) {
+    let Some(block_index) = model
+        .blocks
+        .iter()
+        .position(|block| block.record.id == anchor.block_id)
+        .or_else(|| anchor.block_hint.min(model.blocks.len()).checked_sub(1))
+    else {
+        return;
+    };
+    let block = &model.blocks[block_index];
+    let new_chunk_count = block.visible_output_chunk_len();
+    let local_index = match anchor.item {
+        TimelineAnchorItem::BlockHeader => 0,
+        TimelineAnchorItem::OutputChunk { index } => {
+            remap_timeline_chunk_index(index, anchor.old_chunk_count, new_chunk_count)
+                .saturating_add(1)
+        }
+        TimelineAnchorItem::BlockFooter => new_chunk_count.saturating_add(1),
+    };
+    list.scroll_to(ListOffset {
+        item_ix: block.item_start.saturating_add(local_index),
+        offset_in_item: anchor.offset_in_item,
+    });
+}
+
+/// Warp keeps one block model, so its viewport re-wraps every finished block on a geometry
+/// change. Engine-owned session blocks take that path through `CoreCommand::ReflowCompletedOutputs`,
+/// but pane-owned records — blocks restored from a persisted session and mini-app outputs —
+/// never reach the engine, so without this pass their frozen physical rows would stay at
+/// their capture width forever. Selects the records whose frozen rows actually need
+/// re-wrapping: running records stream through the engine, legacy records without captured
+/// geometry already wrap responsively, and same-width targets are no-ops.
+fn pane_owned_reflow_candidates(records: &[BlockRecord], columns: u16) -> Vec<BlockRecord> {
+    records
+        .iter()
+        .filter(|record| record_needs_pane_owned_reflow(record, columns))
+        .cloned()
+        .collect()
+}
+
+fn record_needs_pane_owned_reflow(record: &BlockRecord, columns: u16) -> bool {
+    !record.is_running()
+        && !record.output.is_empty()
+        && record
+            .output_terminal_columns
+            .is_some_and(|previous| previous != columns)
+}
+
+/// Swap rewrapped record copies back into every pane-owned store by id, replacing both the
+/// authoritative entries and the stale clones the snapshot still holds until the next engine
+/// publication merges them again. Results captured against an older drag target are dropped:
+/// while a drag is in flight only geometry that matches the live column count may land,
+/// otherwise a slow background pass would visibly regress records the synchronous visible
+/// pass already reshaped. The chained latest-wins pass always reruns against the final
+/// target, so nothing is lost. Returns how many store entries were refreshed.
+fn apply_pane_owned_reflow(
+    sources: &mut [&mut Vec<BlockRecord>],
+    snapshot_blocks: &mut [BlockRecord],
+    reflowed: &HashMap<BlockId, BlockRecord>,
+    live_columns: u16,
+) -> usize {
+    if reflowed.is_empty() {
+        return 0;
+    }
+    let mut applied = 0usize;
+    for source in sources.iter_mut() {
+        for record in source.iter_mut() {
+            if let Some(updated) = reflowed.get(&record.id) {
+                if updated.output_terminal_columns != Some(live_columns) {
+                    continue;
+                }
+                *record = updated.clone();
+                applied += 1;
+            }
+        }
+    }
+    for record in snapshot_blocks.iter_mut() {
+        if let Some(updated) = reflowed.get(&record.id) {
+            if updated.output_terminal_columns != Some(live_columns) {
+                continue;
+            }
+            *record = updated.clone();
+            applied += 1;
+        }
+    }
+    applied
+}
+
+/// Warp applies its history re-wrap inside the resize frame, so text tracks the window edge
+/// with no deferred motion. Our full-history pass is too expensive for that, but the records
+/// the user is actually looking at are few: re-wrap exactly those synchronously, bounded by
+/// `inline_line_budget` so one enormous visible block cannot stall the frame (the remainder
+/// lands via the background pass). Records already reshaped here are skipped by the
+/// background candidate collection because their stored width matches the target.
+fn reflow_visible_pane_owned_records(
+    visible_block_ids: &HashSet<BlockId>,
+    sources: &mut [&mut Vec<BlockRecord>],
+    snapshot_blocks: &mut [BlockRecord],
+    columns: u16,
+    inline_line_budget: usize,
+) -> usize {
+    if columns == 0 || visible_block_ids.is_empty() {
+        return 0;
+    }
+    let mut reflowed = HashMap::<BlockId, BlockRecord>::new();
+    let mut budget = inline_line_budget;
+    'sources: for source in sources.iter_mut() {
+        for record in source.iter_mut() {
+            if budget == 0 {
+                break 'sources;
+            }
+            if !visible_block_ids.contains(&record.id)
+                || !record_needs_pane_owned_reflow(record, columns)
+                || record.output.len() > budget
+            {
+                continue;
+            }
+            budget -= record.output.len();
+            if record.reflow_output_to_columns(columns) {
+                reflowed.insert(record.id, record.clone());
+            }
+        }
+    }
+    apply_pane_owned_reflow(sources, snapshot_blocks, &reflowed, columns)
+}
+
 const TIMELINE_TERMINAL_SOURCE_CACHE_LIMIT: usize = 1_024;
 const TIMELINE_TERMINAL_PAINT_CACHE_LIMIT: usize = 768;
 const TIMELINE_TERMINAL_SOURCE_CACHE_BYTES: usize = 24 * 1024 * 1024;
@@ -514,6 +728,14 @@ const TIMELINE_TERMINAL_PAINT_LRU_TOUCH_LIMIT: usize = TIMELINE_TERMINAL_PAINT_C
 const TIMELINE_OUTPUT_CHUNK_LINES: usize = 24;
 const TIMELINE_OUTPUT_HORIZONTAL_PADDING_AT_100_PCT_PX: f32 = 20.0;
 const TERMINAL_COLUMN_HYSTERESIS_PX: f32 = 1.0;
+/// Startup PTY geometry settles in a few quick steps (first measure, the real window frame,
+/// scrollbar appearance). Warp never reshapes history per settle step, and reshaping per
+/// flap here is what made startup visibly rebuild text several times. Pane-owned history
+/// waits out this window from attach and takes the final target once.
+const PANE_OWNED_REFLOW_STARTUP_SETTLE: std::time::Duration =
+    std::time::Duration::from_millis(1_500);
+/// Upper bound for the synchronous visible-region re-wrap per resize frame.
+const PANE_OWNED_INLINE_REFLOW_LINE_BUDGET: usize = 12_000;
 /// Breathing room around the alternate-screen/classic capture grid. The measurer canvas and
 /// the scene paint canvas carry the identical insets, so the measured surface bounds are
 /// exactly the grid paint area — one geometry owner for PTY sizing and per-cell paint.
@@ -3997,6 +4219,18 @@ pub struct PaneView {
     status_message: Option<String>,
     restored_context: Option<RestoredSessionContext>,
     restored_blocks: Vec<BlockRecord>,
+    /// Background pane-owned reflow control. While a pass runs, newer geometry targets are
+    /// coalesced into the pending slot (latest wins) instead of stacking O(history) work per
+    /// drag step on the render thread.
+    pane_reflow_inflight: bool,
+    pane_reflow_pending_columns: Option<u16>,
+    /// Wrap-columns target captured during the startup settle window, applied once by the
+    /// settle timer.
+    pane_deferred_wrap_columns: Option<u16>,
+    pane_startup_settle_armed: bool,
+    /// Bumped when background reflow results land; the virtual model remembers the epoch it
+    /// was built from so the next sync refreshes even when every other signature is stable.
+    pane_outputs_epoch: u64,
     workspace_search_draft: String,
     workspace_search_cancellation: Option<CancellationToken>,
     workspace_search_matches: Vec<WorkspaceSearchMatch>,
@@ -4475,6 +4709,11 @@ impl PaneView {
             status_message: None,
             restored_context,
             restored_blocks: Vec::new(),
+            pane_reflow_inflight: false,
+            pane_reflow_pending_columns: None,
+            pane_deferred_wrap_columns: None,
+            pane_startup_settle_armed: false,
+            pane_outputs_epoch: 0,
             workspace_search_draft: String::new(),
             workspace_search_cancellation: None,
             workspace_search_matches: Vec::new(),
@@ -5154,7 +5393,7 @@ impl PaneView {
                         // renderers: transport updates are never dropped, but an erase/partial
                         // redraw that iteration 68 deliberately quarantines must not repaint an
                         // unchanged presentation.
-                        let presentation_changed = this.sync_timeline_virtual_model();
+                        let presentation_changed = this.sync_timeline_virtual_model(cx);
                         if this.first_snapshot_received_at.is_none() {
                             this.first_snapshot_received_at = Some(Instant::now());
                             tracing::info!(
@@ -12311,7 +12550,154 @@ impl PaneView {
             .child(self.render_capture(window, cx))
     }
 
-    fn sync_timeline_virtual_model(&mut self) -> bool {
+    /// Warp re-wraps finished blocks synchronously, but its `SumTree` keeps that pass
+    /// cheap; our per-block records need the split below instead.
+    ///
+    /// Ids of virtual blocks intersecting the viewport around `top_item_ix`, padded so
+    /// measurement slack between paints cannot leave an on-screen record out of the
+    /// synchronous pass.
+    fn viewport_timeline_block_ids(&self, top_item_ix: usize) -> HashSet<BlockId> {
+        const VISIBLE_ITEM_SLACK_BELOW: usize = 48;
+        const VISIBLE_ITEM_SLACK_ABOVE: usize = 320;
+        let model = self.timeline_virtual_model.borrow();
+        let window_start = top_item_ix.saturating_sub(VISIBLE_ITEM_SLACK_BELOW);
+        let window_end = top_item_ix.saturating_add(VISIBLE_ITEM_SLACK_ABOVE);
+        let mut ids = HashSet::new();
+        for block in &model.blocks {
+            let block_end = block.item_start.saturating_add(block.item_count());
+            if block.item_start < window_end && block_end > window_start {
+                ids.insert(block.record.id);
+            }
+        }
+        ids
+    }
+
+    /// Entry point from the typography-changed sync branch: reshape pane-owned history to
+    /// `columns` the way Warp reshapes finished blocks — synchronously for the visible
+    /// region once session geometry has settled, and deferred to a single post-settle pass
+    /// while startup still flaps the PTY column count.
+    fn apply_or_defer_pane_owned_reflow(&mut self, columns: u16, cx: &mut Context<Self>) {
+        if columns == 0 {
+            return;
+        }
+        let attached_at = self
+            .session_runtime_attached_at
+            .unwrap_or(self.session_bootstrap_started_at);
+        if attached_at.elapsed() < PANE_OWNED_REFLOW_STARTUP_SETTLE {
+            self.pane_deferred_wrap_columns = Some(columns);
+            if !self.pane_startup_settle_armed {
+                self.pane_startup_settle_armed = true;
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(PANE_OWNED_REFLOW_STARTUP_SETTLE)
+                        .await;
+                    // The pane may be gone before the settle timer fires; that is fine.
+                    let _ = this.update(cx, |this, cx| {
+                        this.pane_startup_settle_armed = false;
+                        if let Some(columns) = this.pane_deferred_wrap_columns.take() {
+                            this.schedule_pane_owned_reflow(columns, cx);
+                        }
+                    });
+                })
+                .detach();
+            }
+            return;
+        }
+        let top_item_ix = self.timeline_list.logical_scroll_top().item_ix;
+        let visible = self.viewport_timeline_block_ids(top_item_ix);
+        let reshaped = reflow_visible_pane_owned_records(
+            &visible,
+            &mut [&mut self.restored_blocks, &mut self.mini_app_blocks],
+            &mut self.snapshot.blocks,
+            columns,
+            PANE_OWNED_INLINE_REFLOW_LINE_BUDGET,
+        );
+        if reshaped > 0 {
+            tracing::debug!(
+                columns,
+                entries = reshaped,
+                "synchronously rewrapped visible pane-owned history"
+            );
+        }
+        self.schedule_pane_owned_reflow(columns, cx);
+    }
+
+    /// Re-wrap pane-owned history (restored sessions, mini-apps) to `columns` off the UI
+    /// thread. Warp re-wraps finished blocks synchronously, but its `SumTree` keeps that pass
+    /// cheap; our per-block records make an O(history) pass on the render thread the direct
+    /// cause of resize-drag lag, so candidates are cloned, reflowed on a background thread,
+    /// and swapped back by id. While a pass is in flight newer targets coalesce into the
+    /// pending slot (latest wins), mirroring how the session's resize channel drains to the
+    /// newest geometry.
+    fn schedule_pane_owned_reflow(&mut self, columns: u16, cx: &mut Context<Self>) {
+        if columns == 0 {
+            return;
+        }
+        if self.pane_reflow_inflight {
+            self.pane_reflow_pending_columns = Some(columns);
+            return;
+        }
+        // Candidate sources are `restored_blocks`/`mini_app_blocks`; `snapshot.blocks` only
+        // mirrors clones of those records until the next engine publication merges them in,
+        // and the apply step below swaps every store by id — including those copies.
+        let mut candidates = pane_owned_reflow_candidates(&self.restored_blocks, columns);
+        candidates.extend(pane_owned_reflow_candidates(&self.mini_app_blocks, columns));
+        if candidates.is_empty() {
+            return;
+        }
+        self.pane_reflow_inflight = true;
+        cx.spawn(async move |this, cx| {
+            let reflowed = cx
+                .background_executor()
+                .spawn(async move {
+                    candidates
+                        .into_iter()
+                        .filter_map(|mut record| {
+                            record.reflow_output_to_columns(columns).then_some(record)
+                        })
+                        .map(|record| (record.id, record))
+                        .collect::<HashMap<_, _>>()
+                })
+                .await;
+            let applied = this.update(cx, |this, cx| {
+                this.pane_reflow_inflight = false;
+                let pending = this.pane_reflow_pending_columns.take();
+                // Swap refreshed copies into all pane-owned stores; results captured against
+                // an older drag target are dropped (`apply_…` filters by live columns). The
+                // epoch bump forces the next model sync through the incremental path so the
+                // damage from the new row shapes is spliced into the list.
+                let live_columns = u16::try_from(this.terminal_wrap_columns()).unwrap_or(u16::MAX);
+                let applied = apply_pane_owned_reflow(
+                    &mut [&mut this.restored_blocks, &mut this.mini_app_blocks],
+                    &mut this.snapshot.blocks,
+                    &reflowed,
+                    live_columns,
+                );
+                if applied > 0 {
+                    this.pane_outputs_epoch = this.pane_outputs_epoch.wrapping_add(1);
+                }
+                if let Some(next_columns) = pending {
+                    this.schedule_pane_owned_reflow(next_columns, cx);
+                }
+                applied
+            });
+            match applied {
+                Ok(count) => {
+                    if count > 0 {
+                        tracing::debug!(
+                            columns,
+                            blocks = count,
+                            "background pane-owned reflow applied"
+                        );
+                    }
+                }
+                Err(error) => tracing::debug!(%error, "pane dropped before reflow result landed"),
+            }
+        })
+        .detach();
+    }
+
+    fn sync_timeline_virtual_model(&mut self, cx: &mut Context<Self>) -> bool {
         let started = Instant::now();
         // Semantic lifecycle and terminal pixels have independent clocks. A running frame must
         // invalidate the virtual active-block view even when no semantic snapshot changed.
@@ -12328,6 +12714,7 @@ impl PaneView {
             if model.source_generation == source_generation
                 && model.structure_signature == structure_signature
                 && model.typography_signature == typography_signature
+                && model.pane_outputs_epoch == self.pane_outputs_epoch
             {
                 let item_count = model.item_count;
                 drop(model);
@@ -12336,6 +12723,25 @@ impl PaneView {
                 return false;
             }
         }
+
+        // Pane-owned history (restored sessions, mini-apps) never reaches the engine's
+        // `ReflowCompletedOutputs` path, so reshape it whenever the geometry signature
+        // actually changes: synchronously for the visible region (Warp-style same-frame
+        // tracking), off-thread for the rest, and deferred while startup settles.
+        let previous_typography_signature =
+            self.timeline_virtual_model.borrow().typography_signature;
+        if previous_typography_signature != typography_signature {
+            let columns = u16::try_from(wrap_columns).unwrap_or(u16::MAX);
+            self.apply_or_defer_pane_owned_reflow(columns, cx);
+        }
+
+        // Warp-style scroll preservation: the reset paths below drop GPUI's scroll offset,
+        // so capture where the viewport sits before any model mutation and re-pin it right
+        // after each reset. Cheap (one binary search) and only consumed on reset frames.
+        let scroll_anchor = capture_timeline_scroll_anchor(
+            &self.timeline_list,
+            &self.timeline_virtual_model.borrow(),
+        );
 
         let restored_context = self.restored_context.clone();
         let startup_lines = if self.should_render_startup_lines() {
@@ -12418,6 +12824,9 @@ impl PaneView {
             model.recalculate_item_starts();
             self.timeline_viewport_pipeline.borrow_mut().clear();
             self.timeline_list.reset(model.item_count);
+            if let Some(anchor) = scroll_anchor {
+                restore_timeline_scroll_anchor(&self.timeline_list, anchor, &model);
+            }
         } else {
             model.restored_context = restored_context;
             model.startup_title = startup_title;
@@ -12485,6 +12894,9 @@ impl PaneView {
             if typography_changed {
                 self.timeline_viewport_pipeline.borrow_mut().clear();
                 self.timeline_list.reset(model.item_count);
+                if let Some(anchor) = scroll_anchor {
+                    restore_timeline_scroll_anchor(&self.timeline_list, anchor, &model);
+                }
             } else if let Some(start) = changed_from {
                 let start = start.min(old_item_count).min(model.item_count);
                 self.timeline_viewport_pipeline
@@ -12494,11 +12906,20 @@ impl PaneView {
                     start..old_item_count,
                     model.item_count.saturating_sub(start),
                 );
+                // GPUI shifts `logical_scroll_top` correctly for splices that start below it;
+                // a full-range splice (`start == 0`) would clamp a mid-list viewport to item
+                // zero, so re-pin the anchor there too.
+                if start == 0
+                    && let Some(anchor) = scroll_anchor
+                {
+                    restore_timeline_scroll_anchor(&self.timeline_list, anchor, &model);
+                }
             }
         }
 
         model.source_generation = source_generation;
         model.structure_signature = structure_signature;
+        model.pane_outputs_epoch = self.pane_outputs_epoch;
         let item_count = model.item_count;
         drop(model);
         self.performance_metrics
@@ -13070,7 +13491,7 @@ impl PaneView {
         if std::env::var_os("NEXUS_LEGACY_TIMELINE").is_some() {
             return self.render_legacy_timeline(window, cx).into_any_element();
         }
-        self.sync_timeline_virtual_model();
+        self.sync_timeline_virtual_model(cx);
         let item_count = self.timeline_virtual_model.borrow().item_count;
         {
             let mut viewport = self.timeline_viewport_pipeline.borrow_mut();
@@ -25677,34 +26098,37 @@ mod tests {
         BLOCK_FILTER_CONTROL_HEIGHT, BLOCK_FILTER_POPOVER_WIDTH, BLOCK_FILTER_TEXT_SIZE,
         BlockFilterMatcher, BlockSyntaxMode, COMPOSER_CHROME_HEIGHT, COMPOSER_MIN_EDITOR_HEIGHT,
         ComposerVerticalRoute, GitReviewLayout, GitReviewRenderRow, NOTIFICATION_PREVIEW_LIMIT,
-        OverlayPayload, PromptHistoryNavigation, PromptHistoryStep, SessionBootstrapPhase,
-        SnapshotSemanticRefresh, SyntaxTone, TERMINAL_GLYPH_ATLAS_VARIANT_LIMIT,
-        TIMELINE_OUTPUT_CHUNK_LINES, TerminalColorToken, TerminalFontVariant, TerminalFrameDelta,
-        TerminalGlyphVariant, TerminalPaintColor, TerminalRunFragment, TerminalScenePaintCell,
-        TerminalScenePaintChunk, TerminalSceneRejectReason, TerminalSceneRowSpan,
-        TerminalSceneSource, TimelineOutputStorage, TimelineSelection, TimelineTranscript,
+        OverlayPayload, PANE_OWNED_INLINE_REFLOW_LINE_BUDGET, PromptHistoryNavigation,
+        PromptHistoryStep, SessionBootstrapPhase, SnapshotSemanticRefresh, SyntaxTone,
+        TERMINAL_GLYPH_ATLAS_VARIANT_LIMIT, TIMELINE_OUTPUT_CHUNK_LINES, TerminalColorToken,
+        TerminalFontVariant, TerminalFrameDelta, TerminalGlyphVariant, TerminalPaintColor,
+        TerminalRunFragment, TerminalScenePaintCell, TerminalScenePaintChunk,
+        TerminalSceneRejectReason, TerminalSceneRowSpan, TerminalSceneSource, TimelineAnchorItem,
+        TimelineOutputStorage, TimelineScrollAnchor, TimelineSelection, TimelineTranscript,
         TimelineViewportPipeline, TimelineVirtualBlock, TimelineVirtualItem, TimelineVirtualModel,
         TranscriptBlock, TranscriptLine, TranscriptLineKind, WARP_RUNNING_BLOCK_MIN_HEIGHT,
-        WARP_RUNNING_FOOTER_RESERVE, bootstrap_phase_for_snapshot, brief_status,
-        build_workspace_search_preview, byte_offset_for_styled_line_column,
+        WARP_RUNNING_FOOTER_RESERVE, apply_pane_owned_reflow, bootstrap_phase_for_snapshot,
+        brief_status, build_workspace_search_preview, byte_offset_for_styled_line_column,
         byte_offset_for_terminal_column, byte_range_to_input_positions, capture_surface_insets,
-        command_display_name, compact_notification_preview, composer_auto_grow_max_rows,
-        composer_height_limit, composer_input_content_height, composer_metrics,
-        composer_validation_color, composer_vertical_route, composer_visible_metrics,
-        desktop_completion_notification, direct_output_uses_physical_rows,
-        direct_output_wrap_columns, directory_change_command, ellipsize_middle_text,
-        exact_timeline_tail_offset, floor_char_boundary, foreground_input_active_for,
-        foreground_keystroke_bytes, foreground_paste_bytes, git_context_summary,
-        git_review_render_rows, history_display_command, history_draft_command,
-        incremental_merge_range, inline_capture_visible_for, inline_suggestion_is_safe,
-        internal_command_query, is_backspace_key, is_down_key, is_enter_key, is_escape_key,
-        is_internal_command_draft, is_left_key, is_overlay_enter_artifact, is_right_key,
-        is_tab_key, is_up_key, known_internal_command, move_picker_selection_by_wheel,
-        normalize_foreground_paste, output_line_offset_to_item_index, output_replacement_damage,
+        capture_timeline_scroll_anchor, command_display_name, compact_notification_preview,
+        composer_auto_grow_max_rows, composer_height_limit, composer_input_content_height,
+        composer_metrics, composer_validation_color, composer_vertical_route,
+        composer_visible_metrics, desktop_completion_notification,
+        direct_output_uses_physical_rows, direct_output_wrap_columns, directory_change_command,
+        ellipsize_middle_text, exact_timeline_tail_offset, floor_char_boundary,
+        foreground_input_active_for, foreground_keystroke_bytes, foreground_paste_bytes,
+        git_context_summary, git_review_render_rows, history_display_command,
+        history_draft_command, incremental_merge_range, inline_capture_visible_for,
+        inline_suggestion_is_safe, internal_command_query, is_backspace_key, is_down_key,
+        is_enter_key, is_escape_key, is_internal_command_draft, is_left_key,
+        is_overlay_enter_artifact, is_right_key, is_tab_key, is_up_key, known_internal_command,
+        move_picker_selection_by_wheel, normalize_foreground_paste,
+        output_line_offset_to_item_index, output_replacement_damage, pane_owned_reflow_candidates,
         picker_is_composer_inverted, prompt_history_matches, pty_resize_is_material,
-        remove_inserted_newline_before_cursor, running_command_status,
-        selected_timeline_block_ids_for, shell_diagnostics_enabled, skill_gui_arguments,
-        snapped_terminal_cell_width_px, snapshot_has_meaningful_activity,
+        reflow_visible_pane_owned_records, remap_timeline_chunk_index,
+        remove_inserted_newline_before_cursor, restore_timeline_scroll_anchor,
+        running_command_status, selected_timeline_block_ids_for, shell_diagnostics_enabled,
+        skill_gui_arguments, snapped_terminal_cell_width_px, snapshot_has_meaningful_activity,
         snapshot_repaint_required, snapshot_semantic_refreshes, stabilized_bootstrap_phase,
         stabilized_terminal_columns, styled_line_display_width, styled_line_fits_terminal_row,
         styled_line_hard_wrap_ranges, styled_line_slice, styled_line_visual_ranges,
@@ -25717,7 +26141,7 @@ mod tests {
         workspace_search_preview_status, workspace_search_row_presentation,
     };
     use crate::semantic_output::ipv4_segments;
-    use gpui::{Keystroke, bounds, point, px, size};
+    use gpui::{Keystroke, ListAlignment, ListOffset, ListState, bounds, point, px, size};
     use gpui_component::input::Position;
     use nexus_domain::{
         BlockId, BlockRecord, BlockStatus, ByteRange, CommandSource, InteractionMode, PaneId,
@@ -25736,6 +26160,7 @@ mod tests {
     use nexus_picker::{OverlayKind, PickerItem, PickerState};
     use nexus_skills::{MiniAppUi, PackageKind, SkillArgument, SkillArgumentType, SkillSummary};
     use nexus_workspace_search::{SearchResultSource, WorkspaceSearchMatch};
+    use std::collections::HashSet;
     use std::{
         collections::HashMap,
         fs,
@@ -26046,6 +26471,389 @@ mod tests {
             foreground_colors: Arc::from([]),
             background_colors: Arc::from([]),
         })
+    }
+
+    fn anchor_test_block(lines: usize) -> TimelineVirtualBlock {
+        let mut record = BlockRecord::submitted(
+            SessionId::new(),
+            PaneId::new(),
+            "anchor".to_owned(),
+            CommandSource::Typed,
+            None,
+            0,
+        );
+        record.output = Arc::new(
+            (0..lines)
+                .map(|index| test_styled_line(&format!("line-{index}")))
+                .collect(),
+        );
+        record.complete(Some(0), None);
+        let output = TimelineOutputStorage(Arc::clone(&record.output));
+        TimelineVirtualBlock {
+            record: Arc::new(record),
+            output,
+            output_start_line: 0,
+            output_total_lines: lines,
+            output_generation: 1,
+            terminal_columns: None,
+            item_start: 0,
+            collapsed: false,
+            presentation_signature: 0,
+            filter_query: None,
+            filter_source_lines: lines,
+        }
+    }
+
+    fn anchor_model(blocks: Vec<TimelineVirtualBlock>) -> TimelineVirtualModel {
+        let mut model = TimelineVirtualModel {
+            blocks,
+            ..TimelineVirtualModel::default()
+        };
+        model.recalculate_item_starts();
+        model
+    }
+
+    #[test]
+    fn timeline_chunk_remap_preserves_relative_position_and_clamps() {
+        assert_eq!(remap_timeline_chunk_index(0, 0, 8), 0);
+        assert_eq!(remap_timeline_chunk_index(0, 4, 0), 0);
+        // Narrowing 4 -> 3 chunks keeps the midpoint ordering.
+        assert_eq!(remap_timeline_chunk_index(0, 4, 3), 0);
+        assert_eq!(remap_timeline_chunk_index(2, 4, 3), 1);
+        assert_eq!(remap_timeline_chunk_index(3, 4, 3), 2);
+        // Widening spreads proportionally through the source midpoints.
+        assert_eq!(remap_timeline_chunk_index(1, 2, 100), 75);
+        // The last source chunk never maps past the final target chunk.
+        assert_eq!(remap_timeline_chunk_index(3, 4, 8), 7);
+    }
+
+    #[test]
+    fn timeline_scroll_anchor_capture_maps_items_to_content_positions() {
+        let list = ListState::new(0, ListAlignment::Bottom, px(0.));
+        let model = anchor_model(vec![anchor_test_block(49), anchor_test_block(10)]);
+        // Block A: 49 lines -> 3 chunks (items 0..4); block B: 10 lines -> 1 chunk (items 5..7).
+        assert_eq!(model.item_count, 8);
+        // Size the state's internal tree exactly like a real sync frame would.
+        list.splice(0..0, model.item_count);
+
+        // The tail sentinel resolves to follow-the-tail semantics.
+        list.scroll_to(ListOffset {
+            item_ix: 8,
+            offset_in_item: px(0.),
+        });
+        assert_eq!(capture_timeline_scroll_anchor(&list, &model), None);
+
+        list.scroll_to(ListOffset {
+            item_ix: 6,
+            offset_in_item: px(3.),
+        });
+        let anchor = capture_timeline_scroll_anchor(&list, &model).expect("mid-list viewport");
+        assert_eq!(anchor.block_id, model.blocks[1].record.id);
+        assert_eq!(anchor.block_hint, 1);
+        assert_eq!(anchor.item, TimelineAnchorItem::OutputChunk { index: 0 });
+        assert_eq!(anchor.old_chunk_count, 1);
+        assert_eq!(anchor.offset_in_item, px(3.));
+
+        list.scroll_to(ListOffset {
+            item_ix: 0,
+            offset_in_item: px(1.),
+        });
+        assert_eq!(
+            capture_timeline_scroll_anchor(&list, &model)
+                .expect("header viewport")
+                .item,
+            TimelineAnchorItem::BlockHeader
+        );
+
+        list.scroll_to(ListOffset {
+            item_ix: 7,
+            offset_in_item: px(0.),
+        });
+        assert_eq!(
+            capture_timeline_scroll_anchor(&list, &model)
+                .expect("footer viewport")
+                .item,
+            TimelineAnchorItem::BlockFooter
+        );
+    }
+
+    #[test]
+    fn timeline_scroll_restore_remaps_reflowed_chunks_and_falls_back_to_previous_block() {
+        let list = ListState::new(0, ListAlignment::Bottom, px(0.));
+        // Wide layout: A=49 lines (3 chunks), B=10 lines (1 chunk).
+        let before = anchor_model(vec![anchor_test_block(49), anchor_test_block(10)]);
+        list.splice(0..0, before.item_count);
+        // Item 3 = header(0) + chunk index 2 (A's last of three chunks).
+        list.scroll_to(ListOffset {
+            item_ix: 3,
+            offset_in_item: px(2.),
+        });
+        let anchor =
+            capture_timeline_scroll_anchor(&list, &before).expect("anchor on A's last chunk");
+        assert_eq!(anchor.item, TimelineAnchorItem::OutputChunk { index: 2 });
+        assert_eq!(anchor.old_chunk_count, 3);
+
+        // After narrowing, the same block occupies 24 lines (1 chunk); a real sync keeps the
+        // block identity, so reuse A's record when rebuilding.
+        let mut narrowed = before.blocks[0].clone();
+        narrowed.output = TimelineOutputStorage(Arc::new(
+            (0..24)
+                .map(|index| test_styled_line(&format!("narrow-{index}")))
+                .collect(),
+        ));
+        let after = anchor_model(vec![narrowed]);
+        restore_timeline_scroll_anchor(&list, anchor, &after);
+        let restored = list.logical_scroll_top();
+        assert_eq!(restored.item_ix, after.blocks[0].item_start + 1);
+        assert_eq!(restored.offset_in_item, px(2.));
+
+        // A vanished block (filter/collapse) falls back to the nearest surviving predecessor:
+        // B's footer resolves onto the rebuilt A's footer.
+        list.scroll_to(ListOffset {
+            item_ix: 7,
+            offset_in_item: px(0.),
+        });
+        let gone_anchor =
+            capture_timeline_scroll_anchor(&list, &before).expect("anchor on B's footer");
+        assert_eq!(gone_anchor.block_hint, 1);
+        restore_timeline_scroll_anchor(&list, gone_anchor, &after);
+        assert_eq!(
+            list.logical_scroll_top().item_ix,
+            after.blocks[0].footer_index()
+        );
+
+        // No survivor at all leaves the scroll state untouched (follow semantics).
+        list.scroll_to(ListOffset {
+            item_ix: 5,
+            offset_in_item: px(0.),
+        });
+        let orphaned = TimelineScrollAnchor {
+            block_id: BlockId::new(),
+            block_hint: 0,
+            item: TimelineAnchorItem::BlockFooter,
+            old_chunk_count: 2,
+            offset_in_item: px(4.),
+        };
+        restore_timeline_scroll_anchor(&list, orphaned, &TimelineVirtualModel::default());
+        assert_eq!(list.logical_scroll_top().item_ix, 5);
+    }
+
+    #[test]
+    fn pane_owned_reflow_candidates_and_apply_wrap_frozen_history_only() {
+        fn frozen_record(columns: Option<u16>, status_complete: bool) -> BlockRecord {
+            let mut record = BlockRecord::submitted(
+                SessionId::new(),
+                PaneId::new(),
+                "seq 1 5".to_owned(),
+                CommandSource::Typed,
+                None,
+                0,
+            );
+            let mut wrapped_row = test_styled_line("aaaa");
+            wrapped_row.wrapped = true;
+            let rows = vec![wrapped_row, test_styled_line("bbbb")];
+            record.set_materialized_output(Arc::new(rows), 0, 2, false, columns);
+            if status_complete {
+                record.complete(Some(0), None);
+            }
+            record
+        }
+
+        // A restored block frozen at its capture width is the only candidate: re-wrapped on
+        // a background thread into one row when the window widens — exactly what Warp shows
+        // for finished history.
+        let restored = vec![frozen_record(Some(4), true)];
+        let mut candidates = pane_owned_reflow_candidates(&restored, 80);
+        assert_eq!(candidates.len(), 1);
+        assert!(candidates[0].reflow_output_to_columns(80));
+        assert_eq!(candidates[0].output.len(), 1);
+        assert!(!candidates[0].output[0].wrapped);
+        assert_eq!(candidates[0].output_terminal_columns, Some(80));
+
+        // Same-width repeats produce no candidates, so per-drag-step schedules stay free.
+        let already_wide = vec![frozen_record(Some(80), true)];
+        assert!(pane_owned_reflow_candidates(&already_wide, 80).is_empty());
+
+        // Legacy records without captured geometry keep their adaptive layout.
+        let legacy = vec![frozen_record(None, true)];
+        assert!(pane_owned_reflow_candidates(&legacy, 80).is_empty());
+
+        // Live records never take the pane-side pass; the engine owns their geometry.
+        let running = vec![frozen_record(Some(4), false)];
+        assert!(running[0].is_running());
+        assert!(pane_owned_reflow_candidates(&running, 80).is_empty());
+
+        // Apply swaps refreshed copies by id into every store — the authoritative source
+        // and the stale snapshot clone — leaving untouched records alone.
+        let reflowed = candidates
+            .into_iter()
+            .map(|record| (record.id, record))
+            .collect::<HashMap<_, _>>();
+        let id = restored[0].id;
+        let mut sources_restored = restored.clone();
+        let mut sources_mini = vec![legacy[0].clone()];
+        let mut snapshot_blocks = vec![restored[0].clone()];
+        let applied = apply_pane_owned_reflow(
+            &mut [&mut sources_restored, &mut sources_mini],
+            &mut snapshot_blocks,
+            &reflowed,
+            80,
+        );
+        assert_eq!(applied, 2);
+        assert_eq!(sources_restored[0].output.len(), 1);
+        assert_eq!(sources_restored[0].id, id);
+        assert_eq!(sources_mini[0].output_terminal_columns, None);
+        assert_eq!(snapshot_blocks[0].output.len(), 1);
+
+        // Results captured against an older drag target never land: only geometry that
+        // matches the live column count may overwrite a record, so the synchronous visible
+        // pass cannot be regressed by a slower background pass mid-drag.
+        let original = frozen_record(Some(80), true);
+        let mut stale = original.clone();
+        assert!(stale.reflow_output_to_columns(40));
+        let stale_by_same_id = HashMap::from([(original.id, stale)]);
+        let mut store = vec![original.clone()];
+        assert_eq!(
+            apply_pane_owned_reflow(&mut [&mut store], &mut [], &stale_by_same_id, 80),
+            0
+        );
+        assert_eq!(store[0].output_terminal_columns, Some(80));
+
+        // An empty result set (nothing changed shape) applies nothing.
+        assert_eq!(
+            apply_pane_owned_reflow(
+                &mut [&mut sources_restored],
+                &mut snapshot_blocks,
+                &HashMap::new(),
+                80,
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn visible_inline_reflow_wraps_only_visible_records_within_budget() {
+        fn frozen_record(
+            id: BlockId,
+            columns: Option<u16>,
+            rows: usize,
+            status_complete: bool,
+        ) -> BlockRecord {
+            let mut record = BlockRecord::submitted(
+                SessionId::new(),
+                PaneId::new(),
+                "seq".to_owned(),
+                CommandSource::Typed,
+                None,
+                0,
+            );
+            record.id = id;
+            let mut wrapped_row = test_styled_line("aaaa");
+            wrapped_row.wrapped = true;
+            let output = (0..rows)
+                .map(|row| {
+                    if row + 1 == rows {
+                        test_styled_line("bbbb")
+                    } else {
+                        wrapped_row.clone()
+                    }
+                })
+                .collect::<Vec<_>>();
+            record.set_materialized_output(Arc::new(output), 0, rows, false, columns);
+            if status_complete {
+                record.complete(Some(0), None);
+            }
+            record
+        }
+        let (visible_id, offscreen_id, oversized_id) =
+            (BlockId::new(), BlockId::new(), BlockId::new());
+        let visible = frozen_record(visible_id, Some(4), 2, true);
+        let offscreen = frozen_record(offscreen_id, Some(4), 2, true);
+        let oversized = frozen_record(oversized_id, Some(4), 8, true);
+        let legacy = frozen_record(BlockId::new(), None, 2, true);
+        // Not completing the record leaves it submitted/running: engine-owned geometry.
+        let running = frozen_record(BlockId::new(), Some(4), 2, false);
+
+        let mut sources_restored = vec![
+            visible.clone(),
+            offscreen.clone(),
+            oversized.clone(),
+            legacy.clone(),
+        ];
+        let mut sources_mini: Vec<BlockRecord> = Vec::new();
+        let mut snapshot_blocks = vec![visible.clone(), offscreen.clone()];
+
+        let visible_ids = HashSet::from([visible_id, oversized_id, legacy.id, running.id]);
+        // Budget fits the small visible record but not the 8-row one; the offscreen record
+        // is excluded by visibility even though budget remains after `visible`.
+        let applied = reflow_visible_pane_owned_records(
+            &visible_ids,
+            &mut [&mut sources_restored, &mut sources_mini],
+            &mut snapshot_blocks,
+            80,
+            4,
+        );
+        assert_eq!(applied, 2); // visible: authoritative entry + its snapshot clone
+
+        let reshaped = sources_restored
+            .iter()
+            .find(|record| record.id == visible_id)
+            .expect("visible record kept");
+        assert_eq!(reshaped.output.len(), 1);
+        assert_eq!(reshaped.output_terminal_columns, Some(80));
+        assert_eq!(
+            snapshot_blocks
+                .iter()
+                .find(|record| record.id == visible_id)
+                .expect("visible snapshot clone refreshed")
+                .output_terminal_columns,
+            Some(80)
+        );
+        for (label, id) in [("offscreen", offscreen_id), ("oversized", oversized_id)] {
+            let untouched = sources_restored
+                .iter()
+                .find(|record| record.id == id)
+                .expect("record kept");
+            assert_eq!(untouched.output_terminal_columns, Some(4), "{label}");
+            assert_eq!(
+                untouched.output.len(),
+                if id == oversized_id { 8 } else { 2 }
+            );
+        }
+        assert_eq!(
+            sources_restored
+                .iter()
+                .find(|record| record.id == offscreen_id)
+                .expect("offscreen snapshot twin kept frozen")
+                .output_terminal_columns,
+            Some(4)
+        );
+        assert_eq!(
+            snapshot_blocks
+                .iter()
+                .find(|record| record.id == offscreen_id)
+                .expect("offscreen snapshot clone untouched")
+                .output_terminal_columns,
+            Some(4)
+        );
+
+        // With enough budget the previously oversized visible record re-wraps too.
+        let applied_all = reflow_visible_pane_owned_records(
+            &HashSet::from([oversized_id]),
+            &mut [&mut sources_restored, &mut sources_mini],
+            &mut snapshot_blocks,
+            80,
+            PANE_OWNED_INLINE_REFLOW_LINE_BUDGET,
+        );
+        assert_eq!(applied_all, 1);
+        assert_eq!(
+            sources_restored
+                .iter()
+                .find(|record| record.id == oversized_id)
+                .expect("oversized reshaped")
+                .output_terminal_columns,
+            Some(80)
+        );
     }
 
     #[test]

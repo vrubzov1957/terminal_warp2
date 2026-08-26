@@ -372,6 +372,32 @@ impl ProjectionEngine {
         true
     }
 
+    /// Re-wrap every completed block's frozen output to `columns`, the way Warp eagerly
+    /// reflows finished blocks when the window geometry changes. Returns how many blocks
+    /// changed shape; blocks already at `columns`, legacy records without captured
+    /// geometry, and empty/running blocks are skipped in constant time. When anything
+    /// changed the projection generation moves so the UI resyncs its timeline.
+    pub fn reflow_completed_outputs(&mut self, columns: u16) -> usize {
+        let mut changed = 0usize;
+        for block in &mut self.performer.snapshot.blocks {
+            if block.is_running() || block.output.is_empty() {
+                continue;
+            }
+            match block.output_terminal_columns {
+                None => continue,
+                Some(previous) if previous == columns => continue,
+                Some(_) => {}
+            }
+            if block.reflow_output_to_columns(columns) {
+                changed += 1;
+            }
+        }
+        if changed > 0 {
+            self.performer.bump_generation(true);
+        }
+        changed
+    }
+
     #[must_use]
     pub fn bracketed_paste_enabled(&self) -> bool {
         self.performer.snapshot.modes.bracketed_paste
@@ -1708,6 +1734,72 @@ mod tests {
         assert!(Arc::ptr_eq(
             &first.blocks[0].output,
             &second.blocks[0].output
+        ));
+    }
+
+    #[test]
+    fn reflow_completed_outputs_rewraps_frozen_blocks_once() {
+        let mut engine = ProjectionEngine::new(
+            SessionId::new(),
+            PaneId::new(),
+            10_000,
+            DEFAULT_OSC_LIMIT,
+            true,
+        );
+        advance_trusted_marker(&mut engine, "A");
+        advance_trusted_marker(&mut engine, "B");
+        let block_id = engine.submit_command(&command("generate wrapped output"));
+        advance_trusted_marker(&mut engine, "C");
+        engine.advance(b"ok\r\n");
+        let private_done = trusted_marker(&engine, "D");
+        engine.advance(&private_done);
+        engine.advance(&osc("133;D;0"));
+
+        // Two physical rows chained by the wrap flag, frozen at 40 columns.
+        let lines = vec![
+            StyledLine {
+                runs: vec![StyledRun {
+                    cell_widths: vec![1; 40],
+                    text: "x".repeat(40),
+                    style: TextStyle::default(),
+                    hyperlink: None,
+                }],
+                wrapped: true,
+            },
+            StyledLine {
+                runs: vec![StyledRun {
+                    cell_widths: vec![1; 20],
+                    text: "y".repeat(20),
+                    style: TextStyle::default(),
+                    hyperlink: None,
+                }],
+                wrapped: false,
+            },
+        ];
+        assert!(engine.freeze_completed_output(block_id, Arc::new(lines), 0, 2, false, Some(40)));
+
+        let generation_before = engine.snapshot().generation;
+        let plain_before = engine.snapshot().blocks[0].plain_output();
+        assert!(plain_before.contains('x') && plain_before.contains('y'));
+
+        // Widening to 80 merges the chain into one row and republishes the snapshot.
+        assert_eq!(engine.reflow_completed_outputs(80), 1);
+        let reflowed = engine.snapshot();
+        assert_eq!(reflowed.blocks[0].output.len(), 1);
+        assert!(!reflowed.blocks[0].output[0].wrapped);
+        assert_eq!(reflowed.blocks[0].output[0].plain_text().len(), 60);
+        assert_eq!(reflowed.blocks[0].output_terminal_columns, Some(80));
+        assert_eq!(reflowed.blocks[0].plain_output(), plain_before);
+        assert_ne!(reflowed.generation, generation_before);
+
+        // The second pass at the same width is a no-op that leaves the state untouched.
+        let settled = engine.snapshot();
+        assert_eq!(engine.reflow_completed_outputs(80), 0);
+        let after_noop = engine.snapshot();
+        assert_eq!(after_noop.generation, settled.generation);
+        assert!(Arc::ptr_eq(
+            &settled.blocks[0].output,
+            &after_noop.blocks[0].output
         ));
     }
 

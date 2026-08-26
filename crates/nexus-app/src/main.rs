@@ -1,9 +1,10 @@
 use gpui::{
     App, AppContext, Application, Menu, MenuItem, SystemMenuType, TitlebarOptions, WindowBounds,
-    WindowOptions, actions, px, size,
+    WindowHandle, WindowOptions, actions, px, size,
 };
 use gpui_component::{Root, Theme, highlighter::HighlightTheme};
 use nexus_domain::AppConfig;
+use nexus_process::{exit_immediately, restore_default_dispositions};
 use nexus_ui::{WorkspaceView, normalized_font_family_names, resolve_runtime_terminal_font_family};
 use std::{borrow::Cow, sync::Arc};
 use tracing_subscriber::EnvFilter;
@@ -43,7 +44,7 @@ fn main() -> anyhow::Result<()> {
             }
         })
         .detach();
-        open_main_window(cx).expect("failed to open Nexus Terminal window");
+        let _window = open_main_window(cx).expect("failed to open Nexus Terminal window");
     });
 
     Ok(())
@@ -59,13 +60,18 @@ fn main() -> anyhow::Result<()> {
 /// what happens when a physical terminal window closes.
 fn install_signal_watchdog() {
     use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
-    let mut signals = match signal_hook::iterator::Signals::new([SIGHUP, SIGINT, SIGTERM]) {
+    let termination_signals = [SIGHUP, SIGINT, SIGTERM];
+    let mut signals = match signal_hook::iterator::Signals::new(termination_signals) {
         Ok(signals) => signals,
         Err(error) => {
             tracing::warn!(
                 %error,
-                "termination-signal watchdog unavailable; relying on default dispositions"
+                "termination-signal watchdog unavailable; restoring default dispositions"
             );
+            // Default dispositions cannot be assumed: a launcher may have started this
+            // process with SIG_IGN inherited (async job control does exactly that), which
+            // survives exec. Restore the kernel defaults explicitly instead.
+            restore_default_dispositions(&termination_signals);
             return;
         }
     };
@@ -76,10 +82,30 @@ fn install_signal_watchdog() {
             // recovery path to resume iterating for further signals.
             if let Some(signo) = signals.forever().next() {
                 tracing::warn!(signo, "termination signal received; exiting Nexus Terminal");
+                arm_termination_deadline(128 + signo);
                 std::process::exit(128 + signo);
             }
         })
         .expect("failed to spawn the Nexus signal watchdog thread");
+}
+
+/// Guarantee that termination never wedges: `std::process::exit` runs libc atexit/dyld
+/// teardown (AppKit/Metal/native engine destructors) which has been observed to stall on
+/// some machines. A fallback thread force-kills the process with `libc::_exit` — the kernel
+/// closes every fd for us, which still delivers SIGHUP to the managed PTY sessions, but no
+/// teardown code can block it.
+///
+/// The fallback body must stay allocation-free and lock-free: a wedged `exit()` typically
+/// holds the allocator or dyld locks, so anything as innocent as a tracing record here
+/// deadlocks behind the very teardown this thread exists to escape.
+fn arm_termination_deadline(exit_code: i32) {
+    std::thread::Builder::new()
+        .name("nexus-termination-deadline".to_owned())
+        .spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(2_000));
+            exit_immediately(exit_code);
+        })
+        .ok();
 }
 
 actions!(nexus_terminal, [QuitNexus]);
@@ -192,7 +218,7 @@ fn quit_nexus(_: &QuitNexus, cx: &mut App) {
     cx.quit();
 }
 
-fn open_main_window(cx: &mut App) -> anyhow::Result<()> {
+fn open_main_window(cx: &mut App) -> anyhow::Result<WindowHandle<Root>> {
     let config = AppConfig::load_or_default().unwrap_or_else(|error| {
         tracing::warn!(%error, "using default configuration");
         AppConfig::default()
@@ -200,7 +226,7 @@ fn open_main_window(cx: &mut App) -> anyhow::Result<()> {
     configure_theme(&config, cx);
 
     let bounds = WindowBounds::centered(size(px(960.0), px(600.0)), cx);
-    cx.open_window(
+    let handle = cx.open_window(
         WindowOptions {
             titlebar: Some(TitlebarOptions {
                 title: None,
@@ -229,7 +255,7 @@ fn open_main_window(cx: &mut App) -> anyhow::Result<()> {
             cx.new(|cx| Root::new(workspace, window, cx))
         },
     )?;
-    Ok(())
+    Ok(handle)
 }
 
 fn configure_theme(config: &AppConfig, cx: &mut App) {

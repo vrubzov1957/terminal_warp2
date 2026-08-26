@@ -1,3 +1,4 @@
+use crate::reflow::reflow_styled_lines;
 use crate::{BlockId, PaneId, SessionId, StyledLine};
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, sync::Arc};
@@ -170,6 +171,35 @@ impl BlockRecord {
         self.refresh_plain_output_cache();
     }
 
+    /// Re-flow immutable frozen output to `columns` physical terminal columns — the
+    /// Warp-style eager reflow applied when the window (and with it the PTY/grid geometry)
+    /// is resized. Rows chained by the wrap flag join into their logical line and re-wrap at
+    /// `columns`; styles, hyperlinks, and cell-width metadata survive the new boundaries.
+    ///
+    /// Returns `true` when the stored rows changed shape. Records without captured geometry
+    /// (`output_terminal_columns == None`) keep their adaptive layout and are never touched.
+    /// The plain-output cache intentionally keeps its completion-time text: soft re-wrapping
+    /// never changes which characters the output contains, so copy semantics stay stable
+    /// across resizes without re-building megabyte-sized strings on every drag step.
+    pub fn reflow_output_to_columns(&mut self, columns: u16) -> bool {
+        let Some(previous) = self.output_terminal_columns else {
+            return false;
+        };
+        if previous == columns || columns == 0 || self.output.is_empty() {
+            return false;
+        }
+        let reflowed = reflow_styled_lines(&self.output, columns);
+        let rows_changed = reflowed.is_some();
+        if let Some(reflowed) = reflowed {
+            self.output_total_lines = self
+                .output_total_lines
+                .max(self.output_start_line.saturating_add(reflowed.len()));
+            self.output = Arc::new(reflowed);
+        }
+        self.output_terminal_columns = Some(columns);
+        rows_changed
+    }
+
     fn refresh_plain_output_cache(&mut self) {
         let estimated_bytes = self
             .output
@@ -274,5 +304,105 @@ impl BlockRecord {
             self.status,
             BlockStatus::Submitted | BlockStatus::Running | BlockStatus::RunningUnconfirmed
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CommandSource, PaneId, SessionId, StyledRun, TextStyle};
+
+    fn grid_run(text: &str) -> StyledRun {
+        StyledRun {
+            text: text.to_owned(),
+            style: TextStyle::default(),
+            hyperlink: None,
+            cell_widths: vec![1; text.chars().count()],
+        }
+    }
+
+    fn frozen_record(lines: Vec<StyledLine>, columns: Option<u16>) -> BlockRecord {
+        let mut record = BlockRecord::submitted(
+            SessionId::new(),
+            PaneId::new(),
+            "seq 1 10".to_owned(),
+            CommandSource::Typed,
+            None,
+            7,
+        );
+        record.complete(Some(0), None);
+        let total = lines.len();
+        record.set_materialized_output(Arc::new(lines), 0, total, false, columns);
+        record
+    }
+
+    #[test]
+    fn record_reflow_updates_metadata_and_skips_legacy_same_width_and_empty() {
+        // Legacy/restored records without captured geometry keep their adaptive layout.
+        let mut legacy = frozen_record(
+            vec![StyledLine {
+                runs: vec![grid_run("hi")],
+                wrapped: false,
+            }],
+            None,
+        );
+        assert!(!legacy.reflow_output_to_columns(80));
+        assert_eq!(legacy.output_terminal_columns, None);
+
+        // Same-width requests are a no-op.
+        let mut same = frozen_record(
+            vec![
+                StyledLine {
+                    runs: vec![grid_run("aaaa")],
+                    wrapped: true,
+                },
+                StyledLine {
+                    runs: vec![grid_run("bbbb")],
+                    wrapped: false,
+                },
+            ],
+            Some(4),
+        );
+        assert!(!same.reflow_output_to_columns(4));
+        assert_eq!(same.output_terminal_columns, Some(4));
+
+        // Empty output never reflows.
+        let mut empty = frozen_record(Vec::new(), Some(40));
+        assert!(!empty.reflow_output_to_columns(80));
+
+        // A wrapped chain widens into one row and updates the geometry metadata.
+        let mut wrapped = frozen_record(
+            vec![
+                StyledLine {
+                    runs: vec![grid_run("aaaa")],
+                    wrapped: true,
+                },
+                StyledLine {
+                    runs: vec![grid_run("bbbb")],
+                    wrapped: false,
+                },
+            ],
+            Some(4),
+        );
+        let plain_before = wrapped.plain_output();
+        assert!(wrapped.reflow_output_to_columns(80));
+        assert_eq!(wrapped.output.len(), 1);
+        assert!(!wrapped.output[0].wrapped);
+        assert_eq!(wrapped.output_terminal_columns, Some(80));
+        assert!(wrapped.effective_output_total_lines() >= wrapped.output_end_line());
+        assert_eq!(wrapped.plain_output(), plain_before);
+
+        // Unchanged content still records the new geometry so later resizes compare
+        // against it, but reports no row change.
+        let mut metadata_only = frozen_record(
+            vec![StyledLine {
+                runs: vec![grid_run("short")],
+                wrapped: false,
+            }],
+            Some(4),
+        );
+        assert!(!metadata_only.reflow_output_to_columns(80));
+        assert_eq!(metadata_only.output_terminal_columns, Some(80));
+        assert_eq!(metadata_only.output.len(), 1);
     }
 }

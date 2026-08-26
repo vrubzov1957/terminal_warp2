@@ -215,12 +215,22 @@ struct SessionControl {
     core_tx: flume::Sender<CoreCommand>,
     writer_tx: flume::Sender<Vec<u8>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+    /// OS pid of the spawned shell when the PTY backend reports it. The child was started
+    /// with setsid, so its pid doubles as its process-group id; signalling the group reaps
+    /// grandchildren (dev servers and the like) that the single-pid killer would orphan.
+    child_pid: Option<u32>,
     _bootstrap_guard: Option<Arc<TempDir>>,
 }
 
 impl Drop for SessionControl {
     fn drop(&mut self) {
         let _ = self.core_tx.try_send(CoreCommand::Shutdown);
+        if let Some(pid) = self.child_pid {
+            // Best effort by design: `false` just means the group already exited. The shell
+            // was started with setsid (pid == pgid), so this reaches grandchildren that the
+            // single-pid killer below would orphan.
+            let _ = nexus_process::hangup_process_group(pid);
+        }
         let _ = self.killer.get_mut().kill();
     }
 }
@@ -571,6 +581,7 @@ impl SessionManager {
             config.blocks.max_live_lines,
             frame_request_tx,
             frame_request_drain,
+            core_tx.clone(),
         );
         spawn_wait_worker(child, core_tx.clone(), event_tx);
 
@@ -579,6 +590,7 @@ impl SessionManager {
             core_tx,
             writer_tx: writer_tx.clone(),
             killer: Mutex::new(killer),
+            child_pid: process_id,
             _bootstrap_guard: profile.bootstrap_guard(),
         });
         let bootstrap_elapsed = started_at.elapsed();
@@ -629,6 +641,9 @@ enum CoreCommand {
     AcknowledgeClipboard(u64),
     ChildExited(Option<i32>),
     PublishSnapshot,
+    ReflowCompletedOutputs {
+        columns: u16,
+    },
     Shutdown,
 }
 
@@ -1289,6 +1304,22 @@ fn spawn_projection_worker(
                         Some(WorkerMessage::Command(Ok(CoreCommand::PublishSnapshot))) => {
                             publish_engine_snapshot(&snapshot_tx, &mut engine);
                         }
+                        Some(WorkerMessage::Command(Ok(CoreCommand::ReflowCompletedOutputs {
+                            columns,
+                        }))) => {
+                            let started = std::time::Instant::now();
+                            let changed = engine.reflow_completed_outputs(columns);
+                            if changed > 0 {
+                                tracing::debug!(
+                                    %session_id,
+                                    columns,
+                                    changed,
+                                    elapsed_ms = started.elapsed().as_millis(),
+                                    "reflowed completed block outputs for the new geometry"
+                                );
+                                publish_engine_snapshot(&snapshot_tx, &mut engine);
+                            }
+                        }
                         None => {}
                     }
 
@@ -1332,11 +1363,15 @@ fn spawn_resize_worker(
     max_live_lines: usize,
     frame_request_tx: flume::Sender<TerminalWakeup>,
     frame_request_drain: flume::Receiver<TerminalWakeup>,
+    core_tx: flume::Sender<CoreCommand>,
 ) {
     let session_id = *session_id;
     thread::Builder::new()
         .name(format!("nexus-pty-resize-{session_id}"))
         .spawn(move || {
+            // Tracks the last column count the grid actually accepted, so rows-only drags
+            // never wake the projection worker for a no-op reflow.
+            let mut applied_columns = terminal.dimensions().cols;
             while let Ok(mut size) = resize_rx.recv() {
                 while let Ok(newer) = resize_rx.try_recv() {
                     size = newer;
@@ -1355,6 +1390,13 @@ fn spawn_resize_worker(
                     },
                     max_live_lines,
                 );
+                if let Some(columns) = reflow_target_after_resize(&mut applied_columns, size.cols) {
+                    // Completed blocks freeze physical rows at the width they were captured
+                    // at; Warp re-wraps that history on every real column change. The
+                    // bounded queue may drop under backpressure harmlessly — the next real
+                    // column change re-sends and the engine skips same-width blocks.
+                    let _ = core_tx.try_send(CoreCommand::ReflowCompletedOutputs { columns });
+                }
                 request_terminal_wakeup(
                     &frame_request_tx,
                     &frame_request_drain,
@@ -1364,6 +1406,17 @@ fn spawn_resize_worker(
             }
         })
         .expect("spawn PTY resize thread");
+}
+
+/// Decide whether an applied PTY resize changed the column count and therefore needs the
+/// semantic projection to re-wrap completed blocks. Returns the new target columns, or
+/// `None` for rows-only / same-width resizes.
+fn reflow_target_after_resize(applied_columns: &mut u16, requested_cols: u16) -> Option<u16> {
+    if requested_cols == 0 || requested_cols == *applied_columns {
+        return None;
+    }
+    *applied_columns = requested_cols;
+    Some(requested_cols)
 }
 
 fn spawn_wait_worker(
@@ -1427,6 +1480,21 @@ mod tests {
         assert_eq!(TERMINAL_WAKEUP_QUEUE_CAPACITY, 1);
         assert_eq!(SYNCHRONIZED_OUTPUT_WATCHDOG, Duration::from_millis(150));
         assert_eq!(SYNCHRONIZED_OUTPUT_MAX_BUFFER_BYTES, 2 * 1024 * 1024);
+    }
+
+    #[test]
+    fn reflow_target_follows_only_real_column_changes() {
+        let mut applied = 80u16;
+        // A genuine column change re-wraps completed history at the new width.
+        assert_eq!(reflow_target_after_resize(&mut applied, 120), Some(120));
+        assert_eq!(applied, 120);
+        // Rows-only and same-width resizes never wake the projection worker.
+        assert_eq!(reflow_target_after_resize(&mut applied, 120), None);
+        assert_eq!(applied, 120);
+        assert_eq!(reflow_target_after_resize(&mut applied, 0), None);
+        assert_eq!(applied, 120);
+        assert_eq!(reflow_target_after_resize(&mut applied, 90), Some(90));
+        assert_eq!(applied, 90);
     }
 
     #[test]

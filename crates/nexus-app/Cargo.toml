@@ -15,6 +15,7 @@ signal-hook.workspace = true
 gpui.workspace = true
 gpui-component.workspace = true
 nexus-domain = { path = "../nexus-domain" }
+nexus-process = { path = "../nexus-process" }
 nexus-ui = { path = "../nexus-ui" }
 nexus-ssh = { path = "../nexus-ssh" }
 serde_json.workspace = true
