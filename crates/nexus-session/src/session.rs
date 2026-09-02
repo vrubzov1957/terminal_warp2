@@ -1067,7 +1067,7 @@ fn spawn_projection_worker(
     session_id: SessionId,
     pane_id: PaneId,
     pane_kind: nexus_domain::PaneKind,
-    startup_output: Vec<u8>,
+    _startup_output: Vec<u8>,
     integration_timeout: Duration,
     submit_confirmation_timeout: Duration,
     max_live_lines: usize,
@@ -1095,9 +1095,13 @@ fn spawn_projection_worker(
                     allow_file_links,
                 );
                 engine.set_pane_kind(pane_kind);
-                if !startup_output.is_empty() {
-                    engine.advance(&startup_output);
-                }
+                // Welcome/MOTD bytes are NOT advanced here because the PTY replays
+                // the same bytes shortly after session start. Feeding them to the
+                // projection VTE parser twice corrupts parser state: SSH MOTD often
+                // contains ANSI escape sequences, and the double parse breaks the
+                // subsequent OSC 133 markers from the RC file, causing command echo
+                // to leak into block output. The terminal surface already renders the
+                // welcome from the explicit advance in spawn_resolved().
                 let started_at = Instant::now();
                 let mut integration_timed_out = false;
                 let mut pending_unconfirmed: Option<(BlockId, Instant)> = None;
