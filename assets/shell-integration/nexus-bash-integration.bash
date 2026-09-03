@@ -25,7 +25,7 @@ __nexus_osc() {
 }
 
 __nexus_private_event() {
-  __nexus_osc "633;Nexus;session=${NEXUS_SESSION_ID};version=2;shell=bash;event=$1;caps=osc133,osc7,catalog"
+  __nexus_osc "633;Nexus;session=${NEXUS_SESSION_ID};version=2;shell=bash;event=$1;caps=osc133,osc7,catalog,line-clear"
 }
 
 __nexus_emit_marker() {
@@ -89,6 +89,19 @@ __nexus_schedule_catalog_once() {
   disown "$catalog_pid" 2>/dev/null || true
 }
 
+# Clear the real Readline buffer before Nexus injects a native-composer command.
+# Bind an otherwise-unused private sequence in each normal Readline keymap so we
+# do not steal Ctrl-P/Ctrl-U or depend on the user's editing mode.
+for __nexus_keymap in emacs-standard emacs-meta vi-insert; do
+  bind -m "$__nexus_keymap" '"\e[99;78~": kill-whole-line' 2>/dev/null || true
+done
+# In vi command mode a plain clear would leave subsequent injected bytes in the
+# movement keymap. The macro clears from column zero through EOL and enters insert mode.
+for __nexus_keymap in vi-command vi-move; do
+  bind -m "$__nexus_keymap" '"\e[99;78~": "0Di"' 2>/dev/null || true
+done
+unset __nexus_keymap
+
 __nexus_preexec() {
   [[ "$__NEXUS_IN_PROMPT_COMMAND" == 1 ]] && return 0
   [[ "$BASH_COMMAND" == __nexus_* ]] && return 0
@@ -137,7 +150,7 @@ fi
 # backslash pairs with the readline `\]` close token and leaks a visible
 # `]` into the rendered prompt, corrupting its width calculation.
 if [[ "${PS1:-}" != *'633;Nexus;'* ]]; then
-  PS1="${PS1}"$'\[\e]633;Nexus;session='"${NEXUS_SESSION_ID}"$';version=2;shell=bash;event=bootstrap-prompt-ready;caps=bootstrap\a\e]633;Nexus;session='"${NEXUS_SESSION_ID}"$';version=2;shell=bash;event=B;caps=osc133,osc7,catalog\a\e]133;B\a\]'
+  PS1="${PS1}"$'\[\e]633;Nexus;session='"${NEXUS_SESSION_ID}"$';version=2;shell=bash;event=bootstrap-prompt-ready;caps=bootstrap\a\e]633;Nexus;session='"${NEXUS_SESSION_ID}"$';version=2;shell=bash;event=B;caps=osc133,osc7,catalog,line-clear\a\e]133;B\a\]'
 fi
 
 # Bash offers no fully composable DEBUG trap API. Chain instead of drop: save

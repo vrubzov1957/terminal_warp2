@@ -5,6 +5,7 @@ use directories::ProjectDirs;
 use flume::{Receiver, Sender};
 use nexus_domain::{
     BlockId, CommandSource, HistoryConfig, HistoryEntryId, ProfileId, SessionId, TabLineageId,
+    likely_concatenated_history_commands,
 };
 use parking_lot::RwLock;
 use regex::Regex;
@@ -247,6 +248,13 @@ pub enum HistoryClearScope {
     CurrentDirectory(PathBuf),
     Repository(PathBuf),
     Session(SessionId),
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct HistoryRepairReport {
+    pub scanned_entries: usize,
+    pub removed_entries: usize,
+    pub suspicious_commands: usize,
 }
 
 #[derive(Debug, Error)]
@@ -506,6 +514,32 @@ impl HistoryService {
             .map_err(|error| map_try_send(&error))
     }
 
+    /// Analyze the complete Nexus history store and remove only high-confidence
+    /// line-editor concatenation artifacts. The writer owns the mutation so SQLite,
+    /// FTS, transition statistics and the hot cache stay coherent.
+    #[must_use]
+    pub fn repair_likely_concatenated(
+        &self,
+    ) -> Receiver<Result<HistoryRepairReport, HistoryError>> {
+        let (reply, receiver) = flume::bounded(1);
+        self.inner.transition_cache.write().clear();
+        let command = WriterCommand::RepairLikelyConcatenated { reply };
+        if let Err(error) = self.inner.writer_tx.try_send(command) {
+            match error {
+                flume::TrySendError::Full(WriterCommand::RepairLikelyConcatenated { reply }) => {
+                    let _ = reply.send(Err(HistoryError::QueueFull));
+                }
+                flume::TrySendError::Disconnected(WriterCommand::RepairLikelyConcatenated {
+                    reply,
+                }) => {
+                    let _ = reply.send(Err(HistoryError::WorkerUnavailable));
+                }
+                _ => {}
+            }
+        }
+        receiver
+    }
+
     #[must_use]
     pub fn hot_suggestion(
         &self,
@@ -649,6 +683,9 @@ enum WriterCommand {
     },
     Delete(HistoryEntryId),
     ClearScope(HistoryClearScope),
+    RepairLikelyConcatenated {
+        reply: Sender<Result<HistoryRepairReport, HistoryError>>,
+    },
     SetPaused(bool),
     Shutdown,
 }
@@ -844,6 +881,17 @@ fn spawn_writer(
                         {
                             tracing::warn!(%error, "history scoped clear failed");
                         }
+                    }
+                    WriterCommand::RepairLikelyConcatenated { reply } => {
+                        transition_writer.clear();
+                        let result = repair_likely_concatenated_history(
+                            connection.as_mut(),
+                            &cache,
+                        );
+                        if let Err(error) = &result {
+                            tracing::warn!(%error, "history concatenation repair failed");
+                        }
+                        let _ = reply.send(result);
                     }
                     WriterCommand::SetPaused(value) => {
                         *paused.write() = value;
@@ -1455,6 +1503,77 @@ fn delete_entry_sqlite(
     Ok(())
 }
 
+fn repair_likely_concatenated_history(
+    connection: Option<&mut Connection>,
+    cache: &Arc<RwLock<HotCache>>,
+) -> Result<HistoryRepairReport, HistoryError> {
+    let Some(connection) = connection else {
+        let commands = cache
+            .read()
+            .entries
+            .iter()
+            .map(|entry| entry.command.clone())
+            .collect::<Vec<_>>();
+        let suspicious = likely_concatenated_history_commands(&commands);
+        let removed_entries = cache.write().remove_commands(&suspicious);
+        return Ok(HistoryRepairReport {
+            scanned_entries: commands.len(),
+            removed_entries,
+            suspicious_commands: suspicious.len(),
+        });
+    };
+
+    let rows = {
+        let mut statement = connection
+            .prepare("SELECT entry_uuid, command, normalized FROM history_entry ORDER BY id ASC")?;
+        statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    let suspicious =
+        likely_concatenated_history_commands(rows.iter().map(|(_, command, _)| command.as_str()));
+    if suspicious.is_empty() {
+        return Ok(HistoryRepairReport {
+            scanned_entries: rows.len(),
+            ..HistoryRepairReport::default()
+        });
+    }
+
+    let transaction = connection.transaction()?;
+    let mut removed_entries = 0usize;
+    let mut removed_normalized = HashSet::new();
+    for (entry_uuid, command, normalized) in &rows {
+        if !suspicious.contains(command.trim()) {
+            continue;
+        }
+        removed_entries = removed_entries.saturating_add(transaction.execute(
+            "DELETE FROM history_entry WHERE entry_uuid = ?1",
+            [entry_uuid],
+        )?);
+        removed_normalized.insert(normalized.clone());
+    }
+    for normalized in removed_normalized {
+        transaction.execute(
+            "DELETE FROM history_transition_stat WHERE anchor_normalized = ?1 OR next_normalized = ?1",
+            [&normalized],
+        )?;
+    }
+    transaction.commit()?;
+    cache.write().remove_commands(&suspicious);
+
+    Ok(HistoryRepairReport {
+        scanned_entries: rows.len(),
+        removed_entries,
+        suspicious_commands: suspicious.len(),
+    })
+}
+
 fn clear_scope_sqlite(
     connection: &mut Connection,
     scope: &HistoryClearScope,
@@ -1819,6 +1938,14 @@ impl HotCache {
                 .estimated_bytes
                 .saturating_sub(estimate_entry_bytes(&entry));
         }
+    }
+
+    fn remove_commands(&mut self, commands: &std::collections::BTreeSet<String>) -> usize {
+        let before = self.entries.len();
+        self.entries
+            .retain(|entry| !commands.contains(entry.command.trim()));
+        self.estimated_bytes = self.entries.iter().map(estimate_entry_bytes).sum();
+        before.saturating_sub(self.entries.len())
     }
 
     fn clear(&mut self) {
@@ -2438,6 +2565,48 @@ mod tests {
         let redactor = Redactor::default();
         assert!(redactor.is_sensitive("curl --token secret-value"));
         assert!(!redactor.is_sensitive("git status"));
+    }
+
+    #[test]
+    fn repair_removes_only_high_confidence_glued_rows_from_sqlite_and_cache() {
+        let directory = tempdir().expect("tempdir");
+        let path = directory.path().join("history.sqlite3");
+        prepare_database(&path).expect("prepare");
+        let mut connection = open_writer(&path).expect("writer");
+        let cache = Arc::new(RwLock::new(HotCache::new(1_000, 1_000_000)));
+        for command in [
+            "just dev",
+            "ls -la",
+            "just devls -la",
+            "just devjust dev",
+            "echo hello",
+        ] {
+            record_entry(
+                Some(&mut connection),
+                &HistoryConfig::default(),
+                &draft(command),
+                &cache,
+            )
+            .expect("record");
+        }
+
+        let report =
+            repair_likely_concatenated_history(Some(&mut connection), &cache).expect("repair");
+        assert_eq!(report.scanned_entries, 5);
+        assert_eq!(report.removed_entries, 2);
+        assert_eq!(report.suspicious_commands, 2);
+
+        let commands = search_sqlite(&connection, &HistorySearchRequest::default())
+            .expect("search")
+            .into_iter()
+            .map(|entry| entry.command)
+            .collect::<Vec<_>>();
+        assert!(commands.contains(&"just dev".to_owned()));
+        assert!(commands.contains(&"ls -la".to_owned()));
+        assert!(commands.contains(&"echo hello".to_owned()));
+        assert!(!commands.contains(&"just devls -la".to_owned()));
+        assert!(!commands.contains(&"just devjust dev".to_owned()));
+        assert_eq!(cache.read().entries.len(), 3);
     }
 
     #[test]

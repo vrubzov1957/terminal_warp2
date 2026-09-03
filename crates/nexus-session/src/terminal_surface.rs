@@ -519,6 +519,26 @@ impl TerminalSurfaceHandle {
         state.term.reset_damage();
     }
 
+    /// Confirm the active block's output boundary at the current cursor exactly once.
+    /// The terminal-model worker calls this while consuming the trusted private C marker,
+    /// before any later bytes from the same PTY batch can move the cursor past short output.
+    pub fn confirm_active_block_output_boundary_at_cursor(&self) -> bool {
+        let mut state = self.inner.lock();
+        let Some(block_id) = state.active_block else {
+            return false;
+        };
+        if state
+            .anchors
+            .get(&block_id)
+            .is_some_and(|anchor| anchor.output_boundary_confirmed)
+        {
+            return false;
+        }
+        anchor_block_at_cursor_locked(&mut state, block_id);
+        state.term.reset_damage();
+        true
+    }
+
     pub fn finish_block(&self, block_id: BlockId) {
         let mut state = self.inner.lock();
         if state.active_block == Some(block_id) {

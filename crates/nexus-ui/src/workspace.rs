@@ -202,12 +202,13 @@ enum SettingsSection {
     ReviewSearch,
     Ai,
     HistoryPrivacy,
+    Debug,
     KeyboardShortcuts,
     About,
 }
 
 impl SettingsSection {
-    const ALL: [(Self, &'static str); 10] = [
+    const ALL: [(Self, &'static str); 11] = [
         (Self::General, "General"),
         (Self::Terminal, "Terminal"),
         (Self::ShellIntegration, "Shell integration"),
@@ -216,6 +217,7 @@ impl SettingsSection {
         (Self::ReviewSearch, "Review & search"),
         (Self::Ai, "AI & Cactus"),
         (Self::HistoryPrivacy, "History & privacy"),
+        (Self::Debug, "Debug"),
         (Self::KeyboardShortcuts, "Keyboard shortcuts"),
         (Self::About, "About"),
     ];
@@ -230,6 +232,7 @@ impl SettingsSection {
             Self::ReviewSearch => "Review & search",
             Self::Ai => "AI & Cactus",
             Self::HistoryPrivacy => "History & privacy",
+            Self::Debug => "Debug",
             Self::KeyboardShortcuts => "Keyboard shortcuts",
             Self::About => "About",
         }
@@ -488,6 +491,11 @@ const SETTINGS_SEARCH_ENTRIES: &[SettingsSearchEntry] = &[
         section: SettingsSection::HistoryPrivacy,
         title: "Clear history",
         keywords: "delete cwd repository all",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Debug,
+        title: "Repair glued history",
+        keywords: "duplicate concatenated command shell zsh bash history diagnostics",
     },
     SettingsSearchEntry {
         section: SettingsSection::KeyboardShortcuts,
@@ -843,6 +851,8 @@ pub struct WorkspaceView {
     settings_notice: Option<String>,
     pending_integration_plan: Option<IntegrationPlan>,
     history_clear_pending: bool,
+    history_repair_pending: bool,
+    history_repair_running: bool,
     close_confirmation: Option<usize>,
     window_close_pending: bool,
     allow_window_close_once: bool,
@@ -925,6 +935,7 @@ impl std::fmt::Debug for WorkspaceView {
                 &self.pending_integration_plan.is_some(),
             )
             .field("history_clear_pending", &self.history_clear_pending)
+            .field("history_repair_running", &self.history_repair_running)
             .field("close_confirmation", &self.close_confirmation)
             .finish_non_exhaustive()
     }
@@ -1218,6 +1229,8 @@ impl WorkspaceView {
             settings_notice: None,
             pending_integration_plan: None,
             history_clear_pending: false,
+            history_repair_pending: false,
+            history_repair_running: false,
             close_confirmation: None,
             window_close_pending: false,
             allow_window_close_once: false,
@@ -4337,10 +4350,11 @@ impl WorkspaceView {
     }
 
     fn clear_history_all(&mut self, cx: &mut Context<Self>) {
+        self.history_repair_pending = false;
         if !self.history_clear_pending {
             self.history_clear_pending = true;
             self.settings_notice = Some(
-                "This deletes all command-history metadata from the local database and hot cache. Press Clear all history again to confirm.".to_owned(),
+                "This deletes all Nexus input/search history from the local database and hot cache. Shell files such as .zsh_history/.bash_history are not touched. Press Clear Nexus history again to confirm.".to_owned(),
             );
             cx.notify();
             return;
@@ -4348,7 +4362,7 @@ impl WorkspaceView {
         self.history_clear_pending = false;
         self.settings_notice = Some(
             match self.services.history.clear_scope(HistoryClearScope::All) {
-                Ok(()) => "All local command-history metadata was cleared.".to_owned(),
+                Ok(()) => "All Nexus input/search history was cleared. System shell history files were left unchanged.".to_owned(),
                 Err(error) => format!("History could not be cleared: {error}"),
             },
         );
@@ -4395,6 +4409,91 @@ impl WorkspaceView {
             },
             None => "The active tab has no detected Git repository.".to_owned(),
         });
+        cx.notify();
+    }
+
+    fn repair_likely_glued_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.history_clear_pending = false;
+        if self.history_repair_running {
+            self.settings_notice =
+                Some("History repair is already running in the background.".to_owned());
+            cx.notify();
+            return;
+        }
+        if !self.history_repair_pending {
+            self.history_repair_pending = true;
+            self.settings_notice = Some(
+                "Repair scans the complete Nexus history database plus local bash/zsh history files and removes only high-confidence command concatenations. Regular shell history files are rewritten atomically only if unchanged during analysis; symlinks/oversized files are skipped. Press Repair glued history again to confirm."
+                    .to_owned(),
+            );
+            cx.notify();
+            return;
+        }
+
+        self.history_repair_pending = false;
+        self.history_repair_running = true;
+        self.settings_notice = Some("Analyzing Nexus and local shell history…".to_owned());
+        let nexus_receiver = self.services.history.repair_likely_concatenated();
+        let shell_receiver = self.services.shell_history.repair_likely_concatenated();
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let nexus_result = nexus_receiver.recv_async().await;
+            let shell_result = match shell_receiver {
+                Ok(receiver) => receiver.recv_async().await,
+                Err(error) => {
+                    let message = match nexus_result {
+                        Ok(Ok(nexus)) => format!(
+                            "Nexus DB repair completed (removed {} entries), but local shell-history analysis could not start: {error}",
+                            nexus.removed_entries
+                        ),
+                        Ok(Err(nexus_error)) => format!(
+                            "Nexus DB repair failed ({nexus_error}); local shell-history analysis could not start: {error}"
+                        ),
+                        Err(_) => format!(
+                            "Nexus history repair worker stopped unexpectedly; local shell-history analysis could not start: {error}"
+                        ),
+                    };
+                    let _ = this.update_in(cx, |this, _, cx| {
+                        this.history_repair_running = false;
+                        this.settings_notice = Some(message);
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let _ = this.update_in(cx, |this, _, cx| {
+                this.history_repair_running = false;
+                this.settings_notice = Some(match (nexus_result, shell_result) {
+                    (Ok(Ok(nexus)), Ok(Ok(shell))) => format!(
+                        "History repair complete. Nexus DB: scanned {}, removed {} suspicious entries ({} command patterns). Local shell history: scanned {} files / {} entries, changed {} files, removed {} entries, skipped {} unsafe/unavailable files.",
+                        nexus.scanned_entries,
+                        nexus.removed_entries,
+                        nexus.suspicious_commands,
+                        shell.scanned_files,
+                        shell.scanned_entries,
+                        shell.changed_files,
+                        shell.removed_entries,
+                        shell.skipped_files,
+                    ),
+                    (Ok(Err(error)), Ok(Ok(shell))) => format!(
+                        "Local shell-history repair completed (removed {} entries), but Nexus DB repair failed: {error}",
+                        shell.removed_entries
+                    ),
+                    (Ok(Ok(nexus)), Ok(Err(error))) => format!(
+                        "Nexus DB repair completed (removed {} entries), but local shell-history repair failed: {error}",
+                        nexus.removed_entries
+                    ),
+                    (Ok(Err(nexus_error)), Ok(Err(shell_error))) => format!(
+                        "History repair failed. Nexus DB: {nexus_error}; local shell history: {shell_error}"
+                    ),
+                    (Err(_), _) =>
+                        "Nexus history repair worker stopped unexpectedly.".to_owned(),
+                    (_, Err(_)) =>
+                        "Local shell-history repair worker stopped unexpectedly.".to_owned(),
+                });
+                cx.notify();
+            });
+        });
+        self.tasks.push(task);
         cx.notify();
     }
 
@@ -8721,15 +8820,73 @@ impl WorkspaceView {
                         .child(settings_action_button(
                             "clear-all-history",
                             if self.history_clear_pending {
-                                "Confirm clear all history"
+                                "Confirm clear Nexus history"
                             } else {
-                                "Clear all history"
+                                "Clear Nexus history only"
                             },
                             true,
                             cx.listener(|this, _, _, cx| {
                                 this.clear_history_all(cx);
                             }),
                         )),
+                ),
+            SettingsSection::Debug => header
+                .child(
+                    div()
+                        .mt_3()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(Palette::border())
+                        .bg(Palette::surface())
+                        .px_3()
+                        .py_3()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(Palette::foreground())
+                                .child("History integrity repair"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(8.5))
+                                .text_color(Palette::muted())
+                                .child("Scans the full Nexus SQLite history and local bash/zsh history files. Only high-confidence no-space concatenations are removed; ambiguous commands are retained. Shell files are never followed through symlinks and are rewritten only if unchanged during the scan."),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .justify_end()
+                                .child(settings_action_button(
+                                    "debug-clear-nexus-history",
+                                    if self.history_clear_pending {
+                                        "Confirm clear Nexus history"
+                                    } else {
+                                        "Clear Nexus history only"
+                                    },
+                                    true,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.clear_history_all(cx);
+                                    }),
+                                ))
+                                .child(settings_action_button(
+                                    "repair-glued-history",
+                                    if self.history_repair_running {
+                                        "Repairing history…"
+                                    } else if self.history_repair_pending {
+                                        "Confirm repair glued history"
+                                    } else {
+                                        "Repair glued history"
+                                    },
+                                    false,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.repair_likely_glued_history(window, cx);
+                                    }),
+                                )),
+                        ),
                 ),
             SettingsSection::KeyboardShortcuts => header
                 .child(shortcut_row("New tab", "⌘T"))
@@ -9956,6 +10113,9 @@ fn settings_section_description(section: SettingsSection) -> &'static str {
         }
         SettingsSection::HistoryPrivacy => {
             "Local history retention, status and destructive cleanup controls."
+        }
+        SettingsSection::Debug => {
+            "Diagnostics and conservative repair tools for terminal/history state."
         }
         SettingsSection::KeyboardShortcuts => "Primary navigation and command-editor shortcuts.",
         SettingsSection::About => {

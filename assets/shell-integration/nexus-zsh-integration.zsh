@@ -25,7 +25,7 @@ __nexus_osc() {
 }
 
 __nexus_private_event() {
-  __nexus_osc "633;Nexus;session=${NEXUS_SESSION_ID};version=2;shell=zsh;event=$1;caps=osc133,osc7,catalog"
+  __nexus_osc "633;Nexus;session=${NEXUS_SESSION_ID};version=2;shell=zsh;event=$1;caps=osc133,osc7,catalog,line-clear"
 }
 
 __nexus_emit_marker() {
@@ -93,6 +93,25 @@ __nexus_schedule_catalog_once() {
   ) &!
 }
 
+# Nexus native submissions use a private sequence instead of assuming a user's
+# Ctrl-U/Ctrl-P bindings. Re-install it from precmd because this integration is
+# sourced before the user's .zshrc and frameworks may replace ZLE keymaps later.
+__nexus_clear_native_line() {
+  BUFFER=''
+  CURSOR=0
+  # A command injected while ZLE remains in vicmd would be interpreted as movement
+  # keystrokes. Return only that keymap to vi insert mode before Nexus writes bytes.
+  [[ "$KEYMAP" == vicmd ]] && zle -K viins
+}
+zle -N __nexus_clear_native_line
+
+__nexus_bind_native_line_clear() {
+  local keymap
+  for keymap in emacs viins vicmd; do
+    bindkey -M "$keymap" $'\e[99;78~' __nexus_clear_native_line 2>/dev/null || true
+  done
+}
+
 __nexus_preexec() {
   [[ "$__NEXUS_COMMAND_ACTIVE" == 1 ]] && return 0
   typeset -g __NEXUS_COMMAND_ACTIVE=1
@@ -101,6 +120,7 @@ __nexus_preexec() {
 
 __nexus_precmd() {
   local exit_code=$?
+  __nexus_bind_native_line_clear
   if (( ! __NEXUS_CATALOG_SENT )); then
     # One startup-only marker lets diagnostics distinguish user-shell startup
     # from background catalog transport without adding work to later prompts.
@@ -134,6 +154,6 @@ if (( $+functions[add-zle-hook-widget] )); then
 else
   # Compatibility fallback for older zsh installations. Both sequences are
   # wrapped as zero-width prompt text.
-  PROMPT="${PROMPT}"$'%{\e]633;Nexus;session='"${NEXUS_SESSION_ID}"$';version=2;shell=zsh;event=bootstrap-prompt-ready;caps=bootstrap\e\\\e]633;Nexus;session='"${NEXUS_SESSION_ID}"$';version=2;shell=zsh;event=B;caps=osc133,osc7,catalog\e\\\e]133;B\e\\%}'
+  PROMPT="${PROMPT}"$'%{\e]633;Nexus;session='"${NEXUS_SESSION_ID}"$';version=2;shell=zsh;event=bootstrap-prompt-ready;caps=bootstrap\e\\\e]633;Nexus;session='"${NEXUS_SESSION_ID}"$';version=2;shell=zsh;event=B;caps=osc133,osc7,catalog,line-clear\e\\\e]133;B\e\\%}'
 fi
 

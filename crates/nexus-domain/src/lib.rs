@@ -1,6 +1,7 @@
 pub mod block;
 pub mod command;
 pub mod config;
+pub mod history_repair;
 pub mod ids;
 pub mod reflow;
 pub mod session;
@@ -13,6 +14,7 @@ pub mod text;
 pub use block::*;
 pub use command::*;
 pub use config::*;
+pub use history_repair::*;
 pub use ids::*;
 pub use reflow::*;
 pub use session::*;

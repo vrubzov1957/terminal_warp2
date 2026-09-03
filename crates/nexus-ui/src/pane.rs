@@ -817,6 +817,16 @@ fn stabilized_terminal_columns(
     candidate
 }
 
+fn authoritative_terminal_wrap_columns(
+    applied: Option<TerminalDimensions>,
+    fallback: Option<TerminalDimensions>,
+) -> usize {
+    applied
+        .or(fallback)
+        .map_or(112, |dimensions| usize::from(dimensions.cols))
+        .clamp(20, 4_096)
+}
+
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn pty_resize_is_material(
     previous: TerminalDimensions,
@@ -14416,9 +14426,14 @@ impl PaneView {
     }
 
     fn terminal_wrap_columns(&self) -> usize {
-        self.last_pty_dimensions
-            .map_or(112, |dimensions| usize::from(dimensions.cols))
-            .clamp(20, 4_096)
+        // Prepaint is the same-frame geometry authority for the PTY. Fullscreen and
+        // other layout-only transitions can update it without a platform bounds
+        // callback, so completed-output reflow must read this applied state first
+        // instead of waiting on the legacy render-time fallback field.
+        authoritative_terminal_wrap_columns(
+            *self.pty_dimensions_state.lock(),
+            self.last_pty_dimensions,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -26176,25 +26191,26 @@ mod tests {
         TimelineOutputStorage, TimelineScrollAnchor, TimelineSelection, TimelineTranscript,
         TimelineViewportPipeline, TimelineVirtualBlock, TimelineVirtualItem, TimelineVirtualModel,
         TranscriptBlock, TranscriptLine, TranscriptLineKind, WARP_RUNNING_BLOCK_MIN_HEIGHT,
-        WARP_RUNNING_FOOTER_RESERVE, apply_pane_owned_reflow, bootstrap_phase_for_snapshot,
-        brief_status, build_workspace_search_preview, byte_offset_for_styled_line_column,
-        byte_offset_for_terminal_column, byte_range_to_input_positions, capture_surface_insets,
-        capture_timeline_scroll_anchor, command_display_name, compact_notification_preview,
-        composer_auto_grow_max_rows, composer_height_limit, composer_input_content_height,
-        composer_metrics, composer_validation_color, composer_vertical_route,
-        composer_visible_metrics, desktop_completion_notification,
-        direct_output_uses_physical_rows, direct_output_wrap_columns, directory_change_command,
-        ellipsize_middle_text, exact_timeline_tail_offset, floor_char_boundary,
-        foreground_input_active_for, foreground_keystroke_bytes, foreground_paste_bytes,
-        git_context_summary, git_review_render_rows, history_display_command,
-        history_draft_command, incremental_merge_range, inline_capture_visible_for,
-        inline_suggestion_is_safe, internal_command_query, is_backspace_key, is_down_key,
-        is_enter_key, is_escape_key, is_internal_command_draft, is_left_key,
-        is_overlay_enter_artifact, is_right_key, is_tab_key, is_up_key, known_internal_command,
-        move_picker_selection_by_wheel, normalize_foreground_paste,
-        output_line_offset_to_item_index, output_replacement_damage, pane_owned_reflow_candidates,
-        pane_owned_reflow_geometry_settled, picker_is_composer_inverted, prompt_history_matches,
-        pty_resize_is_material, reflow_visible_pane_owned_records, remap_timeline_chunk_index,
+        WARP_RUNNING_FOOTER_RESERVE, apply_pane_owned_reflow, authoritative_terminal_wrap_columns,
+        bootstrap_phase_for_snapshot, brief_status, build_workspace_search_preview,
+        byte_offset_for_styled_line_column, byte_offset_for_terminal_column,
+        byte_range_to_input_positions, capture_surface_insets, capture_timeline_scroll_anchor,
+        command_display_name, compact_notification_preview, composer_auto_grow_max_rows,
+        composer_height_limit, composer_input_content_height, composer_metrics,
+        composer_validation_color, composer_vertical_route, composer_visible_metrics,
+        desktop_completion_notification, direct_output_uses_physical_rows,
+        direct_output_wrap_columns, directory_change_command, ellipsize_middle_text,
+        exact_timeline_tail_offset, floor_char_boundary, foreground_input_active_for,
+        foreground_keystroke_bytes, foreground_paste_bytes, git_context_summary,
+        git_review_render_rows, history_display_command, history_draft_command,
+        incremental_merge_range, inline_capture_visible_for, inline_suggestion_is_safe,
+        internal_command_query, is_backspace_key, is_down_key, is_enter_key, is_escape_key,
+        is_internal_command_draft, is_left_key, is_overlay_enter_artifact, is_right_key,
+        is_tab_key, is_up_key, known_internal_command, move_picker_selection_by_wheel,
+        normalize_foreground_paste, output_line_offset_to_item_index, output_replacement_damage,
+        pane_owned_reflow_candidates, pane_owned_reflow_geometry_settled,
+        picker_is_composer_inverted, prompt_history_matches, pty_resize_is_material,
+        reflow_visible_pane_owned_records, remap_timeline_chunk_index,
         remove_inserted_newline_before_cursor, restore_timeline_scroll_anchor,
         running_command_status, selected_timeline_block_ids_for, shell_diagnostics_enabled,
         skill_gui_arguments, snapped_terminal_cell_width_px, snapshot_has_meaningful_activity,
@@ -26364,6 +26380,33 @@ mod tests {
         assert_eq!(stabilized_terminal_columns(Some(120), 959.5, 8.0), 120);
         assert_eq!(stabilized_terminal_columns(Some(120), 958.5, 8.0), 119);
         assert_eq!(stabilized_terminal_columns(Some(120), 944.0, 8.0), 118);
+    }
+
+    #[test]
+    fn completed_output_wrap_uses_prepaint_geometry_before_bounds_fallback() {
+        let stale_bounds_geometry = TerminalDimensions {
+            cols: 80,
+            rows: 40,
+            pixel_width: 640,
+            pixel_height: 640,
+        };
+        let fullscreen_prepaint_geometry = TerminalDimensions {
+            cols: 160,
+            rows: 50,
+            pixel_width: 1_280,
+            pixel_height: 800,
+        };
+        assert_eq!(
+            authoritative_terminal_wrap_columns(
+                Some(fullscreen_prepaint_geometry),
+                Some(stale_bounds_geometry),
+            ),
+            160
+        );
+        assert_eq!(
+            authoritative_terminal_wrap_columns(None, Some(stale_bounds_geometry)),
+            80
+        );
     }
 
     #[test]

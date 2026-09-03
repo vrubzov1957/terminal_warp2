@@ -36,6 +36,8 @@ const TERMINAL_WAKEUP_QUEUE_CAPACITY: usize = 1;
 const TERMINAL_FRAME_PERIOD: Duration = Duration::from_micros(16_667);
 const SYNCHRONIZED_OUTPUT_WATCHDOG: Duration = Duration::from_millis(150);
 const SYNCHRONIZED_OUTPUT_MAX_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+/// Private input sequence bound by Nexus zsh/bash integration to clear the real line editor.
+const NATIVE_LINE_CLEAR_SEQUENCE: &[u8] = b"\x1b[99;78~";
 
 #[derive(Debug)]
 struct TerminalPerformanceMetrics {
@@ -249,7 +251,12 @@ impl SessionHandle {
         let acknowledgement = ack_rx
             .recv_timeout(Duration::from_secs(2))
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "projection submit timed out"))?;
-        let bytes = encode_command(command.text(), acknowledgement.bracketed_paste, false);
+        let bytes = encode_command(
+            command.text(),
+            acknowledgement.bracketed_paste,
+            false,
+            acknowledgement.clear_native_line,
+        );
         self.inner
             .writer_tx
             .send(bytes)
@@ -620,6 +627,7 @@ impl SessionManager {
 struct SubmitAcknowledgement {
     block_id: BlockId,
     bracketed_paste: bool,
+    clear_native_line: bool,
 }
 
 #[derive(Debug)]
@@ -792,9 +800,152 @@ fn request_terminal_wakeup(
     )
 }
 
+const TRUSTED_OSC_SCAN_LIMIT: usize = 32 * 1024;
+
+#[derive(Debug)]
+enum TrustedOscScanState {
+    Ground,
+    Escape,
+    Osc,
+    OscEscape,
+    OscOverflow,
+    OscOverflowEscape,
+}
+
+/// Tiny streaming OSC recognizer used only to align terminal-surface lifecycle
+/// coordinates with trusted Nexus command-start markers. It intentionally does
+/// not model terminal state: the authoritative emulator still consumes every byte
+/// exactly once, while this scanner only returns byte offsets where a session-
+/// matched private `event=C` OSC has just finished.
+#[derive(Debug)]
+struct TrustedCommandBoundaryScanner {
+    expected_session: String,
+    state: TrustedOscScanState,
+    payload: Vec<u8>,
+}
+
+impl TrustedCommandBoundaryScanner {
+    fn new(session_id: SessionId) -> Self {
+        Self {
+            expected_session: session_id.to_string(),
+            state: TrustedOscScanState::Ground,
+            payload: Vec::with_capacity(256),
+        }
+    }
+
+    fn command_start_offsets(&mut self, bytes: &[u8]) -> Vec<usize> {
+        let mut offsets = Vec::new();
+        for (index, byte) in bytes.iter().copied().enumerate() {
+            if self.advance_byte(byte) {
+                offsets.push(index + 1);
+            }
+        }
+        offsets
+    }
+
+    fn advance_byte(&mut self, byte: u8) -> bool {
+        use TrustedOscScanState::{Escape, Ground, Osc, OscEscape, OscOverflow, OscOverflowEscape};
+        match self.state {
+            Ground => match byte {
+                0x1b => self.state = Escape,
+                0x9d => {
+                    self.payload.clear();
+                    self.state = Osc;
+                }
+                _ => {}
+            },
+            Escape => {
+                if byte == b']' {
+                    self.payload.clear();
+                    self.state = Osc;
+                } else if byte != 0x1b {
+                    self.state = Ground;
+                }
+            }
+            Osc => match byte {
+                0x07 => return self.finish_osc(),
+                0x1b => self.state = OscEscape,
+                _ if self.payload.len() < TRUSTED_OSC_SCAN_LIMIT => self.payload.push(byte),
+                _ => self.state = OscOverflow,
+            },
+            OscEscape => {
+                if byte == b'\\' {
+                    return self.finish_osc();
+                }
+                // An embedded ESC cannot occur in a valid Nexus private marker. Drop this
+                // candidate instead of trying to recover payload bytes and risking a false hit.
+                self.payload.clear();
+                self.state = if byte == 0x1b { Escape } else { Ground };
+            }
+            OscOverflow => match byte {
+                0x07 => {
+                    self.payload.clear();
+                    self.state = Ground;
+                }
+                0x1b => self.state = OscOverflowEscape,
+                _ => {}
+            },
+            OscOverflowEscape => {
+                if byte == b'\\' {
+                    self.payload.clear();
+                    self.state = Ground;
+                } else if byte != 0x1b {
+                    self.state = OscOverflow;
+                }
+            }
+        }
+        false
+    }
+
+    fn finish_osc(&mut self) -> bool {
+        let trusted = std::str::from_utf8(&self.payload).is_ok_and(|payload| {
+            let mut fields = payload.split(';');
+            if fields.next() != Some("633") || fields.next() != Some("Nexus") {
+                return false;
+            }
+            let mut session_matches = false;
+            let mut version_matches = false;
+            let mut command_start = false;
+            for field in fields {
+                if let Some(value) = field.strip_prefix("session=") {
+                    session_matches = value == self.expected_session;
+                } else if field == "version=2" {
+                    version_matches = true;
+                } else if field == "event=C" {
+                    command_start = true;
+                }
+            }
+            session_matches && version_matches && command_start
+        });
+        self.payload.clear();
+        self.state = TrustedOscScanState::Ground;
+        trusted
+    }
+}
+
+fn advance_terminal_with_lifecycle_boundaries(
+    bytes: &[u8],
+    terminal: &TerminalSurfaceHandle,
+    scanner: &mut TrustedCommandBoundaryScanner,
+) {
+    let boundaries = scanner.command_start_offsets(bytes);
+    let mut start = 0usize;
+    for end in boundaries {
+        if end > start {
+            terminal.advance(&bytes[start..end]);
+        }
+        let _ = terminal.confirm_active_block_output_boundary_at_cursor();
+        start = end;
+    }
+    if start < bytes.len() {
+        terminal.advance(&bytes[start..]);
+    }
+}
+
 fn apply_terminal_frame(
     frame: SynchronizedOutputFrame,
     terminal: &TerminalSurfaceHandle,
+    boundary_scanner: &mut TrustedCommandBoundaryScanner,
     semantic_tx: &flume::Sender<Vec<u8>>,
     frame_request_tx: &flume::Sender<TerminalWakeup>,
     frame_request_drain: &flume::Receiver<TerminalWakeup>,
@@ -808,7 +959,7 @@ fn apply_terminal_frame(
         return true;
     }
 
-    terminal.advance(&bytes);
+    advance_terminal_with_lifecycle_boundaries(&bytes, terminal, boundary_scanner);
     metrics.record_frame(bytes.len(), sync_reason);
     // Semantic projection sees exactly the bytes that mutated the authoritative grid, in the same
     // order, but it is not allowed to publish those live cells back to the renderer.
@@ -845,6 +996,7 @@ fn spawn_terminal_model_worker(
                 max_buffer_bytes: SYNCHRONIZED_OUTPUT_MAX_BUFFER_BYTES,
             });
             let mut metrics = TerminalPerformanceMetrics::default();
+            let mut boundary_scanner = TrustedCommandBoundaryScanner::new(session_id);
             let mut observed_sync_activations = framer.activation_count();
 
             loop {
@@ -862,6 +1014,7 @@ fn spawn_terminal_model_worker(
                                 if !apply_terminal_frame(
                                     frame,
                                     &terminal,
+                                    &mut boundary_scanner,
                                     &semantic_tx,
                                     &frame_request_tx,
                                     &frame_request_drain,
@@ -903,6 +1056,7 @@ fn spawn_terminal_model_worker(
                     if !apply_terminal_frame(
                         frame,
                         &terminal,
+                        &mut boundary_scanner,
                         &semantic_tx,
                         &frame_request_tx,
                         &frame_request_drain,
@@ -918,6 +1072,7 @@ fn spawn_terminal_model_worker(
                 if !apply_terminal_frame(
                     frame,
                     &terminal,
+                    &mut boundary_scanner,
                     &semantic_tx,
                     &frame_request_tx,
                     &frame_request_drain,
@@ -1130,10 +1285,8 @@ fn spawn_projection_worker(
                         Some(WorkerMessage::Bytes(Ok(bytes))) => {
                             let bytes = coalesce_semantic_bytes(bytes, &bytes_rx);
                             let before = engine.active_block_id();
-                            let before_status = engine.active_block_status();
                             engine.advance(&bytes);
                             let after = engine.active_block_id();
-                            let after_status = engine.active_block_status();
                             // Cells printed since the last trusted prompt start. When the
                             // completing batch carried a fresh A, this count matches the
                             // live cursor column exactly and tells the freeze whether the
@@ -1150,20 +1303,12 @@ fn spawn_projection_worker(
                                     Some(prompt_cells),
                                 );
                             }
-                            let mut lifecycle_changed =
+                            let lifecycle_changed =
                                 reconcile_surface_block(&terminal, before, after);
-                            // A native submit creates the block before the shell echoes the command.
-                            // Trusted OSC 133;C arrives at the exact command-output boundary, so
-                            // re-anchor the same block there. This prevents wrapped/multiline command
-                            // echo rows from entering the active output surface.
-                            if before == after
-                                && before_status != Some(BlockStatus::Running)
-                                && after_status == Some(BlockStatus::Running)
-                                && let Some(block_id) = after
-                            {
-                                terminal.reanchor_block_at_cursor(block_id);
-                                lifecycle_changed = true;
-                            }
+                            // Trusted C-boundary coordinates are handled by the terminal-model
+                            // worker in byte order. This semantic worker observes lifecycle only;
+                            // re-anchoring here would use a cursor that may already be past short
+                            // output from the same coalesced PTY batch.
                             let critical_dirty = engine.take_critical_dirty();
                             if lifecycle_changed || critical_dirty {
                                 publish_engine_snapshot(&snapshot_tx, &mut engine);
@@ -1193,10 +1338,12 @@ fn spawn_projection_worker(
                             reconcile_surface_block(&terminal, before, Some(block_id));
                             pending_unconfirmed = Some((block_id, Instant::now()));
                             let bracketed_paste = engine.bracketed_paste_enabled();
+                            let clear_native_line = engine.native_line_clear_supported();
                             let bytes = encode_command(
                                 command.text(),
                                 bracketed_paste,
                                 suppress_shell_history,
+                                clear_native_line,
                             );
                             match writer_tx.try_send(bytes) {
                                 Ok(()) => {}
@@ -1240,7 +1387,8 @@ fn spawn_projection_worker(
                             engine.record_empty_prompt(source);
                             reconcile_surface_block(&terminal, before, engine.active_block_id());
                             pending_unconfirmed = None;
-                            if writer_tx.try_send(vec![b'\r']).is_err() {
+                            let bytes = encode_empty_prompt(engine.native_line_clear_supported());
+                            if writer_tx.try_send(bytes).is_err() {
                                 let _ = event_tx.try_send(SessionEvent::Warning(
                                     "Empty prompt could not be written because the PTY queue is busy"
                                         .to_owned(),
@@ -1260,9 +1408,11 @@ fn spawn_projection_worker(
                             reconcile_surface_block(&terminal, before, Some(block_id));
                             pending_unconfirmed = Some((block_id, Instant::now()));
                             let bracketed_paste = engine.bracketed_paste_enabled();
+                            let clear_native_line = engine.native_line_clear_supported();
                             let _ = ack.send(SubmitAcknowledgement {
                                 block_id,
                                 bracketed_paste,
+                                clear_native_line,
                             });
                             publish_engine_snapshot(&snapshot_tx, &mut engine);
                             request_terminal_wakeup(
@@ -1347,7 +1497,9 @@ fn spawn_projection_worker(
                         && submitted_at.elapsed() >= submit_confirmation_timeout
                     {
                         if engine.mark_running_unconfirmed(block_id) {
-                            terminal.reanchor_block_at_cursor(block_id);
+                            // With no trusted C marker there is no byte-ordered boundary to
+                            // confirm. Keep the conservative pre-submit anchor rather than
+                            // jumping to a future cursor and potentially discarding output.
                             publish_engine_snapshot(&snapshot_tx, &mut engine);
                         }
                         pending_unconfirmed = None;
@@ -1464,9 +1616,17 @@ fn command_rejection_to_io(error: CommandRejection) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, error)
 }
 
-fn encode_command(command: &str, bracketed_paste: bool, suppress_shell_history: bool) -> Vec<u8> {
+fn encode_command(
+    command: &str,
+    bracketed_paste: bool,
+    suppress_shell_history: bool,
+    clear_native_line: bool,
+) -> Vec<u8> {
     let private_prefix = suppress_shell_history && !command.starts_with(' ');
-    let mut bytes = Vec::with_capacity(command.len() + 17);
+    let mut bytes = Vec::with_capacity(command.len() + NATIVE_LINE_CLEAR_SEQUENCE.len() + 17);
+    if clear_native_line {
+        bytes.extend_from_slice(NATIVE_LINE_CLEAR_SEQUENCE);
+    }
     if command.contains('\n') && bracketed_paste {
         bytes.extend_from_slice(b"\x1b[200~");
         if private_prefix {
@@ -1479,6 +1639,15 @@ fn encode_command(command: &str, bracketed_paste: bool, suppress_shell_history: 
             bytes.push(b' ');
         }
         bytes.extend_from_slice(command.as_bytes());
+    }
+    bytes.push(b'\r');
+    bytes
+}
+
+fn encode_empty_prompt(clear_native_line: bool) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(NATIVE_LINE_CLEAR_SEQUENCE.len() + 1);
+    if clear_native_line {
+        bytes.extend_from_slice(NATIVE_LINE_CLEAR_SEQUENCE);
     }
     bytes.push(b'\r');
     bytes
@@ -1510,6 +1679,72 @@ mod tests {
         assert_eq!(applied, 120);
         assert_eq!(reflow_target_after_resize(&mut applied, 90), Some(90));
         assert_eq!(applied, 90);
+    }
+
+    #[test]
+    fn trusted_command_boundary_scanner_survives_split_private_osc() {
+        let session_id = SessionId::new();
+        let marker = format!(
+            "\x1b]633;Nexus;session={session_id};version=2;shell=bash;event=C;caps=osc133,osc7,line-clear\x1b\\"
+        )
+        .into_bytes();
+        let split = marker.len() - 3;
+        let mut scanner = TrustedCommandBoundaryScanner::new(session_id);
+        assert!(scanner.command_start_offsets(&marker[..split]).is_empty());
+        assert_eq!(
+            scanner.command_start_offsets(&marker[split..]),
+            vec![marker.len() - split]
+        );
+
+        let foreign = format!(
+            "\x1b]633;Nexus;session={};version=2;shell=bash;event=C\x07",
+            SessionId::new()
+        );
+        assert!(scanner.command_start_offsets(foreign.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn byte_ordered_command_boundary_keeps_short_output_in_active_surface() {
+        let session_id = SessionId::new();
+        let surface = TerminalSurfaceHandle::new(
+            TerminalDimensions {
+                cols: 40,
+                rows: 8,
+                ..TerminalDimensions::default()
+            },
+            1_000,
+        );
+        surface.advance(b"$ ");
+        let block_id = BlockId::new();
+        surface.begin_block(block_id);
+
+        let private_c = format!(
+            "\x1b]633;Nexus;session={session_id};version=2;shell=bash;event=C;caps=osc133,osc7,line-clear\x1b\\"
+        );
+        let chunk = format!("pwd\r\n{private_c}\x1b]133;C\x1b\\/root\r\n");
+        let mut scanner = TrustedCommandBoundaryScanner::new(session_id);
+        advance_terminal_with_lifecycle_boundaries(chunk.as_bytes(), &surface, &mut scanner);
+
+        let frame = surface.frame_for_active_block(100);
+        assert!(
+            frame
+                .lines
+                .iter()
+                .any(|line| line.plain_text().contains("/root")),
+            "trusted C must anchor before same-batch short output: {:?}",
+            frame
+                .lines
+                .iter()
+                .map(|line| line.plain_text())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            frame
+                .lines
+                .iter()
+                .all(|line| !line.plain_text().contains("pwd")),
+            "command echo must remain above the confirmed output boundary"
+        );
     }
 
     #[test]
@@ -1553,21 +1788,21 @@ mod tests {
 
     #[test]
     fn enter_is_carriage_return() {
-        assert_eq!(encode_command("pwd", false, false), b"pwd\r");
+        assert_eq!(encode_command("pwd", false, false, false), b"pwd\r");
     }
 
     #[test]
     fn private_submission_prefixes_transport_without_mutating_command_text() {
         assert_eq!(
-            encode_command("echo secret", false, true),
+            encode_command("echo secret", false, true, false),
             b" echo secret\r"
         );
         assert_eq!(
-            encode_command(" echo secret", false, true),
+            encode_command(" echo secret", false, true, false),
             b" echo secret\r"
         );
         assert_eq!(
-            encode_command("printf 'one\ntwo'", true, true),
+            encode_command("printf 'one\ntwo'", true, true, false),
             b"\x1b[200~ printf 'one\ntwo'\x1b[201~\r"
         );
     }
@@ -1577,15 +1812,25 @@ mod tests {
         let command = "uv run summaries /Users/user/Desktop/Валом/subtitles/ --label=тест-😀";
         let mut expected = command.as_bytes().to_vec();
         expected.push(b'\r');
-        assert_eq!(encode_command(command, false, false), expected);
+        assert_eq!(encode_command(command, false, false, false), expected);
 
         let mut bracketed = b"\x1b[200~".to_vec();
         bracketed.extend_from_slice(format!("{command}\necho готово").as_bytes());
         bracketed.extend_from_slice(b"\x1b[201~\r");
         assert_eq!(
-            encode_command(&format!("{command}\necho готово"), true, false),
+            encode_command(&format!("{command}\necho готово"), true, false, false),
             bracketed
         );
+    }
+
+    #[test]
+    fn native_submission_clears_verified_shell_line_before_command_bytes() {
+        assert_eq!(
+            encode_command("just dev", false, false, true),
+            b"\x1b[99;78~just dev\r"
+        );
+        assert_eq!(encode_empty_prompt(true), b"\x1b[99;78~\r");
+        assert_eq!(encode_empty_prompt(false), b"\r");
     }
 
     #[test]
@@ -1601,7 +1846,7 @@ mod tests {
     #[test]
     fn multiline_uses_bracketed_paste_when_enabled() {
         assert_eq!(
-            encode_command("echo one\necho two", true, false),
+            encode_command("echo one\necho two", true, false, false),
             b"\x1b[200~echo one\necho two\x1b[201~\r"
         );
     }

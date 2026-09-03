@@ -276,7 +276,7 @@ __nexus_osc() {
 
 __nexus_private_event() {
     local event="$1"
-    local caps="${2:-osc133,osc7}"
+    local caps="${2:-osc133,osc7,line-clear}"
     __nexus_osc "633;Nexus;session=${NEXUS_SESSION_ID};version=${NEXUS_INTEGRATION_VERSION};shell=bash;platform=${NEXUS_REMOTE_PLATFORM};event=${event};caps=${caps}"
 }
 
@@ -311,6 +311,17 @@ __nexus_emit_cwd() {
     escaped="$(__nexus_uri_escape "$PWD")"
     __nexus_osc "7;file://${host}${escaped}"
 }
+
+# Nexus native submissions clear the remote Readline buffer through a private
+# key sequence before injecting command bytes. Install it after the user rc so
+# the binding is stable and does not replace any ordinary shortcut.
+for __nexus_keymap in emacs-standard emacs-meta vi-insert; do
+    bind -m "$__nexus_keymap" '"\e[99;78~": kill-whole-line' 2>/dev/null || true
+done
+for __nexus_keymap in vi-command vi-move; do
+    bind -m "$__nexus_keymap" '"\e[99;78~": "0Di"' 2>/dev/null || true
+done
+unset __nexus_keymap
 
 __nexus_preexec() {
     [[ "$__NEXUS_IN_PROMPT" == "1" ]] && return
@@ -355,7 +366,7 @@ fi
 # OSC sequences inside PS1 must end with BEL: an ST terminator's trailing
 # backslash pairs with the readline `\]` close token and leaks a visible
 # `]` into the rendered prompt, corrupting its width calculation.
-PS1="${PS1:-}"$'\[\033]633;Nexus;session='"${NEXUS_SESSION_ID}"$';version=2;shell=bash;event=bootstrap-prompt-ready;caps=bootstrap\a\033]633;Nexus;session='"${NEXUS_SESSION_ID}"$';version=2;shell=bash;event=B;caps=osc133,osc7\a\033]133;B\a\]'
+PS1="${PS1:-}"$'\[\033]633;Nexus;session='"${NEXUS_SESSION_ID}"$';version=2;shell=bash;event=bootstrap-prompt-ready;caps=bootstrap\a\033]633;Nexus;session='"${NEXUS_SESSION_ID}"$';version=2;shell=bash;event=B;caps=osc133,osc7,line-clear\a\033]133;B\a\]'
 
 # Bash offers no fully composable DEBUG trap API. Chain instead of drop: save
 # a pre-existing DEBUG trap action, install ours, and re-eval the saved action
@@ -1145,9 +1156,12 @@ mod tests {
         // trailing backslash pairs with the readline `\]` close token and
         // leaks a visible `]` into the rendered prompt.
         assert!(launcher.contains(r"caps=bootstrap\a\033]"));
-        assert!(launcher.contains(r"event=B;caps=osc133,osc7\a\033]"));
+        assert!(launcher.contains(r"event=B;caps=osc133,osc7,line-clear\a\033]"));
         assert!(launcher.contains(r"133;B\a\]"));
         assert!(!launcher.contains(r"133;B\033\\"));
+        assert!(launcher.contains("line-clear"));
+        assert!(launcher.contains("kill-whole-line"));
+        assert!(launcher.contains(r"\e[99;78~"));
         assert!(!launcher.contains("633;NEXUS_REMOTE;1"));
         assert!(!launcher.contains("$SHELL -l"));
         // A pre-existing DEBUG trap must be chained, not dropped: the action

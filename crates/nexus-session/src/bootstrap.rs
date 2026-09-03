@@ -313,8 +313,12 @@ mod tests {
             .expect("PS1 install close")
             .0;
         assert!(ps1.contains(r"caps=bootstrap\a\e]"));
-        assert!(ps1.contains(r"event=B;caps=osc133,osc7,catalog\a\e]"));
+        assert!(ps1.contains(r"event=B;caps=osc133,osc7,catalog,line-clear\a\e]"));
         assert!(ps1.contains(r"133;B\a\]"));
         assert!(!ps1.contains(r"133;B\e\\"));
+        assert!(BASH_INTEGRATION.contains(r#""\e[99;78~": kill-whole-line"#));
+        assert!(ZSH_INTEGRATION.contains("__nexus_clear_native_line"));
+        assert!(ZSH_INTEGRATION.contains("$'\\e[99;78~'"));
+        assert!(ZSH_INTEGRATION.contains("event=B;caps=osc133,osc7,catalog,line-clear"));
     }
 }

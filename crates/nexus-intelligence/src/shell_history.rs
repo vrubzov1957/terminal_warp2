@@ -1,7 +1,10 @@
 use flume::{Receiver, Sender};
+use nexus_domain::likely_concatenated_history_commands;
 use std::{
     collections::HashSet,
     env, fs,
+    io::Write,
+    ops::Range,
     path::{Path, PathBuf},
     thread,
 };
@@ -60,6 +63,15 @@ pub struct ShellHistoryResult {
     pub truncated: bool,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ShellHistoryRepairReport {
+    pub scanned_files: usize,
+    pub scanned_entries: usize,
+    pub changed_files: usize,
+    pub removed_entries: usize,
+    pub skipped_files: usize,
+}
+
 #[derive(Debug, Error)]
 pub enum ShellHistoryError {
     #[error("shell history worker is unavailable")]
@@ -74,9 +86,14 @@ pub struct ShellHistoryService {
 }
 
 #[derive(Debug)]
-struct ShellHistoryJob {
-    request: ShellHistoryRequest,
-    result: Sender<Result<ShellHistoryResult, ShellHistoryError>>,
+enum ShellHistoryJob {
+    Search {
+        request: ShellHistoryRequest,
+        result: Sender<Result<ShellHistoryResult, ShellHistoryError>>,
+    },
+    RepairLikelyConcatenated {
+        result: Sender<Result<ShellHistoryRepairReport, ShellHistoryError>>,
+    },
 }
 
 impl ShellHistoryService {
@@ -95,7 +112,24 @@ impl ShellHistoryService {
     ) -> Result<Receiver<Result<ShellHistoryResult, ShellHistoryError>>, ShellHistoryError> {
         let (result, receiver) = flume::bounded(1);
         self.sender
-            .try_send(ShellHistoryJob { request, result })
+            .try_send(ShellHistoryJob::Search { request, result })
+            .map_err(|error| match error {
+                flume::TrySendError::Full(_) => ShellHistoryError::Busy,
+                flume::TrySendError::Disconnected(_) => ShellHistoryError::Unavailable,
+            })?;
+        Ok(receiver)
+    }
+
+    /// Repair local bash/zsh history files using the same conservative concatenation
+    /// detector as the Nexus database. Symlinks, oversized files and files that change
+    /// during analysis are skipped rather than rewritten unsafely.
+    pub fn repair_likely_concatenated(
+        &self,
+    ) -> Result<Receiver<Result<ShellHistoryRepairReport, ShellHistoryError>>, ShellHistoryError>
+    {
+        let (result, receiver) = flume::bounded(1);
+        self.sender
+            .try_send(ShellHistoryJob::RepairLikelyConcatenated { result })
             .map_err(|error| match error {
                 flume::TrySendError::Full(_) => ShellHistoryError::Busy,
                 flume::TrySendError::Disconnected(_) => ShellHistoryError::Unavailable,
@@ -112,8 +146,14 @@ impl Default for ShellHistoryService {
 
 fn worker_loop(receiver: &Receiver<ShellHistoryJob>) {
     while let Ok(job) = receiver.recv() {
-        let result = search_files(&job.request);
-        let _ = job.result.send(Ok(result));
+        match job {
+            ShellHistoryJob::Search { request, result } => {
+                let _ = result.send(Ok(search_files(&request)));
+            }
+            ShellHistoryJob::RepairLikelyConcatenated { result } => {
+                let _ = result.send(Ok(repair_likely_concatenated_files()));
+            }
+        }
     }
 }
 
@@ -166,6 +206,237 @@ fn search_files(request: &ShellHistoryRequest) -> ShellHistoryResult {
         entries,
         truncated,
     }
+}
+
+fn repair_likely_concatenated_files() -> ShellHistoryRepairReport {
+    let mut report = ShellHistoryRepairReport::default();
+    for (source, path) in candidate_files() {
+        let Ok(link_metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if link_metadata.file_type().is_symlink() || !link_metadata.is_file() {
+            report.skipped_files = report.skipped_files.saturating_add(1);
+            continue;
+        }
+        if link_metadata.len() > MAX_HISTORY_FILE_BYTES {
+            report.skipped_files = report.skipped_files.saturating_add(1);
+            continue;
+        }
+        let Ok(contents) = fs::read(&path) else {
+            report.skipped_files = report.skipped_files.saturating_add(1);
+            continue;
+        };
+        report.scanned_files = report.scanned_files.saturating_add(1);
+        let entries = parse_shell_history_bytes(source, &path, &contents);
+        report.scanned_entries = report.scanned_entries.saturating_add(entries.len());
+        let suspicious = likely_concatenated_history_commands(
+            entries.iter().map(|entry| entry.command.as_str()),
+        );
+        if suspicious.is_empty() {
+            continue;
+        }
+        let ranges = suspicious_record_ranges(source, &contents, &entries, &suspicious);
+        if ranges.is_empty() {
+            continue;
+        }
+        let cleaned = remove_byte_ranges(&contents, ranges);
+        let removed = entries
+            .iter()
+            .filter(|entry| suspicious.contains(entry.command.trim()))
+            .count();
+        match replace_history_file_if_unchanged(&path, &link_metadata, &contents, &cleaned) {
+            Ok(true) => {
+                report.changed_files = report.changed_files.saturating_add(1);
+                report.removed_entries = report.removed_entries.saturating_add(removed);
+            }
+            Ok(false) => {
+                report.skipped_files = report.skipped_files.saturating_add(1);
+                tracing::warn!(path = %path.display(), "shell history changed during repair; skipped rewrite");
+            }
+            Err(error) => {
+                report.skipped_files = report.skipped_files.saturating_add(1);
+                tracing::warn!(path = %path.display(), %error, "shell history repair rewrite failed");
+            }
+        }
+    }
+    report
+}
+
+fn suspicious_record_ranges(
+    source: ShellHistorySource,
+    contents: &[u8],
+    entries: &[ShellHistoryEntry],
+    suspicious: &std::collections::BTreeSet<String>,
+) -> Vec<Range<usize>> {
+    let lines = physical_line_ranges(contents);
+    let mut ranges = Vec::new();
+    for entry in entries {
+        if !suspicious.contains(entry.command.trim()) || entry.line_number == 0 {
+            continue;
+        }
+        let mut start_line = entry.line_number - 1;
+        let mut end_line = start_line;
+        match source {
+            ShellHistorySource::Bash => {
+                if start_line > 0 {
+                    let previous = trim_line_ending(&contents[lines[start_line - 1].clone()]);
+                    if let Some(timestamp) = previous.strip_prefix(b"#")
+                        && timestamp.iter().all(u8::is_ascii_digit)
+                    {
+                        start_line -= 1;
+                    }
+                }
+            }
+            ShellHistorySource::Zsh => {
+                while end_line + 1 < lines.len()
+                    && zsh_physical_line_continues(&contents[lines[end_line].clone()])
+                {
+                    end_line += 1;
+                }
+            }
+        }
+        let Some(start) = lines.get(start_line).map(|range| range.start) else {
+            continue;
+        };
+        let Some(end) = lines.get(end_line).map(|range| range.end) else {
+            continue;
+        };
+        ranges.push(start..end);
+    }
+    merge_ranges(ranges)
+}
+
+fn physical_line_ranges(contents: &[u8]) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    for (index, byte) in contents.iter().enumerate() {
+        if *byte == b'\n' {
+            ranges.push(start..index + 1);
+            start = index + 1;
+        }
+    }
+    if start < contents.len() {
+        ranges.push(start..contents.len());
+    }
+    ranges
+}
+
+fn trim_line_ending(mut line: &[u8]) -> &[u8] {
+    if let Some(value) = line.strip_suffix(b"\n") {
+        line = value;
+    }
+    line.strip_suffix(b"\r").unwrap_or(line)
+}
+
+fn zsh_physical_line_continues(raw: &[u8]) -> bool {
+    let raw = trim_line_ending(raw);
+    let Some(decoded) = unmetafy_zsh(raw) else {
+        return false;
+    };
+    let Ok(decoded) = std::str::from_utf8(&decoded) else {
+        return false;
+    };
+    decoded.ends_with('\\') && !decoded.ends_with("\\\\")
+}
+
+fn merge_ranges(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    ranges.sort_by_key(|range| range.start);
+    let mut merged: Vec<Range<usize>> = Vec::new();
+    for range in ranges {
+        if let Some(last) = merged.last_mut()
+            && range.start <= last.end
+        {
+            last.end = last.end.max(range.end);
+        } else {
+            merged.push(range);
+        }
+    }
+    merged
+}
+
+fn remove_byte_ranges(contents: &[u8], ranges: Vec<Range<usize>>) -> Vec<u8> {
+    let removed = ranges
+        .iter()
+        .map(|range| range.end.saturating_sub(range.start))
+        .sum::<usize>();
+    let mut cleaned = Vec::with_capacity(contents.len().saturating_sub(removed));
+    let mut cursor = 0usize;
+    for range in ranges {
+        if range.start > cursor {
+            cleaned.extend_from_slice(&contents[cursor..range.start]);
+        }
+        cursor = cursor.max(range.end);
+    }
+    cleaned.extend_from_slice(&contents[cursor..]);
+    cleaned
+}
+
+fn replace_history_file_if_unchanged(
+    path: &Path,
+    original: &fs::Metadata,
+    original_contents: &[u8],
+    replacement: &[u8],
+) -> std::io::Result<bool> {
+    let current = fs::symlink_metadata(path)?;
+    if current.file_type().is_symlink()
+        || current.len() != original.len()
+        || current.modified().ok() != original.modified().ok()
+    {
+        return Ok(false);
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("history");
+    let mut counter = 0u32;
+    let (temporary_path, mut temporary) = loop {
+        let candidate = parent.join(format!(
+            ".{file_name}.nexus-repair-{}-{counter}",
+            std::process::id()
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                counter = counter.saturating_add(1);
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    let result = (|| {
+        temporary.set_permissions(original.permissions())?;
+        temporary.write_all(replacement)?;
+        temporary.sync_all()?;
+        drop(temporary);
+        let current = fs::symlink_metadata(path)?;
+        if current.file_type().is_symlink()
+            || current.len() != original.len()
+            || current.modified().ok() != original.modified().ok()
+        {
+            return Ok(false);
+        }
+        // Metadata granularity can be coarse enough for a shell to append and restore the
+        // same length/mtime while the scan is running. Compare bytes immediately before the
+        // rename so changes already visible at replacement time cause a safe skip.
+        if fs::read(path)? != original_contents {
+            return Ok(false);
+        }
+        fs::rename(&temporary_path, path)?;
+        // Best-effort directory sync makes the atomic replacement durable across a crash on
+        // filesystems that require the containing directory entry to be flushed separately.
+        if let Ok(directory) = fs::File::open(parent) {
+            let _ = directory.sync_all();
+        }
+        Ok(true)
+    })();
+    if temporary_path.exists() {
+        let _ = fs::remove_file(&temporary_path);
+    }
+    result
 }
 
 fn candidate_files() -> Vec<(ShellHistorySource, PathBuf)> {
@@ -468,6 +739,37 @@ mod tests {
         assert_eq!(
             history_source_for_histfile(path, Some(std::ffi::OsStr::new("/bin/bash"))),
             ShellHistorySource::Bash
+        );
+    }
+
+    #[test]
+    fn repair_ranges_remove_glued_bash_command_and_its_timestamp_only() {
+        let path = Path::new(".bash_history");
+        let bytes = b"#1720000000\njust dev\n#1720000001\njust devjust dev\n#1720000002\necho ok\n";
+        let entries = parse_shell_history_bytes(ShellHistorySource::Bash, path, bytes);
+        let suspicious = likely_concatenated_history_commands(
+            entries.iter().map(|entry| entry.command.as_str()),
+        );
+        let ranges =
+            suspicious_record_ranges(ShellHistorySource::Bash, bytes, &entries, &suspicious);
+        let cleaned = remove_byte_ranges(bytes, ranges);
+        assert_eq!(cleaned, b"#1720000000\njust dev\n#1720000002\necho ok\n");
+    }
+
+    #[test]
+    fn repair_ranges_preserve_neighboring_multiline_zsh_records() {
+        let path = Path::new(".zsh_history");
+        let bytes = b": 1720000000:0;just dev\n: 1720000001:0;just devjust dev\n: 1720000002:0;printf one \\\ncontinued\n";
+        let entries = parse_shell_history_bytes(ShellHistorySource::Zsh, path, bytes);
+        let suspicious = likely_concatenated_history_commands(
+            entries.iter().map(|entry| entry.command.as_str()),
+        );
+        let ranges =
+            suspicious_record_ranges(ShellHistorySource::Zsh, bytes, &entries, &suspicious);
+        let cleaned = remove_byte_ranges(bytes, ranges);
+        assert_eq!(
+            cleaned,
+            b": 1720000000:0;just dev\n: 1720000002:0;printf one \\\ncontinued\n"
         );
     }
 

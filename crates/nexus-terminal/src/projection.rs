@@ -327,9 +327,9 @@ impl ProjectionEngine {
         self.performer.snapshot.active_block
     }
 
-    /// Lifecycle status for the active semantic block. The session uses this only to move the
-    /// terminal start anchor from the pre-submit cursor to the trusted OSC 133;C boundary; live
-    /// terminal cells themselves never come from this semantic model.
+    /// Lifecycle status for the active semantic block. This is metadata only: terminal-cell
+    /// coordinate boundaries are owned by the terminal-model worker and applied in PTY byte
+    /// order, never inferred from this delayed semantic snapshot.
     #[must_use]
     pub fn active_block_status(&self) -> Option<BlockStatus> {
         let active = self.performer.snapshot.active_block?;
@@ -396,6 +396,30 @@ impl ProjectionEngine {
             self.performer.bump_generation(true);
         }
         changed
+    }
+
+    /// Whether the verified shell integration advertises the private line-editor
+    /// reset binding used before native-composer submissions. Classic/third-party
+    /// shells must never receive that private key sequence.
+    #[must_use]
+    pub fn native_line_clear_supported(&self) -> bool {
+        matches!(
+            self.performer.snapshot.shell_integration.trust,
+            IntegrationTrust::NexusVerified
+        ) && self.performer.snapshot.shell_integration.session_matches
+            && self
+                .performer
+                .snapshot
+                .shell_integration
+                .capabilities
+                .contains("line-clear")
+            && self
+                .performer
+                .snapshot
+                .shell_integration
+                .shell
+                .as_deref()
+                .is_some_and(|shell| matches!(shell, "zsh" | "bash"))
     }
 
     #[must_use]
@@ -1465,6 +1489,31 @@ mod tests {
             .expect("private block");
         assert!(block.flags.private_submission);
         assert_eq!(block.command, "echo secret");
+    }
+
+    #[test]
+    fn native_line_clear_requires_verified_matching_shell_capability() {
+        let mut verified = engine();
+        assert!(!verified.native_line_clear_supported());
+
+        let marker = osc(&format!(
+            "633;Nexus;session={};version=2;shell=zsh;event=A;caps=osc133,osc7,line-clear",
+            verified.performer.session_id
+        ));
+        verified.advance(&marker);
+        assert!(verified.native_line_clear_supported());
+
+        let mut third_party = engine();
+        third_party.advance(&osc("133;A"));
+        assert!(!third_party.native_line_clear_supported());
+
+        let mut old_integration = engine();
+        let marker = osc(&format!(
+            "633;Nexus;session={};version=2;shell=bash;event=A;caps=osc133,osc7",
+            old_integration.performer.session_id
+        ));
+        old_integration.advance(&marker);
+        assert!(!old_integration.native_line_clear_supported());
     }
 
     #[test]
