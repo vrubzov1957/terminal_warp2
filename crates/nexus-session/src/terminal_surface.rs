@@ -134,6 +134,13 @@ struct BlockAnchor {
     /// the cursor (carriage-return progress bars are the common case), so the active
     /// extent grows upward from damage exactly like it grows downward.
     min_absolute_line: i64,
+    /// Whether a trusted OSC 133;C boundary (or an explicit reanchor, resize or submit
+    /// watchdog correction) has confirmed where the command output really starts.
+    /// Between native submit and that first confirmation the PTY echoes the submitted
+    /// command on the prompt row directly above the conservative anchor; folding that
+    /// echo damage into `min_absolute_line` would leak the prompt row into the block's
+    /// frozen extent. While unconfirmed, the extent must never grow above the anchor.
+    output_boundary_confirmed: bool,
     /// First primary-grid row the alternate screen covered while this block ran a TUI.
     /// Damage observed while the alt buffer is active is expressed in alt coordinates
     /// (its history size is zero), so folding it into `min/max_absolute_line` corrupts
@@ -301,6 +308,7 @@ fn anchor_block_at_cursor_locked(state: &mut TerminalSurfaceState, block_id: Blo
             absolute_line: history.saturating_add(cursor_line),
             max_absolute_line: history.saturating_add(cursor_line),
             min_absolute_line: history.saturating_add(cursor_line),
+            output_boundary_confirmed: true,
             alt_entry_absolute: None,
             geometry_epoch,
         },
@@ -444,7 +452,16 @@ impl TerminalSurfaceHandle {
                 // blocks into "N older lines dropped" with nothing materialized.
                 if !alt_screen_after {
                     anchor.max_absolute_line = anchor.max_absolute_line.max(reached_absolute);
-                    anchor.min_absolute_line = anchor.min_absolute_line.min(reached_min_absolute);
+                    // Before the first trusted OSC 133;C boundary the only rows above the
+                    // conservative anchor are the prompt and the PTY's echo of the submitted
+                    // command; they never belong to the block's output. Keep the extent from
+                    // growing upward past the anchor until the boundary confirms real output.
+                    let reached_min_output = if anchor.output_boundary_confirmed {
+                        reached_min_absolute
+                    } else {
+                        anchor.absolute_line
+                    };
+                    anchor.min_absolute_line = anchor.min_absolute_line.min(reached_min_output);
                 }
             }
             state.revision = state.revision.wrapping_add(1).max(1);
@@ -477,6 +494,7 @@ impl TerminalSurfaceHandle {
             absolute_line: history.saturating_add(cursor_line).saturating_add(1),
             max_absolute_line: history.saturating_add(cursor_line).saturating_add(1),
             min_absolute_line: history.saturating_add(cursor_line).saturating_add(1),
+            output_boundary_confirmed: false,
             alt_entry_absolute: None,
             geometry_epoch: state.geometry_epoch,
         };
@@ -599,7 +617,11 @@ impl TerminalSurfaceHandle {
     /// what the reflow carry-over preserved from its primary phase and reports the rest as
     /// bounded rather than inventing ownership of alt-screen pixels.
     #[must_use]
-    pub fn frame_for_completed_block(&self, max_live_lines: usize) -> TerminalSurfaceFrame {
+    pub fn frame_for_completed_block(
+        &self,
+        max_live_lines: usize,
+        prompt_cells: Option<usize>,
+    ) -> TerminalSurfaceFrame {
         let mut state = self.inner.lock();
         let alt_screen_active = state.term.mode().contains(TermMode::ALT_SCREEN);
         let anchor = state
@@ -607,7 +629,7 @@ impl TerminalSurfaceHandle {
             .and_then(|block_id| state.anchors.get(&block_id).copied());
         let ran_tui = anchor.is_some_and(|anchor| anchor.alt_entry_absolute.is_some());
         if !alt_screen_active && !ran_tui {
-            return frame_for_block_locked(&mut state, max_live_lines, true);
+            return frame_for_block_locked(&mut state, max_live_lines, true, prompt_cells);
         }
 
         let (mut lines, mut truncated_before) = match state.reflow_carryover.take() {
@@ -688,7 +710,7 @@ impl TerminalSurfaceHandle {
         trim_trailing_blank_rows: bool,
     ) -> TerminalSurfaceFrame {
         let mut state = self.inner.lock();
-        frame_for_block_locked(&mut state, max_live_lines, trim_trailing_blank_rows)
+        frame_for_block_locked(&mut state, max_live_lines, trim_trailing_blank_rows, None)
     }
 
     #[must_use]
@@ -721,6 +743,7 @@ fn frame_for_block_locked(
     state: &mut TerminalSurfaceState,
     max_live_lines: usize,
     trim_trailing_blank_rows: bool,
+    prompt_cells: Option<usize>,
 ) -> TerminalSurfaceFrame {
     let active_block = state.active_block;
     // Peek, don't consume: live rendering rebuilds this frame many times per second, so the
@@ -738,6 +761,28 @@ fn frame_for_block_locked(
     let (start_line, anchor_truncated) =
         anchor.map_or((0, false), |anchor| resolve_anchor_line(state, anchor));
     let history = i64::try_from(state.term.grid().history_size()).unwrap_or(i64::MAX);
+    // Freeze-time tail guard: when the completing batch carried a fresh trusted
+    // OSC 133;A, the projection counted every printable cell since that marker.
+    // If the live cursor column equals that count, the row under the cursor holds
+    // nothing but text emitted after the prompt start (typically the next
+    // prompt's PS1 in a coalesced D+A+PS1 chunk), so the frozen extent must stop
+    // one row above the cursor. Only this frame's anchor copy is clamped — the
+    // persistent extent keeps its conservative maximum — and only when the clamp
+    // target stays at or above the extent floor, so renderers that park the
+    // cursor mid-output and completions without a fresh A stay unaffected.
+    let anchor = match (anchor, prompt_cells) {
+        (Some(anchor), Some(cells)) if state.term.grid().cursor.point.column.0 == cells => {
+            let cursor_absolute =
+                history.saturating_add(i64::from(state.term.grid().cursor.point.line.0));
+            let clamped_max = cursor_absolute.saturating_sub(1);
+            let mut anchor = anchor;
+            if clamped_max >= anchor.min_absolute_line {
+                anchor.max_absolute_line = anchor.max_absolute_line.min(clamped_max);
+            }
+            Some(anchor)
+        }
+        (anchor, _) => anchor,
+    };
     let start_line = match anchor {
         Some(anchor) if anchor.geometry_epoch == state.geometry_epoch => {
             let relative_min = anchor.min_absolute_line.saturating_sub(history);
@@ -1360,6 +1405,175 @@ fn take_damage(term: &mut Term<SurfaceEvents>) -> TerminalDamageSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nexus_domain::{CommandSource, PaneId, PreparedCommand, SessionId};
+    use nexus_terminal::ProjectionEngine;
+
+    fn osc(value: &str) -> Vec<u8> {
+        format!("\x1b]{value}\x1b\\").into_bytes()
+    }
+
+    /// Trusted 633/133 pair built from the PUBLIC session id getter, mirroring the
+    /// same-crate helper in nexus-terminal's projection tests. Nexus-session cannot
+    /// reach the private performer field, so the marker is reconstructed here.
+    fn trusted_marker(engine: &ProjectionEngine, marker: &str) -> Vec<u8> {
+        osc(&format!(
+            "633;Nexus;session={};version=2;shell=zsh;event={marker};caps=osc133,osc7,catalog",
+            engine.session_id()
+        ))
+    }
+
+    fn advance_trusted_marker(engine: &mut ProjectionEngine, marker: &str) {
+        let bytes = trusted_marker(engine, marker);
+        engine.advance(&bytes);
+        engine.advance(&osc(&format!("133;{marker}")));
+    }
+
+    #[test]
+    fn coalesced_completion_chunk_does_not_freeze_prompt_rows_into_block() {
+        // Reproduces the intermittent SSH block contamination: the PTY reader thread
+        // advances the authoritative surface per frame while the projection worker
+        // sees the same bytes coalesced into one chunk. When the echo of the
+        // submitted command, the trusted C/D/A markers and the NEXT prompt's PS1
+        // arrive inside a single chunk, no isolated trusted-C transition exists for
+        // the reanchor gate, and the unguarded anchor extent absorbs both the
+        // echoed-command row (head leak) and the next prompt row (tail leak).
+        let surface = TerminalSurfaceHandle::new(
+            TerminalDimensions {
+                cols: 40,
+                rows: 8,
+                ..TerminalDimensions::default()
+            },
+            1_000,
+        );
+        let mut engine = ProjectionEngine::with_defaults(SessionId::new(), PaneId::new(), 100);
+        let ps1 = "root@usknz-4-min:~# ";
+
+        // Startup: paint the prompt row on the surface and reach Prompt in the engine.
+        let mut startup = Vec::new();
+        startup.extend(trusted_marker(&engine, "A"));
+        startup.extend(osc("133;A"));
+        startup.extend_from_slice(ps1.as_bytes());
+        startup.extend(trusted_marker(&engine, "B"));
+        startup.extend(osc("133;B"));
+        surface.advance(&startup);
+        advance_trusted_marker(&mut engine, "A");
+        engine.advance(ps1.as_bytes());
+        advance_trusted_marker(&mut engine, "B");
+
+        // Native submit: the surface anchors the next row BEFORE the PTY echoes the
+        // command text. Existing tests pair begin_block with reanchor; omitting the
+        // reanchor is what makes the head leak reachable here, as it is in production.
+        let command = PreparedCommand::prepare("pwd", CommandSource::Typed).expect("valid command");
+        let block = engine.submit_command_with_history_policy(&command, false);
+        surface.begin_block(block);
+
+        // ONE coalesced chunk: echo + trusted C + output + trusted D + trusted A +
+        // next PS1. TCP coalescing on a real SSH session produces exactly this shape.
+        let mut chunk = Vec::new();
+        chunk.extend_from_slice(b"pwd\r\n");
+        chunk.extend(trusted_marker(&engine, "C"));
+        chunk.extend(osc("133;C"));
+        chunk.extend_from_slice(b"/root\r\n");
+        chunk.extend(trusted_marker(&engine, "D"));
+        chunk.extend(osc("133;D"));
+        chunk.extend(trusted_marker(&engine, "A"));
+        chunk.extend(osc("133;A"));
+        chunk.extend_from_slice(ps1.as_bytes());
+
+        // Reader-thread order: the surface consumes the chunk first, so its anchor
+        // folds the echo and prompt damage before the worker can freeze the block.
+        surface.advance(&chunk);
+        engine.advance(&chunk);
+
+        // D+A completed the block in the engine while the surface still names it as
+        // active: this is the freeze the worker performs on the coalesced batch.
+        // The cell hint mirrors what the worker captures from the engine right
+        // after advancing: the PS1's printable cell count.
+        let frame = surface.frame_for_completed_block(100, Some(ps1.chars().count()));
+        assert_eq!(frame.block_id, Some(block));
+        let plain = frame
+            .lines
+            .iter()
+            .map(|line| line.plain_text().trim_end().to_owned())
+            .collect::<Vec<_>>();
+        for line in &plain {
+            assert!(
+                !line.contains("root@"),
+                "completed block leaked a prompt row: {plain:?}"
+            );
+        }
+        assert_eq!(
+            plain,
+            vec!["/root".to_owned()],
+            "the frozen block must contain only the command output"
+        );
+    }
+
+    #[test]
+    fn completion_without_fresh_prompt_marker_keeps_unterminated_output_row() {
+        // A command whose output lacks a trailing newline freezes while the cursor
+        // still sits ON the output row. The worker still passes the engine's cell
+        // count, but without a fresh trusted A in the completing batch that count
+        // is stale (startup PS1 + echo + output cells) and cannot equal the live
+        // cursor column, so the freeze-time clamp must stay inert and the whole
+        // unterminated output row must survive.
+        let surface = TerminalSurfaceHandle::new(
+            TerminalDimensions {
+                cols: 40,
+                rows: 8,
+                ..TerminalDimensions::default()
+            },
+            1_000,
+        );
+        let mut engine = ProjectionEngine::with_defaults(SessionId::new(), PaneId::new(), 100);
+        let ps1 = "root@usknz-4-min:~# ";
+
+        let mut startup = Vec::new();
+        startup.extend(trusted_marker(&engine, "A"));
+        startup.extend(osc("133;A"));
+        startup.extend_from_slice(ps1.as_bytes());
+        startup.extend(trusted_marker(&engine, "B"));
+        startup.extend(osc("133;B"));
+        surface.advance(&startup);
+        advance_trusted_marker(&mut engine, "A");
+        engine.advance(ps1.as_bytes());
+        advance_trusted_marker(&mut engine, "B");
+
+        let command = PreparedCommand::prepare("pwd", CommandSource::Typed).expect("valid command");
+        let block = engine.submit_command_with_history_policy(&command, false);
+        surface.begin_block(block);
+
+        // Completion chunk with NO fresh A: echo + trusted C + unterminated output +
+        // trusted D. The next prompt is painted by a later batch.
+        let mut chunk = Vec::new();
+        chunk.extend_from_slice(b"pwd\r\n");
+        chunk.extend(trusted_marker(&engine, "C"));
+        chunk.extend(osc("133;C"));
+        chunk.extend_from_slice(b"no-newline-output");
+        chunk.extend(trusted_marker(&engine, "D"));
+        chunk.extend(osc("133;D"));
+
+        surface.advance(&chunk);
+        engine.advance(&chunk);
+
+        // Mirror the worker: capture the cell hint after the batch and freeze with
+        // it. The hint is stale here (PS1 20 + echo 3 + output 17 = 40 cells) while
+        // the live cursor column is 17, so the clamp guard fails and the row under
+        // the cursor is kept as real output.
+        let prompt_cells = engine.prompt_cells_since_marker();
+        let frame = surface.frame_for_completed_block(100, Some(prompt_cells));
+        assert_eq!(frame.block_id, Some(block));
+        let plain = frame
+            .lines
+            .iter()
+            .map(|line| line.plain_text().trim_end().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            plain,
+            vec!["no-newline-output".to_owned()],
+            "unterminated output must not be cut by the freeze-time clamp: {plain:?}"
+        );
+    }
 
     #[test]
     fn sgr_text_attributes_do_not_cross_contaminate_composite_bitflags() {
@@ -1522,6 +1736,10 @@ mod tests {
         );
         let block = BlockId::new();
         surface.begin_block(block);
+        // The submitted command's echo lands on the prompt row; the trusted C
+        // marker then re-anchors the extent onto the first real output row.
+        surface.advance(b"$ cmd\r\n");
+        surface.reanchor_block_at_cursor(block);
         surface.advance(b"primary output");
         let primary_frame = surface.frame_for_active_block(100);
 
@@ -1573,6 +1791,10 @@ mod tests {
         );
         let block = BlockId::new();
         surface.begin_block(block);
+        // The echoed command ends with CR/LF before output starts, and the trusted
+        // C marker re-anchors the extent onto the first real output row.
+        surface.advance(b"$ cmd\r\n");
+        surface.reanchor_block_at_cursor(block);
         surface.advance(b"one\r\n");
         let _ = surface.frame_for_active_block(100);
         surface.advance(b"two\r\n");
@@ -1631,7 +1853,7 @@ mod tests {
         // Warp never copies the alternate-screen buffer into the finished block: quitting a
         // TUI leaves only what the command printed on the primary screen before taking over
         // the display. The frozen program interface must not survive into the transcript.
-        let frame = surface.frame_for_completed_block(100);
+        let frame = surface.frame_for_completed_block(100, None);
         assert_eq!(frame.block_id, Some(block));
         let plain = frame
             .lines
@@ -1666,7 +1888,7 @@ mod tests {
         // the freeze reports bounded output instead of presenting the dead interface.
         surface.advance(b"\x1b[?1049h\x1b[2J\x1b[HCRASHED TUI");
 
-        let frame = surface.frame_for_completed_block(100);
+        let frame = surface.frame_for_completed_block(100, None);
         assert_eq!(frame.block_id, Some(block));
         assert!(frame.lines.is_empty());
         assert!(frame.truncated_before);
@@ -1693,7 +1915,7 @@ mod tests {
             100,
         );
         carried_surface.advance(b"\x1b[?1049h\x1b[2J\x1b[HSTUCK SCREEN");
-        let frame = carried_surface.frame_for_completed_block(100);
+        let frame = carried_surface.frame_for_completed_block(100, None);
         let plain = frame
             .lines
             .iter()
@@ -1767,7 +1989,7 @@ mod tests {
         let _ = surface.frame_for_viewport();
         surface.advance(b"\x1b[?1049l");
 
-        let frame = surface.frame_for_completed_block(100);
+        let frame = surface.frame_for_completed_block(100, None);
         let plain = frame
             .lines
             .iter()
@@ -1854,7 +2076,7 @@ mod tests {
         surface.reanchor_block_at_cursor(block);
         surface.advance("A⚡B\r\n".as_bytes());
 
-        let widths = surface.frame_for_completed_block(100).lines[0]
+        let widths = surface.frame_for_completed_block(100, None).lines[0]
             .runs
             .iter()
             .flat_map(|run| run.cell_widths.iter().copied())
@@ -1942,6 +2164,10 @@ mod tests {
         );
         let block = BlockId::new();
         surface.begin_block(block);
+        // The echoed command ends with CR/LF before output starts, and the trusted
+        // C marker re-anchors the extent onto the first real output row.
+        surface.advance(b"$ cmd\r\n");
+        surface.reanchor_block_at_cursor(block);
         surface.advance(b"progress 10%\rprogress 90%");
         let frame = surface.frame_for_active_block(100);
         assert_eq!(frame.block_id, Some(block));
@@ -1984,7 +2210,7 @@ mod tests {
         assert_eq!(active.lines[0].plain_text(), "one");
 
         // The immutable boundary is allowed to discard those now-unused blank tail rows.
-        let completed = surface.frame_for_completed_block(100);
+        let completed = surface.frame_for_completed_block(100, None);
         assert_eq!(completed.lines.len(), 1);
         assert_eq!(completed.lines[0].plain_text(), "one");
     }

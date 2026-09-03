@@ -268,6 +268,7 @@ esac
 export HISTCONTROL
 __NEXUS_COMMAND_ACTIVE=0
 __NEXUS_IN_PROMPT=0
+__NEXUS_CHAINED_DEBUG_TRAP=""
 
 __nexus_osc() {
     printf '\033]%s\033\\' "$1"
@@ -316,6 +317,11 @@ __nexus_preexec() {
     [[ "$BASH_COMMAND" == __nexus_* ]] && return
     if [[ "$__NEXUS_COMMAND_ACTIVE" != "1" ]]; then
         __NEXUS_COMMAND_ACTIVE=1
+        # Chain a pre-existing DEBUG trap action (bash-preexec style) so a
+        # foreign framework keeps working instead of silently losing its hook.
+        if [[ -n "$__NEXUS_CHAINED_DEBUG_TRAP" ]]; then
+            eval "$__NEXUS_CHAINED_DEBUG_TRAP"
+        fi
         __nexus_emit_marker C
     fi
 }
@@ -329,23 +335,43 @@ __nexus_prompt_command() {
     fi
     __nexus_emit_cwd
     __nexus_emit_marker A
-    __NEXUS_IN_PROMPT=0
     return "$status"
 }
 
+# Keep __NEXUS_IN_PROMPT set while the user's own PROMPT_COMMAND hooks run:
+# the DEBUG trap fires for each hook command, and resetting the flag inside
+# __nexus_prompt_command (before those hooks run) would let the trap emit a
+# phantom 133;C with no command submitted, desynchronizing block tracking.
+# The trailing reset runs after the last hook; the trap still sees the flag
+# set when it fires for that assignment, so it stays suppressed.
 if declare -p PROMPT_COMMAND 2>/dev/null | grep -q '^declare -a '; then
-    PROMPT_COMMAND=(__nexus_prompt_command "${PROMPT_COMMAND[@]}")
+    PROMPT_COMMAND=(__nexus_prompt_command "${PROMPT_COMMAND[@]}" '__NEXUS_IN_PROMPT=0')
 elif [[ -n "${PROMPT_COMMAND:-}" ]]; then
-    PROMPT_COMMAND="__nexus_prompt_command;${PROMPT_COMMAND}"
+    PROMPT_COMMAND="__nexus_prompt_command;${PROMPT_COMMAND};__NEXUS_IN_PROMPT=0"
 else
-    PROMPT_COMMAND="__nexus_prompt_command"
+    PROMPT_COMMAND="__nexus_prompt_command;__NEXUS_IN_PROMPT=0"
 fi
 
+# OSC sequences inside PS1 must end with BEL: an ST terminator's trailing
+# backslash pairs with the readline `\]` close token and leaks a visible
+# `]` into the rendered prompt, corrupting its width calculation.
+PS1="${PS1:-}"$'\[\033]633;Nexus;session='"${NEXUS_SESSION_ID}"$';version=2;shell=bash;event=bootstrap-prompt-ready;caps=bootstrap\a\033]633;Nexus;session='"${NEXUS_SESSION_ID}"$';version=2;shell=bash;event=B;caps=osc133,osc7\a\033]133;B\a\]'
+
+# Bash offers no fully composable DEBUG trap API. Chain instead of drop: save
+# a pre-existing DEBUG trap action, install ours, and re-eval the saved action
+# from __nexus_preexec at real command start. Installed after the PS1
+# assignment so the trap cannot fire a phantom 133;C for that statement.
 if [[ -z "$(trap -p DEBUG)" ]]; then
     trap '__nexus_preexec' DEBUG
+else
+    __NEXUS_CHAINED_DEBUG_TRAP="$(trap -p DEBUG)"
+    __NEXUS_CHAINED_DEBUG_TRAP="${__NEXUS_CHAINED_DEBUG_TRAP#trap -- }"
+    __NEXUS_CHAINED_DEBUG_TRAP="${__NEXUS_CHAINED_DEBUG_TRAP#trap }"
+    __NEXUS_CHAINED_DEBUG_TRAP="${__NEXUS_CHAINED_DEBUG_TRAP% DEBUG}"
+    __NEXUS_CHAINED_DEBUG_TRAP="${__NEXUS_CHAINED_DEBUG_TRAP#\'}"
+    __NEXUS_CHAINED_DEBUG_TRAP="${__NEXUS_CHAINED_DEBUG_TRAP%\'}"
+    trap '__nexus_preexec' DEBUG
 fi
-
-PS1="${PS1:-}"$'\[\033]633;Nexus;session='"${NEXUS_SESSION_ID}"$';version=2;shell=bash;event=bootstrap-prompt-ready;caps=bootstrap\033\\\033]633;Nexus;session='"${NEXUS_SESSION_ID}"$';version=2;shell=bash;event=B;caps=osc133,osc7\033\\\033]133;B\033\\\]'
 "#;
 
 fn ephemeral_bash_launcher(session_placeholder: &str) -> String {
@@ -1115,8 +1141,34 @@ mod tests {
         assert!(launcher.contains("event=bootstrap-prompt-ready"));
         assert!(launcher.contains("event=B"));
         assert!(launcher.contains("133;B"));
+        // PS1 OSC sequences must end with BEL, not ST: an ST terminator's
+        // trailing backslash pairs with the readline `\]` close token and
+        // leaks a visible `]` into the rendered prompt.
+        assert!(launcher.contains(r"caps=bootstrap\a\033]"));
+        assert!(launcher.contains(r"event=B;caps=osc133,osc7\a\033]"));
+        assert!(launcher.contains(r"133;B\a\]"));
+        assert!(!launcher.contains(r"133;B\033\\"));
         assert!(!launcher.contains("633;NEXUS_REMOTE;1"));
         assert!(!launcher.contains("$SHELL -l"));
+        // A pre-existing DEBUG trap must be chained, not dropped: the action
+        // is saved to __NEXUS_CHAINED_DEBUG_TRAP and re-eval'd from
+        // __nexus_preexec, then our trap is installed unconditionally. The
+        // rcfile passes through shell_single_quote twice (the printf
+        // argument, then the outer bash -c), so every rcfile ' becomes
+        // '\''\'\'''\'' in the launcher string; escape_like_launcher
+        // reproduces that two-pass escaping exactly.
+        let escape_like_launcher = |text: &str| text.replace('\'', "'\\''").replace('\'', "'\\''");
+        assert!(launcher.contains("__NEXUS_CHAINED_DEBUG_TRAP"));
+        assert!(launcher.contains(r#"eval "$__NEXUS_CHAINED_DEBUG_TRAP""#));
+        assert!(launcher.contains(&escape_like_launcher(r#"trap '__nexus_preexec' DEBUG"#)));
+        assert!(launcher.contains("trap -p DEBUG"));
+        assert!(launcher.contains(&escape_like_launcher(
+            r#"__NEXUS_CHAINED_DEBUG_TRAP="${__NEXUS_CHAINED_DEBUG_TRAP#\'}""#
+        )));
+        assert!(launcher.contains(&escape_like_launcher(
+            r#"__NEXUS_CHAINED_DEBUG_TRAP="${__NEXUS_CHAINED_DEBUG_TRAP%\'}""#
+        )));
+        assert!(!launcher.contains("__NEXUS_BASH_DEBUG_TRAP_CONFLICT"));
     }
 
     #[test]

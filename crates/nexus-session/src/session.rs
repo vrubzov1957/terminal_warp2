@@ -1016,8 +1016,9 @@ fn freeze_surface_output(
     terminal: &TerminalSurfaceHandle,
     block_id: BlockId,
     max_live_lines: usize,
+    prompt_cells: Option<usize>,
 ) {
-    let frame = terminal.frame_for_completed_block(max_live_lines.max(1));
+    let frame = terminal.frame_for_completed_block(max_live_lines.max(1), prompt_cells);
     if frame.block_id != Some(block_id) {
         tracing::warn!(
             %block_id,
@@ -1133,6 +1134,11 @@ fn spawn_projection_worker(
                             engine.advance(&bytes);
                             let after = engine.active_block_id();
                             let after_status = engine.active_block_status();
+                            // Cells printed since the last trusted prompt start. When the
+                            // completing batch carried a fresh A, this count matches the
+                            // live cursor column exactly and tells the freeze whether the
+                            // row under the cursor is purely the next prompt's text.
+                            let prompt_cells = engine.prompt_cells_since_marker();
                             if let Some(block_id) = before
                                 && after != Some(block_id)
                             {
@@ -1141,6 +1147,7 @@ fn spawn_projection_worker(
                                     &terminal,
                                     block_id,
                                     max_live_lines,
+                                    Some(prompt_cells),
                                 );
                             }
                             let mut lifecycle_changed =
@@ -1288,11 +1295,14 @@ fn spawn_projection_worker(
                             pending_unconfirmed = None;
                             let before = engine.active_block_id();
                             if let Some(block_id) = before {
+                                // No engine.advance precedes this branch, so the cell
+                                // counter is stale by construction — the clamp must stay off.
                                 freeze_surface_output(
                                     &mut engine,
                                     &terminal,
                                     block_id,
                                     max_live_lines,
+                                    None,
                                 );
                             }
                             engine.child_exited(code);
@@ -1337,6 +1347,7 @@ fn spawn_projection_worker(
                         && submitted_at.elapsed() >= submit_confirmation_timeout
                     {
                         if engine.mark_running_unconfirmed(block_id) {
+                            terminal.reanchor_block_at_cursor(block_id);
                             publish_engine_snapshot(&snapshot_tx, &mut engine);
                         }
                         pending_unconfirmed = None;

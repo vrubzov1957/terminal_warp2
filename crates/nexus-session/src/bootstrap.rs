@@ -299,4 +299,22 @@ mod tests {
             .expect("second bootstrap guard");
         assert!(Arc::ptr_eq(&first, &second));
     }
+
+    #[test]
+    fn bash_ps1_osc_sequences_end_with_bel_not_st() {
+        // An ST terminator's trailing backslash pairs with the readline `\]`
+        // close token and leaks a visible `]` into the rendered prompt, so
+        // every OSC embedded in PS1 must close with BEL.
+        let ps1 = BASH_INTEGRATION
+            .split_once("if [[ \"${PS1:-}\" != *'633;Nexus;'* ]]; then")
+            .expect("bash PS1 install")
+            .1
+            .split_once("\nfi")
+            .expect("PS1 install close")
+            .0;
+        assert!(ps1.contains(r"caps=bootstrap\a\e]"));
+        assert!(ps1.contains(r"event=B;caps=osc133,osc7,catalog\a\e]"));
+        assert!(ps1.contains(r"133;B\a\]"));
+        assert!(!ps1.contains(r"133;B\e\\"));
+    }
 }

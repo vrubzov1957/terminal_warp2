@@ -8,6 +8,7 @@
 __NEXUS_BASH_INTEGRATION_LOADED=1
 __NEXUS_COMMAND_ACTIVE=0
 __NEXUS_IN_PROMPT_COMMAND=0
+__NEXUS_CHAINED_DEBUG_TRAP=""
 __NEXUS_CATALOG_SENT=0
 NEXUS_SHELL_INTEGRATION_VERSION=2
 : "${NEXUS_SESSION_ID:=unknown}"
@@ -93,6 +94,11 @@ __nexus_preexec() {
   [[ "$BASH_COMMAND" == __nexus_* ]] && return 0
   [[ "$__NEXUS_COMMAND_ACTIVE" == 1 ]] && return 0
   __NEXUS_COMMAND_ACTIVE=1
+  # Chain a pre-existing DEBUG trap action (bash-preexec style) so a foreign
+  # framework keeps working instead of silently losing its hook.
+  if [[ -n "$__NEXUS_CHAINED_DEBUG_TRAP" ]]; then
+    eval "$__NEXUS_CHAINED_DEBUG_TRAP"
+  fi
   __nexus_emit_marker C
 }
 
@@ -106,32 +112,47 @@ __nexus_prompt_command() {
   __nexus_emit_marker A
   __nexus_emit_cwd
   __nexus_schedule_catalog_once
-  __NEXUS_IN_PROMPT_COMMAND=0
   return "$exit_code"
 }
 
-# Preserve the user's PROMPT_COMMAND in both array and string forms.
+# Preserve the user's PROMPT_COMMAND in both array and string forms. Keep the
+# in-prompt flag raised while the user's own hooks run: the DEBUG trap fires
+# for each hook command, and resetting the flag inside __nexus_prompt_command
+# would let the trap emit a phantom 133;C with no command submitted. The
+# trailing reset clears the flag after the last hook; the trap still sees
+# the flag set when it fires for that assignment, so it stays suppressed.
 if declare -p PROMPT_COMMAND 2>/dev/null | grep -q 'declare -a'; then
-  PROMPT_COMMAND=(__nexus_prompt_command "${PROMPT_COMMAND[@]}")
+  PROMPT_COMMAND=(__nexus_prompt_command "${PROMPT_COMMAND[@]}" '__NEXUS_IN_PROMPT_COMMAND=0')
 else
   __nexus_previous_prompt_command="${PROMPT_COMMAND:-}"
   PROMPT_COMMAND='__nexus_prompt_command'
   [[ -n "$__nexus_previous_prompt_command" ]] && \
     PROMPT_COMMAND+=";${__nexus_previous_prompt_command}"
+  PROMPT_COMMAND+=';__NEXUS_IN_PROMPT_COMMAND=0'
 fi
 
 # B must be emitted after the visible prompt. These static values are safe
 # because each PTY owns one immutable session identifier.
+# OSC sequences inside PS1 must end with BEL: an ST terminator's trailing
+# backslash pairs with the readline `\]` close token and leaks a visible
+# `]` into the rendered prompt, corrupting its width calculation.
 if [[ "${PS1:-}" != *'633;Nexus;'* ]]; then
-  PS1="${PS1}"$'\[\e]633;Nexus;session='"${NEXUS_SESSION_ID}"$';version=2;shell=bash;event=bootstrap-prompt-ready;caps=bootstrap\e\\\e]633;Nexus;session='"${NEXUS_SESSION_ID}"$';version=2;shell=bash;event=B;caps=osc133,osc7,catalog\e\\\e]133;B\e\\\]'
+  PS1="${PS1}"$'\[\e]633;Nexus;session='"${NEXUS_SESSION_ID}"$';version=2;shell=bash;event=bootstrap-prompt-ready;caps=bootstrap\a\e]633;Nexus;session='"${NEXUS_SESSION_ID}"$';version=2;shell=bash;event=B;caps=osc133,osc7,catalog\a\e]133;B\a\]'
 fi
 
-# Bash offers no fully composable DEBUG trap API. Install our trap only when
-# no existing trap is present; otherwise the projection safely falls back to
-# RunningUnconfirmed while preserving the user's framework.
+# Bash offers no fully composable DEBUG trap API. Chain instead of drop: save
+# a pre-existing DEBUG trap action, install ours, and re-eval the saved action
+# from __nexus_preexec at real command start. This block sits after the PS1
+# assignment so the trap cannot fire a phantom 133;C for that statement.
 if [[ -z "$(trap -p DEBUG)" ]]; then
   trap '__nexus_preexec' DEBUG
 else
-  __NEXUS_BASH_DEBUG_TRAP_CONFLICT=1
+  __NEXUS_CHAINED_DEBUG_TRAP="$(trap -p DEBUG)"
+  __NEXUS_CHAINED_DEBUG_TRAP="${__NEXUS_CHAINED_DEBUG_TRAP#trap -- }"
+  __NEXUS_CHAINED_DEBUG_TRAP="${__NEXUS_CHAINED_DEBUG_TRAP#trap }"
+  __NEXUS_CHAINED_DEBUG_TRAP="${__NEXUS_CHAINED_DEBUG_TRAP% DEBUG}"
+  __NEXUS_CHAINED_DEBUG_TRAP="${__NEXUS_CHAINED_DEBUG_TRAP#\'}"
+  __NEXUS_CHAINED_DEBUG_TRAP="${__NEXUS_CHAINED_DEBUG_TRAP%\'}"
+  trap '__nexus_preexec' DEBUG
 fi
 

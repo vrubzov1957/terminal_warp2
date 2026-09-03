@@ -414,6 +414,16 @@ impl ProjectionEngine {
     pub fn take_critical_dirty(&mut self) -> bool {
         std::mem::take(&mut self.performer.critical_dirty)
     }
+
+    /// Printable cells emitted since the most recent trusted OSC 133;A marker.
+    /// Reset only by a trusted prompt start, so a batch that completes a block
+    /// without a fresh A still reports a stale accumulation that cannot match the
+    /// live cursor column — keeping the freeze-time clamp inert exactly where it
+    /// must not fire (e.g. commands whose output lacks a trailing newline).
+    #[must_use]
+    pub fn prompt_cells_since_marker(&self) -> usize {
+        self.performer.prompt_cells_since_marker
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -440,6 +450,7 @@ struct SemanticPerformer {
     allow_file_links: bool,
     authorized_standard_marker: Option<String>,
     critical_dirty: bool,
+    prompt_cells_since_marker: usize,
 }
 
 impl SemanticPerformer {
@@ -464,6 +475,7 @@ impl SemanticPerformer {
             allow_file_links,
             authorized_standard_marker: None,
             critical_dirty: true,
+            prompt_cells_since_marker: 0,
         }
     }
 
@@ -756,6 +768,10 @@ impl SemanticPerformer {
     }
 
     fn prompt_start(&mut self) {
+        // A trusted prompt start defines a fresh cell-counting window. The surface
+        // compares this count with the live cursor column at freeze time to decide
+        // whether the row under the cursor is purely the new prompt's text.
+        self.prompt_cells_since_marker = 0;
         if matches!(
             self.protocol_state,
             ProtocolState::Running | ProtocolState::Submitted
@@ -1005,6 +1021,10 @@ impl SemanticPerformer {
 
 impl Perform for SemanticPerformer {
     fn print(&mut self, character: char) {
+        // Counted before the prompt/echo early return: the freeze-time prompt-row
+        // clamp needs cells from every context, including prompt redraws after a
+        // trusted A marker.
+        self.prompt_cells_since_marker += 1;
         if self.in_prompt || self.in_command_echo {
             return;
         }
