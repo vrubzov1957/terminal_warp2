@@ -2,7 +2,7 @@ use crate::{
     SessionCommand, ShellProfile, TerminalSurfaceHandle, TerminalWakeup, TerminalWakeupReason,
 };
 use nexus_domain::{
-    AppConfig, BlockId, BlockStatus, CommandRejection, CommandSource, PaneId, PreparedCommand,
+    AppConfig, BlockId, CommandRejection, CommandSource, PaneId, PreparedCommand,
     ProjectionSnapshot, SessionId, TerminalDimensions,
 };
 use nexus_terminal::{

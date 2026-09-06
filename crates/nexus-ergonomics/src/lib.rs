@@ -1426,10 +1426,23 @@ fn history_candidates(
     request: &CompletionRequest,
     token: &TokenContext,
 ) -> Vec<CompletionCandidate> {
+    let typed_prefix = request
+        .buffer
+        .get(..request.cursor_byte.min(request.buffer.len()))
+        .unwrap_or_default();
+    let history_query = if request.trigger == CompletionTrigger::Tab {
+        typed_prefix
+    } else {
+        &token.query
+    };
     context
         .history
-        .hot_candidates_scoped(&token.query, 100, Some(request.remote_context))
+        .hot_candidates_scoped(history_query, 100, Some(request.remote_context))
         .into_iter()
+        .filter(|entry| {
+            request.trigger != CompletionTrigger::Tab
+                || completion_prefix_matches(&entry.command, typed_prefix)
+        })
         .filter_map(|entry| candidate_from_history(request, token, &entry))
         .collect()
 }
@@ -1470,7 +1483,7 @@ fn candidate_from_history(
 
 fn executable_candidates(
     context: &ProviderContext,
-    _request: &CompletionRequest,
+    request: &CompletionRequest,
     token: &TokenContext,
 ) -> Vec<CompletionCandidate> {
     if !token.command_position {
@@ -1480,7 +1493,7 @@ fn executable_candidates(
         .path_cache
         .read()
         .iter()
-        .filter(|value| fuzzy_positions(value, &token.query).is_some())
+        .filter(|value| completion_query_matches(request.trigger, value, &token.query))
         .take(500)
         .map(|value| {
             make_candidate(
@@ -1502,7 +1515,7 @@ fn executable_candidates(
 
 fn catalog_candidates(
     context: &ProviderContext,
-    _request: &CompletionRequest,
+    request: &CompletionRequest,
     token: &TokenContext,
 ) -> Vec<CompletionCandidate> {
     if !token.command_position {
@@ -1513,7 +1526,7 @@ fn catalog_candidates(
         .read()
         .symbols
         .iter()
-        .filter(|symbol| fuzzy_positions(&symbol.name, &token.query).is_some())
+        .filter(|symbol| completion_query_matches(request.trigger, &symbol.name, &token.query))
         .take(500)
         .map(|symbol| {
             let (kind, group) = match symbol.kind {
@@ -1548,7 +1561,7 @@ fn catalog_candidates(
 }
 
 fn environment_candidates(
-    _request: &CompletionRequest,
+    request: &CompletionRequest,
     token: &TokenContext,
 ) -> Vec<CompletionCandidate> {
     if !(token.query.starts_with('$') || token.query.starts_with("${")) {
@@ -1557,7 +1570,7 @@ fn environment_candidates(
     let prefix = token.query.trim_start_matches("${").trim_start_matches('$');
     env::vars_os()
         .filter_map(|(key, _)| key.into_string().ok())
-        .filter(|key| fuzzy_positions(key, prefix).is_some())
+        .filter(|key| completion_query_matches(request.trigger, key, prefix))
         .take(500)
         .map(|key| {
             let insert = if token.query.starts_with("${") {
@@ -1610,7 +1623,7 @@ fn static_command_candidates(
         .specs
         .iter()
         .filter(|spec| static_spec_available(spec, request))
-        .filter(|spec| fuzzy_positions(&spec.command, &token.query).is_some())
+        .filter(|spec| completion_query_matches(request.trigger, &spec.command, &token.query))
         .map(|spec| {
             make_candidate(
                 token.replacement,
@@ -1675,7 +1688,7 @@ fn static_candidates(
     };
     let mut values = Vec::new();
     for (value, description) in &spec.options {
-        if fuzzy_positions(value, &token.query).is_some() {
+        if completion_query_matches(request.trigger, value, &token.query) {
             values.push(make_candidate(
                 token.replacement,
                 value,
@@ -1692,7 +1705,7 @@ fn static_candidates(
         }
     }
     for (value, description) in &spec.subcommands {
-        if fuzzy_positions(value, &token.query).is_some() {
+        if completion_query_matches(request.trigger, value, &token.query) {
             values.push(make_candidate(
                 token.replacement,
                 value,
@@ -1737,7 +1750,7 @@ fn project_task_candidates(
     }
     values
         .into_iter()
-        .filter(|(value, _)| fuzzy_positions(value, &token.query).is_some())
+        .filter(|(value, _)| completion_query_matches(request.trigger, value, &token.query))
         .take(200)
         .map(|(value, description)| {
             make_candidate(
@@ -1861,6 +1874,8 @@ fn filesystem_candidates(
         return Ok(Vec::new());
     }
     let root = path_search_root(&request.cwd, &token.query);
+    let typed_prefix = file_name_prefix(&token.query);
+    let tab_completion = request.trigger == CompletionTrigger::Tab;
     let receiver = context
         .filesystem
         .request(FileScanRequest {
@@ -1869,12 +1884,12 @@ fn filesystem_candidates(
             generation: request.generation,
             root: root.clone(),
             replacement: token.replacement,
-            typed_prefix: file_name_prefix(&token.query),
+            typed_prefix: typed_prefix.clone(),
             remote_context: request.remote_context,
             options: FileScanOptions {
                 deadline: request.deadline.saturating_duration_since(Instant::now()),
                 max_candidates: 10_000,
-                max_depth: 25,
+                max_depth: if tab_completion { 1 } else { 25 },
                 ..FileScanOptions::default()
             },
             cancellation: request.cancellation.clone(),
@@ -1887,9 +1902,15 @@ fn filesystem_candidates(
             break;
         };
         values.extend(
-            batch.candidates.into_iter().map(|candidate| {
-                candidate_from_file(request.shell_family, token, candidate, &root)
-            }),
+            batch
+                .candidates
+                .into_iter()
+                .filter(|candidate| {
+                    !tab_completion || tab_file_candidate_matches(candidate, &typed_prefix)
+                })
+                .map(|candidate| {
+                    candidate_from_file(request.shell_family, token, candidate, &root)
+                }),
         );
         if batch.complete {
             break;
@@ -1980,6 +2001,7 @@ fn git_candidates(
         .map_err(|_| ())?;
     Ok(refs
         .into_iter()
+        .filter(|value| completion_query_matches(request.trigger, value, &token.query))
         .map(|value| {
             make_candidate(
                 token.replacement,
@@ -2129,6 +2151,28 @@ fn fuzzy_positions(value: &str, query: &str) -> Option<Vec<usize>> {
         search_from = index + character.len_utf8();
     }
     Some(positions)
+}
+
+fn completion_query_matches(trigger: CompletionTrigger, value: &str, query: &str) -> bool {
+    if trigger == CompletionTrigger::Tab {
+        return completion_prefix_matches(value, query);
+    }
+    fuzzy_positions(value, query).is_some()
+}
+
+fn completion_prefix_matches(value: &str, prefix: &str) -> bool {
+    if prefix.is_empty() {
+        return true;
+    }
+    let prefix = prefix.to_lowercase();
+    value.to_lowercase().starts_with(&prefix)
+}
+
+fn tab_file_candidate_matches(candidate: &FileCandidate, typed_prefix: &str) -> bool {
+    let Some(name) = candidate.relative_path.file_name() else {
+        return typed_prefix.is_empty();
+    };
+    completion_prefix_matches(name.to_string_lossy().as_ref(), typed_prefix)
 }
 
 fn fuzzy_score(positions: &[usize]) -> f32 {
@@ -3032,6 +3076,167 @@ mod tests {
         let result = rank_and_dedupe(vec![low, high], "g");
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].source, CompletionSource::ShellCatalog);
+    }
+
+    #[test]
+    fn tab_matching_is_prefix_only_while_explicit_completion_keeps_fuzzy_matching() {
+        assert!(completion_query_matches(
+            CompletionTrigger::Tab,
+            "checkout",
+            "che"
+        ));
+        assert!(!completion_query_matches(
+            CompletionTrigger::Tab,
+            "feature-checkout",
+            "che"
+        ));
+        assert!(completion_query_matches(
+            CompletionTrigger::Explicit,
+            "feature-checkout",
+            "che"
+        ));
+    }
+
+    #[test]
+    fn tab_shell_catalog_completion_rejects_inner_matches() {
+        let context = ProviderContext {
+            history: HistoryService::open(HistoryConfig::default()),
+            filesystem: FileScanner::new(1),
+            git: GitContextService::new(1),
+            catalog: Arc::new(RwLock::new(ShellCatalog::from_lists(
+                ShellFamily::Zsh,
+                Some("test".to_owned()),
+                Vec::<String>::new(),
+                Vec::<String>::new(),
+                ["checkout".to_owned(), "feature-checkout".to_owned()],
+                Vec::<String>::new(),
+                Vec::<String>::new(),
+            ))),
+            path_cache: Arc::new(RwLock::new(Vec::new())),
+            specs: Arc::new(default_specs()),
+        };
+        let request = CompletionRequest {
+            request_id: RequestId::new(),
+            generation: 1,
+            session_id: SessionId::new(),
+            shell_family: ShellFamily::Zsh,
+            buffer: Arc::from("che"),
+            cursor_byte: 3,
+            cwd: Arc::new(PathBuf::from("/tmp")),
+            git_root: None,
+            trigger: CompletionTrigger::Tab,
+            deadline: Instant::now() + Duration::from_secs(1),
+            remote_context: false,
+            remote_platform: None,
+            cancellation: CancellationToken::new(),
+        };
+        let token = token_context(&request.buffer, request.cursor_byte);
+        let candidates = catalog_candidates(&context, &request, &token);
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| candidate.display_text.as_ref())
+                .collect::<Vec<_>>(),
+            vec!["checkout"]
+        );
+    }
+
+    #[test]
+    fn tab_static_argument_completion_rejects_inner_matches() {
+        let context = ProviderContext {
+            history: HistoryService::open(HistoryConfig::default()),
+            filesystem: FileScanner::new(1),
+            git: GitContextService::new(1),
+            catalog: Arc::new(RwLock::new(ShellCatalog::default())),
+            path_cache: Arc::new(RwLock::new(Vec::new())),
+            specs: Arc::new(vec![StaticCommandSpec {
+                command: "demo".to_owned(),
+                options: Vec::new(),
+                subcommands: vec![
+                    ("checkout".to_owned(), "prefix match".to_owned()),
+                    ("feature-checkout".to_owned(), "inner match".to_owned()),
+                ],
+            }]),
+        };
+        let request = CompletionRequest {
+            request_id: RequestId::new(),
+            generation: 1,
+            session_id: SessionId::new(),
+            shell_family: ShellFamily::Zsh,
+            buffer: Arc::from("demo che"),
+            cursor_byte: 8,
+            cwd: Arc::new(PathBuf::from("/tmp")),
+            git_root: None,
+            trigger: CompletionTrigger::Tab,
+            deadline: Instant::now() + Duration::from_secs(1),
+            remote_context: false,
+            remote_platform: None,
+            cancellation: CancellationToken::new(),
+        };
+        let token = token_context(&request.buffer, request.cursor_byte);
+        let candidates = static_candidates(&context, &request, &token);
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| candidate.display_text.as_ref())
+                .collect::<Vec<_>>(),
+            vec!["checkout"]
+        );
+    }
+
+    #[test]
+    fn tab_filesystem_completion_is_shallow_and_prefix_only() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        std::fs::write(directory.path().join("alpha.txt"), "alpha").expect("alpha file");
+        std::fs::write(directory.path().join("xalpha.txt"), "contains-only")
+            .expect("contains-only file");
+        std::fs::create_dir_all(directory.path().join("alpha-dir")).expect("alpha dir");
+        std::fs::write(
+            directory.path().join("alpha-dir").join("alpha-child.txt"),
+            "nested",
+        )
+        .expect("nested file");
+
+        let context = ProviderContext {
+            history: HistoryService::open(HistoryConfig::default()),
+            filesystem: FileScanner::new(1),
+            git: GitContextService::new(1),
+            catalog: Arc::new(RwLock::new(ShellCatalog::default())),
+            path_cache: Arc::new(RwLock::new(Vec::new())),
+            specs: Arc::new(default_specs()),
+        };
+        let request = CompletionRequest {
+            request_id: RequestId::new(),
+            generation: 1,
+            session_id: SessionId::new(),
+            shell_family: ShellFamily::Zsh,
+            buffer: Arc::from("al"),
+            cursor_byte: 2,
+            cwd: Arc::new(directory.path().to_path_buf()),
+            git_root: None,
+            trigger: CompletionTrigger::Tab,
+            deadline: Instant::now() + Duration::from_secs(2),
+            remote_context: false,
+            remote_platform: None,
+            cancellation: CancellationToken::new(),
+        };
+        let token = token_context(&request.buffer, request.cursor_byte);
+        let candidates = filesystem_candidates(&context, &request, &token).expect("filesystem");
+        let paths = candidates
+            .iter()
+            .filter_map(|candidate| candidate.path_metadata.as_ref())
+            .map(|metadata| metadata.absolute_path.clone())
+            .collect::<HashSet<_>>();
+
+        assert!(paths.contains(&directory.path().join("alpha.txt")));
+        assert!(paths.contains(&directory.path().join("alpha-dir")));
+        assert!(!paths.contains(&directory.path().join("xalpha.txt")));
+        assert!(!paths.contains(&directory.path().join("alpha-dir").join("alpha-child.txt")));
+        assert!(
+            paths
+                .iter()
+                .all(|path| path.parent() == Some(directory.path()))
+        );
     }
 
     #[test]

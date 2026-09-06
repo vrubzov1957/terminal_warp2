@@ -81,7 +81,7 @@ use nexus_local_intent::{
     IntentTipResult, IntentTipState, IntentTipSuppressReason, RepositoryContext,
     STRONG_ACTION_MARGIN, STRONG_ACTION_PROBABILITY, TargetPlatform, evaluate_eligibility,
 };
-use nexus_picker::{OverlayKind, PickerItem, PickerState};
+use nexus_picker::{OverlayKind, PickerItem, PickerMatchMode, PickerState};
 use nexus_project_workspace::{
     StartupFailurePolicy, WorkspacePaneContext, WorkspaceSessionPlan, WorkspaceStartupStep,
 };
@@ -10240,8 +10240,12 @@ impl PaneView {
         let cursor = input_cursor_byte(input);
         let cwd = self.effective_cwd().to_path_buf();
         let request_generation = self.controller.overlay_generation.saturating_add(1);
+        let mut picker = PickerState::new(OverlayKind::Completion, draft.clone(), cursor);
+        if trigger == CompletionTrigger::Tab {
+            picker.set_match_mode(PickerMatchMode::Prefix);
+        }
         self.overlay = Some(OverlayModel {
-            picker: PickerState::new(OverlayKind::Completion, draft.clone(), cursor),
+            picker,
             request_generation,
             cwd_filter: false,
             repository_filter: false,

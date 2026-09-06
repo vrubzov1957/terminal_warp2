@@ -26,6 +26,13 @@ pub enum OverlayKind {
     Skills,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PickerMatchMode {
+    #[default]
+    Fuzzy,
+    Prefix,
+}
+
 #[derive(Clone, Debug)]
 pub struct RankedItem<T: PickerItem> {
     pub item: T,
@@ -45,6 +52,7 @@ pub struct PickerState<T: PickerItem> {
     pub loading: bool,
     pub truncated: bool,
     pub progress: Option<(usize, usize)>,
+    match_mode: PickerMatchMode,
     source_items: Vec<T>,
 }
 
@@ -61,8 +69,17 @@ impl<T: PickerItem> PickerState<T> {
             loading: false,
             truncated: false,
             progress: None,
+            match_mode: PickerMatchMode::Fuzzy,
             source_items: Vec::new(),
         }
+    }
+
+    pub fn set_match_mode(&mut self, match_mode: PickerMatchMode) {
+        if self.match_mode == match_mode {
+            return;
+        }
+        self.match_mode = match_mode;
+        self.refilter();
     }
 
     pub fn replace_items(&mut self, items: Vec<T>) {
@@ -168,12 +185,14 @@ impl<T: PickerItem> PickerState<T> {
             .cloned()
             .enumerate()
             .filter_map(|(ordinal, item)| {
-                fuzzy_match(&query, item.search_text()).map(|(score, positions)| RankedItem {
-                    item,
-                    score,
-                    matched_positions: positions,
-                    ordinal,
-                })
+                picker_match(self.match_mode, &query, item.search_text()).map(
+                    |(score, positions)| RankedItem {
+                        item,
+                        score,
+                        matched_positions: positions,
+                        ordinal,
+                    },
+                )
             })
             .collect::<Vec<_>>();
         ranked.sort_by(|left, right| {
@@ -193,6 +212,35 @@ impl<T: PickerItem> PickerState<T> {
             self.selected_id = self.ranked.first().map(|row| row.item.stable_id());
         }
     }
+}
+
+fn picker_match(
+    match_mode: PickerMatchMode,
+    query: &str,
+    candidate: &str,
+) -> Option<(i64, SmallVec<[u32; 16]>)> {
+    match match_mode {
+        PickerMatchMode::Fuzzy => fuzzy_match(query, candidate),
+        PickerMatchMode::Prefix => prefix_match(query, candidate),
+    }
+}
+
+fn prefix_match(query: &str, candidate: &str) -> Option<(i64, SmallVec<[u32; 16]>)> {
+    let query = normalize(query);
+    let candidate_normalized = normalize(candidate);
+    if query.is_empty() {
+        return Some((0, SmallVec::new()));
+    }
+    if !candidate_normalized.starts_with(&query) {
+        return None;
+    }
+    let query_len = u32::try_from(query.chars().count()).ok()?;
+    let positions = (0..query_len).collect();
+    if candidate_normalized == query {
+        return Some((20_000, positions));
+    }
+    let candidate_len = i64::try_from(candidate_normalized.len()).unwrap_or(i64::MAX);
+    Some((15_000_i64.saturating_sub(candidate_len), positions))
 }
 
 fn dedupe<T: PickerItem>(items: Vec<T>) -> Vec<T> {
@@ -305,6 +353,27 @@ mod tests {
         picker.replace_items(vec![Item("git checkout"), Item("grep integration test")]);
         picker.set_query("git");
         assert_eq!(picker.ranked[0].item.0, "git checkout");
+    }
+
+    #[test]
+    fn prefix_mode_rejects_sparse_matches_without_changing_default_fuzzy_mode() {
+        let mut fuzzy = PickerState::new(OverlayKind::Completion, String::new(), 0);
+        fuzzy.replace_items(vec![Item("checkout"), Item("feature-checkout")]);
+        fuzzy.set_query("che");
+        assert_eq!(fuzzy.ranked.len(), 2);
+
+        let mut prefix = PickerState::new(OverlayKind::Completion, String::new(), 0);
+        prefix.set_match_mode(PickerMatchMode::Prefix);
+        prefix.replace_items(vec![Item("checkout"), Item("feature-checkout")]);
+        prefix.set_query("che");
+        assert_eq!(
+            prefix
+                .ranked
+                .iter()
+                .map(|row| row.item.0)
+                .collect::<Vec<_>>(),
+            vec!["checkout"]
+        );
     }
 
     #[test]
