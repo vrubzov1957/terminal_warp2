@@ -71,6 +71,23 @@ pub enum RemoteMode {
     Enhanced,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SshHostPlatform {
+    #[default]
+    Auto,
+    Linux,
+    Ubuntu,
+    Debian,
+    Fedora,
+    Rhel,
+    Centos,
+    Alpine,
+    Arch,
+    Macos,
+    Windows,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SshHost {
     pub id: SshHostId,
@@ -81,6 +98,8 @@ pub struct SshHost {
     pub ssh_config_alias: Option<String>,
     pub folder: Option<String>,
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub platform: SshHostPlatform,
     pub favorite: bool,
     pub auth_mode: AuthMode,
     pub identity_file: Option<PathBuf>,
@@ -128,6 +147,7 @@ pub struct SshHostDraft {
     pub ssh_config_alias: Option<String>,
     pub folder: Option<String>,
     pub tags: Vec<String>,
+    pub platform: SshHostPlatform,
     pub favorite: bool,
     pub auth_mode: AuthMode,
     pub identity_file: Option<PathBuf>,
@@ -151,6 +171,7 @@ impl Default for SshHostDraft {
             ssh_config_alias: None,
             folder: None,
             tags: Vec::new(),
+            platform: SshHostPlatform::Auto,
             favorite: false,
             auth_mode: AuthMode::Auto,
             identity_file: None,

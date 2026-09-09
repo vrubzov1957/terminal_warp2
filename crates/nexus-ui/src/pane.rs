@@ -5931,6 +5931,11 @@ impl PaneView {
     }
 
     #[must_use]
+    pub fn remote_platform(&self) -> Option<&str> {
+        self.snapshot.shell_integration.remote_platform.as_deref()
+    }
+
+    #[must_use]
     pub fn is_dormant(&self) -> bool {
         matches!(self.session_bootstrap_phase, SessionBootstrapPhase::Dormant)
     }

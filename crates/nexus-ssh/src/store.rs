@@ -1,5 +1,6 @@
 use crate::model::{
     AuthMode, HostKeyPolicy, RemoteMode, RemotePath, SshHost, SshHostDraft, SshHostId,
+    SshHostPlatform,
 };
 use directories::ProjectDirs;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -75,6 +76,8 @@ struct HostFile {
     #[serde(default)]
     tags: Vec<String>,
     #[serde(default)]
+    platform: SshHostPlatform,
+    #[serde(default)]
     favorite: bool,
     #[serde(default)]
     auth_mode: AuthMode,
@@ -112,6 +115,7 @@ impl HostFile {
                 .map(|tag| tag.trim().to_owned())
                 .filter(|tag| !tag.is_empty())
                 .collect(),
+            platform: draft.platform,
             favorite: draft.favorite,
             auth_mode: draft.auth_mode,
             identity_file: draft.identity_file,
@@ -141,6 +145,7 @@ impl HostFile {
             ssh_config_alias: self.ssh_config_alias,
             folder,
             tags: self.tags,
+            platform: self.platform,
             favorite: self.favorite,
             auth_mode: self.auth_mode,
             identity_file: self.identity_file,
@@ -555,6 +560,7 @@ impl HostStore {
             ssh_config_alias: file.ssh_config_alias.clone(),
             folder: None,
             tags: file.tags.clone(),
+            platform: file.platform,
             favorite: file.favorite,
             auth_mode: file.auth_mode,
             identity_file: file.identity_file.clone(),
@@ -945,6 +951,7 @@ fn read_legacy_host(
         ssh_config_alias: row.get(5)?,
         folder: row.get(6)?,
         tags: serde_json::from_str(&tags_json).unwrap_or_default(),
+        platform: SshHostPlatform::Auto,
         favorite: row.get::<_, i64>(8)? != 0,
         auth_mode: parse_auth_mode(&row.get::<_, String>(9)?),
         identity_file: row.get::<_, Option<String>>(10)?.map(PathBuf::from),
@@ -1002,16 +1009,43 @@ mod tests {
                 port: 22,
                 username: "deploy".to_owned(),
                 folder: Some("production/web".to_owned()),
+                platform: SshHostPlatform::Ubuntu,
                 ..SshHostDraft::default()
             })
             .unwrap();
         assert_eq!(host.display_address(), "deploy@example.com:22");
         assert_eq!(host.folder.as_deref(), Some("production/web"));
+        assert_eq!(host.platform, SshHostPlatform::Ubuntu);
         assert_eq!(store.list_hosts().unwrap().len(), 1);
         let files = collect_host_files(&temp.path().join("infra/hosts")).unwrap();
         assert_eq!(files.len(), 1);
         let content = fs::read_to_string(&files[0]).unwrap();
+        assert!(content.contains("platform = \"ubuntu\""));
         assert!(!content.contains("last_connected_at"));
+    }
+
+    #[test]
+    fn host_file_without_platform_remains_backward_compatible() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = HostStore::open(temp.path().join("infra")).unwrap();
+        store
+            .upsert(SshHostDraft {
+                label: "Legacy host".to_owned(),
+                hostname: "legacy.example.com".to_owned(),
+                username: "deploy".to_owned(),
+                platform: SshHostPlatform::Ubuntu,
+                ..SshHostDraft::default()
+            })
+            .unwrap();
+        let files = collect_host_files(&temp.path().join("infra/hosts")).unwrap();
+        let content = fs::read_to_string(&files[0]).unwrap();
+        let legacy = content.replace("platform = \"ubuntu\"\n", "");
+        assert_ne!(legacy, content);
+        fs::write(&files[0], legacy).unwrap();
+
+        let hosts = store.list_hosts().unwrap();
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].platform, SshHostPlatform::Auto);
     }
 
     #[test]

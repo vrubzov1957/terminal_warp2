@@ -12,8 +12,9 @@ pub use model::{
     AuthMode, AuthPrompt, AuthPromptKind, ConflictStrategy, ConnectionId, ConnectionStatus,
     ForwardId, ForwardKind, ForwardSpec, HostKeyPolicy, OpenSshCapabilities, PromptId,
     RemoteEditId, RemoteEditSnapshot, RemoteEditState, RemoteEntry, RemoteFileKind, RemoteMetadata,
-    RemoteMode, RemotePath, SshEvent, SshHost, SshHostDraft, SshHostId, SshTerminalSpec,
-    TransferDirection, TransferId, TransferSnapshot, TransferState, local_file_name,
+    RemoteMode, RemotePath, SshEvent, SshHost, SshHostDraft, SshHostId, SshHostPlatform,
+    SshTerminalSpec, TransferDirection, TransferId, TransferSnapshot, TransferState,
+    local_file_name,
 };
 pub use service::{SshService, TransferRequest, session_command};
 pub use store::default_infrastructure_workspace_root;

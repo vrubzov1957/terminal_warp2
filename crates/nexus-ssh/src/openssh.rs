@@ -1076,6 +1076,7 @@ mod tests {
             ssh_config_alias: None,
             folder: None,
             tags: Vec::new(),
+            platform: crate::model::SshHostPlatform::Auto,
             favorite: false,
             auth_mode: draft.auth_mode,
             identity_file: None,

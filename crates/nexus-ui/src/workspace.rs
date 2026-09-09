@@ -40,8 +40,9 @@ use nexus_project_workspace::{
 use nexus_session::{IntegrationInstaller, IntegrationPlan};
 use nexus_ssh::{
     AuthPrompt, AuthPromptKind, ConnectionStatus, RemoteEditState, RemoteMode, RemotePath,
-    SshEvent, SshHost, SshHostDraft, SshHostId, TransferDirection, TransferId, TransferRequest,
-    TransferSnapshot, TransferState, default_infrastructure_workspace_root, session_command,
+    SshEvent, SshHost, SshHostDraft, SshHostId, SshHostPlatform, TransferDirection, TransferId,
+    TransferRequest, TransferSnapshot, TransferState, default_infrastructure_workspace_root,
+    session_command,
 };
 use nexus_update::{InstallMode, detect_install_mode};
 use std::{
@@ -57,6 +58,19 @@ const WORKSPACE_TOPOLOGY_IDLE_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const MASCOT_EFFECTIVE_MAX_FPS: u8 = 2;
 const MAX_PERSISTED_BLOCKS_PER_TAB: usize = 500;
 const MAX_PERSISTED_OUTPUT_PER_TAB: usize = 4 * 1024 * 1024;
+const SSH_HOST_PLATFORM_OPTIONS: [SshHostPlatform; 11] = [
+    SshHostPlatform::Auto,
+    SshHostPlatform::Linux,
+    SshHostPlatform::Ubuntu,
+    SshHostPlatform::Debian,
+    SshHostPlatform::Fedora,
+    SshHostPlatform::Rhel,
+    SshHostPlatform::Centos,
+    SshHostPlatform::Alpine,
+    SshHostPlatform::Arch,
+    SshHostPlatform::Macos,
+    SshHostPlatform::Windows,
+];
 
 fn mascot_frame_delay(configured_max_fps: u8) -> Duration {
     let effective_fps = configured_max_fps.clamp(1, MASCOT_EFFECTIVE_MAX_FPS);
@@ -146,6 +160,7 @@ fn duration_average_ms(total: Duration, samples: u64) -> f64 {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum WorkspaceScreen {
     Terminal,
+    Hosts,
     Settings,
 }
 
@@ -558,6 +573,39 @@ enum SidePanelSection {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum HostsManagerSection {
+    #[default]
+    Hosts,
+    Keychain,
+    PortForwarding,
+    Snippets,
+    KnownHosts,
+    Logs,
+}
+
+impl HostsManagerSection {
+    const ALL: [(Self, &'static str, &'static str); 6] = [
+        (Self::Hosts, "▣", "Hosts"),
+        (Self::Keychain, "⌁", "Keychain"),
+        (Self::PortForwarding, "⇄", "Port Forwarding"),
+        (Self::Snippets, "{}", "Snippets"),
+        (Self::KnownHosts, "⌁", "Known Hosts"),
+        (Self::Logs, "◷", "Logs"),
+    ];
+
+    const fn title(self) -> &'static str {
+        match self {
+            Self::Hosts => "Hosts",
+            Self::Keychain => "Keychain",
+            Self::PortForwarding => "Port Forwarding",
+            Self::Snippets => "Snippets",
+            Self::KnownHosts => "Known Hosts",
+            Self::Logs => "Logs",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum TabColor {
     #[default]
     Standard,
@@ -858,6 +906,8 @@ pub struct WorkspaceView {
     allow_window_close_once: bool,
     side_panel_open: bool,
     side_panel_section: SidePanelSection,
+    hosts_manager_section: HostsManagerSection,
+    hosts_manager_filter: Entity<InputState>,
     project_workspace_filter: Entity<InputState>,
     project_workspace_path: Entity<InputState>,
     project_workspace_name: Entity<InputState>,
@@ -904,6 +954,10 @@ pub struct WorkspaceView {
     ssh_hostname: Entity<InputState>,
     ssh_port: Entity<InputState>,
     ssh_username: Entity<InputState>,
+    ssh_folder: Entity<InputState>,
+    ssh_tags: Entity<InputState>,
+    ssh_platform: SshHostPlatform,
+    ssh_favorite: bool,
     ssh_enhanced_integration: bool,
     ssh_auth_prompt: Option<AuthPrompt>,
     ssh_auth_response: Entity<InputState>,
@@ -1158,11 +1212,18 @@ impl WorkspaceView {
                 .placeholder("Search hosts")
                 .clean_on_escape()
         });
+        let hosts_manager_filter = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Search by name, address, user or tag")
+                .clean_on_escape()
+        });
         let ssh_label = cx.new(|cx| InputState::new(window, cx).placeholder("Production API"));
         let ssh_hostname =
             cx.new(|cx| InputState::new(window, cx).placeholder("server.example.com"));
         let ssh_port = cx.new(|cx| InputState::new(window, cx).placeholder("22"));
         let ssh_username = cx.new(|cx| InputState::new(window, cx).placeholder("deploy"));
+        let ssh_folder = cx.new(|cx| InputState::new(window, cx).placeholder("production/web"));
+        let ssh_tags = cx.new(|cx| InputState::new(window, cx).placeholder("prod, api, eu-west"));
         let ssh_auth_response = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Authentication response")
@@ -1236,6 +1297,8 @@ impl WorkspaceView {
             allow_window_close_once: false,
             side_panel_open: false,
             side_panel_section: SidePanelSection::Ssh,
+            hosts_manager_section: HostsManagerSection::Hosts,
+            hosts_manager_filter,
             project_workspace_filter,
             project_workspace_path,
             project_workspace_name,
@@ -1282,6 +1345,10 @@ impl WorkspaceView {
             ssh_hostname,
             ssh_port,
             ssh_username,
+            ssh_folder,
+            ssh_tags,
+            ssh_platform: SshHostPlatform::Auto,
+            ssh_favorite: false,
             ssh_enhanced_integration: false,
             ssh_auth_prompt: None,
             ssh_auth_response,
@@ -1345,7 +1412,10 @@ impl WorkspaceView {
                 if let Ok(result) = hosts.recv_async().await {
                     let _ = this.update_in(cx, |this, _, cx| {
                         match result {
-                            Ok(hosts) => this.ssh_hosts = hosts,
+                            Ok(mut hosts) => {
+                                sort_ssh_hosts_for_manager(&mut hosts);
+                                this.ssh_hosts = hosts;
+                            }
                             Err(error) => this.settings_notice = Some(error.to_string()),
                         }
                         cx.notify();
@@ -1999,7 +2069,10 @@ impl WorkspaceView {
                 if let Ok(result) = hosts.recv_async().await {
                     let _ = this.update_in(cx, |this, _, cx| {
                         match result {
-                            Ok(hosts) => this.ssh_hosts = hosts,
+                            Ok(mut hosts) => {
+                                sort_ssh_hosts_for_manager(&mut hosts);
+                                this.ssh_hosts = hosts;
+                            }
                             Err(error) => this.settings_notice = Some(error.to_string()),
                         }
                         cx.notify();
@@ -2008,6 +2081,18 @@ impl WorkspaceView {
             });
             self.tasks.push(host_task);
         }
+    }
+
+    fn open_hosts_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.screen = WorkspaceScreen::Hosts;
+        self.hosts_manager_section = HostsManagerSection::Hosts;
+        self.menu_open = false;
+        self.tab_menu = None;
+        self.notifications_open = false;
+        self.settings_notice = None;
+        self.sync_tab_activity(cx);
+        self.refresh_ssh_hosts(window, cx);
+        cx.notify();
     }
 
     fn open_session_launcher_action(
@@ -3134,6 +3219,20 @@ impl WorkspaceView {
         self.connect_ssh_host_with_intent(host_id, SshSessionOpenIntent::ReuseArchived, window, cx);
     }
 
+    fn ssh_runtime_platform(&self, host_id: SshHostId, cx: &gpui::App) -> Option<SshHostPlatform> {
+        self.tabs
+            .iter()
+            .filter(|tab| tab.ssh_host_id == Some(host_id))
+            .find_map(|tab| {
+                let pane = tab.pane.read(cx);
+                if pane.is_dormant() {
+                    return None;
+                }
+                pane.remote_platform()
+                    .and_then(ssh_host_platform_from_remote)
+            })
+    }
+
     fn ssh_tab_presence(&self, host_id: SshHostId, cx: &gpui::App) -> SshTabPresence {
         let mut presence = SshTabPresence::default();
         let mut first_any = None;
@@ -3298,6 +3397,21 @@ impl WorkspaceView {
         self.tasks.push(task);
     }
 
+    fn cancel_ssh_host_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ssh_form_open = false;
+        self.ssh_editing_host = None;
+        self.ssh_delete_pending = None;
+        clear_input(&self.ssh_label, window, cx);
+        clear_input(&self.ssh_hostname, window, cx);
+        clear_input(&self.ssh_port, window, cx);
+        clear_input(&self.ssh_username, window, cx);
+        clear_input(&self.ssh_folder, window, cx);
+        clear_input(&self.ssh_tags, window, cx);
+        self.ssh_platform = SshHostPlatform::Auto;
+        self.ssh_favorite = false;
+        cx.notify();
+    }
+
     fn begin_new_ssh_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ssh_editing_host = None;
         self.ssh_delete_pending = None;
@@ -3311,6 +3425,10 @@ impl WorkspaceView {
             window,
             cx,
         );
+        clear_input(&self.ssh_folder, window, cx);
+        clear_input(&self.ssh_tags, window, cx);
+        self.ssh_platform = SshHostPlatform::Auto;
+        self.ssh_favorite = false;
         self.ssh_enhanced_integration = self
             .config
             .ssh
@@ -3329,6 +3447,15 @@ impl WorkspaceView {
         set_input_value(&self.ssh_hostname, host.hostname, window, cx);
         set_input_value(&self.ssh_port, host.port.to_string(), window, cx);
         set_input_value(&self.ssh_username, host.username, window, cx);
+        set_input_value(
+            &self.ssh_folder,
+            host.folder.clone().unwrap_or_default(),
+            window,
+            cx,
+        );
+        set_input_value(&self.ssh_tags, host.tags.join(", "), window, cx);
+        self.ssh_platform = host.platform;
+        self.ssh_favorite = host.favorite;
         self.ssh_enhanced_integration = host.remote_mode == RemoteMode::Enhanced;
         self.ssh_label
             .update(cx, |input, cx| input.focus(window, cx));
@@ -3339,6 +3466,8 @@ impl WorkspaceView {
         let label = self.ssh_label.read(cx).value().trim().to_owned();
         let hostname = self.ssh_hostname.read(cx).value().trim().to_owned();
         let username = self.ssh_username.read(cx).value().trim().to_owned();
+        let folder = self.ssh_folder.read(cx).value().trim().to_owned();
+        let tags = parse_ssh_tags(&self.ssh_tags.read(cx).value());
         let port_text = self.ssh_port.read(cx).value().trim().to_owned();
         let port = if port_text.is_empty() {
             22
@@ -3363,6 +3492,10 @@ impl WorkspaceView {
         draft.hostname = hostname;
         draft.username = username;
         draft.port = port;
+        draft.folder = (!folder.is_empty()).then_some(folder);
+        draft.tags = tags;
+        draft.platform = self.ssh_platform;
+        draft.favorite = self.ssh_favorite;
         draft.remote_mode = if self.ssh_enhanced_integration {
             RemoteMode::Enhanced
         } else {
@@ -3386,12 +3519,15 @@ impl WorkspaceView {
                         this.ssh_delete_pending = None;
                         this.ssh_hosts.retain(|item| item.id != host.id);
                         this.ssh_hosts.push(host.clone());
-                        this.ssh_hosts
-                            .sort_by(|left, right| left.label.cmp(&right.label));
+                        sort_ssh_hosts_for_manager(&mut this.ssh_hosts);
                         clear_input(&this.ssh_label, window, cx);
                         clear_input(&this.ssh_hostname, window, cx);
                         clear_input(&this.ssh_port, window, cx);
                         clear_input(&this.ssh_username, window, cx);
+                        clear_input(&this.ssh_folder, window, cx);
+                        clear_input(&this.ssh_tags, window, cx);
+                        this.ssh_platform = SshHostPlatform::Auto;
+                        this.ssh_favorite = false;
                         this.settings_notice = Some("SSH host saved locally.".to_owned());
                         cx.notify();
                     }
@@ -3401,6 +3537,52 @@ impl WorkspaceView {
                     }
                 });
             }
+        });
+        self.tasks.push(task);
+    }
+
+    fn toggle_ssh_host_favorite(
+        &mut self,
+        host_id: SshHostId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(host) = self
+            .ssh_hosts
+            .iter()
+            .find(|host| host.id == host_id)
+            .cloned()
+        else {
+            return;
+        };
+        let mut draft = ssh_host_draft_from_existing(&host);
+        draft.favorite = !host.favorite;
+        let receiver = match self.services.ssh.save_host(draft) {
+            Ok(receiver) => receiver,
+            Err(error) => {
+                self.settings_notice = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let result = receiver.recv_async().await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                match result {
+                    Ok(Ok(saved)) => {
+                        this.ssh_hosts.retain(|host| host.id != saved.id);
+                        this.ssh_hosts.push(saved);
+                        sort_ssh_hosts_for_manager(&mut this.ssh_hosts);
+                    }
+                    Ok(Err(error)) => this.settings_notice = Some(error.to_string()),
+                    Err(_) => {
+                        this.settings_notice = Some(
+                            "SSH service stopped before favorite update completed.".to_owned(),
+                        );
+                    }
+                }
+                cx.notify();
+            });
         });
         self.tasks.push(task);
     }
@@ -3448,6 +3630,10 @@ impl WorkspaceView {
                         clear_input(&this.ssh_hostname, window, cx);
                         clear_input(&this.ssh_port, window, cx);
                         clear_input(&this.ssh_username, window, cx);
+                        clear_input(&this.ssh_folder, window, cx);
+                        clear_input(&this.ssh_tags, window, cx);
+                        this.ssh_platform = SshHostPlatform::Auto;
+                        this.ssh_favorite = false;
                         this.settings_notice = Some("SSH host deleted locally.".to_owned());
                     }
                     Ok(Ok(false)) => {
@@ -3828,7 +4014,10 @@ impl WorkspaceView {
 
     fn handle_ssh_event(&mut self, event: SshEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            SshEvent::HostsChanged(hosts) => self.ssh_hosts = hosts,
+            SshEvent::HostsChanged(mut hosts) => {
+                sort_ssh_hosts_for_manager(&mut hosts);
+                self.ssh_hosts = hosts;
+            }
             SshEvent::ConnectionStatus {
                 host_id,
                 status,
@@ -3966,6 +4155,8 @@ impl WorkspaceView {
     fn close_tab_action(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
         if self.screen == WorkspaceScreen::Settings {
             self.close_settings(window, cx);
+        } else if self.screen == WorkspaceScreen::Hosts {
+            self.show_terminal(window, cx);
         } else {
             self.request_close_active(cx);
         }
@@ -4961,19 +5152,11 @@ impl WorkspaceView {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     fn render_ssh_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         // Traceability: the pencil + green check replace the former "Edit" / "Save changes" labels.
-        let query = self.ssh_filter.read(cx).value().to_lowercase();
+        let query = self.ssh_filter.read(cx).value().to_owned();
         let hosts = self
             .ssh_hosts
             .iter()
-            .filter(|host| {
-                query.is_empty()
-                    || host.label.to_lowercase().contains(&query)
-                    || host.display_address().to_lowercase().contains(&query)
-                    || host
-                        .tags
-                        .iter()
-                        .any(|tag| tag.to_lowercase().contains(&query))
-            })
+            .filter(|host| ssh_host_matches_query(host, &query))
             .cloned()
             .collect::<Vec<_>>();
         let remote_entries = self.remote_entries.clone();
@@ -5024,14 +5207,7 @@ impl WorkspaceView {
                                 .hover(|this| this.bg(Palette::surface_raised()))
                                 .child("←")
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.ssh_form_open = false;
-                                    this.ssh_editing_host = None;
-                                    this.ssh_delete_pending = None;
-                                    clear_input(&this.ssh_label, window, cx);
-                                    clear_input(&this.ssh_hostname, window, cx);
-                                    clear_input(&this.ssh_port, window, cx);
-                                    clear_input(&this.ssh_username, window, cx);
-                                    cx.notify();
+                                    this.cancel_ssh_host_form(window, cx);
                                 })),
                         )
                         .child(
@@ -5133,6 +5309,72 @@ impl WorkspaceView {
                         .child(form_input("Hostname", &self.ssh_hostname))
                         .child(form_input("Port", &self.ssh_port))
                         .child(form_input("Username", &self.ssh_username))
+                        .child(form_input("Folder", &self.ssh_folder))
+                        .child(form_input("Tags (comma separated)", &self.ssh_tags))
+                        .child(
+                            div()
+                                .id("ssh-platform-cycle")
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(Palette::border())
+                                .bg(Palette::surface_muted())
+                                .px_2()
+                                .py_2()
+                                .cursor_pointer()
+                                .child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .text_color(Palette::muted())
+                                        .child("Operating system"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .text_color(Palette::foreground())
+                                        .child(ssh_host_platform_editor_label(self.ssh_platform)),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.ssh_platform = next_ssh_host_platform(this.ssh_platform);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("ssh-favorite-toggle")
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(Palette::border())
+                                .bg(Palette::surface_muted())
+                                .px_2()
+                                .py_2()
+                                .cursor_pointer()
+                                .child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .text_color(Palette::muted())
+                                        .child("Favorite"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(if self.ssh_favorite {
+                                            Palette::warning()
+                                        } else {
+                                            Palette::faint()
+                                        })
+                                        .child(if self.ssh_favorite { "★" } else { "☆" }),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.ssh_favorite = !this.ssh_favorite;
+                                    cx.notify();
+                                })),
+                        )
                         .child(
                             div()
                                 .id("ssh-enhanced-integration-toggle")
@@ -6553,8 +6795,11 @@ impl WorkspaceView {
         } else {
             42.0 * zoom
         };
-        let fixed_width =
-            (92.0 + 42.0 + 42.0 + 54.0 + 42.0 + 24.0) * zoom + fullscreen_width + mascot_width;
+        let hosts_manager_width = 76.0 * zoom;
+        let fixed_width = (92.0 + 42.0 + 42.0 + 54.0 + 42.0 + 24.0) * zoom
+            + hosts_manager_width
+            + fullscreen_width
+            + mascot_width;
         let available_width = pixels_max(window.viewport_size().width - px(fixed_width), px(0.0));
         let visible_tab_count = self.tabs.len() + usize::from(self.settings_tab_open);
         let tab_width = if visible_tab_count == 0 {
@@ -7110,6 +7355,38 @@ impl WorkspaceView {
             )
             .child(
                 div()
+                    .id("open-hosts-manager")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap_1()
+                    .w(px(hosts_manager_width))
+                    .h_full()
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .text_size(px(10.0 * zoom))
+                    .text_color(if self.screen == WorkspaceScreen::Hosts {
+                        Palette::accent()
+                    } else {
+                        Palette::muted()
+                    })
+                    .bg(if self.screen == WorkspaceScreen::Hosts {
+                        Palette::surface()
+                    } else {
+                        Palette::background()
+                    })
+                    .hover(|this| {
+                        this.bg(Palette::surface_raised())
+                            .text_color(Palette::foreground())
+                    })
+                    .child("▣")
+                    .child("Hosts")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_hosts_manager(window, cx);
+                    })),
+            )
+            .child(
+                div()
                     .id("toggle-fullscreen-button")
                     .flex()
                     .items_center()
@@ -7574,6 +7851,976 @@ impl WorkspaceView {
                 "Back to terminal",
                 cx.listener(|this, _, window, cx| this.show_terminal(window, cx)),
             ))
+    }
+
+    fn render_hosts_manager(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let selected = self.hosts_manager_section;
+        let content: AnyElement = match selected {
+            HostsManagerSection::Hosts => self.render_hosts_manager_hosts(cx).into_any_element(),
+            section => self
+                .render_hosts_manager_placeholder(section)
+                .into_any_element(),
+        };
+        let editor = if self.ssh_form_open && selected == HostsManagerSection::Hosts {
+            Some(self.render_ssh_host_editor_drawer(cx).into_any_element())
+        } else {
+            None
+        };
+
+        div()
+            .relative()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .bg(Palette::background())
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w(px(228.0))
+                    .min_w(px(228.0))
+                    .max_w(px(228.0))
+                    .h_full()
+                    .border_r_1()
+                    .border_color(Palette::border())
+                    .bg(Palette::surface_muted())
+                    .p_3()
+                    .child(
+                        div()
+                            .px_2()
+                            .pt_2()
+                            .pb_3()
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .text_color(Palette::foreground())
+                                    .child("Connection manager"),
+                            )
+                            .child(
+                                div()
+                                    .mt_1()
+                                    .text_size(px(9.0))
+                                    .text_color(Palette::faint())
+                                    .child("SSH inventory and local connection tools"),
+                            ),
+                    )
+                    .child(div().flex().flex_col().gap_1().children(
+                        HostsManagerSection::ALL.into_iter().enumerate().map(
+                            |(index, (section, icon, label))| {
+                                let active = section == selected;
+                                div()
+                                    .id(("hosts-manager-nav", index))
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .h(px(36.0))
+                                    .rounded_md()
+                                    .px_3()
+                                    .cursor_pointer()
+                                    .bg(if active {
+                                        Palette::surface_raised()
+                                    } else {
+                                        Palette::surface_muted()
+                                    })
+                                    .text_color(if active {
+                                        Palette::foreground()
+                                    } else {
+                                        Palette::muted()
+                                    })
+                                    .hover(|this| {
+                                        this.bg(Palette::surface_raised())
+                                            .text_color(Palette::foreground())
+                                    })
+                                    .child(
+                                        div()
+                                            .w(px(20.0))
+                                            .text_size(px(12.0))
+                                            .text_color(if active {
+                                                Palette::accent()
+                                            } else {
+                                                Palette::faint()
+                                            })
+                                            .child(icon),
+                                    )
+                                    .child(div().text_size(px(10.5)).child(label))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.hosts_manager_section = section;
+                                        this.settings_notice = None;
+                                        cx.notify();
+                                    }))
+                            },
+                        ),
+                    ))
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("hosts-manager-back-terminal")
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .rounded_md()
+                            .px_3()
+                            .py_2()
+                            .cursor_pointer()
+                            .text_size(px(9.5))
+                            .text_color(Palette::muted())
+                            .hover(|this| {
+                                this.bg(Palette::surface_raised())
+                                    .text_color(Palette::foreground())
+                            })
+                            .child("←")
+                            .child("Back to terminal")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.show_terminal(window, cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(content),
+            )
+            .when_some(editor, |this, editor| this.child(editor))
+    }
+
+    fn render_hosts_manager_placeholder(&self, section: HostsManagerSection) -> impl IntoElement {
+        let detail = match section {
+            HostsManagerSection::Hosts => "Managed SSH hosts are available here.",
+            HostsManagerSection::Keychain => {
+                "Credential references stay in the OS keychain. A dedicated keychain browser is not wired in this iteration."
+            }
+            HostsManagerSection::PortForwarding => {
+                "OpenSSH forwarding runtime remains available to the SSH service; this management page is reserved for the dedicated forwarding UI."
+            }
+            HostsManagerSection::Snippets => {
+                "Snippets navigation is reserved so the connection manager can grow without changing its page structure."
+            }
+            HostsManagerSection::KnownHosts => {
+                "Host-key verification continues to use the existing OpenSSH known_hosts flow. A read-only browser is not wired yet."
+            }
+            HostsManagerSection::Logs => {
+                "Connection diagnostics continue to surface through status details and notifications. A dedicated log browser is not wired yet."
+            }
+        };
+        div()
+            .flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .child(
+                div()
+                    .w(px(560.0))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(Palette::border())
+                    .bg(Palette::surface_muted())
+                    .p_5()
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .text_color(Palette::foreground())
+                            .child(section.title()),
+                    )
+                    .child(
+                        div()
+                            .mt_2()
+                            .text_size(px(10.5))
+                            .line_height(px(16.0))
+                            .text_color(Palette::muted())
+                            .child(detail),
+                    ),
+            )
+    }
+
+    fn render_hosts_manager_hosts(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let query = self.hosts_manager_filter.read(cx).value().to_owned();
+        let hosts = self
+            .ssh_hosts
+            .iter()
+            .filter(|host| ssh_host_matches_query(host, &query))
+            .cloned()
+            .collect::<Vec<_>>();
+        let filtered_count = hosts.len();
+        let total_count = self.ssh_hosts.len();
+        let empty = hosts.is_empty();
+        let notice = self.settings_notice.clone();
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_5()
+                    .py_3()
+                    .border_b_1()
+                    .border_color(Palette::border())
+                    .bg(Palette::surface_muted())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_1()
+                            .min_w(px(260.0))
+                            .max_w(px(720.0))
+                            .h(px(34.0))
+                            .rounded_md()
+                            .border_1()
+                            .border_color(Palette::border())
+                            .bg(Palette::background())
+                            .px_3()
+                            .child(Input::new(&self.hosts_manager_filter).appearance(false)),
+                    )
+                    .child(
+                        div()
+                            .id("hosts-manager-import")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .h(px(34.0))
+                            .rounded_md()
+                            .border_1()
+                            .border_color(Palette::border())
+                            .px_3()
+                            .cursor_pointer()
+                            .text_size(px(9.5))
+                            .text_color(Palette::muted())
+                            .hover(|this| {
+                                this.bg(Palette::surface_raised())
+                                    .text_color(Palette::foreground())
+                            })
+                            .child("Import SSH config")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.import_ssh_config(window, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("hosts-manager-config-folder")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .h(px(34.0))
+                            .rounded_md()
+                            .border_1()
+                            .border_color(Palette::border())
+                            .px_3()
+                            .cursor_pointer()
+                            .text_size(px(9.5))
+                            .text_color(Palette::muted())
+                            .hover(|this| {
+                                this.bg(Palette::surface_raised())
+                                    .text_color(Palette::foreground())
+                            })
+                            .child("Config folder")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_ssh_configuration_folder(cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("hosts-manager-new-host")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap_1()
+                            .h(px(34.0))
+                            .rounded_md()
+                            .bg(Palette::accent())
+                            .px_3()
+                            .cursor_pointer()
+                            .text_size(px(9.5))
+                            .text_color(Palette::background())
+                            .hover(|this| this.opacity(0.9))
+                            .child("+")
+                            .child("New host")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.begin_new_ssh_host(window, cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_5()
+                    .pt_5()
+                    .pb_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_end()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(15.0))
+                                    .text_color(Palette::foreground())
+                                    .child("Hosts"),
+                            )
+                            .child(
+                                div()
+                                    .pb(px(1.0))
+                                    .text_size(px(9.0))
+                                    .text_color(Palette::faint())
+                                    .child(if query.trim().is_empty() {
+                                        format!("{total_count} saved")
+                                    } else {
+                                        format!("{filtered_count} of {total_count}")
+                                    }),
+                            ),
+                    )
+                    .when_some(notice, |this, notice| {
+                        this.child(
+                            div()
+                                .max_w(px(520.0))
+                                .text_size(px(8.5))
+                                .text_color(Palette::muted())
+                                .child(ellipsize_middle(&notice, 76)),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .px_5()
+                    .pb_5()
+                    .when(empty, |this| {
+                        this.child(
+                            div()
+                                .mt_8()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap_2()
+                                .text_color(Palette::muted())
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .text_color(Palette::foreground())
+                                        .child(if total_count == 0 {
+                                            "No saved hosts yet"
+                                        } else {
+                                            "No hosts match this search"
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .child(if total_count == 0 {
+                                            "Create a managed host or import aliases from ~/.ssh/config."
+                                        } else {
+                                            "Search by display name, address, user, folder, tag, or operating system."
+                                        }),
+                                ),
+                        )
+                    })
+                    .when(!empty, |this| {
+                        this.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_start()
+                                .gap_3()
+                                .children(hosts.into_iter().enumerate().map(|(index, host)| {
+                                    let host_id = host.id;
+                                    let edit_host = host.clone();
+                                    let favorite = host.favorite;
+                                    let address = host.display_address();
+                                    let folder = host.folder.clone();
+                                    let tags = host.tags.clone();
+                                    let platform = displayed_ssh_host_platform(
+                                        &host,
+                                        self.ssh_runtime_platform(host_id, cx),
+                                    );
+                                    let platform_color = ssh_host_platform_color(platform);
+                                    let broker_status = self
+                                        .ssh_status
+                                        .get(&host_id)
+                                        .copied()
+                                        .unwrap_or(ConnectionStatus::Offline);
+                                    let connecting = self.ssh_connecting == Some(host_id)
+                                        || matches!(
+                                            broker_status,
+                                            ConnectionStatus::Resolving
+                                                | ConnectionStatus::TrustRequired
+                                                | ConnectionStatus::Authenticating
+                                                | ConnectionStatus::Reconnecting
+                                                | ConnectionStatus::Closing
+                                        );
+                                    let presence = self.ssh_tab_presence(host_id, cx);
+                                    let (status_label, connection_color) =
+                                        ssh_presence_status(presence, broker_status, connecting);
+                                    let tab_summary = if presence.live_count > 0 {
+                                        Some(format!(
+                                            "{} live {}",
+                                            presence.live_count,
+                                            if presence.live_count == 1 { "tab" } else { "tabs" }
+                                        ))
+                                    } else if presence.dormant_count > 0 {
+                                        Some(format!("{} archived", presence.dormant_count))
+                                    } else if presence.ended_count > 0 {
+                                        Some(format!("{} ended", presence.ended_count))
+                                    } else {
+                                        None
+                                    };
+
+                                    div()
+                                        .id(("hosts-manager-card", index))
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_w(px(310.0))
+                                        .max_w(px(430.0))
+                                        .min_h(px(126.0))
+                                        .rounded_lg()
+                                        .border_1()
+                                        .border_color(Palette::border())
+                                        .bg(Palette::surface_muted())
+                                        .p_3()
+                                        .cursor_pointer()
+                                        .hover(|this| {
+                                            this.bg(Palette::surface_raised())
+                                                .border_color(rgba_opacity(Palette::accent(), 0.45))
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if presence.has_live_session() {
+                                                let _ = this.open_existing_ssh_tab(host_id, window, cx);
+                                            } else {
+                                                this.connect_new_ssh_session(host_id, window, cx);
+                                            }
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_start()
+                                                .gap_3()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .size(px(44.0))
+                                                        .rounded_lg()
+                                                        .bg(platform_color)
+                                                        .text_size(px(15.0))
+                                                        .text_color(Palette::foreground())
+                                                        .child(ssh_host_platform_icon(platform)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(11.5))
+                                                                .text_color(Palette::foreground())
+                                                                .overflow_hidden()
+                                                                .whitespace_nowrap()
+                                                                .text_ellipsis()
+                                                                .child(host.label.clone()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .mt_1()
+                                                                .text_size(px(9.0))
+                                                                .text_color(Palette::muted())
+                                                                .overflow_hidden()
+                                                                .whitespace_nowrap()
+                                                                .text_ellipsis()
+                                                                .child(address),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .mt_1()
+                                                                .text_size(px(8.0))
+                                                                .text_color(Palette::faint())
+                                                                .child(ssh_host_platform_card_label(platform)),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1()
+                                                        .child(
+                                                            div()
+                                                                .id(("favorite-ssh-host", index))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .size(px(26.0))
+                                                                .rounded_md()
+                                                                .cursor_pointer()
+                                                                .text_size(px(13.0))
+                                                                .text_color(if favorite {
+                                                                    Palette::warning()
+                                                                } else {
+                                                                    Palette::faint()
+                                                                })
+                                                                .hover(|this| this.bg(Palette::surface()))
+                                                                .child(if favorite { "★" } else { "☆" })
+                                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.toggle_ssh_host_favorite(host_id, window, cx);
+                                                                })),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id(("edit-hosts-manager-host", index))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .size(px(26.0))
+                                                                .rounded_md()
+                                                                .cursor_pointer()
+                                                                .text_size(px(11.0))
+                                                                .text_color(Palette::muted())
+                                                                .hover(|this| {
+                                                                    this.bg(Palette::surface())
+                                                                        .text_color(Palette::foreground())
+                                                                })
+                                                                .child("✎")
+                                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.begin_edit_ssh_host(edit_host.clone(), window, cx);
+                                                                })),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .mt_3()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1()
+                                                        .child(
+                                                            div()
+                                                                .size(px(6.0))
+                                                                .rounded_full()
+                                                                .bg(connection_color),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(8.5))
+                                                                .text_color(Palette::muted())
+                                                                .child(status_label),
+                                                        ),
+                                                )
+                                                .when_some(tab_summary, |this, summary| {
+                                                    this.child(
+                                                        div()
+                                                            .text_size(px(8.0))
+                                                            .text_color(Palette::faint())
+                                                            .child(summary),
+                                                    )
+                                                }),
+                                        )
+                                        .when(folder.is_some() || !tags.is_empty(), |this| {
+                                            this.child(
+                                                div()
+                                                    .mt_2()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .when_some(folder, |this, folder| {
+                                                        this.child(host_meta_chip(format!("⌂ {folder}")))
+                                                    })
+                                                    .children(
+                                                        tags.into_iter()
+                                                            .take(3)
+                                                            .map(host_meta_chip),
+                                                    ),
+                                            )
+                                        })
+                                })),
+                        )
+                    }),
+            )
+    }
+
+    fn render_ssh_host_editor_drawer(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let editing_host = self.ssh_editing_host;
+        let title = if editing_host.is_some() {
+            "Edit SSH host"
+        } else {
+            "New SSH host"
+        };
+        let platform = self.ssh_platform;
+        let favorite = self.ssh_favorite;
+        let enhanced = self.ssh_enhanced_integration;
+        let confirming_delete = editing_host.is_some_and(|id| self.ssh_delete_pending == Some(id));
+
+        div()
+            .id("ssh-host-editor-drawer")
+            .absolute()
+            .top_0()
+            .right_0()
+            .bottom_0()
+            .w(px(404.0))
+            .min_w(px(404.0))
+            .max_w(px(404.0))
+            .flex()
+            .flex_col()
+            .border_l_1()
+            .border_color(Palette::border())
+            .bg(Palette::surface_muted())
+            .shadow_lg()
+            .occlude()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_4()
+                    .py_3()
+                    .border_b_1()
+                    .border_color(Palette::border())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(Palette::foreground())
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .mt_1()
+                                    .text_size(px(8.5))
+                                    .text_color(Palette::faint())
+                                    .child("Saved locally in the infrastructure workspace"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("close-ssh-host-editor-drawer")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(28.0))
+                            .rounded_md()
+                            .cursor_pointer()
+                            .text_size(px(14.0))
+                            .text_color(Palette::muted())
+                            .hover(|this| {
+                                this.bg(Palette::surface_raised())
+                                    .text_color(Palette::foreground())
+                            })
+                            .child("×")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.cancel_ssh_host_form(window, cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .p_4()
+                    .gap_3()
+                    .child(form_input("Label", &self.ssh_label))
+                    .child(form_input("Hostname", &self.ssh_hostname))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(form_input("Port", &self.ssh_port)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(form_input("Username", &self.ssh_username)),
+                            ),
+                    )
+                    .child(form_input("Folder", &self.ssh_folder))
+                    .child(form_input("Tags (comma separated)", &self.ssh_tags))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(9.0))
+                                    .text_color(Palette::faint())
+                                    .child("Operating system"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .children(
+                                        SSH_HOST_PLATFORM_OPTIONS
+                                            .into_iter()
+                                            .enumerate()
+                                            .map(|(index, option)| {
+                                                let selected = option == platform;
+                                                div()
+                                                    .id(("ssh-platform-option", index))
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .rounded_md()
+                                                    .border_1()
+                                                    .border_color(if selected {
+                                                        ssh_host_platform_color(option)
+                                                    } else {
+                                                        Palette::border()
+                                                    })
+                                                    .bg(if selected {
+                                                        rgba_opacity(
+                                                            ssh_host_platform_color(option),
+                                                            0.18,
+                                                        )
+                                                    } else {
+                                                        Palette::background()
+                                                    })
+                                                    .px_2()
+                                                    .py_1()
+                                                    .cursor_pointer()
+                                                    .text_size(px(8.5))
+                                                    .text_color(if selected {
+                                                        Palette::foreground()
+                                                    } else {
+                                                        Palette::muted()
+                                                    })
+                                                    .child(ssh_host_platform_icon(option))
+                                                    .child(ssh_host_platform_editor_label(option))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.ssh_platform = option;
+                                                        cx.notify();
+                                                    }))
+                                            }),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("ssh-host-editor-favorite")
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(if favorite {
+                                rgba_opacity(Palette::warning(), 0.65)
+                            } else {
+                                Palette::border()
+                            })
+                            .bg(Palette::background())
+                            .px_3()
+                            .py_2()
+                            .cursor_pointer()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_size(px(9.5))
+                                            .text_color(Palette::foreground())
+                                            .child("Favorite host"),
+                                    )
+                                    .child(
+                                        div()
+                                            .mt_1()
+                                            .text_size(px(8.0))
+                                            .text_color(Palette::faint())
+                                            .child("Favorites stay at the top of the host inventory."),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(15.0))
+                                    .text_color(if favorite {
+                                        Palette::warning()
+                                    } else {
+                                        Palette::faint()
+                                    })
+                                    .child(if favorite { "★" } else { "☆" }),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.ssh_favorite = !this.ssh_favorite;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("ssh-host-editor-enhanced")
+                            .flex()
+                            .items_start()
+                            .gap_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(if enhanced {
+                                Palette::accent()
+                            } else {
+                                Palette::border()
+                            })
+                            .bg(if enhanced {
+                                rgba_opacity(Palette::accent(), 0.08)
+                            } else {
+                                Palette::background()
+                            })
+                            .p_3()
+                            .cursor_pointer()
+                            .child(
+                                div()
+                                    .w(px(18.0))
+                                    .text_color(if enhanced {
+                                        Palette::accent()
+                                    } else {
+                                        Palette::faint()
+                                    })
+                                    .child(if enhanced { "✓" } else { "○" }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_size(px(9.5))
+                                            .text_color(Palette::foreground())
+                                            .child("Enhanced Bash blocks"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(8.0))
+                                            .line_height(px(13.0))
+                                            .text_color(Palette::muted())
+                                            .child(
+                                                "Use the ephemeral remote integration for native composer and semantic blocks; unsupported hosts fall back to classic SSH.",
+                                            ),
+                                    ),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.ssh_enhanced_integration = !this.ssh_enhanced_integration;
+                                cx.notify();
+                            })),
+                    )
+                    .when_some(editing_host, |this, host_id| {
+                        this.child(
+                            div()
+                                .id("ssh-host-editor-delete")
+                                .mt_2()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(Palette::danger())
+                                .bg(if confirming_delete {
+                                    Palette::danger()
+                                } else {
+                                    Palette::danger_soft()
+                                })
+                                .px_3()
+                                .py_2()
+                                .cursor_pointer()
+                                .text_size(px(9.0))
+                                .text_color(if confirming_delete {
+                                    Palette::background()
+                                } else {
+                                    Palette::danger()
+                                })
+                                .child(if confirming_delete {
+                                    "Confirm delete host"
+                                } else {
+                                    "Delete host"
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.delete_ssh_host(host_id, window, cx);
+                                })),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
+                    .px_4()
+                    .py_3()
+                    .border_t_1()
+                    .border_color(Palette::border())
+                    .child(
+                        div()
+                            .id("cancel-ssh-host-editor")
+                            .rounded_md()
+                            .border_1()
+                            .border_color(Palette::border())
+                            .px_3()
+                            .py_2()
+                            .cursor_pointer()
+                            .text_size(px(9.0))
+                            .text_color(Palette::muted())
+                            .hover(|this| this.bg(Palette::surface_raised()))
+                            .child("Cancel")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.cancel_ssh_host_form(window, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("save-ssh-host-editor")
+                            .rounded_md()
+                            .bg(Palette::accent())
+                            .px_4()
+                            .py_2()
+                            .cursor_pointer()
+                            .text_size(px(9.0))
+                            .text_color(Palette::background())
+                            .hover(|this| this.opacity(0.9))
+                            .child(if editing_host.is_some() {
+                                "Save changes"
+                            } else {
+                                "Add host"
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.save_ssh_host(window, cx);
+                            })),
+                    ),
+            )
     }
 
     fn render_settings(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -8890,7 +10137,7 @@ impl WorkspaceView {
                 ),
             SettingsSection::KeyboardShortcuts => header
                 .child(shortcut_row("New tab", "⌘T"))
-                .child(shortcut_row("Close tab / Settings", "⌘W"))
+                .child(shortcut_row("Close tab / virtual page", "⌘W"))
                 .child(shortcut_row("Reopen closed tab", "⇧⌘T"))
                 .child(shortcut_row("Switch tab", "Ctrl+Tab"))
                 .child(shortcut_row("History search", "Ctrl+R"))
@@ -9927,6 +11174,9 @@ impl Render for WorkspaceView {
                             },
                         ),
                 )
+            })
+            .when(self.screen == WorkspaceScreen::Hosts, |this| {
+                this.child(self.render_hosts_manager(cx))
             })
             .when(self.screen == WorkspaceScreen::Settings, |this| {
                 this.child(self.render_settings(cx))
@@ -11027,6 +12277,19 @@ fn form_input(label: &'static str, input: &Entity<InputState>) -> impl IntoEleme
         )
 }
 
+fn host_meta_chip(label: String) -> impl IntoElement {
+    div()
+        .rounded_md()
+        .border_1()
+        .border_color(Palette::border())
+        .bg(Palette::background())
+        .px_2()
+        .py(px(2.0))
+        .text_size(px(8.0))
+        .text_color(Palette::faint())
+        .child(label)
+}
+
 fn ssh_host_draft_from_existing(host: &SshHost) -> SshHostDraft {
     SshHostDraft {
         id: Some(host.id),
@@ -11037,6 +12300,7 @@ fn ssh_host_draft_from_existing(host: &SshHost) -> SshHostDraft {
         ssh_config_alias: host.ssh_config_alias.clone(),
         folder: host.folder.clone(),
         tags: host.tags.clone(),
+        platform: host.platform,
         favorite: host.favorite,
         auth_mode: host.auth_mode,
         identity_file: host.identity_file.clone(),
@@ -11048,6 +12312,240 @@ fn ssh_host_draft_from_existing(host: &SshHost) -> SshHostDraft {
         host_key_policy: host.host_key_policy,
         color: host.color.clone(),
     }
+}
+
+fn parse_ssh_tags(value: &str) -> Vec<String> {
+    let mut tags = Vec::new();
+    for tag in value
+        .split(',')
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty())
+    {
+        if tags
+            .iter()
+            .any(|known: &String| known.eq_ignore_ascii_case(tag))
+        {
+            continue;
+        }
+        tags.push(tag.chars().take(64).collect());
+        if tags.len() == 32 {
+            break;
+        }
+    }
+    tags
+}
+
+fn ssh_host_matches_query(host: &SshHost, query: &str) -> bool {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return true;
+    }
+    let platform = resolved_ssh_host_platform(host);
+    let platform_label = ssh_host_platform_card_label(platform).to_lowercase();
+    host.label.to_lowercase().contains(&query)
+        || host.hostname.to_lowercase().contains(&query)
+        || host.username.to_lowercase().contains(&query)
+        || host.display_address().to_lowercase().contains(&query)
+        || host
+            .ssh_config_alias
+            .as_deref()
+            .is_some_and(|alias| alias.to_lowercase().contains(&query))
+        || host
+            .folder
+            .as_deref()
+            .is_some_and(|folder| folder.to_lowercase().contains(&query))
+        || host
+            .tags
+            .iter()
+            .any(|tag| tag.to_lowercase().contains(&query))
+        || platform_label.contains(&query)
+}
+
+fn ssh_host_platform_from_remote(value: &str) -> Option<SshHostPlatform> {
+    let normalized = value.trim().to_ascii_lowercase();
+    if normalized.starts_with("ubuntu") {
+        Some(SshHostPlatform::Ubuntu)
+    } else if normalized.starts_with("debian") || normalized.starts_with("raspbian") {
+        Some(SshHostPlatform::Debian)
+    } else if normalized.starts_with("fedora") {
+        Some(SshHostPlatform::Fedora)
+    } else if normalized.starts_with("rhel")
+        || normalized.starts_with("redhat")
+        || normalized.starts_with("rocky")
+        || normalized.starts_with("alma")
+    {
+        Some(SshHostPlatform::Rhel)
+    } else if normalized.starts_with("centos") {
+        Some(SshHostPlatform::Centos)
+    } else if normalized.starts_with("alpine") {
+        Some(SshHostPlatform::Alpine)
+    } else if normalized == "arch" || normalized.starts_with("archlinux") {
+        Some(SshHostPlatform::Arch)
+    } else if matches!(normalized.as_str(), "darwin" | "mac" | "macos" | "osx")
+        || normalized.starts_with("darwin")
+    {
+        Some(SshHostPlatform::Macos)
+    } else if normalized.starts_with("windows") || normalized.starts_with("win32") {
+        Some(SshHostPlatform::Windows)
+    } else if normalized.starts_with("linux") || normalized.starts_with("amzn") {
+        Some(SshHostPlatform::Linux)
+    } else {
+        None
+    }
+}
+
+fn inferred_ssh_host_platform(host: &SshHost) -> SshHostPlatform {
+    let mut hints = Vec::new();
+    hints.push(host.label.as_str());
+    hints.push(host.hostname.as_str());
+    if let Some(alias) = host.ssh_config_alias.as_deref() {
+        hints.push(alias);
+    }
+    if let Some(folder) = host.folder.as_deref() {
+        hints.push(folder);
+    }
+    hints.extend(host.tags.iter().map(String::as_str));
+
+    for hint in hints {
+        for token in hint
+            .to_lowercase()
+            .split(|character: char| !character.is_ascii_alphanumeric())
+            .filter(|token| !token.is_empty())
+        {
+            if token.starts_with("ubuntu") {
+                return SshHostPlatform::Ubuntu;
+            }
+            if token.starts_with("debian") {
+                return SshHostPlatform::Debian;
+            }
+            if token.starts_with("fedora") {
+                return SshHostPlatform::Fedora;
+            }
+            if token.starts_with("rhel") || token.starts_with("redhat") {
+                return SshHostPlatform::Rhel;
+            }
+            if token.starts_with("centos") {
+                return SshHostPlatform::Centos;
+            }
+            if token.starts_with("alpine") {
+                return SshHostPlatform::Alpine;
+            }
+            if token == "arch" || token.starts_with("archlinux") {
+                return SshHostPlatform::Arch;
+            }
+            if token == "mac" || token.starts_with("macos") || token.starts_with("darwin") {
+                return SshHostPlatform::Macos;
+            }
+            if token.starts_with("windows") || token.starts_with("winserver") {
+                return SshHostPlatform::Windows;
+            }
+            if token == "linux" {
+                return SshHostPlatform::Linux;
+            }
+        }
+    }
+    SshHostPlatform::Auto
+}
+
+fn resolved_ssh_host_platform(host: &SshHost) -> SshHostPlatform {
+    if host.platform == SshHostPlatform::Auto {
+        inferred_ssh_host_platform(host)
+    } else {
+        host.platform
+    }
+}
+
+fn displayed_ssh_host_platform(
+    host: &SshHost,
+    runtime: Option<SshHostPlatform>,
+) -> SshHostPlatform {
+    if host.platform == SshHostPlatform::Auto {
+        runtime.unwrap_or_else(|| inferred_ssh_host_platform(host))
+    } else {
+        host.platform
+    }
+}
+
+const fn next_ssh_host_platform(platform: SshHostPlatform) -> SshHostPlatform {
+    match platform {
+        SshHostPlatform::Auto => SshHostPlatform::Linux,
+        SshHostPlatform::Linux => SshHostPlatform::Ubuntu,
+        SshHostPlatform::Ubuntu => SshHostPlatform::Debian,
+        SshHostPlatform::Debian => SshHostPlatform::Fedora,
+        SshHostPlatform::Fedora => SshHostPlatform::Rhel,
+        SshHostPlatform::Rhel => SshHostPlatform::Centos,
+        SshHostPlatform::Centos => SshHostPlatform::Alpine,
+        SshHostPlatform::Alpine => SshHostPlatform::Arch,
+        SshHostPlatform::Arch => SshHostPlatform::Macos,
+        SshHostPlatform::Macos => SshHostPlatform::Windows,
+        SshHostPlatform::Windows => SshHostPlatform::Auto,
+    }
+}
+
+const fn ssh_host_platform_editor_label(platform: SshHostPlatform) -> &'static str {
+    match platform {
+        SshHostPlatform::Auto => "Auto detect",
+        SshHostPlatform::Linux => "Linux",
+        SshHostPlatform::Ubuntu => "Ubuntu",
+        SshHostPlatform::Debian => "Debian",
+        SshHostPlatform::Fedora => "Fedora",
+        SshHostPlatform::Rhel => "RHEL",
+        SshHostPlatform::Centos => "CentOS",
+        SshHostPlatform::Alpine => "Alpine",
+        SshHostPlatform::Arch => "Arch Linux",
+        SshHostPlatform::Macos => "macOS",
+        SshHostPlatform::Windows => "Windows",
+    }
+}
+
+const fn ssh_host_platform_card_label(platform: SshHostPlatform) -> &'static str {
+    if matches!(platform, SshHostPlatform::Auto) {
+        "Server"
+    } else {
+        ssh_host_platform_editor_label(platform)
+    }
+}
+
+const fn ssh_host_platform_icon(platform: SshHostPlatform) -> &'static str {
+    match platform {
+        SshHostPlatform::Auto => "◇",
+        SshHostPlatform::Linux => "L",
+        SshHostPlatform::Ubuntu => "U",
+        SshHostPlatform::Debian => "D",
+        SshHostPlatform::Fedora => "F",
+        SshHostPlatform::Rhel => "R",
+        SshHostPlatform::Centos => "C",
+        SshHostPlatform::Alpine => "A",
+        SshHostPlatform::Arch => "Λ",
+        SshHostPlatform::Macos => "⌘",
+        SshHostPlatform::Windows => "⊞",
+    }
+}
+
+fn ssh_host_platform_color(platform: SshHostPlatform) -> gpui::Rgba {
+    match platform {
+        SshHostPlatform::Auto => Palette::accent_soft(),
+        SshHostPlatform::Linux => gpui::rgb(0x006d_6848),
+        SshHostPlatform::Ubuntu => gpui::rgb(0x00c8_4f26),
+        SshHostPlatform::Debian => gpui::rgb(0x0091_2441),
+        SshHostPlatform::Fedora => gpui::rgb(0x003f_7cac),
+        SshHostPlatform::Rhel => gpui::rgb(0x00a7_3333),
+        SshHostPlatform::Centos => gpui::rgb(0x006e_4a78),
+        SshHostPlatform::Alpine => gpui::rgb(0x0034_6683),
+        SshHostPlatform::Arch => gpui::rgb(0x002e_789c),
+        SshHostPlatform::Macos => gpui::rgb(0x005f_6a73),
+        SshHostPlatform::Windows => gpui::rgb(0x002d_6f9f),
+    }
+}
+
+fn sort_ssh_hosts_for_manager(hosts: &mut [SshHost]) {
+    hosts.sort_by(|left, right| {
+        right
+            .favorite
+            .cmp(&left.favorite)
+            .then_with(|| right.last_connected_at.cmp(&left.last_connected_at))
+            .then_with(|| left.label.cmp(&right.label))
+    });
 }
 
 fn set_input_value(
@@ -11068,7 +12566,6 @@ fn clear_input(input: &Entity<InputState>, window: &mut Window, cx: &mut gpui::A
     });
 }
 
-#[cfg(test)]
 fn connection_status_label(status: ConnectionStatus) -> &'static str {
     match status {
         ConnectionStatus::Offline => "offline",
@@ -11083,7 +12580,6 @@ fn connection_status_label(status: ConnectionStatus) -> &'static str {
     }
 }
 
-#[cfg(test)]
 fn ssh_presence_status(
     presence: SshTabPresence,
     broker_status: ConnectionStatus,
@@ -11110,7 +12606,6 @@ fn ssh_presence_status(
     ("ready", Palette::accent())
 }
 
-#[cfg(test)]
 fn status_color(status: ConnectionStatus) -> gpui::Rgba {
     match status {
         ConnectionStatus::Connected => Palette::success(),
@@ -11316,13 +12811,110 @@ mod tests {
     use super::{
         MASCOT_EFFECTIVE_MAX_FPS, SettingsSection, SshTabPresence,
         WORKSPACE_TOPOLOGY_IDLE_POLL_INTERVAL, WORKSPACE_TOPOLOGY_POLL_INTERVAL,
-        ai_provider_selection_label, ellipsize_middle, format_bytes, mascot_frame_delay,
-        mascot_state_needs_animation, remote_path_display, settings_section_matches,
-        side_panel_visible_for_terminal_surface, ssh_presence_status, tail_tab_title,
+        ai_provider_selection_label, displayed_ssh_host_platform, ellipsize_middle, format_bytes,
+        inferred_ssh_host_platform, mascot_frame_delay, mascot_state_needs_animation,
+        parse_ssh_tags, remote_path_display, resolved_ssh_host_platform, settings_section_matches,
+        side_panel_visible_for_terminal_surface, ssh_host_matches_query,
+        ssh_host_platform_from_remote, ssh_presence_status, tail_tab_title,
     };
     use nexus_domain::AiProviderProfile;
     use nexus_mascot::MascotState;
-    use nexus_ssh::{ConnectionStatus, RemotePath};
+    use nexus_ssh::{
+        AuthMode, ConnectionStatus, HostKeyPolicy, RemoteMode, RemotePath, SshHost, SshHostId,
+        SshHostPlatform,
+    };
+    use time::OffsetDateTime;
+
+    fn ssh_host_for_manager_test() -> SshHost {
+        SshHost {
+            id: SshHostId::default(),
+            label: "Production API".to_owned(),
+            hostname: "api.prod.example.com".to_owned(),
+            port: 2222,
+            username: "deploy".to_owned(),
+            ssh_config_alias: Some("prod-api".to_owned()),
+            folder: Some("production/web".to_owned()),
+            tags: vec!["api".to_owned(), "eu-west".to_owned()],
+            platform: SshHostPlatform::Ubuntu,
+            favorite: true,
+            auth_mode: AuthMode::Auto,
+            identity_file: None,
+            keychain_ref: None,
+            proxy_jump: None,
+            initial_remote_path: None,
+            remote_shell: None,
+            remote_mode: RemoteMode::Classic,
+            host_key_policy: HostKeyPolicy::Ask,
+            color: None,
+            last_connected_at: None,
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            updated_at: OffsetDateTime::UNIX_EPOCH,
+        }
+    }
+
+    #[test]
+    fn ssh_host_manager_searches_name_address_folder_tags_alias_and_platform() {
+        let host = ssh_host_for_manager_test();
+        for query in [
+            "ubuntu",
+            "api.prod",
+            "deploy@api.prod.example.com:2222",
+            "production/web",
+            "eu-west",
+            "prod-api",
+        ] {
+            assert!(ssh_host_matches_query(&host, query), "query {query:?}");
+        }
+        assert!(!ssh_host_matches_query(&host, "staging"));
+    }
+
+    #[test]
+    fn ssh_host_runtime_platform_maps_verified_remote_metadata() {
+        assert_eq!(
+            ssh_host_platform_from_remote("ubuntu"),
+            Some(SshHostPlatform::Ubuntu)
+        );
+        assert_eq!(
+            ssh_host_platform_from_remote("darwin23.5"),
+            Some(SshHostPlatform::Macos)
+        );
+        assert_eq!(ssh_host_platform_from_remote("freebsd"), None);
+    }
+
+    #[test]
+    fn ssh_host_platform_auto_infers_inventory_hints_but_explicit_value_wins() {
+        let mut host = ssh_host_for_manager_test();
+        host.platform = SshHostPlatform::Auto;
+        host.tags.push("ubuntu".to_owned());
+        assert_eq!(inferred_ssh_host_platform(&host), SshHostPlatform::Ubuntu);
+        assert_eq!(resolved_ssh_host_platform(&host), SshHostPlatform::Ubuntu);
+        assert_eq!(
+            displayed_ssh_host_platform(&host, Some(SshHostPlatform::Fedora)),
+            SshHostPlatform::Fedora
+        );
+
+        host.platform = SshHostPlatform::Debian;
+        assert_eq!(resolved_ssh_host_platform(&host), SshHostPlatform::Debian);
+        assert_eq!(
+            displayed_ssh_host_platform(&host, Some(SshHostPlatform::Ubuntu)),
+            SshHostPlatform::Debian
+        );
+    }
+
+    #[test]
+    fn ssh_host_tag_parser_trims_deduplicates_and_bounds_input() {
+        let tags = parse_ssh_tags(" prod, API, api, eu-west ,, ");
+        assert_eq!(
+            tags,
+            vec!["prod".to_owned(), "API".to_owned(), "eu-west".to_owned()]
+        );
+
+        let too_many = (0..40)
+            .map(|index| format!("tag-{index}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(parse_ssh_tags(&too_many).len(), 32);
+    }
 
     #[test]
     fn alternate_screen_temporarily_suppresses_side_panel_without_changing_normal_modes() {
