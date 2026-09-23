@@ -319,6 +319,56 @@ UI действует со следующей же записи.
 просмотрщика логов внутри приложения нет (открывается папка). `RUST_LOG`, если он задан явно,
 по-прежнему имеет приоритет над настройкой уровня.
 
+### 2.10 Архив `open-sessions.json`: реальный размер и минимальная стабилизация
+
+Проверен **реальный** файл пользователя, а не только константы в коде:
+
+- путь: `~/Library/Application Support/dev.nexus.NexusTerminal/open-sessions.json`;
+- на момент проверки: **29 713 325 байт = 28,34 MiB**, 7 вкладок, 147 блоков;
+- самые тяжёлые блоки: два `just run` — 19 996 и 19 997 строк, по **10,36 MiB** каждый;
+- эти два блока дали **20,71 MiB** файла, то есть около 70% архива;
+- в самом большом блоке распределение было таким: `cell_widths` 43,0%, `style` 30,7%, `text` 15,4%,
+  envelopes строк 3,5%, hyperlinks 3,3%; это не «слишком много метаданных вкладок», а повторение
+  стилизованного вывода на каждой строке;
+- лимит `MAX_PERSISTED_BLOCKS_PER_TAB = 500` не был причиной: максимум в одной вкладке — 80 блоков;
+- текущий `MAX_PERSISTED_OUTPUT_PER_TAB = 4 MiB` тоже не сработал как ожидаемый предохранитель,
+  потому что он измеряет **plain-text bytes**, а сериализуется значительно более тяжёлый
+  styled output. В итоге два блока прошли byte-budget по plain text, но заняли 20,7 MiB JSON.
+
+Сделано минимальное изменение по модели Warp, а не грубое урезание всей истории:
+
+1. Добавлен per-block cap **5000 строк**, ровно как Warp (`MAX_SERIALIZED_STYLIZED_OUTPUT_LINES`).
+   Сохраняется **последний хвост** каждого большого блока; `output_start_line`,
+   `output_total_lines` и `output_truncated_before` явно отмечают, что начало не восстановлено.
+2. Default-valued поля `TextStyle`, `null` hyperlink, пустой `cell_widths` и `wrapped = false` больше
+   не сериализуются. `#[serde(default)]` восстанавливает их при чтении, поэтому это совместимо с
+   существующими файлами.
+3. Формат поднят с версии 1 до версии 2. Reader принимает v1 и v2, отвергает только будущую версию;
+   тесты проверяют загрузку v1 и upgrade при следующем сохранении.
+
+На копии **реального** файла симуляция этих двух изменений дала:
+
+- только omit default style fields: **28,34 → 16,82 MiB** (−43,1%);
+- только cap 5000 lines/block: **28,34 → 17,44 MiB** (−41,0%);
+- оба изменения: **28,34 → 9,75 MiB** (−65,6%);
+- cap затронул 2 блока и отбросил 29 993 старые строки, оставив хвосты по 5000 строк.
+
+Рабочий файл пользователя **не изменялся**. На его будущей записи новый код даст другой размер;
+миграция автоматически произойдёт обычной записью topology. Решение не понижает число
+восстанавливаемых блоков и не отбрасывает историю всех вкладок из-за одного шумного процесса.
+
+### 2.11 Финальная стабилизация: что реально проверено
+
+После добавления per-block cap и компактной сериализации выполнено:
+
+- `bash scripts/cargo-nexus.sh check -p nexus-activity -p nexus-domain -p nexus-ui --all-targets` — **PASS**;
+- `bash scripts/cargo-nexus.sh test -p nexus-activity -p nexus-domain -p nexus-ui --all-features` — **PASS**:
+  9 + 48 + 186 тестов, 0 failed;
+- отдельные тесты проверяют: v1 archive load, future schema rejection, style round-trip,
+  5000-line tail, line offsets and truncation flag;
+- после cleanup прототип native notifications не оставлен в workspace: item 5 **не объявляется
+  выполненным** и не добавляет недопроверенный FFI в стабильный diff.
+
 ---
 
 ## 3. Восстановление проходимости нативных gates (важно)
@@ -393,8 +443,8 @@ mascot-анимации в более поздних итерациях. **Не 
 
 | № задания | Что | Почему не в этой итерации |
 |---|---|---|
-| 5 | Клик по уведомлению должен открывать терминал | **Варианты реализации — в §8.5.** Данных не требуется; нужно решение по способу (A/B/C/D). |
-| 4, 6, 12 | Зависания вкладок, «Warming up terminal» без выхода, схлопывание вывода | Данные подтвердили, *где* искать: «Warming up» — это фаза `ClassicFallbackReady` (в норме живёт ~1 мс), а все восемь очередей в снимке пусты, потому что зависание не было поймано. Нужен снимок, снятый **в момент** зависания. Слепая правка `pane.rs` (~30k строк) без этого недопустима. **Инфраструктура для поимки зависания добавлена в §2.9**: одноразовый watchdog бутстрапа с dwell-временем фазы и файловое логирование, доступное из упакованного `.app`. Сам фикс по-прежнему ждёт лог с живого зависания. |
+| 5 | Клик по уведомлению должен открывать терминал | **Решение принято: A, нативный `UNUserNotificationCenter`. Реализация ещё не сделана.** Текущий код всё ещё вызывает `osascript`, поэтому клик всё ещё может открыть Script Editor. В следующем шаге нужен отдельный FFI-адаптер с `userInfo`/tag, delegate click routing, фокусом окна и выбором вкладки; для bare `just run` оставить fallback. Вариант-прототип был удалён до интеграции и не считается работой. | 
+| 4, 6, 12 | Зависания вкладок, «Warming up terminal» без выхода, схлопывание вывода | **Инструментальная часть сделана, исправление зависания не доказано.** «Warming up» — `ClassicFallbackReady` (в норме ~1 мс), очереди в имеющемся снимке пусты, потому что зависание не поймано. Добавлены watchdog с dwell-временем, файловое логирование и debug records (§2.9). Для root-cause fix всё ещё нужен лог/снимок **в момент** зависания; сам watchdog не retry/kill. Для archive/output дополнительно сделан безопасный per-block tail (5000 строк), но это не доказательство исправления UI зависания. |
 | 10 | Вывод схлопывается в одну строку; Enter по пустой строке лагает 1–2 с | **Сделано в этой итерации** — см. §2.7: причина (полная материализация больших блоков на каждый опрос, на UI-потоке) измерена и устранена. |
 | 7 задания | Выделение и прокрутка за пределами экрана | Требуется конкретный repro (драг за границу вьюпорта с автоскроллом vs выделение частично проскролленного текста). Таймлайн виртуализирован, слепая правка в `pane.rs` (~30k строк) недопустима. |
 | 8 задания | Быстрый скролл перескакивает к началу блока команды | Зона анкоринга/premeasurement; нужен профиль на целевой машине. Снимок состояния уже включает занятость кэшей таймлайна, что нужно для этого разбора. |
@@ -418,11 +468,11 @@ Toolchain: rustup **1.97.1** (ровно как в `rust-toolchain.toml`), targe
 | `bash scripts/cargo-nexus.sh clippy --workspace --all-targets --all-features -- -D warnings` | **PASS** после устранения baseline-нарушений (§3.3) |
 | `bash scripts/cargo-nexus.sh test -p nexus-ergonomics` | **PASS** — 28 passed, 0 failed |
 | `bash scripts/cargo-nexus.sh test -p nexus-session` | **PASS** — 54 passed, 0 failed |
-| `bash scripts/cargo-nexus.sh test -p nexus-activity` | **PASS** — 7 passed, 0 failed (5 из них новые, §2.6) |
-| `bash scripts/cargo-nexus.sh test -p nexus-domain` | **PASS** — 45 passed, 0 failed (2 из них по §2.7, 5 — по §2.9) |
+| `bash scripts/cargo-nexus.sh test -p nexus-activity` | **PASS** — 9 passed, 0 failed (включая v1/v2 archive compatibility, §2.10) |
+| `bash scripts/cargo-nexus.sh test -p nexus-domain` | **PASS** — 48 passed, 0 failed (включая compact style round-trips, §2.10) |
 | `bash scripts/cargo-nexus.sh test -p nexus-logging` | **PASS** — 15 passed, 0 failed (новый crate, §2.9) |
-| `bash scripts/cargo-nexus.sh test -p nexus-ui` | **PASS** — 185 passed, 0 failed (было 1 падение на baseline, исправлено в §3.4) |
-| `bash scripts/cargo-nexus.sh test --workspace --all-features` | **PASS** — 657 passed, 0 failed во всех бинарниках; doc-tests ok |
+| `bash scripts/cargo-nexus.sh test -p nexus-ui` | **PASS** — 186 passed, 0 failed (включая 5000-line tail, §2.10) |
+| `bash scripts/cargo-nexus.sh test --workspace --all-features` | **PASS** — все workspace tests passed, 0 failed; doc-tests ok (финальный прогон после archive fix) |
 | `python3 scripts/validate-iteration-58.py` | **PASS** (в т.ч. «idle workspace polling backs off and is measured») |
 | `python3 scripts/validate-iteration-60.py` | **PASS** — 12/12 |
 | `python3 scripts/validate-iteration-54.py` | **FAIL (предсуществующий)** — те же 5 пунктов падают на чистом HEAD (проверено отдельным `git worktree`), см. §3.5 |
@@ -493,9 +543,15 @@ Toolchain: rustup **1.97.1** (ровно как в `rust-toolchain.toml`), targe
 - `crates/nexus-activity/src/lib.rs` — коалесцирующий писатель `save_async`, `normalize_for_write`
   (`Cow`, без клона), 5 новых тестов (§2.6)
 - `crates/nexus-activity/Cargo.toml` — `tracing` (уже в workspace-deps)
-- `crates/nexus-domain/src/style.rs` — `StyledLine::plain_text_len()` (§2.7)
+- `crates/nexus-domain/src/style.rs` — `StyledLine::plain_text_len()` (§2.7), compact default
+  serialization of `TextStyle`/`StyledRun` with legacy round-trip tests (§2.10)
 - `crates/nexus-domain/src/block.rs` — `BlockRecord::plain_output_len()`, дедупликация формулы
-  в `refresh_plain_output_cache` (§2.7)
+  в `refresh_plain_output_cache` (§2.7), existing `clone_with_output_tail()` used for persistence
+- `crates/nexus-activity/src/lib.rs` — topology schema v2, v1-compatible reader and future-version
+  rejection tests (§2.10)
+- `crates/nexus-ui/src/pane.rs` — per-block 5000-line persisted tail with correct offsets/flags and
+  test coverage (§2.10)
+- `crates/nexus-ui/src/workspace.rs` — v2 topology writer and Warp-aligned per-block output cap (§2.10)
 
 **Логирование в файл (§2.9):**
 
@@ -558,17 +614,20 @@ Toolchain: rustup **1.97.1** (ровно как в `rust-toolchain.toml`), targe
 - **Пункт 6** — фаза «Warming up terminal» теперь известна точно (`ClassicFallbackReady`); это
   сокращает область поиска, но причина без пойманного зависания не установлена.
 
-### 8.3 Чего данных не хватает
+### 8.3 Что из «не хватает данных» уже закрыто, а что реально осталось
 
-- **Пункт 5** (клик по уведомлению) — данные не нужны; нужно решение по способу реализации (§4).
-- **Пункт 6** — нужен снимок, снятый **в момент** зависания, а не до него: сейчас есть только
-  нормальный переход за 1 мс.
-- **Пункты 7 и 8** (выделение и скролл за пределами экрана) — снимок их не отражает в принципе;
-  нужен конкретный repro. **Что именно нужно ответить — расписано в §8.4.**
-- **Пункт 9** — нужна RSS-кривая за часы, чтобы подтвердить фикс и отделить вторую гипотезу
-  (`CactusRuntime::reset()` не вызывается нигде).
-- **437 ГБ `virtual_bytes`** — нужен `ps -M -p <pid>` по процессу Nexus в момент высокого RSS, чтобы
-  понять, это потоки, mmap или GPU-резервации.
+Этот раздел обновлён по фактическому состоянию рабочего дерева и по повторному анализу данных;
+ниже не смешаны «сделана инфраструктура» и «доказан фикс на живом приложении».
+
+| Пункт | Реальный статус сейчас | Что ещё не сделано / какой следующий факт нужен |
+|---|---|---|
+| **5. Клик по уведомлению** | **Решение есть, реализации нет.** Выбрана опция A — native `UNUserNotificationCenter`; текущий код всё ещё вызывает `osascript`, поэтому проблема «клик открывает Script Editor» не устранена. | Нужен нативный адаптер: bundle-owned notification, `userInfo` с `tab_id`/`pane_id`, живой delegate, click channel в UI, focus/activate окна и выбор нужной вкладки. Для bare `just run` нужен fallback. Затем — реальный клик на подписанном `.app`. Новые данные от пользователя для выбора уже не нужны. |
+| **6. `Warming up terminal` / зависание bootstrap** | **Инструментальная часть сделана.** Есть Warp-style one-shot watchdog (7 с; 60 с при `NEXUS_ENV_BOOTSTRAP`), dwell/phase logs, advisory hint, file logging из packaged app. Имеющийся снимок подтвердил только нормальный переход `ClassicFallbackReady` примерно за 1 мс. | **Root cause и recovery fix не сделаны.** Нужен новый запуск с включённым `Settings → Debug → Logs → Verbose debug logging`, затем лог/diagnostics snapshot ровно пока вкладка зависла. Watchdog ничего не retry/kill — он лишь оставляет evidence. |
+| **7. Выделение за пределами экрана** | **Не сделано и данных нет.** Snapshot этого поведения не описывает. | Нужен пошаговый repro из §8.4: направление drag, ожидаемое/фактическое поведение, длина вывода, предварительный scroll, воспроизводимость. После этого — адресная правка и тест. |
+| **8. Быстрый scroll jump** | **Не сделано и данных нет.** Snapshot не содержит input-device/momentum/scroll delta или anchor trace. | Нужен repro из §8.4: команда, длина вывода, slow/fast wheel delta, jump к началу блока или просто далеко вверх, задержка, mouse/trackpad/momentum. После этого — профиль anchor/premeasurement и тест. |
+| **9. Рост RSS** | **Кодовый фикс сделан, target proof не сделан.** Исправлен detached-thread pile-up в topology writer и лишняя глубокая материализация output; добавлен `thread_count` в snapshot. | Нужна RSS-кривая на часах/дольше после фикса и сравнение с включёнными/выключенными AI-подсказками, чтобы отделить остаточную гипотезу `CactusRuntime::reset()` от устранённой причины. |
+| **437 ГБ `virtual_bytes`** | **Не объяснено.** Имеющийся snapshot содержит аномальные `virtual_bytes=437 GB` и `RSS=503 MB`, но не содержит распределения virtual memory. | Нужен `ps -M -p <pid>` **в момент высокого RSS** (и желательно два замера с интервалом), плюс `thread_count` из snapshot. Это различит thread stacks, mmap/GPU reservations и другую virtual allocation. До этого никакой безопасной правки по одной цифре делать нельзя. |
+| **Архив `open-sessions.json`** | **Проблема измерена и адресный фикс сделан.** В текущей проверке реальный файл был `29 713 325 B / 28,34 MiB`, не 98 MB: 7 tabs, 147 blocks; два `just run` блока заняли 20,71 MiB. Поэтому ранее заявленные 98 MB **в этом текущем файле не воспроизвелись** — это нужно считать историческим/другим замером, а не текущим фактом. Добавлены Warp-like 5000-line per-block tail и compact default-style serialization; v1 читается, v2 пишется. | Рабочий файл вручную не мигрировался. Нужна одна обычная запись topology после запуска новой сборки, затем повторный `ls -l`/JSON-size. На копии фактического файла симуляция дала `28,34 → 9,75 MiB` (−65,6%); это прогноз, не утверждение, что уже изменён пользовательский файл. |
 
 ### 8.4 Пункты 7 и 8: что значит «конкретный repro» (расшифровка)
 
@@ -605,7 +664,7 @@ anchoring виртуального списка при прокрутке, и п
 Достаточно текстового ответа; видео или скринкаст приветствуется, но не обязателен. **Снимок
 состояния для пунктов 7 и 8 не нужен** — эти два дефекта в нём принципиально не выражаются.
 
-### 8.5 Пункт 5: варианты реализации (нужно ваше решение)
+### 8.5 Пункт 5: выбранное решение и нереализованный остаток
 
 Напомню постановку: уведомление о завершении команды отправляется через
 `osascript -e 'display notification ...'`, поэтому macOS приписывает его Script Editor, и клик
@@ -618,5 +677,12 @@ anchoring виртуального списка при прокрутке, и п
 | **C. Внимание приложения вместо уведомления** | Убрать OS-уведомление, вместо него — bounce иконки в Dock / бейдж. | Полностью убирает открытие Script Editor; ничего не добавляем; минимум риска. | Это не уведомление: если вы в другом приложении, увидите только прыгающую иконку, текста с командой не будет. |
 | **D. Оставить как есть** | Зафиксировать в отчёте как известное ограничение. | Ноль работы и риска. | Пункт 5 остаётся невыполненным. |
 
-Рекомендация: **A** — это ровно то, что просили, а изоляция FFI в отдельном крейте снимает главное
-возражение (запрет `unsafe` в `nexus-ui`). Если хочется минимального риска — **C**.
+**Решение пользователя: A — нативный API.** Это принято как окончательный вариант, но на момент
+финальной стабилизации **не реализовано**: текущий `crates/nexus-ui/src/desktop_notifications.rs`
+по-прежнему использует `/usr/bin/osascript`, поэтому исходная проблема «клик открывает Script
+Editor» ещё существует. Нативный адаптер должен быть отдельным crate с локализованным FFI,
+проверять bundle identifier, сохранять `tab_id`/`pane_id` в `userInfo`, держать delegate живым,
+передавать click через bounded/unbounded channel в UI, затем активировать окно и выбрать вкладку.
+Для `just run` без bundle identifier нужен fallback; на подписанном `.app` нужно отдельно
+проверить разрешение macOS и реальный клик. Никакой недопроверенный FFI-прототип в текущий
+стабильный diff не включён.

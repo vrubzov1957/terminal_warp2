@@ -2843,6 +2843,26 @@ fn last_non_empty_output_line(block: &BlockRecord) -> Option<String> {
         .map(|text| compact_notification_preview(&text))
 }
 
+/// Keep only the trailing `max_lines` of each block's output for persistence.
+///
+/// Warp's per-block cap (`MAX_SERIALIZED_STYLIZED_OUTPUT_LINES`). The per-tab byte budget is
+/// the wrong shape on its own: it is a tab-wide total, so one enormous command could consume
+/// it and force every older block in the tab to be dropped whole. Measured on a real archive,
+/// two `just run` blocks of ~20 000 lines each were 20.7 MiB of a 28 MiB file while 11 of that
+/// tab's 16 blocks had already been emptied. A per-block tail keeps the recent output of
+/// *every* block instead of all of a few and none of the rest.
+///
+/// The live block is untouched — only the restored copy is a tail — and
+/// [`BlockRecord::clone_with_output_tail`] raises `output_truncated_before` and advances
+/// `output_start_line` so the interface can say that earlier output was not restored.
+fn trim_persisted_output_tails(blocks: &mut [BlockRecord], max_lines: usize) {
+    for block in blocks.iter_mut() {
+        if block.output.len() > max_lines {
+            *block = block.clone_with_output_tail(max_lines);
+        }
+    }
+}
+
 fn desktop_completion_notification(
     window_active: bool,
     previous: Option<(BlockId, BlockStatus, Option<i32>)>,
@@ -6161,6 +6181,7 @@ impl PaneView {
         &self,
         max_blocks: usize,
         max_output_bytes: usize,
+        max_output_lines_per_block: usize,
     ) -> ProjectionSnapshot {
         let mut snapshot = self.snapshot.clone();
         if snapshot.active_block.is_some() {
@@ -6198,6 +6219,7 @@ impl PaneView {
             let keep_from = snapshot.blocks.len().saturating_sub(max_blocks);
             snapshot.blocks.drain(..keep_from);
         }
+        trim_persisted_output_tails(&mut snapshot.blocks, max_output_lines_per_block);
         let mut remaining = max_output_bytes;
         for block in snapshot.blocks.iter_mut().rev() {
             if block.is_running() {
@@ -26456,8 +26478,9 @@ mod tests {
         terminal_row_geometry, terminal_scene_source, timeline_fallback_item_range,
         timeline_output_horizontal_padding_px, timeline_overdraw_pixels,
         timeline_selection_range_for, timeline_text_drag_exceeded, transcript_line_selection_range,
-        virtual_output_total_lines, workspace_search_overlay_items, workspace_search_path_key,
-        workspace_search_preview_status, workspace_search_row_presentation,
+        trim_persisted_output_tails, virtual_output_total_lines, workspace_search_overlay_items,
+        workspace_search_path_key, workspace_search_preview_status,
+        workspace_search_row_presentation,
     };
     use crate::semantic_output::ipv4_segments;
     use gpui::{Keystroke, ListAlignment, ListOffset, ListState, bounds, point, px, size};
@@ -29526,6 +29549,65 @@ mod tests {
             request.body,
             "make run — completed successfully: make: *** [run] Error 1"
         );
+    }
+
+    #[test]
+    fn persisted_output_keeps_the_tail_of_an_oversized_block_and_leaves_small_ones_alone() {
+        let mut block = BlockRecord::submitted(
+            SessionId::new(),
+            nexus_domain::PaneId::new(),
+            "just stress lines".to_owned(),
+            CommandSource::Typed,
+            None,
+            0,
+        );
+        block.output = Arc::new(
+            (0..12)
+                .map(|index| test_styled_line(&format!("line {index}")))
+                .collect(),
+        );
+        block.output_total_lines = 12;
+
+        let mut blocks = vec![block];
+        trim_persisted_output_tails(&mut blocks, 5);
+        let trimmed = &blocks[0];
+        assert_eq!(trimmed.output.len(), 5, "only the tail is persisted");
+        assert_eq!(
+            trimmed.output_start_line, 7,
+            "the first persisted line is line 7 of the original block"
+        );
+        assert_eq!(
+            trimmed.output_total_lines, 12,
+            "the block still reports its true length so the interface can say what is missing"
+        );
+        assert!(
+            trimmed.flags.output_truncated_before,
+            "dropping the head of the output must be recorded in the flags"
+        );
+        assert_eq!(
+            trimmed.output.first().map(StyledLine::plain_text),
+            Some("line 7".to_owned())
+        );
+        assert_eq!(
+            trimmed.output.last().map(StyledLine::plain_text),
+            Some("line 11".to_owned())
+        );
+
+        // A block that already fits is left byte-for-byte alone: no flags, no shifted start.
+        let mut fitting = vec![trimmed.clone_with_output_tail(5)];
+        fitting[0].flags.output_truncated_before = false;
+        fitting[0].output_start_line = 0;
+        let untouched = fitting[0].clone();
+        trim_persisted_output_tails(&mut fitting, 5);
+        assert_eq!(fitting[0].output.len(), untouched.output.len());
+        assert_eq!(fitting[0].output_start_line, 0);
+        assert!(!fitting[0].flags.output_truncated_before);
+
+        // Exactly at the cap is not over it.
+        let fitting_len = untouched.output.len();
+        let mut exact = vec![untouched];
+        trim_persisted_output_tails(&mut exact, fitting_len);
+        assert_eq!(exact[0].output.len(), fitting_len);
     }
 
     #[test]

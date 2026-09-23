@@ -66,16 +66,39 @@ impl TerminalPalette {
     }
 }
 
+/// `skip_serializing_if` helper: a `false` flag is the default and is not written out.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// A text style. Default-valued fields are omitted from the serialized form.
+///
+/// This is a size fix, not a cosmetic one. Measured on a real 28 MiB `open-sessions.json`,
+/// every run wrote a complete style object — `foreground`, `background`, seven `false`
+/// flags — at roughly 160 bytes even when the run was completely unstyled. That made the
+/// style object 31-60% of the whole archive, more than the output text it decorated.
+/// Omitting the defaults changes nothing on read: `#[serde(default)]` restores them, and
+/// files written before this change still deserialize because a present field always wins.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct TextStyle {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub foreground: Option<RgbColor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub background: Option<RgbColor>,
+    #[serde(skip_serializing_if = "is_false")]
     pub bold: bool,
+    #[serde(skip_serializing_if = "is_false")]
     pub faint: bool,
+    #[serde(skip_serializing_if = "is_false")]
     pub italic: bool,
+    #[serde(skip_serializing_if = "is_false")]
     pub underline: bool,
+    #[serde(skip_serializing_if = "is_false")]
     pub inverse: bool,
+    #[serde(skip_serializing_if = "is_false")]
     pub strikethrough: bool,
 }
 
@@ -83,17 +106,24 @@ pub struct TextStyle {
 pub struct StyledRun {
     pub text: String,
     pub style: TextStyle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hyperlink: Option<String>,
     /// Authoritative terminal-cell width for each grapheme in `text`. Transcript-backed
     /// output fills this vector once in the terminal model; synthetic/read-only UI lines may
     /// leave it empty and use the renderer fallback.
-    #[serde(default)]
+    ///
+    /// Deliberately **not** trimmed when it is populated: reflow treats a non-empty vector
+    /// as authoritative, so dropping it would change how restored output wraps. An empty
+    /// vector is omitted because the reader already treats that as "no authoritative data".
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cell_widths: Vec<u8>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct StyledLine {
     pub runs: Vec<StyledRun>,
+    #[serde(skip_serializing_if = "is_false")]
     pub wrapped: bool,
 }
 
@@ -149,5 +179,79 @@ mod tests {
         assert_eq!(line.plain_text_len(), "hello world".len());
         // Styling and hyperlinks never contribute to the plain-text byte length.
         assert_eq!(StyledLine::default().plain_text_len(), 0);
+    }
+
+    #[test]
+    fn a_default_style_serializes_to_an_empty_object() {
+        // The whole point of omitting defaults: an unstyled run must not carry a 160-byte
+        // style object into the session archive.
+        let json = serde_json::to_string(&TextStyle::default()).expect("serialize default style");
+        assert_eq!(json, "{}");
+        let run = StyledRun {
+            text: "plain".to_owned(),
+            style: TextStyle::default(),
+            hyperlink: None,
+            cell_widths: Vec::new(),
+        };
+        let json = serde_json::to_string(&run).expect("serialize unstyled run");
+        assert_eq!(json, r#"{"text":"plain","style":{}}"#);
+    }
+
+    #[test]
+    fn omitting_default_style_fields_survives_a_round_trip() {
+        // A styled run must keep every non-default field, and a run that had defaults must
+        // come back with those defaults restored rather than missing.
+        let styled = StyledRun {
+            text: "warn".to_owned(),
+            style: TextStyle {
+                foreground: Some(RgbColor::new(1, 2, 3)),
+                bold: true,
+                underline: true,
+                ..TextStyle::default()
+            },
+            hyperlink: Some("https://example.invalid".to_owned()),
+            cell_widths: vec![1, 2, 1],
+        };
+        let json = serde_json::to_string(&styled).expect("serialize styled run");
+        let restored: StyledRun = serde_json::from_str(&json).expect("deserialize styled run");
+        assert_eq!(restored, styled);
+
+        let unstyled = StyledRun {
+            text: "plain".to_owned(),
+            style: TextStyle::default(),
+            hyperlink: None,
+            cell_widths: Vec::new(),
+        };
+        let json = serde_json::to_string(&unstyled).expect("serialize unstyled run");
+        let restored: StyledRun = serde_json::from_str(&json).expect("deserialize unstyled run");
+        assert_eq!(restored, unstyled);
+    }
+
+    #[test]
+    fn a_style_written_before_defaults_were_omitted_still_deserializes() {
+        // Backwards compatibility: an archive written by an older build spells out every
+        // field, including the defaults. A present field must always win over the default.
+        let legacy = r#"{
+            "text": "old",
+            "style": {
+                "foreground": {"r": 9, "g": 8, "b": 7},
+                "background": null,
+                "bold": true,
+                "faint": false,
+                "italic": false,
+                "underline": false,
+                "inverse": false,
+                "strikethrough": false
+            },
+            "hyperlink": null,
+            "cell_widths": []
+        }"#;
+        let restored: StyledRun = serde_json::from_str(legacy).expect("deserialize legacy run");
+        assert_eq!(restored.text, "old");
+        assert_eq!(restored.style.foreground, Some(RgbColor::new(9, 8, 7)));
+        assert!(restored.style.bold);
+        assert!(!restored.style.faint);
+        assert_eq!(restored.hyperlink, None);
+        assert!(restored.cell_widths.is_empty());
     }
 }

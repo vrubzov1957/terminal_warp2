@@ -58,8 +58,21 @@ const WORKSPACE_TOPOLOGY_IDLE_POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// A topology pass slower than this is a dropped frame on the interface thread.
 const TOPOLOGY_SLOW_PASS: Duration = Duration::from_millis(25);
 const MASCOT_EFFECTIVE_MAX_FPS: u8 = 2;
+/// Per-tab block cap. Kept at 500 rather than Warp's 100: block metadata is not what fills
+/// the archive. Measured on a real 28 MiB `open-sessions.json`, all block metadata together
+/// (ids, timestamps, cwd, status, command) was ~20 KiB across 147 blocks — about 0.07% of the
+/// file. Lowering this cap would discard restored history for no measurable size benefit, so
+/// the byte and per-block-line budgets below are the levers that actually matter.
 const MAX_PERSISTED_BLOCKS_PER_TAB: usize = 500;
 const MAX_PERSISTED_OUTPUT_PER_TAB: usize = 4 * 1024 * 1024;
+/// Warp's `MAX_SERIALIZED_STYLIZED_OUTPUT_LINES`, adopted verbatim.
+///
+/// The per-tab byte budget is the wrong shape on its own: one enormous command could consume
+/// it and force every older block in the tab to be dropped whole. Measured on the real
+/// archive, two `just run` blocks of ~20 000 lines each were 20.7 MiB of a 28 MiB file while
+/// 11 of the tab's 16 blocks had already been emptied. A per-block cap keeps the recent tail
+/// of *every* block instead of all of a few and none of the rest.
+const MAX_PERSISTED_OUTPUT_LINES_PER_BLOCK: usize = 5000;
 const SSH_HOST_PLATFORM_OPTIONS: [SshHostPlatform; 11] = [
     SshHostPlatform::Auto,
     SshHostPlatform::Linux,
@@ -1907,10 +1920,11 @@ impl WorkspaceView {
                     state.tab_id = tab.id;
                     state.pinned = tab.pinned;
                     tab.color.storage_name().clone_into(&mut state.color);
-                    state.snapshot = tab
-                        .pane
-                        .read(cx)
-                        .persisted_snapshot(MAX_PERSISTED_BLOCKS_PER_TAB, output_budget);
+                    state.snapshot = tab.pane.read(cx).persisted_snapshot(
+                        MAX_PERSISTED_BLOCKS_PER_TAB,
+                        output_budget,
+                        MAX_PERSISTED_OUTPUT_LINES_PER_BLOCK,
+                    );
                     return state;
                 }
                 let pane = tab.pane.read(cx);
@@ -1937,12 +1951,18 @@ impl WorkspaceView {
                     color: tab.color.storage_name().to_owned(),
                     pane_kind,
                     draft: pane.draft_text(cx),
-                    snapshot: pane.persisted_snapshot(MAX_PERSISTED_BLOCKS_PER_TAB, output_budget),
+                    snapshot: pane.persisted_snapshot(
+                        MAX_PERSISTED_BLOCKS_PER_TAB,
+                        output_budget,
+                        MAX_PERSISTED_OUTPUT_LINES_PER_BLOCK,
+                    ),
                 }
             })
             .collect();
         PersistedWorkspaceState {
-            schema_version: 1,
+            // Taken from the store rather than hardcoded: a literal here silently claims to
+            // be a schema version that no longer matches what the serializer writes.
+            schema_version: nexus_activity::TOPOLOGY_SCHEMA_VERSION,
             active_index: self.active_tab,
             tabs,
         }
@@ -3092,8 +3112,11 @@ impl WorkspaceView {
         let (restored_snapshot, restored_draft, tab_lineage_id, previous_title) = {
             let existing_pane = existing_tab.pane.read(cx);
             (
-                existing_pane
-                    .persisted_snapshot(MAX_PERSISTED_BLOCKS_PER_TAB, MAX_PERSISTED_OUTPUT_PER_TAB),
+                existing_pane.persisted_snapshot(
+                    MAX_PERSISTED_BLOCKS_PER_TAB,
+                    MAX_PERSISTED_OUTPUT_PER_TAB,
+                    MAX_PERSISTED_OUTPUT_LINES_PER_BLOCK,
+                ),
                 existing_pane.draft_text(cx),
                 existing_pane.tab_lineage_id(),
                 existing_tab
