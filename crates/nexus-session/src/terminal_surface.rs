@@ -522,6 +522,7 @@ impl TerminalSurfaceHandle {
     /// Confirm the active block's output boundary at the current cursor exactly once.
     /// The terminal-model worker calls this while consuming the trusted private C marker,
     /// before any later bytes from the same PTY batch can move the cursor past short output.
+    #[must_use]
     pub fn confirm_active_block_output_boundary_at_cursor(&self) -> bool {
         let mut state = self.inner.lock();
         let Some(block_id) = state.active_block else {

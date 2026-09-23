@@ -11,11 +11,17 @@ use nexus_domain::{
 use nexus_domain::{ProjectionSnapshot, TabId};
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     collections::VecDeque,
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, SyncSender},
+    },
+    thread,
 };
 use thiserror::Error;
 
@@ -177,10 +183,36 @@ impl Default for PersistedWorkspaceState {
     }
 }
 
+/// Bounded, coalescing background writer for the session topology.
+///
+/// The workspace used to spawn one detached thread per topology change, and each of those threads
+/// moved in its own full [`PersistedWorkspaceState`] — which includes up to a few MiB of terminal
+/// output per tab — and then queued behind the shared save lock. Whenever writing the archive took
+/// longer than the topology poll interval, those threads accumulated and every queued thread kept
+/// holding its snapshot alive, which is what let resident memory climb into the gigabyte range.
+/// This state bounds that to at most one pending state plus the one currently being written.
+#[derive(Debug)]
+struct AsyncSaveState {
+    started: AtomicBool,
+    pending: Mutex<Option<PersistedWorkspaceState>>,
+    wake: OnceLock<SyncSender<()>>,
+}
+
+impl AsyncSaveState {
+    fn new() -> Self {
+        Self {
+            started: AtomicBool::new(false),
+            pending: Mutex::new(None),
+            wake: OnceLock::new(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SessionTopologyStore {
     path: Option<PathBuf>,
     save_lock: Arc<Mutex<()>>,
+    async_save: Arc<AsyncSaveState>,
 }
 
 #[derive(Debug, Error)]
@@ -209,6 +241,7 @@ impl SessionTopologyStore {
         Self {
             path,
             save_lock: Arc::new(Mutex::new(())),
+            async_save: Arc::new(AsyncSaveState::new()),
         }
     }
 
@@ -222,6 +255,7 @@ impl SessionTopologyStore {
         Self {
             path: Some(path),
             save_lock: Arc::new(Mutex::new(())),
+            async_save: Arc::new(AsyncSaveState::new()),
         }
     }
 
@@ -272,13 +306,11 @@ impl SessionTopologyStore {
             .ok_or(SessionTopologyError::NoProjectDirectory)?;
         fs::create_dir_all(parent)?;
         secure_topology_directory(parent)?;
-        let mut normalized = state.clone();
-        normalized.schema_version = TOPOLOGY_SCHEMA_VERSION;
-        normalized.tabs.truncate(MAX_PERSISTED_TABS);
-        normalized.active_index = normalized
-            .active_index
-            .min(normalized.tabs.len().saturating_sub(1));
-        let bytes = serde_json::to_vec(&normalized)?;
+        // The normalizer is almost always a no-op because the workspace already persists a
+        // schema-current, tab-count-bounded, index-valid state. Borrowing in that case avoids a
+        // deep clone of every tab's output, which is a multi-megabyte allocation per write.
+        let normalized = normalize_for_write(state);
+        let bytes = serde_json::to_vec(&*normalized)?;
         if bytes.len() as u64 > MAX_TOPOLOGY_FILE_BYTES {
             return Err(SessionTopologyError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -298,6 +330,51 @@ impl SessionTopologyStore {
         Ok(())
     }
 
+    /// Hand a snapshot to the coalescing background writer.
+    ///
+    /// Returns immediately. Only the most recent state is ever written: if a write is already in
+    /// flight, the newer snapshot replaces any snapshot still waiting, so the caller never blocks
+    /// the UI thread on a multi-megabyte archive write and the process never accumulates a queue of
+    /// full snapshots waiting behind the save lock.
+    pub fn save_async(&self, state: PersistedWorkspaceState) {
+        self.ensure_drain_thread();
+        {
+            let mut pending = self
+                .async_save
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *pending = Some(state);
+        }
+        // A wake that cannot be queued is harmless: one is already pending, and the drain loop
+        // re-reads `pending` after every write, so the newest state cannot be missed.
+        if let Some(wake) = self.async_save.wake.get() {
+            let _ = wake.try_send(());
+        }
+    }
+
+    /// Starts the single drain thread exactly once for this store instance.
+    fn ensure_drain_thread(&self) {
+        if self.async_save.started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (wake, wait) = mpsc::sync_channel::<()>(1);
+        if self.async_save.wake.set(wake).is_err() {
+            return;
+        }
+        let store = self.clone();
+        let spawned = thread::Builder::new()
+            .name("nexus-session-topology-save".to_owned())
+            .spawn(move || drain_topology_saves(&store, &wait));
+        if let Err(error) = spawned {
+            tracing::warn!(
+                target: "nexus::activity",
+                %error,
+                "session topology save worker is unavailable; open sessions will not persist"
+            );
+        }
+    }
+
     pub fn clear(&self) -> Result<(), SessionTopologyError> {
         let Some(path) = self.path.as_ref() else {
             return Err(SessionTopologyError::NoProjectDirectory);
@@ -306,6 +383,50 @@ impl SessionTopologyStore {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error.into()),
+        }
+    }
+}
+
+/// Applies the on-disk schema invariants, borrowing the caller's state whenever it already
+/// satisfies them so the common write path allocates no copy of the terminal output.
+fn normalize_for_write(state: &PersistedWorkspaceState) -> Cow<'_, PersistedWorkspaceState> {
+    let schema_current = state.schema_version == TOPOLOGY_SCHEMA_VERSION;
+    let tab_count_bounded = state.tabs.len() <= MAX_PERSISTED_TABS;
+    let active_index_valid = state.active_index <= state.tabs.len().saturating_sub(1);
+    if schema_current && tab_count_bounded && active_index_valid {
+        return Cow::Borrowed(state);
+    }
+    let mut normalized = state.clone();
+    normalized.schema_version = TOPOLOGY_SCHEMA_VERSION;
+    normalized.tabs.truncate(MAX_PERSISTED_TABS);
+    normalized.active_index = normalized
+        .active_index
+        .min(normalized.tabs.len().saturating_sub(1));
+    Cow::Owned(normalized)
+}
+
+/// Single writer loop: drains the latest pending snapshot, then blocks until another arrives.
+fn drain_topology_saves(store: &SessionTopologyStore, wake: &mpsc::Receiver<()>) {
+    while wake.recv().is_ok() {
+        loop {
+            let next = {
+                let mut pending = store
+                    .async_save
+                    .pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                pending.take()
+            };
+            let Some(state) = next else {
+                break;
+            };
+            if let Err(error) = store.save(&state) {
+                tracing::warn!(
+                    target: "nexus::activity",
+                    %error,
+                    "open-session topology could not be saved"
+                );
+            }
         }
     }
 }
@@ -336,6 +457,22 @@ fn secure_topology_file(_: &Path) -> Result<(), std::io::Error> {
 mod topology_tests {
     use super::*;
 
+    fn state(active_index: usize) -> PersistedWorkspaceState {
+        PersistedWorkspaceState {
+            schema_version: TOPOLOGY_SCHEMA_VERSION,
+            active_index,
+            tabs: Vec::new(),
+        }
+    }
+
+    fn store_without_path() -> SessionTopologyStore {
+        SessionTopologyStore {
+            path: None,
+            save_lock: Arc::new(Mutex::new(())),
+            async_save: Arc::new(AsyncSaveState::new()),
+        }
+    }
+
     #[test]
     fn empty_topology_round_trips() {
         let directory = tempfile::tempdir().expect("tempdir");
@@ -345,5 +482,92 @@ mod topology_tests {
         let decoded = store.load().expect("load topology");
         assert_eq!(decoded.schema_version, TOPOLOGY_SCHEMA_VERSION);
         assert!(decoded.tabs.is_empty());
+    }
+
+    #[test]
+    fn normalize_for_write_borrows_a_compliant_state_without_copying_output() {
+        let compliant = state(0);
+        let normalized = normalize_for_write(&compliant);
+        // Borrowing is the point: a deep clone here used to copy every tab's terminal output.
+        assert!(matches!(normalized, Cow::Borrowed(_)));
+        assert_eq!(
+            serde_json::to_vec(&*normalized).expect("serialize"),
+            serde_json::to_vec(&compliant).expect("serialize")
+        );
+    }
+
+    #[test]
+    fn normalize_for_write_owns_and_clamps_only_when_invariants_are_broken() {
+        let stale_schema = PersistedWorkspaceState {
+            schema_version: TOPOLOGY_SCHEMA_VERSION + 41,
+            active_index: 0,
+            tabs: Vec::new(),
+        };
+        let normalized = normalize_for_write(&stale_schema);
+        assert!(matches!(normalized, Cow::Owned(_)));
+        assert_eq!(normalized.schema_version, TOPOLOGY_SCHEMA_VERSION);
+
+        // An out-of-range active index is clamped to the last persisted tab.
+        let beyond_last_tab = state(7);
+        let out_of_range = normalize_for_write(&beyond_last_tab);
+        assert!(matches!(out_of_range, Cow::Owned(_)));
+        assert_eq!(out_of_range.active_index, 0);
+    }
+
+    #[test]
+    fn pending_slot_keeps_only_the_newest_snapshot() {
+        let slot = AsyncSaveState::new();
+        *slot
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(state(1));
+        *slot
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(state(2));
+        let held = slot
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(held.as_ref().map(|state| state.active_index), Some(2));
+    }
+
+    #[test]
+    fn save_async_never_blocks_the_caller_and_still_lands_on_disk() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("open-sessions.json");
+        let store = SessionTopologyStore::at_path(path.clone());
+        let started = std::time::Instant::now();
+        for _ in 0..64 {
+            store.save_async(PersistedWorkspaceState::default());
+        }
+        // Scheduling must not wait on the multi-megabyte archive write.
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if store.load().is_ok() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "background topology writer never produced {path:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let decoded = store.load().expect("load topology");
+        assert_eq!(decoded.schema_version, TOPOLOGY_SCHEMA_VERSION);
+        assert!(decoded.tabs.is_empty());
+    }
+
+    #[test]
+    fn background_writer_survives_a_store_without_a_storage_path() {
+        let store = store_without_path();
+        for _ in 0..8 {
+            store.save_async(PersistedWorkspaceState::default());
+        }
+        // A failing write is logged, not fatal: the worker must stay alive for later snapshots.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        store.save_async(PersistedWorkspaceState::default());
+        assert!(store.path().is_none());
     }
 }

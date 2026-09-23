@@ -1172,10 +1172,15 @@ mod tests {
         // argument, then the outer bash -c), so every rcfile ' becomes
         // '\''\'\'''\'' in the launcher string; escape_like_launcher
         // reproduces that two-pass escaping exactly.
+        // Two identical passes on purpose: the rcfile text is single-quoted once for the printf
+        // argument and once more for the outer `bash -c`, so the escaping really is applied
+        // twice. Collapsing them into one `replace` (clippy's `collapsible_str_replace`
+        // suggestion) would apply it a single time and stop modelling the launcher.
+        #[allow(clippy::collapsible_str_replace)]
         let escape_like_launcher = |text: &str| text.replace('\'', "'\\''").replace('\'', "'\\''");
         assert!(launcher.contains("__NEXUS_CHAINED_DEBUG_TRAP"));
         assert!(launcher.contains(r#"eval "$__NEXUS_CHAINED_DEBUG_TRAP""#));
-        assert!(launcher.contains(&escape_like_launcher(r#"trap '__nexus_preexec' DEBUG"#)));
+        assert!(launcher.contains(&escape_like_launcher(r"trap '__nexus_preexec' DEBUG")));
         assert!(launcher.contains("trap -p DEBUG"));
         assert!(launcher.contains(&escape_like_launcher(
             r#"__NEXUS_CHAINED_DEBUG_TRAP="${__NEXUS_CHAINED_DEBUG_TRAP#\'}""#

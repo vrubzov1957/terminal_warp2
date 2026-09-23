@@ -11,7 +11,8 @@ pub use integration::{
 pub use io::{ChannelReader, ChannelWriter};
 pub use profile::{SessionCommand, ShellProfile};
 pub use session::{
-    ResizeHandle, SessionEvent, SessionHandle, SessionIo, SessionManager, SessionSpawnError,
+    ResizeHandle, SessionChannelGauge, SessionEvent, SessionHandle, SessionIo, SessionManager,
+    SessionSpawnError,
 };
 
 pub use terminal_surface::{

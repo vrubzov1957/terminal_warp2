@@ -133,6 +133,17 @@ impl SshHost {
         if let Some(alias) = &self.ssh_config_alias {
             return alias.clone();
         }
+        self.connection_address()
+    }
+
+    /// The host's real `user@host:port` endpoint, independent of any SSH config alias.
+    ///
+    /// `display_address` prefers the alias because that is what belongs in the UI, but that alias
+    /// then hides the actual endpoint from anything that searches a host by address — a user who
+    /// types the machine they know finds nothing. Both forms must stay searchable, so the endpoint
+    /// is exposed separately instead of only through the display preference.
+    #[must_use]
+    pub fn connection_address(&self) -> String {
         format!("{}@{}:{}", self.username, self.hostname, self.port)
     }
 }

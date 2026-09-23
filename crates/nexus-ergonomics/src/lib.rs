@@ -23,6 +23,7 @@ use nexus_intelligence::{
 use parking_lot::RwLock;
 use smallvec::SmallVec;
 use std::{
+    cmp::Ordering,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     env,
     ffi::OsString,
@@ -1344,7 +1345,7 @@ fn completion_worker(receiver: &Receiver<CompletionJob>, context: &Arc<ProviderC
         candidates.extend(environment_candidates(&job.request, &token));
         candidates.extend(static_candidates(context, &job.request, &token));
         candidates.extend(project_task_candidates(&job.request, &token));
-        candidates = rank_and_dedupe(candidates, &token.query);
+        candidates = rank_and_dedupe(candidates, &token.query, job.request.trigger);
         cap_completion_memory(&mut candidates);
         if !send_completion_batch(&job, candidates.clone(), false, degraded.clone()) {
             continue;
@@ -1362,7 +1363,7 @@ fn completion_worker(receiver: &Receiver<CompletionJob>, context: &Arc<ProviderC
                 Err(()) => degraded.push(CompletionSource::Git),
             }
         }
-        candidates = rank_and_dedupe(candidates, &token.query);
+        candidates = rank_and_dedupe(candidates, &token.query, job.request.trigger);
         cap_completion_memory(&mut candidates);
         let _ = send_completion_batch(&job, candidates, true, degraded);
     }
@@ -2081,7 +2082,11 @@ fn saturating_u32_index(index: usize) -> u32 {
     u32::try_from(index).unwrap_or(u32::MAX)
 }
 
-fn rank_and_dedupe(mut values: Vec<CompletionCandidate>, query: &str) -> Vec<CompletionCandidate> {
+fn rank_and_dedupe(
+    mut values: Vec<CompletionCandidate>,
+    query: &str,
+    trigger: CompletionTrigger,
+) -> Vec<CompletionCandidate> {
     let mut best = BTreeMap::<(usize, usize, String), CompletionCandidate>::new();
     for mut value in values.drain(..) {
         if value
@@ -2110,15 +2115,39 @@ fn rank_and_dedupe(mut values: Vec<CompletionCandidate>, query: &str) -> Vec<Com
         }
     }
     let mut values = best.into_values().collect::<Vec<_>>();
-    values.sort_by(|left, right| {
-        right
-            .score
-            .total_cmp(&left.score)
-            .then_with(|| left.group.cmp(&right.group))
-            .then_with(|| left.display_text.cmp(&right.display_text))
-    });
+    values.sort_by(|left, right| compare_candidates(left, right, trigger));
     values.truncate(10_000);
     values
+}
+
+/// Order two candidates for the trigger that produced them.
+///
+/// Every trigger except `Tab` keeps the historical relevance-first order: the best textual match
+/// wins regardless of which provider produced it, and the completion group is only a tie-breaker.
+///
+/// `Tab` is a *navigation* gesture rather than a "best match" lookup, so it ranks by source class
+/// first: commands, then the entries of the directory currently being browsed, then providers that
+/// can only offer results from elsewhere (history lines, git refs, environment). Without that,
+/// a long historical command line or a distant path can outrank the folder sitting in the current
+/// directory, which makes `cd <prefix><Tab>` jump past the entry the user is looking at.
+/// Relevance still decides *within* a class, so typing more characters keeps narrowing one list.
+fn compare_candidates(
+    left: &CompletionCandidate,
+    right: &CompletionCandidate,
+    trigger: CompletionTrigger,
+) -> Ordering {
+    let by_relevance = || right.score.total_cmp(&left.score);
+    let by_text = || left.display_text.cmp(&right.display_text);
+    if trigger == CompletionTrigger::Tab {
+        left.group
+            .cmp(&right.group)
+            .then_with(by_relevance)
+            .then_with(by_text)
+    } else {
+        by_relevance()
+            .then_with(|| left.group.cmp(&right.group))
+            .then_with(by_text)
+    }
 }
 
 fn cap_completion_memory(values: &mut Vec<CompletionCandidate>) {
@@ -3073,9 +3102,69 @@ mod tests {
             None,
             "g",
         );
-        let result = rank_and_dedupe(vec![low, high], "g");
+        let result = rank_and_dedupe(vec![low, high], "g", CompletionTrigger::Explicit);
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].source, CompletionSource::ShellCatalog);
+    }
+
+    #[test]
+    fn tab_completion_ranks_local_paths_above_distant_history() {
+        // A long historical command line that happens to match the typed prefix scores higher
+        // than the plain entry sitting in the directory the user is browsing.
+        let mut history = make_candidate(
+            ByteRange::new(0, 3),
+            "cd documents/2024/archive/deep",
+            Some("command history"),
+            CompletionKind::History,
+            CompletionGroup::History,
+            CompletionSource::History,
+            45.0,
+            false,
+            false,
+            None,
+            "doc",
+        );
+        history.score = 95.0;
+        let mut directory = make_candidate(
+            ByteRange::new(0, 3),
+            "documents/",
+            Some("directory"),
+            CompletionKind::Directory,
+            CompletionGroup::Directories,
+            CompletionSource::Filesystem,
+            76.0,
+            false,
+            false,
+            None,
+            "doc",
+        );
+        directory.score = 76.0;
+        assert!(history.score > directory.score);
+
+        let ordered = |trigger| {
+            rank_and_dedupe(vec![history.clone(), directory.clone()], "doc", trigger)
+                .into_iter()
+                .map(|value| value.insert_text.to_string())
+                .collect::<Vec<_>>()
+        };
+
+        // Tab is a navigation gesture: the entry of the current directory comes first even
+        // though the history line is a better textual match.
+        assert_eq!(
+            ordered(CompletionTrigger::Tab),
+            vec![
+                "documents/".to_owned(),
+                "cd documents/2024/archive/deep".to_owned()
+            ]
+        );
+        // Every other trigger keeps the historical relevance-first ordering.
+        assert_eq!(
+            ordered(CompletionTrigger::Explicit),
+            vec![
+                "cd documents/2024/archive/deep".to_owned(),
+                "documents/".to_owned()
+            ]
+        );
     }
 
     #[test]

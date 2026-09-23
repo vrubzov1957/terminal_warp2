@@ -737,7 +737,7 @@ const PANE_OWNED_REFLOW_STARTUP_SETTLE: std::time::Duration =
 /// Hard ceiling for the startup settle wait. Sessions whose shell integration never
 /// completes stay in `ClassicFallbackReady` forever; their history must still follow the
 /// live column count, just later than an integrated session's.
-const PANE_OWNED_REFLOW_SETTLE_CAP: std::time::Duration = std::time::Duration::from_millis(8_000);
+const PANE_OWNED_REFLOW_SETTLE_CAP: std::time::Duration = std::time::Duration::from_secs(8);
 /// Upper bound for the synchronous visible-region re-wrap per resize frame.
 const PANE_OWNED_INLINE_REFLOW_LINE_BUDGET: usize = 12_000;
 
@@ -4125,6 +4125,22 @@ impl SessionBootstrapPhase {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PaneDiagnostics {
+    pub cwd: Option<String>,
+    pub bootstrap_phase: String,
+    pub interaction_mode: String,
+    pub session_status: String,
+    pub session_attached: bool,
+    pub terminal_revision: u64,
+    pub blocks_total: usize,
+    pub blocks_running: usize,
+    pub timeline_source_cache_items: usize,
+    pub timeline_paint_cache_items: usize,
+    pub glyph_cache_items: usize,
+    pub channel_gauges: Vec<nexus_session::SessionChannelGauge>,
+}
+
 #[derive(Clone, Debug)]
 struct WorkspaceBootstrapRuntime {
     steps: Vec<WorkspaceStartupStep>,
@@ -5925,9 +5941,58 @@ impl PaneView {
             .and_then(|block| command_display_name(&block.command))
     }
 
+    /// The complete command line of the running block, arguments included.
+    ///
+    /// `active_command_name` deliberately reduces the command to its program name for the tab
+    /// label; the tab tooltip needs the arguments too, because that is what tells two `cargo`
+    /// tabs apart. Returns `None` when no command is running.
+    #[must_use]
+    pub fn active_command_line(&self) -> Option<String> {
+        self.snapshot
+            .blocks
+            .iter()
+            .rev()
+            .find(|block| block.is_running())
+            .map(|block| block.command.trim().to_owned())
+            .filter(|command| !command.is_empty())
+    }
+
     #[must_use]
     pub fn status(&self) -> SessionStatus {
         self.snapshot.status
+    }
+
+    /// A read-only view of this pane for the on-demand diagnostics snapshot.
+    ///
+    /// Reads only state the pane already holds, so it is safe to call on a tab that looks frozen:
+    /// it cannot block on the terminal pipeline, and it never mutates anything.
+    #[must_use]
+    pub(crate) fn diagnostics(&self) -> PaneDiagnostics {
+        PaneDiagnostics {
+            cwd: Some(self.effective_cwd().to_string_lossy().into_owned()),
+            bootstrap_phase: self.session_bootstrap_phase.label().to_owned(),
+            interaction_mode: format!("{:?}", self.effective_mode()).to_lowercase(),
+            session_status: format!("{:?}", self.snapshot.status).to_lowercase(),
+            session_attached: self.session.is_some(),
+            terminal_revision: self
+                .terminal_surface
+                .as_ref()
+                .map_or(0, TerminalSurfaceHandle::revision),
+            blocks_total: self.snapshot.blocks.len(),
+            blocks_running: self
+                .snapshot
+                .blocks
+                .iter()
+                .filter(|block| block.is_running())
+                .count(),
+            timeline_source_cache_items: self.performance_metrics.terminal_source_cache_items,
+            timeline_paint_cache_items: self.performance_metrics.terminal_chunk_cache_items,
+            glyph_cache_items: self.performance_metrics.glyph_cache_items,
+            channel_gauges: self
+                .session
+                .as_ref()
+                .map_or_else(Vec::new, SessionHandle::channel_gauges),
+        }
     }
 
     #[must_use]

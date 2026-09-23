@@ -515,7 +515,7 @@ impl HistoryService {
     }
 
     /// Analyze the complete Nexus history store and remove only high-confidence
-    /// line-editor concatenation artifacts. The writer owns the mutation so SQLite,
+    /// line-editor concatenation artifacts. The writer owns the mutation so `SQLite`,
     /// FTS, transition statistics and the hot cache stay coherent.
     #[must_use]
     pub fn repair_likely_concatenated(

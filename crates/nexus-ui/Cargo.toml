@@ -26,6 +26,8 @@ nexus-activity = { path = "../nexus-activity" }
 nexus-skills = { path = "../nexus-skills" }
 nexus-update = { path = "../nexus-update" }
 anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 gpui.workspace = true
 gpui-component.workspace = true
 gpui-terminal.workspace = true

@@ -102,7 +102,7 @@ fn arm_termination_deadline(exit_code: i32) {
     std::thread::Builder::new()
         .name("nexus-termination-deadline".to_owned())
         .spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(2_000));
+            std::thread::sleep(std::time::Duration::from_secs(2));
             exit_immediately(exit_code);
         })
         .ok();

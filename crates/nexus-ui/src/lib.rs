@@ -1,5 +1,6 @@
 mod actions;
 mod desktop_notifications;
+mod diagnostics;
 mod font_fallback_map;
 mod font_support;
 mod native_window;

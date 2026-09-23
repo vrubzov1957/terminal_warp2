@@ -12,6 +12,7 @@ use nexus_terminal::{
 use parking_lot::Mutex;
 use portable_pty::{ChildKiller, MasterPty, PtySize, native_pty_system};
 use std::{
+    collections::{HashMap, HashSet},
     io::{self, Read, Write},
     sync::Arc,
     thread,
@@ -38,6 +39,144 @@ const SYNCHRONIZED_OUTPUT_WATCHDOG: Duration = Duration::from_millis(150);
 const SYNCHRONIZED_OUTPUT_MAX_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 /// Private input sequence bound by Nexus zsh/bash integration to clear the real line editor.
 const NATIVE_LINE_CLEAR_SEQUENCE: &[u8] = b"\x1b[99;78~";
+/// How often the per-session watchdog samples the pipeline queues. One second is frequent enough
+/// to catch a stall before a user gives up on a tab and cheap enough to leave running always.
+const CHANNEL_WATCHDOG_PERIOD: Duration = Duration::from_secs(1);
+/// A queue is considered saturated at this share of its capacity.
+const CHANNEL_WATCHDOG_SATURATION_PERCENT: u32 = 90;
+/// Consecutive saturated samples (i.e. seconds) before the stall is reported once.
+const CHANNEL_WATCHDOG_SATURATED_SAMPLES: u32 = 5;
+
+/// Live depth of one bounded queue in a session's terminal pipeline.
+///
+/// Every hop between the PTY reader and the UI uses a *bounded* channel with a blocking `send()`,
+/// so a consumer that stops draining backpressures the whole chain until the PTY reader blocks and
+/// the child process freezes with it. These gauges are how a frozen tab is attributed to a specific
+/// hop without attaching a debugger to the machine.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SessionChannelGauge {
+    pub name: &'static str,
+    pub len: usize,
+    pub capacity: usize,
+}
+
+impl SessionChannelGauge {
+    /// Share of the queue currently occupied, in whole percent. `0` for an unbounded queue.
+    #[must_use]
+    pub fn saturation_percent(self) -> u32 {
+        if self.capacity == 0 {
+            return 0;
+        }
+        let percent = self.len.saturating_mul(100) / self.capacity;
+        u32::try_from(percent.min(100)).unwrap_or(100)
+    }
+}
+
+/// Weak handles to every bounded queue in one session's pipeline.
+///
+/// The handles are deliberately *weak*: a strong `Sender` held here would keep the matching
+/// receiver alive after the owning worker should have exited on disconnect, leaking one worker
+/// thread per closed tab. Sampling upgrades each handle only for the duration of the read.
+#[derive(Clone, Debug)]
+struct SessionChannelGauges {
+    pty_to_model: flume::WeakSender<Vec<u8>>,
+    model_to_projection: flume::WeakSender<Vec<u8>>,
+    projection_to_ui: flume::WeakSender<ProjectionSnapshot>,
+    ui_to_pty: flume::WeakSender<Vec<u8>>,
+    ui_to_projection: flume::WeakSender<CoreCommand>,
+    session_events: flume::WeakSender<SessionEvent>,
+    frame_requests: flume::WeakSender<TerminalWakeup>,
+    terminal_wakeups: flume::WeakSender<TerminalWakeup>,
+}
+
+impl SessionChannelGauges {
+    #[must_use]
+    fn sample(&self) -> Vec<SessionChannelGauge> {
+        [
+            gauge("pty-reader->terminal-model", &self.pty_to_model),
+            gauge("terminal-model->projection", &self.model_to_projection),
+            gauge("projection->ui-snapshots", &self.projection_to_ui),
+            gauge("ui->pty-writer", &self.ui_to_pty),
+            gauge("ui->projection-commands", &self.ui_to_projection),
+            gauge("session-events", &self.session_events),
+            gauge("terminal-frame-requests", &self.frame_requests),
+            gauge("terminal-wakeups", &self.terminal_wakeups),
+        ]
+        .into_iter()
+        .collect()
+    }
+}
+
+fn gauge<T>(name: &'static str, sender: &flume::WeakSender<T>) -> SessionChannelGauge {
+    sender.upgrade().map_or(
+        SessionChannelGauge {
+            name,
+            len: 0,
+            capacity: 0,
+        },
+        |sender| SessionChannelGauge {
+            name,
+            len: sender.len(),
+            capacity: sender.capacity().unwrap_or(0),
+        },
+    )
+}
+
+/// Reports the first hop of the pipeline that stays saturated long enough to mean "this consumer
+/// is not draining" rather than "this consumer is momentarily busy".
+///
+/// A saturated queue is the observable precursor of the frozen-tab reports: once `send()` blocks,
+/// the PTY reader stops draining the kernel pipe and the child process blocks on its own stdout.
+/// The watchdog only observes and logs; it never drops terminal bytes, because losing them would
+/// corrupt the authoritative grid.
+fn spawn_channel_watchdog(
+    session_id: SessionId,
+    gauges: SessionChannelGauges,
+    shutdown: flume::Receiver<()>,
+) {
+    let spawn = thread::Builder::new()
+        .name(format!("nexus-channel-watchdog-{session_id}"))
+        .spawn(move || {
+            let mut streak = HashMap::<&'static str, u32>::new();
+            let mut reported = HashSet::<&'static str>::new();
+            loop {
+                match shutdown.recv_timeout(CHANNEL_WATCHDOG_PERIOD) {
+                    Ok(()) | Err(flume::RecvTimeoutError::Disconnected) => break,
+                    Err(flume::RecvTimeoutError::Timeout) => {}
+                }
+                for gauge in gauges.sample() {
+                    if gauge.capacity == 0
+                        || gauge.saturation_percent() < CHANNEL_WATCHDOG_SATURATION_PERCENT
+                    {
+                        streak.remove(gauge.name);
+                        reported.remove(gauge.name);
+                        continue;
+                    }
+                    let seconds = streak.entry(gauge.name).or_insert(0);
+                    *seconds = seconds.saturating_add(1);
+                    if *seconds >= CHANNEL_WATCHDOG_SATURATED_SAMPLES && reported.insert(gauge.name) {
+                        tracing::warn!(
+                            target: "nexus::session::backpressure",
+                            %session_id,
+                            channel = gauge.name,
+                            depth = gauge.len,
+                            capacity = gauge.capacity,
+                            saturated_seconds = *seconds,
+                            "session channel stayed saturated; its consumer is not draining, so the PTY reader and the child process will block"
+                        );
+                    }
+                }
+            }
+        });
+    if let Err(error) = spawn {
+        tracing::warn!(
+            target: "nexus::session::backpressure",
+            %session_id,
+            %error,
+            "session channel watchdog is unavailable; backpressure will not be attributed to a hop"
+        );
+    }
+}
 
 #[derive(Debug)]
 struct TerminalPerformanceMetrics {
@@ -221,6 +360,11 @@ struct SessionControl {
     /// with setsid, so its pid doubles as its process-group id; signalling the group reaps
     /// grandchildren (dev servers and the like) that the single-pid killer would orphan.
     child_pid: Option<u32>,
+    /// Weak handles used to report live pipeline backpressure without keeping any queue alive.
+    gauges: SessionChannelGauges,
+    /// Dropping this sender disconnects the saturation watchdog's receiver, which is how the
+    /// watchdog learns that the session is gone and its thread should end.
+    _watchdog_guard: flume::Sender<()>,
     _bootstrap_guard: Option<Arc<TempDir>>,
 }
 
@@ -385,6 +529,15 @@ impl SessionHandle {
     pub fn terminate(&self) -> io::Result<()> {
         self.inner.killer.lock().kill()
     }
+
+    /// Current depth of every bounded queue in this session's pipeline.
+    ///
+    /// A queue that is full while the tab looks frozen identifies the hop whose consumer stopped
+    /// draining, which is the difference between "the shell is busy" and "the pipeline is wedged".
+    #[must_use]
+    pub fn channel_gauges(&self) -> Vec<SessionChannelGauge> {
+        self.inner.gauges.sample()
+    }
 }
 
 #[derive(Clone)]
@@ -521,6 +674,21 @@ impl SessionManager {
             flume::bounded::<TerminalWakeup>(TERMINAL_WAKEUP_QUEUE_CAPACITY);
         let terminal_wakeup_drain = terminal_wakeup_rx.clone();
 
+        // Captured as weak handles before the senders are moved into the workers below, so the
+        // watchdog can read live queue depths without owning any end of the pipeline.
+        let gauges = SessionChannelGauges {
+            pty_to_model: raw_terminal_tx.downgrade(),
+            model_to_projection: semantic_tx.downgrade(),
+            projection_to_ui: snapshot_tx.downgrade(),
+            ui_to_pty: writer_tx.downgrade(),
+            ui_to_projection: core_tx.downgrade(),
+            session_events: event_tx.downgrade(),
+            frame_requests: frame_request_tx.downgrade(),
+            terminal_wakeups: terminal_wakeup_tx.downgrade(),
+        };
+        let (watchdog_guard, watchdog_shutdown) = flume::bounded::<()>(1);
+        spawn_channel_watchdog(session_id, gauges.clone(), watchdog_shutdown);
+
         let terminal_surface = TerminalSurfaceHandle::new_with_writer(
             dimensions,
             config.terminal.effective_scrollback_lines(),
@@ -598,6 +766,8 @@ impl SessionManager {
             writer_tx: writer_tx.clone(),
             killer: Mutex::new(killer),
             child_pid: process_id,
+            gauges,
+            _watchdog_guard: watchdog_guard,
             _bootstrap_guard: profile.bootstrap_guard(),
         });
         let bootstrap_elapsed = started_at.elapsed();
@@ -1658,6 +1828,85 @@ mod tests {
     use super::*;
 
     #[test]
+    fn channel_gauge_reports_saturation_without_dividing_by_zero() {
+        let empty = SessionChannelGauge {
+            name: "test",
+            len: 0,
+            capacity: 128,
+        };
+        assert_eq!(empty.saturation_percent(), 0);
+        let saturated = SessionChannelGauge {
+            name: "test",
+            len: 128,
+            capacity: 128,
+        };
+        assert_eq!(saturated.saturation_percent(), 100);
+        let half = SessionChannelGauge {
+            name: "test",
+            len: 64,
+            capacity: 128,
+        };
+        assert_eq!(half.saturation_percent(), 50);
+        // An unbounded queue has no meaningful saturation.
+        let unbounded = SessionChannelGauge {
+            name: "test",
+            len: 10,
+            capacity: 0,
+        };
+        assert_eq!(unbounded.saturation_percent(), 0);
+        // A queue can never report more than fully saturated.
+        let over = SessionChannelGauge {
+            name: "test",
+            len: 300,
+            capacity: 128,
+        };
+        assert_eq!(over.saturation_percent(), 100);
+    }
+
+    #[test]
+    fn channel_watchdog_gauges_do_not_keep_a_pipeline_alive() {
+        // The gauges must be weak: holding strong senders would stop the worker threads from
+        // observing disconnect when a tab closes, leaking one thread per closed tab.
+        let (bytes_tx, bytes_rx) = flume::bounded::<Vec<u8>>(4);
+        let (snapshot_tx, _snapshot_rx) = flume::bounded::<ProjectionSnapshot>(4);
+        let (core_tx, _core_rx) = flume::bounded::<CoreCommand>(4);
+        let (event_tx, _event_rx) = flume::bounded::<SessionEvent>(4);
+        let (wakeup_tx, _wakeup_rx) = flume::bounded::<TerminalWakeup>(4);
+        let gauges = SessionChannelGauges {
+            pty_to_model: bytes_tx.downgrade(),
+            model_to_projection: bytes_tx.downgrade(),
+            projection_to_ui: snapshot_tx.downgrade(),
+            ui_to_pty: bytes_tx.downgrade(),
+            ui_to_projection: core_tx.downgrade(),
+            session_events: event_tx.downgrade(),
+            frame_requests: wakeup_tx.downgrade(),
+            terminal_wakeups: wakeup_tx.downgrade(),
+        };
+        let sample = gauges.sample();
+        assert_eq!(sample.len(), 8);
+        assert!(sample.iter().all(|gauge| gauge.capacity == 4));
+        assert!(
+            sample.iter().all(|gauge| gauge.len == 0),
+            "a freshly created queue is empty"
+        );
+
+        drop(bytes_tx);
+        drop(snapshot_tx);
+        drop(core_tx);
+        drop(event_tx);
+        drop(wakeup_tx);
+        assert!(bytes_rx.is_disconnected());
+        // Every gauge reports a disconnected channel as an empty unbounded queue rather than
+        // panicking on an upgrade that can no longer succeed.
+        let after_close = gauges.sample();
+        assert!(
+            after_close
+                .iter()
+                .all(|gauge| gauge.len == 0 && gauge.capacity == 0)
+        );
+    }
+
+    #[test]
     fn terminal_frame_gate_uses_warp_like_sixty_hz_ceiling() {
         assert_eq!(TERMINAL_FRAME_PERIOD, Duration::from_micros(16_667));
         assert!(TERMINAL_FRAME_PERIOD <= Duration::from_millis(17));
@@ -1735,7 +1984,7 @@ mod tests {
             frame
                 .lines
                 .iter()
-                .map(|line| line.plain_text())
+                .map(nexus_domain::StyledLine::plain_text)
                 .collect::<Vec<_>>()
         );
         assert!(

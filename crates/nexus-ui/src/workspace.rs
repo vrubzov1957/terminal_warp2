@@ -901,6 +901,9 @@ pub struct WorkspaceView {
     history_clear_pending: bool,
     history_repair_pending: bool,
     history_repair_running: bool,
+    /// Anchor for the uptime reported by the diagnostics snapshot.
+    opened_at: Instant,
+    diagnostics_running: bool,
     close_confirmation: Option<usize>,
     window_close_pending: bool,
     allow_window_close_once: bool,
@@ -1292,6 +1295,8 @@ impl WorkspaceView {
             history_clear_pending: false,
             history_repair_pending: false,
             history_repair_running: false,
+            opened_at: Instant::now(),
+            diagnostics_running: false,
             close_confirmation: None,
             window_close_pending: false,
             allow_window_close_once: false,
@@ -1808,16 +1813,13 @@ impl WorkspaceView {
                         // low idle cadence instead of waking the UI thread twice per second forever.
                         cx.notify();
                         let state = this.persisted_workspace_state(cx);
-                        let store = this.services.session_topology.clone();
-                        let _ = std::thread::Builder::new()
-                            .name("nexus-session-topology-save".to_owned())
-                            .spawn(move || {
-                                if let Err(error) = store.save(&state) {
-                                    tracing::warn!(%error, "open-session topology could not be saved");
-                                }
-                            });
+                        // The store owns one coalescing writer thread, so a burst of topology
+                        // changes can no longer accumulate detached threads that each pin a full
+                        // snapshot (and its multi-megabyte output) while waiting for the save lock.
+                        this.services.session_topology.save_async(state);
                     }
-                    this.background_metrics.record_topology(started.elapsed(), changed);
+                    this.background_metrics
+                        .record_topology(started.elapsed(), changed);
                     if changed {
                         WORKSPACE_TOPOLOGY_POLL_INTERVAL
                     } else {
@@ -1992,12 +1994,17 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A local tab keeps the cwd the user is already looking at. When the active tab is an
+        // SSH session its (remote) cwd is deliberately not inherited, so the chain must land on
+        // the *local user's* home directory: the application process cwd is `/` for a
+        // Finder-launched `.app`, which used to strand new tabs at the filesystem root.
         let inherited_cwd = self
             .tabs
             .get(self.active_tab)
             .filter(|tab| tab.ssh_host_id.is_none())
             .map(|tab| tab.pane.read(cx).current_cwd())
             .or_else(|| self.config.shell.initial_cwd.clone())
+            .or_else(user_home_directory)
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("/"));
         let pane = cx.new(|cx| {
@@ -4603,6 +4610,50 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// Writes a point-in-time diagnostics snapshot next to the other Nexus application data.
+    ///
+    /// A wedged tab has to be inspected *while it is still wedged*: bounded-queue depths, the
+    /// session bootstrap phase and timeline cache occupancy are gone the moment the application is
+    /// restarted, which is exactly the recovery step the freeze reports describe.
+    fn write_diagnostics_snapshot(&mut self, cx: &mut Context<Self>) {
+        if self.diagnostics_running {
+            self.settings_notice =
+                Some("A diagnostics snapshot is already being written.".to_owned());
+            cx.notify();
+            return;
+        }
+        self.diagnostics_running = true;
+        let tabs = self
+            .tabs
+            .iter()
+            .map(|tab| {
+                let pane = tab.pane.read(cx);
+                crate::diagnostics::TabDiagnostics {
+                    title: pane.title(),
+                    remote: tab.ssh_host_id.is_some(),
+                    pane: pane.diagnostics(),
+                }
+            })
+            .collect::<Vec<_>>();
+        let result = AppConfig::data_dir()
+            .map_err(|error| error.to_string())
+            .and_then(|directory| {
+                crate::diagnostics::write_snapshot(
+                    &directory,
+                    self.opened_at.elapsed(),
+                    self.active_tab,
+                    &tabs,
+                )
+                .map_err(|error| error.to_string())
+            });
+        self.diagnostics_running = false;
+        self.settings_notice = Some(match result {
+            Ok(path) => format!("Diagnostics snapshot written to {}.", path.display()),
+            Err(error) => format!("Diagnostics snapshot could not be written: {error}"),
+        });
+        cx.notify();
+    }
+
     fn repair_likely_glued_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.history_clear_pending = false;
         if self.history_repair_running {
@@ -5152,7 +5203,7 @@ impl WorkspaceView {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     fn render_ssh_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         // Traceability: the pencil + green check replace the former "Edit" / "Save changes" labels.
-        let query = self.ssh_filter.read(cx).value().to_owned();
+        let query = self.ssh_filter.read(cx).value().clone();
         let hosts = self
             .ssh_hosts
             .iter()
@@ -7004,6 +7055,11 @@ impl WorkspaceView {
                             running_command.unwrap_or_else(|| pane.tab_directory_name())
                         };
                         let (title, _) = tail_tab_title(&title_source, 32);
+                        // The strip itself can only show a 32-character tail of the title, so the
+                        // tooltip is the only place the full working directory and the complete
+                        // running command line are available.
+                        let tooltip_cwd = pane.current_cwd().display().to_string();
+                        let tooltip_command = pane.active_command_line();
                         let status = pane.status();
                         let dormant = pane.is_dormant();
                         let draft = pane.has_draft(cx);
@@ -7064,6 +7120,18 @@ impl WorkspaceView {
                                     native_window::set_titlebar_window_movable(false);
                                 }
                             }))
+                            .tooltip({
+                                let cwd = tooltip_cwd.clone();
+                                let command = tooltip_command.clone();
+                                move |window, cx| {
+                                    let cwd = cwd.clone();
+                                    let command = command.clone();
+                                    gpui_component::tooltip::Tooltip::element(move |_, _| {
+                                        tab_tooltip_content(cwd.clone(), command.clone(), remote)
+                                    })
+                                    .build(window, cx)
+                                }
+                            })
                             .on_mouse_down(
                                 MouseButton::Right,
                                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
@@ -7857,9 +7925,7 @@ impl WorkspaceView {
         let selected = self.hosts_manager_section;
         let content: AnyElement = match selected {
             HostsManagerSection::Hosts => self.render_hosts_manager_hosts(cx).into_any_element(),
-            section => self
-                .render_hosts_manager_placeholder(section)
-                .into_any_element(),
+            section => Self::render_hosts_manager_placeholder(section).into_any_element(),
         };
         let editor = if self.ssh_form_open && selected == HostsManagerSection::Hosts {
             Some(self.render_ssh_host_editor_drawer(cx).into_any_element())
@@ -7986,10 +8052,10 @@ impl WorkspaceView {
                     .overflow_hidden()
                     .child(content),
             )
-            .when_some(editor, |this, editor| this.child(editor))
+            .when_some(editor, gpui::ParentElement::child)
     }
 
-    fn render_hosts_manager_placeholder(&self, section: HostsManagerSection) -> impl IntoElement {
+    fn render_hosts_manager_placeholder(section: HostsManagerSection) -> impl IntoElement {
         let detail = match section {
             HostsManagerSection::Hosts => "Managed SSH hosts are available here.",
             HostsManagerSection::Keychain => {
@@ -8040,7 +8106,7 @@ impl WorkspaceView {
     }
 
     fn render_hosts_manager_hosts(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let query = self.hosts_manager_filter.read(cx).value().to_owned();
+        let query = self.hosts_manager_filter.read(cx).value().clone();
         let hosts = self
             .ssh_hosts
             .iter()
@@ -10094,6 +10160,49 @@ impl WorkspaceView {
                             div()
                                 .text_size(px(10.5))
                                 .text_color(Palette::foreground())
+                                .child("Diagnostics snapshot"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(8.5))
+                                .text_color(Palette::muted())
+                                .child("Writes a JSON snapshot of the running application: every tab's session phase, interaction mode, bounded pipeline queue depths, timeline cache occupancy, block counts and process memory. Take it while the problem is happening — restarting the application is what destroys this evidence. The file path is shown below after saving."),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .justify_end()
+                                .child(settings_action_button(
+                                    "debug-write-diagnostics-snapshot",
+                                    if self.diagnostics_running {
+                                        "Writing snapshot…"
+                                    } else {
+                                        "Save diagnostics snapshot"
+                                    },
+                                    false,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.write_diagnostics_snapshot(cx);
+                                    }),
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .mt_3()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(Palette::border())
+                        .bg(Palette::surface())
+                        .px_3()
+                        .py_3()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(Palette::foreground())
                                 .child("History integrity repair"),
                         )
                         .child(
@@ -11291,6 +11400,64 @@ fn ssh_host_tab_title(host: &SshHost) -> String {
     }
 }
 
+/// Body of a tab tooltip: the untruncated working directory and, while a command runs, the
+/// complete command line.
+///
+/// The path is wrapped rather than shortened — a directory can be arbitrarily long, and showing
+/// an abbreviated path here would reproduce exactly the problem the tooltip exists to solve.
+/// The result is erased to `AnyElement` because the tooltip builder must outlive the render that
+/// produced it, so nothing here may borrow from the caller's strings.
+fn tab_tooltip_content(cwd: String, command: Option<String>, remote: bool) -> AnyElement {
+    let labelled = |label: &'static str, value: String| {
+        div()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .child(
+                div()
+                    .text_size(px(9.0))
+                    .text_color(Palette::muted())
+                    .child(label),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(Palette::foreground())
+                    .child(value),
+            )
+    };
+
+    let mut column = div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .max_w(px(560.0))
+        .child(labelled(
+            if remote {
+                "Remote directory"
+            } else {
+                "Working directory"
+            },
+            cwd,
+        ));
+    if let Some(command) = command {
+        column = column.child(labelled("Running command", command));
+    }
+    column.into_any_element()
+}
+
+fn user_home_directory() -> Option<PathBuf> {
+    resolve_user_home(std::env::var_os("HOME"))
+}
+
+fn resolve_user_home(home: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let home = PathBuf::from(home?);
+    if home.as_os_str().is_empty() {
+        return None;
+    }
+    home.is_dir().then_some(home)
+}
+
 fn tail_tab_title(value: &str, max_chars: usize) -> (String, bool) {
     let normalized = value.trim();
     let count = normalized.chars().count();
@@ -12346,6 +12513,9 @@ fn ssh_host_matches_query(host: &SshHost, query: &str) -> bool {
         || host.hostname.to_lowercase().contains(&query)
         || host.username.to_lowercase().contains(&query)
         || host.display_address().to_lowercase().contains(&query)
+        // An SSH config alias replaces the displayed address, so the real endpoint has to be
+        // searched separately or the host becomes unfindable by the machine it actually is.
+        || host.connection_address().to_lowercase().contains(&query)
         || host
             .ssh_config_alias
             .as_deref()
@@ -12813,8 +12983,8 @@ mod tests {
         WORKSPACE_TOPOLOGY_IDLE_POLL_INTERVAL, WORKSPACE_TOPOLOGY_POLL_INTERVAL,
         ai_provider_selection_label, displayed_ssh_host_platform, ellipsize_middle, format_bytes,
         inferred_ssh_host_platform, mascot_frame_delay, mascot_state_needs_animation,
-        parse_ssh_tags, remote_path_display, resolved_ssh_host_platform, settings_section_matches,
-        side_panel_visible_for_terminal_surface, ssh_host_matches_query,
+        parse_ssh_tags, remote_path_display, resolve_user_home, resolved_ssh_host_platform,
+        settings_section_matches, side_panel_visible_for_terminal_surface, ssh_host_matches_query,
         ssh_host_platform_from_remote, ssh_presence_status, tail_tab_title,
     };
     use nexus_domain::AiProviderProfile;
@@ -12992,6 +13162,25 @@ mod tests {
         assert_eq!(title.chars().count(), 32);
         assert!(!title.starts_with('…'));
         assert!(title.ends_with("that-must-fit-in-a-tab"));
+    }
+
+    #[test]
+    fn new_tab_home_fallback_requires_a_real_directory() {
+        let real = std::env::temp_dir();
+        assert_eq!(
+            resolve_user_home(Some(real.as_os_str().to_owned())),
+            Some(real)
+        );
+        // An unset, empty or non-existent HOME must fall through to the caller's next
+        // candidate instead of stranding a new tab in a directory that cannot be entered.
+        assert_eq!(resolve_user_home(None), None);
+        assert_eq!(resolve_user_home(Some(std::ffi::OsString::new())), None);
+        assert_eq!(
+            resolve_user_home(Some(std::ffi::OsString::from(
+                "/nonexistent-nexus-home-for-tests"
+            ))),
+            None
+        );
     }
 
     #[test]
