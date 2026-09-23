@@ -7,7 +7,6 @@ use nexus_domain::AppConfig;
 use nexus_process::{exit_immediately, restore_default_dispositions};
 use nexus_ui::{WorkspaceView, normalized_font_family_names, resolve_runtime_terminal_font_family};
 use std::{borrow::Cow, sync::Arc};
-use tracing_subscriber::EnvFilter;
 
 // `Result` is kept for process-exit semantics and future `?` propagation even though
 // every current path returns `Ok`.
@@ -16,7 +15,14 @@ fn main() -> anyhow::Result<()> {
     if nexus_ssh::maybe_run_askpass_helper() {
         return Ok(());
     }
-    init_tracing();
+    // The configuration is read before the subscriber is installed because it decides
+    // whether diagnostics are persisted at all. A packaged `.app` has no terminal, so
+    // "did the user enable file logging" cannot be answered after the fact.
+    let config = AppConfig::load_or_default().unwrap_or_else(|error| {
+        eprintln!("[nexus] using default configuration: {error}");
+        AppConfig::default()
+    });
+    init_tracing(&config);
     install_signal_watchdog();
 
     let application = Application::new();
@@ -348,37 +354,33 @@ fn nexus_shell_highlight_theme() -> Arc<HighlightTheme> {
     }
 }
 
-fn init_tracing() {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        EnvFilter::new(
-            "nexus_app=info,nexus_session=info,nexus_terminal=info,nexus_ssh=info,nexus_ui=info,nexus::cactus=info,nexus::intent_tip=info",
-        )
-    });
-    let formatter = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(true)
-        .compact();
-    if matches!(std::env::var("NEXUS_AI_TRACE").as_deref(), Ok("1"))
-        || matches!(std::env::var("NEXUS_SEMANTIC_TRACE").as_deref(), Ok("1"))
-        || matches!(
-            std::env::var("NEXUS_SEMANTIC_PAINT_TRACE").as_deref(),
-            Ok("1")
-        )
-        || matches!(
-            std::env::var("NEXUS_TERMINAL_GLYPH_TRACE").as_deref(),
-            Ok("1")
-        )
-        || matches!(
-            std::env::var("NEXUS_TERMINAL_LAYOUT_TRACE").as_deref(),
-            Ok("1")
-        )
-    {
-        // File/line + tracing targets + generation/turn IDs identify AI/Cactus and semantic
-        // input pipelines. Thread-name formatting pads to the longest worker name (for example a
-        // projection UUID), creating large runs of spaces that make trace logs harder to scan.
-        let _ = formatter.with_file(true).with_line_number(true).try_init();
-    } else {
-        let _ = formatter.try_init();
+fn init_tracing(config: &AppConfig) {
+    match nexus_logging::init(&config.logging) {
+        nexus_logging::LogInit::Installed => {
+            let status = nexus_logging::status();
+            tracing::info!(
+                target: "nexus_app",
+                directory = %status.directory.display(),
+                level = status.level.label(),
+                debug = status.debug_enabled,
+                file_enabled = status.file_enabled,
+                max_file_bytes = status.max_file_bytes,
+                max_files = status.max_files,
+                "diagnostic logging installed"
+            );
+        }
+        nexus_logging::LogInit::AlreadyInstalled => {
+            tracing::debug!(target: "nexus_app", "diagnostic subscriber was already installed");
+        }
+        nexus_logging::LogInit::FileUnavailable(error) => {
+            // stderr still works, which is what `just dev` uses, so this is a warning
+            // rather than a failure: the application must start regardless.
+            tracing::warn!(
+                target: "nexus_app",
+                %error,
+                "file logging is unavailable; diagnostics stay on stderr only"
+            );
+        }
     }
 }
 

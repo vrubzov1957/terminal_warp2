@@ -18,9 +18,9 @@ nexus-domain = { path = "../nexus-domain" }
 nexus-process = { path = "../nexus-process" }
 nexus-ui = { path = "../nexus-ui" }
 nexus-ssh = { path = "../nexus-ssh" }
+nexus-logging = { path = "../nexus-logging" }
 serde_json.workspace = true
 tracing.workspace = true
-tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

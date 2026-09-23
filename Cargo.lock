@@ -3830,13 +3830,13 @@ dependencies = [
  "gpui",
  "gpui-component",
  "nexus-domain",
+ "nexus-logging",
  "nexus-process",
  "nexus-ssh",
  "nexus-ui",
  "serde_json",
  "signal-hook",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -3973,6 +3973,18 @@ dependencies = [
  "tracing",
  "unicode-normalization",
  "unicode-segmentation",
+]
+
+[[package]]
+name = "nexus-logging"
+version = "0.3.0"
+dependencies = [
+ "flume 0.12.0",
+ "nexus-domain",
+ "pretty_assertions",
+ "tempfile",
+ "time",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -4170,6 +4182,7 @@ dependencies = [
  "nexus-history",
  "nexus-intelligence",
  "nexus-local-intent",
+ "nexus-logging",
  "nexus-mascot",
  "nexus-mcp",
  "nexus-picker",

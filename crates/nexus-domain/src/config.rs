@@ -39,6 +39,7 @@ pub struct AppConfig {
     pub skills: SkillsConfig,
     pub ssh: SshConfig,
     pub updates: UpdateConfig,
+    pub logging: LoggingConfig,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -328,6 +329,125 @@ pub enum Osc52Policy {
     Deny,
     Ask,
     Allow,
+}
+
+/// Rotation budget for the on-disk log file.
+pub const LOGGING_MAX_FILE_BYTES_DEFAULT: u64 = 10 * 1024 * 1024;
+pub const LOGGING_MAX_FILE_BYTES_MIN: u64 = 256 * 1024;
+pub const LOGGING_MAX_FILE_BYTES_MAX: u64 = 1024 * 1024 * 1024;
+/// Number of files kept in the rotation ring, *including* the active `nexus.log`.
+pub const LOGGING_MAX_FILES_DEFAULT: usize = 5;
+pub const LOGGING_MAX_FILES_MIN: usize = 1;
+pub const LOGGING_MAX_FILES_MAX: usize = 64;
+
+/// Verbosity floor for the diagnostic subscriber.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogLevel {
+    Error,
+    Warn,
+    #[default]
+    Info,
+    Debug,
+    Trace,
+}
+
+impl LogLevel {
+    pub const ALL: [Self; 5] = [
+        Self::Error,
+        Self::Warn,
+        Self::Info,
+        Self::Debug,
+        Self::Trace,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Error => "Error",
+            Self::Warn => "Warning",
+            Self::Info => "Info",
+            Self::Debug => "Debug",
+            Self::Trace => "Trace",
+        }
+    }
+
+    /// Lowercase name used by `RUST_LOG`-style filters.
+    #[must_use]
+    pub const fn as_filter_name(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warn => "warn",
+            Self::Info => "info",
+            Self::Debug => "debug",
+            Self::Trace => "trace",
+        }
+    }
+}
+
+/// On-disk diagnostic logging.
+///
+/// A packaged macOS `.app` has no attached terminal, so `just dev` output is the only
+/// place logs used to reach. These settings let the running application persist the same
+/// diagnostics to a rotating file that survives a hang, a crash or a force-quit.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LoggingConfig {
+    /// Persist the diagnostic stream to `nexus.log` in [`AppConfig::log_dir`].
+    pub file_enabled: bool,
+    /// Raise the verbosity floor to `debug` and enable the high-frequency
+    /// pipeline/UI instrumentation that is too expensive to keep on permanently.
+    pub debug_enabled: bool,
+    /// Verbosity floor used when [`Self::debug_enabled`] is off.
+    pub level: LogLevel,
+    /// Rotate once the active file would grow past this size.
+    pub max_file_bytes: u64,
+    /// Files kept in the rotation ring, including the active one.
+    pub max_files: usize,
+    /// Keep mirroring records to stderr, which is what `just dev` shows.
+    pub stderr_enabled: bool,
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self {
+            file_enabled: false,
+            debug_enabled: false,
+            level: LogLevel::Info,
+            max_file_bytes: LOGGING_MAX_FILE_BYTES_DEFAULT,
+            max_files: LOGGING_MAX_FILES_DEFAULT,
+            stderr_enabled: true,
+        }
+    }
+}
+
+impl LoggingConfig {
+    /// Effective verbosity floor, with the debug switch winning over the stored level.
+    #[must_use]
+    pub const fn effective_level(&self) -> LogLevel {
+        if self.debug_enabled {
+            LogLevel::Debug
+        } else {
+            self.level
+        }
+    }
+
+    #[must_use]
+    pub fn normalized(mut self) -> Self {
+        self.max_file_bytes = self
+            .max_file_bytes
+            .clamp(LOGGING_MAX_FILE_BYTES_MIN, LOGGING_MAX_FILE_BYTES_MAX);
+        self.max_files = self
+            .max_files
+            .clamp(LOGGING_MAX_FILES_MIN, LOGGING_MAX_FILES_MAX);
+        self
+    }
+
+    /// Upper bound on the disk the rotation ring may occupy.
+    #[must_use]
+    pub const fn ring_budget_bytes(&self) -> u64 {
+        self.max_file_bytes.saturating_mul(self.max_files as u64)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1067,6 +1187,17 @@ impl AppConfig {
         Ok(dirs.data_local_dir().to_path_buf())
     }
 
+    /// Directory that holds the rotating diagnostic log ring.
+    ///
+    /// Kept separate from [`Self::data_dir`] so a user can clear or attach the log
+    /// directory without touching session archives, history or credentials.
+    pub fn log_dir() -> Result<PathBuf, ConfigError> {
+        Ok(Self::data_dir()?.join("logs"))
+    }
+
+    /// File name of the active log; rotated copies are `nexus.log.1` … `nexus.log.N`.
+    pub const LOG_FILE_NAME: &'static str = "nexus.log";
+
     pub fn load_or_default() -> Result<Self, ConfigError> {
         let path = Self::config_path()?;
         if !path.exists() {
@@ -1298,6 +1429,7 @@ impl AppConfig {
         self.ssh.max_transfers = self.ssh.max_transfers.clamp(1, 32);
         self.ssh.max_transfers_per_host = self.ssh.max_transfers_per_host.clamp(1, 16);
         self.ssh.transfer_chunk_bytes = self.ssh.transfer_chunk_bytes.clamp(8 * 1024, 1024 * 1024);
+        self.logging = self.logging.clone().normalized();
         Ok(self)
     }
 
@@ -1341,6 +1473,68 @@ mod tests {
         config.ergonomics.file_picker.max_candidates = usize::MAX;
         let config = config.validated().expect("valid");
         assert_eq!(config.ergonomics.file_picker.max_candidates, 1_000_000);
+    }
+
+    #[test]
+    fn logging_defaults_are_off_with_a_bounded_ten_megabyte_ring() {
+        let config = AppConfig::default();
+        assert!(!config.logging.file_enabled);
+        assert!(!config.logging.debug_enabled);
+        assert_eq!(config.logging.level, LogLevel::Info);
+        assert_eq!(config.logging.max_file_bytes, 10 * 1024 * 1024);
+        assert_eq!(config.logging.max_files, 5);
+        assert!(config.logging.stderr_enabled);
+        assert_eq!(config.logging.ring_budget_bytes(), 50 * 1024 * 1024);
+    }
+
+    #[test]
+    fn logging_rotation_limits_survive_a_hostile_config_file() {
+        let mut config = AppConfig::default();
+        config.logging.max_file_bytes = 1;
+        config.logging.max_files = 0;
+        let config = config.validated().expect("valid");
+        assert_eq!(config.logging.max_file_bytes, LOGGING_MAX_FILE_BYTES_MIN);
+        assert_eq!(config.logging.max_files, LOGGING_MAX_FILES_MIN);
+
+        let mut config = AppConfig::default();
+        config.logging.max_file_bytes = u64::MAX;
+        config.logging.max_files = usize::MAX;
+        let config = config.validated().expect("valid");
+        assert_eq!(config.logging.max_file_bytes, LOGGING_MAX_FILE_BYTES_MAX);
+        assert_eq!(config.logging.max_files, LOGGING_MAX_FILES_MAX);
+    }
+
+    #[test]
+    fn debug_switch_wins_over_the_stored_level() {
+        let mut config = AppConfig::default();
+        config.logging.level = LogLevel::Warn;
+        assert_eq!(config.logging.effective_level(), LogLevel::Warn);
+        config.logging.debug_enabled = true;
+        assert_eq!(config.logging.effective_level(), LogLevel::Debug);
+        config.logging.debug_enabled = false;
+        config.logging.level = LogLevel::Trace;
+        assert_eq!(config.logging.effective_level(), LogLevel::Trace);
+    }
+
+    #[test]
+    fn logging_section_round_trips_through_toml() {
+        let mut config = AppConfig::default();
+        config.logging.file_enabled = true;
+        config.logging.debug_enabled = true;
+        config.logging.level = LogLevel::Debug;
+        let encoded = toml::to_string(&config).expect("serialize");
+        assert!(encoded.contains("[logging]"), "{encoded}");
+        let decoded: AppConfig = toml::from_str(&encoded).expect("parse");
+        assert!(decoded.logging.file_enabled);
+        assert!(decoded.logging.debug_enabled);
+        assert_eq!(decoded.logging.level, LogLevel::Debug);
+    }
+
+    #[test]
+    fn log_directory_is_a_child_of_the_application_data_directory() {
+        let data_dir = AppConfig::data_dir().expect("data dir");
+        let log_dir = AppConfig::log_dir().expect("log dir");
+        assert_eq!(log_dir, data_dir.join("logs"));
     }
 
     #[test]

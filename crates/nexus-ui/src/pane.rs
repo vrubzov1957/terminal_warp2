@@ -4347,6 +4347,17 @@ pub struct PaneView {
     online_cactus_task: Option<Task<()>>,
     session_bootstrap_phase: SessionBootstrapPhase,
     session_bootstrap_started_at: Instant,
+    /// When the current bootstrap phase began, so a stall can name the phase that stalled
+    /// rather than only how long the session has been starting.
+    session_bootstrap_phase_since: Instant,
+    /// Set once the bootstrap watchdog has fired for this session.
+    ///
+    /// Mirrors Warp's "your shell is taking a while to start" banner: advisory only, with
+    /// no retry and no session kill, because the correct response to a slow shell is to
+    /// tell the user, not to make a decision on their behalf.
+    slow_bootstrap_notice: Option<Instant>,
+    /// Guards the one-shot bootstrap deadline so it is armed exactly once per session.
+    bootstrap_watchdog_armed: bool,
     session_runtime_attached_at: Option<Instant>,
     first_snapshot_received_at: Option<Instant>,
     user_command_submitted: bool,
@@ -4636,6 +4647,7 @@ impl PaneView {
                 .refresh_environment_path_cache(context.environment_digest.as_str(), path);
         }
         let session_bootstrap_started_at = Instant::now();
+        let session_bootstrap_phase_since = session_bootstrap_started_at;
         let session_start_cwd = session_command
             .as_ref()
             .map(|command| command.cwd.clone())
@@ -4839,6 +4851,9 @@ impl PaneView {
                 SessionBootstrapPhase::Dormant
             },
             session_bootstrap_started_at,
+            session_bootstrap_phase_since,
+            slow_bootstrap_notice: None,
+            bootstrap_watchdog_armed: false,
             session_runtime_attached_at: None,
             first_snapshot_received_at: None,
             user_command_submitted: false,
@@ -4921,6 +4936,10 @@ impl PaneView {
                         });
                     });
                     view.tasks.push(bootstrap_task);
+                    // Armed here rather than from the snapshot handler on purpose: a hang
+                    // that prevents the first snapshot from ever arriving is exactly the
+                    // case that needs the deadline, and it would never reach the handler.
+                    view.arm_bootstrap_watchdog(window, cx);
                 }
                 Err(error) => {
                     view.status_message =
@@ -5456,21 +5475,43 @@ impl PaneView {
                             this.snapshot.interaction_mode,
                         );
                         let previous_bootstrap_phase = this.session_bootstrap_phase;
-                        this.session_bootstrap_phase = stabilized_bootstrap_phase(
+                        let next_stable_phase = stabilized_bootstrap_phase(
                             previous_bootstrap_phase,
                             next_bootstrap_phase,
                             this.user_command_submitted,
                         );
-                        if this.session_bootstrap_phase != previous_bootstrap_phase {
+                        if next_stable_phase != previous_bootstrap_phase {
+                            // The dwell time of the phase being *left* is what identifies a
+                            // stall. Total elapsed time alone cannot distinguish "the shell
+                            // is slow" from "one transition never arrived".
+                            let dwell = this.session_bootstrap_phase_since.elapsed();
+                            this.session_bootstrap_phase = next_stable_phase;
+                            this.session_bootstrap_phase_since = Instant::now();
                             tracing::info!(
-                                %this.session_id,
+                                target: "nexus::bootstrap",
+                                session_id = %this.session_id,
                                 previous = ?previous_bootstrap_phase,
-                                next = ?this.session_bootstrap_phase,
-                                elapsed_ms = this.session_bootstrap_started_at.elapsed().as_millis(),
+                                next = ?next_stable_phase,
+                                previous_phase_dwell_ms = dwell.as_millis(),
+                                total_elapsed_ms =
+                                    this.session_bootstrap_started_at.elapsed().as_millis(),
                                 status = ?this.snapshot.status,
                                 interaction_mode = ?this.snapshot.interaction_mode,
+                                attached = this.session_runtime_attached_at.is_some(),
+                                first_snapshot = this.first_snapshot_received_at.is_some(),
+                                blocks = this.snapshot.blocks.len(),
                                 "terminal bootstrap phase changed"
                             );
+                            if matches!(
+                                next_stable_phase,
+                                SessionBootstrapPhase::Ready
+                                    | SessionBootstrapPhase::Failed
+                                    | SessionBootstrapPhase::Dormant
+                            ) {
+                                // The session resolved, so a previously armed advisory hint
+                                // no longer describes reality.
+                                this.slow_bootstrap_notice = None;
+                            }
                         }
                         if matches!(
                             this.snapshot.interaction_mode,
@@ -5559,6 +5600,30 @@ impl PaneView {
                             old_block_count != this.snapshot.blocks.len();
                         let last_block_state_changed =
                             old_last_block_state != new_last_block_state;
+                        if last_block_state_changed || block_structure_changed {
+                            // The block lifecycle alone cannot distinguish "the command
+                            // finished" from "the running surface collapsed to a single
+                            // line", so the shape of the output is recorded with it. This is
+                            // the evidence the collapsed-output defect needs and that a
+                            // memory snapshot cannot express.
+                            if let Some(block) = this.snapshot.blocks.last() {
+                                tracing::debug!(
+                                    target: "nexus::blocks",
+                                    session_id = %this.session_id,
+                                    block_id = ?block.id,
+                                    status = ?block.status,
+                                    exit_code = ?block.exit_code,
+                                    output_lines = block.output.len(),
+                                    effective_output_lines =
+                                        block.effective_output_total_lines(),
+                                    plain_output_cached = block.plain_output_cache.is_some(),
+                                    command_bytes = block.command.len(),
+                                    blocks = this.snapshot.blocks.len(),
+                                    interaction_mode = ?this.snapshot.interaction_mode,
+                                    "terminal block lifecycle changed"
+                                );
+                            }
+                        }
                         let block_lifecycle_changed =
                             old_session_status != this.snapshot.status
                                 || old_active_block != this.snapshot.active_block
@@ -5801,6 +5866,54 @@ impl PaneView {
     #[must_use]
     pub const fn session_id(&self) -> SessionId {
         self.session_id
+    }
+
+    /// Arm the one-shot bootstrap deadline for this session.
+    ///
+    /// Ported from Warp's `start_bootstrap_timer`: a single deadline armed once, which on
+    /// expiry records a warning and raises an advisory banner instead of retrying or
+    /// killing the session. The purpose here is diagnosis rather than recovery — when the
+    /// interface reports "Warming up terminal" indefinitely, the log needs to say which
+    /// phase stalled, for how long, and in what session state.
+    fn arm_bootstrap_watchdog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.bootstrap_watchdog_armed || !self.session_bootstrap_phase.is_pending() {
+            return;
+        }
+        self.bootstrap_watchdog_armed = true;
+        let deadline = bootstrap_slow_deadline(environment_bootstrap_enabled());
+        let task = cx.spawn_in(window, async move |this, cx| {
+            Timer::after(deadline).await;
+            this.update_in(cx, |this, _, cx| {
+                if !matches!(
+                    this.session_bootstrap_phase,
+                    SessionBootstrapPhase::Spawning
+                        | SessionBootstrapPhase::Attaching
+                        | SessionBootstrapPhase::WaitingForPrompt
+                        | SessionBootstrapPhase::ClassicFallbackReady
+                ) {
+                    return;
+                }
+                let dwell = this.session_bootstrap_phase_since.elapsed();
+                tracing::warn!(
+                    target: "nexus::bootstrap",
+                    session_id = %this.session_id,
+                    phase = ?this.session_bootstrap_phase,
+                    phase_dwell_ms = dwell.as_millis(),
+                    total_elapsed_ms = this.session_bootstrap_started_at.elapsed().as_millis(),
+                    status = ?this.snapshot.status,
+                    interaction_mode = ?this.snapshot.interaction_mode,
+                    attached = this.session_runtime_attached_at.is_some(),
+                    first_snapshot = this.first_snapshot_received_at.is_some(),
+                    blocks = this.snapshot.blocks.len(),
+                    pane_kind = ?this.snapshot.pane_kind,
+                    "terminal session has not finished starting; the shell may be slow or stuck"
+                );
+                this.slow_bootstrap_notice = Some(Instant::now());
+                cx.notify();
+            })
+            .ok();
+        });
+        self.tasks.push(task);
     }
 
     #[must_use]
@@ -16198,6 +16311,15 @@ impl PaneView {
                 RunningCommandPresentation::WarpLike
             );
         let startup_label = self.session_bootstrap_phase.label();
+        // Advisory hint after the bootstrap watchdog fires, modelled on Warp's slow-shell
+        // banner. It deliberately offers no automatic retry or kill: the correct response
+        // to a slow shell is to say so, not to make a destructive decision for the user.
+        let slow_bootstrap_hint = self.slow_bootstrap_notice.map(|_| {
+            format!(
+                "still starting after {:.0}s · the shell may be slow to initialise or stuck",
+                self.session_bootstrap_started_at.elapsed().as_secs_f32()
+            )
+        });
         let footer_hint = if dormant {
             "Restored history · starting a fresh local session when this tab becomes active"
                 .to_owned()
@@ -16340,6 +16462,13 @@ impl PaneView {
                 .text_color(Palette::muted())
                 .child(Spinner::new())
                 .child(startup_label)
+                .children(slow_bootstrap_hint.clone().map(|hint| {
+                    div()
+                        .ml_2()
+                        .text_size(px(9.5))
+                        .text_color(Palette::warning())
+                        .child(hint)
+                }))
                 .into_any_element()
         } else if classic_fallback_ready {
             div()
@@ -16353,6 +16482,13 @@ impl PaneView {
                         .text_color(Palette::muted())
                         .child("Warming up terminal"),
                 )
+                .children(slow_bootstrap_hint.map(|hint| {
+                    div()
+                        .mr_2()
+                        .text_size(px(9.5))
+                        .text_color(Palette::warning())
+                        .child(hint)
+                }))
                 .child(action_button(
                     "open-classic-terminal",
                     "Open terminal",
@@ -26092,6 +26228,30 @@ fn running_command_status() -> &'static str {
     "Command is running… Press Ctrl+C to stop"
 }
 
+/// Deadline for the one-shot bootstrap watchdog.
+///
+/// Mirrors Warp's `BOOTSTRAP_FAILED_DURATION` / `ENV_VAR_BOOTSTRAP_FAILED_DURATION` split:
+/// a shell that also runs an environment bootstrap is legitimately slower, so it gets a
+/// much longer budget before the interface says anything.
+///
+/// The environment lookup is kept out of this function so the deadline itself stays a pure
+/// decision that a test can pin down; reading the process environment inside would make the
+/// two branches race against every other test in the binary.
+fn bootstrap_slow_deadline(environment_bootstrap: bool) -> Duration {
+    const BOOTSTRAP_SLOW_DEFAULT: Duration = Duration::from_secs(7);
+    const BOOTSTRAP_SLOW_ENV_BOOTSTRAP: Duration = Duration::from_mins(1);
+    if environment_bootstrap {
+        BOOTSTRAP_SLOW_ENV_BOOTSTRAP
+    } else {
+        BOOTSTRAP_SLOW_DEFAULT
+    }
+}
+
+/// Whether the current process is running under a shell environment bootstrap.
+fn environment_bootstrap_enabled() -> bool {
+    std::env::var_os("NEXUS_ENV_BOOTSTRAP").is_some()
+}
+
 fn bootstrap_phase_for_snapshot(
     pane_kind: &PaneKind,
     status: SessionStatus,
@@ -26266,25 +26426,25 @@ mod tests {
         TimelineViewportPipeline, TimelineVirtualBlock, TimelineVirtualItem, TimelineVirtualModel,
         TranscriptBlock, TranscriptLine, TranscriptLineKind, WARP_RUNNING_BLOCK_MIN_HEIGHT,
         WARP_RUNNING_FOOTER_RESERVE, apply_pane_owned_reflow, authoritative_terminal_wrap_columns,
-        bootstrap_phase_for_snapshot, brief_status, build_workspace_search_preview,
-        byte_offset_for_styled_line_column, byte_offset_for_terminal_column,
-        byte_range_to_input_positions, capture_surface_insets, capture_timeline_scroll_anchor,
-        command_display_name, compact_notification_preview, composer_auto_grow_max_rows,
-        composer_height_limit, composer_input_content_height, composer_metrics,
-        composer_validation_color, composer_vertical_route, composer_visible_metrics,
-        desktop_completion_notification, direct_output_uses_physical_rows,
-        direct_output_wrap_columns, directory_change_command, ellipsize_middle_text,
-        exact_timeline_tail_offset, floor_char_boundary, foreground_input_active_for,
-        foreground_keystroke_bytes, foreground_paste_bytes, git_context_summary,
-        git_review_render_rows, history_display_command, history_draft_command,
-        incremental_merge_range, inline_capture_visible_for, inline_suggestion_is_safe,
-        internal_command_query, is_backspace_key, is_down_key, is_enter_key, is_escape_key,
-        is_internal_command_draft, is_left_key, is_overlay_enter_artifact, is_right_key,
-        is_tab_key, is_up_key, known_internal_command, move_picker_selection_by_wheel,
-        normalize_foreground_paste, output_line_offset_to_item_index, output_replacement_damage,
-        pane_owned_reflow_candidates, pane_owned_reflow_geometry_settled,
-        picker_is_composer_inverted, prompt_history_matches, pty_resize_is_material,
-        reflow_visible_pane_owned_records, remap_timeline_chunk_index,
+        bootstrap_phase_for_snapshot, bootstrap_slow_deadline, brief_status,
+        build_workspace_search_preview, byte_offset_for_styled_line_column,
+        byte_offset_for_terminal_column, byte_range_to_input_positions, capture_surface_insets,
+        capture_timeline_scroll_anchor, command_display_name, compact_notification_preview,
+        composer_auto_grow_max_rows, composer_height_limit, composer_input_content_height,
+        composer_metrics, composer_validation_color, composer_vertical_route,
+        composer_visible_metrics, desktop_completion_notification,
+        direct_output_uses_physical_rows, direct_output_wrap_columns, directory_change_command,
+        ellipsize_middle_text, exact_timeline_tail_offset, floor_char_boundary,
+        foreground_input_active_for, foreground_keystroke_bytes, foreground_paste_bytes,
+        git_context_summary, git_review_render_rows, history_display_command,
+        history_draft_command, incremental_merge_range, inline_capture_visible_for,
+        inline_suggestion_is_safe, internal_command_query, is_backspace_key, is_down_key,
+        is_enter_key, is_escape_key, is_internal_command_draft, is_left_key,
+        is_overlay_enter_artifact, is_right_key, is_tab_key, is_up_key, known_internal_command,
+        move_picker_selection_by_wheel, normalize_foreground_paste,
+        output_line_offset_to_item_index, output_replacement_damage, pane_owned_reflow_candidates,
+        pane_owned_reflow_geometry_settled, picker_is_composer_inverted, prompt_history_matches,
+        pty_resize_is_material, reflow_visible_pane_owned_records, remap_timeline_chunk_index,
         remove_inserted_newline_before_cursor, restore_timeline_scroll_anchor,
         running_command_status, selected_timeline_block_ids_for, shell_diagnostics_enabled,
         skill_gui_arguments, snapped_terminal_cell_width_px, snapshot_has_meaningful_activity,
@@ -27938,6 +28098,28 @@ mod tests {
         assert_eq!(
             SessionBootstrapPhase::WaitingForPrompt.label(),
             "Waiting for prompt"
+        );
+    }
+
+    #[test]
+    fn bootstrap_watchdog_gives_an_environment_bootstrap_a_longer_budget() {
+        use std::time::Duration;
+        // Warp's split: 7 s normally, 60 s when the shell itself has to run an
+        // environment bootstrap first. The advisory is a diagnosis aid, so the deadline
+        // must stay long enough that a merely slow shell never trips it.
+        assert_eq!(
+            bootstrap_slow_deadline(false),
+            Duration::from_secs(7),
+            "a plain shell must be given the short budget"
+        );
+        assert_eq!(
+            bootstrap_slow_deadline(true),
+            Duration::from_mins(1),
+            "an environment bootstrap must be given the long budget"
+        );
+        assert!(
+            bootstrap_slow_deadline(true) > bootstrap_slow_deadline(false),
+            "the environment-bootstrap budget must not collapse onto the default"
         );
     }
 

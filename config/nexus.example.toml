@@ -255,3 +255,21 @@ max_bytes = 1048576
 enabled = false
 local_stdio_only = true
 auto_start_workspace_servers = false
+
+[logging]
+# A packaged .app is launched without a terminal, so a hang leaves no trace anywhere.
+# Turning this on persists the same diagnostic stream to a rotating file in the
+# application data directory (`AppConfig::log_dir()`, shown in Settings -> Debug -> Logs).
+file_enabled = false
+# Raise the verbosity floor to `debug` and add file/line detail plus the high-frequency
+# session bootstrap, block lifecycle, pipeline and slow-frame instrumentation. Use it to
+# capture a hang, then turn it off: the file grows far faster.
+debug_enabled = false
+# Verbosity floor used when `debug_enabled` is false: error | warn | info | debug | trace.
+level = "info"
+# Rotation: 10 MiB per file, newest 5 files kept (about 50 MiB on disk in total).
+max_file_bytes = 10485760
+max_files = 5
+# Keep mirroring records to the console that launched Nexus, which is what `just dev`
+# shows. Turn this off when a launcher captures stderr and every record would duplicate.
+stderr_enabled = true

@@ -55,6 +55,8 @@ use std::{
 
 const WORKSPACE_TOPOLOGY_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const WORKSPACE_TOPOLOGY_IDLE_POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// A topology pass slower than this is a dropped frame on the interface thread.
+const TOPOLOGY_SLOW_PASS: Duration = Duration::from_millis(25);
 const MASCOT_EFFECTIVE_MAX_FPS: u8 = 2;
 const MAX_PERSISTED_BLOCKS_PER_TAB: usize = 500;
 const MAX_PERSISTED_OUTPUT_PER_TAB: usize = 4 * 1024 * 1024;
@@ -113,6 +115,20 @@ impl WorkspaceBackgroundMetrics {
         self.topology_max = self.topology_max.max(elapsed);
         if changed {
             self.topology_changes = self.topology_changes.saturating_add(1);
+        }
+        if elapsed >= TOPOLOGY_SLOW_PASS {
+            // This runs on the interface thread, so a slow pass is a dropped frame. The
+            // log line exists so a hang can be attributed to persistence work rather than
+            // guessed at, and the threshold sits well under a 60 Hz frame budget so the
+            // record appears before the stall becomes visible.
+            tracing::warn!(
+                target: "nexus::frames",
+                elapsed_ms = elapsed.as_millis(),
+                changed,
+                polls = self.topology_polls,
+                max_ms = self.topology_max.as_millis(),
+                "workspace topology poll blocked the interface thread"
+            );
         }
         self.report_if_due();
     }
@@ -511,6 +527,21 @@ const SETTINGS_SEARCH_ENTRIES: &[SettingsSearchEntry] = &[
         section: SettingsSection::Debug,
         title: "Repair glued history",
         keywords: "duplicate concatenated command shell zsh bash history diagnostics",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Debug,
+        title: "Write logs to file",
+        keywords: "logging rotate rotation attach report hang freeze crash persisted",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Debug,
+        title: "Verbose debug logging",
+        keywords: "debug trace verbose level file line number instrumentation",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Debug,
+        title: "Log folder",
+        keywords: "logs directory path reveal finder location",
     },
     SettingsSearchEntry {
         section: SettingsSection::KeyboardShortcuts,
@@ -4606,6 +4637,156 @@ impl WorkspaceView {
                 Err(error) => format!("Repository history could not be cleared: {error}"),
             },
             None => "The active tab has no detected Git repository.".to_owned(),
+        });
+        cx.notify();
+    }
+
+    /// Logging controls for the Debug section.
+    ///
+    /// A packaged `.app` has no attached terminal, so this is the only place a user can
+    /// turn on the diagnostics that make a hang diagnosable after the fact.
+    fn render_logging_settings_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let status = nexus_logging::status();
+        let detail = if let Some(error) = &status.error {
+            format!("File logging is unavailable: {error}")
+        } else {
+            format!(
+                "Effective level {}. Rotates at {} per file and keeps the newest {} files — about {} on disk. Written this run: {}. Files in the ring: {}. Dropped records: {}.",
+                status.level.label(),
+                human_bytes(status.max_file_bytes),
+                status.max_files,
+                human_bytes(status.ring_budget_bytes),
+                human_bytes(status.written_bytes),
+                status.ring_files,
+                status.dropped_records,
+            )
+        };
+        let folder = status.directory.display().to_string();
+        let active = status.destination_summary();
+        div()
+            .mt_3()
+            .rounded_md()
+            .border_1()
+            .border_color(Palette::border())
+            .bg(Palette::surface())
+            .px_3()
+            .py_3()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(Palette::foreground())
+                    .child("Logs"),
+            )
+            .child(
+                div()
+                    .mt_1()
+                    .text_size(px(8.5))
+                    .text_color(Palette::muted())
+                    .child(
+                        "A packaged Nexus is launched without a terminal, so when the interface stops responding there is normally nothing left to inspect. Turning file logging on persists the same diagnostic stream to a rotating file that survives a hang, a crash or a force-quit, and that can be attached to a report. Verbose debug logging additionally records per-phase session bootstrap, block lifecycle, pipeline saturation and slow-frame timing — turn it on, reproduce the problem, then turn it back off.",
+                    ),
+            )
+            .child(toggle_row(
+                "Write logs to file",
+                "Persist diagnostics to the rotating file below. Records are queued and written by one dedicated thread, so enabling this cannot stall the interface.",
+                self.config.logging.file_enabled,
+                "debug-log-file-toggle",
+                cx.listener(|this, _, window, cx| {
+                    this.config.logging.file_enabled = !this.config.logging.file_enabled;
+                    this.apply_logging_settings(window, cx);
+                }),
+            ))
+            .child(toggle_row(
+                "Verbose debug logging",
+                "Raise the level to Debug and add file/line detail plus the high-frequency session, block, pipeline and frame instrumentation. Expect a much larger file; use it to capture a hang, then switch it off.",
+                self.config.logging.debug_enabled,
+                "debug-log-debug-toggle",
+                cx.listener(|this, _, window, cx| {
+                    this.config.logging.debug_enabled = !this.config.logging.debug_enabled;
+                    this.apply_logging_settings(window, cx);
+                }),
+            ))
+            .child(setting_choice_row(
+                "File log level",
+                self.config.logging.level.label().to_owned(),
+                "debug-log-level-choice",
+                cx.listener(|this, _, window, cx| {
+                    let levels = nexus_domain::LogLevel::ALL;
+                    let current = this.config.logging.level;
+                    let index = levels.iter().position(|level| *level == current).unwrap_or(0);
+                    this.config.logging.level = levels[(index + 1) % levels.len()];
+                    this.apply_logging_settings(window, cx);
+                }),
+            ))
+            .child(toggle_row(
+                "Mirror to stderr",
+                "Also keep writing to the console that launched Nexus, which is what `just dev` shows. Turn this off when a launcher captures stderr and every record would otherwise appear twice.",
+                self.config.logging.stderr_enabled,
+                "debug-log-stderr-toggle",
+                cx.listener(|this, _, window, cx| {
+                    this.config.logging.stderr_enabled = !this.config.logging.stderr_enabled;
+                    this.apply_logging_settings(window, cx);
+                }),
+            ))
+            .child(setting_value_row("Log folder", folder))
+            .child(setting_value_row("Active file", active))
+            .child(
+                div()
+                    .mt_3()
+                    .text_size(px(9.5))
+                    .text_color(Palette::muted())
+                    .child(detail),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .justify_end()
+                    .mt_3()
+                    .child(settings_action_button(
+                        "debug-log-refresh",
+                        "Refresh",
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.settings_notice =
+                                Some("Logging status refreshed from the writer thread.".to_owned());
+                            cx.notify();
+                        }),
+                    ))
+                    .child(settings_action_button(
+                        "debug-log-reveal",
+                        "Reveal log folder",
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.reveal_log_folder(cx);
+                        }),
+                    )),
+            )
+    }
+
+    /// Apply logging settings to the live subscriber and persist them.
+    ///
+    /// The runtime switch happens first so the change is observable in the very next
+    /// record even if writing the configuration file fails.
+    fn apply_logging_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        nexus_logging::apply(&self.config.logging);
+        self.save_config(window, cx);
+        let status = nexus_logging::status();
+        self.settings_notice = Some(format!(
+            "Logging updated — level {}, destination {}.",
+            status.level.label(),
+            status.destination_summary()
+        ));
+        cx.notify();
+    }
+
+    fn reveal_log_folder(&mut self, cx: &mut Context<Self>) {
+        let directory = nexus_logging::status().directory;
+        self.settings_notice = Some(match reveal_in_file_manager(&directory) {
+            Ok(()) => format!("Opened {}.", directory.display()),
+            Err(error) => format!("Could not open {}: {error}", directory.display()),
         });
         cx.notify();
     }
@@ -10187,6 +10368,7 @@ impl WorkspaceView {
                                 )),
                         ),
                 )
+                .child(self.render_logging_settings_card(cx))
                 .child(
                     div()
                         .mt_3()
@@ -11532,7 +11714,7 @@ fn settings_section_description(section: SettingsSection) -> &'static str {
             "Local history retention, status and destructive cleanup controls."
         }
         SettingsSection::Debug => {
-            "Diagnostics and conservative repair tools for terminal/history state."
+            "Persisted logging, diagnostics snapshots and conservative repair tools for terminal/history state."
         }
         SettingsSection::KeyboardShortcuts => "Primary navigation and command-editor shortcuts.",
         SettingsSection::About => {
@@ -12002,6 +12184,60 @@ fn setting_value_row(title: &'static str, value: String) -> impl IntoElement {
                 .text_color(Palette::muted())
                 .child(value),
         )
+}
+
+/// Compact byte count for the log settings card.
+///
+/// Computed in integer arithmetic: the values shown here reach gigabytes, and routing them
+/// through `f64` would round them rather than format them.
+fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
+    let mut unit = 0usize;
+    let mut divisor = 1u64;
+    while bytes / divisor >= 1024 && unit + 1 < UNITS.len() {
+        divisor *= 1024;
+        unit += 1;
+    }
+    if unit == 0 {
+        return format!("{bytes} {}", UNITS[0]);
+    }
+    let whole = bytes / divisor;
+    let tenths = (bytes % divisor) * 10 / divisor;
+    format!("{whole}.{tenths} {}", UNITS[unit])
+}
+
+/// Open the log directory in the platform file manager.
+///
+/// Spawning a process here is deliberate and bounded: it happens only in response to an
+/// explicit click, and a failure is reported through the settings notice rather than
+/// swallowed.
+fn reveal_in_file_manager(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut command = std::process::Command::new("open");
+        command.arg(path);
+        command
+    };
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut command = std::process::Command::new("explorer");
+        command.arg(path);
+        command
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let mut command = {
+        let mut command = std::process::Command::new("xdg-open");
+        command.arg(path);
+        command
+    };
+    let status = command.status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "the file manager exited with status {status}"
+        )))
+    }
 }
 
 fn settings_action_button(
@@ -12982,7 +13218,7 @@ mod tests {
         MASCOT_EFFECTIVE_MAX_FPS, SettingsSection, SshTabPresence,
         WORKSPACE_TOPOLOGY_IDLE_POLL_INTERVAL, WORKSPACE_TOPOLOGY_POLL_INTERVAL,
         ai_provider_selection_label, displayed_ssh_host_platform, ellipsize_middle, format_bytes,
-        inferred_ssh_host_platform, mascot_frame_delay, mascot_state_needs_animation,
+        human_bytes, inferred_ssh_host_platform, mascot_frame_delay, mascot_state_needs_animation,
         parse_ssh_tags, remote_path_display, resolve_user_home, resolved_ssh_host_platform,
         settings_section_matches, side_panel_visible_for_terminal_surface, ssh_host_matches_query,
         ssh_host_platform_from_remote, ssh_presence_status, tail_tab_title,
@@ -13201,6 +13437,19 @@ mod tests {
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(1_536), "1.5 KiB");
         assert_eq!(format_bytes(2 * 1024 * 1024), "2.0 MiB");
+    }
+
+    #[test]
+    fn log_byte_sizes_stay_exact_all_the_way_to_gibibytes() {
+        assert_eq!(human_bytes(0), "0 B");
+        assert_eq!(human_bytes(999), "999 B");
+        assert_eq!(human_bytes(1_536), "1.5 KiB");
+        // The two numbers the Logs card actually prints: one file, and the whole ring.
+        assert_eq!(human_bytes(10 * 1024 * 1024), "10.0 MiB");
+        assert_eq!(human_bytes(5 * 10 * 1024 * 1024), "50.0 MiB");
+        assert_eq!(human_bytes(1024 * 1024 * 1024), "1.0 GiB");
+        // A value one byte short of the next unit must not round up into it.
+        assert_eq!(human_bytes(1024 * 1024 - 1), "1023.9 KiB");
     }
 
     #[test]

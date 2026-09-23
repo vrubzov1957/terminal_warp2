@@ -25,6 +25,7 @@ nexus-policy = { path = "../nexus-policy" }
 nexus-activity = { path = "../nexus-activity" }
 nexus-skills = { path = "../nexus-skills" }
 nexus-update = { path = "../nexus-update" }
+nexus-logging = { path = "../nexus-logging" }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
