@@ -6098,7 +6098,7 @@ impl PaneView {
             let bytes = block
                 .plain_output_cache
                 .as_ref()
-                .map_or_else(|| block.plain_output().len(), std::string::String::len);
+                .map_or_else(|| block.plain_output_len(), std::string::String::len);
             if bytes <= remaining {
                 remaining = remaining.saturating_sub(bytes);
             } else {

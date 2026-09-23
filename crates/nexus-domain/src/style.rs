@@ -102,6 +102,16 @@ impl StyledLine {
     pub fn plain_text(&self) -> String {
         self.runs.iter().map(|run| run.text.as_str()).collect()
     }
+
+    /// Byte length of [`Self::plain_text`] without building the concatenated string.
+    ///
+    /// Persistence budgets need the plain-text size of every block on every topology poll. Callers
+    /// that only need the size must not materialize the text: for a large block that allocates one
+    /// string per line plus the joined result, on the UI thread, over and over.
+    #[must_use]
+    pub fn plain_text_len(&self) -> usize {
+        self.runs.iter().map(|run| run.text.len()).sum()
+    }
 }
 
 #[cfg(test)]
@@ -114,5 +124,30 @@ mod tests {
         assert_eq!(TerminalPalette::FOREGROUND.to_hex(), 0x009f_a3a7);
         assert_eq!(TerminalPalette::ansi(4).to_hex(), 0x0017_e1dc);
         assert_eq!(TerminalPalette::ansi(14).to_hex(), 0x0017_e1dc);
+    }
+
+    #[test]
+    fn plain_text_len_matches_the_materialized_plain_text() {
+        let line = StyledLine {
+            runs: vec![
+                StyledRun {
+                    text: "hello ".to_owned(),
+                    style: TextStyle::default(),
+                    hyperlink: None,
+                    cell_widths: Vec::new(),
+                },
+                StyledRun {
+                    text: "world".to_owned(),
+                    style: TextStyle::default(),
+                    hyperlink: Some("https://example.invalid".to_owned()),
+                    cell_widths: vec![1, 1, 1, 1, 1],
+                },
+            ],
+            wrapped: false,
+        };
+        assert_eq!(line.plain_text_len(), line.plain_text().len());
+        assert_eq!(line.plain_text_len(), "hello world".len());
+        // Styling and hyperlinks never contribute to the plain-text byte length.
+        assert_eq!(StyledLine::default().plain_text_len(), 0);
     }
 }

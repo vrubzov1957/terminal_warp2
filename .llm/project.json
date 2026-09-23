@@ -19,14 +19,15 @@
       "Tab-completion ranking is group-first (commands, then local entries, then distant sources)",
       "bounded-pipeline queue gauges on SessionHandle plus a 1 Hz saturation watchdog",
       "Settings > Debug: diagnostics snapshot button writing JSON",
-      "memory-growth root cause (item 9): the session-topology writer spawned one detached thread per topology change and every queued thread pinned a full snapshot, while each write also deep-cloned it. Replaced with a single coalescing writer (save_async) plus a Cow-based normalizer that borrows instead of cloning."
+      "memory-growth root cause (item 9): the session-topology writer spawned one detached thread per topology change and every queued thread pinned a full snapshot, while each write also deep-cloned it. Replaced with a single coalescing writer (save_async) plus a Cow-based normalizer that borrows instead of cloning.",
+      "post-hours lag root cause (item 10): persisted_snapshot measured every block's output size with plain_output().len(), but the plain-output cache is skipped above 5000 lines or 1 MiB, so the largest blocks were fully re-materialized (one String per line plus a join) for every tab on every 500 ms topology poll, on the UI thread. Measured topology_max_ms 14.4-15.8 ms on the target machine. Added StyledLine::plain_text_len and BlockRecord::plain_output_len and switched the budget loop to them.",
+      "process thread_count added to the diagnostics snapshot (ps -M row count) so the item-9 thread pile-up fix is directly verifiable; parser unit-tested against real ps -M output from the target machine."
     ],
     "deferred_to_next_iteration": [
       "desktop-notification click attribution (needs a native UNUserNotificationCenter integration; the nexus-ui crate forbids unsafe and no terminal-notifier is available)",
-      "frozen-tab / Warming-up hang remediation informed by the new queue gauges",
-      "selection and scrolling outside the visible timeline window",
-      "fast-scroll jump to the start of a long command block",
-      "post-hours Enter lag and single-line output collapse (the item-9 fix removes one plausible cause; the RSS curve and queue gauges must confirm before further changes)"
+      "frozen-tab / Warming-up hang remediation: the snapshot must be taken while a tab is wedged. Target data confirmed the Warming-up phase is ClassicFallbackReady (normally ~1 ms) but all eight queues were empty because no freeze was in progress.",
+      "selection and scrolling outside the visible timeline window (needs a concrete repro; a snapshot cannot express it)",
+      "fast-scroll jump to the start of a long command block (needs a concrete repro)"
     ]
   },
   "stage2_data_collection": "docs/iteration_reports/nexus-terminal-iteration-133-stage2-data-collection.md",
@@ -69,6 +70,8 @@
     "macOS GPUI runtime behaviour (tooltip rendering, notification attribution, terminal freeze reproduction) cannot be verified headlessly in this environment and must be confirmed on the target Mac.",
     "Cactus local-intent runtime behaviour remains unmeasured here; the new diagnostics snapshot exists precisely to capture that on the target machine. CactusRuntime::reset is defined but never called, which is now a separate, still-unverified hypothesis for residual memory growth now that the topology-writer pile-up is fixed.",
     "open-sessions.json reached 97.8 MB on the target machine. The persistence budget caps text bytes (32 MiB global, 4 MiB per tab) but ProjectionSnapshot serializes styled runs, so the JSON is roughly 3x the text. Iteration 133 left the budget values unchanged because restore depth is a product decision; lowering them is the second lever if the archive itself must shrink.",
+    "Target-machine diagnostics reported virtual_bytes of 437 GB with 503 MB resident (8 tabs, 4 min uptime). That is far beyond a plausible thread-stack total and is unexplained; thread_count was added to the snapshot to separate threads from mmap/GPU reservations. No fix attempted - it needs a measurement at high RSS.",
+    "The diagnostics snapshot reported timeline_source_cache_items=381 on the active tab, above the 256-item bound referenced by the iteration-54 contract. Whether that contract still describes the current cache is unverified; iteration-54 already fails on this checkout for unrelated historical reasons.",
     "The official Cactus Engine v2.0.1 runtime is external and governed by third_party/cactus/LICENSE-CACTUS; fresh acquisition/build and production redistribution remain subject to that license",
     "Needle CQ4 and native Cactus binaries remain intentionally outside the source archive; iteration 74 durable cache/staging restoration remains the runtime packaging path",
     "Cactus Engine documentation describes anonymous telemetry as opt-out; Nexus calls cactus_telemetry_shutdown before model init, disables auto_handoff per request and rejects cloud responses, but target runtime network instrumentation remains the proof for zero egress",

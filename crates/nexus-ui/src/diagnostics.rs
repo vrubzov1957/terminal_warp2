@@ -59,6 +59,9 @@ struct ProcessSection {
     /// still useful without it, so a failed probe must never fail the whole export.
     resident_bytes: Option<u64>,
     virtual_bytes: Option<u64>,
+    /// Live OS threads. Session-topology persistence used to spawn one detached thread per change,
+    /// each pinning a full snapshot, so this is the metric that shows whether that pile-up is gone.
+    thread_count: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -165,6 +168,7 @@ fn process_section() -> ProcessSection {
         pid,
         resident_bytes,
         virtual_bytes,
+        thread_count: thread_count(pid),
     }
 }
 
@@ -206,6 +210,44 @@ fn resident_memory(pid: u32) -> (Option<u64>, Option<u64>) {
 #[cfg(not(unix))]
 fn resident_memory(_pid: u32) -> (Option<u64>, Option<u64>) {
     (None, None)
+}
+
+/// Counts this process's live OS threads.
+///
+/// `ps -M -p <pid>` lists one row per thread, so the count is simply the number of data rows.
+/// Every row belongs to the requested pid, which makes the row count robust: it does not depend on
+/// the pid landing in a particular column. A probe failure yields `None`, never a failed export.
+#[cfg(unix)]
+fn thread_count(pid: u32) -> Option<usize> {
+    let output = std::process::Command::new("ps")
+        .args(["-M", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let count = count_thread_rows(&String::from_utf8_lossy(&output.stdout));
+    (count > 0).then_some(count)
+}
+
+#[cfg(not(unix))]
+fn thread_count(_pid: u32) -> Option<usize> {
+    None
+}
+
+/// Number of thread rows in `ps -M` output, ignoring the column header and blank lines.
+fn count_thread_rows(output: &str) -> usize {
+    output
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .filter(|line| !is_ps_thread_header(line))
+        .count()
+}
+
+/// Recognises the `USER ... PID ...` column header without depending on its column spacing.
+fn is_ps_thread_header(line: &str) -> bool {
+    let mut tokens = line.split_whitespace();
+    tokens.next() == Some("USER") && tokens.next() == Some("PID")
 }
 
 #[cfg(test)]
@@ -267,8 +309,42 @@ mod tests {
         assert_eq!(value["tabs"][0]["channels"][1]["saturation_percent"], 0);
         // A process probe must always yield a pid, even where RSS cannot be read.
         assert_eq!(value["process"]["pid"], std::process::id());
+        // The thread probe may be unavailable in a restricted sandbox, but the field must exist.
+        assert!(
+            value["process"]
+                .as_object()
+                .expect("process section")
+                .contains_key("thread_count")
+        );
 
         let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// Real `ps -M` shape captured on the target Mac: one header row, then one row per thread.
+    /// Continuation rows repeat the pid in the first column, so counting data rows is the reliable
+    /// rule — it never depends on which column the pid lands in.
+    #[test]
+    fn thread_rows_are_counted_from_real_ps_output() {
+        let sample = "\
+USER   PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+user 56792 s000    0.0 S    31T   0:00.00   0:00.00 /Users/user/.cache/gitstatus/gitstatusd-darwin-arm64 -G v1.5.4
+     56792         0.0 S    31T   0:00.00   0:00.00 
+     56792         0.0 S    31T   0:00.00   0:00.00 
+     56792         0.0 S    31T   0:00.00   0:00.00 
+";
+        assert_eq!(count_thread_rows(sample), 4);
+
+        // A single-threaded process still reports exactly one row.
+        assert_eq!(
+            count_thread_rows("user  4015 s003    0.0 S    31T   0:00.61   0:01.19 -zsh\n"),
+            1
+        );
+        // An empty or header-only probe must not be mistaken for a live thread.
+        assert_eq!(count_thread_rows(""), 0);
+        assert_eq!(
+            count_thread_rows("USER   PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND\n"),
+            0
+        );
     }
 
     #[test]

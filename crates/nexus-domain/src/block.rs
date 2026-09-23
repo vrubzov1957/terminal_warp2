@@ -201,13 +201,7 @@ impl BlockRecord {
     }
 
     fn refresh_plain_output_cache(&mut self) {
-        let estimated_bytes = self
-            .output
-            .iter()
-            .flat_map(|line| line.runs.iter())
-            .map(|run| run.text.len())
-            .sum::<usize>()
-            .saturating_add(self.output.len().saturating_sub(1));
+        let estimated_bytes = self.plain_output_len();
         self.plain_output_cache = (self.output.len() <= MAX_PLAIN_OUTPUT_CACHE_LINES
             && estimated_bytes <= MAX_PLAIN_OUTPUT_CACHE_BYTES)
             .then(|| self.render_plain_output());
@@ -241,6 +235,21 @@ impl BlockRecord {
         self.plain_output_cache
             .clone()
             .unwrap_or_else(|| self.render_plain_output())
+    }
+
+    /// Byte length of [`Self::plain_output`] without materializing it.
+    ///
+    /// The plain-output cache is deliberately skipped for large blocks (>5000 lines or >1 MiB), so
+    /// those are exactly the blocks whose size cannot be answered from the cache. Measuring them
+    /// with `plain_output().len()` re-rendered the entire output — one allocation per line plus the
+    /// join — for every block of every tab on every session-topology poll.
+    #[must_use]
+    pub fn plain_output_len(&self) -> usize {
+        self.output
+            .iter()
+            .map(StyledLine::plain_text_len)
+            .sum::<usize>()
+            .saturating_add(self.output.len().saturating_sub(1))
     }
 
     #[must_use]
@@ -334,6 +343,40 @@ mod tests {
         let total = lines.len();
         record.set_materialized_output(Arc::new(lines), 0, total, false, columns);
         record
+    }
+
+    #[test]
+    fn plain_output_len_matches_the_materialized_output_without_a_cache() {
+        let small = frozen_record(
+            vec![
+                StyledLine {
+                    runs: vec![grid_run("alpha")],
+                    wrapped: false,
+                },
+                StyledLine {
+                    runs: vec![grid_run("beta"), grid_run("gamma")],
+                    wrapped: true,
+                },
+            ],
+            None,
+        );
+        assert_eq!(small.plain_output_len(), small.plain_output().len());
+        assert_eq!(small.plain_output_len(), "alpha\nbetagamma".len());
+
+        // Blocks above the cache thresholds deliberately keep `plain_output_cache` empty, which is
+        // exactly the case that used to re-render the whole output just to read its length.
+        let oversized = (0..=MAX_PLAIN_OUTPUT_CACHE_LINES)
+            .map(|index| StyledLine {
+                runs: vec![grid_run(&format!("line {index:06}"))],
+                wrapped: false,
+            })
+            .collect::<Vec<_>>();
+        let large = frozen_record(oversized, None);
+        assert!(large.plain_output_cache.is_none());
+        assert_eq!(large.plain_output_len(), large.plain_output().len());
+
+        // An empty block contributes nothing rather than underflowing the separator count.
+        assert_eq!(frozen_record(Vec::new(), None).plain_output_len(), 0);
     }
 
     #[test]
