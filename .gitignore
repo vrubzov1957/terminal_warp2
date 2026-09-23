@@ -29,3 +29,5 @@ __pycache__
 .venv/
 
 _agent
+
+.workbuddy-ai/
