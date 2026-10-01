@@ -518,7 +518,7 @@ enum TimelineAnchorItem {
     BlockFooter,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TimelineScrollAnchor {
     block_id: BlockId,
     /// Position of the anchor's block in the model it was captured from; only used as a
@@ -527,6 +527,19 @@ struct TimelineScrollAnchor {
     item: TimelineAnchorItem,
     old_chunk_count: usize,
     offset_in_item: Pixels,
+}
+
+/// How to map a captured anchor chunk index onto the rebuilt model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TimelineChunkRemap {
+    /// Chunk boundaries moved proportionally across the whole block (structure rebuild:
+    /// filter/collapse/rewrap), so the relative position must be sampled at the midpoint.
+    Proportional,
+    /// Chunk indices stay valid: the mutation appended or removed content at the TAIL of
+    /// the block, so a chunk keeps its index. Using proportional remapping for a plain
+    /// tail append would drift the viewport toward the tail on every growth event of a
+    /// running command (the iteration-134 jump class).
+    Identity,
 }
 
 /// Map a chunk index from an `old_chunk_count`-chunk layout into a `new_chunk_count`-chunk
@@ -591,6 +604,7 @@ fn restore_timeline_scroll_anchor(
     list: &ListState,
     anchor: TimelineScrollAnchor,
     model: &TimelineVirtualModel,
+    remap: TimelineChunkRemap,
 ) {
     let Some(block_index) = model
         .blocks
@@ -605,15 +619,41 @@ fn restore_timeline_scroll_anchor(
     let local_index = match anchor.item {
         TimelineAnchorItem::BlockHeader => 0,
         TimelineAnchorItem::OutputChunk { index } => {
-            remap_timeline_chunk_index(index, anchor.old_chunk_count, new_chunk_count)
-                .saturating_add(1)
+            let mapped = match remap {
+                TimelineChunkRemap::Proportional => {
+                    remap_timeline_chunk_index(index, anchor.old_chunk_count, new_chunk_count)
+                }
+                TimelineChunkRemap::Identity => index.min(new_chunk_count.saturating_sub(1)),
+            };
+            mapped.saturating_add(1)
         }
         TimelineAnchorItem::BlockFooter => new_chunk_count.saturating_add(1),
     };
+    let item_ix = block.item_start.saturating_add(local_index);
+    tracing::debug!(
+        target: "nexus::scroll",
+        block = ?anchor.block_id,
+        restored_item_ix = item_ix,
+        "scroll anchor restored after timeline mutation"
+    );
     list.scroll_to(ListOffset {
-        item_ix: block.item_start.saturating_add(local_index),
+        item_ix,
         offset_in_item: anchor.offset_in_item,
     });
+}
+
+/// Reconcile `ListState`'s item count with the virtual model's by applying the net delta
+/// at the very end of the list. Unlike a damage-range splice this never invalidates a
+/// measured item outside the delta and never clamps a mid-list logical top: the tail
+/// sentinel is shifted to the new count by GPUI's own `old_range.end <= item_ix` rule, and
+/// mid-list viewports are re-pinned by `restore_timeline_scroll_anchor` at the call site.
+fn apply_timeline_item_count_delta(list: &ListState, new_count: usize) {
+    let current = list.item_count();
+    match new_count.cmp(&current) {
+        std::cmp::Ordering::Equal => {}
+        std::cmp::Ordering::Greater => list.splice(current..current, new_count - current),
+        std::cmp::Ordering::Less => list.splice(new_count..current, 0),
+    }
 }
 
 /// Warp keeps one block model, so its viewport re-wraps every finished block on a geometry
@@ -1771,33 +1811,103 @@ impl TerminalGlyphAtlas {
     }
 }
 
+/// Vertical position of the timeline scrollbar, derived from ITEM INDICES rather than
+/// GPUI's measured-height totals. `ListState::max_offset_for_scrollbar` only sums items
+/// that happened to be materialized: on a long timeline the thumb therefore reported
+/// "near the end" almost everywhere, and every lazy measurement or damage splice changed
+/// the measured total under the thumb — the "scrollbar reaches the bottom and bounces
+/// back" artifact from iteration 134. Timeline items are near-uniform (24-line output
+/// chunks), so index × average painted height is both monotonic and independent of lazy
+/// measurement: the thumb moves with the viewport and never bounces when content below
+/// the viewport is (re)measured.
 #[derive(Clone, Debug)]
 struct TimelineScrollbarHandle {
     list: ListState,
+    /// Shared EMA of painted item heights; see `TimelineViewportPipeline::avg_item_height`.
+    avg_item_height: Rc<Cell<Pixels>>,
+    /// Row-pitch-based estimate used before the first frame has painted any item bounds.
+    fallback_item_height: Pixels,
 }
 
 impl TimelineScrollbarHandle {
-    fn new(list: &ListState) -> Self {
-        Self { list: list.clone() }
+    fn new(
+        list: &ListState,
+        avg_item_height: Rc<Cell<Pixels>>,
+        fallback_item_height: Pixels,
+    ) -> Self {
+        Self {
+            list: list.clone(),
+            avg_item_height,
+            fallback_item_height: fallback_item_height.max(px(1.0)),
+        }
+    }
+
+    fn item_height(&self) -> Pixels {
+        let average = self.avg_item_height.get();
+        if average > px(0.0) {
+            average
+        } else {
+            self.fallback_item_height
+        }
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn estimated_content_height(&self) -> Pixels {
+        self.item_height() * self.list.item_count() as f32
+    }
+
+    fn max_content_offset(&self) -> Pixels {
+        (self.estimated_content_height() - self.list.viewport_bounds().size.height).max(px(0.0))
+    }
+
+    /// Content-space pixel offset of the viewport top (positive, clamped to the range the
+    /// thumb can address).
+    #[allow(clippy::cast_precision_loss)]
+    fn scroll_offset_in_content(&self) -> Pixels {
+        let top = self.list.logical_scroll_top();
+        let raw = self.item_height() * top.item_ix as f32 + top.offset_in_item;
+        clamp_pixels(raw, px(0.0), self.max_content_offset())
     }
 }
 
 impl ScrollbarHandle for TimelineScrollbarHandle {
     fn offset(&self) -> Point<Pixels> {
-        let offset = self.list.scroll_px_offset_for_scrollbar();
-        let max_offset = self.list.max_offset_for_scrollbar();
-        point(
-            clamp_pixels(offset.x, -max_offset.width, px(0.0)),
-            clamp_pixels(offset.y, -max_offset.height, px(0.0)),
-        )
+        point(px(0.0), -self.scroll_offset_in_content())
     }
 
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss
+    )]
     fn set_offset(&self, offset: Point<Pixels>) {
-        self.list.set_offset_from_scrollbar(offset);
+        let item_height = self.item_height();
+        let target = clamp_pixels(-offset.y, px(0.0), self.max_content_offset());
+        let item_count = self.list.item_count();
+        let mut item_ix = (f32::from(target) / f32::from(item_height))
+            .floor()
+            .max(0.0) as usize;
+        let offset_in_item =
+            clamp_pixels(target - item_height * item_ix as f32, px(0.0), item_height);
+        if item_ix >= item_count {
+            item_ix = item_count;
+        }
+        self.list.scroll_to(ListOffset {
+            item_ix,
+            offset_in_item: if item_ix >= item_count {
+                px(0.0)
+            } else {
+                offset_in_item
+            },
+        });
     }
 
     fn content_size(&self) -> gpui::Size<Pixels> {
-        self.list.viewport_bounds().size + self.list.max_offset_for_scrollbar()
+        gpui::Size::new(
+            self.list.viewport_bounds().size.width,
+            self.estimated_content_height()
+                .max(self.list.viewport_bounds().size.height),
+        )
     }
 
     fn start_drag(&self) {
@@ -1882,6 +1992,12 @@ struct TimelineViewportPipeline {
     // frame-local interaction surface, not a second scroll-position model.
     painted_item_bounds: Vec<(usize, gpui::Bounds<Pixels>)>,
     painted_terminal_scenes: Vec<PaintedTerminalScene>,
+    /// Exponential moving average of the heights of the items painted last frame. The
+    /// timeline scrollbar derives its thumb geometry from item indices × this average
+    /// instead of GPUI's measured-height totals, which only cover the materialized window
+    /// and visibly bounced while scrolling (iteration 134). Shared with the per-frame
+    /// `TimelineScrollbarHandle` so position and content size always use one number.
+    avg_item_height: Rc<Cell<Pixels>>,
     cache_hits: u64,
     cache_misses: u64,
     cache_evictions: u64,
@@ -2455,12 +2571,30 @@ impl TimelineViewportPipeline {
         self.painted_terminal_scenes.clear();
     }
 
+    #[allow(clippy::cast_precision_loss)]
     fn capture_visible_range(&mut self, list: &ListState) {
         let viewport = list.viewport_bounds();
         let viewport_top = viewport.origin.y;
         let viewport_bottom = viewport.origin.y + viewport.size.height;
         let mut start = None;
         let mut end = 0usize;
+        // Refresh the item-height average while the previous frame's painted bounds are
+        // still populated (`begin_frame` clears them right after this call).
+        if !self.painted_item_bounds.is_empty() {
+            let total: f32 = self
+                .painted_item_bounds
+                .iter()
+                .map(|(_, bounds)| f32::from(bounds.size.height))
+                .sum();
+            let sample = px(total / self.painted_item_bounds.len() as f32);
+            let previous = self.avg_item_height.get();
+            let smoothed = if previous <= px(0.0) {
+                sample
+            } else {
+                previous * 0.875 + sample * 0.125
+            };
+            self.avg_item_height.set(smoothed.max(px(1.0)));
+        }
         // Use the frame-local bounds captured during GPUI prepaint. This also works at the exact
         // bottom sentinel where `ListState::bounds_for_item` intentionally has no real item bounds.
         for (index, bounds) in &self.painted_item_bounds {
@@ -2520,6 +2654,16 @@ impl TimelineViewportPipeline {
             .iter()
             .find(|(_, bounds)| bounds.contains(&position))
             .copied()
+    }
+
+    /// Frame-accurate bounds of one item as painted in the previous frame, if it was
+    /// painted. Unlike `ListState::bounds_for_item` this never derives positions from a
+    /// measured-height cache that can lag behind freshly grown output.
+    fn painted_bounds_for_item(&self, index: usize) -> Option<gpui::Bounds<Pixels>> {
+        self.painted_item_bounds
+            .iter()
+            .find(|(painted_index, _)| *painted_index == index)
+            .map(|(_, bounds)| *bounds)
     }
 
     fn visible_reaches_tail(&self, item_count: usize) -> bool {
@@ -11931,6 +12075,17 @@ impl PaneView {
         if item_count == 0 {
             return None;
         }
+        // Frame-accurate painted bounds first: `bounds_for_item` derives positions from
+        // GPUI's measured-height cache, which lags behind freshly grown output of a running
+        // block (and used to be zeroed outright by damage splices). A stale box that still
+        // contains the pointer would resolve the wrong item for hover and selection.
+        if let Some(found) = self
+            .timeline_viewport_pipeline
+            .borrow()
+            .visible_item_at_position(position)
+        {
+            return Some(found);
+        }
         let find_in_range = |range: std::ops::Range<usize>| {
             let start = range.start.min(item_count);
             let end = range.end.max(start).min(item_count);
@@ -11952,16 +12107,7 @@ impl PaneView {
         }
 
         let logical_item = self.timeline_list.logical_scroll_top().item_ix;
-        if let Some(found) = find_in_range(timeline_fallback_item_range(item_count, logical_item)) {
-            return Some(found);
-        }
-
-        // At the exact bottom GPUI represents the logical top as the item-count sentinel and
-        // `bounds_for_item` no longer exposes any real row. The list still materializes those
-        // rows, so use the bounds recorded from their actual prepaint pass for interaction.
-        self.timeline_viewport_pipeline
-            .borrow()
-            .visible_item_at_position(position)
+        find_in_range(timeline_fallback_item_range(item_count, logical_item))
     }
 
     #[allow(
@@ -11988,9 +12134,6 @@ impl PaneView {
             built_transcript = build_timeline_transcript(blocks.iter());
             &built_transcript
         };
-        let dragging = self
-            .timeline_selection
-            .is_some_and(|selection| selection.dragging);
 
         match item {
             TimelineVirtualItem::Restored(_)
@@ -12009,14 +12152,29 @@ impl PaneView {
                 let line_height = px((self.config.effective_terminal_font_size()
                     * self.config.terminal.line_height)
                     .max(1.0));
-                let command_top = bounds.origin.y + px(TIMELINE_BLOCK_HEADER_HEIGHT + 18.0);
-                if position.y < command_top {
-                    return dragging.then_some(command_lines[0].start);
-                }
-                let visual_index =
-                    ((position.y - command_top) / line_height).floor().max(0.0) as usize;
-                let line =
-                    command_lines.get(visual_index.min(command_lines.len().saturating_sub(1)))?;
+                // The command text starts immediately below the header status row (8px top
+                // pad + 28px control + 4px bottom pad). The old
+                // `TIMELINE_BLOCK_HEADER_HEIGHT + 18.0` fudge landed ~16px BELOW the real
+                // first command row, so a press on the command itself was reported as
+                // "above the text" — and with the old `dragging.then_some` gate it then
+                // returned None while no selection existed yet, which is why a text
+                // selection could not be started from the command line (iteration 134).
+                let command_top = bounds.origin.y + px(TIMELINE_BLOCK_HEADER_COMMAND_TOP);
+                let Some((line_index, row_range)) = header_command_visual_row_at(
+                    &command_lines,
+                    command_top,
+                    position.y,
+                    line_height,
+                    self.terminal_wrap_columns(),
+                ) else {
+                    // Above the command text (header status row): clamp to the very start
+                    // of the command. Both the drag anchor — resolved before any selection
+                    // exists, i.e. without a dragging flag — and a focus that crosses
+                    // another block's header chrome must produce a real transcript offset
+                    // instead of aborting the selection.
+                    return Some(command_lines[0].start);
+                };
+                let line = command_lines[line_index];
                 let body_left = bounds.origin.x + px(TIMELINE_BLOCK_TEXT_INSET);
                 let cell_width = px(if self.terminal_cell_width_px > 1.0 {
                     self.terminal_cell_width_px
@@ -12025,10 +12183,16 @@ impl PaneView {
                 });
                 let raw_column = ((position.x - body_left) / cell_width).floor();
                 let column = raw_column.max(0.0) as usize;
-                let local = line.styled.as_ref().map_or_else(
-                    || byte_offset_for_terminal_column(&line.text, column),
-                    |styled| byte_offset_for_styled_line_column(styled, column),
-                );
+                let local = if let Some(styled) = line.styled.as_ref() {
+                    // Command lines carry no styling today (`build_timeline_transcript`
+                    // stores plain text); keep the old full-line mapping if that changes.
+                    byte_offset_for_styled_line_column(styled, column)
+                } else {
+                    let row_text = line.text.get(row_range.clone())?;
+                    row_range
+                        .start
+                        .saturating_add(byte_offset_for_terminal_column(row_text, column))
+                };
                 Some(line.start + local)
             }
             TimelineVirtualItem::BlockOutputChunk {
@@ -12126,11 +12290,10 @@ impl PaneView {
             .find(|block| block.id == block_id)?;
         let transcript = self.timeline_transcript();
         let transcript_block = transcript.block(block_id)?;
-        let dragging = self
-            .timeline_selection
-            .is_some_and(|selection| selection.dragging);
         if self.collapsed.contains(&block_id) {
-            return dragging.then_some(transcript_block.start);
+            // Same clamp rule as the virtualized path: an anchor or focus above the
+            // (hidden) body must resolve to a real transcript offset, never None.
+            return Some(transcript_block.start);
         }
         let visible_start = block
             .output
@@ -12174,12 +12337,24 @@ impl PaneView {
         let body_top = bounds.origin.y
             + px(TIMELINE_BLOCK_HEADER_HEIGHT + diagnostics_height + virtualized_notice_height);
         if position.y < body_top {
-            return dragging.then_some(visible_lines[0].start);
+            return Some(visible_lines[0].start);
         }
         let body_bottom =
             body_top + px(TIMELINE_TRANSCRIPT_LINE_HEIGHT * visible_lines.len() as f32);
-        if position.y > body_bottom && !dragging {
-            return None;
+        if position.y > body_bottom {
+            // Below the last visible line: clamp to it (the column math below saturates at
+            // the end of the line). Never return None — a drag anchor resolved here is
+            // what allows a selection to START from the block header/footer chrome.
+            let last = visible_lines[visible_lines.len() - 1];
+            let body_left = bounds.origin.x + px(TIMELINE_BLOCK_TEXT_INSET);
+            let raw_column =
+                ((position.x - body_left) / px(TIMELINE_TRANSCRIPT_CELL_WIDTH)).floor();
+            let column = raw_column.max(0.0) as usize;
+            let local = last.styled.as_ref().map_or_else(
+                || byte_offset_for_terminal_column(&last.text, column),
+                |styled| byte_offset_for_styled_line_column(styled, column),
+            );
+            return Some(last.start + local);
         }
         let raw_line = ((position.y - body_top) / px(TIMELINE_TRANSCRIPT_LINE_HEIGHT)).floor();
         let line_index = raw_line.max(0.0) as usize;
@@ -13112,7 +13287,12 @@ impl PaneView {
             self.timeline_viewport_pipeline.borrow_mut().clear();
             self.timeline_list.reset(model.item_count);
             if let Some(anchor) = scroll_anchor {
-                restore_timeline_scroll_anchor(&self.timeline_list, anchor, &model);
+                restore_timeline_scroll_anchor(
+                    &self.timeline_list,
+                    anchor,
+                    &model,
+                    TimelineChunkRemap::Proportional,
+                );
             }
         } else {
             model.restored_context = restored_context;
@@ -13182,24 +13362,55 @@ impl PaneView {
                 self.timeline_viewport_pipeline.borrow_mut().clear();
                 self.timeline_list.reset(model.item_count);
                 if let Some(anchor) = scroll_anchor {
-                    restore_timeline_scroll_anchor(&self.timeline_list, anchor, &model);
+                    restore_timeline_scroll_anchor(
+                        &self.timeline_list,
+                        anchor,
+                        &model,
+                        TimelineChunkRemap::Proportional,
+                    );
                 }
             } else if let Some(start) = changed_from {
                 let start = start.min(old_item_count).min(model.item_count);
                 self.timeline_viewport_pipeline
                     .borrow_mut()
                     .invalidate_from(start);
-                self.timeline_list.splice(
-                    start..old_item_count,
-                    model.item_count.saturating_sub(start),
-                );
-                // GPUI shifts `logical_scroll_top` correctly for splices that start below it;
-                // a full-range splice (`start == 0`) would clamp a mid-list viewport to item
-                // zero, so re-pin the anchor there too.
-                if start == 0
-                    && let Some(anchor) = scroll_anchor
-                {
-                    restore_timeline_scroll_anchor(&self.timeline_list, anchor, &model);
+                let previous_item_count = self.timeline_list.item_count();
+                if previous_item_count != model.item_count {
+                    // Only the NET item count is part of GPUI's contract here: its SumTree
+                    // entries are anonymous height slots and rendering is driven by the virtual
+                    // model, not by the tree. Splicing the damaged range (the old behaviour)
+                    // had two artifacts, both reported as position jumps on iteration 134:
+                    //  (a) a logical top *inside* the replaced range is clamped by
+                    //      `ListState::splice` to `old_range.start`, yanking a mid-list viewport
+                    //      straight to the rewritten block's command line, and
+                    //  (b) every item above the viewport inside the range is re-marked
+                    //      Unmeasured (height 0), collapsing GPUI's pixel space so the next
+                    //      wheel delta above `offset_in_item` skipped the collapsed region.
+                    // Apply the net delta at the END of the list instead: nothing measured is
+                    // invalidated, the bottom sentinel keeps its follow-tail shift, and the
+                    // content anchor below re-pins mid-list viewports exactly — including the
+                    // count changes above the viewport that an end-splice cannot shift.
+                    apply_timeline_item_count_delta(&self.timeline_list, model.item_count);
+                    if let Some(anchor) = scroll_anchor {
+                        // Identity remap: incremental count deltas in this path are tail
+                        // appends/removals of block output, so the anchor's chunk K still
+                        // covers the same source lines. Proportional remapping here would
+                        // slide the viewport toward the tail on every growth tick of a
+                        // running command.
+                        restore_timeline_scroll_anchor(
+                            &self.timeline_list,
+                            anchor,
+                            &model,
+                            TimelineChunkRemap::Identity,
+                        );
+                    }
+                    tracing::debug!(
+                        target: "nexus::scroll",
+                        previous_item_count,
+                        new_item_count = model.item_count,
+                        changed_from = start,
+                        "timeline item count changed; delta applied at the end, anchor restored"
+                    );
                 }
             }
         }
@@ -13632,27 +13843,52 @@ impl PaneView {
         let Some(footer_index) = model.footer_index_for_block(block_id) else {
             return false;
         };
-        let viewport = self.timeline_list.viewport_bounds();
-        if let Some(bounds) = self.timeline_list.bounds_for_item(footer_index) {
-            return bounds.origin.y + bounds.size.height
-                > viewport.origin.y + viewport.size.height + px(1.0);
-        }
-
-        // Materialization includes GPUI overdraw and is not a visibility signal. Using the
-        // requested/materialized range here made the floating control disappear as soon as the
-        // footer was merely prefetched below the viewport, producing the hover flicker reported
-        // on iteration 67. At GPUI's native exact-bottom sentinel the previous visible range is
-        // intentionally stale, so reject that sentinel first; otherwise use measured visibility.
+        // At GPUI's native exact-bottom sentinel the previous visible range is
+        // intentionally stale and no real item bounds exist below the viewport — reject
+        // that sentinel first: when the list is pinned to the tail the footer is the last
+        // thing on screen and there is nothing to scroll to.
         let logical_top = self.timeline_list.logical_scroll_top().item_ix;
         if logical_top >= self.timeline_list.item_count() {
             return false;
         }
+        let viewport = self.timeline_list.viewport_bounds();
+        let footer_below = |bounds: gpui::Bounds<Pixels>| {
+            bounds.origin.y + bounds.size.height
+                > viewport.origin.y + viewport.size.height + px(1.0)
+        };
+        // Frame-accurate painted bounds first: `ListState::bounds_for_item` derives item
+        // positions from the measured-height cache, which lags behind freshly grown output
+        // of a running block. That staleness can report the footer as still visible inside
+        // the viewport while it has already moved below it, which suppressed the floating
+        // control for the whole run of a command — it only reappeared after an interrupt
+        // rebuilt the cache (iteration 134).
+        if let Some(bounds) = self
+            .timeline_viewport_pipeline
+            .borrow()
+            .painted_bounds_for_item(footer_index)
+        {
+            return footer_below(bounds);
+        }
+        // Materialization includes GPUI overdraw and is not a visibility signal. Using the
+        // requested/materialized range here made the floating control disappear as soon as the
+        // footer was merely prefetched below the viewport, producing the hover flicker reported
+        // on iteration 67. Use the painted visible range instead: below the range means the
+        // footer has no painted frame, above it means the block sits entirely above the reader.
         if let Some(visible) = self
             .timeline_viewport_pipeline
             .borrow()
             .last_visible_range()
         {
-            return footer_index >= visible.end;
+            if footer_index >= visible.end {
+                return true;
+            }
+            if footer_index < visible.start {
+                return false;
+            }
+        }
+        // Measured bounds remain as a fallback while no frame has painted the footer yet.
+        if let Some(bounds) = self.timeline_list.bounds_for_item(footer_index) {
+            return footer_below(bounds);
         }
         logical_top < footer_index
     }
@@ -13920,7 +14156,19 @@ impl PaneView {
         let viewport_pipeline = Rc::clone(&self.timeline_viewport_pipeline);
         let list_render_state = Arc::clone(&render_state);
         let list_state = self.timeline_list.clone();
-        let timeline_scrollbar_handle = TimelineScrollbarHandle::new(&self.timeline_list);
+        #[allow(clippy::cast_precision_loss)]
+        let fallback_item_height = px((self.config.effective_terminal_font_size()
+            * self.config.terminal.line_height)
+            .max(1.0)
+            * TIMELINE_OUTPUT_CHUNK_LINES as f32);
+        let timeline_scrollbar_handle = TimelineScrollbarHandle::new(
+            &self.timeline_list,
+            self.timeline_viewport_pipeline
+                .borrow()
+                .avg_item_height
+                .clone(),
+            fallback_item_height,
+        );
         let virtual_list = list(list_state, move |index, window, cx: &mut App| {
             let (item, output_presentation) = {
                 let model = model.borrow();
@@ -19371,6 +19619,7 @@ fn render_timeline_virtual_block_header(
     let pane_for_left_mouse = state.pane.clone();
     let pane_for_right_mouse = state.pane.clone();
 
+    let local_command_lines;
     let command_lines = if let Some(transcript) = state.transcript.as_ref()
         && let Some(transcript_block) = transcript.block(id)
     {
@@ -19394,27 +19643,45 @@ fn render_timeline_virtual_block_header(
             })
             .collect::<Vec<_>>()
     } else {
-        record
+        // No selection transcript: build the same command lines locally so BOTH branches
+        // render through `render_timeline_virtual_transcript_line`. The old plain-text
+        // branch soft-wrapped at the container width while the transcript branch
+        // hard-wrapped on the terminal grid, so starting or cancelling a text selection
+        // re-wrapped every command line in the timeline — the "available width shrinks
+        // while selecting" artifact from iteration 134. `start`/`end` stay 0..0: an empty
+        // range can never intersect a selection range (and selection ranges only exist
+        // together with a transcript anyway).
+        local_command_lines = record
             .command
             .split('\n')
             .enumerate()
+            .map(|(line_index, line)| TranscriptLine {
+                text: if line_index == 0 {
+                    format!("$ {line}")
+                } else {
+                    format!("  {line}")
+                },
+                start: 0,
+                end: 0,
+                kind: TranscriptLineKind::Command,
+                styled: None,
+            })
+            .collect::<Vec<_>>();
+        local_command_lines
+            .iter()
+            .enumerate()
             .map(|(line_index, line)| {
-                div()
-                    .id(SharedString::from(format!(
-                        "virtual-command-{id}-{line_index}"
-                    )))
-                    .w_full()
-                    .min_w_0()
-                    .font_family(state.font_family.clone())
-                    .text_size(px(state.font_size))
-                    .line_height(px(state.font_size * state.line_height))
-                    .text_color(Palette::success())
-                    .child(if line_index == 0 {
-                        format!("$ {line}")
-                    } else {
-                        format!("  {line}")
-                    })
-                    .into_any_element()
+                render_timeline_virtual_transcript_line(
+                    record,
+                    line,
+                    None,
+                    None,
+                    state,
+                    false,
+                    false,
+                    SharedString::from(format!("virtual-command-{id}-{line_index}")),
+                    window,
+                )
             })
             .collect::<Vec<_>>()
     };
@@ -25560,6 +25827,13 @@ const BLOCK_FILTER_CONTROL_HEIGHT: f32 = 18.0;
 const BLOCK_FILTER_TEXT_SIZE: f32 = 9.0;
 
 const TIMELINE_BLOCK_HEADER_HEIGHT: f32 = 38.0;
+/// Y offset of the first command-text row inside a virtualized block header. The status
+/// row is `pt_2` (8px) + 28px control + `pb_1` (4px); the command container has no top
+/// padding, so command text starts exactly at 40px. Hit-testing must agree with the
+/// rendered header — the old `TIMELINE_BLOCK_HEADER_HEIGHT + 18.0` = 56px fudge sat
+/// ~16px below the real first command row and broke selection anchors on the command
+/// line (iteration 134).
+const TIMELINE_BLOCK_HEADER_COMMAND_TOP: f32 = 40.0;
 const TIMELINE_BLOCK_TEXT_INSET: f32 = 16.0;
 const TIMELINE_TRANSCRIPT_LINE_HEIGHT: f32 = 19.0;
 const TIMELINE_TRANSCRIPT_CELL_WIDTH: f32 = 7.25;
@@ -25594,6 +25868,48 @@ fn timeline_fallback_item_range(item_count: usize, logical_item: usize) -> std::
             .min(item_count)
     };
     start..end.max(start)
+}
+
+/// Resolve which visual (grid-wrapped) row of a block's command text a pointer position
+/// hits. Command lines render through the same terminal-grid hard wrap as output rows
+/// (see `render_timeline_virtual_block_header`), so hit-testing must walk line × wrap-row
+/// the way output chunks do instead of mapping Y straight to a line index. Returns
+/// `(`line index`, byte range of the hit row inside `line.text`)`, clamping to the last
+/// row for positions below the text, or `None` when the position is above the command
+/// text (the caller clamps that to the start of the first command line).
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss
+)]
+fn header_command_visual_row_at(
+    command_lines: &[&TranscriptLine],
+    command_top: Pixels,
+    position_y: Pixels,
+    line_height: Pixels,
+    wrap_columns: usize,
+) -> Option<(usize, std::ops::Range<usize>)> {
+    if command_lines.is_empty() || position_y < command_top {
+        return None;
+    }
+    let mut row_cursor = 0usize;
+    for (line_index, line) in command_lines.iter().enumerate() {
+        let ranges = terminal_hard_wrap_ranges(&line.text, wrap_columns);
+        let visual_rows = ranges.len().max(1);
+        let row_top = command_top + line_height * row_cursor as f32;
+        let row_bottom = row_top + line_height * visual_rows as f32;
+        let is_last = line_index + 1 == command_lines.len();
+        if position_y < row_bottom || is_last {
+            let within = ((position_y - row_top) / line_height).floor().max(0.0) as usize;
+            let range = ranges
+                .get(within.min(ranges.len().saturating_sub(1)))
+                .cloned()
+                .unwrap_or(0..line.text.len());
+            return Some((line_index, range));
+        }
+        row_cursor += visual_rows;
+    }
+    None
 }
 
 fn build_timeline_transcript<'a>(
@@ -26444,12 +26760,13 @@ mod tests {
         TerminalFontVariant, TerminalFrameDelta, TerminalGlyphVariant, TerminalPaintColor,
         TerminalRunFragment, TerminalScenePaintCell, TerminalScenePaintChunk,
         TerminalSceneRejectReason, TerminalSceneRowSpan, TerminalSceneSource, TimelineAnchorItem,
-        TimelineOutputStorage, TimelineScrollAnchor, TimelineSelection, TimelineTranscript,
-        TimelineViewportPipeline, TimelineVirtualBlock, TimelineVirtualItem, TimelineVirtualModel,
-        TranscriptBlock, TranscriptLine, TranscriptLineKind, WARP_RUNNING_BLOCK_MIN_HEIGHT,
-        WARP_RUNNING_FOOTER_RESERVE, apply_pane_owned_reflow, authoritative_terminal_wrap_columns,
-        bootstrap_phase_for_snapshot, bootstrap_slow_deadline, brief_status,
-        build_workspace_search_preview, byte_offset_for_styled_line_column,
+        TimelineChunkRemap, TimelineOutputStorage, TimelineScrollAnchor, TimelineScrollbarHandle,
+        TimelineSelection, TimelineTranscript, TimelineViewportPipeline, TimelineVirtualBlock,
+        TimelineVirtualItem, TimelineVirtualModel, TranscriptBlock, TranscriptLine,
+        TranscriptLineKind, WARP_RUNNING_BLOCK_MIN_HEIGHT, WARP_RUNNING_FOOTER_RESERVE,
+        apply_pane_owned_reflow, apply_timeline_item_count_delta,
+        authoritative_terminal_wrap_columns, bootstrap_phase_for_snapshot, bootstrap_slow_deadline,
+        brief_status, build_workspace_search_preview, byte_offset_for_styled_line_column,
         byte_offset_for_terminal_column, byte_range_to_input_positions, capture_surface_insets,
         capture_timeline_scroll_anchor, command_display_name, compact_notification_preview,
         composer_auto_grow_max_rows, composer_height_limit, composer_input_content_height,
@@ -26458,12 +26775,12 @@ mod tests {
         direct_output_uses_physical_rows, direct_output_wrap_columns, directory_change_command,
         ellipsize_middle_text, exact_timeline_tail_offset, floor_char_boundary,
         foreground_input_active_for, foreground_keystroke_bytes, foreground_paste_bytes,
-        git_context_summary, git_review_render_rows, history_display_command,
-        history_draft_command, incremental_merge_range, inline_capture_visible_for,
-        inline_suggestion_is_safe, internal_command_query, is_backspace_key, is_down_key,
-        is_enter_key, is_escape_key, is_internal_command_draft, is_left_key,
-        is_overlay_enter_artifact, is_right_key, is_tab_key, is_up_key, known_internal_command,
-        move_picker_selection_by_wheel, normalize_foreground_paste,
+        git_context_summary, git_review_render_rows, header_command_visual_row_at,
+        history_display_command, history_draft_command, incremental_merge_range,
+        inline_capture_visible_for, inline_suggestion_is_safe, internal_command_query,
+        is_backspace_key, is_down_key, is_enter_key, is_escape_key, is_internal_command_draft,
+        is_left_key, is_overlay_enter_artifact, is_right_key, is_tab_key, is_up_key,
+        known_internal_command, move_picker_selection_by_wheel, normalize_foreground_paste,
         output_line_offset_to_item_index, output_replacement_damage, pane_owned_reflow_candidates,
         pane_owned_reflow_geometry_settled, picker_is_composer_inverted, prompt_history_matches,
         pty_resize_is_material, reflow_visible_pane_owned_records, remap_timeline_chunk_index,
@@ -26897,6 +27214,192 @@ mod tests {
     }
 
     #[test]
+    fn timeline_item_count_delta_preserves_offsets_and_the_tail_sentinel() {
+        // A net count change applied at the END of the list must not move a mid-list
+        // viewport: the damage-range splice this replaces used to clamp a logical top
+        // inside the range to the change start (the iteration-134 jump).
+        let list = ListState::new(10, ListAlignment::Bottom, px(0.0));
+        list.scroll_to(ListOffset {
+            item_ix: 4,
+            offset_in_item: px(3.0),
+        });
+        apply_timeline_item_count_delta(&list, 14);
+        assert_eq!(list.item_count(), 14);
+        let top = list.logical_scroll_top();
+        assert_eq!(top.item_ix, 4);
+        assert_eq!(top.offset_in_item, px(3.0));
+
+        // Growth at the exact bottom sentinel keeps follow-tail semantics.
+        let tail = ListState::new(10, ListAlignment::Bottom, px(0.0));
+        tail.scroll_to(ListOffset {
+            item_ix: 10,
+            offset_in_item: px(0.0),
+        });
+        apply_timeline_item_count_delta(&tail, 14);
+        assert_eq!(tail.item_count(), 14);
+        let top = tail.logical_scroll_top();
+        assert_eq!(top.item_ix, 14);
+        assert_eq!(top.offset_in_item, px(0.0));
+
+        // A shrink below the viewport leaves the viewport alone as well.
+        let list = ListState::new(10, ListAlignment::Bottom, px(0.0));
+        list.scroll_to(ListOffset {
+            item_ix: 4,
+            offset_in_item: px(2.0),
+        });
+        apply_timeline_item_count_delta(&list, 8);
+        assert_eq!(list.item_count(), 8);
+        let top = list.logical_scroll_top();
+        assert_eq!(top.item_ix, 4);
+        assert_eq!(top.offset_in_item, px(2.0));
+
+        // A shrink that removes the tail clamps the sentinel to the new count.
+        let tail = ListState::new(10, ListAlignment::Bottom, px(0.0));
+        tail.scroll_to(ListOffset {
+            item_ix: 10,
+            offset_in_item: px(0.0),
+        });
+        apply_timeline_item_count_delta(&tail, 6);
+        assert_eq!(tail.item_count(), 6);
+        let top = tail.logical_scroll_top();
+        assert_eq!(top.item_ix, 6);
+        assert_eq!(top.offset_in_item, px(0.0));
+
+        // Equal counts are a no-op.
+        let list = ListState::new(5, ListAlignment::Bottom, px(0.0));
+        list.scroll_to(ListOffset {
+            item_ix: 2,
+            offset_in_item: px(1.0),
+        });
+        apply_timeline_item_count_delta(&list, 5);
+        let top = list.logical_scroll_top();
+        assert_eq!(top.item_ix, 2);
+        assert_eq!(top.offset_in_item, px(1.0));
+    }
+
+    #[test]
+    fn header_command_visual_row_hit_walks_grid_wrapped_rows() {
+        let long_text = format!("$ {}", "x".repeat(100));
+        let line = TranscriptLine {
+            text: long_text,
+            start: 7,
+            end: 107,
+            kind: TranscriptLineKind::Command,
+            styled: None,
+        };
+        let lines = [&line];
+        let command_top = px(40.0);
+        let line_height = px(20.0);
+
+        // Above the command text: no row — the caller clamps to the line start.
+        assert!(
+            header_command_visual_row_at(&lines, command_top, px(30.0), line_height, 40).is_none()
+        );
+        // First grid row of the wrapped line.
+        let hit = header_command_visual_row_at(&lines, command_top, px(45.0), line_height, 40)
+            .expect("first visual row");
+        assert_eq!(hit, (0, 0..40));
+        // Second (wrapped) row of the SAME line — the old Y-to-line-index mapping would
+        // have resolved this to a nonexistent second command line.
+        let hit = header_command_visual_row_at(&lines, command_top, px(65.0), line_height, 40)
+            .expect("wrapped visual row");
+        assert_eq!(hit, (0, 40..80));
+        // Positions below the text clamp to the LAST visual row instead of returning None.
+        let hit = header_command_visual_row_at(&lines, command_top, px(900.0), line_height, 40)
+            .expect("clamped last row");
+        assert_eq!(hit, (0, 80..102));
+
+        // A second command line is only reached after the first line's visual rows.
+        let cont = TranscriptLine {
+            text: "  --flag".to_owned(),
+            start: 107,
+            end: 115,
+            kind: TranscriptLineKind::Command,
+            styled: None,
+        };
+        let two = [&line, &cont];
+        let hit = header_command_visual_row_at(&two, command_top, px(105.0), line_height, 40)
+            .expect("second line row");
+        assert_eq!(hit, (1, 0..8));
+
+        // Empty command list resolves to nothing (caller falls back to block start).
+        let none: [&TranscriptLine; 0] = [];
+        assert!(
+            header_command_visual_row_at(&none, command_top, px(45.0), line_height, 40).is_none()
+        );
+    }
+
+    #[test]
+    fn timeline_scrollbar_geometry_is_item_index_based() {
+        use gpui_component::scroll::ScrollbarHandle;
+        use std::{cell::Cell, rc::Rc};
+
+        // Content size and thumb position come from item indices × the painted-height
+        // average, not from GPUI's materialized-height totals: on a long timeline the
+        // measured totals only cover the visible window, which made the thumb sit at the
+        // bottom and bounce while scrolling (iteration 134).
+        let list = ListState::new(100, ListAlignment::Bottom, px(0.0));
+        let avg = Rc::new(Cell::new(px(10.0)));
+        let handle = TimelineScrollbarHandle::new(&list, avg.clone(), px(5.0));
+        assert_eq!(handle.content_size().height, px(1000.0));
+
+        list.scroll_to(ListOffset {
+            item_ix: 50,
+            offset_in_item: px(5.0),
+        });
+        assert_eq!(handle.offset().y, -px(505.0));
+
+        // Drag mapping round-trips into the same item space.
+        handle.set_offset(point(px(0.0), -px(250.0)));
+        let top = list.logical_scroll_top();
+        assert_eq!(top.item_ix, 25);
+
+        // The never-scrolled bottom-aligned list reports the full content offset.
+        let tail = ListState::new(100, ListAlignment::Bottom, px(0.0));
+        let tail_handle = TimelineScrollbarHandle::new(&tail, avg, px(5.0));
+        assert_eq!(tail_handle.offset().y, -px(1000.0));
+        // …and the fallback row-pitch estimate applies before any frame paints.
+        let empty_avg = Rc::new(Cell::new(px(0.0)));
+        let fresh = TimelineScrollbarHandle::new(&list, empty_avg, px(7.0));
+        assert_eq!(fresh.item_height(), px(7.0));
+    }
+
+    #[test]
+    fn viewport_pipeline_averages_painted_item_heights_once_per_frame() {
+        let mut pipeline = TimelineViewportPipeline::default();
+        pipeline.begin_frame(4);
+        pipeline.record_painted_item_bounds(
+            0,
+            bounds(point(px(0.0), px(0.0)), size(px(100.0), px(20.0))),
+        );
+        pipeline.record_painted_item_bounds(
+            1,
+            bounds(point(px(0.0), px(20.0)), size(px(100.0), px(40.0))),
+        );
+        let list = ListState::new(4, ListAlignment::Bottom, px(0.0));
+        pipeline.capture_visible_range(&list);
+        // First sample: no previous average, so the raw mean wins.
+        assert_eq!(pipeline.avg_item_height.get(), px(30.0));
+
+        // The average survives `begin_frame` (which clears the frame-local bounds) and
+        // smooths subsequent samples instead of snapping.
+        pipeline.begin_frame(4);
+        pipeline.capture_visible_range(&list);
+        assert_eq!(pipeline.avg_item_height.get(), px(30.0));
+        pipeline.begin_frame(4);
+        pipeline.record_painted_item_bounds(
+            0,
+            bounds(point(px(0.0), px(0.0)), size(px(100.0), px(50.0))),
+        );
+        pipeline.capture_visible_range(&list);
+        let smoothed = pipeline.avg_item_height.get();
+        assert!(
+            smoothed > px(30.0) && smoothed < px(50.0),
+            "smoothed {smoothed:?}"
+        );
+    }
+
+    #[test]
     fn timeline_scroll_anchor_capture_maps_items_to_content_positions() {
         let list = ListState::new(0, ListAlignment::Bottom, px(0.));
         let model = anchor_model(vec![anchor_test_block(49), anchor_test_block(10)]);
@@ -26971,7 +27474,7 @@ mod tests {
                 .collect(),
         ));
         let after = anchor_model(vec![narrowed]);
-        restore_timeline_scroll_anchor(&list, anchor, &after);
+        restore_timeline_scroll_anchor(&list, anchor, &after, TimelineChunkRemap::Proportional);
         let restored = list.logical_scroll_top();
         assert_eq!(restored.item_ix, after.blocks[0].item_start + 1);
         assert_eq!(restored.offset_in_item, px(2.));
@@ -26985,7 +27488,12 @@ mod tests {
         let gone_anchor =
             capture_timeline_scroll_anchor(&list, &before).expect("anchor on B's footer");
         assert_eq!(gone_anchor.block_hint, 1);
-        restore_timeline_scroll_anchor(&list, gone_anchor, &after);
+        restore_timeline_scroll_anchor(
+            &list,
+            gone_anchor,
+            &after,
+            TimelineChunkRemap::Proportional,
+        );
         assert_eq!(
             list.logical_scroll_top().item_ix,
             after.blocks[0].footer_index()
@@ -27003,8 +27511,55 @@ mod tests {
             old_chunk_count: 2,
             offset_in_item: px(4.),
         };
-        restore_timeline_scroll_anchor(&list, orphaned, &TimelineVirtualModel::default());
+        restore_timeline_scroll_anchor(
+            &list,
+            orphaned,
+            &TimelineVirtualModel::default(),
+            TimelineChunkRemap::Proportional,
+        );
         assert_eq!(list.logical_scroll_top().item_ix, 5);
+    }
+
+    #[test]
+    fn restore_anchor_identity_keeps_the_chunk_after_a_tail_append() {
+        // A running block grows at its TAIL: the boundaries of the existing 24-line chunks
+        // do not move, so the viewport must stay on the same chunk. The proportional
+        // midpoint remap (correct for structure rebuilds, where boundaries genuinely
+        // reshuffle) would slide the viewport toward the tail on every growth event — the
+        // jump class reported on iteration 134.
+        let list = ListState::new(0, ListAlignment::Bottom, px(0.));
+        // Wide layout: A = 49 lines (3 chunks), B = 10 lines (1 chunk).
+        let before = anchor_model(vec![anchor_test_block(49), anchor_test_block(10)]);
+        list.splice(0..0, before.item_count);
+        list.scroll_to(ListOffset {
+            item_ix: 3,
+            offset_in_item: px(2.),
+        });
+        let anchor = capture_timeline_scroll_anchor(&list, &before).expect("anchor on A chunk 2");
+        assert_eq!(anchor.item, TimelineAnchorItem::OutputChunk { index: 2 });
+
+        // The same block now spans 96 lines (4 chunks) after a tail append.
+        let mut grown = before.blocks[0].clone();
+        grown.output = TimelineOutputStorage(Arc::new(
+            (0..96)
+                .map(|index| test_styled_line(&format!("grown-{index}")))
+                .collect(),
+        ));
+        let after = anchor_model(vec![grown]);
+
+        restore_timeline_scroll_anchor(&list, anchor, &after, TimelineChunkRemap::Identity);
+        assert_eq!(
+            list.logical_scroll_top().item_ix,
+            3,
+            "chunk 2 stays chunk 2"
+        );
+
+        restore_timeline_scroll_anchor(&list, anchor, &after, TimelineChunkRemap::Proportional);
+        assert_eq!(
+            list.logical_scroll_top().item_ix,
+            4,
+            "proportional remap documents the drift that Identity avoids"
+        );
     }
 
     #[test]
