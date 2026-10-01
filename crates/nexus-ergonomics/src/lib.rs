@@ -2216,11 +2216,14 @@ fn fuzzy_score(positions: &[usize]) -> f32 {
 }
 
 fn path_search_root(cwd: &Path, query: &str) -> PathBuf {
-    let expanded = if query == "~" || query.starts_with("~/") {
-        env::var_os("HOME").map(PathBuf::from).map_or_else(
-            || cwd.join(query),
-            |home| home.join(query.trim_start_matches("~/")),
-        )
+    let home = env::var_os("HOME").map(PathBuf::from);
+    let expanded = if query == "~" {
+        // A bare `~` is the home directory itself, not a child literally named "~".
+        // The old `home.join(trim_start_matches("~/"))` resolved it to `<home>/~`
+        // (a path that never exists), so Tab on `~` never listed the home directory.
+        home.clone().unwrap_or_else(|| cwd.join(query))
+    } else if let Some(rest) = query.strip_prefix("~/") {
+        home.map_or_else(|| cwd.join(query), |home| home.join(rest))
     } else {
         let path = PathBuf::from(query);
         if path.is_absolute() {
@@ -2229,7 +2232,16 @@ fn path_search_root(cwd: &Path, query: &str) -> PathBuf {
             cwd.join(path)
         }
     };
-    if expanded.is_dir() {
+    // Descend into the directory only when the token trails a separator ("src/") or is a
+    // pure directory reference ("", ".", ".."). An exact directory name without a
+    // separator ("src") must stay a prefix of the *parent* listing: scanning the
+    // directory's interior while filtering every child by the name "src" produced an
+    // empty menu, so Tab on a bare directory never showed its contents (iteration 134,
+    // item 3).
+    let lists_directory_contents = query.is_empty()
+        || matches!(query, "." | ".." | "~")
+        || query.ends_with(std::path::MAIN_SEPARATOR);
+    if lists_directory_contents && expanded.is_dir() {
         expanded
     } else {
         expanded.parent().unwrap_or(cwd).to_path_buf()
@@ -2237,10 +2249,20 @@ fn path_search_root(cwd: &Path, query: &str) -> PathBuf {
 }
 
 fn file_name_prefix(query: &str) -> String {
-    Path::new(query)
-        .file_name()
-        .map(|value| value.to_string_lossy().into_owned())
-        .unwrap_or_default()
+    // Everything typed after the last separator. The previous `Path::file_name` returned
+    // "src" for "src/", which then filtered the directory's children by "src" and empty-
+    // ed the menu exactly when the user had finished typing a directory (iteration 134).
+    let after_separator = query
+        .rsplit(std::path::MAIN_SEPARATOR)
+        .next()
+        .unwrap_or_default();
+    // Pure directory references contribute no typed prefix: the listing shows the
+    // directory's whole interior. `~` is the home directory reference, so it filters
+    // nothing either.
+    match after_separator {
+        "." | ".." | "~" => String::new(),
+        other => other.to_owned(),
+    }
 }
 
 fn strip_matching_quotes(value: &str) -> &str {
@@ -2256,10 +2278,16 @@ fn strip_matching_quotes(value: &str) -> &str {
     value
 }
 
-fn typed_directory_prefix(query: &str) -> &str {
+fn typed_directory_prefix(query: &str) -> String {
+    // A bare `~` names the home directory, so an accepted child must be inserted as
+    // `~/child`. Without this the insert dropped the `~/` and produced a bare name
+    // relative to the wrong directory.
+    if query == "~" {
+        return format!("~{}", std::path::MAIN_SEPARATOR);
+    }
     query
         .rfind(std::path::MAIN_SEPARATOR)
-        .map_or("", |index| &query[..=index])
+        .map_or_else(String::new, |index| query[..=index].to_owned())
 }
 
 fn read_path_executables() -> Vec<String> {
@@ -3329,6 +3357,62 @@ mod tests {
     }
 
     #[test]
+    fn tab_completion_lists_entries_for_dot_slash_and_bare_directory_tokens() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        std::fs::write(directory.path().join("alpha.txt"), "alpha").expect("alpha file");
+        std::fs::create_dir_all(directory.path().join("alpha-dir")).expect("alpha dir");
+        std::fs::write(directory.path().join("alpha-dir").join("beta.txt"), "beta")
+            .expect("beta file");
+
+        let context = ProviderContext {
+            history: HistoryService::open(HistoryConfig::default()),
+            filesystem: FileScanner::new(1),
+            git: GitContextService::new(1),
+            catalog: Arc::new(RwLock::new(ShellCatalog::default())),
+            path_cache: Arc::new(RwLock::new(Vec::new())),
+            specs: Arc::new(default_specs()),
+        };
+        let request_for = |buffer: &str, cursor: usize| CompletionRequest {
+            request_id: RequestId::new(),
+            generation: 1,
+            session_id: SessionId::new(),
+            shell_family: ShellFamily::Zsh,
+            buffer: Arc::from(buffer),
+            cursor_byte: cursor,
+            cwd: Arc::new(directory.path().to_path_buf()),
+            git_root: None,
+            trigger: CompletionTrigger::Tab,
+            deadline: Instant::now() + Duration::from_secs(2),
+            remote_context: false,
+            remote_platform: None,
+            cancellation: CancellationToken::new(),
+        };
+        let collect = |request: &CompletionRequest| -> Vec<String> {
+            let token = token_context(&request.buffer, request.cursor_byte);
+            filesystem_candidates(&context, request, &token)
+                .expect("filesystem")
+                .into_iter()
+                .map(|candidate| candidate.insert_text.to_string())
+                .collect()
+        };
+
+        // "./" with the caret right after the slash lists every entry of the current
+        // directory; directories carry a trailing separator.
+        let inserts = collect(&request_for("./", 2));
+        assert!(inserts.contains(&"./alpha.txt".to_owned()), "{inserts:?}");
+        assert!(inserts.contains(&"./alpha-dir/".to_owned()), "{inserts:?}");
+
+        // An exact bare directory name completes to the directory itself instead of an
+        // interior scan filtered by that same name (which used to return nothing).
+        let inserts = collect(&request_for("alpha-dir", 9));
+        assert_eq!(inserts, vec!["alpha-dir/".to_owned()]);
+
+        // "alpha-dir/" with the trailing separator browses the directory's interior.
+        let inserts = collect(&request_for("alpha-dir/", 10));
+        assert_eq!(inserts, vec!["alpha-dir/beta.txt".to_owned()]);
+    }
+
+    #[test]
     fn controller_suppresses_suggestion_for_ime() {
         let history = HistoryService::open(HistoryConfig::default());
         let session = SessionId::new();
@@ -3427,6 +3511,35 @@ mod tests {
         let value =
             candidate_from_file(ShellFamily::Zsh, &token, candidate, Path::new("/repo/src"));
         assert_eq!(value.insert_text.as_ref(), "./src/utils.rs");
+    }
+
+    #[test]
+    fn directory_reference_tokens_normalize_their_typed_prefix() {
+        // Everything after the last separator is the filter prefix; a trailing separator or
+        // a pure directory reference (".", "..", "~") contributes none.
+        assert_eq!(file_name_prefix("./"), "");
+        assert_eq!(file_name_prefix("src/"), "");
+        assert_eq!(file_name_prefix("./src/ut"), "ut");
+        assert_eq!(file_name_prefix("src"), "src");
+        assert_eq!(file_name_prefix("."), "");
+        assert_eq!(file_name_prefix(".."), "");
+        assert_eq!(file_name_prefix("~"), "");
+
+        // The insert prefix keeps the directory part that was typed, including a bare `~`
+        // which must become `~/` so an accepted child lands in the home directory.
+        let sep = std::path::MAIN_SEPARATOR;
+        assert_eq!(typed_directory_prefix("./src/ut"), "./src/");
+        assert_eq!(typed_directory_prefix("src"), "");
+        assert_eq!(typed_directory_prefix("~"), format!("~{sep}"));
+        assert_eq!(typed_directory_prefix("~/doc"), format!("~{sep}"));
+
+        // A bare `~` resolves to the home directory itself, not to a child literally
+        // named "~" (which never exists and produced an empty menu). `~/` roots the
+        // listing at home too.
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            assert_eq!(path_search_root(Path::new("/tmp"), "~"), home);
+            assert_eq!(path_search_root(Path::new("/tmp"), "~/"), home);
+        }
     }
 
     #[test]

@@ -5,7 +5,7 @@ use crate::{
         ClearPromptInput, CopyTerminalSelection, CycleWorkspaceSearchMatch, DeleteHistoryEntry,
         ForegroundShiftTab, ForegroundTab, InterruptRunningCommand, NextCommand, OpenCompletion,
         OpenFiles, OpenHistory, OpenQuickOpen, OpenWorkspaceSearch, PasteForegroundInput,
-        PickerAccept, PickerNext, PickerPrevious, PickerPreviousPage, PreviousCommand,
+        PickerAccept, PickerCycle, PickerNext, PickerPrevious, PickerPreviousPage, PreviousCommand,
         RequestIntentTip, SelectAllTerminalText, SubmitPrompt, ToggleCwdFilter,
         ToggleRepositoryFilter,
     },
@@ -54,7 +54,7 @@ use nexus_ergonomics::next_command::{
     NextCommandRemotePreview, NextCommandSuppressReason, NextCommandSystemContext,
 };
 use nexus_ergonomics::{
-    CommandDecoration, CommandValidityState, CompletionBatch, CompletionCandidate,
+    CommandDecoration, CommandValidityState, CompletionBatch, CompletionCandidate, CompletionKind,
     CompletionRequest, CompletionSource, CompletionTrigger, EditorSnapshot, ErgonomicsController,
     ErgonomicsMode, InputSemanticKind, InputSemanticSpan, SemanticDecorationSnapshot, Suggestion,
 };
@@ -217,7 +217,22 @@ struct OverlayModel {
     workspace_search_root: Option<PathBuf>,
     directory_navigation_root: Option<PathBuf>,
     opening_target: bool,
+    /// Set only when this overlay was opened by Tab. Enables the oh-my-zsh/Warp Tab
+    /// contract: a single match is accepted without showing a one-row menu, and
+    /// accepting a directory automatically reopens the menu inside it. Carried on the
+    /// overlay so it dies with the overlay and can never leak into a Ctrl+Space menu.
+    tab_completion: Option<TabCompletionIntent>,
 }
+
+#[derive(Clone, Copy, Debug)]
+struct TabCompletionIntent {
+    /// Consecutive automatic descents after single-directory accepts. Bounds symlink
+    /// cycles (a directory that links to itself would otherwise descend forever).
+    descend_depth: u8,
+}
+
+/// Upper bound for automatic directory descents started by one Tab press chain.
+const MAX_TAB_COMPLETION_DESCEND_DEPTH: u8 = 8;
 
 #[derive(Clone, Debug)]
 struct MiniAppLaunchState {
@@ -3067,6 +3082,52 @@ fn exact_timeline_tail_offset(item_count: usize) -> Option<ListOffset> {
     })
 }
 
+/// Vertical auto-scroll step for a selection drag near a viewport edge. Positive scrolls
+/// down (the viewport walks toward the tail), negative scrolls up. Returns None while the
+/// pointer is outside the edge hot zone or while the surface has no list geometry (the
+/// legacy timeline track, where the `ListState` is not laid out). Penetration past the edge
+/// ramps the speed from `MIN_ROWS` to `MAX_ROWS` rows per tick, so the scroll starts
+/// gently and accelerates the further the pointer is pushed against the edge.
+fn timeline_drag_edge_step(
+    viewport: Bounds<Pixels>,
+    position: Point<Pixels>,
+    row_height: Pixels,
+) -> Option<Pixels> {
+    const HOT_ZONE: f32 = 40.0;
+    const MIN_ROWS: f32 = 1.0;
+    const MAX_ROWS: f32 = 12.0;
+    if viewport.size.height <= px(0.0) {
+        return None;
+    }
+    let hot = px(HOT_ZONE);
+    let top_edge = viewport.origin.y;
+    let bottom_edge = viewport.origin.y + viewport.size.height;
+    let (toward_top, penetration) = if position.y < top_edge + hot {
+        (true, top_edge + hot - position.y)
+    } else if position.y > bottom_edge - hot {
+        (false, position.y - (bottom_edge - hot))
+    } else {
+        return None;
+    };
+    let rows = (penetration / hot * MAX_ROWS).clamp(MIN_ROWS, MAX_ROWS);
+    let step = row_height * rows;
+    Some(if toward_top { px(0.0) - step } else { step })
+}
+
+/// How far the viewport top sits inside the first visible item, from the previous frame's
+/// painted geometry. `item_top` is the painted (window-space) top of that item, so the
+/// difference is how much of it is scrolled above the viewport. Clamped at zero for the
+/// top-aligned case where the first item starts exactly at the viewport top.
+fn drag_scroll_offset_in_first_visible_item(viewport_top: Pixels, item_top: Pixels) -> Pixels {
+    (viewport_top - item_top).max(px(0.0))
+}
+
+/// Whether an upward drag tick has reached the very first line — the only content edge for
+/// an upward auto-scroll (the downward edge is the tail sentinel, handled separately).
+fn drag_scroll_reached_top(logical_item_ix: usize, offset_in_item: Pixels) -> bool {
+    logical_item_ix == 0 && offset_in_item <= px(0.0)
+}
+
 fn timeline_overdraw_pixels(font_size: f32, line_height: f32) -> Pixels {
     // Stable content-addressed source/paint caches no longer need a whole 24-row chunk of
     // symmetric materialization on both sides of the viewport. Keep a small predictable margin
@@ -4488,6 +4549,18 @@ pub struct PaneView {
     background_completion_attention: BackgroundCompletionAttention,
     timeline_selection: Option<TimelineSelection>,
     timeline_selection_transcript: Option<Arc<TimelineTranscript>>,
+    /// Last pointer position of an active selection drag. Pointer motion stops arriving
+    /// while the pointer is held still at a viewport edge, so the edge auto-scroll task
+    /// re-reads the selection focus from this stored position on every tick.
+    timeline_drag_pointer: Option<Point<Pixels>>,
+    /// Edge auto-scroll loop for selection drags. Dropping the task cancels it, so every
+    /// stop condition is just `self.timeline_autoscroll_task = None`.
+    timeline_autoscroll_task: Option<Task<()>>,
+    /// Whether the edge auto-scroll loop is currently running. The task handle alone
+    /// cannot answer that: a finished task stays in the field until the next arm, and
+    /// the loop clears this flag on every stop condition instead of dropping its own
+    /// handle from inside its own poll.
+    timeline_autoscroll_active: bool,
     open_block_menu: Option<BlockMenuState>,
     hovered_output_target: Option<OutputTargetKey>,
     clipboard_confirmation: Option<ClipboardRequest>,
@@ -4990,6 +5063,9 @@ impl PaneView {
             background_completion_attention,
             timeline_selection: None,
             timeline_selection_transcript: None,
+            timeline_drag_pointer: None,
+            timeline_autoscroll_task: None,
+            timeline_autoscroll_active: false,
             open_block_menu: None,
             hovered_output_target: None,
             clipboard_confirmation: None,
@@ -9302,6 +9378,7 @@ impl PaneView {
             workspace_search_root: None,
             directory_navigation_root: None,
             opening_target: false,
+            tab_completion: None,
         });
         self.controller.transition(ErgonomicsMode::HistoryOpen);
         self.composer
@@ -9346,6 +9423,7 @@ impl PaneView {
             workspace_search_root: None,
             directory_navigation_root: None,
             opening_target: false,
+            tab_completion: None,
         });
         self.controller.transition(ErgonomicsMode::FilePickerOpen);
         self.overlay_query.update(cx, |input, cx| {
@@ -9437,6 +9515,7 @@ impl PaneView {
             workspace_search_root: None,
             directory_navigation_root: Some(root.clone()),
             opening_target: false,
+            tab_completion: None,
         });
         self.controller.transition(ErgonomicsMode::FilePickerOpen);
         self.overlay_query.update(cx, |input, cx| {
@@ -9521,6 +9600,7 @@ impl PaneView {
             workspace_search_root: None,
             directory_navigation_root: None,
             opening_target: false,
+            tab_completion: None,
         });
         self.composer
             .update(cx, |input, cx| input.focus(window, cx));
@@ -9569,6 +9649,7 @@ impl PaneView {
             workspace_search_root: Some(cwd),
             directory_navigation_root: None,
             opening_target: false,
+            tab_completion: None,
         });
         self.controller.transition(ErgonomicsMode::CompletionOpen);
         self.composer
@@ -10166,6 +10247,7 @@ impl PaneView {
             workspace_search_root: Some(workspace_search_root),
             directory_navigation_root: None,
             opening_target: false,
+            tab_completion: None,
         });
         self.controller.transition(ErgonomicsMode::FilePickerOpen);
         self.programmatic_history_change = true;
@@ -10602,6 +10684,8 @@ impl PaneView {
             workspace_search_root: None,
             directory_navigation_root: None,
             opening_target: false,
+            tab_completion: (trigger == CompletionTrigger::Tab)
+                .then_some(TabCompletionIntent { descend_depth: 0 }),
         });
         self.controller.transition(ErgonomicsMode::CompletionOpen);
         self.overlay_query.update(cx, |input, cx| {
@@ -10646,7 +10730,7 @@ impl PaneView {
                         let complete = batch.complete;
                         if this
                             .update_in(cx, |this, window, cx| {
-                                let fallback_to_files = this.apply_completion_batch(batch);
+                                let fallback_to_files = this.apply_completion_batch(batch, window, cx);
                                 if fallback_to_files {
                                     if this.snapshot.cwd_is_remote {
                                         this.status_message = Some(
@@ -10845,21 +10929,96 @@ impl PaneView {
         ));
     }
 
-    fn apply_completion_batch(&mut self, batch: CompletionBatch) -> bool {
-        let Some(overlay) = self.overlay.as_mut() else {
-            return false;
+    /// Apply one completion batch. Returns true only for the "Tab produced nothing" case
+    /// that must fall back to the file picker. A Tab-opened menu with exactly one match
+    /// accepts it instead of showing a one-row menu, and accepting a directory reopens
+    /// the menu inside it — the oh-my-zsh descend behaviour, bounded by
+    /// `MAX_TAB_COMPLETION_DESCEND_DEPTH` (iteration 134, item 3).
+    fn apply_completion_batch(
+        &mut self,
+        batch: CompletionBatch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (complete, tab_intent, single_match) = {
+            let Some(overlay) = self.overlay.as_mut() else {
+                return false;
+            };
+            if overlay.picker.kind != OverlayKind::Completion
+                || batch.generation != overlay.request_generation
+            {
+                return false;
+            }
+            let complete = batch.complete;
+            overlay
+                .picker
+                .append_items(batch.candidates.into_iter().map(completion_item));
+            overlay.picker.loading = !complete;
+            // Auto-accept only on Tab, only before the user typed their own filter into
+            // the popup, and only with exactly one surviving row.
+            let single_match = complete
+                && overlay.tab_completion.is_some()
+                && overlay.picker.query.is_empty()
+                && overlay.picker.ranked.len() == 1;
+            (complete, overlay.tab_completion, single_match)
         };
-        if overlay.picker.kind != OverlayKind::Completion
-            || batch.generation != overlay.request_generation
-        {
+        if single_match {
+            let intent = tab_intent.unwrap_or(TabCompletionIntent { descend_depth: 0 });
+            let accepted_directory = self.accept_single_tab_completion(window, cx);
+            if accepted_directory && intent.descend_depth < MAX_TAB_COMPLETION_DESCEND_DEPTH {
+                self.reopen_tab_completion_inside_directory(intent.descend_depth + 1, window, cx);
+            }
             return false;
         }
-        let complete = batch.complete;
-        overlay
-            .picker
-            .append_items(batch.candidates.into_iter().map(completion_item));
-        overlay.picker.loading = !complete;
-        complete && overlay.picker.ranked.is_empty()
+        complete
+            && self
+                .overlay
+                .as_ref()
+                .is_some_and(|overlay| overlay.picker.ranked.is_empty())
+    }
+
+    /// Accept the currently selected completion row. Returns true when an accepted row
+    /// was a directory whose insertion ends in a path separator, i.e. when the Tab flow
+    /// should descend into it.
+    fn accept_single_tab_completion(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let accepted_directory = self.overlay.as_ref().is_some_and(|overlay| {
+            matches!(
+                overlay.picker.selected().map(|item| &item.payload),
+                Some(OverlayPayload::Completion(candidate))
+                    if candidate.kind == CompletionKind::Directory
+            )
+        });
+        self.accept_picker(&PickerAccept, window, cx);
+        if !accepted_directory {
+            return false;
+        }
+        if self.overlay.is_some() {
+            // The accept failed and was rolled back (the overlay was restored). Never
+            // reopen on top of a restored menu.
+            return false;
+        }
+        self.composer
+            .read(cx)
+            .value()
+            .ends_with(std::path::MAIN_SEPARATOR)
+    }
+
+    /// Reopen Tab completion after a directory accept so the menu lists the directory's
+    /// interior — the "Tab on a directory shows its files" half of item 3.
+    fn reopen_tab_completion_inside_directory(
+        &mut self,
+        descend_depth: u8,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_completion_with_trigger(CompletionTrigger::Tab, window, cx);
+        if let Some(overlay) = self.overlay.as_mut() {
+            overlay.tab_completion = Some(TabCompletionIntent { descend_depth });
+        }
     }
 
     fn overlay_query_changed(
@@ -10892,13 +11051,73 @@ impl PaneView {
         cx: &mut Context<Self>,
     ) {
         if self.overlay.is_some() {
-            self.accept_picker(&PickerAccept, window, cx);
+            self.cycle_or_accept_overlay(window, cx);
             return;
         }
-        if self.accept_intent_tip(window, cx) {
+        self.handle_tab_completion(window, cx);
+    }
+
+    /// Shared Tab pipeline for the composer. The capture-key handler, the `IndentInline`
+    /// capture and the `AcceptSuggestion` action all funnel through here so the three
+    /// dispatch paths cannot diverge (iteration 134, item 3).
+    ///
+    /// Ordering: a path/directory token always wins over the Cactus command tip — typing
+    /// `./`, `src/` or a directory name is an explicit request for the file menu, and a
+    /// visible tip must not swallow that keystroke. For ordinary text the tip keeps its
+    /// historical Tab acceptance.
+    fn handle_tab_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Completion/Cactus operates on the currently displayed preview as an editable
+        // draft, so a recalled preview is committed first.
+        self.accept_prompt_history_preview();
+        let path_target = self.tab_token_targets_path_or_directory(cx);
+        if !path_target && self.accept_intent_tip(window, cx) {
             return;
         }
         self.open_completion_with_trigger(CompletionTrigger::Tab, window, cx);
+    }
+
+    /// True when the token under the caret is a path reference (`./`, `../`, `~/`,
+    /// anything containing a separator) or names a directory in the local working
+    /// directory. Mirrors `nexus_ergonomics::token_context().path_context` plus one
+    /// local stat for bare directory names; remote cwds have no local filesystem here.
+    fn tab_token_targets_path_or_directory(&self, cx: &Context<Self>) -> bool {
+        let composer = self.composer.read(cx);
+        let text = composer.value();
+        let cursor = input_cursor_byte(composer).min(text.len());
+        let token = text[..cursor]
+            .rsplit(|character: char| {
+                character.is_whitespace()
+                    || matches!(character, '|' | ';' | '&' | '<' | '>' | '(' | ')')
+            })
+            .next()
+            .unwrap_or_default();
+        if token.is_empty() {
+            return false;
+        }
+        if token.contains('/') || token.starts_with('.') || token.starts_with('~') {
+            return true;
+        }
+        !self.snapshot.cwd_is_remote && self.effective_cwd().join(token).is_dir()
+    }
+
+    /// Tab inside an open overlay: completion and files menus cycle like zsh's
+    /// menuselect (oh-my-zsh menu-select), history/commands/skills keep Tab as accept.
+    fn cycle_or_accept_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cycles = self.overlay.as_ref().is_some_and(|overlay| {
+            matches!(
+                overlay.picker.kind,
+                OverlayKind::Completion | OverlayKind::Files
+            )
+        });
+        if cycles {
+            self.picker_next(&PickerNext, window, cx);
+        } else {
+            self.accept_picker(&PickerAccept, window, cx);
+        }
+    }
+
+    fn cycle_picker(&mut self, _: &PickerCycle, window: &mut Window, cx: &mut Context<Self>) {
+        self.cycle_or_accept_overlay(window, cx);
     }
 
     fn accept_suggestion_word(
@@ -11105,14 +11324,25 @@ impl PaneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Ctrl+C doubles as the conventional prompt-clear shortcut only when there is nothing
-        // explicit to copy. This keeps PC keyboards consistent with Cmd+C semantics while
-        // preserving the existing empty-selection shell UX.
-        if self.copy_preferred_content(window, cx) {
-            return;
-        }
+        self.prompt_copy_or_clear(window, cx);
+    }
+
+    /// Deterministic Cmd/Ctrl+C contract for the native prompt (iteration 134):
+    ///
+    /// 1. an open overlay is dismissed first (the transient surface owns Escape-like
+    ///    dismissal, and Ctrl+C must not silently mutate the draft behind it);
+    /// 2. any visible selection — composer text, timeline text, or mouse-selected blocks —
+    ///    is copied to the clipboard and then dropped, so the next press can reach the
+    ///    draft. The old implementation returned right after copying, which both left the
+    ///    selection on screen and made a leftover block selection (e.g. after a right-click
+    ///    menu) permanently swallow Ctrl+C without clearing the input;
+    /// 3. with nothing selected the draft itself is cleared.
+    fn prompt_copy_or_clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.overlay.is_some() {
             self.close_overlay(true, window, cx);
+            return;
+        }
+        if self.clear_prompt_selection(window, cx) {
             return;
         }
         self.composer
@@ -11123,6 +11353,43 @@ impl PaneView {
         self.controller.hide_suggestion();
         self.status_message = Some("Draft cleared".to_owned());
         cx.notify();
+    }
+
+    /// Returns true when there was a selection to resolve. The clipboard contract of the
+    /// previous Cmd/Ctrl+C behaviour is preserved (whatever was selected is copied first,
+    /// best effort), but every selection surface is then dropped so a second press can
+    /// clear the draft.
+    fn clear_prompt_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let composer_selection = self.composer_selected_text(window, cx).is_some();
+        let timeline_selection = self.timeline_selection.is_some();
+        let block_selection = !self.selected_blocks.is_empty() || self.focused_block.is_some();
+        if !(composer_selection || timeline_selection || block_selection) {
+            return false;
+        }
+        self.copy_preferred_content(window, cx);
+        if composer_selection {
+            self.composer
+                .update(cx, |input, cx| input.unselect(window, cx));
+        }
+        if timeline_selection {
+            self.timeline_selection = None;
+            self.timeline_selection_transcript = None;
+            self.pending_timeline_pointer_origin = None;
+            self.pending_block_click = None;
+            self.timeline_drag_pointer = None;
+            self.timeline_autoscroll_task = None;
+            self.timeline_autoscroll_active = false;
+        }
+        if block_selection {
+            self.selected_blocks.clear();
+            self.block_selection_anchor = None;
+            self.focused_block = None;
+            self.pending_block_click = None;
+            self.pending_timeline_pointer_origin = None;
+        }
+        self.status_message = Some("Selection cleared · press again to clear the draft".to_owned());
+        cx.notify();
+        true
     }
 
     fn previous_command(
@@ -11770,6 +12037,177 @@ impl PaneView {
         true
     }
 
+    /// One mouse-move frame of a potential selection drag: remember the pointer (the
+    /// edge auto-scroll task needs it while the pointer is held still), extend the
+    /// selection, and arm edge auto-scroll. Returns whether the selection changed.
+    fn track_timeline_drag_pointer(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let dragging = event.dragging() && event.pressed_button == Some(MouseButton::Left);
+        if !dragging {
+            // The running task also notices a released button on its next tick; dropping
+            // the pointer here keeps a finished drag from leaving stale coordinates.
+            self.timeline_drag_pointer = None;
+            return false;
+        }
+        self.timeline_drag_pointer = Some(event.position);
+        let extended = self.extend_timeline_selection_from_pointer(event.position);
+        self.arm_timeline_edge_autoscroll(window, cx);
+        extended
+    }
+
+    /// Start the edge auto-scroll loop for the active selection drag. Idempotent: while
+    /// the loop runs (flag set) repeated mouse-motion calls are free; the loop clears the
+    /// flag itself on every stop condition, and a dropped task handle only matters for
+    /// keeping the loop's future owned.
+    fn arm_timeline_edge_autoscroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.timeline_autoscroll_active {
+            return;
+        }
+        if !self
+            .timeline_selection
+            .as_ref()
+            .is_some_and(|selection| selection.dragging)
+        {
+            return;
+        }
+        let in_edge_hot_zone = self.timeline_drag_pointer.is_some_and(|position| {
+            timeline_drag_edge_step(
+                self.timeline_list.viewport_bounds(),
+                position,
+                self.timeline_row_height(),
+            )
+            .is_some()
+        });
+        if !in_edge_hot_zone {
+            return;
+        }
+        self.timeline_autoscroll_active = true;
+        let task = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                Timer::after(Duration::from_millis(TIMELINE_AUTOSCROLL_TICK_MS)).await;
+                let keep_scrolling = this
+                    .update_in(cx, |this, _window, cx| {
+                        this.run_timeline_autoscroll_tick(cx)
+                    })
+                    .unwrap_or(false);
+                if !keep_scrolling {
+                    break;
+                }
+            }
+        });
+        self.timeline_autoscroll_task = Some(task);
+    }
+
+    /// One tick of edge auto-scroll: re-derive everything from live state (the drag may
+    /// have ended, the pointer may have left the hot zone, the content edge may be
+    /// reached) and stop the loop the moment any of those hold.
+    fn run_timeline_autoscroll_tick(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(position) = self.timeline_drag_pointer else {
+            self.timeline_autoscroll_active = false;
+            return false;
+        };
+        if !self
+            .timeline_selection
+            .as_ref()
+            .is_some_and(|selection| selection.dragging)
+        {
+            self.timeline_drag_pointer = None;
+            self.timeline_autoscroll_active = false;
+            return false;
+        }
+        let Some(step) = timeline_drag_edge_step(
+            self.timeline_list.viewport_bounds(),
+            position,
+            self.timeline_row_height(),
+        ) else {
+            // Pointer left the hot zone; the next edge entry re-arms from mouse motion.
+            self.timeline_autoscroll_active = false;
+            return false;
+        };
+        if !self.scroll_timeline_drag(step, position, cx) {
+            // Content edge reached: nothing scrolls, so the selection cannot extend
+            // either. Stop instead of spinning on a no-op every tick.
+            self.timeline_autoscroll_active = false;
+            return false;
+        }
+        true
+    }
+
+    /// The timeline's current visual top as an explicit [`ListOffset`], derived from the
+    /// previous frame's painted geometry.
+    ///
+    /// gpui's `scroll_by` is relative to `logical_scroll_top()`, and in tail-follow mode
+    /// (`logical_scroll_top == None`) that returns the **end sentinel** `{item_count, 0}`
+    /// whose pixel position is the *content bottom*, not the *viewport top*. Relative math
+    /// from there is off by one viewport height, so an upward step lands below the true top
+    /// and the list snaps back to the tail. Converting the sentinel to `{first_visible,
+    /// offset}` first makes `scroll_by` behave exactly as it does for an explicitly scrolled
+    /// list. `None` when no frame has painted a visible range yet.
+    fn timeline_drag_scroll_anchor(&self) -> Option<ListOffset> {
+        let pipeline = self.timeline_viewport_pipeline.borrow();
+        let first_visible = pipeline.last_visible_range()?.start;
+        let bounds = pipeline.painted_bounds_for_item(first_visible)?;
+        let viewport = self.timeline_list.viewport_bounds();
+        Some(ListOffset {
+            item_ix: first_visible,
+            offset_in_item: drag_scroll_offset_in_first_visible_item(
+                viewport.origin.y,
+                bounds.origin.y,
+            ),
+        })
+    }
+
+    /// Scroll the virtual timeline by `step` and re-resolve the selection focus at the
+    /// stored pointer position. Returns false when the list did not actually move (the
+    /// pointer-side content edge). The hit-test geometry refreshes on the next prepaint,
+    /// so the selection may trail the scroll by one frame — bounded and self-correcting.
+    fn scroll_timeline_drag(
+        &mut self,
+        step: Pixels,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let item_count = self.timeline_list.item_count();
+        if self.timeline_list.logical_scroll_top().item_ix >= item_count {
+            // Tail sentinel: the list is bottom-pinned. There is nothing below the tail, and
+            // `scroll_by` would measure from the content bottom instead of the viewport top,
+            // so an upward step was applied to the wrong origin — the list either did not
+            // move or jumped (the "up does not scroll / jerks" report). Unpin first.
+            if step >= px(0.0) {
+                return false;
+            }
+            let Some(anchor) = self.timeline_drag_scroll_anchor() else {
+                return false;
+            };
+            // Visually a no-op: this writes the offset the list already renders.
+            self.timeline_list.scroll_to(anchor);
+        }
+
+        let before = self.timeline_list.logical_scroll_top();
+        self.timeline_list.scroll_by(step);
+        let after = self.timeline_list.logical_scroll_top();
+        if after.item_ix == before.item_ix && after.offset_in_item == before.offset_in_item {
+            // Nothing moved: the drag has reached the content edge in this direction.
+            return false;
+        }
+        self.extend_timeline_selection_from_pointer(position);
+        cx.notify();
+        // The first line is the only content edge for an upward drag; stop the loop instead of
+        // ticking a no-op every frame (the tail edge is handled above).
+        !(step < px(0.0) && drag_scroll_reached_top(after.item_ix, after.offset_in_item))
+    }
+
+    fn timeline_row_height(&self) -> Pixels {
+        px(
+            (self.config.effective_terminal_font_size() * self.config.terminal.line_height)
+                .max(8.0),
+        )
+    }
+
     fn finish_timeline_selection(&mut self) -> bool {
         self.pending_timeline_pointer_origin = None;
         if let Some(selection) = self.timeline_selection.as_mut() {
@@ -11893,14 +12331,6 @@ impl PaneView {
         } else {
             self.select_single_block(block_id);
         }
-    }
-
-    fn timeline_selection_range(&self) -> Option<std::ops::Range<usize>> {
-        if let Some(transcript) = self.timeline_selection_transcript.as_ref() {
-            return timeline_selection_range_for(&transcript.text, self.timeline_selection);
-        }
-        let transcript = self.timeline_transcript();
-        timeline_selection_range_for(&transcript.text, self.timeline_selection)
     }
 
     fn select_all_timeline_text(&mut self, cx: &mut Context<Self>) -> bool {
@@ -12388,14 +12818,49 @@ impl PaneView {
             .collect()
     }
 
+    /// Plain text of a block's output exactly as the timeline currently shows it.
+    ///
+    /// A running block's output lives in the live terminal surface
+    /// (`terminal_surface_frame`), not in `BlockRecord::output`: that field only carries
+    /// committed output and stays empty until the shell reports the block finished. The
+    /// renderer reads the live surface for running blocks (`refresh_virtual_block_output`),
+    /// so Copy must read the same source — otherwise "Copy" on the active block yields the
+    /// command with no output at all (iteration 134 follow-up: the block was rendered with
+    /// output, but copied without it).
+    fn effective_block_output(&self, block: &BlockRecord) -> String {
+        if let Some(live) = self.live_surface_output(block) {
+            return live
+                .lines
+                .iter()
+                .map(StyledLine::plain_text)
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+        block.plain_output()
+    }
+
     fn copy_block_actions(
         &mut self,
         context_block_id: BlockId,
         commands_only: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !commands_only && self.timeline_selection_range().is_some() {
-            return self.copy_timeline_selection(cx);
+        // The menu belongs to the block under the pointer, so Copy reads the highlighted
+        // transcript selection only when that selection actually covers this block. A
+        // selection left over from an earlier drag must not hijack the copy (right-click
+        // deliberately keeps `timeline_selection`), and a failed selection copy must fall
+        // through to the block instead of turning the menu item into a silent no-op.
+        if !commands_only && self.timeline_selection.is_some() {
+            let transcript = self
+                .timeline_selection_transcript
+                .clone()
+                .unwrap_or_else(|| Arc::new(self.timeline_transcript()));
+            let range = timeline_selection_range_for(&transcript.text, self.timeline_selection);
+            if block_menu_copy_prefers_selection(range.as_ref(), &transcript, context_block_id)
+                && self.copy_timeline_selection(cx)
+            {
+                return true;
+            }
         }
 
         let ids = self.block_action_ids(context_block_id);
@@ -12419,7 +12884,7 @@ impl PaneView {
             blocks
                 .iter()
                 .map(|block| {
-                    let output = block.plain_output();
+                    let output = self.effective_block_output(block);
                     if output.is_empty() {
                         format!("$ {}", block.command)
                     } else {
@@ -14367,7 +14832,7 @@ impl PaneView {
                     .w_full()
                     .min_h_0()
                     .overflow_hidden()
-                    .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                    .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                         let hovered = this.timeline_block_at_virtual_position(event.position);
                         let hover_changed = this.hovered_timeline_block != hovered;
                         this.hovered_timeline_block = hovered;
@@ -14404,9 +14869,7 @@ impl PaneView {
                                 );
                             }
                         }
-                        let selection_changed = event.dragging()
-                            && event.pressed_button == Some(MouseButton::Left)
-                            && this.extend_timeline_selection_from_pointer(event.position);
+                        let selection_changed = this.track_timeline_drag_pointer(event, window, cx);
                         if hover_changed || target_changed || selection_changed {
                             cx.notify();
                         }
@@ -15917,9 +16380,7 @@ impl PaneView {
             return;
         }
         cx.stop_propagation();
-        if !self.accept_intent_tip(window, cx) {
-            self.open_completion_with_trigger(CompletionTrigger::Tab, window, cx);
-        }
+        self.handle_tab_completion(window, cx);
     }
 
     fn capture_input_move_up(&mut self, _: &MoveUp, window: &mut Window, cx: &mut Context<Self>) {
@@ -16117,6 +16578,20 @@ impl PaneView {
         {
             cx.stop_propagation();
             self.copy_preferred_content(window, cx);
+            // Same two-step contract as the prompt path (iteration 134): copy first, then
+            // drop the selection so a repeat press is not stuck re-copying the same
+            // highlight and the selection can never outlive the keystroke that resolved it.
+            self.timeline_selection = None;
+            self.timeline_selection_transcript = None;
+            self.pending_timeline_pointer_origin = None;
+            self.pending_block_click = None;
+            self.timeline_drag_pointer = None;
+            self.timeline_autoscroll_task = None;
+            self.timeline_autoscroll_active = false;
+            self.selected_blocks.clear();
+            self.block_selection_anchor = None;
+            self.focused_block = None;
+            cx.notify();
         }
     }
 
@@ -16330,9 +16805,14 @@ impl PaneView {
                 self.cycle_workspace_search_selected_variant(cx);
                 return;
             }
-            if is_enter_key(key) || is_tab_key(key) {
+            if is_enter_key(key) {
                 cx.stop_propagation();
                 self.accept_picker(&PickerAccept, window, cx);
+                return;
+            }
+            if is_tab_key(key) {
+                cx.stop_propagation();
+                self.cycle_or_accept_overlay(window, cx);
                 return;
             }
             if is_escape_key(key) {
@@ -16364,12 +16844,8 @@ impl PaneView {
             return;
         }
         if is_tab_key(key) && plain {
-            // Completion/Cactus operates on the currently displayed preview as an editable draft.
-            self.accept_prompt_history_preview();
             cx.stop_propagation();
-            if !self.accept_intent_tip(window, cx) {
-                self.open_completion_with_trigger(CompletionTrigger::Tab, window, cx);
-            }
+            self.handle_tab_completion(window, cx);
             return;
         }
         if is_left_key(key) && plain {
@@ -16673,6 +17149,7 @@ impl PaneView {
                 .on_action(cx.listener(Self::picker_previous))
                 .on_action(cx.listener(Self::picker_previous_page))
                 .on_action(cx.listener(Self::accept_picker))
+                .on_action(cx.listener(Self::cycle_picker))
                 .on_action(cx.listener(Self::cycle_workspace_search_match))
                 .on_action(cx.listener(Self::delete_history_entry))
                 .on_action(cx.listener(Self::toggle_cwd_filter))
@@ -18023,6 +18500,7 @@ impl PaneView {
             .on_action(cx.listener(Self::picker_previous))
             .on_action(cx.listener(Self::picker_previous_page))
             .on_action(cx.listener(Self::accept_picker))
+            .on_action(cx.listener(Self::cycle_picker))
             .on_action(cx.listener(Self::cycle_workspace_search_match))
             .on_action(cx.listener(Self::cancel_overlay))
             .on_action(cx.listener(Self::clear_prompt_input))
@@ -18082,7 +18560,7 @@ impl PaneView {
                                     "Folders only · .. moves up · selection submits a visible cd command".to_owned()
                                 }
                                 OverlayKind::Completion | OverlayKind::Files => {
-                                    "↑↓ navigate · Esc restore draft".to_owned()
+                                    "Tab/↑↓ cycle · Enter inserts · Esc restores draft".to_owned()
                                 }
                             }),
                     ),
@@ -25837,6 +26315,10 @@ const TIMELINE_BLOCK_HEADER_COMMAND_TOP: f32 = 40.0;
 const TIMELINE_BLOCK_TEXT_INSET: f32 = 16.0;
 const TIMELINE_TRANSCRIPT_LINE_HEIGHT: f32 = 19.0;
 const TIMELINE_TRANSCRIPT_CELL_WIDTH: f32 = 7.25;
+/// Cadence of the edge auto-scroll loop while a selection drag is held at a viewport
+/// edge: one tick per frame budget, so the scroll stays smooth without starving the UI
+/// thread.
+const TIMELINE_AUTOSCROLL_TICK_MS: u64 = 16;
 const TIMELINE_HIT_TEST_LOOKBEHIND_ITEMS: usize = 16;
 const TIMELINE_HIT_TEST_LOOKAHEAD_ITEMS: usize = 128;
 const TIMELINE_TEXT_DRAG_THRESHOLD_PX: f32 = 3.0;
@@ -26013,6 +26495,20 @@ fn timeline_selection_range_for(
     let start = floor_char_boundary(transcript, selection.anchor.min(selection.focus));
     let end = floor_char_boundary(transcript, selection.anchor.max(selection.focus));
     (start < end || selection.select_all).then_some(start..end)
+}
+
+/// Whether the block context-menu Copy action should read the transcript selection
+/// instead of the block content: only when the highlighted selection covers the very
+/// block the menu was opened on. Selections that live in other blocks (stale drags)
+/// must not change what "Copy" copies for the context block.
+fn block_menu_copy_prefers_selection(
+    selection: Option<&std::ops::Range<usize>>,
+    transcript: &TimelineTranscript,
+    context_block_id: BlockId,
+) -> bool {
+    selection.is_some_and(|range| {
+        selected_timeline_block_ids_for(transcript, range).contains(&context_block_id)
+    })
 }
 
 fn selected_timeline_block_ids_for(
@@ -26765,22 +27261,24 @@ mod tests {
         TimelineVirtualItem, TimelineVirtualModel, TranscriptBlock, TranscriptLine,
         TranscriptLineKind, WARP_RUNNING_BLOCK_MIN_HEIGHT, WARP_RUNNING_FOOTER_RESERVE,
         apply_pane_owned_reflow, apply_timeline_item_count_delta,
-        authoritative_terminal_wrap_columns, bootstrap_phase_for_snapshot, bootstrap_slow_deadline,
-        brief_status, build_workspace_search_preview, byte_offset_for_styled_line_column,
+        authoritative_terminal_wrap_columns, block_menu_copy_prefers_selection,
+        bootstrap_phase_for_snapshot, bootstrap_slow_deadline, brief_status,
+        build_workspace_search_preview, byte_offset_for_styled_line_column,
         byte_offset_for_terminal_column, byte_range_to_input_positions, capture_surface_insets,
         capture_timeline_scroll_anchor, command_display_name, compact_notification_preview,
         composer_auto_grow_max_rows, composer_height_limit, composer_input_content_height,
         composer_metrics, composer_validation_color, composer_vertical_route,
         composer_visible_metrics, desktop_completion_notification,
         direct_output_uses_physical_rows, direct_output_wrap_columns, directory_change_command,
-        ellipsize_middle_text, exact_timeline_tail_offset, floor_char_boundary,
-        foreground_input_active_for, foreground_keystroke_bytes, foreground_paste_bytes,
-        git_context_summary, git_review_render_rows, header_command_visual_row_at,
-        history_display_command, history_draft_command, incremental_merge_range,
-        inline_capture_visible_for, inline_suggestion_is_safe, internal_command_query,
-        is_backspace_key, is_down_key, is_enter_key, is_escape_key, is_internal_command_draft,
-        is_left_key, is_overlay_enter_artifact, is_right_key, is_tab_key, is_up_key,
-        known_internal_command, move_picker_selection_by_wheel, normalize_foreground_paste,
+        drag_scroll_offset_in_first_visible_item, drag_scroll_reached_top, ellipsize_middle_text,
+        exact_timeline_tail_offset, floor_char_boundary, foreground_input_active_for,
+        foreground_keystroke_bytes, foreground_paste_bytes, git_context_summary,
+        git_review_render_rows, header_command_visual_row_at, history_display_command,
+        history_draft_command, incremental_merge_range, inline_capture_visible_for,
+        inline_suggestion_is_safe, internal_command_query, is_backspace_key, is_down_key,
+        is_enter_key, is_escape_key, is_internal_command_draft, is_left_key,
+        is_overlay_enter_artifact, is_right_key, is_tab_key, is_up_key, known_internal_command,
+        move_picker_selection_by_wheel, normalize_foreground_paste,
         output_line_offset_to_item_index, output_replacement_damage, pane_owned_reflow_candidates,
         pane_owned_reflow_geometry_settled, picker_is_composer_inverted, prompt_history_matches,
         pty_resize_is_material, reflow_visible_pane_owned_records, remap_timeline_chunk_index,
@@ -26792,15 +27290,15 @@ mod tests {
         styled_line_hard_wrap_ranges, styled_line_slice, styled_line_visual_ranges,
         styled_run_grapheme_spans, syntax_highlight_ranges, terminal_ascii_repertoire,
         terminal_ascii_row_source, terminal_grid_fragments, terminal_hard_wrap_ranges,
-        terminal_row_geometry, terminal_scene_source, timeline_fallback_item_range,
-        timeline_output_horizontal_padding_px, timeline_overdraw_pixels,
-        timeline_selection_range_for, timeline_text_drag_exceeded, transcript_line_selection_range,
-        trim_persisted_output_tails, virtual_output_total_lines, workspace_search_overlay_items,
-        workspace_search_path_key, workspace_search_preview_status,
+        terminal_row_geometry, terminal_scene_source, timeline_drag_edge_step,
+        timeline_fallback_item_range, timeline_output_horizontal_padding_px,
+        timeline_overdraw_pixels, timeline_selection_range_for, timeline_text_drag_exceeded,
+        transcript_line_selection_range, trim_persisted_output_tails, virtual_output_total_lines,
+        workspace_search_overlay_items, workspace_search_path_key, workspace_search_preview_status,
         workspace_search_row_presentation,
     };
     use crate::semantic_output::ipv4_segments;
-    use gpui::{Keystroke, ListAlignment, ListOffset, ListState, bounds, point, px, size};
+    use gpui::{Bounds, Keystroke, ListAlignment, ListOffset, ListState, bounds, point, px, size};
     use gpui_component::input::Position;
     use nexus_domain::{
         BlockId, BlockRecord, BlockStatus, ByteRange, CommandSource, InteractionMode, PaneId,
@@ -28976,6 +29474,122 @@ mod tests {
         assert_eq!(selected.len(), 2);
         assert!(selected.contains(&first));
         assert!(selected.contains(&second));
+    }
+
+    #[test]
+    fn block_menu_copy_reads_the_selection_only_when_it_covers_the_context_block() {
+        let first = BlockId::new();
+        let second = BlockId::new();
+        let transcript = TimelineTranscript {
+            text: "$ one\nout\n\n$ two\nerr".to_owned(),
+            blocks: vec![
+                TranscriptBlock {
+                    block_id: first,
+                    start: 0,
+                    end: 9,
+                    command_line_count: 1,
+                    lines: Vec::new(),
+                },
+                TranscriptBlock {
+                    block_id: second,
+                    start: 11,
+                    end: 20,
+                    command_line_count: 1,
+                    lines: Vec::new(),
+                },
+            ],
+        };
+        // A drag selection inside the first block: the menu on that block copies the
+        // selection, the menu on any other block copies that other block's content.
+        let selection = timeline_selection_range_for(
+            &transcript.text,
+            Some(TimelineSelection {
+                anchor: 3,
+                focus: 7,
+                dragging: false,
+                select_all: false,
+            }),
+        );
+        assert!(block_menu_copy_prefers_selection(
+            selection.as_ref(),
+            &transcript,
+            first
+        ));
+        assert!(!block_menu_copy_prefers_selection(
+            selection.as_ref(),
+            &transcript,
+            second
+        ));
+        // No selection at all: the block content is the only sensible source.
+        assert!(!block_menu_copy_prefers_selection(None, &transcript, first));
+        // A collapsed (zero-width) selection is not a selection for copy purposes.
+        let collapsed = timeline_selection_range_for(
+            &transcript.text,
+            Some(TimelineSelection {
+                anchor: 4,
+                focus: 4,
+                dragging: false,
+                select_all: false,
+            }),
+        );
+        assert!(!block_menu_copy_prefers_selection(
+            collapsed.as_ref(),
+            &transcript,
+            first
+        ));
+    }
+
+    #[test]
+    fn timeline_drag_edge_step_tracks_viewport_edges_and_ramps_with_penetration() {
+        let viewport = Bounds::new(point(px(0.0), px(100.0)), size(px(400.0), px(300.0)));
+        // Middle of the viewport: no auto-scroll, the drag is ordinary mouse motion.
+        assert_eq!(
+            timeline_drag_edge_step(viewport, point(px(50.0), px(250.0)), px(18.0)),
+            None
+        );
+        // Inside the top hot zone: negative step (scroll up), at least one row per tick.
+        let up = timeline_drag_edge_step(viewport, point(px(50.0), px(110.0)), px(18.0))
+            .expect("top hot zone");
+        assert!(up <= px(0.0) - px(18.0));
+        // Pushed far past the top edge: the ramp saturates at MAX_ROWS (12) rows per tick.
+        let up_fast = timeline_drag_edge_step(viewport, point(px(50.0), px(0.0)), px(18.0))
+            .expect("above the top edge");
+        assert!(up_fast <= px(0.0) - px(18.0) * 12.0);
+        // Inside the bottom hot zone: positive step (scroll down).
+        let down = timeline_drag_edge_step(viewport, point(px(50.0), px(395.0)), px(18.0))
+            .expect("bottom hot zone");
+        assert!(down >= px(18.0));
+        // A surface without list geometry (legacy timeline track) never auto-scrolls.
+        assert_eq!(
+            timeline_drag_edge_step(Bounds::default(), point(px(0.0), px(0.0)), px(18.0)),
+            None
+        );
+    }
+
+    #[test]
+    fn drag_scroll_anchor_and_top_edge_match_the_painted_geometry() {
+        // The first visible item's top is 7 px above the viewport top: the viewport is
+        // scrolled 7 px into it. This is the offset that turns gpui's tail sentinel into an
+        // explicit top before `scroll_by`, so an upward drag measures from the real origin
+        // instead of the content bottom.
+        assert_eq!(
+            drag_scroll_offset_in_first_visible_item(px(100.0), px(93.0)),
+            px(7.0)
+        );
+        // Top-aligned: the item starts exactly at (or below) the viewport top.
+        assert_eq!(
+            drag_scroll_offset_in_first_visible_item(px(100.0), px(100.0)),
+            px(0.0)
+        );
+        assert_eq!(
+            drag_scroll_offset_in_first_visible_item(px(100.0), px(140.0)),
+            px(0.0)
+        );
+        // The first line is the upward content edge; anything below it is not.
+        assert!(drag_scroll_reached_top(0, px(0.0)));
+        assert!(drag_scroll_reached_top(0, px(0.0) - px(1.0)));
+        assert!(!drag_scroll_reached_top(0, px(4.0)));
+        assert!(!drag_scroll_reached_top(1, px(0.0)));
     }
 
     #[test]

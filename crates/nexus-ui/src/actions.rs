@@ -28,6 +28,9 @@ actions!(
         PickerNext,
         PickerPrevious,
         PickerAccept,
+        /// Tab inside an open overlay: completion/files menus cycle like zsh's
+        /// menuselect (oh-my-zsh), history/commands/skills keep their accept-on-Tab.
+        PickerCycle,
         CycleWorkspaceSearchMatch,
         PickerPreviousPage,
         DeleteHistoryEntry,
@@ -91,8 +94,13 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("escape", CancelOverlay, Some("NexusOverlay && Input")),
         KeyBinding::new("ctrl-c", ClearPromptInput, Some("NexusPrompt")),
         KeyBinding::new("ctrl-z", ClearPromptInput, Some("NexusPrompt")),
+        // Cmd+C is the macOS primary chord: in the native prompt it must reach the same
+        // deselect-then-clear contract as Ctrl+C instead of falling through to
+        // InputState's copy, which never cleared the draft (iteration 134, item 4).
+        KeyBinding::new("cmd-c", ClearPromptInput, Some("NexusPrompt")),
         KeyBinding::new("ctrl-c", ClearPromptInput, Some("NexusOverlay")),
         KeyBinding::new("ctrl-z", ClearPromptInput, Some("NexusOverlay")),
+        KeyBinding::new("cmd-c", ClearPromptInput, Some("NexusOverlay")),
         KeyBinding::new("ctrl-c", InterruptRunningCommand, Some("NexusBusyPrompt")),
         KeyBinding::new(
             "cmd-v",
@@ -134,21 +142,13 @@ pub fn init(cx: &mut App) {
             CopyTerminalSelection,
             Some("NexusTimelineSelection"),
         ),
-        KeyBinding::new(
-            "cmd-c",
-            CopyTerminalSelection,
-            Some("NexusTimelineSelection && Input"),
-        ),
-        KeyBinding::new(
-            "ctrl-shift-c",
-            CopyTerminalSelection,
-            Some("NexusTimelineSelection && Input"),
-        ),
-        KeyBinding::new(
-            "ctrl-c",
-            CopyTerminalSelection,
-            Some("NexusTimelineSelection && Input"),
-        ),
+        // Iteration 134 (item 4): the old `cmd-c`/`ctrl-c` copies bound at
+        // "NexusTimelineSelection && Input" were the same depth as the prompt's
+        // "NexusPrompt && Input" clear bindings, so with a mouse selection the keystroke
+        // resolved non-deterministically — sometimes copying, sometimes clearing, sometimes
+        // neither. Focus in the composer now always wins with the prompt contract; the
+        // explicit Shift chord below remains the "copy but keep the selection" escape hatch,
+        // and `handle_timeline_key_down` covers focus outside the composer.
         KeyBinding::new(
             "cmd-c",
             CopyTerminalSelection,
@@ -167,7 +167,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("up", PickerPrevious, Some("NexusOverlay")),
         KeyBinding::new("down", PickerNext, Some("NexusOverlay")),
         KeyBinding::new("enter", PickerAccept, Some("NexusOverlay")),
-        KeyBinding::new("tab", PickerAccept, Some("NexusOverlay")),
+        KeyBinding::new("tab", PickerCycle, Some("NexusOverlay")),
         KeyBinding::new(
             "tab",
             CycleWorkspaceSearchMatch,
@@ -231,6 +231,9 @@ pub fn init(cx: &mut App) {
         ),
         KeyBinding::new("ctrl-c", ClearPromptInput, Some("NexusPrompt && Input")),
         KeyBinding::new("ctrl-z", ClearPromptInput, Some("NexusPrompt && Input")),
+        // Depth-2 Cmd+C must beat both gpui-component's depth-1 InputState copy binding
+        // and the timeline-selection copies, otherwise the macOS chord never clears.
+        KeyBinding::new("cmd-c", ClearPromptInput, Some("NexusPrompt && Input")),
         KeyBinding::new("ctrl-a", InputSelectAll, Some("NexusPrompt && Input")),
         KeyBinding::new("cmd-a", InputSelectAll, Some("NexusPrompt && Input")),
         KeyBinding::new("ctrl-a", InputSelectAll, Some("NexusOverlay && Input")),
@@ -248,7 +251,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("up", PickerPrevious, Some("NexusOverlay && Input")),
         KeyBinding::new("down", PickerNext, Some("NexusOverlay && Input")),
         KeyBinding::new("enter", PickerAccept, Some("NexusOverlay && Input")),
-        KeyBinding::new("tab", PickerAccept, Some("NexusOverlay && Input")),
+        KeyBinding::new("tab", PickerCycle, Some("NexusOverlay && Input")),
         KeyBinding::new(
             "tab",
             CycleWorkspaceSearchMatch,
@@ -282,5 +285,6 @@ pub fn init(cx: &mut App) {
         ),
         KeyBinding::new("ctrl-c", ClearPromptInput, Some("NexusOverlay && Input")),
         KeyBinding::new("ctrl-z", ClearPromptInput, Some("NexusOverlay && Input")),
+        KeyBinding::new("cmd-c", ClearPromptInput, Some("NexusOverlay && Input")),
     ]);
 }
