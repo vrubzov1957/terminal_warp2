@@ -3,6 +3,9 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/toolchain.sh"
+# Release builds of GPUI compile HLSL shaders with the Windows SDK's fxc.exe. GPUI only probes
+# one hardcoded SDK version, so locate it ourselves (no-op off Windows / when already set).
+nexus_export_shader_compiler
 REAL_CARGO="${NEXUS_REAL_CARGO:-$(command -v cargo || true)}"
 if [[ -z "$REAL_CARGO" ]]; then
   echo "[nexus-semantic-input] cargo: command not found" >&2

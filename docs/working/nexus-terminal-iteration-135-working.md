@@ -331,6 +331,31 @@ So the fix is housekeeping (`#[cfg(unix)]` on the helpers / `allow(dead_code)`),
 | `just native-rust` (verify patch + fmt + check + clippy + test) | ✅ exit 0 |
 | `bash -n` on the 7 touched/new scripts | ✅ clean |
 
+### 8.1 Packaging round (add-on to this iteration)
+
+| Command | Result |
+|---------|--------|
+| `just package-windows` | ✅ exit 0 — `dist/Nexus Terminal/` + `dist/Nexus-Terminal-windows-portable.zip` (32 MB, 17 entries) |
+| `cargo build -p nexus-app --release` | ✅ `Finished release profile in 5m02s` |
+
+Two release-only blockers had to be cleared first (both are Windows-environment, not Rust):
+
+1. **`Failed to find fxc.exe`** — GPUI's build script compiles HLSL shaders only under
+   `#[cfg(not(debug_assertions))]`, i.e. **release only**, which is why `check`/`clippy`/`test`
+   never saw it. GPUI probes `GPUI_FXC_PATH`, `where.exe fxc.exe` and exactly one hardcoded SDK
+   (`10.0.26100.0`); this machine has `10.0.22621.0`. `nexus_export_shader_compiler()` in
+   `scripts/lib/toolchain.sh` now discovers it and is called from `scripts/cargo-nexus.sh`, so
+   `just release` works too.
+2. **ENOSPC** — `D:` was at 100% (1.2 MB free) and the release build died with a misleading
+   `lib.exe` exit 1108 plus `failed to write bytecode … os error 112`. `cargo clean --profile dev`
+   (15.2 GiB) freed enough; the dev gates were already green and are regenerable.
+
+Packaging result: `dist/Nexus Terminal/nexus-terminal.exe` (PE32+ x86-64) with `Resources/`
+payloads matching the `../Resources/...` roots that `nexus-skills` and `nexus-cactus-runtime`
+probe from `current_exe()`, a stdlib-built multi-size `nexus-terminal.ico`, `licenses/`, a
+`README.txt`, and a deterministic zip (python `zipfile` — no `zip` binary is guaranteed on
+Windows and `Compress-Archive` is not deterministic).
+
 ## 9. Remaining item (client decision)
 
 `just qa` / `just static` still stop in `scripts/static-validate.py` on **one pre-existing,
@@ -346,3 +371,26 @@ repaint when a breathing tick did not change the face). The validator still expe
 changed. All Windows-specific false positives in the validator (cp1252 decoding, WSL `bash`
 resolution, backslash paths) were fixed in §3.7. Decide separately whether to update that
 marker to match the current mascot-clock implementation.
+
+## 10. Windows build is still a work in progress
+
+The crate now **builds, passes every gate and packages**, and the packaged folder is
+self-contained and launchable. It is not yet a finished Windows product. Known follow-ups:
+
+- **PTY integration.** `SessionControl`/`portable-pty` on Windows goes through ConPTY; the
+  process-group semantics were reconstructed from a Toolhelp32 snapshot, which cannot see
+  processes spawned after the snapshot and has no notion of a controlling terminal. Job Objects
+  are the proper Windows primitive for "kill the whole tree when the pane dies".
+- **Window controls (traffic lights).** `native_window.rs`/`actions.rs` only stub out the macOS
+  titlebar behaviour; there is no Windows equivalent yet — no native minimise/maximise/close
+  caption buttons, no snap-layout-aware custom frame, and F11 fullscreen is a no-op.
+- **Console subsystem.** The binary is a console-subsystem PE, so double-clicking flashes a
+  console window and Ctrl+C from the launching terminal is what terminates it. Switching to
+  `windows_subsystem = "windows"` would remove the flash but also remove the console ctrl handler
+  and the stderr tracing that `scripts/run-dev.sh` relies on. Left as-is deliberately.
+- **Icon not embedded.** `nexus-terminal.ico` is staged next to the exe for shortcuts/taskbar;
+  the PE image itself carries the default icon because embedding needs `rc.exe` via a build
+  dependency.
+- **Untouched subsystems.** Local MCP transport and the askpass broker still return
+  `UnsupportedPlatform` on Windows (both are Unix-domain socket based), and the Cactus native
+  backend falls back to Python there.

@@ -147,6 +147,46 @@ escape-символом.
   `System32\bash.exe` (WSL-лаунчер, не видящий `D:/…`) — теперь `shutil.which("bash")` (Git Bash) и
   `path.as_posix()`.
 
+### 2.7 Сборка и упаковка для Windows (дополнение итерации)
+
+macOS имел `just package-macos` → `scripts/package-macos.sh`, у Windows ничего не было: релизная
+сборка вообще не запускалась. Сделано по аналогии с macOS-рецептом.
+
+**Два блокера релизной сборки (окружение Windows, не Rust-код):**
+
+1. **`Failed to find fxc.exe`.** GPUI компилирует HLSL-шейдеры только под
+   `#[cfg(not(debug_assertions))]` — то есть **только в release**, поэтому `check`/`clippy`/`test`
+   его никогда не видели. GPUI ищет `fxc.exe` только через `GPUI_FXC_PATH`, `where.exe` и ровно
+   один захардкоженный SDK (`10.0.26100.0`); на машине стоит `10.0.22621.0`, и сборка падала с
+   паникой, хотя компилятор установлен. Добавлена `nexus_export_shader_compiler()` в
+   `scripts/lib/toolchain.sh` (поиск через `GPUI_FXC_PATH` → `where.exe` → новейший установленный
+   Windows SDK, с приведением пути через `cygpath`) и вызов из `scripts/cargo-nexus.sh`, так что
+   теперь работает и `just release`.
+2. **Закончилось место на диске.** `D:` был заполнен на 100% (свободно 1.2 МБ), и релизная сборка
+   умирала с вводящим в заблуждение `lib.exe` exit 1108 и `failed to write bytecode … os error 112`
+   (ENOSPC). `cargo clean --profile dev` освободил 15.2 ГиБ; dev-гейты к тому моменту уже были
+   зелёными и восстанавливаются.
+
+**Упаковка.** `scripts/package-windows.sh` повторяет структуру `package-macos.sh`: тот же
+fail-fast preflight с указанием рецепта для каждого недостающего входа, тот же отказ при
+перенаправленном `CARGO_TARGET_DIR`, та же подсказка про опциональные Cactus/Needle-артефакты.
+
+- Сборка `cargo build -p nexus-app --release` → `dist/Nexus Terminal/nexus-terminal.exe`.
+- Раскладка повторяет то, что приложение ищет в рантайме от `env::current_exe()`: полезная нагрузка
+  в `Resources/` (это корень `../Resources/…`, который проверяют `nexus-skills` и
+  `nexus-cactus-runtime`), `licenses/`, `README.txt`.
+- Windows нужен `.ico`, а репозиторий хранит только PNG/ICNS → иконка собирается из тех же
+  детерминированных исходников средствами стандартной библиотеки Python (ICO с PNG-полезными
+  нагрузками, 16/32/64/128/256). Кладётся рядом с exe для ярлыков и панели задач; в сам PE-образ
+  иконка не вшита (это требует `rc.exe` и build-зависимости).
+- Архив собирается `python3` `zipfile`: бинарь `zip` на Windows не гарантирован, а
+  `Compress-Archive` недетерминирован. Выход: `dist/Nexus-Terminal-windows-portable.zip` (32 МБ,
+  17 записей) с сохранённой корневой папкой.
+
+**Что сознательно не менялось.** Темы, shell-интеграция и кадры маскота уже вшиты в исполняемый
+файл через `include_str!`/`include_bytes!`, но они всё равно раскладываются в `Resources/` — ради
+паритета с macOS-бандлом и возможности их инспекции/переопределения.
+
 ---
 
 ## 3. Нативные проверки
@@ -162,7 +202,9 @@ Toolchain: rustup **1.97.1** (пин в `rust-toolchain.toml`), target `x86_64-p
 | `just clippy` (`… -- -D warnings`) | **PASS** |
 | `just test --workspace --all-features` | **PASS** — 662 passed, 0 failed; doc-tests ok |
 | `just native-rust` (verify patch + fmt + check + clippy + test) | **PASS** |
-| `bash -n` на 7 затронутых/новых скриптах | **PASS** |
+| `bash -n` на затронутых/новых скриптах | **PASS** |
+| `cargo build -p nexus-app --release` | **PASS** — `Finished release profile in 5m02s` |
+| `just package-windows` | **PASS** — `dist/Nexus Terminal/` + portable zip (32 МБ, 17 записей) |
 
 ---
 
@@ -187,6 +229,33 @@ Toolchain: rustup **1.97.1** (пин в `rust-toolchain.toml`), target `x86_64-p
    любые новые записи путей в cargo-конфиги надо пропускать через `nexus_native_path` (§2.1).
 7. **Не запускать два `rustup`/`cargo install` параллельно** на этой машине: они конфликтуют за
    `bin\cargo-clippy.exe` и откатывают установку.
+
+### 4.1 Windows-сборка требует доработки
+
+Крейт теперь **собирается, проходит все гейты и упаковывается**, и распакованная папка
+самодостаточна и запускается. Это не законченный Windows-продукт. Что нужно доделать:
+
+- **Интеграция с PTY.** На Windows `portable-pty` идёт через ConPTY. Семантика «убить всю группу
+  процессов» восстановлена из снапшота Toolhelp32, но она не видит процессы, запущенные после
+  снапшота, и не имеет понятия управляющего терминала. Правильный примитив Windows для «убить всё
+  дерево при закрытии панели» — **Job Objects**.
+- **Светофор управления окном.** Для macOS есть нативный titlebar-трафик, для Windows аналога нет:
+  нет нативных кнопок minimize/maximize/close в кастомном фрейме, нет учёта snap-layouts, а F11
+  (полный экран) — no-op (`actions.rs` только заглушил macOS-ветку). Сейчас используется
+  стандартный системный заголовок окна.
+- **Подсистема консоли.** Собран PE консольной подсистемы: при двойном клике мигает окно консоли,
+  а Ctrl+C из запускающего терминала — это то, что завершает приложение. Переход на
+  `windows_subsystem = "windows"` убрал бы окно консоли, но заодно убил бы и консольный
+  ctrl-handler из §2.3, и stderr-трассировку, на которой держится `scripts/run-dev.sh`. Оставлено
+  намеренно — это продуктовое решение, а не техническая недоделка.
+- **Иконка не вшита в PE.** `.ico` лежит рядом с exe для ярлыков и панели задач; в сам образ
+  иконка по умолчанию. Вшивка требует `rc.exe` и отдельной build-зависимости.
+- **Подпись.** Сборка неподписанная, поэтому SmartScreen предупредит при первом запуске.
+- **Не тронутые подсистемы.** Локальный транспорт MCP и askpass-брокер на Windows по-прежнему
+  возвращают `UnsupportedPlatform` (оба построены на Unix-domain socket), нативный бэкенд Cactus
+  откатывается на Python.
+- **Диск.** `D:` был заполнен на 100%; под release-сборку пришлось снести dev-кэш. Перед
+  повторным прогоном гейтов нужен свободный объём (~15 ГиБ на dev-профиль).
 
 ---
 
@@ -224,8 +293,11 @@ Toolchain: rustup **1.97.1** (пин в `rust-toolchain.toml`), target `x86_64-p
 
 **Инструменты и скрипты:**
 
-- `Justfile`, `scripts/lib/{toolchain,just-shell}.sh` (новые), `scripts/cargo-nexus.sh`,
-  `scripts/check.sh`, `scripts/native-rust-gates.sh`,
+- `Justfile` — рецепт `package-windows` (+ `package-macos`)
+- `scripts/package-windows.sh` (**новый**) — сборка, раскладка в `dist/`, портабельный zip
+- `scripts/lib/{toolchain,just-shell}.sh` (новые) — в `toolchain.sh` добавлены
+  `nexus_posix_to_native()` и `nexus_export_shader_compiler()` (поиск `fxc.exe`)
+- `scripts/cargo-nexus.sh`, `scripts/check.sh`, `scripts/native-rust-gates.sh`,
   `scripts/prepare-gpui-component-semantic-patch.sh`, `scripts/verify-gpui-component-resolution.sh`,
   `scripts/static-validate.py`
 
@@ -234,4 +306,42 @@ Toolchain: rustup **1.97.1** (пин в `rust-toolchain.toml`), target `x86_64-p
 - `docs/working/nexus-terminal-iteration-135-working.md` — рабочий документ (обновлён)
 - `docs/iteration_reports/nexus-terminal-iteration-135-report.md` — этот отчёт
 
-Итого по коду: 27 файлов, +501 / −42 строки (без учёта рабочего документа и отчёта).
+Итого по коду: 29 файлов, +670 / −56 строки (без учёта рабочего документа и отчёта).
+
+---
+
+## 6. Итог: что сделано
+
+Проект **переведён на Windows и впервые собирается целиком**.
+
+**Сборка и гейты**
+
+- Устранена единственная блокирующая ошибка: `nexus-process` больше не использует POSIX-only
+  `libc::kill` / `pid_t` / `SIGHUP`. Windows-семантика «сигнал группе» восстановлена через
+  снапшот Toolhelp32 с `TerminateProcess` по дереву потомков.
+- `just fmt-check`, `just check`, `just clippy -D warnings`, `just test` и `just native-rust`
+  проходят на `x86_64-pc-windows-msvc`; 662 теста зелёные.
+- Инструментальная обвязка Windows: cargo на PATH для рецептов `just`, починен `os error 3` из-за
+  MSYS-переписывания путей, найден `fxc.exe` для релизной сборки GPUI.
+
+**Поведение**
+
+- Терминация «запускающий терминал ушёл»: консольный ctrl-handler вместо `signal_hook` на Windows.
+- Закрыты Windows-пробелы, которые вскрыли тесты: завершение путей по Tab, распознавание
+  Windows-путей в подсветке, реальный POSIX-cwd удалённой сессии из OSC-7.
+- `keyring` получил `windows-native` — настоящее хранилище Credential Manager вместо mock.
+
+**Упаковка**
+
+- Появились `just package-windows` и `scripts/package-windows.sh`: релизная сборка, раскладка
+  в `dist/Nexus Terminal/` (exe + `Resources/` + `licenses/` + иконка + README) и портабельный zip.
+
+**macOS не задет**
+
+- Все новые ветки за `#[cfg]`; на Unix каждая новая функция сводится к прежней логике.
+- `package-macos.sh` и его рецепт не изменялись.
+
+**Что впереди** — Windows-сборка ещё требует доработки: PTY-интеграция (Job Objects вместо
+восстановления по снапшоту), светофор управления окном (нативные кнопки, snap-layouts, полный
+экран), вшивка иконки в PE, подпись, и подсистемы, честно возвращающие `UnsupportedPlatform`
+(MCP-транспорт, askpass). Детали — §4.1.

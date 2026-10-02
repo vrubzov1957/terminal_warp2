@@ -13,14 +13,15 @@
 # therefore comes through this file, so the fix lives in one place; on a host that already
 # resolves cargo it does nothing.
 
+# A Windows-style `C:\Users\me\.cargo` has to be rewritten as `/c/Users/me/.cargo` before it can
+# be spliced into the POSIX PATH this shell is using (and before it can be globbed by the shader
+# compiler discovery below).
+nexus_win_path_to_posix() {
+    printf '%s\n' "$1" | sed -e 's|\\|/|g' -e 's|^\([A-Za-z]\):|/\1|'
+}
+
 if [ -z "${NEXUS_TOOLCHAIN_SH:-}" ]; then
     NEXUS_TOOLCHAIN_SH=1
-
-    # A Windows-style `%USERPROFILE%\.cargo\bin` has to be rewritten as `/c/Users/...` before it
-    # can be spliced into the POSIX PATH this shell is using.
-    nexus_win_path_to_posix() {
-        printf '%s\n' "$1" | sed -e 's|\\|/|g' -e 's|^\([A-Za-z]\):|/\1|'
-    }
 
     if ! command -v cargo >/dev/null 2>&1; then
         nexus_cargo_dirs=""
@@ -47,7 +48,6 @@ if [ -z "${NEXUS_TOOLCHAIN_SH:-}" ]; then
 
         unset nexus_dir nexus_cargo_dirs
     fi
-    unset -f nexus_win_path_to_posix 2>/dev/null || true
 fi
 
 # Fail with the actual remedy instead of `cargo: command not found`, for scripts that cannot
@@ -92,4 +92,77 @@ nexus_native_path() {
             ;;
         *) printf '%s\n' "$1" ;;
     esac
+}
+
+# Convert a POSIX path this shell can see into the native `C:\...` form a Windows API expects.
+# Returns the input unchanged off Windows.
+nexus_posix_to_native() {
+    case "$(uname -s 2>/dev/null || echo unknown)" in
+        MINGW* | MSYS* | CYGWIN*)
+            if command -v cygpath >/dev/null 2>&1; then
+                cygpath -w "$1"
+            else
+                nexus_native_path "$1"
+            fi
+            ;;
+        *) printf '%s\n' "$1" ;;
+    esac
+}
+
+# GPUI's Windows build script compiles its HLSL shaders with the DirectX `fxc.exe`, but only
+# under `#[cfg(not(debug_assertions))]` — so `cargo check`/`clippy`/`test` never need it while
+# every *release* build does. GPUI probes only `GPUI_FXC_PATH`, `where.exe fxc.exe` and one
+# hardcoded SDK (10.0.26100.0), so a machine carrying any other Windows SDK build panics with
+# "Failed to find fxc.exe" even though the compiler is installed. Locate it here instead.
+#
+# No-op off Windows and when `GPUI_FXC_PATH` already points at a real file, so the macOS branch
+# and an explicitly configured toolchain are untouched.
+nexus_export_shader_compiler() {
+    case "$(uname -s 2>/dev/null || echo unknown)" in
+        MINGW* | MSYS* | CYGWIN*) ;;
+        *) return 0 ;;
+    esac
+
+    if [ -n "${GPUI_FXC_PATH:-}" ] && [ -f "$GPUI_FXC_PATH" ]; then
+        return 0
+    fi
+
+    # 1. An explicit, already-configured location always wins.
+    if [ -n "${GPUI_FXC_PATH:-}" ] && [ -f "$(nexus_posix_to_native "$GPUI_FXC_PATH")" ]; then
+        return 0
+    fi
+
+    # 2. Whatever `where.exe` finds on PATH.
+    if command -v where.exe >/dev/null 2>&1; then
+        _nexus_fxc="$(where.exe fxc.exe 2>/dev/null | head -1 || true)"
+        if [ -n "$_nexus_fxc" ]; then
+            GPUI_FXC_PATH="$_nexus_fxc"
+            export GPUI_FXC_PATH
+            unset _nexus_fxc
+            return 0
+        fi
+    fi
+
+    # 3. Newest installed Windows SDK. GPUI's own probe covers exactly one SDK version, so this
+    #    is what makes an ordinary machine work. `ProgramFiles(x86)` cannot be written in POSIX
+    #    parameter expansion, so read it through `printenv`.
+    for _nexus_root in \
+        "$(nexus_win_path_to_posix "$(printenv 'ProgramFiles(x86)' 2>/dev/null || true)")" \
+        "$(nexus_win_path_to_posix "${ProgramFiles:-}")"; do
+        case "$_nexus_root" in
+            /[A-Za-z]/*) ;;
+            *) continue ;;
+        esac
+        _nexus_found=""
+        for _nexus_candidate in "$_nexus_root"/Windows\ Kits/10/bin/*/x64/fxc.exe; do
+            [ -f "$_nexus_candidate" ] && _nexus_found="$_nexus_candidate"
+        done
+        if [ -n "$_nexus_found" ]; then
+            GPUI_FXC_PATH="$(nexus_posix_to_native "$_nexus_found")"
+            export GPUI_FXC_PATH
+            unset _nexus_found _nexus_root _nexus_candidate
+            return 0
+        fi
+    done
+    unset _nexus_root _nexus_found _nexus_candidate
 }

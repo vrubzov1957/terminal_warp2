@@ -125,6 +125,11 @@ release:
 package-macos:
     ./scripts/package-macos.sh
 
+# Windows counterpart of package-macos: builds the release binary, stages a runnable
+# portable folder under dist/ and zips it. Guards itself against running on the wrong OS.
+package-windows:
+    ./scripts/package-windows.sh
+
 # Regenerate deterministic app icons into assets/icons via the repo-local
 # tools/icons uv environment (never global site-packages).
 icons:

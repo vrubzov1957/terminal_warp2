@@ -1,0 +1,186 @@
+#!/usr/bin/env bash
+# Build a runnable portable Nexus Terminal folder for Windows and zip it.
+#
+# Mirrors scripts/package-macos.sh: it only *consumes* prepared inputs, never generates
+# repository state, and every preflight failure names the recipe that produces the missing
+# input. The staged layout matches what the app resolves at runtime — the exe lives in
+# `dist/Nexus Terminal/` and its payloads in `dist/Nexus Terminal/Resources/`, which is the
+# `../Resources/...` root that crates/nexus-skills and crates/nexus-cactus-runtime probe from
+# `env::current_exe()`.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/scripts/lib/toolchain.sh"
+
+APP_NAME="Nexus Terminal"
+STAGE="$ROOT/dist/$APP_NAME"
+RESOURCES="$STAGE/Resources"
+EXE="$ROOT/target/release/nexus-terminal.exe"
+ARCHIVE="$ROOT/dist/Nexus-Terminal-windows-portable.zip"
+
+case "$(uname -s 2>/dev/null || echo unknown)" in
+  MINGW* | MSYS* | CYGWIN*) ;;
+  *)
+    echo "[package-windows] FAIL: Windows packaging must run on Windows (found $(uname -s))" >&2
+    echo "[package-windows] Fix: run this on the Windows machine; use 'just package-macos' for .app." >&2
+    exit 1
+    ;;
+esac
+
+fail() {
+  echo "[package-windows] FAIL: $1" >&2
+  echo "[package-windows] Fix: $2" >&2
+  exit 1
+}
+
+require_file() {
+  [[ -s "$ROOT/$1" ]] || fail "required input '$1' is missing or empty" "$2"
+}
+
+require_dir() {
+  [[ -d "$ROOT/$1" ]] || fail "required input directory '$1' is missing" "$2"
+}
+
+# Fail-fast preflight. Every failure names the recipe that produces the missing input.
+if [[ -n "${CARGO_TARGET_DIR:-}" && "${CARGO_TARGET_DIR}" != "$ROOT/target" ]]; then
+  fail "CARGO_TARGET_DIR='$CARGO_TARGET_DIR' redirects build artifacts away from \\$ROOT/target" \
+    "unset CARGO_TARGET_DIR (e.g. remove its export from your shell profile) so the script can pick up target/release/nexus-terminal.exe"
+fi
+for size in 16 32 64 128 256; do
+  require_file "assets/icons/nexus-terminal-$size.png" \
+    "app icon sources are generated artifacts; regenerate with \`just icons\`"
+done
+for asset in assets/themes assets/shell-integration assets/skills assets/mascot; do
+  require_dir "$asset" "tracked bundle asset is missing; restore with \`git restore $asset\`"
+done
+require_file "third_party/cactus/LICENSE-CACTUS" \
+  "tracked license file is missing; restore with \`git restore third_party/cactus/LICENSE-CACTUS\`"
+require_file "third_party/needle/LICENSE-NEEDLE" \
+  "tracked license file is missing; restore with \`git restore third_party/needle/LICENSE-NEEDLE\`"
+
+command -v python3 >/dev/null 2>&1 ||
+  fail "python3 is required to build the .ico and the zip" "install Python 3 and make sure 'python3' resolves"
+
+cd "$ROOT"
+if ! "$ROOT/scripts/prepare-cactus-needle.sh"; then
+  echo "[nexus-cactus] packaging without local command tips" >&2
+fi
+
+# The release build is where GPUI compiles its HLSL shaders, which needs the Windows SDK's
+# fxc.exe. toolchain.sh discovers it (GPUI only probes one hardcoded SDK version).
+"$ROOT/scripts/cargo-nexus.sh" build -p nexus-app --release
+[[ -s "$EXE" ]] || fail "release build did not produce $EXE" "inspect the cargo output above"
+
+rm -rf "$STAGE"
+mkdir -p "$RESOURCES" "$STAGE/licenses"
+cp "$EXE" "$STAGE/nexus-terminal.exe"
+
+# Bundle payloads. Themes, shell-integration and the mascot frames are compiled into the
+# executable via include_str!/include_bytes!, but they are staged here as well so the portable
+# folder matches the macOS bundle and so a user can inspect/override them.
+cp -R assets/themes "$RESOURCES/themes"
+cp -R assets/shell-integration "$RESOURCES/shell-integration"
+cp -R assets/skills "$RESOURCES/skills"
+cp -R assets/mascot "$RESOURCES/mascot"
+
+# Local command tips are progressive enhancement: if the pinned Cactus/Needle artifacts were
+# prepared, bundle them; otherwise the app stays fully usable and logs that the optional
+# backend is unavailable.
+if [[ -d assets/models/needle-cq4 ]]; then
+  mkdir -p "$RESOURCES/models"
+  cp -R assets/models/needle-cq4 "$RESOURCES/models/needle-cq4"
+else
+  echo "Warning: Needle CQ4 model not staged; local command tips will gracefully remain unavailable" >&2
+  echo "         optional fix: make setup-cactus" >&2
+fi
+if [[ -d assets/cactus/windows ]]; then
+  mkdir -p "$RESOURCES/cactus"
+  cp -R assets/cactus/windows/. "$RESOURCES/cactus/"
+else
+  echo "Warning: Cactus Windows runtime not staged; local command tips will gracefully remain unavailable" >&2
+  echo "         optional fix: make setup-cactus" >&2
+fi
+
+cp third_party/cactus/LICENSE-CACTUS "$STAGE/licenses/Cactus-Engine-LICENSE.txt"
+cp third_party/needle/LICENSE-NEEDLE "$STAGE/licenses/Needle-LICENSE.txt"
+
+# Windows takes a .ico, the repository only tracks PNG/ICNS. Build a multi-size icon from the
+# same deterministic sources using only the Python standard library (PNG payloads inside an ICO
+# container are understood by every Windows version this app targets). It is placed next to the
+# exe for shortcuts/taskbar pinning; the icon is not compiled into the PE image.
+python3 - "$STAGE/nexus-terminal.ico" <<'PY'
+import struct
+import sys
+from pathlib import Path
+
+target = Path(sys.argv[1])
+source_dir = target.parent.parent.parent / "assets" / "icons"
+sizes = (16, 32, 64, 128, 256)
+images = []
+for size in sizes:
+    data = (source_dir / f"nexus-terminal-{size}.png").read_bytes()
+    images.append((size, data))
+
+out = bytearray(struct.pack("<HHH", 0, 1, len(images)))
+offset = 6 + 16 * len(images)
+for size, data in images:
+    out += struct.pack(
+        "<BBBBHHII", 0 if size >= 256 else size, 0 if size >= 256 else size, 0, 0, 1, 32, len(data), offset
+    )
+    offset += len(data)
+for _size, data in images:
+    out += data
+target.write_bytes(bytes(out))
+PY
+
+cat > "$STAGE/README.txt" <<'TXT'
+Nexus Terminal — portable Windows build
+========================================
+
+Run
+---
+Double-click nexus-terminal.exe, or launch it from PowerShell:
+
+    .\nexus-terminal.exe
+
+Requirements: Windows 10 1809 or newer (the terminal backend needs ConPTY) and a
+Visual C++ runtime is not required — the release build links the static MSVC runtime.
+
+Where things live
+-----------------
+Settings, session history and logs are kept per user, outside this folder, under the
+standard app-data locations (%APPDATA%\NexusTerminal and %LOCALAPPDATA%\NexusTerminal),
+so you can delete or move this folder at any time.
+
+Layout
+------
+  nexus-terminal.exe        the application
+  Resources/skills          bundled skill catalog
+  Resources/themes          themes
+  Resources/shell-integration  shell integration scripts
+  Resources/mascot          mascot frame definitions
+  Resources/models          optional local command-tip model (absent unless prepared)
+  Resources/cactus          optional Cactus native runtime (absent unless prepared)
+  licenses/                 third-party licenses
+  nexus-terminal.ico        icon for shortcuts and taskbar pinning
+
+This is an unsigned build, so Windows SmartScreen may warn on first launch.
+TXT
+
+# No `zip` binary is guaranteed on Windows and Compress-Archive cannot produce deterministic
+# output; the standard library is available everywhere this repository already runs Python.
+rm -f "$ARCHIVE"
+python3 - "$STAGE" "$ARCHIVE" "$APP_NAME" <<'PY'
+import sys
+import zipfile
+from pathlib import Path
+
+stage, archive, folder = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
+    for path in sorted(stage.rglob("*")):
+        if path.is_file():
+            zf.write(path, f"{folder}/{path.relative_to(stage).as_posix()}")
+PY
+
+echo "Created dist/$APP_NAME/ (runnable folder)"
+echo "Created dist/$(basename "$ARCHIVE")"
