@@ -236,6 +236,8 @@ fn thread_count(_pid: u32) -> Option<usize> {
 }
 
 /// Number of thread rows in `ps -M` output, ignoring the column header and blank lines.
+/// Only the Unix `thread_count` probe calls it in production, but the tests run everywhere.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn count_thread_rows(output: &str) -> usize {
     output
         .lines()
@@ -245,6 +247,7 @@ fn count_thread_rows(output: &str) -> usize {
 }
 
 /// Recognises the `USER ... PID ...` column header without depending on its column spacing.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn is_ps_thread_header(line: &str) -> bool {
     let mut tokens = line.split_whitespace();
     tokens.next() == Some("USER") && tokens.next() == Some("PID")

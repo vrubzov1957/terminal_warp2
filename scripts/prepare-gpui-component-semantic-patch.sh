@@ -2,6 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/scripts/lib/toolchain.sh"
 REAL_CARGO="${NEXUS_REAL_CARGO:-$(command -v cargo || true)}"
 if [[ -z "$REAL_CARGO" ]]; then
   echo "[nexus-semantic-input] cargo: command not found" >&2

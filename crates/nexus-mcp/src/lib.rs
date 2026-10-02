@@ -4,7 +4,9 @@
 //! launch `nexus-mcp-stdio`, which forwards protocol messages over a protected
 //! local Unix socket. No `SQLite` connection or GPUI entity crosses this boundary.
 
+#[cfg(unix)]
 use directories::ProjectDirs;
+#[cfg(unix)]
 use keyring::Entry;
 use nexus_context::{
     ContextError, ContextGateway, ContextLimits, HistoryScope, RecentHistoryRequest,
@@ -12,24 +14,33 @@ use nexus_context::{
 use nexus_domain::McpServerConfig;
 use nexus_policy::{AccessLevel, ActorKind, CapabilityClass, CapabilityGrant, ResourceScope};
 use nexus_workspace_search::{WorkspaceSearchMode, WorkspaceSearchRequest};
+#[cfg(unix)]
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+// The whole local MCP transport is a Unix-domain socket; its helpers are compiled out on
+// Windows (see `start_local_server`), so their imports must be too, or `-D warnings` fails.
+#[cfg(unix)]
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
+    thread,
+};
+use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    thread,
     time::Duration,
 };
 use thiserror::Error;
+#[cfg(unix)]
 use uuid::Uuid;
 
-const KEYCHAIN_SERVICE: &str = "NexusTerminal.MCP";
 const MCP_PROTOCOL_BASELINE: &str = "2025-11-25";
+#[cfg(unix)]
+const KEYCHAIN_SERVICE: &str = "NexusTerminal.MCP";
+#[cfg(unix)]
 const MAX_IPC_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Debug, Error)]
@@ -50,6 +61,7 @@ pub enum McpError {
     UnsupportedPlatform,
 }
 
+#[cfg(unix)]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct IpcRequest {
     token: String,
@@ -665,12 +677,14 @@ pub fn bridge_request(profile_id: &str, message: Value) -> Result<Value, McpErro
     }
 }
 
+#[cfg(unix)]
 fn runtime_dir() -> Result<PathBuf, McpError> {
     ProjectDirs::from("dev", "nexus", "NexusTerminal")
         .map(|dirs| dirs.data_local_dir().join("runtime").join("mcp"))
         .ok_or(McpError::NoRuntimeDirectory)
 }
 
+#[cfg(unix)]
 fn socket_path(profile_id: &str) -> Result<PathBuf, McpError> {
     let safe = profile_id
         .chars()
@@ -685,6 +699,7 @@ fn socket_path(profile_id: &str) -> Result<PathBuf, McpError> {
     Ok(runtime_dir()?.join(format!("{safe}.sock")))
 }
 
+#[cfg(unix)]
 fn load_or_create_token(profile_id: &str) -> Result<String, McpError> {
     if let Ok(token) = load_token(profile_id) {
         Ok(token)
@@ -699,6 +714,7 @@ fn load_or_create_token(profile_id: &str) -> Result<String, McpError> {
     }
 }
 
+#[cfg(unix)]
 fn load_token(profile_id: &str) -> Result<String, McpError> {
     let entry = Entry::new(KEYCHAIN_SERVICE, profile_id)
         .map_err(|error| McpError::Keychain(error.to_string()))?;
@@ -707,6 +723,7 @@ fn load_token(profile_id: &str) -> Result<String, McpError> {
         .map_err(|error| McpError::Keychain(error.to_string()))
 }
 
+#[cfg(unix)]
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;
@@ -727,6 +744,7 @@ fn wake_listener(path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)] // Windows stub: no Unix-domain sockets to wake.
 fn wake_listener(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
@@ -809,12 +827,14 @@ mod tests {
         assert_eq!(response["error"]["code"], -32602);
     }
 
+    #[cfg(unix)]
     #[test]
     fn unsafe_profile_ids_are_rejected_before_path_construction() {
         let error = socket_path("../other-profile").expect_err("invalid profile id");
         assert!(matches!(error, McpError::Protocol(_)));
     }
 
+    #[cfg(unix)]
     #[test]
     fn token_comparison_is_length_and_content_sensitive() {
         assert!(constant_time_eq(b"abc", b"abc"));

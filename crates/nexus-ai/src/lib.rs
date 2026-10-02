@@ -1964,6 +1964,7 @@ fn set_private_directory_permissions(path: &Path) -> Result<(), AiError> {
 }
 
 #[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)] // Windows stub: POSIX mode bits have no equivalent here.
 fn set_private_directory_permissions(_: &Path) -> Result<(), AiError> {
     Ok(())
 }
@@ -1976,6 +1977,7 @@ fn set_private_file_permissions(path: &Path) -> Result<(), AiError> {
 }
 
 #[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)] // Windows stub: POSIX mode bits have no equivalent here.
 fn set_private_file_permissions(_: &Path) -> Result<(), AiError> {
     Ok(())
 }

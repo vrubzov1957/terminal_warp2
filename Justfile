@@ -1,5 +1,12 @@
 set dotenv-load := true
 
+# Every recipe line runs through `sh` — and through `scripts/lib/just-shell.sh`, which is a
+# `sh -cu` with the Rust toolchain put on PATH first (see `scripts/lib/toolchain.sh`). Without it
+# `just check` fails with `cargo: command not found` on a Windows host whose `just` was started
+# before `%USERPROFILE%\.cargo\bin` was on PATH; the wrapper changes nothing else, so recipe
+# bodies stay plain POSIX sh on macOS and Linux.
+set shell := ["sh", "scripts/lib/just-shell.sh"]
+
 _default:
     @just --list
 

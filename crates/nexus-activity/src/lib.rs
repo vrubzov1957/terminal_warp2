@@ -448,6 +448,7 @@ fn secure_topology_directory(path: &Path) -> Result<(), std::io::Error> {
 }
 
 #[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)] // Windows stub: POSIX mode bits have no equivalent here.
 fn secure_topology_directory(_: &Path) -> Result<(), std::io::Error> {
     Ok(())
 }
@@ -459,6 +460,7 @@ fn secure_topology_file(path: &Path) -> Result<(), std::io::Error> {
 }
 
 #[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)] // Windows stub: POSIX mode bits have no equivalent here.
 fn secure_topology_file(_: &Path) -> Result<(), std::io::Error> {
     Ok(())
 }

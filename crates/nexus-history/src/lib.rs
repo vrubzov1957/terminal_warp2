@@ -2530,6 +2530,7 @@ fn set_user_only_permissions(path: &Path) -> Result<(), std::io::Error> {
 }
 
 #[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)] // Windows stub: POSIX mode bits have no equivalent here.
 fn set_user_only_permissions(_path: &Path) -> Result<(), std::io::Error> {
     Ok(())
 }

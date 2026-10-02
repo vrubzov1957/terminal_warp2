@@ -987,12 +987,18 @@ fn remote_edit_root(id: RemoteEditId) -> anyhow::Result<PathBuf> {
     Ok(root)
 }
 
+// On Windows the body reduces to `Ok(())` (no POSIX mode bits), so clippy sees the wrapper
+// as unnecessary there; on Unix the `?` above keeps the `Result` meaningful.
+#[cfg_attr(not(unix), allow(clippy::unnecessary_wraps))]
 fn secure_remote_edit_file(path: &Path) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     }
+    // Windows has no POSIX mode bits; the file inherits the remote-edit root's ACL.
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
 

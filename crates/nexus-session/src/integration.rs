@@ -332,12 +332,18 @@ fn atomic_write(path: &Path, content: &str) -> io::Result<()> {
     Ok(())
 }
 
+// On Windows the body is reduced to `Ok(())` (no POSIX mode bits), which makes the wrapper
+// look unnecessary to clippy there; on Unix the `?` above keeps the `Result` meaningful.
+#[cfg_attr(not(unix), allow(clippy::unnecessary_wraps))]
 fn set_user_only_permissions(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     }
+    // Windows has no POSIX mode bits; the write permissions inherited from the parent apply.
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
 

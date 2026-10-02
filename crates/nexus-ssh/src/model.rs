@@ -502,6 +502,9 @@ pub enum SshEvent {
     Warning(String),
 }
 
+// The fields are read by the Unix askpass broker; on Windows `AskpassBroker::start` is not
+// implemented, so the struct is constructed but never inspected there.
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Clone, Debug)]
 pub struct PasswordReference {
     pub service: String,

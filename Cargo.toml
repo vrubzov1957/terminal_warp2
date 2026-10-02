@@ -81,7 +81,7 @@ base64 = "0.22.1"
 bytes = "1.12.1"
 sha2 = "0.10.9"
 zeroize = { version = "1.9.0", features = ["derive"] }
-keyring = { version = "3.6.3", features = ["apple-native"] }
+keyring = { version = "3.6.3", features = ["apple-native", "windows-native"] }
 ring = "0.17.14"
 http = "1.4.2"
 http-body-util = "0.1.4"
@@ -91,6 +91,15 @@ hyper-rustls = { version = "0.27.9", default-features = false, features = ["http
 tokio = { version = "1.53.1", features = ["rt", "time", "net"] }
 mlua = { version = "0.11.6", default-features = false, features = ["luau", "send"] }
 semver = { version = "1.0.28", features = ["serde"] }
+# Windows-only native process/lifecycle APIs used by `nexus-process` (process-tree
+# enumeration, terminate, console control handler). Target-gated where used, so
+# macOS/Linux never link it.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Threading",
+] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

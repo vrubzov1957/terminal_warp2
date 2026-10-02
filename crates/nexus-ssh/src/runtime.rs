@@ -39,6 +39,7 @@ pub(crate) fn validate_unix_socket_path(path: &Path) -> anyhow::Result<()> {
 }
 
 #[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)] // Windows stub: no Unix-domain socket path limit applies.
 pub(crate) fn validate_unix_socket_path(path: &Path) -> anyhow::Result<()> {
     let _ = path;
     Ok(())

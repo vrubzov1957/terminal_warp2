@@ -1,3 +1,9 @@
+// The native askpass broker is a Unix-domain-socket client: on Windows `AskpassBroker::start`
+// returns "not implemented" and the whole worker/prompt path below is unreachable. Keep the
+// public surface (`AskpassBroker`, `PromptRouter`, `maybe_run_askpass_helper`) intact, but do
+// not fail the Windows `-D warnings` gate on helpers/imports that only the Unix worker uses.
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
+
 use crate::{
     model::{AuthPrompt, AuthPromptKind, PasswordReference, PromptId, SshEvent, SshHostId},
     runtime::{private_tempdir, validate_unix_socket_path},

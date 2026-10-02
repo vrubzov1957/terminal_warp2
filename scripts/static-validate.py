@@ -11,6 +11,7 @@ import hashlib
 import os
 import plistlib
 import re
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -878,8 +879,16 @@ def shell_syntax() -> None:
         ROOT / "assets/shell-integration/nexus-bash-integration.bash",
         *sorted((ROOT / "scripts").glob("*.sh")),
     ]
+    # Resolve bash through PATH rather than letting the OS launch a bare "bash": on Windows the
+    # CreateProcess search order reaches System32 first, i.e. the WSL launcher, which cannot read
+    # the `D:/...` paths below. `which` yields Git-for-Windows bash there; on macOS/Linux it is the
+    # system bash, so behavior is unchanged. `as_posix()` likewise keeps the path readable on
+    # Windows (a backslash path collapses to `D:Xeon...`).
+    bash = shutil.which("bash") or "bash"
     for path in bash_files:
-        result = subprocess.run(["bash", "-n", str(path)], capture_output=True, text=True, check=False)
+        result = subprocess.run(
+            [bash, "-n", path.as_posix()], capture_output=True, text=True, check=False
+        )
         if result.returncode:
             fail(f"bash -n {path.relative_to(ROOT)}: {result.stderr.strip()}")
 

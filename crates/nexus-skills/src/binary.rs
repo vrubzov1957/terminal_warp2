@@ -383,16 +383,17 @@ fn executable_candidates(directory: &Path, program: &str) -> Vec<PathBuf> {
         if path.extension().is_some() {
             return vec![path];
         }
-        let extensions = env::var_os("PATHEXT")
-            .map(|value| {
+        let extensions = env::var_os("PATHEXT").map_or_else(
+            || vec![".EXE".to_owned(), ".CMD".to_owned(), ".BAT".to_owned()],
+            |value| {
                 value
                     .to_string_lossy()
                     .split(';')
                     .filter(|extension| !extension.is_empty())
                     .map(ToOwned::to_owned)
                     .collect::<Vec<_>>()
-            })
-            .unwrap_or_else(|| vec![".EXE".to_owned(), ".CMD".to_owned(), ".BAT".to_owned()]);
+            },
+        );
         extensions
             .into_iter()
             .map(|extension| directory.join(format!("{program}{extension}")))
@@ -531,7 +532,14 @@ mod tests {
         let workspace = tempfile::tempdir().expect("workspace");
         let bin = workspace.path().join("bin");
         fs::create_dir(&bin).expect("bin");
-        let executable = bin.join("fake-tool");
+        // Windows resolves only known executable extensions, so an extensionless file there is
+        // simply not an executable and would never be a shadow. Use the platform's real form.
+        let program = if cfg!(windows) {
+            "fake-tool.exe"
+        } else {
+            "fake-tool"
+        };
+        let executable = bin.join(program);
         fs::write(&executable, "tool").expect("tool");
         #[cfg(unix)]
         {
@@ -540,7 +548,7 @@ mod tests {
                 .expect("permissions");
         }
         let path = env::join_paths([bin]).expect("PATH");
-        assert!(resolve_program_in_path("fake-tool", workspace.path(), &path).is_err());
+        assert!(resolve_program_in_path(program, workspace.path(), &path).is_err());
     }
     #[test]
     fn binary_fingerprint_changes_for_same_length_content() {

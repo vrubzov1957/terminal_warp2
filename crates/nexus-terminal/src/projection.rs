@@ -1181,10 +1181,20 @@ fn decode_file_uri(raw: &str) -> Option<(PathBuf, bool)> {
         && host != "localhost"
         && host != "127.0.0.1"
         && (local_host.is_empty() || host != local_host);
-    let path = url.to_file_path().ok().unwrap_or_else(|| {
+    // A path reported by a remote shell belongs to that host, not to this machine. Keeping the
+    // URI's own path text (percent-decoded) preserves its POSIX form; letting the platform
+    // URL->path conversion run would turn `file://host/Users/x` into the Windows UNC path
+    // `\\host\Users\x` and lose the remote shell's real cwd. On Unix the conversion already
+    // ignores the host, so this is identical there.
+    let decoded_path = || {
         let decoded = percent_decode_str(url.path()).decode_utf8_lossy();
         PathBuf::from(decoded.as_ref())
-    });
+    };
+    let path = if remote {
+        decoded_path()
+    } else {
+        url.to_file_path().ok().unwrap_or_else(decoded_path)
+    };
     Some((path, remote))
 }
 

@@ -285,16 +285,42 @@ fn tokenize_shell_like(buffer: &str) -> Vec<ByteRange> {
     ranges
 }
 
+/// `\` is a path separator only on Windows. On Unix it introduces an escape sequence and may
+/// be part of a filename, so recognizing it as a separator there would change long-standing
+/// behavior; every use below is therefore Windows-gated.
+fn is_windows_separator(character: char) -> bool {
+    cfg!(windows) && character == '\\'
+}
+
+fn contains_windows_separator(value: &str) -> bool {
+    value.chars().any(is_windows_separator)
+}
+
+/// A Windows drive path (`C:\…`, `C:/…`) or a UNC path (`\\server\share`).
+fn is_windows_absolute_path(value: &str) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    let mut chars = value.chars();
+    if let (Some(drive), Some(':')) = (chars.next(), chars.next()) {
+        return drive.is_ascii_alphabetic();
+    }
+    value.starts_with("\\\\")
+}
+
 fn looks_like_path(raw: &str) -> bool {
     let unquoted = strip_outer_quotes(raw);
     if unquoted.starts_with('/')
         || unquoted.starts_with("./")
         || unquoted.starts_with("../")
         || unquoted.starts_with("~/")
+        || (cfg!(windows) && unquoted.starts_with("~\\"))
+        || is_windows_absolute_path(unquoted)
     {
         return true;
     }
-    if !unquoted.contains('/') || unquoted.contains("://") {
+    if !(unquoted.contains('/') || contains_windows_separator(unquoted)) || unquoted.contains("://")
+    {
         return false;
     }
 
@@ -315,7 +341,14 @@ fn expand_safe_path(raw: &str, cwd: Option<&Path>, safe_env_expansion: bool) -> 
     if contains_unsafe_expansion(&value) {
         return None;
     }
-    if let Some(rest) = value.strip_prefix("~/") {
+    let home_relative = value.strip_prefix("~/").or_else(|| {
+        if cfg!(windows) {
+            value.strip_prefix("~\\")
+        } else {
+            None
+        }
+    });
+    if let Some(rest) = home_relative {
         let home = env::var_os("HOME")?;
         value = PathBuf::from(home)
             .join(rest)
@@ -339,7 +372,7 @@ fn expand_safe_path(raw: &str, cwd: Option<&Path>, safe_env_expansion: bool) -> 
 
 fn token_directory(raw: &str, cwd: Option<&Path>, safe_env_expansion: bool) -> Option<PathBuf> {
     let expanded = expand_safe_path(raw, cwd, safe_env_expansion)?;
-    if raw.ends_with('/') {
+    if raw.ends_with('/') || raw.chars().next_back().is_some_and(is_windows_separator) {
         return Some(expanded);
     }
     expanded.parent().map(Path::to_path_buf)
@@ -363,8 +396,14 @@ fn unescape_conservative(value: &str) -> Option<String> {
     let mut chars = value.chars();
     while let Some(ch) = chars.next() {
         if ch == '\\' {
-            let next = chars.next()?;
-            result.push(next);
+            if is_windows_separator(ch) {
+                // On Windows a backslash separates path components rather than escaping the next
+                // character; keeping it verbatim is what lets drive/UNC paths survive expansion.
+                result.push(ch);
+            } else {
+                let next = chars.next()?;
+                result.push(next);
+            }
         } else {
             result.push(ch);
         }

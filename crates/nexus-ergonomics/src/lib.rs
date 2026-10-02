@@ -300,7 +300,7 @@ impl CompletionCandidate {
     #[must_use]
     pub fn apply(&self, buffer: &str) -> Option<String> {
         let mut value = self.insert_text.to_string();
-        if self.append_separator && !value.ends_with(std::path::MAIN_SEPARATOR) {
+        if self.append_separator && !ends_with_shell_separator(&value) {
             value.push(std::path::MAIN_SEPARATOR);
         }
         if self.append_space {
@@ -1413,7 +1413,10 @@ fn token_context(buffer: &str, cursor_byte: usize) -> TokenContext {
     let before = prefix[..start].trim();
     TokenContext {
         replacement: ByteRange::new(start, cursor),
-        path_context: query.contains('/') || query.starts_with('.') || query.starts_with('~'),
+        path_context: query.contains('/')
+            || (cfg!(windows) && query.contains('\\'))
+            || query.starts_with('.')
+            || query.starts_with('~'),
         command_position: before.is_empty()
             || before.ends_with('|')
             || before.ends_with("&&")
@@ -1950,7 +1953,7 @@ fn candidate_from_file(
         })
         .unwrap_or_else(|| {
             let mut value = unquoted_insert;
-            if candidate.is_directory && !value.ends_with(std::path::MAIN_SEPARATOR) {
+            if candidate.is_directory && !ends_with_shell_separator(&value) {
                 value.push(std::path::MAIN_SEPARATOR);
             }
             value
@@ -2215,6 +2218,28 @@ fn fuzzy_score(positions: &[usize]) -> f32 {
     12.0 - f32::from(u8::try_from(gaps.min(12)).unwrap_or(12))
 }
 
+/// Separator a shell token may use. macOS/Linux shells only understand `/`; Windows shells
+/// accept both `/` and `\`, so completion has to recognize both there. On Unix this reduces to
+/// `character == '/'`, where `\` is a legal filename character and must stay one.
+fn is_shell_separator(character: char) -> bool {
+    character == '/' || (cfg!(windows) && character == '\\')
+}
+
+fn ends_with_shell_separator(value: &str) -> bool {
+    value.chars().next_back().is_some_and(is_shell_separator)
+}
+
+/// `~/rest` — and on Windows `~\rest` — resolves below the home directory.
+fn home_relative_query(query: &str) -> Option<&str> {
+    query.strip_prefix("~/").or_else(|| {
+        if cfg!(windows) {
+            query.strip_prefix("~\\")
+        } else {
+            None
+        }
+    })
+}
+
 fn path_search_root(cwd: &Path, query: &str) -> PathBuf {
     let home = env::var_os("HOME").map(PathBuf::from);
     let expanded = if query == "~" {
@@ -2222,7 +2247,7 @@ fn path_search_root(cwd: &Path, query: &str) -> PathBuf {
         // The old `home.join(trim_start_matches("~/"))` resolved it to `<home>/~`
         // (a path that never exists), so Tab on `~` never listed the home directory.
         home.clone().unwrap_or_else(|| cwd.join(query))
-    } else if let Some(rest) = query.strip_prefix("~/") {
+    } else if let Some(rest) = home_relative_query(query) {
         home.map_or_else(|| cwd.join(query), |home| home.join(rest))
     } else {
         let path = PathBuf::from(query);
@@ -2238,9 +2263,8 @@ fn path_search_root(cwd: &Path, query: &str) -> PathBuf {
     // directory's interior while filtering every child by the name "src" produced an
     // empty menu, so Tab on a bare directory never showed its contents (iteration 134,
     // item 3).
-    let lists_directory_contents = query.is_empty()
-        || matches!(query, "." | ".." | "~")
-        || query.ends_with(std::path::MAIN_SEPARATOR);
+    let lists_directory_contents =
+        query.is_empty() || matches!(query, "." | ".." | "~") || ends_with_shell_separator(query);
     if lists_directory_contents && expanded.is_dir() {
         expanded
     } else {
@@ -2252,10 +2276,7 @@ fn file_name_prefix(query: &str) -> String {
     // Everything typed after the last separator. The previous `Path::file_name` returned
     // "src" for "src/", which then filtered the directory's children by "src" and empty-
     // ed the menu exactly when the user had finished typing a directory (iteration 134).
-    let after_separator = query
-        .rsplit(std::path::MAIN_SEPARATOR)
-        .next()
-        .unwrap_or_default();
+    let after_separator = query.rsplit(is_shell_separator).next().unwrap_or_default();
     // Pure directory references contribute no typed prefix: the listing shows the
     // directory's whole interior. `~` is the home directory reference, so it filters
     // nothing either.
@@ -2285,8 +2306,18 @@ fn typed_directory_prefix(query: &str) -> String {
     if query == "~" {
         return format!("~{}", std::path::MAIN_SEPARATOR);
     }
+    // A `~`-rooted reference is normalized to the platform separator; every other token keeps
+    // the directory part exactly as typed, separator style included (`./src/ut` -> `./src/`),
+    // so an accepted child lands where the user pointed.
+    if query.starts_with('~') {
+        let separator = std::path::MAIN_SEPARATOR.to_string();
+        let normalized = query.replace(is_shell_separator, &separator);
+        return normalized
+            .rfind(std::path::MAIN_SEPARATOR)
+            .map_or_else(String::new, |index| normalized[..=index].to_owned());
+    }
     query
-        .rfind(std::path::MAIN_SEPARATOR)
+        .rfind(is_shell_separator)
         .map_or_else(String::new, |index| query[..=index].to_owned())
 }
 

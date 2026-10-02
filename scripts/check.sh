@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+. "$(cd "$(dirname "$0")/.." && pwd)/scripts/lib/toolchain.sh"
+
 python3 scripts/static-validate.py
 python3 scripts/validate-iteration-58.py
 python3 scripts/validate-iteration-59.py
@@ -92,4 +94,9 @@ bash -n scripts/cargo-nexus.sh
 bash -n scripts/dev-macos.sh
 bash -n scripts/package-macos.sh
 bash -n assets/shell-integration/nexus-bash-integration.bash
-zsh -n assets/shell-integration/nexus-zsh-integration.zsh
+# zsh is not installed on every host (notably Windows); the script still validates when it is.
+if command -v zsh >/dev/null 2>&1; then
+    zsh -n assets/shell-integration/nexus-zsh-integration.zsh
+else
+    echo "zsh not found; skipping zsh shell-integration syntax check" >&2
+fi

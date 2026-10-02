@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
+. "$ROOT/scripts/lib/toolchain.sh"
 
 ./scripts/prepare-gpui-component-semantic-patch.sh >/dev/null
 ./scripts/verify-gpui-component-resolution.sh

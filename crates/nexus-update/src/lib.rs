@@ -688,9 +688,13 @@ mod tests {
             detect_install_mode(Path::new("/nix/store/hash-nexus/bin/nexus-terminal")),
             InstallMode::ManagedPackage
         );
-        assert_eq!(
-            detect_install_mode(Path::new("/Users/me/bin/nexus-terminal")),
-            InstallMode::Portable
-        );
+        // A POSIX path like `/Users/me/bin/...` is only *rooted*, not absolute, on Windows; use an
+        // absolute path for the host platform so the portable case is actually exercised there.
+        let portable = if cfg!(windows) {
+            Path::new("C:\\Users\\me\\bin\\nexus-terminal.exe")
+        } else {
+            Path::new("/Users/me/bin/nexus-terminal")
+        };
+        assert_eq!(detect_install_mode(portable), InstallMode::Portable);
     }
 }

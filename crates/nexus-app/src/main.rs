@@ -4,6 +4,9 @@ use gpui::{
 };
 use gpui_component::{Root, Theme, highlighter::HighlightTheme};
 use nexus_domain::AppConfig;
+#[cfg(windows)]
+use nexus_process::install_console_termination_handler;
+#[cfg(unix)]
 use nexus_process::{exit_immediately, restore_default_dispositions};
 use nexus_ui::{WorkspaceView, normalized_font_family_names, resolve_runtime_terminal_font_family};
 use std::{borrow::Cow, sync::Arc};
@@ -64,6 +67,7 @@ fn main() -> anyhow::Result<()> {
 /// very start of `main`), so delivery cannot race GPUI's executor startup. Closing the
 /// PTY master fds during exit delivers SIGHUP to the managed shell sessions — exactly
 /// what happens when a physical terminal window closes.
+#[cfg(unix)]
 fn install_signal_watchdog() {
     use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
     let termination_signals = [SIGHUP, SIGINT, SIGTERM];
@@ -95,6 +99,20 @@ fn install_signal_watchdog() {
         .expect("failed to spawn the Nexus signal watchdog thread");
 }
 
+/// Windows has no POSIX signals and `signal-hook` compiles out its signal iterator there,
+/// so "the launching terminal went away" is handled natively instead: install a console
+/// control handler (Ctrl+C / Ctrl+Break / console close) that defers to the OS default
+/// termination. A GUI process launched without a console still behaves correctly — the
+/// handler is simply never delivered.
+#[cfg(windows)]
+fn install_signal_watchdog() {
+    if !install_console_termination_handler() {
+        tracing::warn!(
+            "console termination handler could not be installed; relying on the OS default handler"
+        );
+    }
+}
+
 /// Guarantee that termination never wedges: `std::process::exit` runs libc atexit/dyld
 /// teardown (AppKit/Metal/native engine destructors) which has been observed to stall on
 /// some machines. A fallback thread force-kills the process with `libc::_exit` — the kernel
@@ -104,6 +122,7 @@ fn install_signal_watchdog() {
 /// The fallback body must stay allocation-free and lock-free: a wedged `exit()` typically
 /// holds the allocator or dyld locks, so anything as innocent as a tracing record here
 /// deadlocks behind the very teardown this thread exists to escape.
+#[cfg(unix)]
 fn arm_termination_deadline(exit_code: i32) {
     std::thread::Builder::new()
         .name("nexus-termination-deadline".to_owned())

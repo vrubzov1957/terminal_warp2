@@ -2,6 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/scripts/lib/toolchain.sh"
 REAL_CARGO="${NEXUS_REAL_CARGO:-$(command -v cargo || true)}"
 if [[ -z "$REAL_CARGO" ]]; then
   echo "[nexus-semantic-input] cargo: command not found" >&2
@@ -27,13 +28,18 @@ fi
 
 # Use absolute paths here. This keeps the wrapper independent of Cargo config relative-path rules
 # and reproduces the dependency wiring that was target-Mac proven in iterations 96-97.
+# Written content is not subject to MSYS argument rewriting, so the paths are converted for a
+# native Windows cargo first (see nexus_native_path); a bare `/d/...` would be read as
+# `D:\d\...` and fail with os error 3.
+NATIVE_PATCHED_SOURCE="$(nexus_native_path "$PATCHED_SOURCE")"
+NATIVE_PATCH_LOCKFILE="$(nexus_native_path "$PATCH_LOCKFILE")"
 cat > "$CONFIG_FILE" <<EOF_CONFIG
 [patch.crates-io]
-gpui-component = { path = "${PATCHED_SOURCE}" }
+gpui-component = { path = "${NATIVE_PATCHED_SOURCE}" }
 
 [resolver]
-lockfile-path = "${PATCH_LOCKFILE}"
+lockfile-path = "${NATIVE_PATCH_LOCKFILE}"
 EOF_CONFIG
 
 cd "$ROOT"
-exec "$REAL_CARGO" --config "$CONFIG_FILE" "$@"
+exec "$REAL_CARGO" --config "$(nexus_native_path "$CONFIG_FILE")" "$@"
