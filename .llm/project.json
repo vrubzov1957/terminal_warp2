@@ -9,11 +9,16 @@
   ],
   "current_path": "/workspace/projects/nexus-terminal/current",
   "local_checkout_path": "/Users/user/Dev/terminal_warp2",
-  "candidate_path": "/workspace/projects/nexus-terminal/iteration-133-work",
-  "source": "Working tree at /Users/user/Dev/terminal_warp2 (git HEAD 41ab815), synced from the archive lineage described below. Previous lineage: archive_v72.zip + it73log.md → iteration-74-work. Iteration 133 input: the user's in-place working tree plus the analysis document 143_NEXT_ITERATION_PROBLEM_MAP.md, which maps the 13 reported defects to concrete code sites. No new archive was supplied for this iteration.",
-  "iteration": 133,
+  "candidate_path": "/workspace/projects/nexus-terminal/iteration-136-work",
+  "source": "Working tree at /Users/user/Dev/terminal_warp2 (git HEAD 2f7d129). Previous lineage: archive_v72.zip + it73log.md → iteration-74-work; iteration 133 input was the user's in-place working tree plus 143_NEXT_ITERATION_PROBLEM_MAP.md. Iteration 136 input: the client's in-place working tree plus the in-repo directory data-136/ containing two diagnostics snapshots and the application log captured at the moment of the reported hang. No archive was supplied for this iteration.",
+  "iteration": 136,
   "iteration_scope": {
     "done_this_iteration": [
+      "root cause of the long-uptime \"Warming up terminal\" hang: the process-lifetime shell-integration bootstrap directory (ZDOTDIR wrapper + nexus-integration.zsh/.bash) was reused without ever being re-validated, so once the OS purged the shared temporary directory (macOS dirhelper via com.apple.periodic-daily, three days without access) every new local session was launched against a dead ZDOTDIR, emitted no OSC 633 markers, exhausted the 5 s integration warm-up budget and stayed in ClassicFallbackReady - the phase the UI labels \"Warming up terminal\" - until the whole application was restarted",
+      "the bootstrap cache is now a lease validated on every spawn: the directory must exist and every wrapper file promised to the shell must exist and be non-empty, otherwise the directory is rebuilt and swapped in; the sharing optimisation and the single shared directory per wrapper variant are unchanged",
+      "a WARN naming the rebuilt directory closes the diagnostic blind spot that made the original capture inconclusive (managed_wrapper=true could not distinguish a healthy cache from a dead one)",
+      "regression tests: a purged directory, a directory whose files were wiped, a truncated file and a missing directory all force a rebuild, and the intact-reuse contract is asserted explicitly; the purge tests fail against the previous unconditional reuse",
+      "recorded in ADR 0027 and the CHANGELOG; no user-facing copy, phase label or contract marker changed",
       "new-tab cwd falls back to the local user's home directory",
       "tab hover tooltip with the full working directory and full running command",
       "Tab-completion ranking is group-first (commands, then local entries, then distant sources)",
@@ -27,8 +32,9 @@
       "debug-mode instrumentation aimed at the still-unexplained freezes: every session bootstrap phase transition with previous_phase_dwell_ms/total_elapsed_ms/attached/first_snapshot/blocks, every block lifecycle change with output_lines/effective_output_lines/plain_output_cached/command_bytes, and a nexus::frames warning whenever a workspace topology poll blocks the interface thread for more than 25 ms."
     ],
     "deferred_to_next_iteration": [
+      "nexus-ssh holds the same class of resource (ConnectionBroker::socket_directory, AskpassBroker::_directory) for a long-lived owner and would break new ControlMaster connections the same way after a temporary-directory purge; it needs the same lease treatment",
+      "in-place recovery for a tab that was already wedged in ClassicFallbackReady at the moment of the purge (its shell had already been launched against the dead path); reopening the tab now works, and an automatic retry stays out of scope because iteration-25 forbids reintroducing an automatic timed terminal handoff",
       "desktop-notification click attribution (needs a native UNUserNotificationCenter integration; the nexus-ui crate forbids unsafe and no terminal-notifier is available)",
-      "frozen-tab / Warming-up hang remediation: the snapshot must be taken while a tab is wedged. Target data confirmed the Warming-up phase is ClassicFallbackReady (normally ~1 ms) but all eight queues were empty because no freeze was in progress.",
       "selection and scrolling outside the visible timeline window (needs a concrete repro; a snapshot cannot express it)",
       "fast-scroll jump to the start of a long command block (needs a concrete repro)"
     ]
@@ -67,6 +73,8 @@
     "fix": "Run scripts/prepare-gpui-component-semantic-patch.sh, or use scripts/cargo-nexus.sh which calls it. If cargo cannot fetch, extract the cached crate manually: tar xzf $CARGO_HOME/registry/cache/*/gpui-component-0.5.1.crate -C $CARGO_HOME/registry/src/*/ && printf ok > $CARGO_HOME/registry/src/*/gpui-component-0.5.1/.cargo-ok"
   },
   "known_limitations": [
+    "The iteration-136 root cause is established by the code path plus an exact match on the macOS three-day temporary-directory purge threshold, the 3.249-day process uptime in the snapshot, the asymmetry between long-lived and newly spawned sessions, and the elimination of backpressure/rc-hang/resource-exhaustion/UI-stall alternatives. The capture itself could not show the purged directory, because no log line named the bootstrap path at the time (managed_wrapper=true was true for both a healthy and a dead cache). The fixed code now WARNs with that path on rebuild, so the next occurrence is provable directly. The fix is correct regardless of which agent removed the directory: no code may treat an OS-managed temporary path as immortal.",
+    "GUI behaviour remains unverifiable in this environment: the fix is covered by unit tests and by code inspection, but a live 'open a new tab after a purge' run still has to be done on the target Mac.",
     "Cargo.lock in the archive was stale relative to the workspace manifests: nexus-process, signal-hook, unicode-segmentation and unicode-width were missing from the locked dependency edges, so 'cargo fetch --locked' failed and the gpui-component bootstrap could not run. Iteration 133 refreshed the lock with a minimal, version-preserving update (16 insertions, 0 deletions).",
     "The workspace clippy gate did not pass on the untouched baseline under the pinned 1.97.1 toolchain: 13 pedantic warnings across nexus-history, nexus-session, nexus-ui, nexus-ssh and nexus-app. Iteration 133 repaired them so the gate can validate this iteration's changes. One of them (nexus-ssh collapsible_str_replace) is a genuine false positive and is locally allowed with a comment instead of applied.",
     "nexus-ui forbids unsafe (workspace lints), so a native macOS notification integration cannot be added inside that crate as it stands.",

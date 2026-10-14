@@ -1,3 +1,10 @@
+# Iteration 136 — shell integration survives OS temporary-directory purge
+
+- Fixed the reported long-uptime hang where new tabs stalled forever on "Warming up terminal" until the whole application was restarted. Root cause: the shared shell-integration bootstrap directory (`ZDOTDIR`/`--rcfile` wrapper plus `nexus-integration.{zsh,bash}`) was cached for the process lifetime and returned without checking that it still existed, while macOS purges unreferenced entries under `$TMPDIR` after three days (`dirhelper`/`com.apple.periodic-daily`). Every session spawned after the purge loaded neither the user's rc files nor the Nexus integration, produced no OSC 633 markers, exhausted the 5 s warm-up budget and settled into `ClassicFallbackReady` permanently.
+- The cached bootstrap directory is now a lease: each spawn verifies that the directory and every file the wrapper promises to the shell still exist and are non-empty, and rebuilds plus swaps the cache when they are not. Rebuilding warns with the directory path, which the previous capture could not reveal.
+- Added regression tests covering a purged directory, a directory whose files were wiped, a truncated file and an absent directory, plus an intact-reuse test; the purge tests fail against the previous unconditional reuse and pass with the fix. See ADR 0027.
+- Diagnostics evidence for this iteration: a 3.249-day-old process with all eight session channel gauges empty, new sessions logging no PTY reads while long-lived sessions kept running, and both captured reproduction attempts falling out of the 5 s integration budget at 5069 ms and 5019 ms.
+
 # Iteration 127 — generated Warp fallback routing and stable one-cell presentation
 
 - Replaced broad hand-written terminal symbol/emoji/Nerd Unicode buckets with generated exact ranges imported from the supplied Warp `font_fallback.rs` snapshot.
