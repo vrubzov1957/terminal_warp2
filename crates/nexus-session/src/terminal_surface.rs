@@ -147,20 +147,65 @@ struct BlockAnchor {
     /// the anchor; this boundary instead lets completion freeze the block's pre-alt
     /// output from the restored primary grid.
     alt_entry_absolute: Option<i64>,
+    /// Rows in front of the current extent were dropped by a reflow relocation that could not
+    /// resolve the block's whole output (or by the retention budget). The extent itself starts
+    /// at the earliest row still attributable to the block, so this flag is the only remaining
+    /// record that something in front of it is missing; without it the "N older lines dropped"
+    /// report would silently shrink to zero the moment a reflow re-points the extent.
+    prefix_truncated: bool,
+    /// Top row of the live **frame surface** as the running program believes it, recorded by the
+    /// last resize and consumed by the first chunk that writes a frame there.
+    ///
+    /// A resize reflows the grid in place, which re-wraps the live region and *inflates* its
+    /// physical row count; alacritty keeps the cursor on its screen row, so the region's newly
+    /// created head lands above the visible screen. The program addresses its region by cursor
+    /// offsets derived from the shape of its **own** last render, which that reflow invalidated,
+    /// so its next erase/redraw only reaches up to the frame it still believes in — the inflated
+    /// head is left orphaned above the new frame. Warp removes the same class of duplicate by
+    /// refusing to reflow the live frame surface at all ("prevents the current frame from
+    /// becoming block scrollback before the CLI agent receives SIGWINCH and redraws"); Nexus
+    /// cannot stop alacritty's reflow, so it re-derives the frame surface from the program's own
+    /// write instead: this floor is the row the program's frame starts at, and a chunk whose
+    /// damage reaches it proves the program has re-rendered the whole region, which supersedes
+    /// everything the reflow left above it.
+    frame_floor: Option<i64>,
+    /// Height, in rows, of the live frame as the running program last rendered it — the value
+    /// the program itself uses to address its region (`cursor - height + 1`).
+    ///
+    /// Recorded with [`BlockAnchor::frame_floor`] and consumed the same way. It has to outlive a
+    /// single resize: a drag emits one resize per UI frame while the program refreshes a few
+    /// times a second, so several resizes land against one stale frame. The extent a previous
+    /// reflow left behind is already inflated, so re-measuring `cursor - min + 1` off it reports
+    /// the *reflowed* height; the floor then lands above the program's real frame top,
+    /// `reached_min_output <= floor` never holds and the remnant keeps rendering for ever.
+    frame_height: Option<i64>,
     geometry_epoch: u64,
 }
 
-/// Primary-grid output streamed for a running block before a resize reflowed the grid.
-/// Reflow invalidates absolute row coordinates, so without this capture a live command's
-/// block would collapse to the cursor row and report its own output as dropped. Warp never
-/// hits this because each block owns its content model; the carry-over is this codebase's
-/// equivalent: captured once per geometry change and prepended to every later frame of the
-/// same block until it is consumed at completion.
+/// The active block's primary-screen output as captured by the last geometry change, split by
+/// who owns each row in the new geometry.
+///
+/// * `lines[..frozen_rows]` are **frozen**: the reflow left them unresolvable (they left the
+///   retained window, or the capture exceeded [`RELOCATION_ROW_LIMIT`]), so this copy is the only
+///   place they exist. They are the block's prefix, prepended to live frames and to the completion
+///   freeze, and the live grid range is never allowed above `seam_absolute` — the seam exists
+///   precisely so those frozen rows cannot also be rendered from the grid underneath them.
+/// * `lines[frozen_rows..]` are the reflowed grid's **own** copy of rows the grid still holds.
+///   Live frames must never render them: the block extent is re-pointed at the grid rows instead
+///   (`relocate_reflow_extent`), so rendering the copy too is exactly the duplicate this
+///   iteration removes. They are kept only for the alternate-screen crash freeze, which cannot
+///   reach the primary grid once a TUI has swapped it out (`Term::grid()` returns the *active*
+///   buffer), and would otherwise lose the block's own output.
 #[derive(Clone, Debug)]
 struct ReflowCarryover {
     block_id: BlockId,
     lines: Vec<StyledLine>,
     truncated_before: bool,
+    /// How many leading rows of `lines` are frozen, i.e. not owned by the live grid.
+    frozen_rows: usize,
+    /// Absolute grid row where the frozen prefix ends. The live grid range is clamped up to it,
+    /// and it is re-established on every reflow because a reflow moves the grid underneath.
+    seam_absolute: i64,
 }
 
 const TERMINAL_REPLY_EVENT_LIMIT: usize = 64;
@@ -310,6 +355,9 @@ fn anchor_block_at_cursor_locked(state: &mut TerminalSurfaceState, block_id: Blo
             min_absolute_line: history.saturating_add(cursor_line),
             output_boundary_confirmed: true,
             alt_entry_absolute: None,
+            prefix_truncated: false,
+            frame_floor: None,
+            frame_height: None,
             geometry_epoch,
         },
     );
@@ -379,6 +427,9 @@ impl TerminalSurfaceHandle {
         let revision = {
             let mut state = self.inner.lock();
             let TerminalSurfaceState { term, parser, .. } = &mut *state;
+            // Set when this chunk wrote a frame that reaches the floor the last resize recorded:
+            // the previous frame's reflowed remnant is then superseded and must stop rendering.
+            let mut superseded_frame_remnant: Option<BlockId> = None;
             let alt_screen_before = term.mode().contains(TermMode::ALT_SCREEN);
             let history_before = i64::try_from(term.grid().history_size()).unwrap_or(i64::MAX);
             let cursor_line_before = i64::from(term.grid().cursor.point.line.0);
@@ -461,7 +512,41 @@ impl TerminalSurfaceHandle {
                     } else {
                         anchor.absolute_line
                     };
-                    anchor.min_absolute_line = anchor.min_absolute_line.min(reached_min_output);
+                    match anchor.frame_floor {
+                        // The last resize re-wrapped this live region, so the extent's top is the
+                        // reflowed head of the previous frame rather than the top of the frame
+                        // the program is about to write. This chunk's damage reaching the floor
+                        // the program still believes in proves it re-rendered the whole region:
+                        // the program's own frame top now supersedes the extent's sticky maximum.
+                        Some(floor) if reached_min_output <= floor => {
+                            anchor.min_absolute_line =
+                                reached_min_output.min(anchor.max_absolute_line);
+                            // `absolute_line` bounds the frame start from above, so it has to move
+                            // with the extent: the block's output now starts at the program's own
+                            // frame top, not at the reflowed head the resize parked there.
+                            anchor.absolute_line =
+                                anchor.absolute_line.max(anchor.min_absolute_line);
+                            anchor.frame_floor = None;
+                            anchor.frame_height = None;
+                            superseded_frame_remnant = Some(block_id);
+                        }
+                        _ => {
+                            anchor.min_absolute_line =
+                                anchor.min_absolute_line.min(reached_min_output);
+                        }
+                    }
+                }
+            }
+            if let Some(block_id) = superseded_frame_remnant {
+                // The program re-rendered its frame, so the previous frame's remnant the last
+                // resize parked in the carry-over is superseded: stop rendering it as the block's
+                // prefix. Its lines are kept — they are still the only copy of rows that left the
+                // retained window, and the alternate-screen crash freeze reads them — but the live
+                // grid is now the single owner of the frame.
+                if let Some(carry) = state.reflow_carryover.as_mut()
+                    && carry.block_id == block_id
+                {
+                    carry.frozen_rows = 0;
                 }
             }
             state.revision = state.revision.wrapping_add(1).max(1);
@@ -496,6 +581,9 @@ impl TerminalSurfaceHandle {
             min_absolute_line: history.saturating_add(cursor_line).saturating_add(1),
             output_boundary_confirmed: false,
             alt_entry_absolute: None,
+            prefix_truncated: false,
+            frame_floor: None,
+            frame_height: None,
             geometry_epoch: state.geometry_epoch,
         };
         state.active_block = Some(block_id);
@@ -559,9 +647,13 @@ impl TerminalSurfaceHandle {
     ///
     /// A resize must never collapse a running command's block: Warp keeps block content in a
     /// per-block model, so reflowing the shared grid cannot lose it. The equivalent guarantee
-    /// here is captured in two steps — the still-resolvable output range is frozen into the
-    /// block's carry-over before the reflow, and afterwards the block is re-anchored at its
-    /// cursor so newly streamed rows resolve under the new geometry instead of reporting loss.
+    /// here is to keep exactly ONE owner of the block's rows. The reflowed grid is that owner
+    /// whenever it still resolves the block's output: the block extent is then re-pointed at the
+    /// relocated rows, so widening/unwrapping applies to already-streamed content exactly like a
+    /// real terminal, and no copy exists that a later frame could stack on top of the grid.
+    /// Only when the grid genuinely cannot resolve those rows (they left the retained window, or
+    /// the capture exceeds [`RELOCATION_ROW_LIMIT`]) are the frozen pre-reflow shapes kept as the
+    /// block's prefix, above a seam the live grid range is never allowed to cross.
     #[allow(clippy::must_use_candidate)]
     pub fn resize(&self, dimensions: TerminalDimensions, max_live_lines: usize) -> u64 {
         let mut state = self.inner.lock();
@@ -571,6 +663,38 @@ impl TerminalSurfaceHandle {
         {
             return state.revision;
         }
+        // How tall the live region was in the geometry the program rendered it at. A reflow
+        // re-wraps that region and inflates its physical row count, but the program keeps
+        // addressing it by the shape of its own last render, so its next frame still starts this
+        // many rows above the cursor — that is the floor the extent's top must be re-derived
+        // from. Read it before the reflow moves anything.
+        //
+        // Measured to the CURSOR, not to the extent's sticky maximum. The program addresses its
+        // frame as `cursor - own_height + 1`, and the sticky maximum is a lower bound that lags
+        // the cursor: a widening step shrinks the frame upward and leaves its old bottom row
+        // behind, so `max - min + 1` reports one row too many. A floor derived from that sits one
+        // row ABOVE the program's real frame top, `reached_min_output <= floor` then never holds
+        // and the reflowed remnant keeps rendering above the live frame — the residual duplicate
+        // of a drag's widening leg.
+        //
+        // Reused verbatim while a floor is already armed. That means the program has not written
+        // since the last resize, so its own idea of the frame height is unchanged — and the
+        // extent has since been reflowed, which makes re-measuring it report the inflated height
+        // instead. A drag emits a resize per UI frame, so this is the common case, not a corner.
+        let pre_reflow_cursor_absolute = i64::try_from(state.term.grid().history_size())
+            .unwrap_or(i64::MAX)
+            .saturating_add(i64::from(state.term.grid().cursor.point.line.0));
+        let pre_reflow_frame_height = state
+            .active_block
+            .and_then(|block_id| state.anchors.get(&block_id).copied())
+            .map(|anchor| {
+                anchor.frame_height.unwrap_or_else(|| {
+                    pre_reflow_cursor_absolute
+                        .saturating_sub(anchor.min_absolute_line)
+                        .saturating_add(1)
+                        .max(1)
+                })
+            });
         let planned_carryover = plan_reflow_carryover(&mut state, max_live_lines);
         state.term.resize(size);
         // Reflow marks the whole grid damaged; no observer saw that state, so reset it to
@@ -580,18 +704,58 @@ impl TerminalSurfaceHandle {
         // 0, which drags the block anchor above its carry-over seam and duplicates rows in
         // every post-resize frame.
         sync_damage_tracker_baseline(&mut state.term);
-        // The reflowed grid is authoritative for everything still adjacent to the cursor:
-        // relocate the captured rows there so widening takes effect for already-streamed
-        // content too (a real terminal unwraps history), falling back to the frozen shapes
-        // only when the sequence cannot be found unambiguously.
-        let carryover = materialize_reflow_carryover(&mut state, planned_carryover);
-        merge_reflow_carryover(&mut state, carryover, max_live_lines);
+        // Where does the reflowed grid still hold the block's own output?
+        let relocated_start = relocate_reflow_extent(&mut state, planned_carryover.as_ref());
         state.geometry_epoch = state.geometry_epoch.wrapping_add(1).max(1);
-        if let Some(block_id) = state.active_block
-            && !state.term.mode().contains(TermMode::ALT_SCREEN)
-        {
-            anchor_block_at_cursor_locked(&mut state, block_id);
+        let history = i64::try_from(state.term.grid().history_size()).unwrap_or(i64::MAX);
+        let cursor_absolute =
+            history.saturating_add(i64::from(state.term.grid().cursor.point.line.0));
+        let alt_screen_active = state.term.mode().contains(TermMode::ALT_SCREEN);
+        if let Some(relocated) = relocated_start {
+            // The grid owns the block's output again: point the extent at the relocated rows
+            // instead of copying them. Anything an earlier geometry change could not resolve
+            // stays the frozen prefix above this seam.
+            let seam = history.saturating_add(i64::from(relocated.first_row));
+            let geometry_epoch = state.geometry_epoch;
+            if let Some(block_id) = state.active_block
+                && let Some(anchor) = state.anchors.get_mut(&block_id)
+            {
+                // The relocated rows are the block's own output in the NEW geometry, so the
+                // extent is re-pointed at them rather than re-anchored at the cursor. The epoch
+                // must move with it: it is what tells the frame resolver that these coordinates
+                // belong to the current reflow instead of a stale one.
+                anchor.absolute_line = seam;
+                anchor.min_absolute_line = seam;
+                anchor.max_absolute_line = cursor_absolute;
+                anchor.output_boundary_confirmed = true;
+                anchor.prefix_truncated |= planned_carryover
+                    .as_ref()
+                    .is_some_and(|planned| planned.truncated_before);
+                anchor.geometry_epoch = geometry_epoch;
+            }
+            record_relocated_capture(&mut state, relocated.lines, seam, max_live_lines);
             state.term.reset_damage();
+        } else {
+            let carryover = freeze_unresolvable_capture(&state, planned_carryover);
+            merge_frozen_capture(&mut state, carryover, max_live_lines, cursor_absolute);
+            if let Some(block_id) = state.active_block
+                && !alt_screen_active
+            {
+                anchor_block_at_cursor_locked(&mut state, block_id);
+                state.term.reset_damage();
+            }
+        }
+        // Record the live frame surface's floor for both paths — including the frozen one, whose
+        // re-anchor above deliberately drops it. The reflow re-wrapped the region, so the grid's
+        // idea of where the frame starts (the reflowed head) is not the program's; the program's
+        // is its own last render height above the cursor. See `BlockAnchor::frame_floor`.
+        if let Some(height) = pre_reflow_frame_height
+            && !alt_screen_active
+            && let Some(block_id) = state.active_block
+            && let Some(anchor) = state.anchors.get_mut(&block_id)
+        {
+            anchor.frame_height = Some(height);
+            anchor.frame_floor = Some(cursor_absolute.saturating_sub(height).saturating_add(1));
         }
         state.revision = state.revision.wrapping_add(1).max(1);
         state.revision
@@ -655,10 +819,23 @@ impl TerminalSurfaceHandle {
 
         let (mut lines, mut truncated_before) = match state.reflow_carryover.take() {
             Some(carry) if Some(carry.block_id) == state.active_block => {
-                (carry.lines, carry.truncated_before)
+                if alt_screen_active {
+                    // Crash path: the TUI died holding the alternate screen, so the primary grid
+                    // is unreachable and this capture is the only place the block's own output
+                    // still exists — including the rows the grid owned before the swap.
+                    (carry.lines, carry.truncated_before)
+                } else {
+                    // The primary grid is reachable again; it resolves everything the reflow left
+                    // resolvable, so only the frozen prefix is a prefix here.
+                    let frozen = carry.frozen_rows.min(carry.lines.len());
+                    let mut lines = carry.lines;
+                    lines.truncate(frozen);
+                    (lines, carry.truncated_before)
+                }
             }
             _ => (Vec::new(), false),
         };
+        truncated_before |= anchor.is_some_and(|anchor| anchor.prefix_truncated);
         let mut output_start_line = 0usize;
 
         if alt_screen_active {
@@ -776,7 +953,18 @@ fn frame_for_block_locked(
         .as_ref()
         .filter(|carry| Some(carry.block_id) == active_block);
     let carry_truncated = carried.is_some_and(|carry| carry.truncated_before);
-    let carried_lines = carried.map_or(Vec::new(), |carry| carry.lines.clone());
+    // Only a carry-over that still owns a frozen prefix has a seam to defend. Without one the
+    // seam is a stale coordinate from the reflow that produced the carry-over, and clamping to
+    // it would drag the frame's start back up into rows the program has already rewritten.
+    let carry_seam = carried
+        .filter(|carry| carry.frozen_rows > 0)
+        .map(|carry| carry.seam_absolute);
+    // Only the frozen rows are the block's prefix. Rows the reflowed grid still owns are rendered
+    // from the grid range below, which the extent was re-pointed at; rendering the copy as well
+    // is the duplicate this iteration removes.
+    let carried_lines = carried.map_or(Vec::new(), |carry| {
+        carry.lines[..carry.frozen_rows.min(carry.lines.len())].to_vec()
+    });
     let has_prefix = !carried_lines.is_empty();
     let anchor = active_block.and_then(|block_id| state.anchors.get(&block_id).copied());
     let (start_line, anchor_truncated) =
@@ -815,6 +1003,18 @@ fn frame_for_block_locked(
             start_line.min(candidate)
         }
         _ => start_line,
+    };
+    // The frozen prefix owns every row above its seam. A cursor-addressed redraw can drag the
+    // active extent back up into rows an earlier reflow could not resolve, and without this the
+    // frame would render those rows twice: once from the frozen prefix and once from the grid.
+    // Clamping (rather than dropping carried rows) is what keeps the frozen content intact —
+    // it exists nowhere else in the new geometry.
+    let start_line = match carry_seam {
+        Some(seam) => {
+            let seam_relative = seam.saturating_sub(history);
+            start_line.max(i32::try_from(seam_relative).unwrap_or(i32::MAX))
+        }
+        None => start_line,
     };
     let end_line = anchor.map_or(state.term.grid().cursor.point.line.0, |anchor| {
         if anchor.geometry_epoch == state.geometry_epoch {
@@ -909,7 +1109,10 @@ fn frame_for_block_locked(
             alt_screen: alt_screen_active,
         });
     }
-    let truncated_before = anchor_truncated || carry_truncated || (!has_prefix && front_loss > 0);
+    let truncated_before = anchor_truncated
+        || carry_truncated
+        || anchor.is_some_and(|anchor| anchor.prefix_truncated)
+        || (!has_prefix && front_loss > 0);
     let modes = terminal_modes(*state.term.mode());
     let cursor = terminal_cursor_position(&state.term);
     let damage = take_damage(&mut state.term);
@@ -1011,33 +1214,114 @@ fn logical_unit_texts(rows: &[StyledLine]) -> Vec<String> {
     units
 }
 
-/// Re-materialize the planned rows from the reflowed grid when their exact logical sequence
-/// sits flush above the cursor there. Reflow moves content with the cursor, so the block tail
-/// stays adjacent to it; matching the full logical sequence makes a false positive require
-/// foreign content duplicating the whole captured block.
-fn materialize_reflow_carryover(
+/// Canonical comparison form of a logical line for relocation.
+///
+/// A re-wrap splits padded lines at cell boundaries and row materialization drops each row's
+/// trailing unpainted cells, so the only content a wrap can lose between two materializations
+/// is runs of blanks — the wrap point can land inside a padding run (right-aligned box borders,
+/// status bars, progress panels: the padding every full-width TUI emits). Collapsing blank runs
+/// makes the sequence comparison exact across any re-wrap while keeping the relocation guard:
+/// foreign content still has to reproduce the whole block sequence to hijack the match.
+fn relocation_unit_key(unit: &str) -> String {
+    unit.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Does the scanned window's logical sequence resolve the planned capture?
+///
+/// Three legitimate shapes, in narrowing order of subtlety:
+///
+/// 1. **Exact** — the reflowed units equal the planned units.
+/// 2. **Continuation into the cursor row** — the plan excludes the cursor row, so the bottom
+///    edge of one side is cut mid-line: either the reflow wrapped the last captured logical
+///    line (the window's bottom unit is a prefix of the planned one), or an earlier relocation
+///    already left the plan's last unit cut mid-line and this reflow merged it back together
+///    (the window's bottom unit extends the planned one). Either way one bottom unit is a
+///    proper prefix of the other and nothing else may differ.
+/// 3. **Extra head below the capture** — the excluded cursor row opens a logical line whose
+///    head the reflow pulled up to just below the captured range (the shrink in the recorded
+///    `rich` repro wraps the region's bottom border this way), so the window holds the whole
+///    planned sequence followed by one cut-off unit.
+///
+/// Shapes 2 and 3 are only valid when the window's bottom row is itself wrap-continued — that
+/// is the physical proof the excluded cursor row participates in the bottom unit. Anything else
+/// must not match: a loose prefix tolerance would let foreign content hijack the relocation.
+fn relocation_units_match(units: &[String], expected: &[String], bottom_row_wrapped: bool) -> bool {
+    if units == expected {
+        return true;
+    }
+    if !bottom_row_wrapped {
+        return false;
+    }
+    if units.len() == expected.len() {
+        let (w_last, w_prefix) = units.split_last().expect("non-empty checked by equality");
+        let (e_last, e_prefix) = expected.split_last().expect("non-empty expected units");
+        return w_prefix == e_prefix
+            && w_last.len() != e_last.len()
+            && (e_last.starts_with(w_last.as_str()) || w_last.starts_with(e_last.as_str()));
+    }
+    if units.len() == expected.len() + 1 {
+        let (_extra, prefix) = units.split_last().expect("len is expected.len() + 1 >= 1");
+        return prefix == expected;
+    }
+    false
+}
+
+/// A captured extent re-materialized from the reflowed grid: where it starts and what it holds.
+struct RelocatedExtent {
+    first_row: i32,
+    lines: Vec<StyledLine>,
+}
+
+/// Locate the planned rows in the reflowed grid when their exact logical sequence sits flush
+/// above the cursor there, returning them re-materialized at the new width.
+///
+/// Reflow moves content with the cursor, so the block tail stays adjacent to it; matching the
+/// full logical sequence makes a false positive require foreign content duplicating the whole
+/// captured block. Reporting the *location* rather than only a copy is what keeps the grid the
+/// single owner of the block's rows: the caller re-points the block extent at these rows instead
+/// of stacking a frozen duplicate above them.
+///
+/// The plan deliberately excludes the cursor row, but a narrowing reflow can make that row the
+/// wrap continuation of a logical line whose head lies inside the captured range (or open a new
+/// logical line whose head the reflow pulled up under the capture). The scanned window then
+/// holds the expected sequence plus one cut-off unit at its bottom edge, so two continuation
+/// shapes are accepted beyond exact equality — see [`relocation_units_match`]. Rejecting them
+/// would freeze every shrinking resize of a wrapped live region and stack a stale-width
+/// duplicate above the live grid on each subsequent drag.
+///
+/// `None` means the grid genuinely cannot resolve the capture, so the caller must keep the
+/// frozen pre-reflow shapes instead.
+fn relocate_reflow_extent(
     state: &mut TerminalSurfaceState,
-    planned: Option<PlannedCarryover>,
-) -> Option<PlannedCarryover> {
+    planned: Option<&PlannedCarryover>,
+) -> Option<RelocatedExtent> {
     let planned = planned?;
     if state.term.mode().contains(TermMode::ALT_SCREEN) {
         // Alt-grid rows are never transcript content; keep the primary shapes as captured.
-        return Some(planned);
+        return None;
     }
     let term = &mut state.term;
     if planned.lines.is_empty() || planned.lines.len() > RELOCATION_ROW_LIMIT {
-        return Some(planned);
+        return None;
     }
     // Reflow changes how many physical rows the same logical lines occupy (widening merges
     // soft-wrapped rows, narrowing splits them), so sequences are compared as LOGICAL units:
     // consecutive physical rows chained by the wrap flag concatenate into one unit.
-    let expected_text = logical_unit_texts(&planned.lines).join("\u{1}");
+    let expected_units: Vec<String> = logical_unit_texts(&planned.lines)
+        .iter()
+        .map(|unit| relocation_unit_key(unit))
+        .collect();
+    // A shrink can wrap the excluded cursor row's logical line so the window legitimately
+    // carries one extra cut-off unit (or a shortened bottom unit); the length guard must not
+    // fire before that shape is reachable.
+    let expected_len = expected_units.iter().map(String::len).sum::<usize>();
+    let max_unit_len = expected_units.iter().map(String::len).max().unwrap_or(0);
     let cursor_row = i64::from(term.grid().cursor.point.line.0);
     // Never scan into scrollback rows alacritty has not allocated; indexing those panics.
     let lowest_line = i64::from(term.grid().topmost_line().0);
     let scan_rows = planned.lines.len().saturating_mul(2) + RELOCATION_ROW_SLACK;
     let Ok(scan_limit) = i64::try_from(scan_rows) else {
-        return Some(planned);
+        return None;
     };
     let mut window: Vec<StyledLine> = Vec::with_capacity(scan_rows);
     let mut matched_extent: Option<i64> = None;
@@ -1050,59 +1334,147 @@ fn materialize_reflow_carryover(
         window.insert(0, styled_line_from_grid(term, grid_line));
         // The window only grows, so once its text exceeds the target no further extension
         // can match.
-        let joined = logical_unit_texts(&window).join("\u{1}");
-        if joined == expected_text {
+        let units: Vec<String> = logical_unit_texts(&window)
+            .iter()
+            .map(|unit| relocation_unit_key(unit))
+            .collect();
+        if relocation_units_match(
+            &units,
+            &expected_units,
+            window.last().is_some_and(|l| l.wrapped),
+        ) {
             matched_extent = Some(offset);
             break;
         }
-        if joined.len() > expected_text.len() {
+        let joined_len = units.iter().map(String::len).sum::<usize>();
+        if joined_len > expected_len.saturating_add(max_unit_len) {
             break;
         }
     }
-    let Some(extent) = matched_extent else {
-        return Some(planned);
-    };
-    let first_row = i32::try_from(cursor_row.saturating_sub(extent)).unwrap_or(i32::MIN);
-    let relocated = (first_row..i32::try_from(cursor_row).unwrap_or(i32::MAX))
+    let extent = matched_extent?;
+    let first_row = i32::try_from(cursor_row.saturating_sub(extent)).ok()?;
+    let lines = (first_row..i32::try_from(cursor_row).unwrap_or(i32::MAX))
         .map(|grid_line| styled_line_from_grid(term, grid_line))
         .collect::<Vec<_>>();
-    Some(PlannedCarryover {
-        block_id: planned.block_id,
-        lines: relocated,
-        truncated_before: planned.truncated_before,
-    })
+    Some(RelocatedExtent { first_row, lines })
 }
 
-fn merge_reflow_carryover(
+/// Turn a capture the reflowed grid could not resolve into the frozen prefix to keep, verbatim.
+fn freeze_unresolvable_capture(
+    state: &TerminalSurfaceState,
+    planned: Option<PlannedCarryover>,
+) -> Option<PlannedCarryover> {
+    // Alt-grid rows are never transcript content; an earlier primary carry-over stays valid.
+    if state.term.mode().contains(TermMode::ALT_SCREEN) {
+        return None;
+    }
+    planned
+}
+
+/// Swap in the reflowed grid's own copy of the block's output.
+///
+/// The copy is not a prefix — the block extent points at the grid rows themselves — so it only
+/// replaces the previous geometry's grid-owned rows and stays invisible to live frames. Any
+/// frozen prefix an earlier reflow left behind is preserved in front of it.
+fn record_relocated_capture(
+    state: &mut TerminalSurfaceState,
+    lines: Vec<StyledLine>,
+    seam_absolute: i64,
+    max_live_lines: usize,
+) {
+    let Some(block_id) = state
+        .reflow_carryover
+        .as_ref()
+        .map(|carry| carry.block_id)
+        .or(state.active_block)
+    else {
+        return;
+    };
+    let (mut frozen, truncated_before, frozen_rows) = match state.reflow_carryover.take() {
+        Some(mut carry) if carry.block_id == block_id => {
+            let frozen_rows = carry.frozen_rows.min(carry.lines.len());
+            carry.lines.truncate(frozen_rows);
+            (carry.lines, carry.truncated_before, frozen_rows)
+        }
+        _ => (Vec::new(), false, 0),
+    };
+    if lines.is_empty() && frozen.is_empty() && !truncated_before {
+        return;
+    }
+    frozen.extend(lines);
+    let (lines, truncated_before, frozen_rows) =
+        bound_carryover_lines(frozen, truncated_before, frozen_rows, max_live_lines);
+    state.reflow_carryover = Some(ReflowCarryover {
+        block_id,
+        lines,
+        truncated_before,
+        frozen_rows,
+        seam_absolute,
+    });
+}
+
+/// Append a capture the reflowed grid could not resolve. Those rows become part of the frozen
+/// prefix — they exist nowhere else in the new geometry — and the seam moves to the cursor row
+/// the block was just re-anchored at.
+fn merge_frozen_capture(
     state: &mut TerminalSurfaceState,
     carryover: Option<PlannedCarryover>,
     max_live_lines: usize,
+    seam_absolute: i64,
 ) {
     let Some(carryover) = carryover else {
+        // Nothing new was captured, but the reflow still moved the grid underneath an existing
+        // frozen prefix, so its seam has to be re-established.
+        if let Some(carry) = state.reflow_carryover.as_mut() {
+            carry.seam_absolute = seam_absolute;
+        }
         return;
     };
-    match state.reflow_carryover.take() {
+    let (mut lines, truncated_before, previous_frozen_rows) = match state.reflow_carryover.take() {
         Some(mut carry) if carry.block_id == carryover.block_id => {
-            carry.lines.extend(carryover.lines);
-            if carry.lines.len() > max_live_lines.max(1) {
-                let excess = carry.lines.len() - max_live_lines.max(1);
-                carry.lines.drain(..excess);
-                carry.truncated_before = true;
-            }
-            carry.truncated_before |= carryover.truncated_before;
-            state.reflow_carryover = Some(carry);
+            let frozen_rows = carry.frozen_rows.min(carry.lines.len());
+            // The grid-owned tail is about to be re-captured as frozen shapes: it was reflowed
+            // again and this time could not be resolved, so keeping both would duplicate it.
+            carry.lines.truncate(frozen_rows);
+            (carry.lines, carry.truncated_before, frozen_rows)
         }
-        _ => {
-            if carryover.lines.is_empty() && !carryover.truncated_before {
-                return;
-            }
-            state.reflow_carryover = Some(ReflowCarryover {
-                block_id: carryover.block_id,
-                lines: carryover.lines,
-                truncated_before: carryover.truncated_before,
-            });
-        }
+        _ => (Vec::new(), false, 0),
+    };
+    let newly_frozen = carryover.lines.len();
+    lines.extend(carryover.lines);
+    let truncated_before = truncated_before | carryover.truncated_before;
+    if lines.is_empty() && !truncated_before {
+        return;
     }
+    let frozen_rows = previous_frozen_rows.saturating_add(newly_frozen);
+    let (lines, truncated_before, frozen_rows) =
+        bound_carryover_lines(lines, truncated_before, frozen_rows, max_live_lines);
+    state.reflow_carryover = Some(ReflowCarryover {
+        block_id: carryover.block_id,
+        lines,
+        truncated_before,
+        frozen_rows,
+        seam_absolute,
+    });
+}
+
+/// Enforce the retention budget, reporting the loss as a front gap. Draining the front removes
+/// frozen rows (they are the oldest), so the frozen boundary moves down with them.
+fn bound_carryover_lines(
+    mut lines: Vec<StyledLine>,
+    truncated_before: bool,
+    frozen_rows: usize,
+    max_live_lines: usize,
+) -> (Vec<StyledLine>, bool, usize) {
+    let mut truncated_before = truncated_before;
+    let mut frozen_rows = frozen_rows.min(lines.len());
+    if lines.len() > max_live_lines.max(1) {
+        let excess = lines.len() - max_live_lines.max(1);
+        lines.drain(..excess);
+        frozen_rows = frozen_rows.saturating_sub(excess);
+        truncated_before = true;
+    }
+    (lines, truncated_before, frozen_rows)
 }
 
 /// Realign alacritty's damage bookkeeping after operations that invalidate it. `Term::resize`
@@ -2500,5 +2872,514 @@ mod tests {
             45,
             "no content may stay clipped at the stale width: {full_row:?}"
         );
+    }
+
+    // A running `rich` Live region redraws itself with `cursor_up` + rewrite, so the active
+    // extent grows back upward after a resize. Freezing that region into a carry-over while the
+    // reflowed grid kept the very same rows made every resize stack another copy of the report
+    // above the live one — three resizes, three copies in `dups.png`.
+    #[test]
+    fn resize_never_stacks_a_rich_live_region() {
+        let surface = TerminalSurfaceHandle::new(
+            TerminalDimensions {
+                cols: 40,
+                rows: 12,
+                ..TerminalDimensions::default()
+            },
+            1_000,
+        );
+        let block = BlockId::new();
+        surface.begin_block(block);
+        surface.reanchor_block_at_cursor(block);
+
+        // rich Live: `cursor_up(rows)` then rewrite the region, leaving the cursor below it.
+        let render = |tag: &str, rows: usize| {
+            let mut bytes = Vec::new();
+            if tag != "gen0" {
+                bytes.extend_from_slice(format!("\x1b[{rows}A").as_bytes());
+            }
+            for index in 0..rows {
+                bytes.extend_from_slice(format!("{tag}-row-{index}\r\n").as_bytes());
+            }
+            bytes
+        };
+        let occurrences = |lines: &[String], needle: &str| {
+            lines.iter().filter(|line| line.contains(needle)).count()
+        };
+
+        surface.advance(&render("gen0", 5));
+        for (index, columns) in [(1usize, 44u16), (2, 48), (3, 36)] {
+            surface.resize(
+                TerminalDimensions {
+                    cols: columns,
+                    rows: 12,
+                    ..TerminalDimensions::default()
+                },
+                200,
+            );
+            let tag = format!("gen{index}");
+            surface.advance(&render(&tag, 5));
+            let plain = frame_plain_lines(&surface, 200);
+            for row in 0..5 {
+                assert_eq!(
+                    occurrences(&plain, &format!("{tag}-row-{row}")),
+                    1,
+                    "resize {index} must not stack the live region: {plain:?}"
+                );
+            }
+            // The region is the whole block here, so a superseded render must be gone rather
+            // than kept as a second copy above the live one.
+            for stale in 0..index {
+                assert_eq!(
+                    occurrences(&plain, &format!("gen{stale}-row-")),
+                    0,
+                    "resize {index} resurrected an overwritten render: {plain:?}"
+                );
+            }
+        }
+    }
+
+    // Replays the recorded byte stream of a real `rich` Live panel across a widen (80x24 ->
+    // 90x28) and a shrink (90x28 -> 70x22). The shrink wraps every panel line, scrolls part of
+    // the region into history, and — before the wrap-aware relocation — used to fail the
+    // relocation search and freeze a stale-width copy of the panel on top of the live grid.
+    // Every later resize then stacked another frozen "snapshot", which is the user-reported
+    // duplication. The grid must stay the single owner: no frozen rows, one panel.
+    #[test]
+    fn replaying_real_rich_capture_keeps_the_grid_the_single_owner() {
+        let fixture = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/rich-live-resize-capture.txt"
+        ));
+        let chunks: Vec<(u16, u16, Vec<u8>)> = fixture
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                let mut parts = line.splitn(3, ' ');
+                let cols: u16 = parts.next().unwrap().parse().unwrap();
+                let rows: u16 = parts.next().unwrap().parse().unwrap();
+                let hex = parts.next().unwrap();
+                let bytes = (0..hex.len() / 2)
+                    .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
+                    .collect();
+                (cols, rows, bytes)
+            })
+            .collect();
+
+        let (cols, rows, bytes) = &chunks[0];
+        let surface = TerminalSurfaceHandle::new(
+            TerminalDimensions {
+                cols: *cols,
+                rows: *rows,
+                ..TerminalDimensions::default()
+            },
+            100_000,
+        );
+        let block = BlockId::new();
+        surface.begin_block(block);
+        surface.reanchor_block_at_cursor(block);
+        surface.advance(bytes);
+
+        let frozen_rows = |surface: &TerminalSurfaceHandle| {
+            surface
+                .inner
+                .lock()
+                .reflow_carryover
+                .as_ref()
+                .map_or(0, |carry| carry.frozen_rows.min(carry.lines.len()))
+        };
+        let title_occurrences = |lines: &[String]| {
+            lines
+                .iter()
+                .filter(|line| line.contains("yt_subs_api"))
+                .count()
+        };
+
+        for (index, (cols, rows, bytes)) in chunks.iter().enumerate().skip(1) {
+            surface.resize(
+                TerminalDimensions {
+                    cols: *cols,
+                    rows: *rows,
+                    ..TerminalDimensions::default()
+                },
+                100_000,
+            );
+            // The relocation must resolve the re-wrapped region instead of freezing it: the
+            // reflowed grid still holds every captured row, so a frozen copy would render it
+            // twice (the reported "snapshot" stacking).
+            assert_eq!(
+                frozen_rows(&surface),
+                0,
+                "resize {index} froze resolvable rows instead of relocating them"
+            );
+            let plain = frame_plain_lines(&surface, 100_000);
+            assert_eq!(
+                title_occurrences(&plain),
+                1,
+                "resize {index} must render the live panel exactly once: {plain:?}"
+            );
+            surface.advance(bytes);
+        }
+    }
+
+    // Program-agnostic wrap case: any full-width TUI pads its lines to the right border, and a
+    // narrowing reflow splits those lines inside the padding run. The relocation search must
+    // still resolve the region on EVERY consecutive shrink — the grid stays the single owner
+    // (no frozen rows), and the re-wrapped region renders exactly once — or every drag would
+    // stack another frozen-width "snapshot" above the live grid, the user-reported defect.
+    #[test]
+    fn consecutive_shrinks_of_a_padded_live_region_never_freeze_or_duplicate() {
+        let surface = TerminalSurfaceHandle::new(
+            TerminalDimensions {
+                cols: 80,
+                rows: 14,
+                ..TerminalDimensions::default()
+            },
+            10_000,
+        );
+        let block = BlockId::new();
+        surface.begin_block(block);
+        surface.reanchor_block_at_cursor(block);
+
+        // Six logical lines, each exactly 80 columns: a top border, four padded data rows, a
+        // bottom border. Padding runs are where a wrap split loses materialized blanks.
+        let mut text = String::from("╭─ header ");
+        text.push_str(&"-".repeat(69));
+        text.push_str("╮\r\n");
+        for row in 0..4 {
+            let body = format!("│ row {row} data");
+            text.push_str(&body);
+            text.push_str(&" ".repeat(78 - body.chars().count()));
+            text.push_str("│\r\n");
+        }
+        text.push('╰');
+        text.push_str(&"-".repeat(78));
+        text.push('╯');
+        let render = text.into_bytes();
+
+        surface.advance(&render);
+        let frozen_rows = |surface: &TerminalSurfaceHandle| {
+            surface
+                .inner
+                .lock()
+                .reflow_carryover
+                .as_ref()
+                .map_or(0, |carry| carry.frozen_rows.min(carry.lines.len()))
+        };
+        for (index, columns) in [(1usize, 66u16), (2, 52), (3, 44)] {
+            surface.resize(
+                TerminalDimensions {
+                    cols: columns,
+                    rows: 14,
+                    ..TerminalDimensions::default()
+                },
+                10_000,
+            );
+            assert_eq!(
+                frozen_rows(&surface),
+                0,
+                "shrink {index} to {columns} froze resolvable rows instead of relocating them"
+            );
+            let plain = frame_plain_lines(&surface, 10_000);
+            assert_eq!(
+                plain
+                    .iter()
+                    .filter(|line| line.contains("╭─ header "))
+                    .count(),
+                1,
+                "shrink {index} must render the live region exactly once: {plain:?}"
+            );
+            for row in 0..4 {
+                assert_eq!(
+                    plain
+                        .iter()
+                        .filter(|line| line.contains(&format!("│ row {row} data")))
+                        .count(),
+                    1,
+                    "shrink {index} lost or duplicated padded data row {row}: {plain:?}"
+                );
+            }
+            assert_eq!(
+                plain.iter().filter(|line| line.contains("╰")).count(),
+                1,
+                "shrink {index} lost or duplicated the bottom border: {plain:?}"
+            );
+        }
+    }
+
+    // A capture larger than RELOCATION_ROW_LIMIT cannot be located in the reflowed grid, so its
+    // rows stay frozen in the carry-over. The grid holds the same rows, so the frozen prefix and
+    // the live grid range must still never render them both.
+    #[test]
+    fn resize_never_stacks_a_capture_beyond_the_relocation_limit() {
+        let surface = TerminalSurfaceHandle::new(
+            TerminalDimensions {
+                cols: 40,
+                rows: 20,
+                ..TerminalDimensions::default()
+            },
+            100_000,
+        );
+        let block = BlockId::new();
+        surface.begin_block(block);
+        surface.reanchor_block_at_cursor(block);
+        for index in 0..600 {
+            surface.advance(format!("log-{index}\r\n").as_bytes());
+        }
+
+        surface.resize(
+            TerminalDimensions {
+                cols: 44,
+                rows: 20,
+                ..TerminalDimensions::default()
+            },
+            100_000,
+        );
+        surface.advance(b"tail-after-resize\r\n");
+        // A cursor-addressed redraw reaching above the cursor drags the extent back up, which is
+        // what made the frozen prefix and the grid range overlap.
+        surface.advance(b"\x1b[30Aredraw-above-cursor\r\n");
+        let plain = frame_plain_lines(&surface, 100_000);
+
+        let occurrences = |needle: &str| plain.iter().filter(|line| line.contains(needle)).count();
+        assert_eq!(
+            occurrences("log-599"),
+            1,
+            "the frozen prefix must not be rendered twice ({} lines)",
+            plain.len()
+        );
+        assert_eq!(
+            occurrences("tail-after-resize"),
+            1,
+            "post-resize output must appear exactly once ({} lines)",
+            plain.len()
+        );
+        // Frozen rows exist nowhere else in the new geometry: nothing may duplicate them, and
+        // nothing may drop them either.
+        assert_eq!(
+            plain.iter().filter(|line| line.starts_with("log-")).count(),
+            600,
+            "every frozen row must survive the resize ({} lines)",
+            plain.len()
+        );
+    }
+
+    // The user-reported defect, replayed from the real capture of the running `rich` panel.
+    //
+    // A resize re-wraps the live region in place, which inflates its physical row count, while
+    // `rich` keeps erasing from the height of its *own* last render (`LiveRender.position_cursor`
+    // moves up by the previous shape). The inflated head is left orphaned in the grid above the
+    // frame the program is about to rewrite, and the active extent used to grow up over that
+    // orphan: every resize then rendered the previous frame above the live one (`dups.png` —
+    // three resizes, three stacked copies). The extent's top must instead be re-derived from the
+    // program's own write, so the block renders the live panel exactly once after the redraw.
+    //
+    // The capture exercises both post-resize owners: chunk 2 (90x28 -> 70x22) and chunk 4
+    // (110x30 -> 60x20) resolve through the relocation path, while chunk 3 (70x22 -> 110x30)
+    // leaves four rows in the frozen carry-over prefix.
+    #[test]
+    fn post_resize_rich_redraw_replaces_the_reflowed_frame_instead_of_stacking_it() {
+        let fixture = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/rich-live-resize-capture-real.txt"
+        ));
+        let chunks: Vec<(u16, u16, Vec<u8>)> = fixture
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                let mut parts = line.splitn(3, ' ');
+                let cols: u16 = parts.next().unwrap().parse().unwrap();
+                let rows: u16 = parts.next().unwrap().parse().unwrap();
+                let hex = parts.next().unwrap();
+                let bytes = (0..hex.len() / 2)
+                    .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
+                    .collect();
+                (cols, rows, bytes)
+            })
+            .collect();
+
+        let (cols, rows, bytes) = &chunks[0];
+        let surface = TerminalSurfaceHandle::new(
+            TerminalDimensions {
+                cols: *cols,
+                rows: *rows,
+                ..TerminalDimensions::default()
+            },
+            100_000,
+        );
+        let block = BlockId::new();
+        surface.begin_block(block);
+        surface.reanchor_block_at_cursor(block);
+        surface.advance(bytes);
+
+        let occurrences = |lines: &[String], needle: &str| {
+            lines.iter().filter(|line| line.contains(needle)).count()
+        };
+        for (index, (cols, rows, bytes)) in chunks.iter().enumerate().skip(1) {
+            surface.resize(
+                TerminalDimensions {
+                    cols: *cols,
+                    rows: *rows,
+                    ..TerminalDimensions::default()
+                },
+                100_000,
+            );
+            surface.advance(bytes);
+            let plain = frame_plain_lines(&surface, 100_000);
+            // One panel: one title, one top border, one bottom border, one progress body row.
+            // A stacked copy of the previous frame loses at least one of these counts.
+            for needle in ["yt_subs_api", "\u{256d}", "\u{2570}", "OK: file-"] {
+                let count = occurrences(&plain, needle);
+                assert_eq!(
+                    count, 1,
+                    "resize {index} to {cols}x{rows} rendered {needle:?} {count} times: {plain:?}"
+                );
+            }
+            assert!(
+                plain.first().is_some_and(|line| line.contains('\u{256d}')),
+                "resize {index} to {cols}x{rows} does not start at the live panel's top border, so a reflowed head is still rendered above it: {plain:?}"
+            );
+        }
+    }
+
+    /// Parse a `cols rows hex` capture line into `(cols, rows, bytes)`.
+    fn parse_capture_fixture(fixture: &str) -> Vec<(u16, u16, Vec<u8>)> {
+        fixture
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                let mut parts = line.splitn(3, ' ');
+                let cols: u16 = parts.next().unwrap().parse().unwrap();
+                let rows: u16 = parts.next().unwrap().parse().unwrap();
+                let hex = parts.next().unwrap();
+                let bytes = (0..hex.len() / 2)
+                    .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
+                    .collect();
+                (cols, rows, bytes)
+            })
+            .collect()
+    }
+
+    /// The byte offset just past a refresh's leading `position_cursor` run: `CR`, `ERASE_IN_LINE`
+    /// and `CURSOR_UP` repeats, up to the first byte that starts the frame body.
+    fn position_cursor_run_len(refresh: &[u8]) -> usize {
+        let mut i = 0;
+        while i < refresh.len() {
+            if refresh[i] == b'\r' {
+                i += 1;
+            } else if refresh[i..].starts_with(b"\x1b[2K") || refresh[i..].starts_with(b"\x1b[1A") {
+                i += 4;
+            } else {
+                break;
+            }
+        }
+        i
+    }
+
+    /// A drag moves the window edge while the program keeps refreshing, so a resize lands
+    /// between two refreshes - and can land between a refresh's erase run and its rewrite. Warp
+    /// never lets the current frame become block scrollback (`specs/tui-output-redraw/TECH.md`),
+    /// so its live panel stays a single panel for the whole drag. Nexus cannot stop alacritty's
+    /// in-place reflow, so it re-establishes the same guarantee from the program's own write:
+    /// `rich` addresses its region by the height of its LAST render
+    /// (`LiveRender.position_cursor`), which the reflow invalidated, and its next frame therefore
+    /// lands a row off the reflowed head. Both legs of the sweep have to stay single-copy - the
+    /// widening leg is the one where the extent's sticky maximum lags the cursor and an
+    /// under-measured frame height leaves the remnant rendering for ever.
+    ///
+    /// The fixture is generated from the installed rich 15.0.0 by
+    /// `tests/fixtures/rich-live-drag-capture-137.py`, which models `Console.size` re-reading the
+    /// terminal size on every access, so the width change really does land mid-drag.
+    ///
+    /// Three properties of a real drag are exercised, because each one broke an earlier attempt:
+    /// * the resize lands between two refreshes (every case here);
+    /// * it also lands between a refresh's erase run and its rewrite (`split`);
+    /// * the UI resizes once per frame while rich refreshes a few times a second, so several
+    ///   resizes land between two refreshes (`drag_step`).
+    #[test]
+    fn dragging_the_window_never_stacks_the_live_frame() {
+        let refreshes = parse_capture_fixture(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/rich-live-drag-capture-real.txt"
+        )));
+        for (split, drag_step) in [
+            (false, 0u16),
+            (true, 0),
+            (false, 1),
+            (true, 1),
+            (false, 2),
+            (true, 2),
+            (false, 7),
+            (true, 7),
+        ] {
+            let (cols, rows, bytes) = &refreshes[0];
+            let surface = TerminalSurfaceHandle::new(
+                TerminalDimensions {
+                    cols: *cols,
+                    rows: *rows,
+                    ..TerminalDimensions::default()
+                },
+                100_000,
+            );
+            let block = BlockId::new();
+            surface.begin_block(block);
+            surface.reanchor_block_at_cursor(block);
+            surface.advance(bytes);
+            let mut settled_width = *cols;
+            for (index, (cols, rows, bytes)) in refreshes.iter().enumerate().skip(1) {
+                let apply = |cols: u16| {
+                    surface.resize(
+                        TerminalDimensions {
+                            cols,
+                            rows: *rows,
+                            ..TerminalDimensions::default()
+                        },
+                        100_000,
+                    );
+                };
+                let cut = if split {
+                    let cut = position_cursor_run_len(bytes);
+                    surface.advance(&bytes[..cut]);
+                    cut
+                } else {
+                    0
+                };
+                if drag_step == 0 {
+                    apply(*cols);
+                } else {
+                    // The edge sweeps through every intermediate width before the program's next
+                    // frame, so the terminal is resized repeatedly against one stale frame.
+                    let mut width = settled_width;
+                    while width != *cols {
+                        width = if width < *cols {
+                            (width + drag_step).min(*cols)
+                        } else {
+                            width.saturating_sub(drag_step).max(*cols)
+                        };
+                        apply(width);
+                    }
+                }
+                settled_width = *cols;
+                if split {
+                    surface.advance(&bytes[cut..]);
+                } else {
+                    surface.advance(bytes);
+                }
+                let plain = frame_plain_lines(&surface, 100_000);
+                // One panel: one title, one top border, one bottom border, one body row. A
+                // stacked copy of an earlier frame loses at least one of these counts.
+                for needle in ["yt_subs_api", "\u{256d}", "\u{2570}", "OK: file-0007"] {
+                    let count = plain.iter().filter(|line| line.contains(needle)).count();
+                    assert_eq!(
+                        count, 1,
+                        "drag step {index} at {cols}x{rows} (split={split}, drag_step={drag_step}) rendered {needle:?} {count} times: {plain:?}"
+                    );
+                }
+                assert!(
+                    plain.first().is_some_and(|line| line.contains('\u{256d}')),
+                    "drag step {index} at {cols}x{rows} (split={split}) does not start at the live panel's top border, so an earlier frame is still rendered above it: {plain:?}"
+                );
+            }
+        }
     }
 }
