@@ -381,6 +381,24 @@ def patch_element(path: Path) -> bool:
     return True
 
 
+def patch_highlighter_deprecated_usize_import(path: Path) -> bool:
+    """Drop the deprecated `std::usize` module import from a highlighter file.
+
+    Rust deprecated the `std::usize`/`std::u32`-style numeric modules, so upstream's
+    `use std::{..., usize}` makes every `usize::MIN`/`usize::MAX` in the file resolve to the
+    deprecated module constants and emits 8 warnings per build. Removing the import line makes
+    the same paths resolve to the primitive type's associated constants — a no-op semantically.
+    Idempotent: when the line is already absent the file is left untouched.
+    """
+    text = path.read_text()
+    if "\n    usize,\n" not in text:
+        return False
+    if text.count("\n    usize,\n") != 1:
+        raise RuntimeError(f"{path.name}: expected exactly one standalone usize import line")
+    path.write_text(text.replace("\n    usize,\n", "\n", 1))
+    return True
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("source_root", type=Path)
@@ -406,10 +424,25 @@ def main() -> int:
 
     state_changed = patch_state(state)
     element_changed = patch_element(element)
+    highlighter_roots = [root / "src/highlighter", root / "crates/ui/src/highlighter"]
+    highlighter_root = next(
+        (candidate for candidate in highlighter_roots if (candidate / "highlighter.rs").is_file()),
+        None,
+    )
+    if highlighter_root is None:
+        raise RuntimeError("gpui-component 0.5.1 highlighter sources not found")
+    highlighter_files = [
+        highlighter_root / "highlighter.rs",
+        highlighter_root / "diagnostics.rs",
+    ]
+    deprecation_changed = [
+        path.name for path in highlighter_files if patch_highlighter_deprecated_usize_import(path)
+    ]
     print(
         f"[nexus-semantic-input] gpui-component 0.5.1 patch ready "
         f"(state={'patched' if state_changed else 'already'}, "
-        f"element={'patched' if element_changed else 'already'})"
+        f"element={'patched' if element_changed else 'already'}, "
+        f"usize-import={'patched' if deprecation_changed else 'already'})"
     )
     return 0
 
