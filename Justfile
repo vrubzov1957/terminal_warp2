@@ -33,15 +33,44 @@ fmt-check:
 
 check:
     # cargo check --workspace --all-targets --all-features
-    ./scripts/cargo-nexus.sh check --workspace --all-targets --all-features
+    ./scripts/cargo-nexus.sh check --locked --workspace --all-targets --all-features
 
 test:
     # cargo test --workspace --all-features
-    ./scripts/cargo-nexus.sh test --workspace --all-features
+    ./scripts/cargo-nexus.sh test --locked --workspace --all-features
 
 clippy:
     # cargo clippy --workspace --all-targets --all-features -- -D warnings
-    ./scripts/cargo-nexus.sh clippy --workspace --all-targets --all-features -- -D warnings
+    ./scripts/cargo-nexus.sh clippy --locked --workspace --all-targets --all-features -- -D warnings
+
+# Windows command-execution recipes (handbook 13.3). They exist on every host because the
+# dependency-resolving wrapper is platform-neutral; the Windows-specific patches are only
+# *applied* on the platform that compiles them.
+windows-prepare:
+    ./scripts/prepare-portable-pty-windows-patch.sh
+
+windows-check:
+    ./scripts/cargo-nexus.sh check --locked --workspace --all-targets --all-features
+
+windows-test:
+    ./scripts/cargo-nexus.sh test --locked --workspace --all-features
+
+windows-clippy:
+    ./scripts/cargo-nexus.sh clippy --locked --workspace --all-targets --all-features -- -D warnings
+
+windows-release-build:
+    ./scripts/cargo-nexus.sh build --locked -p nexus-app --release
+
+# Thin alias: there is exactly one Windows packaging implementation, package-windows.sh.
+windows-package:
+    ./scripts/package-windows.sh
+
+windows-ci:
+    just fmt-check
+    just windows-check
+    just windows-test
+    just windows-clippy
+    just windows-release-build
 
 qa:
     ./scripts/check.sh
@@ -120,7 +149,7 @@ dev:
     ./scripts/dev-macos.sh
 
 release:
-    ./scripts/cargo-nexus.sh build -p nexus-app --release
+    ./scripts/cargo-nexus.sh build --locked -p nexus-app --release
 
 package-macos:
     ./scripts/package-macos.sh

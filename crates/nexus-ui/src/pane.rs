@@ -4430,6 +4430,9 @@ pub struct PaneView {
     tab_lineage_id: TabLineageId,
     session_start_cwd: PathBuf,
     session: Option<SessionHandle>,
+    /// Shell identity resolved once by `nexus-session` and carried on the attached `SessionIo`.
+    /// `None` before a session attaches; the UI then falls back to the configured executable.
+    resolved_shell_family: Option<ShellFamily>,
     terminal_surface: Option<TerminalSurfaceHandle>,
     terminal_surface_frame: Option<TerminalSurfaceFrame>,
     /// Latest coalesced redraw hint. PTY/model mutation owns terminal state; a wakeup must never
@@ -4959,6 +4962,7 @@ impl PaneView {
             config: config.clone(),
             services,
             session: None,
+            resolved_shell_family: None,
             terminal_surface: None,
             terminal_surface_frame: None,
             pending_terminal_wakeup: None,
@@ -5559,6 +5563,8 @@ impl PaneView {
             session_id,
             pane_id,
             bootstrap_elapsed,
+            shell_family,
+            shell_runtime: _,
             terminal,
             terminal_wakeups,
             snapshots,
@@ -5567,6 +5573,7 @@ impl PaneView {
             resize,
         } = io;
         self.session_id = session_id;
+        self.resolved_shell_family = Some(shell_family);
         self.controller = ErgonomicsController::new(session_id);
         self.snapshot = ProjectionSnapshot::empty(pane_id);
         self.snapshot.interaction_mode = InteractionMode::NativePrompt;
@@ -6748,13 +6755,19 @@ impl PaneView {
     }
 
     fn shell_family(&self) -> ShellFamily {
+        if let Some(family) = self.resolved_shell_family {
+            return family;
+        }
         self.config
             .shell
             .executable
             .as_ref()
             .and_then(|path| path.file_name())
             .and_then(|name| name.to_str())
-            .map_or(ShellFamily::Zsh, ShellFamily::from_executable_name)
+            .map_or(
+                DEFAULT_LOCAL_SHELL_FAMILY,
+                ShellFamily::from_executable_name,
+            )
     }
 
     fn intent_tip_shell_family(&self) -> ShellFamily {
@@ -27190,6 +27203,13 @@ fn remote_platform_label(platform: &str) -> String {
     }
 }
 
+/// Family assumed before a session attaches. POSIX keeps the historical Zsh default (macOS);
+/// Windows defaults to PowerShell 7, the preferred classic shell.
+#[cfg(windows)]
+const DEFAULT_LOCAL_SHELL_FAMILY: ShellFamily = ShellFamily::PowerShell;
+#[cfg(not(windows))]
+const DEFAULT_LOCAL_SHELL_FAMILY: ShellFamily = ShellFamily::Zsh;
+
 fn directory_change_command(shell: ShellFamily, current: &Path, target: &Path) -> String {
     let compact = if current.parent().is_some_and(|parent| parent == target) {
         PathBuf::from("..")
@@ -27210,6 +27230,13 @@ fn directory_change_command(shell: ShellFamily, current: &Path, target: &Path) -
             })
             .unwrap_or_else(|| compact.to_string_lossy().into_owned());
         return format!("Set-Location {quoted}");
+    }
+
+    if shell == ShellFamily::Cmd {
+        // `cmd.exe` gets a native command, never a POSIX `cd`. `cd /d` also changes the drive.
+        // Windows file names cannot contain `"`, so wrapping in double quotes is sufficient.
+        let value = compact.to_string_lossy();
+        return format!("cd /d \"{value}\"");
     }
 
     let value = compact.to_string_lossy();

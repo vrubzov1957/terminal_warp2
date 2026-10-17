@@ -3,7 +3,7 @@ use crate::{
 };
 use nexus_domain::{
     AppConfig, BlockId, CommandRejection, CommandSource, PaneId, PreparedCommand,
-    ProjectionSnapshot, SessionId, TerminalDimensions,
+    ProjectionSnapshot, SessionId, ShellFamily, ShellRuntime, TerminalDimensions,
 };
 use nexus_terminal::{
     ProjectionEngine, SynchronizedOutputConfig, SynchronizedOutputFlushReason,
@@ -31,6 +31,9 @@ const BYTE_QUEUE_CAPACITY: usize = 128;
 const WRITE_QUEUE_CAPACITY: usize = 256;
 const CORE_QUEUE_CAPACITY: usize = 64;
 const EVENT_QUEUE_CAPACITY: usize = 32;
+// Lifecycle requests are rare, must never be lost and must never wait behind user input, so they get
+// their own small lane instead of sharing the core queue (handbook §8.4).
+const LIFECYCLE_QUEUE_CAPACITY: usize = 4;
 /// One producer wakeup slot is intentional. A wakeup means “paint the newest model revision”,
 /// never “replay this historical frame”. This mirrors the architecture used by mature terminals.
 const TERMINAL_WAKEUP_QUEUE_CAPACITY: usize = 1;
@@ -311,12 +314,57 @@ pub enum SessionSpawnError {
     CloneReader(#[source] anyhow::Error),
     #[error("failed to take PTY writer: {0}")]
     TakeWriter(#[source] anyhow::Error),
+    /// The process containment Job Object could not be created or applied. Nexus never launches a
+    /// managed Windows shell without containment, so this is a hard failure.
+    #[error("process containment is unavailable: {0}")]
+    ProcessContainmentUnavailable(#[source] io::Error),
+    /// A session worker thread could not be started after the shell was spawned.
+    #[error("failed to start session worker '{worker}': {source}")]
+    StartWorker {
+        worker: &'static str,
+        #[source]
+        source: io::Error,
+    },
+}
+
+impl SessionSpawnError {
+    /// Stable launch stage (handbook §12.1). Wording may change; this name does not.
+    #[must_use]
+    pub const fn stage(&self) -> &'static str {
+        match self {
+            Self::ResolveProfile(_) => "ResolveShell",
+            Self::OpenPty(_) => "OpenPty",
+            Self::SpawnShell(_) => "SpawnShell",
+            Self::CloneReader(_) => "CloneReader",
+            Self::TakeWriter(_) => "TakeWriter",
+            Self::ProcessContainmentUnavailable(_) => "ProcessContainmentUnavailable",
+            Self::StartWorker { .. } => "StartWorker",
+        }
+    }
+
+    /// Stable, wording-independent error code (handbook §12.1).
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::ResolveProfile(_) => "NEXUS-WIN-RESOLVE-SHELL",
+            Self::OpenPty(_) => "NEXUS-WIN-OPEN-PTY",
+            Self::SpawnShell(_) => "NEXUS-WIN-SPAWN-SHELL",
+            Self::CloneReader(_) => "NEXUS-WIN-CLONE-READER",
+            Self::TakeWriter(_) => "NEXUS-WIN-TAKE-WRITER",
+            Self::ProcessContainmentUnavailable(_) => "NEXUS-WIN-JOB-ASSIGNMENT",
+            Self::StartWorker { .. } => "NEXUS-WIN-WORKER-START",
+        }
+    }
 }
 
 pub struct SessionIo {
     pub session_id: SessionId,
     pub pane_id: PaneId,
     pub bootstrap_elapsed: Duration,
+    /// Shell identity resolved once at launch; the UI reads this instead of guessing a family.
+    pub shell_family: ShellFamily,
+    /// Coarse runtime behind [`SessionIo::shell_family`].
+    pub shell_runtime: ShellRuntime,
     /// The one authoritative terminal emulator for presentation.
     pub terminal: TerminalSurfaceHandle,
     /// Latest-wins, bounded presentation wakeups. The UI reads the newest terminal revision.
@@ -355,11 +403,25 @@ struct SessionControl {
     session_id: SessionId,
     core_tx: flume::Sender<CoreCommand>,
     writer_tx: flume::Sender<Vec<u8>>,
-    killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+    /// Shared with the lifecycle supervisor so a force-stop can be performed off the caller's thread.
+    ///
+    /// Only the Unix drop path reads it from here: on Windows the Job Object owns tree termination and
+    /// the lifecycle supervisor holds its own reference, so the field would never be read.
+    #[cfg(not(windows))]
+    killer: Arc<Mutex<Box<dyn ChildKiller + Send + Sync>>>,
+    /// Requests on the dedicated lifecycle lane; see [`spawn_lifecycle_supervisor`].
+    lifecycle_tx: flume::Sender<LifecycleRequest>,
     /// OS pid of the spawned shell when the PTY backend reports it. The child was started
     /// with setsid, so its pid doubles as its process-group id; signalling the group reaps
-    /// grandchildren (dev servers and the like) that the single-pid killer would orphan.
+    /// grandchildren (dev servers and the like) that the single-pid killer would orphan. On
+    /// Windows the Job Object owns tree termination, so the pid is recorded only for logs.
+    #[cfg_attr(windows, allow(dead_code))]
     child_pid: Option<u32>,
+    /// Owning handle of the Job Object that contains this session's process tree. Keeping the
+    /// `Arc` alive keeps the raw handle valid for the child killer and makes `KILL_ON_JOB_CLOSE`
+    /// reap the whole tree when the last handle (this one) is dropped.
+    #[cfg(windows)]
+    _managed_job: Option<Arc<nexus_process::ManagedJob>>,
     /// Weak handles used to report live pipeline backpressure without keeping any queue alive.
     gauges: SessionChannelGauges,
     /// Dropping this sender disconnects the saturation watchdog's receiver, which is how the
@@ -370,14 +432,21 @@ struct SessionControl {
 
 impl Drop for SessionControl {
     fn drop(&mut self) {
+        // Cancellation only. Closing the pipeline (dropping `SessionIo`) disconnects the workers,
+        // which closes the PTY master. On Windows the managed Job Object's `KILL_ON_JOB_CLOSE`
+        // reaps the shell and every descendant when this control's last handle is dropped. Drop
+        // must never block on a native teardown or an OS process enumeration.
         let _ = self.core_tx.try_send(CoreCommand::Shutdown);
-        if let Some(pid) = self.child_pid {
-            // Best effort by design: `false` just means the group already exited. The shell
-            // was started with setsid (pid == pgid), so this reaches grandchildren that the
-            // single-pid killer below would orphan.
-            let _ = nexus_process::hangup_process_group(pid);
+        #[cfg(not(windows))]
+        {
+            if let Some(pid) = self.child_pid {
+                // Best effort by design: `false` just means the group already exited. The shell
+                // was started with setsid (pid == pgid), so this reaches grandchildren that the
+                // single-pid killer below would orphan.
+                let _ = nexus_process::hangup_process_group(pid);
+            }
+            let _ = self.killer.lock().kill();
         }
-        let _ = self.killer.get_mut().kill();
     }
 }
 
@@ -526,8 +595,25 @@ impl SessionHandle {
             .try_send(CoreCommand::AcknowledgeClipboard(request_id));
     }
 
+    /// Request a force-stop of the session's process tree.
+    ///
+    /// The request is queued on the session's dedicated lifecycle lane; the native termination runs
+    /// on the lifecycle supervisor, never on the calling thread (a GPUI caller must not block here).
+    /// Success means the request was accepted, not that the processes have exited — the child-wait
+    /// worker confirms the exit and the session publishes its final lifecycle state.
     pub fn terminate(&self) -> io::Result<()> {
-        self.inner.killer.lock().kill()
+        self.inner
+            .lifecycle_tx
+            .try_send(LifecycleRequest::ForceStop)
+            .map_err(|error| match error {
+                flume::TrySendError::Full(_) => {
+                    io::Error::new(io::ErrorKind::WouldBlock, "session lifecycle lane is busy")
+                }
+                flume::TrySendError::Disconnected(_) => io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "session lifecycle lane is closed",
+                ),
+            })
     }
 
     /// Current depth of every bounded queue in this session's pipeline.
@@ -630,10 +716,24 @@ impl SessionManager {
             total_ms = started_at.elapsed().as_millis(),
             "opened PTY"
         );
+        // Windows: create the managed Job Object *before* the shell can execute, then attach it
+        // atomically at CreateProcessW time (`PROC_THREAD_ATTRIBUTE_JOB_LIST`) so the shell and
+        // every descendant it creates are contained from the first instruction. There is no
+        // uncontained fallback: a failure to create the job fails the launch.
+        #[cfg(windows)]
+        let managed_job = nexus_process::ManagedJob::new_kill_on_close()
+            .map_err(SessionSpawnError::ProcessContainmentUnavailable)?;
+        let command = profile.command();
+        #[cfg(windows)]
+        let command = {
+            let mut command = command;
+            command.set_managed_job_handle(managed_job.as_raw_handle() as isize);
+            command
+        };
         let spawn_started_at = Instant::now();
         let child = pair
             .slave
-            .spawn_command(profile.command())
+            .spawn_command(command)
             .map_err(SessionSpawnError::SpawnShell)?;
         drop(pair.slave);
         let killer = child.clone_killer();
@@ -706,13 +806,25 @@ impl SessionManager {
             terminal_surface.advance(&restored_startup_output);
         }
 
+        // Every worker is started fallibly: a failure after the shell has spawned must not panic
+        // but return a staged error. The job (Windows) is dropped on the early return, which
+        // terminates the shell via `KILL_ON_JOB_CLOSE`; no partially usable session escapes.
         spawn_reader_worker(
             &session_id,
             &mut pty_reader,
             raw_terminal_tx,
             event_tx.clone(),
-        );
-        spawn_writer_worker(&session_id, &mut pty_writer, writer_rx, event_tx.clone());
+        )
+        .map_err(|source| SessionSpawnError::StartWorker {
+            worker: "pty-reader",
+            source,
+        })?;
+        spawn_writer_worker(&session_id, &mut pty_writer, writer_rx, event_tx.clone()).map_err(
+            |source| SessionSpawnError::StartWorker {
+                worker: "pty-writer",
+                source,
+            },
+        )?;
         spawn_terminal_model_worker(
             session_id,
             raw_terminal_rx,
@@ -721,13 +833,21 @@ impl SessionManager {
             frame_request_tx.clone(),
             frame_request_drain.clone(),
             event_tx.clone(),
-        );
+        )
+        .map_err(|source| SessionSpawnError::StartWorker {
+            worker: "terminal-model",
+            source,
+        })?;
         spawn_terminal_frame_gate(
             session_id,
             frame_request_rx,
             terminal_wakeup_tx,
             terminal_wakeup_drain,
-        );
+        )
+        .map_err(|source| SessionSpawnError::StartWorker {
+            worker: "terminal-frame-gate",
+            source,
+        })?;
         spawn_projection_worker(
             session_id,
             pane_id,
@@ -746,7 +866,11 @@ impl SessionManager {
             terminal_surface.clone(),
             frame_request_tx.clone(),
             frame_request_drain.clone(),
-        );
+        )
+        .map_err(|source| SessionSpawnError::StartWorker {
+            worker: "projection",
+            source,
+        })?;
         spawn_resize_worker(
             &session_id,
             master,
@@ -757,15 +881,40 @@ impl SessionManager {
             frame_request_tx,
             frame_request_drain,
             core_tx.clone(),
-        );
-        spawn_wait_worker(child, core_tx.clone(), event_tx);
+        )
+        .map_err(|source| SessionSpawnError::StartWorker {
+            worker: "resize",
+            source,
+        })?;
+        spawn_wait_worker(child, core_tx.clone(), event_tx).map_err(|source| {
+            SessionSpawnError::StartWorker {
+                worker: "child-wait",
+                source,
+            }
+        })?;
+
+        // The lifecycle lane is part of the session transport: like every other worker it is started
+        // fallibly, and a failure here rolls the whole session back (the job is dropped with it).
+        let killer = Arc::new(Mutex::new(killer));
+        let (lifecycle_tx, lifecycle_rx) =
+            flume::bounded::<LifecycleRequest>(LIFECYCLE_QUEUE_CAPACITY);
+        spawn_lifecycle_supervisor(&session_id, lifecycle_rx, Arc::clone(&killer)).map_err(
+            |source| SessionSpawnError::StartWorker {
+                worker: "lifecycle",
+                source,
+            },
+        )?;
 
         let control = Arc::new(SessionControl {
             session_id,
             core_tx,
             writer_tx: writer_tx.clone(),
-            killer: Mutex::new(killer),
+            #[cfg(not(windows))]
+            killer,
+            lifecycle_tx,
             child_pid: process_id,
+            #[cfg(windows)]
+            _managed_job: Some(managed_job),
             gauges,
             _watchdog_guard: watchdog_guard,
             _bootstrap_guard: profile.bootstrap_guard(),
@@ -780,6 +929,8 @@ impl SessionManager {
             session_id,
             pane_id,
             bootstrap_elapsed,
+            shell_family: profile.shell_family,
+            shell_runtime: profile.shell_runtime,
             terminal: terminal_surface,
             terminal_wakeups: terminal_wakeup_rx,
             snapshots: snapshot_rx,
@@ -825,9 +976,57 @@ enum CoreCommand {
     Shutdown,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LifecycleRequest {
+    /// Terminate the managed process tree now. The request is a *request*: the native call happens on
+    /// the lifecycle supervisor and its success is asynchronous.
+    ForceStop,
+}
+
 enum WorkerMessage {
     Bytes(Result<Vec<u8>, flume::RecvError>),
     Command(Result<CoreCommand, flume::RecvError>),
+}
+
+/// The session's lifecycle supervisor.
+///
+/// Everything native and shutdown-shaped runs here: force-stop, and the tree termination that must
+/// follow a shell that exits on its own. The lane is a dedicated bounded channel, so a full user-input
+/// queue or a wedged writer can never delay a kill, and `SessionHandle::terminate()` never blocks the
+/// caller's thread (handbook §8.4).
+fn spawn_lifecycle_supervisor(
+    session_id: &SessionId,
+    requests: flume::Receiver<LifecycleRequest>,
+    killer: Arc<Mutex<Box<dyn ChildKiller + Send + Sync>>>,
+) -> io::Result<()> {
+    let session_id = *session_id;
+    thread::Builder::new()
+        .name(format!("nexus-lifecycle-{session_id}"))
+        .spawn(move || {
+            // The loop ends when the last sender is dropped, i.e. when the session itself is gone.
+            while let Ok(request) = requests.recv() {
+                match request {
+                    LifecycleRequest::ForceStop => {
+                        let started_at = Instant::now();
+                        let outcome = killer.lock().kill();
+                        match outcome {
+                            Ok(()) => tracing::info!(
+                                %session_id,
+                                elapsed_ms = started_at.elapsed().as_millis(),
+                                "force-stop requested termination of the managed process tree"
+                            ),
+                            Err(error) => tracing::warn!(
+                                %session_id,
+                                %error,
+                                "force-stop could not terminate the managed process tree"
+                            ),
+                        }
+                    }
+                }
+            }
+            tracing::debug!(%session_id, "lifecycle lane closed");
+        })
+        .map(|_| ())
 }
 
 fn spawn_reader_worker(
@@ -835,7 +1034,7 @@ fn spawn_reader_worker(
     reader: &mut Box<dyn Read + Send>,
     terminal_tx: flume::Sender<Vec<u8>>,
     event_tx: flume::Sender<SessionEvent>,
-) {
+) -> io::Result<()> {
     let session_id = *session_id;
     let mut reader = std::mem::replace(reader, Box::new(io::empty()));
     thread::Builder::new()
@@ -864,7 +1063,7 @@ fn spawn_reader_worker(
                 }
             }
         })
-        .expect("spawn PTY reader thread");
+        .map(|_| ())
 }
 
 fn spawn_writer_worker(
@@ -872,7 +1071,7 @@ fn spawn_writer_worker(
     writer: &mut Box<dyn Write + Send>,
     writer_rx: flume::Receiver<Vec<u8>>,
     event_tx: flume::Sender<SessionEvent>,
-) {
+) -> io::Result<()> {
     let session_id = *session_id;
     let mut writer = std::mem::replace(writer, Box::new(io::sink()));
     thread::Builder::new()
@@ -886,7 +1085,7 @@ fn spawn_writer_worker(
                 }
             }
         })
-        .expect("spawn PTY writer thread");
+        .map(|_| ())
 }
 
 #[derive(Debug)]
@@ -1157,7 +1356,7 @@ fn spawn_terminal_model_worker(
     frame_request_tx: flume::Sender<TerminalWakeup>,
     frame_request_drain: flume::Receiver<TerminalWakeup>,
     event_tx: flume::Sender<SessionEvent>,
-) {
+) -> io::Result<()> {
     thread::Builder::new()
         .name(format!("nexus-terminal-model-{session_id}"))
         .spawn(move || {
@@ -1255,7 +1454,7 @@ fn spawn_terminal_model_worker(
                 "authoritative terminal model worker stopped".to_owned(),
             ));
         })
-        .expect("spawn authoritative terminal model thread");
+        .map(|_| ())
 }
 
 fn spawn_terminal_frame_gate(
@@ -1263,7 +1462,7 @@ fn spawn_terminal_frame_gate(
     requests: flume::Receiver<TerminalWakeup>,
     wakeups: flume::Sender<TerminalWakeup>,
     wakeup_drain: flume::Receiver<TerminalWakeup>,
-) {
+) -> io::Result<()> {
     thread::Builder::new()
         .name(format!("nexus-terminal-frame-gate-{session_id}"))
         .spawn(move || {
@@ -1320,7 +1519,7 @@ fn spawn_terminal_frame_gate(
                 }
             }
         })
-        .expect("spawn terminal frame gate thread");
+        .map(|_| ())
 }
 
 fn coalesce_semantic_bytes(first: Vec<u8>, bytes_rx: &flume::Receiver<Vec<u8>>) -> Vec<u8> {
@@ -1407,7 +1606,7 @@ fn spawn_projection_worker(
     terminal: TerminalSurfaceHandle,
     frame_request_tx: flume::Sender<TerminalWakeup>,
     frame_request_drain: flume::Receiver<TerminalWakeup>,
-) {
+) -> io::Result<()> {
     thread::Builder::new()
         .name(format!("nexus-projection-{pane_id}"))
         .spawn(move || {
@@ -1687,7 +1886,7 @@ fn spawn_projection_worker(
                 ));
             }
         })
-        .expect("spawn projection thread");
+        .map(|_| ())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1701,7 +1900,7 @@ fn spawn_resize_worker(
     frame_request_tx: flume::Sender<TerminalWakeup>,
     frame_request_drain: flume::Receiver<TerminalWakeup>,
     core_tx: flume::Sender<CoreCommand>,
-) {
+) -> io::Result<()> {
     let session_id = *session_id;
     thread::Builder::new()
         .name(format!("nexus-pty-resize-{session_id}"))
@@ -1742,7 +1941,7 @@ fn spawn_resize_worker(
                 );
             }
         })
-        .expect("spawn PTY resize thread");
+        .map(|_| ())
 }
 
 /// Decide whether an applied PTY resize changed the column count and therefore needs the
@@ -1760,7 +1959,7 @@ fn spawn_wait_worker(
     mut child: Box<dyn portable_pty::Child + Send>,
     core_tx: flume::Sender<CoreCommand>,
     event_tx: flume::Sender<SessionEvent>,
-) {
+) -> io::Result<()> {
     thread::Builder::new()
         .name("nexus-child-wait".to_owned())
         .spawn(move || match child.wait() {
@@ -1775,7 +1974,7 @@ fn spawn_wait_worker(
                 )));
             }
         })
-        .expect("spawn child wait thread");
+        .map(|_| ())
 }
 
 fn prepare_command(command: &str, source: CommandSource) -> io::Result<PreparedCommand> {

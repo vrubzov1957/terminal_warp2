@@ -199,3 +199,256 @@ fn collect_descendants(root: u32, parents: &[(u32, u32)]) -> Vec<u32> {
     }
     descendants
 }
+
+/// An owned Windows Job Object that contains one managed terminal session's process tree.
+///
+/// This is a **lifecycle mechanism, not a sandbox**: it guarantees that the shell and every
+/// descendant created *inside* it are terminated together, and that they die with Nexus if it
+/// crashes (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`). It does not prevent a child from starting
+/// services, scheduled tasks or WMI activity that outlives ordinary process-tree assumptions, and
+/// it does not restrict filesystem/network access.
+///
+/// The job must be attached to the child at `CreateProcessW` time through
+/// `PROC_THREAD_ATTRIBUTE_JOB_LIST` (see the local `portable-pty` patch). Assigning a job *after*
+/// the process has started would race the shell's own first child processes, so there is no
+/// post-spawn assignment path here.
+#[cfg(windows)]
+pub struct ManagedJob {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+// SAFETY: a job object handle is an owned kernel handle. Every Job Object API used here is
+// documented as thread-safe, and the handle is closed exactly once in `Drop`.
+#[cfg(windows)]
+unsafe impl Send for ManagedJob {}
+#[cfg(windows)]
+unsafe impl Sync for ManagedJob {}
+
+#[cfg(windows)]
+impl ManagedJob {
+    /// Create an unnamed job that kills every member process when its last handle closes.
+    pub fn new_kill_on_close() -> std::io::Result<std::sync::Arc<Self>> {
+        use windows_sys::Win32::System::JobObjects::{
+            CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+
+        // SAFETY: null security attributes + a null name is the documented "unnamed job with
+        // default security" request; failure returns a null handle, reported below.
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let job = std::sync::Arc::new(Self { handle });
+        // SAFETY: `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` is a plain POD; zeroed is a valid
+        // all-defaults value and we only set `LimitFlags`.
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { core::mem::zeroed() };
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: `info` is a correctly sized POD and the information class matches its type.
+        let applied = unsafe {
+            SetInformationJobObject(
+                handle,
+                JobObjectExtendedLimitInformation,
+                std::ptr::from_ref(&info).cast(),
+                u32::try_from(core::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>())
+                    .unwrap_or(u32::MAX),
+            )
+        };
+        if applied == 0 {
+            // `job` drops here and closes the handle exactly once.
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(job)
+    }
+
+    /// Terminate every process currently in the job.
+    ///
+    /// A successful call is asynchronous: it does not prove the processes have already exited.
+    /// The session's child wait worker confirms the exit.
+    pub fn terminate(&self, exit_code: u32) -> std::io::Result<()> {
+        // SAFETY: `self.handle` is a live job handle owned by this value.
+        let ok = unsafe {
+            windows_sys::Win32::System::JobObjects::TerminateJobObject(self.handle, exit_code)
+        };
+        if ok == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Raw handle for `PROC_THREAD_ATTRIBUTE_JOB_LIST`. Only valid while an owning `ManagedJob`
+    /// (or an `Arc` clone kept by the session) stays alive.
+    #[must_use]
+    pub fn as_raw_handle(&self) -> windows_sys::Win32::Foundation::HANDLE {
+        self.handle
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ManagedJob {
+    fn drop(&mut self) {
+        // SAFETY: the handle is owned by this value and closed exactly once.
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.handle);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl std::fmt::Debug for ManagedJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ManagedJob").finish_non_exhaustive()
+    }
+}
+
+/// Whether a module with this file name is loaded into the **current** process.
+///
+/// Used by the Windows acceptance tests to prove that the terminal never loads a bare-name
+/// `conpty.dll` from the working directory or `PATH` (handbook §7.2.1, test W20): the `ConPTY` host
+/// runs in-process, so a sideload would show up here. The comparison is case-insensitive, matching
+/// Windows file-name semantics.
+///
+/// An enumeration that cannot run returns `Err` instead of `Ok(false)`, so a broken check can never
+/// be mistaken for evidence that nothing was loaded.
+#[cfg(windows)]
+pub fn module_is_loaded(module_name: &str) -> std::io::Result<bool> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, TH32CS_SNAPMODULE,
+        TH32CS_SNAPMODULE32,
+    };
+
+    // SAFETY: a snapshot handle is either `INVALID_HANDLE_VALUE` or an owned handle closed below;
+    // the module structures are plain PODs initialised with the documented `dwSize` before any call.
+    let snapshot = unsafe {
+        CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, std::process::id())
+    };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut entry: MODULEENTRY32W = unsafe { core::mem::zeroed() };
+    entry.dwSize = u32::try_from(core::mem::size_of::<MODULEENTRY32W>()).unwrap_or(u32::MAX);
+    let mut loaded = false;
+    // SAFETY: `entry` is a correctly sized POD with `dwSize` set; both calls write into it and the
+    // handle stays open until the snapshot is closed below.
+    let mut has_entry = unsafe { Module32FirstW(snapshot, &raw mut entry) } != 0;
+    while has_entry {
+        let end = entry
+            .szModule
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(entry.szModule.len());
+        let name = String::from_utf16_lossy(&entry.szModule[..end]);
+        if name.eq_ignore_ascii_case(module_name) {
+            loaded = true;
+            break;
+        }
+        has_entry = unsafe { Module32NextW(snapshot, &raw mut entry) } != 0;
+    }
+    // SAFETY: the handle came from `CreateToolhelp32Snapshot` and is closed exactly once here.
+    unsafe {
+        CloseHandle(snapshot);
+    }
+    Ok(loaded)
+}
+
+/// Identity of the running Windows release, read from the registry so it is accurate regardless of
+/// application manifests (unlike the deprecated `GetVersionExW`).
+#[cfg(windows)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WindowsRelease {
+    pub product_name: Option<String>,
+    pub display_version: Option<String>,
+    pub build: Option<u32>,
+    pub arch: &'static str,
+}
+
+/// Best-effort Windows release identity. Returns `None` values for fields that cannot be read;
+/// callers must treat every field as advisory.
+#[cfg(windows)]
+#[must_use]
+pub fn windows_release() -> WindowsRelease {
+    WindowsRelease {
+        product_name: read_registry_string(
+            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+            "ProductName",
+        ),
+        display_version: read_registry_string(
+            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+            "DisplayVersion",
+        ),
+        build: read_registry_string(
+            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+            "CurrentBuildNumber",
+        )
+        .and_then(|value| value.trim().parse::<u32>().ok()),
+        arch: std::env::consts::ARCH,
+    }
+}
+
+/// Read one `REG_SZ` value under `HKLM`. Returns `None` for any failure (missing key/value,
+/// non-string type), never panicking.
+#[cfg(windows)]
+fn read_registry_string(subkey: &str, value: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+
+    let subkey = to_wide(subkey);
+    let value = to_wide(value);
+    let mut buffer = vec![0u16; 512];
+    let mut size_bytes = u32::try_from(buffer.len() * core::mem::size_of::<u16>()).ok()?;
+    // SAFETY: both wide strings are NUL-terminated; `buffer`/`size_bytes` describe a writable
+    // region large enough for the expected value and the API updates `size_bytes` on success.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buffer.as_mut_ptr().cast(),
+            &mut size_bytes,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    let length = (size_bytes as usize / core::mem::size_of::<u16>()).min(buffer.len());
+    let end = buffer.iter().position(|&unit| unit == 0).unwrap_or(length);
+    Some(String::from_utf16_lossy(&buffer[..end]))
+}
+
+#[cfg(windows)]
+fn to_wide(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn managed_job_is_created_and_terminable() {
+        let job = ManagedJob::new_kill_on_close().expect("create kill-on-close job");
+        assert!(!job.as_raw_handle().is_null());
+        job.terminate(1).expect("terminate an empty job");
+    }
+
+    #[test]
+    fn module_enumeration_reports_a_known_loaded_module() {
+        // Every Windows process loads kernel32; asserting on it proves the enumeration actually walks
+        // the module list instead of always reporting `false`.
+        assert!(module_is_loaded("kernel32.dll").expect("enumerate loaded modules"));
+        assert!(!module_is_loaded("nexus-does-not-exist.dll").expect("enumerate loaded modules"));
+    }
+
+    #[test]
+    fn windows_release_always_reports_an_architecture() {
+        let release = windows_release();
+        assert!(!release.arch.is_empty());
+        // The product/release name is normally present; the build number is the field the
+        // launch preflight compares against the supported baseline, so log whatever we read.
+        eprintln!("windows release: {release:?}");
+    }
+}

@@ -844,7 +844,9 @@ fn static_builtins(shell: ShellFamily) -> &'static [&'static str] {
             "type",
             "wait",
         ],
-        ShellFamily::PowerShell => &[],
+        // PowerShell and cmd.exe generated completions/actions are out of MVP scope; they never
+        // inherit POSIX builtins.
+        ShellFamily::PowerShell | ShellFamily::Cmd => &[],
     }
 }
 fn spawn_path_cache_refresh(path_cache: &Arc<RwLock<Vec<String>>>) {
@@ -2378,6 +2380,17 @@ fn login_shell_path() -> Option<&'static OsString> {
 }
 
 fn query_login_shell_path() -> Option<OsString> {
+    // The probe is a POSIX idiom: it runs the user's login shell with `-l -i -c 'printf %s "$PATH"'`.
+    // Windows has no such construction — `SHELL` is normally unset and cmd/PowerShell do not accept
+    // `-l -i -c` — so before iteration 137 this spawned `/bin/zsh` and logged a spawn failure on
+    // every application start (measured on Windows 11 22621). The process PATH is the documented
+    // fallback for a probe that cannot run, so Windows takes it immediately and deliberately.
+    if !cfg!(unix) {
+        tracing::debug!(
+            "login-shell PATH probe is POSIX-only; command highlighting uses the process PATH"
+        );
+        return None;
+    }
     let shell = env::var_os("SHELL").map_or_else(|| PathBuf::from("/bin/zsh"), PathBuf::from);
     let mut child = Command::new(&shell)
         .args(["-l", "-i", "-c", "printf '%s' \"$PATH\""])

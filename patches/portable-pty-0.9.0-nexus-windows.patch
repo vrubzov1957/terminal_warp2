@@ -1,0 +1,321 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index b8d1123..f9879fd 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -114,6 +114,7 @@ features = [
+     "fileapi",
+     "namedpipeapi",
+     "synchapi",
++    "jobapi2",
+ ]
+ 
+ [target."cfg(windows)".dependencies.winreg]
+diff --git a/src/cmdbuilder.rs b/src/cmdbuilder.rs
+index b4ce50a..b594f04 100644
+--- a/src/cmdbuilder.rs
++++ b/src/cmdbuilder.rs
+@@ -207,6 +207,9 @@ pub struct CommandBuilder {
+     #[cfg(unix)]
+     pub(crate) umask: Option<libc::mode_t>,
+     controlling_tty: bool,
++    // Nexus: optional Windows Job Object handle attached at CreateProcessW time.
++    #[cfg(windows)]
++    pub(crate) managed_job_handle: Option<isize>,
+ }
+ 
+ impl CommandBuilder {
+@@ -220,6 +223,8 @@ impl CommandBuilder {
+             #[cfg(unix)]
+             umask: None,
+             controlling_tty: true,
++            #[cfg(windows)]
++            managed_job_handle: None,
+         }
+     }
+ 
+@@ -232,6 +237,8 @@ impl CommandBuilder {
+             #[cfg(unix)]
+             umask: None,
+             controlling_tty: true,
++            #[cfg(windows)]
++            managed_job_handle: None,
+         }
+     }
+ 
+@@ -259,6 +266,8 @@ impl CommandBuilder {
+             #[cfg(unix)]
+             umask: None,
+             controlling_tty: true,
++            #[cfg(windows)]
++            managed_job_handle: None,
+         }
+     }
+ 
+@@ -403,6 +412,21 @@ impl CommandBuilder {
+     }
+ }
+ 
++#[cfg(windows)]
++impl CommandBuilder {
++    /// Attach a Windows Job Object handle so the spawned process is created inside the job
++    /// atomically via `PROC_THREAD_ATTRIBUTE_JOB_LIST`. The caller must keep the owning job
++    /// handle alive for at least the duration of `spawn_command`.
++    pub fn set_managed_job_handle(&mut self, handle: isize) {
++        self.managed_job_handle = Some(handle);
++    }
++
++    /// The attached Job Object handle, if any.
++    pub fn managed_job_handle(&self) -> Option<isize> {
++        self.managed_job_handle
++    }
++}
++
+ #[cfg(unix)]
+ impl CommandBuilder {
+     pub fn umask(&mut self, mask: Option<libc::mode_t>) {
+diff --git a/src/win/mod.rs b/src/win/mod.rs
+index 24f8f53..4c4412d 100644
+--- a/src/win/mod.rs
++++ b/src/win/mod.rs
+@@ -6,6 +6,7 @@ use std::pin::Pin;
+ use std::sync::Mutex;
+ use std::task::{Context, Poll};
+ use winapi::shared::minwindef::DWORD;
++use winapi::um::jobapi2::TerminateJobObject;
+ use winapi::um::minwinbase::STILL_ACTIVE;
+ use winapi::um::processthreadsapi::*;
+ use winapi::um::synchapi::WaitForSingleObject;
+@@ -20,6 +21,9 @@ use filedescriptor::OwnedHandle;
+ #[derive(Debug)]
+ pub struct WinChild {
+     proc: Mutex<OwnedHandle>,
++    // Raw Job Object handle when the child was created inside a managed job, stored as `isize`
++    // so `WinChild` stays `Send + Sync`. The owning `ManagedJob` is kept alive by the session.
++    job: Option<isize>,
+ }
+ 
+ impl WinChild {
+@@ -39,11 +43,15 @@ impl WinChild {
+     }
+ 
+     fn do_kill(&mut self) -> IoResult<()> {
++        if let Some(job) = self.job {
++            return terminate_job(job, 1);
++        }
+         let proc = self.proc.lock().unwrap().try_clone().unwrap();
++        // TerminateProcess succeeds with a non-zero result; zero means failure (the published
++        // 0.9.0 inverted this test). Preserve the real error.
+         let res = unsafe { TerminateProcess(proc.as_raw_handle() as _, 1) };
+-        let err = IoError::last_os_error();
+-        if res != 0 {
+-            Err(err)
++        if res == 0 {
++            Err(IoError::last_os_error())
+         } else {
+             Ok(())
+         }
+@@ -52,27 +60,31 @@ impl WinChild {
+ 
+ impl ChildKiller for WinChild {
+     fn kill(&mut self) -> IoResult<()> {
+-        self.do_kill().ok();
+-        Ok(())
++        // The published 0.9.0 swallowed the result with `.ok()`; propagate it so a failed kill
++        // is observable instead of hidden.
++        self.do_kill()
+     }
+ 
+     fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+         let proc = self.proc.lock().unwrap().try_clone().unwrap();
+-        Box::new(WinChildKiller { proc })
++        Box::new(WinChildKiller { proc, job: self.job })
+     }
+ }
+ 
+ #[derive(Debug)]
+ pub struct WinChildKiller {
+     proc: OwnedHandle,
++    job: Option<isize>,
+ }
+ 
+ impl ChildKiller for WinChildKiller {
+     fn kill(&mut self) -> IoResult<()> {
++        if let Some(job) = self.job {
++            return terminate_job(job, 1);
++        }
+         let res = unsafe { TerminateProcess(self.proc.as_raw_handle() as _, 1) };
+-        let err = IoError::last_os_error();
+-        if res != 0 {
+-            Err(err)
++        if res == 0 {
++            Err(IoError::last_os_error())
+         } else {
+             Ok(())
+         }
+@@ -80,7 +92,7 @@ impl ChildKiller for WinChildKiller {
+ 
+     fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+         let proc = self.proc.try_clone().unwrap();
+-        Box::new(WinChildKiller { proc })
++        Box::new(WinChildKiller { proc, job: self.job })
+     }
+ }
+ 
+@@ -121,6 +133,20 @@ impl Child for WinChild {
+     }
+ }
+ 
++/// Terminate every process in a Job Object. Success is non-zero; failure is zero and preserves
++/// the OS error. The call is asynchronous: the caller must wait to confirm exit.
++fn terminate_job(job: isize, exit_code: u32) -> IoResult<()> {
++    // SAFETY: `job` is a live Job Object handle kept alive by the session's `ManagedJob`.
++    let res = unsafe {
++        TerminateJobObject(job as winapi::um::winnt::HANDLE, exit_code)
++    };
++    if res == 0 {
++        Err(IoError::last_os_error())
++    } else {
++        Ok(())
++    }
++}
++
+ impl std::future::Future for WinChild {
+     type Output = anyhow::Result<ExitStatus>;
+ 
+diff --git a/src/win/procthreadattr.rs b/src/win/procthreadattr.rs
+index ad97d58..e8e6526 100644
+--- a/src/win/procthreadattr.rs
++++ b/src/win/procthreadattr.rs
+@@ -6,9 +6,14 @@ use winapi::shared::minwindef::DWORD;
+ use winapi::um::processthreadsapi::*;
+ 
+ const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x00020016;
++// ProcThreadAttributeValue(13, FALSE, TRUE, FALSE) == 0x0002000D
++const PROC_THREAD_ATTRIBUTE_JOB_LIST: usize = 0x0002000D;
+ 
+ pub struct ProcThreadAttributeList {
+     data: Vec<u8>,
++    // The JOB_LIST attribute stores a *pointer* to a HANDLE. Keep the value in the struct so
++    // the pointer stays valid until CreateProcessW returns.
++    job_handle: Option<HPCON>,
+ }
+ 
+ impl ProcThreadAttributeList {
+@@ -37,7 +42,7 @@ impl ProcThreadAttributeList {
+             "InitializeProcThreadAttributeList failed: {}",
+             IoError::last_os_error()
+         );
+-        Ok(Self { data })
++        Ok(Self { data, job_handle: None })
+     }
+ 
+     pub fn as_mut_ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+@@ -63,6 +68,30 @@ impl ProcThreadAttributeList {
+         );
+         Ok(())
+     }
++
++    /// Attach a Job Object handle via `PROC_THREAD_ATTRIBUTE_JOB_LIST`.
++    pub fn set_job(&mut self, job: HPCON) -> Result<(), Error> {
++        self.job_handle = Some(job);
++        let value_ptr = self.job_handle.as_ref().expect("just stored")
++            as *const HPCON as *mut _;
++        let res = unsafe {
++            UpdateProcThreadAttribute(
++                self.as_mut_ptr(),
++                0,
++                PROC_THREAD_ATTRIBUTE_JOB_LIST,
++                value_ptr,
++                mem::size_of::<HPCON>(),
++                ptr::null_mut(),
++                ptr::null_mut(),
++            )
++        };
++        ensure!(
++            res != 0,
++            "UpdateProcThreadAttribute(job list) failed: {}",
++            IoError::last_os_error()
++        );
++        Ok(())
++    }
+ }
+ 
+ impl Drop for ProcThreadAttributeList {
+diff --git a/src/win/psuedocon.rs b/src/win/psuedocon.rs
+index 13c7c5d..01169df 100644
+--- a/src/win/psuedocon.rs
++++ b/src/win/psuedocon.rs
+@@ -24,8 +24,11 @@ use winapi::um::winnt::HANDLE;
+ 
+ pub type HPCON = HANDLE;
+ 
++#[allow(dead_code)]
+ pub const PSUEDOCONSOLE_INHERIT_CURSOR: DWORD = 0x1;
++#[allow(dead_code)]
+ pub const PSEUDOCONSOLE_RESIZE_QUIRK: DWORD = 0x2;
++#[allow(dead_code)]
+ pub const PSEUDOCONSOLE_WIN32_INPUT_MODE: DWORD = 0x4;
+ #[allow(dead_code)]
+ pub const PSEUDOCONSOLE_PASSTHROUGH_MODE: DWORD = 0x8;
+@@ -46,17 +49,15 @@ fn load_conpty() -> ConPtyFuncs {
+     // If the kernel doesn't export these functions then their system is
+     // too old and we cannot run.
+     let kernel = ConPtyFuncs::open(Path::new("kernel32.dll")).expect(
+-        "this system does not support conpty.  Windows 10 October 2018 or newer is required",
++        "this system does not support conpty. Windows 10 October 2018 or newer is required",
+     );
+ 
+-    // We prefer to use a sideloaded conpty.dll and openconsole.exe host deployed
+-    // alongside the application.  We check for this after checking for kernel
+-    // support so that we don't try to proceed and do something crazy.
+-    if let Ok(sideloaded) = ConPtyFuncs::open(Path::new("conpty.dll")) {
+-        sideloaded
+-    } else {
+-        kernel
+-    }
++    // Nexus uses the inbox ConPTY API only. kernel32.dll is a known DLL and is always
++    // already loaded, so this resolves the system exports without searching the DLL search
++    // path. We deliberately never load a bare-name `conpty.dll`, which could pick up a
++    // sideloaded or version-mismatched runtime from the application directory, the current
++    // directory or PATH.
++    kernel
+ }
+ 
+ lazy_static! {
+@@ -84,9 +85,10 @@ impl PsuedoCon {
+                 size,
+                 input.as_raw_handle() as _,
+                 output.as_raw_handle() as _,
+-                PSUEDOCONSOLE_INHERIT_CURSOR
+-                    | PSEUDOCONSOLE_RESIZE_QUIRK
+-                    | PSEUDOCONSOLE_WIN32_INPUT_MODE,
++                // Documented default: no special ConPTY functionality. Nexus replies to
++                // terminal queries itself, so INHERIT_CURSOR's cursor-position request is not
++                // wanted, and the resize/input-mode flags are not part of the public contract.
++                0,
+                 &mut con,
+             )
+         };
+@@ -124,8 +126,13 @@ impl PsuedoCon {
+         si.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
+         si.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
+ 
+-        let mut attrs = ProcThreadAttributeList::with_capacity(1)?;
++        // Two attributes: the pseudoconsole and (optionally) the Job Object list. The list and
++        // the job-handle storage stay alive until CreateProcessW returns.
++        let mut attrs = ProcThreadAttributeList::with_capacity(2)?;
+         attrs.set_pty(self.con)?;
++        if let Some(job) = cmd.managed_job_handle() {
++            attrs.set_job(job as HPCON)?;
++        }
+         si.lpAttributeList = attrs.as_mut_ptr();
+ 
+         let mut pi: PROCESS_INFORMATION = unsafe { mem::zeroed() };
+@@ -170,6 +177,7 @@ impl PsuedoCon {
+ 
+         Ok(WinChild {
+             proc: Mutex::new(proc),
++            job: cmd.managed_job_handle(),
+         })
+     }
+ }
