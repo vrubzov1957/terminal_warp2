@@ -2168,21 +2168,35 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// Add directories the file manager asks for to this window for as long as it lives.
+    /// Serve later launches of the same build for as long as this window lives.
     ///
-    /// Windows starts a new process for every Explorer launch and that process forwards its
-    /// directory over the launch channel instead of opening a second window (see
-    /// `nexus_process::launch_channel`). The tab is appended exactly like a launch request's own
-    /// tab, so the user's other tabs — and their history — stay untouched.
+    /// Windows starts a new process for every Explorer launch and that process forwards its request
+    /// over the launch channel instead of opening a second window (see
+    /// `nexus_process::launch_channel`). A directory becomes one extra tab appended exactly like a
+    /// launch request's own tab, so the user's other tabs — and their history — stay untouched. A
+    /// launch that named nothing only brings this window forward: starting a second Nexus for it
+    /// would restore the same tab set twice.
     pub fn install_launch_feed(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-        feed: flume::Receiver<PathBuf>,
+        feed: flume::Receiver<nexus_process::launch_channel::LaunchMessage>,
     ) {
+        use nexus_process::launch_channel::LaunchMessage;
+
         let task = cx.spawn_in(window, async move |this, cx| {
-            while let Ok(directory) = feed.recv_async().await {
+            while let Ok(message) = feed.recv_async().await {
                 let alive = this.update_in(cx, |this, window, cx| {
+                    let directory = match message {
+                        LaunchMessage::OpenDirectory(directory) => directory,
+                        LaunchMessage::Activate => {
+                            tracing::info!(
+                                "brought the running Nexus window forward for a launch with no directory"
+                            );
+                            window.activate_window();
+                            return;
+                        }
+                    };
                     // The path arrives from another process over the launch channel; re-validate it
                     // here (the only place outside `LaunchRequest` that trusts one) so a malformed
                     // request becomes a log line instead of a tab whose shell cannot start.

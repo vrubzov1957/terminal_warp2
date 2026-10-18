@@ -161,4 +161,65 @@
 
 ## Ход экспериментов (раунд 2)
 
-(заполняется)
+Резюме раунда 2 + раунда 3 (живые прогоны на Windows, debug-сборка):
+
+1. Два окна / subsystem — закрыто (см. раунд 1): PE subsystem = 2, `visible_windows=1`.
+2. Кнопки окна — нарисованы (скриншот раунда 3: три контрола справа, hover есть); клики руками не
+   проверялись.
+3. Ввод — закрыто через PowerShell integration (ADR 0030): в логах `next=Ready interaction_mode=NativePrompt`
+   через 264–717 мс после старта; композер принимает команды.
+4. Иконка — встроена в PE (build.rs, resource ID 1). В панели задач отображается.
+
+## Раунд 3 (эта итерация): single instance + блоки с выводом
+
+### 3.1 Launch channel v2 + два дефекта, найденные тестами
+
+- `open\n<path>\n` / `activate\n`: второй запуск только форвардит и выходит. E2E `target/e2e-launch.sh`:
+  B (каталог) → `opened a tab … forwarded` = 1, C (без аргументов) → `brought the running Nexus window
+  forward` = 1, оба `exit=0 duration=0s`, A жив.
+- Дефект 1: 5 с латентности на сообщение (сервер ждал disconnect/таймаут) → терминатор `\n` +
+  `message_is_complete()`. Было `finished in 5.00s`, стало `0.00s`.
+- Дефект 2: гонка «клиент подключился до `ConnectNamedPipe`» → Windows отдаёт `ERROR_INVALID_HANDLE` (6),
+  но данные уже в буфере. Теперь connect-ошибка приводит к попытке чтения; ошибка возвращается только
+  на пустом буфере. Тест `a_forwarded_activate_reaches_the_listener` был красным 100 % времени, теперь
+  зелёный 5/5 прогонов.
+
+### 3.2 Главное: блок на Windows не показывал вывод команды
+
+Диагноз (дамп байтового потока в semantic-воркере):
+
+```
+batch: D;0 + A + OSC7 + B              <-- маркеры пришли первыми
+batch: line-1..line-5 + "PS C:\...>"   <-- screen-diff с выводом и следующим промптом
+```
+
+Причина — ConPTY (screen-scraping): маркеры отдаются раньше строк, которые они описывают. `freeze_surface_output()`
+вызывался синхронно с `D` и читал сетку без вывода. Флейк 4 из 6: anchor иногда вставал на строку эха (блок получал
+эхо), иногда на пустую строку (блок пустой).
+
+Фикс:
+
+- `markers_precede_screen_rows(pane_kind)` = `cfg!(windows) && LocalShell` — на POSIX не меняется ничего.
+- `DeferredCompletion { block_id, quiet_deadline: +40 мс, hard_deadline: +500 мс }`; anchor блока не
+  освобождается (`reconcile_surface_block(..., keep_anchored)`), extent растёт вместе со строками; фиксация —
+  когда пришёл не-bytes месседж или истёк тихий бюджет; каждый bytes-батч продлевает тишину (до жёсткого потолка).
+- `frame_for_completed_block(..., prompt_under_cursor: bool)`: при отложенной фиксации строка под курсором
+  (свежий промпт) исключается. Старая эвристика `prompt_cells == cursor column` сохранена для coalesced `D+A+PS1`.
+
+Проверки:
+
+- `windows_powershell_block_carries_the_command_output` (real powershell, 5 строк) — 6/6 зелёных
+  (до фикса 4/6 красных);
+- `prompt_under_cursor_excludes_the_prompt_row_a_late_screen_diff_carried` (surface unit) — зелёный;
+- скриншот `target/live-terminal.png`: `Write-Output hello-block` → `hello-block`, `Get-Location` → `Path ---- …`.
+
+### 3.3 Гейты
+
+`just fmt-check` ✓, `just clippy` (‑D warnings) ✓, `just test` 58 бинарей / 0 failed ✓, `just static` ✓.
+
+### 3.4 Что осталось (детали — в отчёте итерации, §5)
+
+Реестровая интеграция Explorer; отсутствие способа открыть второе окно; эхо команды иногда попадает в тело
+блока; вывод без завершающего `\n` на Windows; клики по кнопкам окна; W13/W15/W16/W17/W18/W21/W22/W23/W24/W25
+не прогонялись. В `%LOCALAPPDATA%\nexus\NexusTerminal\data\` остался `open-sessions.json.livebak` от живого
+прогона — вернуть на место (в этой итерации файл восстановлен).

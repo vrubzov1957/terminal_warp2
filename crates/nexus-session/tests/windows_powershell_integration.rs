@@ -201,6 +201,59 @@ fn windows_powershell_completes_a_block_submitted_through_the_composer() {
     assert_eq!(completed.interaction_mode, InteractionMode::NativePrompt);
 }
 
+/// A completed block must carry what the command printed, not just its exit code.
+///
+/// This is the assertion a screenshot cannot make: the pane renders frozen block output, so an
+/// empty `output` shows a header, a blank body and a footer with a green tick.
+#[test]
+fn windows_powershell_block_carries_the_command_output() {
+    let io = spawn_integrated_session();
+    wait_for_snapshot(&io, Duration::from_mins(1), |snapshot| {
+        matches!(
+            snapshot.shell_integration.trust,
+            IntegrationTrust::NexusVerified
+        )
+    });
+
+    io.handle
+        .submit("1..5 | ForEach-Object { \"line-$_\" }")
+        .expect("submit a command that prints five lines");
+    wait_for_text(&io, "line-5", Duration::from_mins(1));
+
+    // The block completes at the trusted `D` marker, but its rows may be materialized right after
+    // it (see `markers_precede_screen_rows`), so the first completed snapshot can still be the
+    // empty one. Wait for the block that actually carries output.
+    let completed = wait_for_snapshot(&io, Duration::from_mins(1), |snapshot| {
+        snapshot
+            .blocks
+            .iter()
+            .any(|block| block.status == BlockStatus::Completed && !block.plain_output().is_empty())
+    });
+    let block = completed
+        .blocks
+        .iter()
+        .find(|block| block.status == BlockStatus::Completed)
+        .expect("a completed block");
+    let output = block.plain_output();
+    for line in ["line-1", "line-2", "line-3", "line-4", "line-5"] {
+        assert!(
+            output.contains(line),
+            "the block output must contain what the command printed; got {output:?} (\
+             total_lines={}, start_line={}, lines={}, diagnostics={:?})",
+            block.output_total_lines,
+            block.output_start_line,
+            block.output.len(),
+            block.diagnostics,
+        );
+    }
+    // The shell's next prompt is not part of the block's output: ConPTY draws it on the row under
+    // the cursor, and the completion freeze excludes exactly that row.
+    assert!(
+        !output.contains("PS "),
+        "the frozen output must not include the next prompt row: {output:?}"
+    );
+}
+
 /// Integration off stays a working terminal: the classic fallback is still the designed path for
 /// `cmd.exe` and for an explicitly configured shell.
 #[test]

@@ -9,9 +9,10 @@
 
 /// Single-instance launch forwarding: how a second Nexus hands a directory to the running one.
 ///
-/// Windows-only: the file-manager launch that needs it does not exist elsewhere, and the channel
-/// is a `CreateNamedPipeW` server, which has no POSIX equivalent worth reconstructing here.
-#[cfg(windows)]
+/// The channel itself is Windows-only: the file-manager launch that needs it does not exist
+/// elsewhere, and it is a `CreateNamedPipeW` server, which has no POSIX equivalent worth
+/// reconstructing here. [`launch_channel::LaunchMessage`] is defined on every platform so the UI
+/// and `main` can name the feed type unconditionally.
 pub mod launch_channel;
 
 /// Restore kernel-default dispositions for the given termination signals.

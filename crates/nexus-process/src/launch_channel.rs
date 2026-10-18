@@ -6,31 +6,133 @@
 //! races the first window over the topology file.
 //!
 //! The channel is deliberately minimal. The first process creates a byte-mode named pipe; every
-//! later launch writes one UTF-8 path into it and exits before any window exists. Nothing else
-//! travels over the pipe — no commands, configuration or credentials — so a broken or hostile
-//! message can at worst ask the running window to open a tab for a directory that must already
-//! exist on disk (the receiver re-validates it).
+//! later launch writes one small message into it and exits before any window exists. There are
+//! exactly two of them — "open this directory as a tab" and "just show the window that is already
+//! running" — and nothing else travels over the pipe: no commands, configuration or credentials. A
+//! broken or hostile message can at worst ask the running window to open a tab for a directory that
+//! must already exist on disk (the receiver re-validates it).
 //!
 //! The pipe is created with the default security descriptor: only the user who owns the first
 //! instance can connect. A launch that cannot reach the pipe (no instance, the running instance is
 //! elevated, or the name is momentarily busy) falls back to ordinary behaviour — open a window —
 //! because refusing to start would be worse than an extra window.
 
+// The message type is portable (the UI and `main` name it on every platform); the pipe that
+// carries it is not.
+use std::path::PathBuf;
+
 #[cfg(windows)]
 use std::{
     io::Write,
-    path::{Path, PathBuf},
+    path::Path,
     time::{Duration, Instant},
 };
 
 /// Name of the launch pipe. Versioned so two builds with different message semantics can never
 /// talk to each other; the name is local to the machine and the default pipe ACL to the user.
+/// Version 2 added the `activate` verb, so a v1 instance that would have read that verb as a
+/// directory path is deliberately unreachable.
 #[cfg(windows)]
-pub const PIPE_NAME: &str = r"\\.\pipe\nexus-terminal-launch-v1";
+pub const PIPE_NAME: &str = r"\\.\pipe\nexus-terminal-launch-v2";
 
 /// How long the server waits for a client to finish writing before it drops the connection.
 #[cfg(windows)]
 const MESSAGE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// What a later launch asked the running window to do.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LaunchMessage {
+    /// Open one additional tab in this directory, keeping the tabs the window already has.
+    OpenDirectory(PathBuf),
+    /// Open no tab at all (the launch carried no directory): bring the running window forward
+    /// instead of starting a second Nexus that would restore the same tab set again.
+    Activate,
+}
+
+/// Verbs of the wire format. A message is `<verb>\n` or `<verb>\n<payload>\n`; a Windows file name
+/// cannot contain a newline, so every separator is unambiguous. The trailing newline is what ends
+/// the message — the reader never waits for the client to disconnect (that made every forwarded
+/// launch take the full timeout before the tab appeared).
+#[cfg(windows)]
+const OPEN_VERB: &str = "open";
+#[cfg(windows)]
+const ACTIVATE_VERB: &str = "activate";
+
+/// Serialise a launch message for the pipe.
+#[cfg(windows)]
+fn encode_message(message: &LaunchMessage) -> Vec<u8> {
+    match message {
+        LaunchMessage::OpenDirectory(directory) => {
+            let path = directory.to_string_lossy();
+            let mut bytes = Vec::with_capacity(path.len() + OPEN_VERB.len() + 1);
+            bytes.extend_from_slice(OPEN_VERB.as_bytes());
+            bytes.push(b'\n');
+            bytes.extend_from_slice(path.as_bytes());
+            bytes.push(b'\n');
+            bytes
+        }
+        LaunchMessage::Activate => {
+            let mut bytes = ACTIVATE_VERB.as_bytes().to_vec();
+            bytes.push(b'\n');
+            bytes
+        }
+    }
+}
+
+/// Whether the bytes read so far form a complete message.
+///
+/// This is what keeps a forwarded launch fast: `ReadFile` returns as soon as the client's bytes
+/// arrive, so the listener stops on the message's own terminator instead of polling until the
+/// client closes or the timeout expires.
+#[cfg(windows)]
+fn message_is_complete(bytes: &[u8]) -> bool {
+    let Some(separator) = bytes.iter().position(|byte| *byte == b'\n') else {
+        return false;
+    };
+    let verb = &bytes[..separator];
+    if verb == ACTIVATE_VERB.as_bytes() {
+        return true;
+    }
+    if verb == OPEN_VERB.as_bytes() {
+        return bytes[separator + 1..].contains(&b'\n');
+    }
+    // An unknown verb is decidable (and rejected) as soon as its first line is terminated.
+    true
+}
+
+/// Parse what the client wrote. Anything unrecognised is `None`, which the listener treats as a
+/// client that had nothing to say (no window opens, the next launch gets a fresh pipe instance).
+#[cfg(windows)]
+fn decode_message(bytes: &[u8]) -> Option<LaunchMessage> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let (verb, payload) = match bytes.iter().position(|byte| *byte == b'\n') {
+        Some(separator) => (&bytes[..separator], Some(&bytes[separator + 1..])),
+        None => (bytes, None),
+    };
+    match (verb, payload) {
+        (verb, payload)
+            if verb == ACTIVATE_VERB.as_bytes()
+                && payload.is_none_or(|payload| payload.is_empty()) =>
+        {
+            Some(LaunchMessage::Activate)
+        }
+        (verb, Some(payload)) if verb == OPEN_VERB.as_bytes() => {
+            // `PathBuf` is built from the lossy text on purpose: a path that is not valid UTF-8
+            // cannot be forwarded by this protocol, and the receiver re-validates it against the
+            // filesystem anyway.
+            let path = String::from_utf8_lossy(payload);
+            let path = path.trim_end_matches(['\r', '\n']);
+            if path.is_empty() {
+                None
+            } else {
+                Some(LaunchMessage::OpenDirectory(PathBuf::from(path)))
+            }
+        }
+        _ => None,
+    }
+}
 
 /// A listener for launch requests sent by later instances of the same build.
 ///
@@ -39,14 +141,14 @@ const MESSAGE_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(windows)]
 #[derive(Debug)]
 pub struct LaunchChannel {
-    receiver: std::sync::mpsc::Receiver<PathBuf>,
+    receiver: std::sync::mpsc::Receiver<LaunchMessage>,
 }
 
 #[cfg(windows)]
 impl LaunchChannel {
     /// Block until the next launch request arrives. `None` means the channel was closed.
     #[must_use]
-    pub fn receive(&self) -> Option<PathBuf> {
+    pub fn receive(&self) -> Option<LaunchMessage> {
         self.receiver.recv().ok()
     }
 }
@@ -68,7 +170,18 @@ pub fn listen_for_launches() -> std::io::Result<LaunchChannel> {
 /// window. Any error means "no usable instance": the caller continues as a normal launch.
 #[cfg(windows)]
 pub fn forward_launch(directory: &Path) -> std::io::Result<()> {
-    forward_to(PIPE_NAME, directory)
+    forward_to(
+        PIPE_NAME,
+        &LaunchMessage::OpenDirectory(directory.to_path_buf()),
+    )
+}
+
+/// Ask the running instance to show its window; this launch has nothing of its own to open.
+///
+/// Same contract as [`forward_launch`]: success means the process must exit without a window.
+#[cfg(windows)]
+pub fn forward_activate() -> std::io::Result<()> {
+    forward_to(PIPE_NAME, &LaunchMessage::Activate)
 }
 
 #[cfg(windows)]
@@ -99,8 +212,8 @@ fn listen_at(name: &str) -> std::io::Result<LaunchChannel> {
                 // A client that disconnects midway produces no directory and no window; the next
                 // instance gets a fresh pipe. Nothing is logged here because this crate has no
                 // logging dependency and the failure has no user-visible consequence.
-                if let Ok(Some(directory)) = server.next_directory()
-                    && sender.send(directory).is_err()
+                if let Ok(Some(message)) = server.next_message()
+                    && sender.send(message).is_err()
                 {
                     return;
                 }
@@ -110,9 +223,9 @@ fn listen_at(name: &str) -> std::io::Result<LaunchChannel> {
 }
 
 #[cfg(windows)]
-fn forward_to(name: &str, directory: &Path) -> std::io::Result<()> {
+fn forward_to(name: &str, message: &LaunchMessage) -> std::io::Result<()> {
     let mut pipe = std::fs::OpenOptions::new().write(true).open(name)?;
-    pipe.write_all(directory.to_string_lossy().as_bytes())?;
+    pipe.write_all(&encode_message(message))?;
     pipe.flush()
 }
 
@@ -161,19 +274,33 @@ impl PipeServer {
     }
 
     /// Block on one client, read its single message and disconnect.
-    fn next_directory(&self) -> std::io::Result<Option<PathBuf>> {
+    fn next_message(&self) -> std::io::Result<Option<LaunchMessage>> {
         use windows_sys::Win32::Foundation::ERROR_PIPE_CONNECTED;
         use windows_sys::Win32::System::Pipes::{ConnectNamedPipe, DisconnectNamedPipe};
 
         // SAFETY: `self.handle` is a live pipe instance owned by this value. A client that attached
-        // between creation and this call makes the call fail with `ERROR_PIPE_CONNECTED`, which the
-        // documentation defines as success.
+        // between creation and this call makes the call fail — normally with
+        // `ERROR_PIPE_CONNECTED`, which the documentation defines as success, but a client that
+        // connected *and* left inside that window can surface as `ERROR_INVALID_HANDLE`. That is a
+        // race, not a broken pipe: the request is already buffered, so any failure falls through to
+        // the read and only a genuinely empty instance reports the error.
         let connected = unsafe { ConnectNamedPipe(self.handle, std::ptr::null_mut()) };
-        if connected == 0 {
-            let error = std::io::Error::last_os_error();
-            if error.raw_os_error() != Some(ERROR_PIPE_CONNECTED as i32) {
-                return Err(error);
+        let connect_error = (connected == 0).then(std::io::Error::last_os_error);
+        if let Some(error) = connect_error
+            && error.raw_os_error() != Some(ERROR_PIPE_CONNECTED as i32)
+        {
+            let message = self.read_message();
+            // SAFETY: the instance is either connected, already released by its client, or was
+            // never connected; disconnecting it in all three states is defined and lets the
+            // listener rebuild a usable instance.
+            unsafe {
+                DisconnectNamedPipe(self.handle);
             }
+            return match message {
+                Ok(bytes) if !bytes.is_empty() => Ok(decode_message(&bytes)),
+                Ok(_) => Err(error),
+                Err(read_error) => Err(read_error),
+            };
         }
         let message = self.read_message();
         // SAFETY: the instance is connected (or its client already left); disconnecting it lets the
@@ -181,12 +308,7 @@ impl PipeServer {
         unsafe {
             DisconnectNamedPipe(self.handle);
         }
-        let message = message?;
-        let path = String::from_utf8_lossy(&message).trim().to_owned();
-        if path.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(PathBuf::from(path)))
+        Ok(decode_message(&message?))
     }
 
     /// Read until end-of-message or [`MESSAGE_TIMEOUT`], so a client that connects and then stalls
@@ -265,7 +387,7 @@ impl PipeServer {
                 return Err(error);
             }
             length += read as usize;
-            if read == 0 {
+            if read == 0 || message_is_complete(&buffer[..length]) {
                 break;
             }
         }
@@ -327,13 +449,60 @@ mod tests {
         let directory =
             std::env::temp_dir().join(format!("nexus-launch-channel-{}", std::process::id()));
         std::fs::create_dir_all(&directory).expect("create the test directory");
-        forward_to(&name, &directory).expect("forward a launch to the listener");
+        forward_to(&name, &LaunchMessage::OpenDirectory(directory.clone()))
+            .expect("forward a launch to the listener");
 
         let received = channel
             .receiver
             .recv_timeout(Duration::from_secs(5))
             .expect("the listener receives the forwarded directory");
-        assert_eq!(received, directory);
+        assert_eq!(received, LaunchMessage::OpenDirectory(directory));
+    }
+
+    #[test]
+    fn a_forwarded_activate_reaches_the_listener() {
+        // A launch with no directory must not restore the tab set a second time; it asks the
+        // running window to come forward instead.
+        let name = test_pipe("activate");
+        let channel = listen_at(&name).expect("claim the launch pipe");
+        forward_to(&name, &LaunchMessage::Activate).expect("forward an activate request");
+
+        let received = channel
+            .receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the listener receives the request");
+        assert_eq!(received, LaunchMessage::Activate);
+    }
+
+    #[test]
+    fn the_wire_format_round_trips_both_verbs() {
+        for message in [
+            LaunchMessage::Activate,
+            LaunchMessage::OpenDirectory(PathBuf::from(r"C:\src\project")),
+            // Spaces, non-ASCII and a UNC share must survive the encoding.
+            LaunchMessage::OpenDirectory(PathBuf::from(r"C:\Users\Иван\Мои проекты")),
+            LaunchMessage::OpenDirectory(PathBuf::from(r"\\server\share\dir")),
+        ] {
+            let decoded = decode_message(&encode_message(&message));
+            assert_eq!(decoded, Some(message));
+        }
+    }
+
+    #[test]
+    fn unknown_or_empty_messages_are_ignored() {
+        // A torn write, a foreign client or a message from a different build must never open a
+        // tab; the listener simply waits for the next launch.
+        for bytes in [
+            &b""[..],
+            b"activate\nC:\\extra",
+            b"open\n",
+            b"open",
+            b"bogus\nC:\\dir",
+            b"unknown",
+            b"\r\n",
+        ] {
+            assert_eq!(decode_message(bytes), None, "{bytes:?}");
+        }
     }
 
     #[test]
@@ -348,6 +517,7 @@ mod tests {
     fn forwarding_without_an_instance_reports_an_error() {
         // The caller uses exactly this signal to decide "open a window after all".
         let name = test_pipe("absent");
-        assert!(forward_to(&name, Path::new(r"C:\")).is_err());
+        assert!(forward_to(&name, &LaunchMessage::Activate).is_err());
+        assert!(forward_to(&name, &LaunchMessage::OpenDirectory(PathBuf::from(r"C:\"))).is_err());
     }
 }

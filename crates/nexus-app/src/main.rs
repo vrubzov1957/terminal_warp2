@@ -299,29 +299,39 @@ fn launch_request() -> LaunchRequest {
     request
 }
 
-/// Hand the launch's directory to the Nexus that is already running.
+/// Hand the launch to the Nexus that is already running.
 ///
 /// `true` means the running window received it and this process must exit; `false` means no
-/// instance took the request and the caller carries on as the (new) primary. The elevated instance
-/// never forwards: it must open its own window, and the channel belongs to a non-elevated process
-/// it could not reach anyway.
+/// instance took the request and the caller carries on as the (new) primary. A launch that named a
+/// directory asks for one extra tab; a launch that named nothing only asks the existing window to
+/// come forward — starting a second Nexus for it would restore the same tab set twice and then race
+/// the first window over the persisted topology.
+///
+/// The elevated instance never forwards: it must open its own window, and the channel belongs to a
+/// non-elevated process it could not reach anyway.
 fn forward_launch_to_running_instance(launch: &LaunchRequest) -> bool {
     #[cfg(windows)]
     {
+        use nexus_process::launch_channel;
+
         if launch.ephemeral {
             return false;
         }
-        let Some(directory) = launch.directory.as_deref() else {
-            return false;
-        };
-        match nexus_process::launch_channel::forward_launch(directory) {
-            Ok(()) => {
+        let forwarded = match launch.directory.as_deref() {
+            Some(directory) => launch_channel::forward_launch(directory).map(|()| {
                 tracing::info!(
                     cwd = %directory.display(),
                     "handed the launch to the running Nexus window; exiting without a window"
                 );
-                true
-            }
+            }),
+            None => launch_channel::forward_activate().map(|()| {
+                tracing::info!(
+                    "asked the running Nexus window to come forward; this launch opened no window"
+                );
+            }),
+        };
+        match forwarded {
+            Ok(()) => true,
             Err(error) => {
                 tracing::debug!(
                     %error,
@@ -343,7 +353,7 @@ fn forward_launch_to_running_instance(launch: &LaunchRequest) -> bool {
 /// `None` means this process does not serve the channel: it is the elevated instance (which must
 /// not adopt a window's tab set), or the pipe name is already owned. In both cases a later launch
 /// falls back to opening its own window, which is the behaviour from before this feature existed.
-fn start_launch_feed() -> Option<flume::Receiver<std::path::PathBuf>> {
+fn start_launch_feed() -> Option<flume::Receiver<nexus_process::launch_channel::LaunchMessage>> {
     #[cfg(not(windows))]
     {
         None
@@ -368,8 +378,8 @@ fn start_launch_feed() -> Option<flume::Receiver<std::path::PathBuf>> {
         let spawn = std::thread::Builder::new()
             .name("nexus-launch-feed".to_owned())
             .spawn(move || {
-                while let Some(directory) = channel.receive()
-                    && sender.send(directory).is_ok()
+                while let Some(message) = channel.receive()
+                    && sender.send(message).is_ok()
                 {}
             });
         if let Err(error) = spawn {
@@ -401,7 +411,7 @@ fn launcher_name() -> Option<String> {
 fn open_main_window(
     cx: &mut App,
     launch: &LaunchRequest,
-    mut launch_feed: Option<flume::Receiver<std::path::PathBuf>>,
+    mut launch_feed: Option<flume::Receiver<nexus_process::launch_channel::LaunchMessage>>,
 ) -> anyhow::Result<WindowHandle<Root>> {
     let config = AppConfig::load_or_default().unwrap_or_else(|error| {
         tracing::warn!(%error, "using default configuration");

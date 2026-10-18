@@ -1535,22 +1535,32 @@ fn coalesce_semantic_bytes(first: Vec<u8>, bytes_rx: &flume::Receiver<Vec<u8>>) 
     bytes
 }
 
+/// Materialize a completed block's output from the authoritative terminal grid.
+///
+/// Returns whether the block ended up with non-empty frozen output. That answer is what decides
+/// whether a completion has to wait for the grid: see [`DeferredCompletion`].
 fn freeze_surface_output(
     engine: &mut ProjectionEngine,
     terminal: &TerminalSurfaceHandle,
     block_id: BlockId,
     max_live_lines: usize,
     prompt_cells: Option<usize>,
-) {
-    let frame = terminal.frame_for_completed_block(max_live_lines.max(1), prompt_cells);
+    prompt_under_cursor: bool,
+) -> bool {
+    let frame = terminal.frame_for_completed_block(
+        max_live_lines.max(1),
+        prompt_cells,
+        prompt_under_cursor,
+    );
     if frame.block_id != Some(block_id) {
         tracing::warn!(
             %block_id,
             surface_block = ?frame.block_id,
             "could not freeze completed output from the authoritative terminal anchor"
         );
-        return;
+        return false;
     }
+    let frozen = !frame.lines.is_empty();
     let _ = engine.freeze_completed_output(
         block_id,
         frame.lines,
@@ -1559,17 +1569,110 @@ fn freeze_surface_output(
         frame.truncated_before,
         Some(frame.columns),
     );
+    frozen
+}
+
+/// Whether this session's shell hands its lifecycle markers over before the screen rows they
+/// describe.
+///
+/// Windows shells run under `ConPTY`, a screen-scraping host: PowerShell's `prompt` function writes
+/// the paired OSC 133 markers into the console buffer and `ConPTY` delivers those bytes to us ahead of
+/// the screen diff that holds the command's own output. Freezing a completion synchronously with
+/// the marker therefore materializes an empty block — a header, an exit code, and nothing in
+/// between — even though the output is already on its way. A POSIX shell writes markers and output
+/// into the same ordered byte stream, so its completion is authoritative the moment it arrives.
+const fn markers_precede_screen_rows(pane_kind: &nexus_domain::PaneKind) -> bool {
+    cfg!(windows) && matches!(pane_kind, nexus_domain::PaneKind::LocalShell)
+}
+
+/// A block whose completion marker arrived before the grid rows that carry its output.
+///
+/// A completion is never *decided* by a timer here: the trusted `D` marker already proved the
+/// command finished. The budget only bounds how long the materialization waits for the grid to
+/// catch up; if the rows never arrive, the block simply keeps the empty output it already has.
+#[derive(Clone, Copy, Debug)]
+struct DeferredCompletion {
+    block_id: BlockId,
+    /// Extended every time more of the block's rows arrive, so the freeze waits for the surface to
+    /// stop changing instead of catching a half-delivered screen diff.
+    quiet_deadline: Instant,
+    /// Absolute cap: a block must not stay unfrozen just because its output is long.
+    hard_deadline: Instant,
+}
+
+impl DeferredCompletion {
+    fn new(block_id: BlockId) -> Self {
+        let now = Instant::now();
+        Self {
+            block_id,
+            quiet_deadline: now + COMPLETION_SETTLE_BUDGET,
+            hard_deadline: now + COMPLETION_SETTLE_CAP,
+        }
+    }
+
+    /// More of the block's rows arrived: give the surface another quiet period to finish with them.
+    fn extended(self) -> Self {
+        Self {
+            quiet_deadline: (Instant::now() + COMPLETION_SETTLE_BUDGET).min(self.hard_deadline),
+            ..self
+        }
+    }
+
+    fn deadline(self) -> Instant {
+        self.quiet_deadline.min(self.hard_deadline)
+    }
+}
+
+/// How long a completion waits for the grid to stop changing.
+///
+/// Long enough for a `ConPTY` screen diff to arrive (single-digit milliseconds in practice) and short
+/// enough that a quiet pane never looks stuck.
+const COMPLETION_SETTLE_BUDGET: Duration = Duration::from_millis(40);
+
+/// Absolute ceiling on the settle wait, so a block whose output streams for a long time is still
+/// materialized promptly (with whatever the retention budget kept).
+const COMPLETION_SETTLE_CAP: Duration = Duration::from_millis(500);
+
+/// Freeze a deferred completion now and release its surface anchor.
+fn settle_deferred_completion(
+    engine: &mut ProjectionEngine,
+    terminal: &TerminalSurfaceHandle,
+    pending: DeferredCompletion,
+    max_live_lines: usize,
+) {
+    let prompt_cells = engine.prompt_cells_since_marker();
+    // The rows the markers preceded are here now, and the row under the cursor is the prompt the
+    // shell drew below them — no cell arithmetic can say that, because the output rows landed after
+    // the `A` window the clamp normally relies on.
+    let frozen = freeze_surface_output(
+        engine,
+        terminal,
+        pending.block_id,
+        max_live_lines,
+        Some(prompt_cells),
+        true,
+    );
+    terminal.finish_block(pending.block_id);
+    if frozen {
+        tracing::debug!(
+            block_id = %pending.block_id,
+            "froze a completion whose output rows arrived after its shell-integration markers"
+        );
+    }
 }
 
 fn reconcile_surface_block(
     terminal: &TerminalSurfaceHandle,
     before: Option<BlockId>,
     after: Option<BlockId>,
+    keep_anchored: Option<BlockId>,
 ) -> bool {
     if before == after {
         return false;
     }
-    if let Some(block_id) = before {
+    if let Some(block_id) = before
+        && Some(block_id) != keep_anchored
+    {
         terminal.finish_block(block_id);
     }
     if let Some(block_id) = after {
@@ -1619,7 +1722,8 @@ fn spawn_projection_worker(
                     max_osc_payload_bytes,
                     allow_file_links,
                 );
-                engine.set_pane_kind(pane_kind);
+                engine.set_pane_kind(pane_kind.clone());
+                let markers_precede_rows = markers_precede_screen_rows(&pane_kind);
                 // Welcome/MOTD bytes are NOT advanced here because the PTY replays
                 // the same bytes shortly after session start. Feeding them to the
                 // projection VTE parser twice corrupts parser state: SSH MOTD often
@@ -1630,6 +1734,7 @@ fn spawn_projection_worker(
                 let started_at = Instant::now();
                 let mut integration_timed_out = false;
                 let mut pending_unconfirmed: Option<(BlockId, Instant)> = None;
+                let mut pending_completion: Option<DeferredCompletion> = None;
                 publish_engine_snapshot(&snapshot_tx, &mut engine);
 
                 loop {
@@ -1638,7 +1743,13 @@ fn spawn_projection_worker(
                     let confirmation_deadline = pending_unconfirmed.map(|(_, submitted_at)| {
                         submit_confirmation_timeout.saturating_sub(submitted_at.elapsed())
                     });
-                    let wait = [integration_deadline, confirmation_deadline]
+                    // A deferred completion is released once the surface goes quiet for the settle
+                    // budget (or by its hard cap): the rows may arrive with the following batches,
+                    // or never (a command that printed nothing), and a quiet pane must not hold the
+                    // anchor.
+                    let settle_deadline = pending_completion
+                        .map(|pending| pending.deadline().saturating_duration_since(Instant::now()));
+                    let wait = [integration_deadline, confirmation_deadline, settle_deadline]
                         .into_iter()
                         .flatten()
                         .min();
@@ -1649,6 +1760,22 @@ fn spawn_projection_worker(
                         Some(wait) => selector.wait_timeout(wait).ok(),
                         None => Some(selector.wait()),
                     };
+                    // Captured before the message is handled: a completion detected *by* this
+                    // message keeps waiting for the batch after it, which is where the grid rows
+                    // that carry its output arrive.
+                    let settling = pending_completion;
+                    pending_completion = None;
+                    // A pending completion is released when the surface stops changing. Arriving
+                    // terminal bytes mean it has not: extend the quiet period and settle after the
+                    // batch that finally completes the block's screen content. Anything else (a
+                    // command, or the quiet deadline itself) is the moment to freeze.
+                    let mut settle_now = settling.is_some();
+                    if let (Some(pending), Some(WorkerMessage::Bytes(_))) =
+                        (settling, message.as_ref())
+                    {
+                        settle_now = false;
+                        pending_completion = Some(pending.extended());
+                    }
 
                     match message {
                         Some(WorkerMessage::Bytes(Ok(bytes))) => {
@@ -1661,19 +1788,30 @@ fn spawn_projection_worker(
                             // live cursor column exactly and tells the freeze whether the
                             // row under the cursor is purely the next prompt's text.
                             let prompt_cells = engine.prompt_cells_since_marker();
+                            let mut anchored_above = None;
                             if let Some(block_id) = before
                                 && after != Some(block_id)
                             {
-                                freeze_surface_output(
-                                    &mut engine,
-                                    &terminal,
-                                    block_id,
-                                    max_live_lines,
-                                    Some(prompt_cells),
-                                );
+                                if markers_precede_rows {
+                                    // The rows the shell printed are still on their way (`ConPTY`
+                                    // delivers the markers first). Hold the anchor and freeze once
+                                    // the surface has settled, so the block gets its output instead
+                                    // of the prompt row the marker froze on.
+                                    pending_completion = Some(DeferredCompletion::new(block_id));
+                                    anchored_above = Some(block_id);
+                                } else {
+                                    freeze_surface_output(
+                                        &mut engine,
+                                        &terminal,
+                                        block_id,
+                                        max_live_lines,
+                                        Some(prompt_cells),
+                                        false,
+                                    );
+                                }
                             }
                             let lifecycle_changed =
-                                reconcile_surface_block(&terminal, before, after);
+                                reconcile_surface_block(&terminal, before, after, anchored_above);
                             // Trusted C-boundary coordinates are handled by the terminal-model
                             // worker in byte order. This semantic worker observes lifecycle only;
                             // re-anchoring here would use a cursor that may already be past short
@@ -1704,7 +1842,7 @@ fn spawn_projection_worker(
                                 &command,
                                 suppress_shell_history,
                             );
-                            reconcile_surface_block(&terminal, before, Some(block_id));
+                            reconcile_surface_block(&terminal, before, Some(block_id), None);
                             pending_unconfirmed = Some((block_id, Instant::now()));
                             let bracketed_paste = engine.bracketed_paste_enabled();
                             let clear_native_line = engine.native_line_clear_supported();
@@ -1754,7 +1892,7 @@ fn spawn_projection_worker(
                         Some(WorkerMessage::Command(Ok(CoreCommand::EmptyPrompt { source }))) => {
                             let before = engine.active_block_id();
                             engine.record_empty_prompt(source);
-                            reconcile_surface_block(&terminal, before, engine.active_block_id());
+                            reconcile_surface_block(&terminal, before, engine.active_block_id(), None);
                             pending_unconfirmed = None;
                             let bytes = encode_empty_prompt(engine.native_line_clear_supported());
                             if writer_tx.try_send(bytes).is_err() {
@@ -1774,7 +1912,7 @@ fn spawn_projection_worker(
                         Some(WorkerMessage::Command(Ok(CoreCommand::Submit { command, ack }))) => {
                             let before = engine.active_block_id();
                             let block_id = engine.submit_command(&command);
-                            reconcile_surface_block(&terminal, before, Some(block_id));
+                            reconcile_surface_block(&terminal, before, Some(block_id), None);
                             pending_unconfirmed = Some((block_id, Instant::now()));
                             let bracketed_paste = engine.bracketed_paste_enabled();
                             let clear_native_line = engine.native_line_clear_supported();
@@ -1822,10 +1960,11 @@ fn spawn_projection_worker(
                                     block_id,
                                     max_live_lines,
                                     None,
+                                    false,
                                 );
                             }
                             engine.child_exited(code);
-                            reconcile_surface_block(&terminal, before, None);
+                            reconcile_surface_block(&terminal, before, None, None);
                             publish_engine_snapshot(&snapshot_tx, &mut engine);
                             request_terminal_wakeup(
                                 &frame_request_tx,
@@ -1854,6 +1993,21 @@ fn spawn_projection_worker(
                             }
                         }
                         None => {}
+                    }
+
+                    // The surface has stopped changing (or the settle budget expired): this is the
+                    // immutable boundary for the completed block.
+                    if settle_now
+                        && let Some(pending) = settling
+                    {
+                        settle_deferred_completion(&mut engine, &terminal, pending, max_live_lines);
+                        publish_engine_snapshot(&snapshot_tx, &mut engine);
+                        request_terminal_wakeup(
+                            &frame_request_tx,
+                            &frame_request_drain,
+                            &terminal,
+                            TerminalWakeupReason::Lifecycle,
+                        );
                     }
 
                     if !integration_timed_out && started_at.elapsed() >= integration_timeout {
