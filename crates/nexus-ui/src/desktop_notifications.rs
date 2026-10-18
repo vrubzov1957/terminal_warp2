@@ -1,5 +1,5 @@
 use flume::{Sender, TrySendError};
-use std::{io, process::Command, thread};
+use std::{io, thread};
 
 const NOTIFICATION_QUEUE_CAPACITY: usize = 32;
 const NEXUS_NOTIFICATION_TITLE: &str = "Nexus Terminal";
@@ -137,7 +137,11 @@ $xml.LoadXml("<toast><visual><binding template='ToastGeneric'><text>$escapedTitl
 $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Nexus Terminal').Show($toast)
 }"#;
-    let status = Command::new("powershell.exe")
+    // `silent_command`: the toast is raised by Windows PowerShell, a console program, and a
+    // completion notification fires after *every* command. A plain `Command` would therefore open
+    // a console window — a Windows Terminal window on a Windows 11 host — once per finished
+    // command, which is exactly the "empty terminal windows keep appearing" defect.
+    let status = nexus_process::silent_command("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
         .arg(&request.title)
         .arg(&request.body)

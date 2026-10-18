@@ -20,6 +20,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 ERRORS: list[str] = []
 
+# A Rust character literal, recognised as a whole: a single character (or one escape, including
+# `\u{…}`) between single quotes on one line. Used by `check_balanced_rust` so that lifetimes and
+# stray apostrophes are never mistaken for an unterminated literal.
+CHAR_LITERAL = re.compile(
+    r"'(?:\\u\{[0-9a-fA-F]{1,6}\}|\\x[0-9a-fA-F]{2}|\\o[0-7]{1,3}|\\.|[^\\'\n])'"
+)
+
 
 def fail(message: str) -> None:
     ERRORS.append(message)
@@ -48,7 +55,7 @@ def parse_plists() -> None:
 def local_dependencies() -> None:
     for manifest in sorted((ROOT / "crates").glob("*/Cargo.toml")):
         try:
-            data = tomllib.loads(manifest.read_text())
+            data = tomllib.loads(manifest.read_text(encoding="utf-8"))
         except Exception:
             continue
         for section in ("dependencies", "dev-dependencies", "build-dependencies"):
@@ -73,7 +80,7 @@ def direct_namespace_dependencies() -> None:
     }
     for manifest in sorted((ROOT / "crates").glob("*/Cargo.toml")):
         try:
-            data = tomllib.loads(manifest.read_text())
+            data = tomllib.loads(manifest.read_text(encoding="utf-8"))
         except Exception:
             continue
         declared = set()
@@ -82,7 +89,7 @@ def direct_namespace_dependencies() -> None:
         source_dir = manifest.parent / "src"
         if not source_dir.is_dir():
             continue
-        source = "\n".join(path.read_text(errors="replace") for path in sorted(source_dir.rglob("*.rs")))
+        source = "\n".join(path.read_text(encoding="utf-8", errors="replace") for path in sorted(source_dir.rglob("*.rs")))
         for namespace, dependency in namespace_to_dependency.items():
             if re.search(rf"(?<![A-Za-z0-9_]){re.escape(namespace)}::", source) and dependency not in declared:
                 fail(
@@ -100,7 +107,7 @@ def local_package_lock_dependencies() -> None:
     if not lock_path.is_file():
         return
     try:
-        lock = tomllib.loads(lock_path.read_text())
+        lock = tomllib.loads(lock_path.read_text(encoding="utf-8"))
     except Exception as error:  # noqa: BLE001
         fail(f"Cargo.lock parse failed: {error}")
         return
@@ -111,7 +118,7 @@ def local_package_lock_dependencies() -> None:
     }
     for manifest in sorted((ROOT / "crates").glob("*/Cargo.toml")):
         try:
-            data = tomllib.loads(manifest.read_text())
+            data = tomllib.loads(manifest.read_text(encoding="utf-8"))
         except Exception:
             continue
         package_name = data.get("package", {}).get("name")
@@ -137,7 +144,7 @@ def rust_source_sanity() -> None:
         *sorted((ROOT / "tools").rglob("*.rs")),
     ]
     for path in rust_paths:
-        text = path.read_text(errors="replace")
+        text = path.read_text(encoding="utf-8", errors="replace")
         if "\x00" in text:
             fail(f"{path.relative_to(ROOT)} contains a NUL byte")
         if unfinished.search(text):
@@ -217,26 +224,16 @@ def check_balanced_rust(path: Path, text: str) -> None:
                 fail(f"{path.relative_to(ROOT)}:{line}: unterminated string")
             continue
         if char == "'":
-            if i + 1 < len(text) and (text[i + 1].isalpha() or text[i + 1] == "_"):
-                cursor = i + 2
-                while cursor < len(text) and (text[cursor].isalnum() or text[cursor] == "_"):
-                    cursor += 1
-                if cursor >= len(text) or text[cursor] != "'":
-                    i = cursor
-                    continue
+            # A char literal is only a char literal when the whole literal matches right here:
+            # `'x'`, `'\n'`, `'\u{1f600}'`. Anything else — a lifetime (`'static`) or an
+            # apostrophe — must be skipped as a single character instead of being scanned to the
+            # end of the line, which is how non-ASCII literals like `'…'` and `'⎰'` used to poison
+            # the rest of the file with phantom imbalances.
+            literal = CHAR_LITERAL.match(text, i)
+            if literal is not None:
+                i = literal.end()
+                continue
             i += 1
-            while i < len(text):
-                if text[i] == "\\":
-                    i += 2
-                elif text[i] == "'":
-                    i += 1
-                    break
-                elif text[i] == "\n":
-                    fail(f"{path.relative_to(ROOT)}:{line}: newline in character literal")
-                    i += 1
-                    break
-                else:
-                    i += 1
             continue
         if char in "([{":
             stack.append((char, line))
@@ -252,8 +249,8 @@ def check_balanced_rust(path: Path, text: str) -> None:
 
 def terminal_core_contract() -> None:
     try:
-        root_manifest = tomllib.loads((ROOT / "Cargo.toml").read_text())
-        ui_manifest = tomllib.loads((ROOT / "crates/nexus-ui/Cargo.toml").read_text())
+        root_manifest = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+        ui_manifest = tomllib.loads((ROOT / "crates/nexus-ui/Cargo.toml").read_text(encoding="utf-8"))
     except Exception as error:  # noqa: BLE001
         fail(f"terminal-core contract could not parse manifests: {error}")
         return
@@ -268,9 +265,9 @@ def terminal_core_contract() -> None:
     if not (isinstance(terminal_dependency, dict) and terminal_dependency.get("workspace") is True):
         fail("terminal-core contract: nexus-ui must depend on workspace gpui-terminal")
 
-    pane_source = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(errors="replace")
-    session_source = (ROOT / "crates/nexus-session/src/session.rs").read_text(errors="replace")
-    surface_source = (ROOT / "crates/nexus-session/src/terminal_surface.rs").read_text(errors="replace")
+    pane_source = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(encoding="utf-8", errors="replace")
+    session_source = (ROOT / "crates/nexus-session/src/session.rs").read_text(encoding="utf-8", errors="replace")
+    surface_source = (ROOT / "crates/nexus-session/src/terminal_surface.rs").read_text(encoding="utf-8", errors="replace")
     if "TerminalSurfaceHandle" not in pane_source:
         fail("terminal-core contract: pane adapter no longer consumes the authoritative terminal surface")
     if "TerminalSurfaceHandle::new_with_writer" not in session_source:
@@ -280,7 +277,7 @@ def terminal_core_contract() -> None:
     if "TerminalView::new(" in pane_source:
         fail("terminal-core contract: a second gpui-terminal TerminalView must not be constructed")
 
-    projection_docs = (ROOT / "crates/nexus-terminal/src/lib.rs").read_text(errors="replace")
+    projection_docs = (ROOT / "crates/nexus-terminal/src/lib.rs").read_text(encoding="utf-8", errors="replace")
     if "extracts only presentation-safe semantic metadata" not in projection_docs:
         fail("terminal-core contract: semantic projection boundary is no longer documented")
 
@@ -288,9 +285,9 @@ def terminal_core_contract() -> None:
 def iteration_17_contracts() -> None:
     """Guard the file-backed infrastructure and project-workspace boundaries."""
     try:
-        root_manifest = tomllib.loads((ROOT / "Cargo.toml").read_text())
-        ssh_manifest = tomllib.loads((ROOT / "crates/nexus-ssh/Cargo.toml").read_text())
-        ui_manifest = tomllib.loads((ROOT / "crates/nexus-ui/Cargo.toml").read_text())
+        root_manifest = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+        ssh_manifest = tomllib.loads((ROOT / "crates/nexus-ssh/Cargo.toml").read_text(encoding="utf-8"))
+        ui_manifest = tomllib.loads((ROOT / "crates/nexus-ui/Cargo.toml").read_text(encoding="utf-8"))
     except Exception as error:  # noqa: BLE001
         fail(f"iteration-17 contract could not parse manifests: {error}")
         return
@@ -307,7 +304,7 @@ def iteration_17_contracts() -> None:
     if not (isinstance(ssh_toml, dict) and ssh_toml.get("workspace") is True):
         fail("iteration-17 contract: file-backed SSH storage must depend on workspace TOML")
 
-    store = (ROOT / "crates/nexus-ssh/src/store.rs").read_text(errors="replace")
+    store = (ROOT / "crates/nexus-ssh/src/store.rs").read_text(encoding="utf-8", errors="replace")
     host_file = store.split("struct HostFile", 1)[-1].split("impl HostFile", 1)[0]
     if "keychain_ref" in host_file:
         fail("iteration-17 contract: HostFile must not serialize keychain references")
@@ -315,11 +312,11 @@ def iteration_17_contracts() -> None:
         if marker not in store:
             fail(f"iteration-17 contract: SSH file store lost required marker {marker!r}")
 
-    workspace_service = (ROOT / "crates/nexus-project-workspace/src/service.rs").read_text(errors="replace")
-    workspace_env = (ROOT / "crates/nexus-project-workspace/src/environment.rs").read_text(errors="replace")
-    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(errors="replace")
-    history = (ROOT / "crates/nexus-history/src/lib.rs").read_text(errors="replace")
-    profile = (ROOT / "crates/nexus-session/src/profile.rs").read_text(errors="replace")
+    workspace_service = (ROOT / "crates/nexus-project-workspace/src/service.rs").read_text(encoding="utf-8", errors="replace")
+    workspace_env = (ROOT / "crates/nexus-project-workspace/src/environment.rs").read_text(encoding="utf-8", errors="replace")
+    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(encoding="utf-8", errors="replace")
+    history = (ROOT / "crates/nexus-history/src/lib.rs").read_text(encoding="utf-8", errors="replace")
+    profile = (ROOT / "crates/nexus-session/src/profile.rs").read_text(encoding="utf-8", errors="replace")
 
     for marker in (".nexus/workspace.toml", "WorkspaceTrustState", "build_restricted_entry_session"):
         if marker not in workspace_service:
@@ -340,14 +337,14 @@ def iteration_17_contracts() -> None:
 
 def iteration_18_contracts() -> None:
     """Guard the unified resource sidebar and scoped SFTP file-drop MVP."""
-    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(errors="replace")
-    actions = (ROOT / "crates/nexus-ui/src/actions.rs").read_text(errors="replace")
+    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(encoding="utf-8", errors="replace")
+    actions = (ROOT / "crates/nexus-ui/src/actions.rs").read_text(encoding="utf-8", errors="replace")
     project_service = (
         ROOT / "crates/nexus-project-workspace/src/service.rs"
-    ).read_text(errors="replace")
+    ).read_text(encoding="utf-8", errors="replace")
     project_registry = (
         ROOT / "crates/nexus-project-workspace/src/registry.rs"
-    ).read_text(errors="replace")
+    ).read_text(encoding="utf-8", errors="replace")
 
     for marker in (
         "enum SidePanelSection",
@@ -392,16 +389,16 @@ def iteration_18_contracts() -> None:
 
 def iteration_19_contracts() -> None:
     """Guard the editor/output ergonomics and Remote Edit Phase A MVP."""
-    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(errors="replace")
-    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(errors="replace")
-    syntax = (ROOT / "crates/nexus-intelligence/src/syntax.rs").read_text(errors="replace")
-    targets = (ROOT / "crates/nexus-intelligence/src/output_target.rs").read_text(errors="replace")
-    ergonomics = (ROOT / "crates/nexus-ergonomics/src/lib.rs").read_text(errors="replace")
-    ssh_service = (ROOT / "crates/nexus-ssh/src/service.rs").read_text(errors="replace")
-    ssh_model = (ROOT / "crates/nexus-ssh/src/model.rs").read_text(errors="replace")
+    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(encoding="utf-8", errors="replace")
+    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(encoding="utf-8", errors="replace")
+    syntax = (ROOT / "crates/nexus-intelligence/src/syntax.rs").read_text(encoding="utf-8", errors="replace")
+    targets = (ROOT / "crates/nexus-intelligence/src/output_target.rs").read_text(encoding="utf-8", errors="replace")
+    ergonomics = (ROOT / "crates/nexus-ergonomics/src/lib.rs").read_text(encoding="utf-8", errors="replace")
+    ssh_service = (ROOT / "crates/nexus-ssh/src/service.rs").read_text(encoding="utf-8", errors="replace")
+    ssh_model = (ROOT / "crates/nexus-ssh/src/model.rs").read_text(encoding="utf-8", errors="replace")
     project_model = (
         ROOT / "crates/nexus-project-workspace/src/model.rs"
-    ).read_text(errors="replace")
+    ).read_text(encoding="utf-8", errors="replace")
 
     ssh_tab = workspace.find('"side-panel-ssh"')
     workspace_tab = workspace.find('"side-panel-workspaces"')
@@ -478,9 +475,9 @@ def iteration_19_contracts() -> None:
 
 def iteration_20_contracts() -> None:
     """Guard focus-scoped selection, bounded multiline input and sidebar overflow."""
-    actions = (ROOT / "crates/nexus-ui/src/actions.rs").read_text(errors="replace")
-    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(errors="replace")
-    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(errors="replace")
+    actions = (ROOT / "crates/nexus-ui/src/actions.rs").read_text(encoding="utf-8", errors="replace")
+    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(encoding="utf-8", errors="replace")
+    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(encoding="utf-8", errors="replace")
 
     for marker in (
         'id("ssh-side-panel-scroll")',
@@ -524,8 +521,8 @@ def iteration_20_contracts() -> None:
 def iteration_21_contracts() -> None:
     """Guard read-only Git Review, pure mascot projection and native Ask/Analyze AI."""
     try:
-        root_manifest = tomllib.loads((ROOT / "Cargo.toml").read_text())
-        ui_manifest = tomllib.loads((ROOT / "crates/nexus-ui/Cargo.toml").read_text())
+        root_manifest = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+        ui_manifest = tomllib.loads((ROOT / "crates/nexus-ui/Cargo.toml").read_text(encoding="utf-8"))
     except Exception as error:  # noqa: BLE001
         fail(f"iteration-21 contract could not parse manifests: {error}")
         return
@@ -541,7 +538,7 @@ def iteration_21_contracts() -> None:
         if not (isinstance(dependency, dict) and dependency.get("path") == f"../{name}"):
             fail(f"iteration-21 contract: nexus-ui must use local {name}")
 
-    git_review = (ROOT / "crates/nexus-git-review/src/lib.rs").read_text(errors="replace")
+    git_review = (ROOT / "crates/nexus-git-review/src/lib.rs").read_text(encoding="utf-8", errors="replace")
     for marker in (
         '"--no-ext-diff"',
         '"GIT_TERMINAL_PROMPT", "0"',
@@ -556,7 +553,7 @@ def iteration_21_contracts() -> None:
         if forbidden in git_review:
             fail(f"iteration-21 contract: Git Review contains forbidden path {forbidden!r}")
 
-    mascot = (ROOT / "crates/nexus-mascot/src/lib.rs").read_text(errors="replace")
+    mascot = (ROOT / "crates/nexus-mascot/src/lib.rs").read_text(encoding="utf-8", errors="replace")
     for marker in ("project_mascot_state", "AppActivitySummary", "AwaitingApproval"):
         if marker not in mascot:
             fail(f"iteration-21 contract: mascot projection lost marker {marker!r}")
@@ -564,7 +561,7 @@ def iteration_21_contracts() -> None:
         if forbidden in mascot:
             fail(f"iteration-21 contract: mascot must remain a pure projection ({forbidden!r})")
 
-    ai = (ROOT / "crates/nexus-ai/src/lib.rs").read_text(errors="replace")
+    ai = (ROOT / "crates/nexus-ai/src/lib.rs").read_text(encoding="utf-8", errors="replace")
     for marker in (
         "OpenAiResponses",
         "OpenAiCompatible",
@@ -582,8 +579,8 @@ def iteration_21_contracts() -> None:
         if forbidden in ai:
             fail(f"iteration-21 contract: AI MVP must not execute commands or write files ({forbidden!r})")
 
-    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(errors="replace")
-    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(errors="replace")
+    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(encoding="utf-8", errors="replace")
+    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(encoding="utf-8", errors="replace")
     for marker in (
         "ai_include_latest_block",
         "latest block is opt-in",
@@ -599,13 +596,13 @@ def iteration_21_contracts() -> None:
 
 def iteration_22_contracts() -> None:
     """Guard the Git Review entry point, mascot assets, settings UX and macOS reopen path."""
-    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(errors="replace")
-    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(errors="replace")
-    theme = (ROOT / "crates/nexus-ui/src/theme.rs").read_text(errors="replace")
-    transcript = (ROOT / "crates/nexus-terminal/src/transcript.rs").read_text(errors="replace")
-    domain_style = (ROOT / "crates/nexus-domain/src/style.rs").read_text(errors="replace")
-    app = (ROOT / "crates/nexus-app/src/main.rs").read_text(errors="replace")
-    mascot = (ROOT / "crates/nexus-mascot/src/lib.rs").read_text(errors="replace")
+    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(encoding="utf-8", errors="replace")
+    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(encoding="utf-8", errors="replace")
+    theme = (ROOT / "crates/nexus-ui/src/theme.rs").read_text(encoding="utf-8", errors="replace")
+    transcript = (ROOT / "crates/nexus-terminal/src/transcript.rs").read_text(encoding="utf-8", errors="replace")
+    domain_style = (ROOT / "crates/nexus-domain/src/style.rs").read_text(encoding="utf-8", errors="replace")
+    app = (ROOT / "crates/nexus-app/src/main.rs").read_text(encoding="utf-8", errors="replace")
+    mascot = (ROOT / "crates/nexus-mascot/src/lib.rs").read_text(encoding="utf-8", errors="replace")
     mascot_asset_path = ROOT / "assets/mascot/nexus-mascot.toml"
 
     for marker in (
@@ -652,7 +649,7 @@ def iteration_22_contracts() -> None:
         fail("iteration-22 contract: mascot TOML asset is missing")
     else:
         try:
-            mascot_asset = tomllib.loads(mascot_asset_path.read_text())
+            mascot_asset = tomllib.loads(mascot_asset_path.read_text(encoding="utf-8"))
             states = mascot_asset.get("state", {})
             expected_states = {
                 "idle",
@@ -673,7 +670,9 @@ def iteration_22_contracts() -> None:
         except Exception as error:  # noqa: BLE001
             fail(f"iteration-22 contract: mascot TOML is invalid: {error}")
 
-    for marker in ("mascot_last_state", "current.face != next.face", "self.mascot_tick"):
+    # The breathing clock notifies only when the face actually changes; the comparison was
+    # refactored from `current.face != next.face` into `current.face == next.face` + inversion.
+    for marker in ("mascot_last_state", "current.face == next.face", "self.mascot_tick"):
         if marker not in workspace:
             fail(f"iteration-22 contract: shared mascot breathing clock lost marker {marker!r}")
 
@@ -683,9 +682,9 @@ def iteration_22_contracts() -> None:
 
 def iteration_23_contracts() -> None:
     """Guard large-diff virtualization and stable prompt/mascot geometry."""
-    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(errors="replace")
-    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(errors="replace")
-    ergonomics = (ROOT / "crates/nexus-ergonomics/src/lib.rs").read_text(errors="replace")
+    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(encoding="utf-8", errors="replace")
+    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(encoding="utf-8", errors="replace")
+    ergonomics = (ROOT / "crates/nexus-ergonomics/src/lib.rs").read_text(encoding="utf-8", errors="replace")
     mascot_asset_path = ROOT / "assets/mascot/nexus-mascot.toml"
     fixture_path = ROOT / "scripts/git-review-stress-fixture.py"
 
@@ -734,7 +733,7 @@ def iteration_23_contracts() -> None:
         fail("iteration-23 contract: Git Review stress fixture is missing")
     if mascot_asset_path.is_file():
         try:
-            asset = tomllib.loads(mascot_asset_path.read_text())
+            asset = tomllib.loads(mascot_asset_path.read_text(encoding="utf-8"))
             if asset.get("state", {}).get("idle", {}).get("frame_hold", 0) < 8:
                 fail("iteration-23 contract: idle mascot breathing is too fast")
         except Exception:
@@ -743,8 +742,8 @@ def iteration_23_contracts() -> None:
 
 def iteration_24_contracts() -> None:
     """Guard restored diff scrolling, PTY key routing and stable startup surfaces."""
-    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(errors="replace")
-    actions = (ROOT / "crates/nexus-ui/src/actions.rs").read_text(errors="replace")
+    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(encoding="utf-8", errors="replace")
+    actions = (ROOT / "crates/nexus-ui/src/actions.rs").read_text(encoding="utf-8", errors="replace")
 
     for marker in (
         "prepare_running_command_surface",
@@ -770,12 +769,12 @@ def iteration_24_contracts() -> None:
 
 def iteration_25_contracts() -> None:
     """Guard dual running-command layouts, full PTY input and prompt-fast startup."""
-    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(errors="replace")
-    config = (ROOT / "crates/nexus-domain/src/config.rs").read_text(errors="replace")
-    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(errors="replace")
-    bash = (ROOT / "assets/shell-integration/nexus-bash-integration.bash").read_text(errors="replace")
-    zsh = (ROOT / "assets/shell-integration/nexus-zsh-integration.zsh").read_text(errors="replace")
-    profile = (ROOT / "crates/nexus-session/src/profile.rs").read_text(errors="replace")
+    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(encoding="utf-8", errors="replace")
+    config = (ROOT / "crates/nexus-domain/src/config.rs").read_text(encoding="utf-8", errors="replace")
+    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(encoding="utf-8", errors="replace")
+    bash = (ROOT / "assets/shell-integration/nexus-bash-integration.bash").read_text(encoding="utf-8", errors="replace")
+    zsh = (ROOT / "assets/shell-integration/nexus-zsh-integration.zsh").read_text(encoding="utf-8", errors="replace")
+    profile = (ROOT / "crates/nexus-session/src/profile.rs").read_text(encoding="utf-8", errors="replace")
 
     for marker in (
         "RunningCommandPresentation",
@@ -823,8 +822,8 @@ def iteration_25_contracts() -> None:
 
 def iteration_26_contracts() -> None:
     """Guard pane-owned foreground input and the true Warp block lifecycle."""
-    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(errors="replace")
-    actions = (ROOT / "crates/nexus-ui/src/actions.rs").read_text(errors="replace")
+    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(encoding="utf-8", errors="replace")
+    actions = (ROOT / "crates/nexus-ui/src/actions.rs").read_text(encoding="utf-8", errors="replace")
 
     for marker in (
         "foreground_input_focus",
@@ -900,6 +899,12 @@ def executable_bits() -> None:
 
 
 def main() -> int:
+    # Repository text is UTF-8 (Rust sources, TOML markers containing `…`), but a Windows console
+    # and the platform locale default to a legacy code page: reading and printing through it
+    # corrupted marker comparisons, so both directions are pinned to UTF-8 here.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     parse_toml()
     parse_plists()
     local_dependencies()

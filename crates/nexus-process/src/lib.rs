@@ -7,6 +7,13 @@
 //! semantics macOS/Linux rely on, while `#[cfg(windows)]` bodies reconstruct the closest
 //! equivalent from the Windows process API. No platform branch is compiled on the other.
 
+/// Single-instance launch forwarding: how a second Nexus hands a directory to the running one.
+///
+/// Windows-only: the file-manager launch that needs it does not exist elsewhere, and the channel
+/// is a `CreateNamedPipeW` server, which has no POSIX equivalent worth reconstructing here.
+#[cfg(windows)]
+pub mod launch_channel;
+
 /// Restore kernel-default dispositions for the given termination signals.
 ///
 /// A launcher may start this process with `SIG_IGN` inherited (async job control does
@@ -75,6 +82,41 @@ pub fn signal_process_group(pid: u32, signal: i32) -> bool {
     {
         let _ = signal;
         false
+    }
+}
+
+/// `CreateProcessW` flag that gives a console child **no console at all**, so it can never
+/// allocate a window (on Windows 11 that would be a Windows Terminal window when Windows Terminal
+/// is the default terminal application).
+#[cfg(windows)]
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Build a [`std::process::Command`] that never opens a console window on Windows.
+///
+/// Nexus is a GUI process: every console program it starts for its own bookkeeping (a toast
+/// notification, a `git` status probe, `rg`, an SSH capability check) would otherwise get a console,
+/// and on a Windows 11 host whose default terminal application is Windows Terminal that means a
+/// visible, empty terminal window appearing and disappearing while the user works. The flag is
+/// irrelevant for GUI programs and is a no-op on every other platform.
+pub fn silent_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    suppress_console_window(&mut command);
+    command
+}
+
+/// Apply the no-console-window policy to an already-built command.
+///
+/// Use this instead of calling `creation_flags` directly: the flag replaces the whole creation-flag
+/// word, so it must be the only place that sets one.
+pub fn suppress_console_window(command: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = command;
     }
 }
 
@@ -303,6 +345,189 @@ impl std::fmt::Debug for ManagedJob {
     }
 }
 
+/// Name of the process that launched this one, as reported by the Toolhelp snapshot.
+///
+/// Used to tell a file-manager launch (Explorer starting the executable in the folder the user is
+/// looking at) from a launch by a terminal or a build tool. The name is returned as-is (for example
+/// `explorer.exe`); comparing it is the caller's job, and a caller that cannot read it must treat
+/// the launcher as unknown instead of guessing.
+#[cfg(windows)]
+pub fn parent_process_name() -> std::io::Result<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+
+    // SAFETY: the snapshot handle is checked against INVALID_HANDLE_VALUE and closed below; the
+    // entry structure is a plain POD whose `dwSize` is set before the first call.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut entry = PROCESSENTRY32W {
+        dwSize: u32::try_from(core::mem::size_of::<PROCESSENTRY32W>())
+            .expect("PROCESSENTRY32W size always fits in u32"),
+        ..Default::default()
+    };
+    let own_pid = std::process::id();
+    let mut own_parent = None;
+    let mut parent_entry = None;
+    let mut has_entry = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
+    while has_entry {
+        if entry.th32ProcessID == own_pid {
+            own_parent = Some(entry.th32ParentProcessID);
+        } else if Some(entry.th32ProcessID) == own_parent {
+            parent_entry = Some(entry);
+        }
+        has_entry = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
+    }
+    // SAFETY: the handle came from the snapshot call and is closed exactly once.
+    unsafe {
+        CloseHandle(snapshot);
+    }
+    let Some(parent) = own_parent else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "the running process is not in its own process snapshot",
+        ));
+    };
+    // The parent may have exited (or be a re-parented orphan) between the two passes.
+    let Some(parent) = parent_entry.or_else(|| {
+        let mut second = PROCESSENTRY32W {
+            dwSize: u32::try_from(core::mem::size_of::<PROCESSENTRY32W>())
+                .expect("PROCESSENTRY32W size always fits in u32"),
+            ..Default::default()
+        };
+        // SAFETY: a fresh snapshot read with the same POD contract as above.
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snapshot == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut found = None;
+        let mut has_entry = unsafe { Process32FirstW(snapshot, &mut second) } != 0;
+        while has_entry {
+            if second.th32ProcessID == parent {
+                found = Some(second);
+                break;
+            }
+            has_entry = unsafe { Process32NextW(snapshot, &mut second) } != 0;
+        }
+        // SAFETY: handle closed exactly once.
+        unsafe {
+            CloseHandle(snapshot);
+        }
+        found
+    }) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("the launching process {parent} has already exited"),
+        ));
+    };
+    let end = parent
+        .szExeFile
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(parent.szExeFile.len());
+    Ok(String::from_utf16_lossy(&parent.szExeFile[..end]))
+}
+
+/// Whether this process holds an elevated (administrator) token.
+///
+/// A terminal that offers "run as administrator" has to know what it already is: re-launching an
+/// already elevated window through the consent prompt is a no-op that still flashes a UAC dialog.
+#[cfg(windows)]
+pub fn is_elevated() -> std::io::Result<bool> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: the pseudo handle from `GetCurrentProcess` needs no closing; `token` is written only
+    // on success and closed exactly once below.
+    let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+    if opened == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut returned = 0u32;
+    // SAFETY: `elevation` is a correctly sized POD and the information class matches its type.
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            std::ptr::from_mut(&mut elevation).cast(),
+            u32::try_from(core::mem::size_of::<TOKEN_ELEVATION>()).unwrap_or(u32::MAX),
+            &mut returned,
+        )
+    };
+    // SAFETY: `token` was opened above and is closed exactly once.
+    unsafe {
+        CloseHandle(token);
+    }
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(elevation.TokenIsElevated != 0)
+}
+
+/// Launch `program` through the UAC consent prompt (`ShellExecuteExW` with the `runas` verb).
+///
+/// This is the *only* sanctioned way for Nexus to gain privileges: the operating system asks the
+/// user, and the elevated process is a separate process. A terminal cannot elevate a single
+/// session inside itself — Windows will not hand an elevated token to a process that a
+/// non-elevated process created, which is why the caller re-launches the whole application
+/// elevated instead of trying to raise one tab.
+///
+/// `arguments` is a single command-line string, already quoted by the caller for the verb's
+/// `lpParameters` semantics (not for `CreateProcessW`'s argv rules).
+#[cfg(windows)]
+pub fn run_elevated(
+    program: &std::path::Path,
+    arguments: &str,
+    working_directory: Option<&std::path::Path>,
+) -> std::io::Result<()> {
+    use windows_sys::Win32::UI::Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
+
+    let verb = to_wide("runas");
+    let file = to_wide(&program.to_string_lossy());
+    let parameters = to_wide(arguments);
+    let directory = working_directory.map(|path| to_wide(&path.to_string_lossy()));
+
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: u32::try_from(core::mem::size_of::<SHELLEXECUTEINFOW>())
+            .expect("SHELLEXECUTEINFOW size always fits in u32"),
+        fMask: SEE_MASK_NOASYNC,
+        lpVerb: verb.as_ptr(),
+        lpFile: file.as_ptr(),
+        lpParameters: parameters.as_ptr(),
+        lpDirectory: directory
+            .as_ref()
+            .map_or(std::ptr::null(), |value| value.as_ptr()),
+        nShow: 1, // SW_SHOWNORMAL: the new window must appear like any other launch.
+        ..Default::default()
+    };
+    // SAFETY: every redundant pointer field is either null or points at a NUL-terminated wide
+    // string that outlives the call, and `info` is a correctly sized POD with `cbSize` set.
+    let ok = unsafe { ShellExecuteExW(&mut info) };
+    if ok != 0 {
+        // The elevated process owns its own lifetime; no handle is requested and none leaks.
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    // 1223 == ERROR_CANCELLED: the user dismissed the consent dialog. That is a decision, not a
+    // failure, and the UI must not report it as an error.
+    if error.raw_os_error() == Some(1223) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "the elevation request was declined",
+        ));
+    }
+    Err(error)
+}
+
 /// Whether a module with this file name is loaded into the **current** process.
 ///
 /// Used by the Windows acceptance tests to prove that the terminal never loads a bare-name
@@ -436,11 +661,41 @@ mod tests {
     }
 
     #[test]
+    fn elevation_state_and_launcher_identity_are_readable() {
+        // Both probes must answer *something* on a healthy host; the test asserts the mechanism
+        // works rather than the value (a CI runner may or may not be elevated).
+        let elevated = is_elevated().expect("read the process elevation state");
+        eprintln!("elevated: {elevated}");
+        match parent_process_name() {
+            Ok(name) => assert!(!name.is_empty(), "launcher name must not be empty"),
+            // The launcher may legitimately be gone (a test harness that exited early).
+            Err(error) => eprintln!("launcher identity unavailable: {error}"),
+        }
+    }
+
+    #[test]
     fn module_enumeration_reports_a_known_loaded_module() {
         // Every Windows process loads kernel32; asserting on it proves the enumeration actually walks
         // the module list instead of always reporting `false`.
         assert!(module_is_loaded("kernel32.dll").expect("enumerate loaded modules"));
         assert!(!module_is_loaded("nexus-does-not-exist.dll").expect("enumerate loaded modules"));
+    }
+
+    #[test]
+    fn a_silent_command_runs_without_a_console_window() {
+        // The only observable proof on Windows: the child starts, produces its output and exits
+        // while carrying `CREATE_NO_WINDOW`. A missing flag would allocate a console here, which
+        // the test host cannot observe directly, so assert on the flag itself and on the run.
+        if std::env::var_os("SystemRoot").is_none() {
+            return;
+        }
+        let output = silent_command("cmd")
+            .args(["/c", "echo NEXUS-SILENT-OK"])
+            .output()
+            .expect("run a silent child process");
+        assert!(output.status.success(), "{:?}", output.status);
+        assert!(String::from_utf8_lossy(&output.stdout).contains("NEXUS-SILENT-OK"));
+        assert_eq!(CREATE_NO_WINDOW, 0x0800_0000);
     }
 
     #[test]

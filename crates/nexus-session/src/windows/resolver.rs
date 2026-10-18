@@ -13,19 +13,16 @@ use std::{
 use thiserror::Error;
 
 /// What shell integration, if any, may be attempted for this launch.
-///
-/// Stage A (this iteration) launches every Windows local shell as Classic. `SessionWrapperCandidate`
-/// exists so a later PowerShell 7.6 + `PSReadLine` spike can opt in without changing the resolver
-/// contract; it is never returned today.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum IntegrationPolicy {
     /// Integration is configured off, or custom arguments make it unsafe to inject hooks.
     Disabled,
-    /// Launch Classic and expose the raw terminal; this is the Stage A default.
+    /// PowerShell is started against a generated bootstrap that dot-sources the Nexus integration
+    /// script, so the pane gets the paired OSC 633/133 markers it needs for native blocks.
+    PowerShellManaged,
+    /// Launch Classic and expose the raw terminal (`cmd.exe`, and any shell without a verified
+    /// integration script).
     ClassicOnly,
-    /// A future, verified enhanced line (PowerShell 7.6 + `PSReadLine` 2.4.5). Not used in Stage A.
-    #[allow(dead_code)]
-    SessionWrapperCandidate,
 }
 
 /// The one immutable result of resolving a local Windows shell.
@@ -76,8 +73,15 @@ pub(crate) fn resolve(
     } else {
         config.args.iter().map(OsString::from).collect()
     };
+    // PowerShell is the only Windows shell with a verified integration script. `cmd.exe` has no
+    // prompt hook to attach to and stays Classic, which is why the fallback path still exists.
     let integration_policy = if !config.integration_enabled || !config.args.is_empty() {
         IntegrationPolicy::Disabled
+    } else if matches!(
+        runtime,
+        ShellRuntime::PowerShellCore | ShellRuntime::WindowsPowerShell51
+    ) {
+        IntegrationPolicy::PowerShellManaged
     } else {
         IntegrationPolicy::ClassicOnly
     };
@@ -392,6 +396,40 @@ mod tests {
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
         assert_eq!(args, vec!["-NoProfile", "-Command", "echo hi"]);
+        assert_eq!(resolved.integration_policy, IntegrationPolicy::Disabled);
+    }
+
+    #[test]
+    fn powershell_gets_managed_integration_and_cmd_stays_classic() {
+        let powershell = config_with(
+            Some(PathBuf::from(
+                r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            )),
+            None,
+            &[],
+        );
+        let resolved = resolve(&powershell, None).expect("resolve Windows PowerShell");
+        assert_eq!(
+            resolved.integration_policy,
+            IntegrationPolicy::PowerShellManaged
+        );
+        // The integration is appended later, at the launch site: the resolver's own default
+        // arguments stay untouched and testable.
+        assert_eq!(resolved.args, vec![OsString::from("-NoLogo")]);
+
+        let cmd = config_with(
+            Some(PathBuf::from(r"C:\Windows\System32\cmd.exe")),
+            None,
+            &[],
+        );
+        let resolved = resolve(&cmd, None).expect("resolve cmd");
+        assert_eq!(resolved.integration_policy, IntegrationPolicy::ClassicOnly);
+
+        let disabled = ShellConfig {
+            integration_enabled: false,
+            ..ShellConfig::default()
+        };
+        let resolved = resolve(&disabled, None).expect("resolve with integration off");
         assert_eq!(resolved.integration_policy, IntegrationPolicy::Disabled);
     }
 

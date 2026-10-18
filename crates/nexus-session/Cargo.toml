@@ -9,6 +9,7 @@ license.workspace = true
 nexus-domain = { path = "../nexus-domain" }
 nexus-terminal = { path = "../nexus-terminal" }
 anyhow.workspace = true
+base64.workspace = true
 thiserror.workspace = true
 portable-pty.workspace = true
 flume.workspace = true

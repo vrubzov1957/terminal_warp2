@@ -3,8 +3,9 @@ use crate::bootstrap;
 use nexus_domain::{PaneKind, SessionId, ShellConfig, ShellFamily, ShellRuntime};
 use portable_pty::CommandBuilder;
 #[cfg(not(windows))]
-use std::{cmp, env};
+use std::env;
 use std::{
+    cmp,
     ffi::OsString,
     path::{Path, PathBuf},
     sync::Arc,
@@ -137,7 +138,9 @@ pub struct ShellProfile {
 }
 
 impl ShellProfile {
-    #[cfg(not(windows))]
+    /// Floor for the shell-integration handshake budget when the shell is started against a
+    /// generated bootstrap. Such a shell has real startup work to do (profile + integration + a
+    /// first prompt), so the configured timeout alone is not a fair budget on any platform.
     const MIN_MANAGED_INTEGRATION_WARMUP: Duration = Duration::from_secs(5);
 
     pub fn resolve(config: &ShellConfig) -> anyhow::Result<Self> {
@@ -197,9 +200,11 @@ fn base_environment(config: &ShellConfig, family: ShellFamily) -> Vec<(OsString,
             OsString::from("2"),
         ),
     ];
-    // The shell-integration marker is only meaningful for the POSIX shells whose wrapper exists.
-    // A Windows Classic shell must not advertise integration it is not running.
-    if config.integration_enabled && family.is_posix() {
+    // The shell-integration marker is only meaningful for the shells whose bootstrap exists: the
+    // POSIX ones, and Windows PowerShell via the generated integration script. A Windows Classic
+    // shell (`cmd.exe`) must not advertise integration it is not running.
+    let managed_windows_shell = cfg!(windows) && matches!(family, ShellFamily::PowerShell);
+    if config.integration_enabled && (family.is_posix() || managed_windows_shell) {
         environment.push((
             OsString::from("NEXUS_SHELL_INTEGRATION"),
             OsString::from("1"),
@@ -227,18 +232,47 @@ fn command_for_windows(
     );
     let mut session_environment = base_environment(config, resolved.family);
     session_environment.extend(environment);
+    let mut args = resolved.args;
+    let mut bootstrap_guard = None;
+    let mut integration_timeout = Duration::from_millis(config.integration_timeout_ms);
+    if resolved.integration_policy == crate::windows::IntegrationPolicy::PowerShellManaged {
+        // A bootstrap failure must not fail the launch: the shell is still perfectly usable
+        // without integration, and the pane degrades to the classic terminal instead of refusing
+        // to open a tab.
+        match crate::windows::prepare_powershell_integration() {
+            Ok(integration) => {
+                args.extend(integration.args);
+                bootstrap_guard = Some(integration.guard);
+                integration_timeout = cmp::max(
+                    integration_timeout,
+                    ShellProfile::MIN_MANAGED_INTEGRATION_WARMUP,
+                );
+            }
+            Err(error) => tracing::warn!(
+                %error,
+                "could not prepare the PowerShell shell integration; this session starts without it"
+            ),
+        }
+    }
+    tracing::info!(
+        shell = %resolved.executable.display(),
+        managed_wrapper = bootstrap_guard.is_some(),
+        configured_timeout_ms = config.integration_timeout_ms,
+        effective_timeout_ms = integration_timeout.as_millis(),
+        "prepared shell integration warm-up policy"
+    );
     Ok(SessionCommand {
         executable: resolved.executable,
-        args: resolved.args,
+        args,
         cwd: resolved.cwd,
         environment: session_environment,
         environment_remove,
         pane_kind: PaneKind::LocalShell,
-        integration_timeout: Duration::from_millis(config.integration_timeout_ms),
+        integration_timeout,
         shell_family: resolved.family,
         shell_runtime: resolved.runtime,
         startup_output: Vec::new(),
-        bootstrap_guard: None,
+        bootstrap_guard,
     })
 }
 

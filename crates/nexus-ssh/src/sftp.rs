@@ -9,7 +9,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    process::{Child, ChildStdin, ChildStdout, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
@@ -62,7 +62,7 @@ pub(crate) struct SftpClient {
 
 impl SftpClient {
     pub fn connect(connection: &MasterConnection) -> anyhow::Result<Self> {
-        let mut command = Command::new(&connection.terminal_spec().executable);
+        let mut command = nexus_process::silent_command(&connection.terminal_spec().executable);
         command
             .args(control_client_args(
                 &connection.socket_path,

@@ -12,7 +12,7 @@ use std::{
     fs::File,
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -378,7 +378,9 @@ fn path_matches(query: &str, candidate: &str) -> bool {
 }
 
 fn spawn_ripgrep(request: &WorkspaceSearchRequest, query: &str) -> std::io::Result<Child> {
-    let mut command = Command::new("rg");
+    // `rg` is a console program: on Windows it would otherwise open a console window for every
+    // workspace search a GUI process starts.
+    let mut command = nexus_process::silent_command("rg");
     command
         .arg("--json")
         .arg("--line-number")

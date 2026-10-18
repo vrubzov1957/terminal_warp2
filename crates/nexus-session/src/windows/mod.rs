@@ -6,6 +6,8 @@
 //! the standard library (`std::env`, `std::path`, `std::fs`) and the domain shell-identity types.
 //! Native process/lifecycle APIs live behind the `nexus-process` boundary.
 
+mod powershell_integration;
 mod resolver;
 
-pub(crate) use resolver::resolve;
+pub(crate) use powershell_integration::prepare as prepare_powershell_integration;
+pub(crate) use resolver::{IntegrationPolicy, resolve};

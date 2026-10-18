@@ -9,6 +9,7 @@ license.workspace = true
 flume.workspace = true
 ignore.workspace = true
 nexus-domain = { path = "../nexus-domain" }
+nexus-process = { path = "../nexus-process" }
 nexus-intelligence = { path = "../nexus-intelligence" }
 serde.workspace = true
 serde_json.workspace = true
