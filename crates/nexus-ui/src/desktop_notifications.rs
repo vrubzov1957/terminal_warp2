@@ -1,6 +1,11 @@
 use flume::{Sender, TrySendError};
 use std::{io, thread};
 
+// macOS and Linux still shell out to their native notifier; Windows uses
+// `nexus_process::silent_command` so completion toasts never open a console window.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd"))]
+use std::process::Command;
+
 const NOTIFICATION_QUEUE_CAPACITY: usize = 32;
 const NEXUS_NOTIFICATION_TITLE: &str = "Nexus Terminal";
 

@@ -18,7 +18,14 @@ PATCH_LOCKFILE="$CONFIG_DIR/Cargo.lock"
 FINGERPRINT_FILE="$CONFIG_DIR/.nexus-effective-fingerprint"
 mkdir -p "$CONFIG_DIR"
 
+HOST_OS="$(uname -s 2>/dev/null || echo unknown)"
+case "$HOST_OS" in
+  MINGW* | MSYS* | CYGWIN*) IS_WINDOWS=1 ;;
+  *) IS_WINDOWS=0 ;;
+esac
+
 # 1. Materialize the exact patched gpui-component 0.5.1 source (semantic composer input).
+# This patch is host-neutral and must be present on every platform.
 GPUI_SOURCE="$("$ROOT/scripts/prepare-gpui-component-semantic-patch.sh")"
 EXPECTED_GPUI="$CONFIG_DIR/gpui-component-0.5.1"
 if [[ "$GPUI_SOURCE" != "$EXPECTED_GPUI" ]]; then
@@ -27,11 +34,17 @@ if [[ "$GPUI_SOURCE" != "$EXPECTED_GPUI" ]]; then
 fi
 
 # 2. Materialize the exact patched portable-pty 0.9.0 source (Windows ConPTY + Job Object).
-PTY_SOURCE="$("$ROOT/scripts/prepare-portable-pty-windows-patch.sh")"
-EXPECTED_PTY="$CONFIG_DIR/portable-pty-0.9.0"
-if [[ "$PTY_SOURCE" != "$EXPECTED_PTY" ]]; then
-  echo "[nexus-semantic-input] unexpected prepared portable-pty path: $PTY_SOURCE" >&2
-  exit 2
+# This one is deliberately Windows-only: its code is `cfg(windows)`, and on macOS/Linux the
+# upstream crate must stay untouched so a Windows fix can never break the macOS build. The
+# `[patch.crates-io]` entry is emitted below only when this host actually needs it.
+PTY_SOURCE=""
+if [[ "$IS_WINDOWS" -eq 1 ]]; then
+  PTY_SOURCE="$("$ROOT/scripts/prepare-portable-pty-windows-patch.sh")"
+  EXPECTED_PTY="$CONFIG_DIR/portable-pty-0.9.0"
+  if [[ "$PTY_SOURCE" != "$EXPECTED_PTY" ]]; then
+    echo "[nexus-semantic-input] unexpected prepared portable-pty path: $PTY_SOURCE" >&2
+    exit 2
+  fi
 fi
 
 if [[ ! -f "$PATCH_LOCKFILE" ]]; then
@@ -43,13 +56,17 @@ fi
 # reproduces the dependency wiring proven on macOS. Paths written *inside* a generated file are not
 # subject to MSYS argument rewriting, so convert them for a native Windows cargo first.
 NATIVE_GPUI_SOURCE="$(nexus_native_path "$GPUI_SOURCE")"
-NATIVE_PTY_SOURCE="$(nexus_native_path "$PTY_SOURCE")"
 NATIVE_PATCH_LOCKFILE="$(nexus_native_path "$PATCH_LOCKFILE")"
 NATIVE_CONFIG_FILE="$(nexus_native_path "$CONFIG_FILE")"
+PTY_PATCH_ENTRY=""
+if [[ -n "$PTY_SOURCE" ]]; then
+  NATIVE_PTY_SOURCE="$(nexus_native_path "$PTY_SOURCE")"
+  PTY_PATCH_ENTRY="portable-pty = { path = \"${NATIVE_PTY_SOURCE}\" }"
+fi
 cat > "$CONFIG_FILE" <<EOF_CONFIG
 [patch.crates-io]
 gpui-component = { path = "${NATIVE_GPUI_SOURCE}" }
-portable-pty = { path = "${NATIVE_PTY_SOURCE}" }
+${PTY_PATCH_ENTRY}
 
 [resolver]
 lockfile-path = "${NATIVE_PATCH_LOCKFILE}"
@@ -69,8 +86,14 @@ hash_file() {
 }
 BASE_LOCK_SHA="$(hash_file "$ROOT/Cargo.lock")"
 GPUI_STAMP="$(cat "$GPUI_SOURCE/.nexus-semantic-input-source" 2>/dev/null || true)"
-PTY_STAMP="$(cat "$PTY_SOURCE/.nexus-pty-patch-source" 2>/dev/null || true)"
-FINGERPRINT="$BASE_LOCK_SHA|$GPUI_STAMP|$PTY_STAMP"
+PTY_STAMP="none"
+if [[ -n "$PTY_SOURCE" ]]; then
+  PTY_STAMP="$(cat "$PTY_SOURCE/.nexus-pty-patch-source" 2>/dev/null || true)"
+fi
+# The host is part of the fingerprint: a target directory reachable from more than one OS (shared
+# checkout, synced workspace) must regenerate the effective config/lockfile instead of reusing the
+# other platform's patch set.
+FINGERPRINT="$HOST_OS|$BASE_LOCK_SHA|$GPUI_STAMP|$PTY_STAMP"
 
 cd "$ROOT"
 if [[ "$(cat "$FINGERPRINT_FILE" 2>/dev/null || true)" != "$FINGERPRINT" ]]; then
