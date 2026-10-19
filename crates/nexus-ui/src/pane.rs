@@ -4430,6 +4430,9 @@ pub struct PaneView {
     tab_lineage_id: TabLineageId,
     session_start_cwd: PathBuf,
     session: Option<SessionHandle>,
+    /// Shell identity resolved once by `nexus-session` and carried on the attached `SessionIo`.
+    /// `None` before a session attaches; the UI then falls back to the configured executable.
+    resolved_shell_family: Option<ShellFamily>,
     terminal_surface: Option<TerminalSurfaceHandle>,
     terminal_surface_frame: Option<TerminalSurfaceFrame>,
     /// Latest coalesced redraw hint. PTY/model mutation owns terminal state; a wakeup must never
@@ -4959,6 +4962,7 @@ impl PaneView {
             config: config.clone(),
             services,
             session: None,
+            resolved_shell_family: None,
             terminal_surface: None,
             terminal_surface_frame: None,
             pending_terminal_wakeup: None,
@@ -5559,6 +5563,8 @@ impl PaneView {
             session_id,
             pane_id,
             bootstrap_elapsed,
+            shell_family,
+            shell_runtime: _,
             terminal,
             terminal_wakeups,
             snapshots,
@@ -5567,6 +5573,7 @@ impl PaneView {
             resize,
         } = io;
         self.session_id = session_id;
+        self.resolved_shell_family = Some(shell_family);
         self.controller = ErgonomicsController::new(session_id);
         self.snapshot = ProjectionSnapshot::empty(pane_id);
         self.snapshot.interaction_mode = InteractionMode::NativePrompt;
@@ -5747,9 +5754,11 @@ impl PaneView {
                                 SessionBootstrapPhase::Ready
                                     | SessionBootstrapPhase::Failed
                                     | SessionBootstrapPhase::Dormant
+                                    | SessionBootstrapPhase::ClassicFallbackReady
                             ) {
-                                // The session resolved, so a previously armed advisory hint
-                                // no longer describes reality.
+                                // The session resolved (including a settled classic handshake),
+                                // so a previously armed advisory hint no longer describes
+                                // reality: nothing is starting anymore.
                                 this.slow_bootstrap_notice = None;
                             }
                         }
@@ -6129,8 +6138,12 @@ impl PaneView {
                     SessionBootstrapPhase::Spawning
                         | SessionBootstrapPhase::Attaching
                         | SessionBootstrapPhase::WaitingForPrompt
-                        | SessionBootstrapPhase::ClassicFallbackReady
                 ) {
+                    // `ClassicFallbackReady` deliberately does not fire this watchdog: it is a
+                    // *settled* phase (status already Ready, integration handshake already
+                    // finished without markers). On Windows shells — which never emit OSC 633
+                    // — it is the permanent state, so a watchdog firing there claimed "the
+                    // shell may be slow or stuck" on every healthy tab seven seconds in.
                     return;
                 }
                 let dwell = this.session_bootstrap_phase_since.elapsed();
@@ -6748,13 +6761,19 @@ impl PaneView {
     }
 
     fn shell_family(&self) -> ShellFamily {
+        if let Some(family) = self.resolved_shell_family {
+            return family;
+        }
         self.config
             .shell
             .executable
             .as_ref()
             .and_then(|path| path.file_name())
             .and_then(|name| name.to_str())
-            .map_or(ShellFamily::Zsh, ShellFamily::from_executable_name)
+            .map_or(
+                DEFAULT_LOCAL_SHELL_FAMILY,
+                ShellFamily::from_executable_name,
+            )
     }
 
     fn intent_tip_shell_family(&self) -> ShellFamily {
@@ -6869,11 +6888,12 @@ impl PaneView {
     }
 
     fn composer_draft_editable(&self) -> bool {
-        matches!(self.effective_mode(), InteractionMode::NativePrompt)
-            && (matches!(self.session_bootstrap_phase, SessionBootstrapPhase::Ready)
-                && self.session.is_some()
-                || matches!(&self.snapshot.pane_kind, PaneKind::LocalShell)
-                    && self.session_bootstrap_phase.is_pending())
+        composer_draft_editable_for(
+            self.effective_mode(),
+            self.session_bootstrap_phase,
+            &self.snapshot.pane_kind,
+            self.session.is_some(),
+        )
     }
 
     fn set_force_classic(
@@ -7027,6 +7047,16 @@ impl PaneView {
             .and_then(|id| self.snapshot.blocks.iter().find(|block| block.id == id))
             .is_some_and(BlockRecord::is_running);
         if !running {
+            if matches!(
+                self.effective_mode(),
+                InteractionMode::ClassicTerminalFallback
+            ) {
+                // Classic-terminal semantics: there is no block to interrupt, so Ctrl+C must
+                // reach the shell itself as ETX, exactly like typing it in any raw terminal.
+                // (The key binding resolves to this action before byte encoding runs.)
+                self.write_foreground_bytes(vec![0x03], cx);
+                return;
+            }
             tracing::debug!(
                 target: "nexus::pane_input",
                 mode = ?self.snapshot.interaction_mode,
@@ -7064,7 +7094,7 @@ impl PaneView {
         cx: &mut Context<Self>,
     ) {
         if command.trim().is_empty() {
-            if !matches!(self.session_bootstrap_phase, SessionBootstrapPhase::Ready) {
+            if !submit_phase_accepts_commands(self.session_bootstrap_phase) {
                 return;
             }
             if let Some(session) = &self.session {
@@ -7082,7 +7112,7 @@ impl PaneView {
             }
             return;
         }
-        if !matches!(self.session_bootstrap_phase, SessionBootstrapPhase::Ready) {
+        if !submit_phase_accepts_commands(self.session_bootstrap_phase) {
             self.status_message = Some(
                 "Shell startup is still running; the draft is preserved and remains editable"
                     .to_owned(),
@@ -17073,7 +17103,11 @@ impl PaneView {
             "Draft editing is live · shell startup continues · Enter is enabled when the prompt is ready"
                 .to_owned()
         } else if classic_fallback_ready {
-            "Warming up shell integration; classic terminal fallback remains available".to_owned()
+            // Settled classic, not a warm-up: Windows shells (and POSIX shells whose
+            // integration never arrived) live here permanently, so the copy must describe
+            // the working state the user actually has.
+            "Classic terminal ready · shell integration unavailable · Enter runs commands"
+                .to_owned()
         } else if terminal_failed {
             "The terminal session is unavailable".to_owned()
         } else if !interactive {
@@ -17227,7 +17261,7 @@ impl PaneView {
                         .mr_1()
                         .text_size(px(10.0))
                         .text_color(Palette::muted())
-                        .child("Warming up terminal"),
+                        .child("Classic terminal"),
                 )
                 .children(slow_bootstrap_hint.map(|hint| {
                     div()
@@ -17458,7 +17492,7 @@ impl PaneView {
                             } else if session_starting {
                                 "Starting shell…"
                             } else if classic_fallback_ready {
-                                "Warming up terminal…"
+                                "Classic terminal ready · type a command"
                             } else if terminal_failed {
                                 "Terminal is unavailable"
                             } else {
@@ -23733,7 +23767,7 @@ fn choose_local_skill_paths(directories: bool) -> Result<Vec<PathBuf>, String> {
         } else {
             "Add-Type -AssemblyName System.Windows.Forms; $d=New-Object System.Windows.Forms.OpenFileDialog; $d.Multiselect=$true; if($d.ShowDialog() -eq 'OK'){ $d.FileNames -join [Environment]::NewLine }"
         };
-        let output = std::process::Command::new("powershell")
+        let output = nexus_process::silent_command("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", script])
             .output()
             .map_err(|error| format!("could not launch the Windows file picker: {error}"))?;
@@ -25604,7 +25638,7 @@ fn open_uri_with_system(uri: &str) -> Result<(), String> {
     };
     #[cfg(target_os = "windows")]
     let mut command = {
-        let mut command = std::process::Command::new("cmd");
+        let mut command = nexus_process::silent_command("cmd");
         command.args(["/C", "start", "", uri]);
         command
     };
@@ -27086,6 +27120,41 @@ fn environment_bootstrap_enabled() -> bool {
     std::env::var_os("NEXUS_ENV_BOOTSTRAP").is_some()
 }
 
+/// Whether the composer draft may accept text for the given pane state. The draft is the
+/// primary input surface whenever a native prompt is available: during startup, at `Ready`, and
+/// — since iteration 138 — after a *settled* classic handshake (`ClassicFallbackReady`). That
+/// phase is not a warm-up: the integration timeout has already fired, and on Windows (whose
+/// shells never emit OSC 633 markers) it is the pane's permanent state, so gating input on
+/// `Ready` alone left the composer dead forever.
+/// Whether the draft may actually send a command in this phase: verified `Ready`, or the
+/// *settled* classic handshake. Windows shells never emit OSC 633 markers, so
+/// `ClassicFallbackReady` is their permanent phase — gating submission on `Ready` alone made an
+/// (already editable) draft silently refuse Enter. `ClassicFallbackReady` is only ever produced
+/// for `PaneKind::LocalShell`, and the projection engine is in `AwaitingPrompt` by then, so the
+/// submit path runs exactly as it does after a successful POSIX handshake.
+fn submit_phase_accepts_commands(phase: SessionBootstrapPhase) -> bool {
+    matches!(
+        phase,
+        SessionBootstrapPhase::Ready | SessionBootstrapPhase::ClassicFallbackReady
+    )
+}
+
+fn composer_draft_editable_for(
+    mode: InteractionMode,
+    phase: SessionBootstrapPhase,
+    pane_kind: &PaneKind,
+    session_attached: bool,
+) -> bool {
+    if !matches!(mode, InteractionMode::NativePrompt) {
+        return false;
+    }
+    if matches!(phase, SessionBootstrapPhase::Ready) && session_attached {
+        return true;
+    }
+    matches!(pane_kind, PaneKind::LocalShell)
+        && (phase.is_pending() || matches!(phase, SessionBootstrapPhase::ClassicFallbackReady))
+}
+
 fn bootstrap_phase_for_snapshot(
     pane_kind: &PaneKind,
     status: SessionStatus,
@@ -27115,13 +27184,19 @@ fn stabilized_bootstrap_phase(
     user_command_submitted: bool,
 ) -> SessionBootstrapPhase {
     if user_command_submitted
-        && matches!(current, SessionBootstrapPhase::Ready)
+        && matches!(
+            current,
+            SessionBootstrapPhase::Ready | SessionBootstrapPhase::ClassicFallbackReady
+        )
         && next.is_pending()
     {
         // Once a command has been accepted from a verified prompt, later
         // inline/alternate-screen snapshots belong to that command. They must not
         // reopen the bootstrap gate and replace the running surface with the
-        // provisional composer.
+        // provisional composer. `ClassicFallbackReady` joins this guard because a
+        // settled classic session (Windows shells without OSC 633) must not flip
+        // back to a *pending* phase while its own command runs — that made the
+        // composer placeholder regress to "Starting shell…" after the first command.
         current
     } else {
         next
@@ -27149,7 +27224,12 @@ fn foreground_input_active_for(
         return false;
     }
     if matches!(mode, InteractionMode::ClassicTerminalFallback) {
-        return false;
+        // A settled classic session is a raw terminal: it must own the keyboard exactly like
+        // a foreground program. The capture surface only installs key handling, focus
+        // tracking and the paste/tab bindings while this flag is set, so excluding classic
+        // here made every keystroke a no-op on Windows shells (no OSC 633 integration) and
+        // left the "Open terminal" view unable to type at all.
+        return true;
     }
     matches!(
         mode,
@@ -27190,6 +27270,13 @@ fn remote_platform_label(platform: &str) -> String {
     }
 }
 
+/// Family assumed before a session attaches. POSIX keeps the historical Zsh default (macOS);
+/// Windows defaults to PowerShell 7, the preferred classic shell.
+#[cfg(windows)]
+const DEFAULT_LOCAL_SHELL_FAMILY: ShellFamily = ShellFamily::PowerShell;
+#[cfg(not(windows))]
+const DEFAULT_LOCAL_SHELL_FAMILY: ShellFamily = ShellFamily::Zsh;
+
 fn directory_change_command(shell: ShellFamily, current: &Path, target: &Path) -> String {
     let compact = if current.parent().is_some_and(|parent| parent == target) {
         PathBuf::from("..")
@@ -27210,6 +27297,13 @@ fn directory_change_command(shell: ShellFamily, current: &Path, target: &Path) -
             })
             .unwrap_or_else(|| compact.to_string_lossy().into_owned());
         return format!("Set-Location {quoted}");
+    }
+
+    if shell == ShellFamily::Cmd {
+        // `cmd.exe` gets a native command, never a POSIX `cd`. `cd /d` also changes the drive.
+        // Windows file names cannot contain `"`, so wrapping in double quotes is sufficient.
+        let value = compact.to_string_lossy();
+        return format!("cd /d \"{value}\"");
     }
 
     let value = compact.to_string_lossy();
@@ -27266,9 +27360,9 @@ mod tests {
         build_workspace_search_preview, byte_offset_for_styled_line_column,
         byte_offset_for_terminal_column, byte_range_to_input_positions, capture_surface_insets,
         capture_timeline_scroll_anchor, command_display_name, compact_notification_preview,
-        composer_auto_grow_max_rows, composer_height_limit, composer_input_content_height,
-        composer_metrics, composer_validation_color, composer_vertical_route,
-        composer_visible_metrics, desktop_completion_notification,
+        composer_auto_grow_max_rows, composer_draft_editable_for, composer_height_limit,
+        composer_input_content_height, composer_metrics, composer_validation_color,
+        composer_vertical_route, composer_visible_metrics, desktop_completion_notification,
         direct_output_uses_physical_rows, direct_output_wrap_columns, directory_change_command,
         drag_scroll_offset_in_first_visible_item, drag_scroll_reached_top, ellipsize_middle_text,
         exact_timeline_tail_offset, floor_char_boundary, foreground_input_active_for,
@@ -27288,13 +27382,14 @@ mod tests {
         snapshot_repaint_required, snapshot_semantic_refreshes, stabilized_bootstrap_phase,
         stabilized_terminal_columns, styled_line_display_width, styled_line_fits_terminal_row,
         styled_line_hard_wrap_ranges, styled_line_slice, styled_line_visual_ranges,
-        styled_run_grapheme_spans, syntax_highlight_ranges, terminal_ascii_repertoire,
-        terminal_ascii_row_source, terminal_grid_fragments, terminal_hard_wrap_ranges,
-        terminal_row_geometry, terminal_scene_source, timeline_drag_edge_step,
-        timeline_fallback_item_range, timeline_output_horizontal_padding_px,
-        timeline_overdraw_pixels, timeline_selection_range_for, timeline_text_drag_exceeded,
-        transcript_line_selection_range, trim_persisted_output_tails, virtual_output_total_lines,
-        workspace_search_overlay_items, workspace_search_path_key, workspace_search_preview_status,
+        styled_run_grapheme_spans, submit_phase_accepts_commands, syntax_highlight_ranges,
+        terminal_ascii_repertoire, terminal_ascii_row_source, terminal_grid_fragments,
+        terminal_hard_wrap_ranges, terminal_row_geometry, terminal_scene_source,
+        timeline_drag_edge_step, timeline_fallback_item_range,
+        timeline_output_horizontal_padding_px, timeline_overdraw_pixels,
+        timeline_selection_range_for, timeline_text_drag_exceeded, transcript_line_selection_range,
+        trim_persisted_output_tails, virtual_output_total_lines, workspace_search_overlay_items,
+        workspace_search_path_key, workspace_search_preview_status,
         workspace_search_row_presentation,
     };
     use crate::semantic_output::ipv4_segments;
@@ -29178,6 +29273,68 @@ mod tests {
     }
 
     #[test]
+    fn composer_accepts_input_while_starting_at_ready_and_after_a_settled_classic_handshake() {
+        let local = PaneKind::LocalShell;
+        // The case that made Windows tabs permanently mute: session Ready, handshake settled
+        // into classic mode, prompt still rendered — the draft must accept the first command.
+        assert!(composer_draft_editable_for(
+            InteractionMode::NativePrompt,
+            SessionBootstrapPhase::ClassicFallbackReady,
+            &local,
+            true
+        ));
+        // Unchanged contracts: startup and verified Ready.
+        assert!(composer_draft_editable_for(
+            InteractionMode::NativePrompt,
+            SessionBootstrapPhase::WaitingForPrompt,
+            &local,
+            false
+        ));
+        assert!(composer_draft_editable_for(
+            InteractionMode::NativePrompt,
+            SessionBootstrapPhase::Ready,
+            &local,
+            true
+        ));
+        // Ready without a session handle still cannot submit, the classic terminal view keeps
+        // using the capture surface (not the draft), and remote panes keep their old gate.
+        assert!(!composer_draft_editable_for(
+            InteractionMode::NativePrompt,
+            SessionBootstrapPhase::Ready,
+            &local,
+            false
+        ));
+        assert!(!composer_draft_editable_for(
+            InteractionMode::ClassicTerminalFallback,
+            SessionBootstrapPhase::ClassicFallbackReady,
+            &local,
+            true
+        ));
+        assert!(!composer_draft_editable_for(
+            InteractionMode::NativePrompt,
+            SessionBootstrapPhase::ClassicFallbackReady,
+            &PaneKind::Ssh {
+                host_id: "host".to_owned(),
+                connection_id: "connection".to_owned(),
+                remote_mode: RemoteInteractionMode::Classic,
+            },
+            true
+        ));
+        // An editable draft must not be refused by the submit gate: the settled classic phase
+        // accepts Enter exactly like verified Ready (Windows shells settle here permanently).
+        assert!(submit_phase_accepts_commands(SessionBootstrapPhase::Ready));
+        assert!(submit_phase_accepts_commands(
+            SessionBootstrapPhase::ClassicFallbackReady
+        ));
+        assert!(!submit_phase_accepts_commands(
+            SessionBootstrapPhase::WaitingForPrompt
+        ));
+        assert!(!submit_phase_accepts_commands(
+            SessionBootstrapPhase::Failed
+        ));
+    }
+
+    #[test]
     fn bootstrap_watchdog_gives_an_environment_bootstrap_a_longer_budget() {
         use std::time::Duration;
         // Warp's split: 7 s normally, 60 s when the shell itself has to run an
@@ -29299,15 +29456,26 @@ mod tests {
     }
 
     #[test]
-    fn classic_fallback_and_ssh_classic_keep_ui_input_ownership() {
+    fn classic_fallback_owns_local_keyboard_while_ssh_classic_stays_ui_owned() {
         let classic = PaneKind::Ssh {
             host_id: "host".to_owned(),
             connection_id: "connection".to_owned(),
             remote_mode: RemoteInteractionMode::Classic,
         };
-        assert!(!foreground_input_active_for(
+        // A settled local classic session is a raw terminal and must own the keyboard so
+        // keystrokes reach the PTY. Windows shells never emit OSC 633 markers and always
+        // settle in this mode; without ownership the capture surface installs no key
+        // handling and "Open terminal" cannot type at all.
+        assert!(foreground_input_active_for(
             InteractionMode::ClassicTerminalFallback,
             &PaneKind::LocalShell,
+            false,
+            false
+        ));
+        // Classic SSH keeps the historical contract: it never got native foreground support.
+        assert!(!foreground_input_active_for(
+            InteractionMode::ClassicTerminalFallback,
+            &classic,
             false,
             false
         ));
@@ -29399,6 +29567,17 @@ mod tests {
                 true,
             ),
             SessionBootstrapPhase::Failed
+        );
+        // A settled classic session (Windows shells without OSC 633) is equally stable:
+        // its own running command must not reopen a pending phase and regress the composer
+        // placeholder back to "Starting shell…".
+        assert_eq!(
+            stabilized_bootstrap_phase(
+                SessionBootstrapPhase::ClassicFallbackReady,
+                SessionBootstrapPhase::WaitingForPrompt,
+                true,
+            ),
+            SessionBootstrapPhase::ClassicFallbackReady
         );
     }
 

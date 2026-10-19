@@ -7,6 +7,14 @@
 //! semantics macOS/Linux rely on, while `#[cfg(windows)]` bodies reconstruct the closest
 //! equivalent from the Windows process API. No platform branch is compiled on the other.
 
+/// Single-instance launch forwarding: how a second Nexus hands a directory to the running one.
+///
+/// The channel itself is Windows-only: the file-manager launch that needs it does not exist
+/// elsewhere, and it is a `CreateNamedPipeW` server, which has no POSIX equivalent worth
+/// reconstructing here. [`launch_channel::LaunchMessage`] is defined on every platform so the UI
+/// and `main` can name the feed type unconditionally.
+pub mod launch_channel;
+
 /// Restore kernel-default dispositions for the given termination signals.
 ///
 /// A launcher may start this process with `SIG_IGN` inherited (async job control does
@@ -75,6 +83,41 @@ pub fn signal_process_group(pid: u32, signal: i32) -> bool {
     {
         let _ = signal;
         false
+    }
+}
+
+/// `CreateProcessW` flag that gives a console child **no console at all**, so it can never
+/// allocate a window (on Windows 11 that would be a Windows Terminal window when Windows Terminal
+/// is the default terminal application).
+#[cfg(windows)]
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Build a [`std::process::Command`] that never opens a console window on Windows.
+///
+/// Nexus is a GUI process: every console program it starts for its own bookkeeping (a toast
+/// notification, a `git` status probe, `rg`, an SSH capability check) would otherwise get a console,
+/// and on a Windows 11 host whose default terminal application is Windows Terminal that means a
+/// visible, empty terminal window appearing and disappearing while the user works. The flag is
+/// irrelevant for GUI programs and is a no-op on every other platform.
+pub fn silent_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    suppress_console_window(&mut command);
+    command
+}
+
+/// Apply the no-console-window policy to an already-built command.
+///
+/// Use this instead of calling `creation_flags` directly: the flag replaces the whole creation-flag
+/// word, so it must be the only place that sets one.
+pub fn suppress_console_window(command: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = command;
     }
 }
 
@@ -198,4 +241,470 @@ fn collect_descendants(root: u32, parents: &[(u32, u32)]) -> Vec<u32> {
         }
     }
     descendants
+}
+
+/// An owned Windows Job Object that contains one managed terminal session's process tree.
+///
+/// This is a **lifecycle mechanism, not a sandbox**: it guarantees that the shell and every
+/// descendant created *inside* it are terminated together, and that they die with Nexus if it
+/// crashes (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`). It does not prevent a child from starting
+/// services, scheduled tasks or WMI activity that outlives ordinary process-tree assumptions, and
+/// it does not restrict filesystem/network access.
+///
+/// The job must be attached to the child at `CreateProcessW` time through
+/// `PROC_THREAD_ATTRIBUTE_JOB_LIST` (see the local `portable-pty` patch). Assigning a job *after*
+/// the process has started would race the shell's own first child processes, so there is no
+/// post-spawn assignment path here.
+#[cfg(windows)]
+pub struct ManagedJob {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+// SAFETY: a job object handle is an owned kernel handle. Every Job Object API used here is
+// documented as thread-safe, and the handle is closed exactly once in `Drop`.
+#[cfg(windows)]
+unsafe impl Send for ManagedJob {}
+#[cfg(windows)]
+unsafe impl Sync for ManagedJob {}
+
+#[cfg(windows)]
+impl ManagedJob {
+    /// Create an unnamed job that kills every member process when its last handle closes.
+    pub fn new_kill_on_close() -> std::io::Result<std::sync::Arc<Self>> {
+        use windows_sys::Win32::System::JobObjects::{
+            CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+
+        // SAFETY: null security attributes + a null name is the documented "unnamed job with
+        // default security" request; failure returns a null handle, reported below.
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let job = std::sync::Arc::new(Self { handle });
+        // SAFETY: `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` is a plain POD; zeroed is a valid
+        // all-defaults value and we only set `LimitFlags`.
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { core::mem::zeroed() };
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: `info` is a correctly sized POD and the information class matches its type.
+        let applied = unsafe {
+            SetInformationJobObject(
+                handle,
+                JobObjectExtendedLimitInformation,
+                std::ptr::from_ref(&info).cast(),
+                u32::try_from(core::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>())
+                    .unwrap_or(u32::MAX),
+            )
+        };
+        if applied == 0 {
+            // `job` drops here and closes the handle exactly once.
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(job)
+    }
+
+    /// Terminate every process currently in the job.
+    ///
+    /// A successful call is asynchronous: it does not prove the processes have already exited.
+    /// The session's child wait worker confirms the exit.
+    pub fn terminate(&self, exit_code: u32) -> std::io::Result<()> {
+        // SAFETY: `self.handle` is a live job handle owned by this value.
+        let ok = unsafe {
+            windows_sys::Win32::System::JobObjects::TerminateJobObject(self.handle, exit_code)
+        };
+        if ok == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Raw handle for `PROC_THREAD_ATTRIBUTE_JOB_LIST`. Only valid while an owning `ManagedJob`
+    /// (or an `Arc` clone kept by the session) stays alive.
+    #[must_use]
+    pub fn as_raw_handle(&self) -> windows_sys::Win32::Foundation::HANDLE {
+        self.handle
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ManagedJob {
+    fn drop(&mut self) {
+        // SAFETY: the handle is owned by this value and closed exactly once.
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.handle);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl std::fmt::Debug for ManagedJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ManagedJob").finish_non_exhaustive()
+    }
+}
+
+/// Name of the process that launched this one, as reported by the Toolhelp snapshot.
+///
+/// Used to tell a file-manager launch (Explorer starting the executable in the folder the user is
+/// looking at) from a launch by a terminal or a build tool. The name is returned as-is (for example
+/// `explorer.exe`); comparing it is the caller's job, and a caller that cannot read it must treat
+/// the launcher as unknown instead of guessing.
+#[cfg(windows)]
+pub fn parent_process_name() -> std::io::Result<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+
+    // SAFETY: the snapshot handle is checked against INVALID_HANDLE_VALUE and closed below; the
+    // entry structure is a plain POD whose `dwSize` is set before the first call.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut entry = PROCESSENTRY32W {
+        dwSize: u32::try_from(core::mem::size_of::<PROCESSENTRY32W>())
+            .expect("PROCESSENTRY32W size always fits in u32"),
+        ..Default::default()
+    };
+    let own_pid = std::process::id();
+    let mut own_parent = None;
+    let mut parent_entry = None;
+    let mut has_entry = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
+    while has_entry {
+        if entry.th32ProcessID == own_pid {
+            own_parent = Some(entry.th32ParentProcessID);
+        } else if Some(entry.th32ProcessID) == own_parent {
+            parent_entry = Some(entry);
+        }
+        has_entry = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
+    }
+    // SAFETY: the handle came from the snapshot call and is closed exactly once.
+    unsafe {
+        CloseHandle(snapshot);
+    }
+    let Some(parent) = own_parent else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "the running process is not in its own process snapshot",
+        ));
+    };
+    // The parent may have exited (or be a re-parented orphan) between the two passes.
+    let Some(parent) = parent_entry.or_else(|| {
+        let mut second = PROCESSENTRY32W {
+            dwSize: u32::try_from(core::mem::size_of::<PROCESSENTRY32W>())
+                .expect("PROCESSENTRY32W size always fits in u32"),
+            ..Default::default()
+        };
+        // SAFETY: a fresh snapshot read with the same POD contract as above.
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snapshot == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut found = None;
+        let mut has_entry = unsafe { Process32FirstW(snapshot, &mut second) } != 0;
+        while has_entry {
+            if second.th32ProcessID == parent {
+                found = Some(second);
+                break;
+            }
+            has_entry = unsafe { Process32NextW(snapshot, &mut second) } != 0;
+        }
+        // SAFETY: handle closed exactly once.
+        unsafe {
+            CloseHandle(snapshot);
+        }
+        found
+    }) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("the launching process {parent} has already exited"),
+        ));
+    };
+    let end = parent
+        .szExeFile
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(parent.szExeFile.len());
+    Ok(String::from_utf16_lossy(&parent.szExeFile[..end]))
+}
+
+/// Whether this process holds an elevated (administrator) token.
+///
+/// A terminal that offers "run as administrator" has to know what it already is: re-launching an
+/// already elevated window through the consent prompt is a no-op that still flashes a UAC dialog.
+#[cfg(windows)]
+pub fn is_elevated() -> std::io::Result<bool> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: the pseudo handle from `GetCurrentProcess` needs no closing; `token` is written only
+    // on success and closed exactly once below.
+    let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+    if opened == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut returned = 0u32;
+    // SAFETY: `elevation` is a correctly sized POD and the information class matches its type.
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            std::ptr::from_mut(&mut elevation).cast(),
+            u32::try_from(core::mem::size_of::<TOKEN_ELEVATION>()).unwrap_or(u32::MAX),
+            &mut returned,
+        )
+    };
+    // SAFETY: `token` was opened above and is closed exactly once.
+    unsafe {
+        CloseHandle(token);
+    }
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(elevation.TokenIsElevated != 0)
+}
+
+/// Launch `program` through the UAC consent prompt (`ShellExecuteExW` with the `runas` verb).
+///
+/// This is the *only* sanctioned way for Nexus to gain privileges: the operating system asks the
+/// user, and the elevated process is a separate process. A terminal cannot elevate a single
+/// session inside itself — Windows will not hand an elevated token to a process that a
+/// non-elevated process created, which is why the caller re-launches the whole application
+/// elevated instead of trying to raise one tab.
+///
+/// `arguments` is a single command-line string, already quoted by the caller for the verb's
+/// `lpParameters` semantics (not for `CreateProcessW`'s argv rules).
+#[cfg(windows)]
+pub fn run_elevated(
+    program: &std::path::Path,
+    arguments: &str,
+    working_directory: Option<&std::path::Path>,
+) -> std::io::Result<()> {
+    use windows_sys::Win32::UI::Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
+
+    let verb = to_wide("runas");
+    let file = to_wide(&program.to_string_lossy());
+    let parameters = to_wide(arguments);
+    let directory = working_directory.map(|path| to_wide(&path.to_string_lossy()));
+
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: u32::try_from(core::mem::size_of::<SHELLEXECUTEINFOW>())
+            .expect("SHELLEXECUTEINFOW size always fits in u32"),
+        fMask: SEE_MASK_NOASYNC,
+        lpVerb: verb.as_ptr(),
+        lpFile: file.as_ptr(),
+        lpParameters: parameters.as_ptr(),
+        lpDirectory: directory
+            .as_ref()
+            .map_or(std::ptr::null(), |value| value.as_ptr()),
+        nShow: 1, // SW_SHOWNORMAL: the new window must appear like any other launch.
+        ..Default::default()
+    };
+    // SAFETY: every redundant pointer field is either null or points at a NUL-terminated wide
+    // string that outlives the call, and `info` is a correctly sized POD with `cbSize` set.
+    let ok = unsafe { ShellExecuteExW(&mut info) };
+    if ok != 0 {
+        // The elevated process owns its own lifetime; no handle is requested and none leaks.
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    // 1223 == ERROR_CANCELLED: the user dismissed the consent dialog. That is a decision, not a
+    // failure, and the UI must not report it as an error.
+    if error.raw_os_error() == Some(1223) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "the elevation request was declined",
+        ));
+    }
+    Err(error)
+}
+
+/// Whether a module with this file name is loaded into the **current** process.
+///
+/// Used by the Windows acceptance tests to prove that the terminal never loads a bare-name
+/// `conpty.dll` from the working directory or `PATH` (handbook §7.2.1, test W20): the `ConPTY` host
+/// runs in-process, so a sideload would show up here. The comparison is case-insensitive, matching
+/// Windows file-name semantics.
+///
+/// An enumeration that cannot run returns `Err` instead of `Ok(false)`, so a broken check can never
+/// be mistaken for evidence that nothing was loaded.
+#[cfg(windows)]
+pub fn module_is_loaded(module_name: &str) -> std::io::Result<bool> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, TH32CS_SNAPMODULE,
+        TH32CS_SNAPMODULE32,
+    };
+
+    // SAFETY: a snapshot handle is either `INVALID_HANDLE_VALUE` or an owned handle closed below;
+    // the module structures are plain PODs initialised with the documented `dwSize` before any call.
+    let snapshot = unsafe {
+        CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, std::process::id())
+    };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut entry: MODULEENTRY32W = unsafe { core::mem::zeroed() };
+    entry.dwSize = u32::try_from(core::mem::size_of::<MODULEENTRY32W>()).unwrap_or(u32::MAX);
+    let mut loaded = false;
+    // SAFETY: `entry` is a correctly sized POD with `dwSize` set; both calls write into it and the
+    // handle stays open until the snapshot is closed below.
+    let mut has_entry = unsafe { Module32FirstW(snapshot, &raw mut entry) } != 0;
+    while has_entry {
+        let end = entry
+            .szModule
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(entry.szModule.len());
+        let name = String::from_utf16_lossy(&entry.szModule[..end]);
+        if name.eq_ignore_ascii_case(module_name) {
+            loaded = true;
+            break;
+        }
+        has_entry = unsafe { Module32NextW(snapshot, &raw mut entry) } != 0;
+    }
+    // SAFETY: the handle came from `CreateToolhelp32Snapshot` and is closed exactly once here.
+    unsafe {
+        CloseHandle(snapshot);
+    }
+    Ok(loaded)
+}
+
+/// Identity of the running Windows release, read from the registry so it is accurate regardless of
+/// application manifests (unlike the deprecated `GetVersionExW`).
+#[cfg(windows)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WindowsRelease {
+    pub product_name: Option<String>,
+    pub display_version: Option<String>,
+    pub build: Option<u32>,
+    pub arch: &'static str,
+}
+
+/// Best-effort Windows release identity. Returns `None` values for fields that cannot be read;
+/// callers must treat every field as advisory.
+#[cfg(windows)]
+#[must_use]
+pub fn windows_release() -> WindowsRelease {
+    WindowsRelease {
+        product_name: read_registry_string(
+            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+            "ProductName",
+        ),
+        display_version: read_registry_string(
+            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+            "DisplayVersion",
+        ),
+        build: read_registry_string(
+            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+            "CurrentBuildNumber",
+        )
+        .and_then(|value| value.trim().parse::<u32>().ok()),
+        arch: std::env::consts::ARCH,
+    }
+}
+
+/// Read one `REG_SZ` value under `HKLM`. Returns `None` for any failure (missing key/value,
+/// non-string type), never panicking.
+#[cfg(windows)]
+fn read_registry_string(subkey: &str, value: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+
+    let subkey = to_wide(subkey);
+    let value = to_wide(value);
+    let mut buffer = vec![0u16; 512];
+    let mut size_bytes = u32::try_from(buffer.len() * core::mem::size_of::<u16>()).ok()?;
+    // SAFETY: both wide strings are NUL-terminated; `buffer`/`size_bytes` describe a writable
+    // region large enough for the expected value and the API updates `size_bytes` on success.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buffer.as_mut_ptr().cast(),
+            &mut size_bytes,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    let length = (size_bytes as usize / core::mem::size_of::<u16>()).min(buffer.len());
+    let end = buffer.iter().position(|&unit| unit == 0).unwrap_or(length);
+    Some(String::from_utf16_lossy(&buffer[..end]))
+}
+
+#[cfg(windows)]
+fn to_wide(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn managed_job_is_created_and_terminable() {
+        let job = ManagedJob::new_kill_on_close().expect("create kill-on-close job");
+        assert!(!job.as_raw_handle().is_null());
+        job.terminate(1).expect("terminate an empty job");
+    }
+
+    #[test]
+    fn elevation_state_and_launcher_identity_are_readable() {
+        // Both probes must answer *something* on a healthy host; the test asserts the mechanism
+        // works rather than the value (a CI runner may or may not be elevated).
+        let elevated = is_elevated().expect("read the process elevation state");
+        eprintln!("elevated: {elevated}");
+        match parent_process_name() {
+            Ok(name) => assert!(!name.is_empty(), "launcher name must not be empty"),
+            // The launcher may legitimately be gone (a test harness that exited early).
+            Err(error) => eprintln!("launcher identity unavailable: {error}"),
+        }
+    }
+
+    #[test]
+    fn module_enumeration_reports_a_known_loaded_module() {
+        // Every Windows process loads kernel32; asserting on it proves the enumeration actually walks
+        // the module list instead of always reporting `false`.
+        assert!(module_is_loaded("kernel32.dll").expect("enumerate loaded modules"));
+        assert!(!module_is_loaded("nexus-does-not-exist.dll").expect("enumerate loaded modules"));
+    }
+
+    #[test]
+    fn a_silent_command_runs_without_a_console_window() {
+        // The only observable proof on Windows: the child starts, produces its output and exits
+        // while carrying `CREATE_NO_WINDOW`. A missing flag would allocate a console here, which
+        // the test host cannot observe directly, so assert on the flag itself and on the run.
+        if std::env::var_os("SystemRoot").is_none() {
+            return;
+        }
+        let output = silent_command("cmd")
+            .args(["/c", "echo NEXUS-SILENT-OK"])
+            .output()
+            .expect("run a silent child process");
+        assert!(output.status.success(), "{:?}", output.status);
+        assert!(String::from_utf8_lossy(&output.stdout).contains("NEXUS-SILENT-OK"));
+        assert_eq!(CREATE_NO_WINDOW, 0x0800_0000);
+    }
+
+    #[test]
+    fn windows_release_always_reports_an_architecture() {
+        let release = windows_release();
+        assert!(!release.arch.is_empty());
+        // The product/release name is normally present; the build number is the field the
+        // launch preflight compares against the supported baseline, so log whatever we read.
+        eprintln!("windows release: {release:?}");
+    }
 }

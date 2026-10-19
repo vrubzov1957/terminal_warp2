@@ -8,7 +8,7 @@ use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     sync::Arc,
     thread,
     time::{Duration, Instant},
@@ -499,7 +499,10 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let mut command = Command::new(git_executable());
+    // `silent_command`, not `Command::new`: Nexus is a GUI process, so a plain console child
+    // would allocate a console window (a Windows Terminal window on a Windows 11 host) for every
+    // background `git` probe.
+    let mut command = nexus_process::silent_command(git_executable());
     command.env_clear();
     for (key, value) in sanitized_git_environment() {
         command.env(key, value);

@@ -97,7 +97,9 @@ fn reject_unresolved_placeholders(output: &str) -> Result<(), String> {
 
 fn quote_for_shell(value: &str, shell: ShellFamily) -> String {
     match shell {
-        ShellFamily::PowerShell => powershell_quote(value),
+        // `cmd.exe` never falls back to POSIX quoting; its generated actions are out of MVP scope,
+        // but if a caller reaches here the Windows double-quote form is the conservative choice.
+        ShellFamily::PowerShell | ShellFamily::Cmd => powershell_quote(value),
         ShellFamily::Zsh | ShellFamily::Bash | ShellFamily::Fish | ShellFamily::Unknown => {
             posix_quote(value)
         }

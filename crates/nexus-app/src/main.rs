@@ -1,14 +1,26 @@
+// A release build must be a GUI-subsystem process: with the default console subsystem Windows
+// allocates a black console window alongside the GPUI window (the second window users see when
+// launching a packaged build). Debug builds keep the console so `cargo run` output and tracing
+// stay visible in the developer's terminal; the packaged artifact is always release.
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
 use gpui::{
     App, AppContext, Application, Menu, MenuItem, SystemMenuType, TitlebarOptions, WindowBounds,
     WindowHandle, WindowOptions, actions, px, size,
 };
-use gpui_component::{Root, Theme, highlighter::HighlightTheme};
+use gpui_component::{Root, Theme, ThemeMode, highlighter::HighlightTheme};
 use nexus_domain::AppConfig;
 #[cfg(windows)]
 use nexus_process::install_console_termination_handler;
 #[cfg(unix)]
 use nexus_process::{exit_immediately, restore_default_dispositions};
-use nexus_ui::{WorkspaceView, normalized_font_family_names, resolve_runtime_terminal_font_family};
+use nexus_ui::{
+    LaunchRequest, WorkspaceView, normalized_font_family_names,
+    resolve_runtime_terminal_font_family,
+};
 use std::{borrow::Cow, sync::Arc};
 
 // `Result` is kept for process-exit semantics and future `?` propagation even though
@@ -28,16 +40,28 @@ fn main() -> anyhow::Result<()> {
     init_tracing(&config);
     install_signal_watchdog();
 
+    let launch = launch_request();
+    // Opening a folder from the file manager must add a tab to the window the user already has.
+    // Windows starts a *new process* for that, so the directory travels over the launch channel and
+    // this process exits without ever creating a window. Only the process that ends up owning the
+    // channel continues; if there is nothing to own, it becomes the owner.
+    if forward_launch_to_running_instance(&launch) {
+        return Ok(());
+    }
+    let launch_feed = start_launch_feed();
+    // A reopened window restores the user's session set; the directory this process was started
+    // with is a property of the launch, not of every later window it opens.
+    let reopen_launch = LaunchRequest::default();
     let application = Application::new();
-    application.on_reopen(|cx| {
+    application.on_reopen(move |cx| {
         if cx.windows().is_empty()
-            && let Err(error) = open_main_window(cx)
+            && let Err(error) = open_main_window(cx, &reopen_launch, None)
         {
             tracing::error!(%error, "failed to reopen Nexus Terminal window");
         }
         cx.activate(true);
     });
-    application.run(|cx: &mut App| {
+    application.run(move |cx: &mut App| {
         gpui_component::init(cx);
         register_bundled_hack(cx);
         register_terminal_fallback_pack(cx);
@@ -53,7 +77,8 @@ fn main() -> anyhow::Result<()> {
             }
         })
         .detach();
-        let _window = open_main_window(cx).expect("failed to open Nexus Terminal window");
+        let _window = open_main_window(cx, &launch, launch_feed)
+            .expect("failed to open Nexus Terminal window");
     });
 
     Ok(())
@@ -243,7 +268,151 @@ fn quit_nexus(_: &QuitNexus, cx: &mut App) {
     cx.quit();
 }
 
-fn open_main_window(cx: &mut App) -> anyhow::Result<WindowHandle<Root>> {
+/// What the operating system asked this process to open.
+///
+/// Windows makes a terminal reachable from the file manager in two ways, and both arrive here: a
+/// directory on the command line, and the working directory Explorer starts the executable in when
+/// the user types its path into the address bar. `LaunchRequest` owns the decision (including the
+/// rule that only the file manager's inherited cwd counts), so it is testable without a window.
+fn launch_request() -> LaunchRequest {
+    let arguments: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let process_cwd = std::env::current_dir().ok();
+    let launcher = launcher_name();
+    // A launch that inherits the executable's own directory (a shortcut without a "Start in"
+    // folder) asks for nothing; the parser needs to know where the binary lives to tell that apart
+    // from a folder the user actually opened.
+    let executable_directory = std::env::current_exe()
+        .ok()
+        .and_then(|executable| executable.parent().map(std::path::Path::to_path_buf));
+    let request = LaunchRequest::from_arguments(
+        &arguments,
+        process_cwd.as_deref(),
+        launcher.as_deref(),
+        executable_directory.as_deref(),
+    );
+    tracing::info!(
+        directory = ?request.directory,
+        ephemeral = request.ephemeral,
+        launcher = ?launcher,
+        "resolved the launch request"
+    );
+    request
+}
+
+/// Hand the launch to the Nexus that is already running.
+///
+/// `true` means the running window received it and this process must exit; `false` means no
+/// instance took the request and the caller carries on as the (new) primary. A launch that named a
+/// directory asks for one extra tab; a launch that named nothing only asks the existing window to
+/// come forward — starting a second Nexus for it would restore the same tab set twice and then race
+/// the first window over the persisted topology.
+///
+/// The elevated instance never forwards: it must open its own window, and the channel belongs to a
+/// non-elevated process it could not reach anyway.
+fn forward_launch_to_running_instance(launch: &LaunchRequest) -> bool {
+    #[cfg(windows)]
+    {
+        use nexus_process::launch_channel;
+
+        if launch.ephemeral {
+            return false;
+        }
+        let forwarded = match launch.directory.as_deref() {
+            Some(directory) => launch_channel::forward_launch(directory).map(|()| {
+                tracing::info!(
+                    cwd = %directory.display(),
+                    "handed the launch to the running Nexus window; exiting without a window"
+                );
+            }),
+            None => launch_channel::forward_activate().map(|()| {
+                tracing::info!(
+                    "asked the running Nexus window to come forward; this launch opened no window"
+                );
+            }),
+        };
+        match forwarded {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    "no running Nexus accepted the launch; opening a window"
+                );
+                false
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = launch;
+        false
+    }
+}
+
+/// Start serving later launches, returning the receiver the first window listens on.
+///
+/// `None` means this process does not serve the channel: it is the elevated instance (which must
+/// not adopt a window's tab set), or the pipe name is already owned. In both cases a later launch
+/// falls back to opening its own window, which is the behaviour from before this feature existed.
+fn start_launch_feed() -> Option<flume::Receiver<nexus_process::launch_channel::LaunchMessage>> {
+    #[cfg(not(windows))]
+    {
+        None
+    }
+    #[cfg(windows)]
+    {
+        if nexus_process::is_elevated().unwrap_or(false) {
+            tracing::info!("elevated instance: not serving the launch channel");
+            return None;
+        }
+        let channel = match nexus_process::launch_channel::listen_for_launches() {
+            Ok(channel) => channel,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "the launch channel is unavailable; extra launches open their own window"
+                );
+                return None;
+            }
+        };
+        let (sender, receiver) = flume::unbounded();
+        let spawn = std::thread::Builder::new()
+            .name("nexus-launch-feed".to_owned())
+            .spawn(move || {
+                while let Some(message) = channel.receive()
+                    && sender.send(message).is_ok()
+                {}
+            });
+        if let Err(error) = spawn {
+            tracing::warn!(%error, "the launch feed thread could not be started");
+            return None;
+        }
+        Some(receiver)
+    }
+}
+
+/// Name of the process that started Nexus, when the platform exposes it.
+fn launcher_name() -> Option<String> {
+    #[cfg(windows)]
+    {
+        match nexus_process::parent_process_name() {
+            Ok(name) => Some(name),
+            Err(error) => {
+                tracing::debug!(%error, "the launching process could not be identified");
+                None
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+fn open_main_window(
+    cx: &mut App,
+    launch: &LaunchRequest,
+    mut launch_feed: Option<flume::Receiver<nexus_process::launch_channel::LaunchMessage>>,
+) -> anyhow::Result<WindowHandle<Root>> {
     let config = AppConfig::load_or_default().unwrap_or_else(|error| {
         tracing::warn!(%error, "using default configuration");
         AppConfig::default()
@@ -269,15 +438,28 @@ fn open_main_window(cx: &mut App) -> anyhow::Result<WindowHandle<Root>> {
             app_id: Some("dev.nexus.NexusTerminal".to_owned()),
             ..Default::default()
         },
-        move |window, cx| {
-            let workspace = cx.new(|cx| WorkspaceView::new(window, cx));
-            let weak_workspace = workspace.downgrade();
-            window.on_window_should_close(cx, move |_window, cx| {
-                weak_workspace
-                    .update(cx, nexus_ui::WorkspaceView::should_close_window)
-                    .unwrap_or(true)
-            });
-            cx.new(|cx| Root::new(workspace, window, cx))
+        {
+            let config = config.clone();
+            let launch = launch.clone();
+            move |window, cx| {
+                let workspace = cx.new(|cx| {
+                    let mut workspace =
+                        WorkspaceView::new_for_launch(window, cx, config.clone(), &launch);
+                    // Only the first window takes the feed; a window opened later (reopen) must not
+                    // compete with it for the directories the file manager asks for.
+                    if let Some(feed) = launch_feed.take() {
+                        workspace.install_launch_feed(window, cx, feed);
+                    }
+                    workspace
+                });
+                let weak_workspace = workspace.downgrade();
+                window.on_window_should_close(cx, move |_window, cx| {
+                    weak_workspace
+                        .update(cx, nexus_ui::WorkspaceView::should_close_window)
+                        .unwrap_or(true)
+                });
+                cx.new(|cx| Root::new(workspace, window, cx))
+            }
         },
     )?;
     Ok(handle)
@@ -295,6 +477,14 @@ fn configure_theme(config: &AppConfig, cx: &mut App) {
             "configured terminal font is unavailable; using runtime fallback without changing user settings"
         );
     }
+    // gpui-component boots with `ThemeMode::Light` (its `#[default]`), which leaves
+    // `cx.theme().foreground` near-black — the composer's typed text then renders black on
+    // Nexus' always-dark palette (the placeholder stayed readable only because
+    // `muted_foreground` is overridden below). Nexus has no light mode: the whole product
+    // renders from the dark `Palette`, so the component theme must be dark too. This runs
+    // BEFORE the per-field overrides below because `Theme::change` re-applies the whole mode
+    // config and would wipe them.
+    Theme::change(ThemeMode::Dark, None, cx);
     let theme = Theme::global_mut(cx);
     theme.mono_font_family = runtime_family.into();
     theme.mono_font_size = px(config.effective_terminal_font_size());

@@ -1,9 +1,13 @@
+// The POSIX shell bootstrap (zsh/bash rc wrappers) is only used by the non-Windows resolver.
+#[cfg(not(windows))]
 mod bootstrap;
 mod integration;
 mod io;
 mod profile;
 mod session;
 mod terminal_surface;
+#[cfg(windows)]
+mod windows;
 
 pub use integration::{
     IntegrationInstallResult, IntegrationInstaller, IntegrationPlan, SupportedShell,

@@ -114,7 +114,10 @@ pub fn quoter_for(shell: ShellFamily) -> Option<Box<dyn ShellQuoter>> {
         ShellFamily::Zsh | ShellFamily::Bash | ShellFamily::Unknown => {
             Some(Box::new(PosixShellQuoter))
         }
-        ShellFamily::Fish | ShellFamily::PowerShell => None,
+        // No POSIX quoter for fish, PowerShell or cmd.exe. An unknown Windows executable must
+        // never receive POSIX quoting, so `Unknown` is handled by the POSIX arm only for
+        // backwards compatibility with existing macOS callers.
+        ShellFamily::Fish | ShellFamily::PowerShell | ShellFamily::Cmd => None,
     }
 }
 

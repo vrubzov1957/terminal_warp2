@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 nexus-domain = { path = "../nexus-domain" }
 nexus-session = { path = "../nexus-session" }
+nexus-process = { path = "../nexus-process" }
 nexus-ergonomics = { path = "../nexus-ergonomics" }
 nexus-local-intent = { path = "../nexus-local-intent" }
 nexus-history = { path = "../nexus-history" }

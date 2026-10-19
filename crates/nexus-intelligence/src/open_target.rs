@@ -7,7 +7,7 @@
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     time::Duration,
 };
 use wait_timeout::ChildExt;
@@ -222,7 +222,7 @@ fn spawn_detached<I>(program: &Path, args: I) -> Result<(), String>
 where
     I: IntoIterator<Item = OsString>,
 {
-    Command::new(program)
+    nexus_process::silent_command(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -236,7 +236,9 @@ fn spawn_checked<I>(program: &Path, args: I) -> Result<(), String>
 where
     I: IntoIterator<Item = OsString>,
 {
-    let mut child = Command::new(program)
+    // The probe may open an editor or a browser: keep it out of a console window on Windows so an
+    // "open this path" action never flashes an empty terminal.
+    let mut child = nexus_process::silent_command(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

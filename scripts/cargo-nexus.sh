@@ -12,37 +12,95 @@ if [[ -z "$REAL_CARGO" ]]; then
   exit 127
 fi
 
-# Materialize the exact patched 0.5.1 source and target-local lockfile. The wrapper also passes an
-# explicit generated Cargo config so run/check/clippy/test cannot silently fall back to the
-# crates.io InputState if a merge or formatter accidentally drops the checked-in patch section.
-PATCHED_SOURCE="$($ROOT/scripts/prepare-gpui-component-semantic-patch.sh)"
 CONFIG_DIR="$ROOT/target/nexus-third-party"
-CONFIG_FILE="$CONFIG_DIR/cargo-semantic-input-patch.toml"
+CONFIG_FILE="$CONFIG_DIR/cargo-nexus-effective-patch.toml"
 PATCH_LOCKFILE="$CONFIG_DIR/Cargo.lock"
-EXPECTED_SOURCE="$CONFIG_DIR/gpui-component-0.5.1"
-if [[ "$PATCHED_SOURCE" != "$EXPECTED_SOURCE" ]]; then
-  echo "[nexus-semantic-input] unexpected prepared gpui-component path: $PATCHED_SOURCE" >&2
+FINGERPRINT_FILE="$CONFIG_DIR/.nexus-effective-fingerprint"
+mkdir -p "$CONFIG_DIR"
+
+HOST_OS="$(uname -s 2>/dev/null || echo unknown)"
+case "$HOST_OS" in
+  MINGW* | MSYS* | CYGWIN*) IS_WINDOWS=1 ;;
+  *) IS_WINDOWS=0 ;;
+esac
+
+# 1. Materialize the exact patched gpui-component 0.5.1 source (semantic composer input).
+# This patch is host-neutral and must be present on every platform.
+GPUI_SOURCE="$("$ROOT/scripts/prepare-gpui-component-semantic-patch.sh")"
+EXPECTED_GPUI="$CONFIG_DIR/gpui-component-0.5.1"
+if [[ "$GPUI_SOURCE" != "$EXPECTED_GPUI" ]]; then
+  echo "[nexus-semantic-input] unexpected prepared gpui-component path: $GPUI_SOURCE" >&2
   exit 2
 fi
+
+# 2. Materialize the exact patched portable-pty 0.9.0 source (Windows ConPTY + Job Object).
+# This one is deliberately Windows-only: its code is `cfg(windows)`, and on macOS/Linux the
+# upstream crate must stay untouched so a Windows fix can never break the macOS build. The
+# `[patch.crates-io]` entry is emitted below only when this host actually needs it.
+PTY_SOURCE=""
+if [[ "$IS_WINDOWS" -eq 1 ]]; then
+  PTY_SOURCE="$("$ROOT/scripts/prepare-portable-pty-windows-patch.sh")"
+  EXPECTED_PTY="$CONFIG_DIR/portable-pty-0.9.0"
+  if [[ "$PTY_SOURCE" != "$EXPECTED_PTY" ]]; then
+    echo "[nexus-semantic-input] unexpected prepared portable-pty path: $PTY_SOURCE" >&2
+    exit 2
+  fi
+fi
+
 if [[ ! -f "$PATCH_LOCKFILE" ]]; then
   echo "[nexus-semantic-input] prepared Cargo lockfile is missing: $PATCH_LOCKFILE" >&2
   exit 2
 fi
 
-# Use absolute paths here. This keeps the wrapper independent of Cargo config relative-path rules
-# and reproduces the dependency wiring that was target-Mac proven in iterations 96-97.
-# Written content is not subject to MSYS argument rewriting, so the paths are converted for a
-# native Windows cargo first (see nexus_native_path); a bare `/d/...` would be read as
-# `D:\d\...` and fail with os error 3.
-NATIVE_PATCHED_SOURCE="$(nexus_native_path "$PATCHED_SOURCE")"
+# Absolute native paths: this keeps the wrapper independent of Cargo config relative-path rules and
+# reproduces the dependency wiring proven on macOS. Paths written *inside* a generated file are not
+# subject to MSYS argument rewriting, so convert them for a native Windows cargo first.
+NATIVE_GPUI_SOURCE="$(nexus_native_path "$GPUI_SOURCE")"
 NATIVE_PATCH_LOCKFILE="$(nexus_native_path "$PATCH_LOCKFILE")"
+NATIVE_CONFIG_FILE="$(nexus_native_path "$CONFIG_FILE")"
+PTY_PATCH_ENTRY=""
+if [[ -n "$PTY_SOURCE" ]]; then
+  NATIVE_PTY_SOURCE="$(nexus_native_path "$PTY_SOURCE")"
+  PTY_PATCH_ENTRY="portable-pty = { path = \"${NATIVE_PTY_SOURCE}\" }"
+fi
 cat > "$CONFIG_FILE" <<EOF_CONFIG
 [patch.crates-io]
-gpui-component = { path = "${NATIVE_PATCHED_SOURCE}" }
+gpui-component = { path = "${NATIVE_GPUI_SOURCE}" }
+${PTY_PATCH_ENTRY}
 
 [resolver]
 lockfile-path = "${NATIVE_PATCH_LOCKFILE}"
 EOF_CONFIG
 
+# One lockfile owner: normalize the effective lockfile exactly once per dependency-graph change,
+# then run every request with `--locked` semantics. The fingerprint combines the base lock, the
+# gpui patch source+patch stamps and the portable-pty source+patch stamps.
+hash_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  else
+    cksum "$1" | awk '{print $1":"$2}'
+  fi
+}
+BASE_LOCK_SHA="$(hash_file "$ROOT/Cargo.lock")"
+GPUI_STAMP="$(cat "$GPUI_SOURCE/.nexus-semantic-input-source" 2>/dev/null || true)"
+PTY_STAMP="none"
+if [[ -n "$PTY_SOURCE" ]]; then
+  PTY_STAMP="$(cat "$PTY_SOURCE/.nexus-pty-patch-source" 2>/dev/null || true)"
+fi
+# The host is part of the fingerprint: a target directory reachable from more than one OS (shared
+# checkout, synced workspace) must regenerate the effective config/lockfile instead of reusing the
+# other platform's patch set.
+FINGERPRINT="$HOST_OS|$BASE_LOCK_SHA|$GPUI_STAMP|$PTY_STAMP"
+
 cd "$ROOT"
-exec "$REAL_CARGO" --config "$(nexus_native_path "$CONFIG_FILE")" "$@"
+if [[ "$(cat "$FINGERPRINT_FILE" 2>/dev/null || true)" != "$FINGERPRINT" ]]; then
+  # A deliberate, unlocked resolution pass normalizes the target-local lockfile for the local path
+  # patches. The fingerprint is written only after a successful resolution.
+  "$REAL_CARGO" --config "$NATIVE_CONFIG_FILE" metadata --format-version 1 >/dev/null
+  printf '%s\n' "$FINGERPRINT" > "$FINGERPRINT_FILE"
+fi
+
+exec "$REAL_CARGO" --config "$NATIVE_CONFIG_FILE" "$@"

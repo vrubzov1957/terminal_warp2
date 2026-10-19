@@ -16,7 +16,7 @@ use std::{
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -122,7 +122,7 @@ impl MasterConnection {
     }
 
     fn probe_ephemeral_bash(&self) -> anyhow::Result<BashProbe> {
-        let mut command = Command::new(&self.ssh);
+        let mut command = nexus_process::silent_command(&self.ssh);
         command
             .args(control_client_args(&self.socket_path, &self.host))
             .arg("-o")
@@ -202,7 +202,7 @@ impl MasterConnection {
         if self.stopped.swap(true, Ordering::AcqRel) {
             return;
         }
-        let _ = Command::new(&self.ssh)
+        let _ = nexus_process::silent_command(&self.ssh)
             .args(control_client_args(&self.socket_path, &self.host))
             .args([OsString::from("-O"), OsString::from("exit")])
             .arg(self.host.target())
@@ -496,7 +496,7 @@ impl ConnectionBroker {
                 "Starting OpenSSH ControlMaster and waiting for host-key/authentication".to_owned(),
             ),
         });
-        let mut command = Command::new(&self.capabilities.executable);
+        let mut command = nexus_process::silent_command(&self.capabilities.executable);
         command
             .args(["-M", "-N"])
             .args(master_args(host, &socket_path, &self.config))
@@ -655,7 +655,7 @@ impl ConnectionBroker {
             )));
         }
         let forwarding = forwarding_argument(spec)?;
-        let mut command = Command::new(&self.capabilities.executable);
+        let mut command = nexus_process::silent_command(&self.capabilities.executable);
         command
             .arg("-N")
             .args(control_client_args(
@@ -716,7 +716,7 @@ impl ConnectionBroker {
     }
 
     fn check_socket(&self, socket_path: &Path, host: &SshHost) -> bool {
-        Command::new(&self.capabilities.executable)
+        nexus_process::silent_command(&self.capabilities.executable)
             .args(control_client_args(socket_path, host))
             .args([OsString::from("-O"), OsString::from("check")])
             .arg(host.target())
@@ -772,7 +772,10 @@ fn discover_openssh(configured: Option<&Path>) -> anyhow::Result<OpenSshCapabili
     );
     let mut failures = Vec::new();
     for executable in candidates {
-        let output = match Command::new(&executable).arg("-V").output() {
+        let output = match nexus_process::silent_command(&executable)
+            .arg("-V")
+            .output()
+        {
             Ok(output) => output,
             Err(error) => {
                 failures.push(format!("{}: {error}", executable.display()));
@@ -790,7 +793,7 @@ fn discover_openssh(configured: Option<&Path>) -> anyhow::Result<OpenSshCapabili
             failures.push(format!("{}: version probe failed", executable.display()));
             continue;
         }
-        let multiplex_probe = Command::new(&executable)
+        let multiplex_probe = nexus_process::silent_command(&executable)
             .args([
                 "-G",
                 "-F",

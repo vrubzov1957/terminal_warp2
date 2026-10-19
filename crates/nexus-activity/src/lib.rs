@@ -128,6 +128,35 @@ mod tests {
     }
 
     #[test]
+    fn a_detached_store_neither_restores_nor_overwrites_the_saved_topology() {
+        let directory = tempfile::tempdir().expect("topology directory");
+        let path = directory.path().join("open-sessions.json");
+
+        // A real store writes the file...
+        let owner = SessionTopologyStore::at_path(path.clone());
+        owner
+            .save(&PersistedWorkspaceState::default())
+            .expect("owner writes the topology");
+        assert!(path.is_file());
+        let written = fs::read_to_string(&path).expect("read topology");
+
+        // ...while a detached one ignores saves entirely and restores no tabs.
+        let detached = SessionTopologyStore::detached();
+        assert!(detached.is_detached());
+        detached
+            .save(&PersistedWorkspaceState::default())
+            .expect("detached save is a no-op, not a failure");
+        detached.save_async(PersistedWorkspaceState::default());
+        assert_eq!(fs::read_to_string(&path).expect("read topology"), written);
+        assert_eq!(
+            detached.load().expect("detached load succeeds").tabs.len(),
+            0
+        );
+        detached.clear().expect("detached clear is a no-op");
+        assert!(path.is_file(), "a detached window must not delete the file");
+    }
+
+    #[test]
     fn timeline_assigns_monotonic_sequence_and_stays_bounded() {
         let mut timeline = ActivityTimeline::new(2);
         timeline.push(record("one"));
@@ -218,6 +247,9 @@ pub struct SessionTopologyStore {
     path: Option<PathBuf>,
     save_lock: Arc<Mutex<()>>,
     async_save: Arc<AsyncSaveState>,
+    /// A store that was explicitly detached from the on-disk topology: it neither restores the
+    /// user's tabs nor writes them back. See [`SessionTopologyStore::detached`].
+    detached: bool,
 }
 
 #[derive(Debug, Error)]
@@ -247,6 +279,25 @@ impl SessionTopologyStore {
             path,
             save_lock: Arc::new(Mutex::new(())),
             async_save: Arc::new(AsyncSaveState::new()),
+            detached: false,
+        }
+    }
+
+    /// A store for a window that must not touch the user's saved tabs.
+    ///
+    /// The elevated instance started by "Run as administrator" is the reason this exists: it is a
+    /// second process with its own window, and two processes writing `open-sessions.json` would
+    /// overwrite each other's tab set — the elevated window would silently replace the user's
+    /// sessions with its own single tab. A detached store reports an empty topology and drops every
+    /// save, so the elevated window opens exactly the tab it was asked for and leaves the persisted
+    /// state alone.
+    #[must_use]
+    pub fn detached() -> Self {
+        Self {
+            path: None,
+            save_lock: Arc::new(Mutex::new(())),
+            async_save: Arc::new(AsyncSaveState::new()),
+            detached: true,
         }
     }
 
@@ -261,10 +312,20 @@ impl SessionTopologyStore {
             path: Some(path),
             save_lock: Arc::new(Mutex::new(())),
             async_save: Arc::new(AsyncSaveState::new()),
+            detached: false,
         }
     }
 
+    /// Whether this store is detached from the on-disk topology.
+    #[must_use]
+    pub const fn is_detached(&self) -> bool {
+        self.detached
+    }
+
     pub fn load(&self) -> Result<PersistedWorkspaceState, SessionTopologyError> {
+        if self.detached {
+            return Ok(PersistedWorkspaceState::default());
+        }
         let path = self
             .path
             .as_ref()
@@ -300,6 +361,9 @@ impl SessionTopologyStore {
     }
 
     pub fn save(&self, state: &PersistedWorkspaceState) -> Result<(), SessionTopologyError> {
+        if self.detached {
+            return Ok(());
+        }
         // All clones share this lock. The UI may schedule a newer snapshot while a
         // previous atomic write is still flushing; serializing those writes avoids
         // races on the common temporary file and guarantees last-completed-write wins.
@@ -347,6 +411,10 @@ impl SessionTopologyStore {
     /// the UI thread on a multi-megabyte archive write and the process never accumulates a queue of
     /// full snapshots waiting behind the save lock.
     pub fn save_async(&self, state: PersistedWorkspaceState) {
+        if self.detached {
+            // Never even start the drain thread: a detached window has nothing to persist.
+            return;
+        }
         self.ensure_drain_thread();
         {
             let mut pending = self
@@ -386,6 +454,10 @@ impl SessionTopologyStore {
     }
 
     pub fn clear(&self) -> Result<(), SessionTopologyError> {
+        if self.detached {
+            // The user's saved sessions belong to the window that owns them, not to this one.
+            return Ok(());
+        }
         let Some(path) = self.path.as_ref() else {
             return Err(SessionTopologyError::NoProjectDirectory);
         };
@@ -478,10 +550,13 @@ mod topology_tests {
     }
 
     fn store_without_path() -> SessionTopologyStore {
+        // Deliberately *not* [`SessionTopologyStore::detached`]: a store whose directory could not
+        // be resolved must still report the failure instead of silently dropping saves.
         SessionTopologyStore {
             path: None,
             save_lock: Arc::new(Mutex::new(())),
             async_save: Arc::new(AsyncSaveState::new()),
+            detached: false,
         }
     }
 

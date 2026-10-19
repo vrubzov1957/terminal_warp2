@@ -1,5 +1,5 @@
 use crate::{
-    PaneView, RestoredSessionContext,
+    LaunchRequest, PaneView, RestoredSessionContext,
     actions::{
         ClearVisualHistory, CloseTab, DecreaseTextSize, DuplicateTab, IncreaseTextSize,
         MoveTabLeft, MoveTabRight, NewTab, NextBlock, NextTab, OpenAiPanel, OpenSessionLauncher,
@@ -20,7 +20,9 @@ use gpui::{
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::spinner::Spinner;
 use gpui_component::{PixelsExt, scroll::ScrollableElement};
-use nexus_activity::{PersistedPaneKind, PersistedTabState, PersistedWorkspaceState};
+use nexus_activity::{
+    PersistedPaneKind, PersistedTabState, PersistedWorkspaceState, SessionTopologyStore,
+};
 use nexus_ai::{
     AiActivityState, AiEvent, AiMessage, AiMessageRole, AiMode, AiTurnControl, AiTurnRequest,
 };
@@ -1129,10 +1131,29 @@ impl WorkspaceView {
             tracing::warn!(%error, "using default configuration");
             AppConfig::default()
         });
-        Self::new_with_config(window, cx, config)
+        Self::new_with_config(window, cx, config, &LaunchRequest::default())
     }
 
-    pub fn new_with_config(window: &mut Window, cx: &mut Context<Self>, config: AppConfig) -> Self {
+    /// Open the window a command line asked for (see [`LaunchRequest`]).
+    ///
+    /// An ephemeral request (the elevated instance) starts from an empty, detached session set: it
+    /// must not restore the user's tabs twice, and it must not write its own single tab back over
+    /// them.
+    pub fn new_for_launch(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        config: AppConfig,
+        launch: &LaunchRequest,
+    ) -> Self {
+        Self::new_with_config(window, cx, config, launch)
+    }
+
+    pub fn new_with_config(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        config: AppConfig,
+        launch: &LaunchRequest,
+    ) -> Self {
         window.set_rem_size(px(16.0 * config.appearance.zoom));
         let installed_font_names =
             normalized_font_family_names(window.text_system().all_font_names());
@@ -1141,7 +1162,17 @@ impl WorkspaceView {
             .ok()
             .as_deref()
             .map_or(InstallMode::Unknown, detect_install_mode);
-        let services = Arc::new(AppServices::new(&config));
+        let mut services = AppServices::new(&config);
+        if launch.ephemeral {
+            // The elevated window is a second process over the same profile: restoring the saved
+            // tabs would duplicate every session in it, and saving would overwrite the tab set the
+            // (non-elevated) window owns. Both directions are switched off together.
+            services.session_topology = SessionTopologyStore::detached();
+            tracing::info!(
+                "ephemeral launch: session restore and topology persistence are disabled for this window"
+            );
+        }
+        let services = Arc::new(services);
         let persisted_topology = services.session_topology.load().unwrap_or_else(|error| {
             tracing::warn!(%error, "open-session topology could not be restored");
             PersistedWorkspaceState::default()
@@ -1184,9 +1215,26 @@ impl WorkspaceView {
                 dormant: Some(state),
             });
         }
+        // A window with nothing to restore consumes the launch request as its first tab (it is the
+        // only tab it will have); a window with restored tabs appends one instead.
+        let restored_from_launch_in_place = restored_tabs.is_empty() && launch.directory.is_some();
         if restored_tabs.is_empty() {
-            let pane =
-                cx.new(|cx| PaneView::new(window, cx, config.clone(), Arc::clone(&services)));
+            // A launch that named a directory opens *that* tab as the window's first one instead of
+            // a default tab in the process directory.
+            let pane = match launch.directory.clone() {
+                Some(directory) => cx.new(|cx| {
+                    PaneView::new_local_at_cwd(
+                        window,
+                        cx,
+                        config.clone(),
+                        Arc::clone(&services),
+                        directory,
+                    )
+                }),
+                None => {
+                    cx.new(|cx| PaneView::new(window, cx, config.clone(), Arc::clone(&services)))
+                }
+            };
             restored_tabs.push(Tab {
                 id: TabId::new(),
                 pane,
@@ -1477,6 +1525,21 @@ impl WorkspaceView {
         view.ensure_font_catalog_scan(window, cx);
         view.ensure_mascot_clock(window, cx);
         view.ensure_topology_clock(window, cx);
+
+        // A directory request *adds* its tab to the restored set. Explorer opening a folder (or a
+        // shortcut doing the same) must never cost the user the sessions they had open; the tab is
+        // appended and activated, and the restored tabs keep their history. The only case already
+        // handled above is a window that had nothing to restore, where the request *is* the first
+        // tab.
+        if let Some(directory) = launch.directory.clone()
+            && !restored_from_launch_in_place
+        {
+            view.insert_local_tab(view.tabs.len(), false, directory.clone(), window, cx);
+            tracing::info!(
+                cwd = %directory.display(),
+                "opened the directory this launch asked for"
+            );
+        }
 
         // Restored local and project tabs are historical context plus a new process,
         // not click-to-activate archives. Start the selected local tab immediately;
@@ -2058,13 +2121,29 @@ impl WorkspaceView {
             .or_else(user_home_directory)
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("/"));
+        self.insert_local_tab(index, pinned, inherited_cwd, window, cx);
+    }
+
+    /// Insert (or append) a local tab that starts in `cwd` and activate it.
+    ///
+    /// The single place a local tab is created, so `New session tab` and a directory handed to the
+    /// process by the operating system end up with the same tab shape and the same activation
+    /// behaviour.
+    fn insert_local_tab(
+        &mut self,
+        index: usize,
+        pinned: bool,
+        cwd: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let pane = cx.new(|cx| {
             PaneView::new_local_at_cwd(
                 window,
                 cx,
                 self.config.clone(),
                 Arc::clone(&self.services),
-                inherited_cwd,
+                cwd,
             )
         });
         let index = index.min(self.tabs.len());
@@ -2087,6 +2166,62 @@ impl WorkspaceView {
         self.menu_open = false;
         self.focus_active(window, cx);
         cx.notify();
+    }
+
+    /// Serve later launches of the same build for as long as this window lives.
+    ///
+    /// Windows starts a new process for every Explorer launch and that process forwards its request
+    /// over the launch channel instead of opening a second window (see
+    /// `nexus_process::launch_channel`). A directory becomes one extra tab appended exactly like a
+    /// launch request's own tab, so the user's other tabs — and their history — stay untouched. A
+    /// launch that named nothing only brings this window forward: starting a second Nexus for it
+    /// would restore the same tab set twice.
+    pub fn install_launch_feed(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        feed: flume::Receiver<nexus_process::launch_channel::LaunchMessage>,
+    ) {
+        use nexus_process::launch_channel::LaunchMessage;
+
+        let task = cx.spawn_in(window, async move |this, cx| {
+            while let Ok(message) = feed.recv_async().await {
+                let alive = this.update_in(cx, |this, window, cx| {
+                    let directory = match message {
+                        LaunchMessage::OpenDirectory(directory) => directory,
+                        LaunchMessage::Activate => {
+                            tracing::info!(
+                                "brought the running Nexus window forward for a launch with no directory"
+                            );
+                            window.activate_window();
+                            return;
+                        }
+                    };
+                    // The path arrives from another process over the launch channel; re-validate it
+                    // here (the only place outside `LaunchRequest` that trusts one) so a malformed
+                    // request becomes a log line instead of a tab whose shell cannot start.
+                    let Some(directory) = crate::launch::validated_directory(&directory) else {
+                        tracing::warn!(
+                            "ignoring a forwarded launch directory that is not an existing folder"
+                        );
+                        return;
+                    };
+                    tracing::info!(
+                        cwd = %directory.display(),
+                        "opened a tab for a directory another Nexus launch forwarded"
+                    );
+                    this.insert_local_tab(this.tabs.len(), false, directory, window, cx);
+                    // Without this the new tab appears behind the Explorer window that asked for it,
+                    // which reads as "nothing happened".
+                    window.activate_window();
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    return;
+                }
+            }
+        });
+        self.tasks.push(task);
     }
 
     fn refresh_project_workspaces(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4211,6 +4346,116 @@ impl WorkspaceView {
     fn new_tab_action(&mut self, _: &NewTab, window: &mut Window, cx: &mut Context<Self>) {
         let index = self.active_tab.saturating_add(1).min(self.tabs.len());
         self.create_tab(index, false, window, cx);
+    }
+
+    /// The "New administrator terminal" row of a menu (tab context menu and application menu).
+    ///
+    /// Elevation is deliberately a *window* action, not a per-tab one: Windows will not hand an
+    /// elevated token to a process that a non-elevated process created, so the only way to run a
+    /// genuinely privileged shell is to start a second, elevated Nexus that hosts it. The new
+    /// window is ephemeral (it restores nothing and persists nothing), which is why the user's tabs
+    /// stay exactly where they are. `cwd` decides where that elevated window opens.
+    #[cfg(target_os = "windows")]
+    fn administrator_menu_row(cwd: PathBuf, cx: &mut Context<Self>) -> AnyElement {
+        let already_elevated = nexus_process::is_elevated().unwrap_or(false);
+        let label = if already_elevated {
+            "Already running as administrator"
+        } else {
+            "New administrator terminal"
+        };
+        let mut item = div()
+            .id("administrator-menu-row")
+            .flex()
+            .items_center()
+            .justify_between()
+            .h(px(32.0))
+            .px_2()
+            .rounded_md()
+            .child(label)
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(Palette::faint())
+                    .child("UAC"),
+            );
+        if already_elevated {
+            return item.into_any_element();
+        }
+        item = item
+            .cursor_pointer()
+            .hover(|this| this.bg(Palette::surface()))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    // Both menus stay open on other overlays; close them so the consent prompt reads as
+                    // "this is what I asked for".
+                    this.tab_menu = None;
+                    this.menu_open = false;
+                    this.notifications_open = false;
+                    this.request_administrator_terminal(&cwd, cx);
+                }),
+            );
+        item.into_any_element()
+    }
+
+    /// macOS/Linux keep elevation inside the shell (`sudo`); the menu entry does not exist there.
+    #[cfg(not(target_os = "windows"))]
+    fn administrator_menu_row(_cwd: PathBuf, _cx: &mut Context<Self>) -> AnyElement {
+        div().into_any_element()
+    }
+
+    /// The tab-menu form of [`Self::administrator_menu_row`]: elevation starts in that tab's
+    /// directory, so the elevated window lands where the user was working.
+    fn administrator_tab_menu_item(
+        &mut self,
+        tab_index: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let cwd = self
+            .tabs
+            .get(tab_index)
+            .map(|tab| tab.pane.read(cx).current_cwd())
+            .or_else(user_home_directory)
+            .unwrap_or_else(|| PathBuf::from("C:\\"));
+        Self::administrator_menu_row(cwd, cx)
+    }
+
+    /// Ask Windows for administrator consent and open the elevated window in `cwd`.
+    #[cfg(target_os = "windows")]
+    fn request_administrator_terminal(&mut self, cwd: &std::path::Path, cx: &mut Context<Self>) {
+        let executable = match std::env::current_exe() {
+            Ok(executable) => executable,
+            Err(error) => {
+                self.push_notification(
+                    "Administrator terminal",
+                    format!("Could not locate the Nexus executable: {error}"),
+                    NotificationLevel::Error,
+                );
+                return;
+            }
+        };
+        let arguments = format!("--elevated --cwd \"{}\"", cwd.display());
+        match nexus_process::run_elevated(&executable, &arguments, Some(cwd)) {
+            Ok(()) => self.push_notification(
+                "Administrator terminal",
+                "Windows is asking for administrator consent; the elevated window opens separately because a session cannot be raised in place.",
+                NotificationLevel::Info,
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                self.push_notification(
+                    "Administrator terminal",
+                    "The administrator request was declined.",
+                    NotificationLevel::Info,
+                );
+            }
+            Err(error) => self.push_notification(
+                "Administrator terminal",
+                format!("Could not start the elevated window: {error}"),
+                NotificationLevel::Error,
+            ),
+        }
+        cx.notify();
     }
 
     fn close_tab_action(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
@@ -7054,7 +7299,8 @@ impl WorkspaceView {
         let fixed_width = (92.0 + 42.0 + 42.0 + 54.0 + 42.0 + 24.0) * zoom
             + hosts_manager_width
             + fullscreen_width
-            + mascot_width;
+            + mascot_width
+            + windows_caption_buttons_width(zoom);
         let available_width = pixels_max(window.viewport_size().width - px(fixed_width), px(0.0));
         let visible_tab_count = self.tabs.len() + usize::from(self.settings_tab_open);
         let tab_width = if visible_tab_count == 0 {
@@ -7797,6 +8043,9 @@ impl WorkspaceView {
                         cx.notify();
                     })),
             )
+            // Windows has no native caption to host system buttons: the app draws them itself,
+            // hard right. macOS never renders them (AppKit owns the traffic lights on the left).
+            .children(windows_caption_buttons(zoom))
     }
 
     fn render_tab_menu_overlay(
@@ -7860,6 +8109,7 @@ impl WorkspaceView {
                         }),
                     ),
             )
+            .child(self.administrator_tab_menu_item(tab_index, cx))
             .child(
                 div()
                     .id("tab-context-close")
@@ -8080,6 +8330,21 @@ impl WorkspaceView {
 
     #[allow(clippy::unused_self)]
     fn render_menu(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        // Elevation has to be reachable from the application menu as well: the top-right menu is
+        // where a Windows user looks for "do something as admin", and a tab's context menu is a
+        // discovery dead end. The elevated window opens in the active tab's directory.
+        #[cfg(target_os = "windows")]
+        let administrator_entry = {
+            let active_cwd = self
+                .tabs
+                .get(self.active_tab)
+                .map(|tab| tab.pane.read(cx).current_cwd())
+                .or_else(user_home_directory)
+                .unwrap_or_else(|| PathBuf::from("C:\\"));
+            Some(Self::administrator_menu_row(active_cwd, cx))
+        };
+        #[cfg(not(target_os = "windows"))]
+        let administrator_entry: Option<AnyElement> = None;
         div()
             .absolute()
             .top(px(42.0))
@@ -8123,6 +8388,10 @@ impl WorkspaceView {
                 "Back to terminal",
                 cx.listener(|this, _, window, cx| this.show_terminal(window, cx)),
             ))
+            .when_some(administrator_entry, |this, entry| {
+                this.child(div().mx_2().my_1().h(px(1.0)).bg(Palette::border()))
+                    .child(entry)
+            })
     }
 
     fn render_hosts_manager(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -11591,6 +11860,109 @@ fn pixels_max(left: Pixels, right: Pixels) -> Pixels {
     if left > right { left } else { right }
 }
 
+/// Caption-button width the top bar reserves for platform window controls: three Windows
+/// caption buttons off-Windows it is zero, so the macOS/Linux top-bar layout is unchanged.
+const WINDOWS_CAPTION_BUTTON_WIDTH: f32 = 46.0;
+
+fn windows_caption_buttons_width(zoom: f32) -> f32 {
+    if cfg!(target_os = "windows") {
+        WINDOWS_CAPTION_BUTTON_WIDTH * 3.0 * zoom
+    } else {
+        0.0
+    }
+}
+
+/// Right-edge minimize/maximize/close for Windows, in the native caption order and semantics.
+/// `TitlebarOptions::appears_transparent` maps to `hide_title_bar` in GPUI's Windows backend, so
+/// without these the window would have no controls at all. Each button registers a
+/// `WindowControlArea` hitbox; GPUI's `WM_NCHITTEST` translates it to `HTMINBUTTON`/
+/// `HTMAXBUTTON`/`HTCLOSE` and the system action runs on release (close still flows through the
+/// workspace's `on_window_should_close`), so behavior matches the native caption. Off Windows
+/// this returns `None`: `AppKit` draws macOS traffic lights on the left, and this app must not
+/// duplicate them.
+fn windows_caption_buttons(zoom: f32) -> Option<AnyElement> {
+    if !cfg!(target_os = "windows") {
+        return None;
+    }
+    let min_glyph: AnyElement = div()
+        .w(px(11.0 * zoom))
+        .h(px(1.5 * zoom))
+        .bg(Palette::muted())
+        .into_any_element();
+    let max_glyph: AnyElement = div()
+        .w(px(11.0 * zoom))
+        .h(px(11.0 * zoom))
+        .border_1()
+        .border_color(Palette::muted())
+        .rounded_sm()
+        .into_any_element();
+    let close_glyph: AnyElement = div()
+        .text_size(px(14.0 * zoom))
+        .child("\u{d7}")
+        .into_any_element();
+    Some(
+        div()
+            .id("windows-caption-buttons")
+            .flex()
+            .items_center()
+            .h_full()
+            .flex_shrink_0()
+            .child(windows_caption_button(
+                "windows-caption-minimize",
+                WindowControlArea::Min,
+                zoom,
+                min_glyph,
+                false,
+            ))
+            .child(windows_caption_button(
+                "windows-caption-maximize",
+                WindowControlArea::Max,
+                zoom,
+                max_glyph,
+                false,
+            ))
+            .child(windows_caption_button(
+                "windows-caption-close",
+                WindowControlArea::Close,
+                zoom,
+                close_glyph,
+                true,
+            ))
+            .into_any_element(),
+    )
+}
+
+fn windows_caption_button(
+    id: &'static str,
+    area: WindowControlArea,
+    zoom: f32,
+    glyph: AnyElement,
+    close: bool,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(WINDOWS_CAPTION_BUTTON_WIDTH * zoom))
+        .h_full()
+        .flex_shrink_0()
+        .cursor_pointer()
+        // The close hover is the native Windows red; min/max get the ordinary surface hover.
+        .when(!close, |this| {
+            this.text_color(Palette::muted())
+                .hover(|this| this.bg(Palette::surface_raised()))
+        })
+        .when(close, |this| {
+            this.text_color(Palette::foreground()).hover(|this| {
+                this.bg(gpui::rgb(0xe8_1123))
+                    .text_color(gpui::rgb(0xff_ffff))
+            })
+        })
+        .window_control_area(area)
+        .child(glyph)
+}
+
 fn rgba_opacity(mut color: gpui::Rgba, factor: f32) -> gpui::Rgba {
     color.a *= factor.clamp(0.0, 1.0);
     color
@@ -12243,7 +12615,9 @@ fn reveal_in_file_manager(path: &std::path::Path) -> std::io::Result<()> {
     };
     #[cfg(target_os = "windows")]
     let mut command = {
-        let mut command = std::process::Command::new("explorer");
+        // `silent_command` keeps the file manager out of a console window: Nexus is a GUI process,
+        // and a plain spawn of a console program would allocate one.
+        let mut command = nexus_process::silent_command("explorer");
         command.arg(path);
         command
     };

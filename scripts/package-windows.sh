@@ -68,7 +68,7 @@ fi
 
 # The release build is where GPUI compiles its HLSL shaders, which needs the Windows SDK's
 # fxc.exe. toolchain.sh discovers it (GPUI only probes one hardcoded SDK version).
-"$ROOT/scripts/cargo-nexus.sh" build -p nexus-app --release
+"$ROOT/scripts/cargo-nexus.sh" build --locked -p nexus-app --release
 [[ -s "$EXE" ]] || fail "release build did not produce $EXE" "inspect the cargo output above"
 
 rm -rf "$STAGE"
@@ -143,8 +143,19 @@ Double-click nexus-terminal.exe, or launch it from PowerShell:
 
     .\nexus-terminal.exe
 
-Requirements: Windows 10 1809 or newer (the terminal backend needs ConPTY) and a
-Visual C++ runtime is not required — the release build links the static MSVC runtime.
+Requirements: Windows 11 x64. The documented product baseline is Windows 11 25H2
+(build 26200) or newer; this build was validated on Windows 11 22H2, build 22621, and
+local shells run there too. The terminal backend needs ConPTY, which exists since
+Windows 10 1809, so Classic local shells also work on Windows 10 1809+ even though that
+release is not a supported target. No Visual C++ runtime is required: the release build
+links the static MSVC runtime.
+
+Local shells: Nexus launches an installed PowerShell 7 (pwsh.exe), then Windows
+PowerShell 5.1, then cmd.exe, each in a Windows Job Object so closing a tab or the
+application takes the whole process tree with it. PowerShell 7.6 LTS with PSReadLine
+2.4.5 is only needed for the enhanced composer, which this build does not ship yet.
+conpty.dll and OpenConsole.exe are deliberately not bundled: the ConPTY API is resolved
+from the system kernel32.dll only.
 
 Where things live
 -----------------

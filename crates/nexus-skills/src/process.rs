@@ -225,7 +225,9 @@ pub(crate) fn run_command_bounded(
     output_limit: usize,
 ) -> Result<BoundedCommandOutput, std::io::Error> {
     let started = Instant::now();
-    let mut command = Command::new(executable);
+    // A skill command is bookkeeping from Nexus' point of view: it must never allocate its own
+    // console window on Windows.
+    let mut command = nexus_process::silent_command(executable);
     command
         .args(arguments)
         .current_dir(cwd)

@@ -3,6 +3,7 @@ mod desktop_notifications;
 mod diagnostics;
 mod font_fallback_map;
 mod font_support;
+mod launch;
 mod native_window;
 mod pane;
 mod semantic_output;
@@ -18,6 +19,7 @@ pub use font_support::{
     resolve_terminal_fallback_font_families, terminal_font_family_name_is_usable,
     terminal_glyph_presentation, terminal_text_presentation_candidate,
 };
+pub use launch::LaunchRequest;
 pub use pane::{PaneView, RestoredSessionContext};
 pub use services::AppServices;
 pub use workspace::WorkspaceView;

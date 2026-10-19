@@ -8,7 +8,7 @@ use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     sync::Arc,
     thread,
     time::{Duration, Instant, SystemTime},
@@ -1024,7 +1024,9 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let mut command = Command::new(git_executable());
+    // `silent_command`: a GUI process must not allocate a console for every background `git`
+    // probe (on Windows 11 that is a visible Windows Terminal window per call).
+    let mut command = nexus_process::silent_command(git_executable());
     command.env_clear();
     for (key, value) in sanitized_git_environment() {
         command.env(key, value);

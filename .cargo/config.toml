@@ -18,6 +18,9 @@ rustflags = ["-C", "link-arg=-Wl,-dead_strip"]
 # this assumes the canonical entry points that run from the repository root.
 [patch.crates-io]
 gpui-component = { path = "target/nexus-third-party/gpui-component-0.5.1" }
+# Exact Nexus Windows patch of the locked portable-pty 0.9.0 (inbox ConPTY, Job Object
+# containment, corrected kill semantics). Prepared by scripts/prepare-portable-pty-windows-patch.sh.
+portable-pty = { path = "target/nexus-third-party/portable-pty-0.9.0" }
 
 [resolver]
 lockfile-path = "target/nexus-third-party/Cargo.lock"

@@ -4,9 +4,14 @@ import re
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-PANE = (ROOT / "crates/nexus-ui/src/pane.rs").read_text()
-SESSION = (ROOT / "crates/nexus-session/src/session.rs").read_text()
-CHANGELOG = (ROOT / "CHANGELOG.md").read_text()
+# Repository text is UTF-8; a Russian-locale Windows console and `locale.getpreferredencoding`
+# default to cp1251, which either raises on the Rust sources or mangles the markers compared below.
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+PANE = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(encoding="utf-8")
+SESSION = (ROOT / "crates/nexus-session/src/session.rs").read_text(encoding="utf-8")
+CHANGELOG = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
 
 checks = {
     "projection worker has no permanent 8ms ticker": (
@@ -62,7 +67,7 @@ checks = {
         and "InputState::new(window, cx)" in PANE
     ),
     "running placeholder uses one borrowed string type": bool(re.search(
-        r"\.child\(if dormant \{\s*\"Restored history\"\s*\} else if session_starting \{\s*\"Connecting to terminal…\"\s*\} else if classic_fallback_ready \{\s*\"Warming up terminal…\"\s*\} else if terminal_failed \{\s*\"Terminal is unavailable\"",
+        r"\.child\(if dormant \{\s*\"Restored history\"\s*\} else if session_starting \{\s*\"Connecting to terminal…\"\s*\} else if classic_fallback_ready \{\s*\"Classic terminal ready · type a command\"\s*\} else if terminal_failed \{\s*\"Terminal is unavailable\"",
         PANE,
         re.S,
     )),
