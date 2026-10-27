@@ -1662,6 +1662,7 @@ fn settle_deferred_completion(
 }
 
 fn reconcile_surface_block(
+    engine: &mut ProjectionEngine,
     terminal: &TerminalSurfaceHandle,
     before: Option<BlockId>,
     after: Option<BlockId>,
@@ -1675,10 +1676,20 @@ fn reconcile_surface_block(
     {
         terminal.finish_block(block_id);
     }
+    let mut left_alternate_screen = false;
     if let Some(block_id) = after {
-        terminal.begin_block(block_id);
+        left_alternate_screen = terminal.begin_block(block_id);
     }
-    true
+    if left_alternate_screen {
+        // The authoritative grid force-left an alternate screen that no program will ever
+        // restore (a force-killed TUI). The semantic projection parses the same byte stream and
+        // would otherwise stay in `AlternateScreenCapture` for the rest of the session, so replay
+        // the one escape sequence the dead program never sent — into the projection only, never
+        // into the PTY.
+        engine.advance(b"\x1b[?1049l");
+        return true;
+    }
+    after.is_some()
 }
 
 fn publish_engine_snapshot(
@@ -1811,7 +1822,7 @@ fn spawn_projection_worker(
                                 }
                             }
                             let lifecycle_changed =
-                                reconcile_surface_block(&terminal, before, after, anchored_above);
+                                reconcile_surface_block(&mut engine, &terminal, before, after, anchored_above);
                             // Trusted C-boundary coordinates are handled by the terminal-model
                             // worker in byte order. This semantic worker observes lifecycle only;
                             // re-anchoring here would use a cursor that may already be past short
@@ -1842,7 +1853,7 @@ fn spawn_projection_worker(
                                 &command,
                                 suppress_shell_history,
                             );
-                            reconcile_surface_block(&terminal, before, Some(block_id), None);
+                            reconcile_surface_block(&mut engine, &terminal, before, Some(block_id), None);
                             pending_unconfirmed = Some((block_id, Instant::now()));
                             let bracketed_paste = engine.bracketed_paste_enabled();
                             let clear_native_line = engine.native_line_clear_supported();
@@ -1892,7 +1903,8 @@ fn spawn_projection_worker(
                         Some(WorkerMessage::Command(Ok(CoreCommand::EmptyPrompt { source }))) => {
                             let before = engine.active_block_id();
                             engine.record_empty_prompt(source);
-                            reconcile_surface_block(&terminal, before, engine.active_block_id(), None);
+                            let after = engine.active_block_id();
+                            reconcile_surface_block(&mut engine, &terminal, before, after, None);
                             pending_unconfirmed = None;
                             let bytes = encode_empty_prompt(engine.native_line_clear_supported());
                             if writer_tx.try_send(bytes).is_err() {
@@ -1912,7 +1924,7 @@ fn spawn_projection_worker(
                         Some(WorkerMessage::Command(Ok(CoreCommand::Submit { command, ack }))) => {
                             let before = engine.active_block_id();
                             let block_id = engine.submit_command(&command);
-                            reconcile_surface_block(&terminal, before, Some(block_id), None);
+                            reconcile_surface_block(&mut engine, &terminal, before, Some(block_id), None);
                             pending_unconfirmed = Some((block_id, Instant::now()));
                             let bracketed_paste = engine.bracketed_paste_enabled();
                             let clear_native_line = engine.native_line_clear_supported();
@@ -1964,7 +1976,7 @@ fn spawn_projection_worker(
                                 );
                             }
                             engine.child_exited(code);
-                            reconcile_surface_block(&terminal, before, None, None);
+                            reconcile_surface_block(&mut engine, &terminal, before, None, None);
                             publish_engine_snapshot(&snapshot_tx, &mut engine);
                             request_terminal_wakeup(
                                 &frame_request_tx,
@@ -2318,7 +2330,7 @@ mod tests {
         );
         surface.advance(b"$ ");
         let block_id = BlockId::new();
-        surface.begin_block(block_id);
+        let _ = surface.begin_block(block_id);
 
         let private_c = format!(
             "\x1b]633;Nexus;session={session_id};version=2;shell=bash;event=C;caps=osc133,osc7,line-clear\x1b\\"

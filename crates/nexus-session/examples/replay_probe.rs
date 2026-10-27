@@ -62,7 +62,7 @@ fn main() {
         10_000,
     );
     let block = BlockId::new();
-    surface.begin_block(block);
+    let _ = surface.begin_block(block);
     surface.reanchor_block_at_cursor(block);
     surface.advance(&bytes);
 

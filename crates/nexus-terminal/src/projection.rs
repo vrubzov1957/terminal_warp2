@@ -1,9 +1,9 @@
 use crate::{TerminalWidthPolicy, TranscriptBuffer, TranscriptLimits};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use nexus_domain::{
-    BlockId, BlockRecord, BlockStatus, CommandSource, IntegrationTrust, InteractionMode, PaneId,
-    PaneKind, PreparedCommand, ProjectionSnapshot, RemoteCwdConfidence, RemoteInteractionMode,
-    SessionId, SessionStatus, StyledLine,
+    BlockId, BlockRecord, BlockStatus, CommandSource, IntegrationTrust, InteractionMode,
+    MouseTracking, PaneId, PaneKind, PreparedCommand, ProjectionSnapshot, RemoteCwdConfidence,
+    RemoteInteractionMode, SessionId, SessionStatus, StyledLine,
 };
 use percent_encoding::percent_decode_str;
 use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
@@ -998,7 +998,26 @@ impl SemanticPerformer {
                 }
                 25 => self.snapshot.modes.cursor_visible = enabled,
                 66 => self.snapshot.modes.application_keypad = enabled,
-                1000 | 1002 | 1003 | 1006 => self.snapshot.modes.mouse_reporting = enabled,
+                1000 | 1002 | 1003 | 1006 => {
+                    if *param == 1006 {
+                        self.snapshot.modes.mouse_sgr = enabled;
+                    } else {
+                        let requested = match *param {
+                            1003 => MouseTracking::Motion,
+                            1002 => MouseTracking::Drag,
+                            _ => MouseTracking::Click,
+                        };
+                        if enabled {
+                            self.snapshot.modes.mouse_tracking = requested;
+                        } else if self.snapshot.modes.mouse_tracking == requested {
+                            // Only the mode the program actually asked for can turn reporting
+                            // off; a broader reset it never used leaves the narrow one alone.
+                            self.snapshot.modes.mouse_tracking = MouseTracking::Off;
+                        }
+                        self.snapshot.modes.mouse_reporting =
+                            self.snapshot.modes.mouse_tracking.reports();
+                    }
+                }
                 1004 => self.snapshot.modes.focus_reporting = enabled,
                 2004 => self.snapshot.modes.bracketed_paste = enabled,
                 2026 => self.snapshot.modes.synchronized_output = enabled,

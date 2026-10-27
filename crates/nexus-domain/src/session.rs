@@ -109,6 +109,32 @@ impl Default for TerminalDimensions {
     }
 }
 
+/// Which pointer events a foreground program asked the terminal to report.
+///
+/// A single `mouse_reporting` flag cannot drive the encoders: `1000` reports press/release only,
+/// `1002` adds motion while a button is held and `1003` adds motion with no button at all. Keeping
+/// the granularity lets the UI decide whether a plain hover has to be forwarded.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum MouseTracking {
+    /// No DECSET 1000/1002/1003 requested: the pointer belongs to Nexus.
+    #[default]
+    Off,
+    /// DECSET 1000: press/release only.
+    Click,
+    /// DECSET 1002: press/release plus motion while a button is held.
+    Drag,
+    /// DECSET 1003: press/release plus every motion event.
+    Motion,
+}
+
+impl MouseTracking {
+    /// Whether any pointer event has to be forwarded to the PTY.
+    #[must_use]
+    pub const fn reports(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct TerminalModes {
@@ -119,6 +145,13 @@ pub struct TerminalModes {
     pub mouse_reporting: bool,
     pub focus_reporting: bool,
     pub synchronized_output: bool,
+    /// Granularity behind `mouse_reporting` (DECSET 1000/1002/1003).
+    #[serde(default)]
+    pub mouse_tracking: MouseTracking,
+    /// DECSET 1006: SGR-encoded reports, which is the only encoding the UI emits. Without it the
+    /// legacy X10 encoding would be required, which cannot address columns past 223.
+    #[serde(default)]
+    pub mouse_sgr: bool,
     /// DECTCEM (CSI ?25h/?25l). Defaults to visible: `alacritty_terminal` does not track this
     /// mode, so the projection layer is the sole authority and absent data means "shown".
     #[serde(default = "default_cursor_visible")]
@@ -135,6 +168,8 @@ impl Default for TerminalModes {
             mouse_reporting: false,
             focus_reporting: false,
             synchronized_output: false,
+            mouse_tracking: MouseTracking::Off,
+            mouse_sgr: false,
             cursor_visible: true,
         }
     }

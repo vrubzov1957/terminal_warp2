@@ -16,8 +16,8 @@ use alacritty_terminal::{
     vte::ansi::{Color, Processor},
 };
 use nexus_domain::{
-    BlockId, RgbColor, StyledLine, StyledRun, TerminalDimensions, TerminalModes, TerminalPalette,
-    TextStyle,
+    BlockId, MouseTracking, RgbColor, StyledLine, StyledRun, TerminalDimensions, TerminalModes,
+    TerminalPalette, TextStyle,
 };
 use parking_lot::Mutex;
 use std::{
@@ -283,6 +283,15 @@ struct TerminalSurfaceState {
     parser: Processor,
     revision: u64,
     geometry_epoch: u64,
+    /// Monotone count of rows that have ever scrolled off the top of the visible grid.
+    ///
+    /// Every absolute row id in this module is `scroll_total + grid_row`. `history_size()` cannot
+    /// serve that role: it stops growing once the scrollback is full, while the grid keeps
+    /// rotating, so ids derived from it silently start pointing at different content. A block
+    /// anchored before saturation then reports a range that no longer contains its output — the
+    /// "one line that keeps changing" collapse. With this counter the ids stay stable for the
+    /// lifetime of the pane, which is what Warp's per-block line ids give for free.
+    scroll_total: i64,
     active_block: Option<BlockId>,
     anchors: HashMap<BlockId, BlockAnchor>,
     reflow_carryover: Option<ReflowCarryover>,
@@ -297,17 +306,35 @@ pub struct TerminalSurfaceHandle {
     events: SurfaceEvents,
 }
 
+/// Leave the alternate screen when the program that owned it is gone.
+///
+/// A TUI that is force-killed never emits `\x1b[?1049l`, so the emulator keeps the alt buffer
+/// forever: its grid has no scrollback at all, every later command scrolls a screen whose
+/// `history_size()` stays at zero, and the block window degrades to the single row under the
+/// cursor. A new command can only be submitted after the previous program exited, so at that
+/// point the alt buffer is provably dead weight — this is the same "force-leave the alternate
+/// screen" contract Warp applies at block completion.
+fn leave_dead_alternate_screen(state: &mut TerminalSurfaceState) -> bool {
+    if !state.term.mode().contains(TermMode::ALT_SCREEN) {
+        return false;
+    }
+    // `swap_alt` on an active alt buffer restores the primary grid and clears `ALT_SCREEN`.
+    state.term.swap_alt();
+    state.term.reset_damage();
+    tracing::debug!("left a stale alternate screen before starting the next block");
+    true
+}
+
 fn anchor_block_at_cursor_locked(state: &mut TerminalSurfaceState, block_id: BlockId) {
-    let history = i64::try_from(state.term.grid().history_size()).unwrap_or(i64::MAX);
     let cursor_line = i64::from(state.term.grid().cursor.point.line.0);
     state.active_block = Some(block_id);
     let geometry_epoch = state.geometry_epoch;
     state.anchors.insert(
         block_id,
         BlockAnchor {
-            absolute_line: history.saturating_add(cursor_line),
-            max_absolute_line: history.saturating_add(cursor_line),
-            min_absolute_line: history.saturating_add(cursor_line),
+            absolute_line: state.scroll_total.saturating_add(cursor_line),
+            max_absolute_line: state.scroll_total.saturating_add(cursor_line),
+            min_absolute_line: state.scroll_total.saturating_add(cursor_line),
             output_boundary_confirmed: true,
             alt_entry_absolute: None,
             geometry_epoch,
@@ -360,6 +387,7 @@ impl TerminalSurfaceHandle {
                 parser: Processor::new(),
                 revision: 1,
                 geometry_epoch: 1,
+                scroll_total: 0,
                 active_block: None,
                 anchors: HashMap::new(),
                 reflow_carryover: None,
@@ -385,8 +413,38 @@ impl TerminalSurfaceHandle {
             parser.advance(term, bytes);
             let alt_screen_after = state.term.mode().contains(TermMode::ALT_SCREEN);
             let history = i64::try_from(state.term.grid().history_size()).unwrap_or(i64::MAX);
-            let cursor_absolute =
-                history.saturating_add(i64::from(state.term.grid().cursor.point.line.0));
+            let cursor_row = i64::from(state.term.grid().cursor.point.line.0);
+            // Advance the monotone row-id space. `history_size()` is exact until the scrollback is
+            // full; past that point the grid keeps rotating without a counter, so the scroll has to
+            // be recovered from the chunk itself. Both estimates agree in the healthy case, and the
+            // larger one wins so an under-estimate can never shrink the block's window.
+            //
+            // A chunk that touches the alternate screen never moves the primary row-id space: the
+            // alt grid has its own (empty) history, so `history_size()` jumps to zero on entry and
+            // back on exit. Folding that jump would shift every primary id by a whole scrollback.
+            let scrolled = if alt_screen_before || alt_screen_after {
+                0
+            } else if state.active_block.is_some() {
+                let history_growth = history.saturating_sub(history_before).max(0);
+                let screen_rows = i64::try_from(state.term.screen_lines()).unwrap_or(i64::MAX);
+                let line_feeds =
+                    i64::try_from(bytes.split(|byte| *byte == b'\n').count().saturating_sub(1))
+                        .unwrap_or(i64::MAX);
+                // A line feed only scrolls once the cursor already sits on the last screen row, so
+                // this is the number of rows that left the screen even when `history_size()` could
+                // not record them (saturated scrollback, or a screen-sized burst that overflows it
+                // mid-chunk).
+                let overflow = cursor_line_before
+                    .saturating_add(line_feeds)
+                    .saturating_sub(screen_rows.saturating_sub(1))
+                    .max(0);
+                history_growth.max(overflow)
+            } else {
+                history.saturating_sub(history_before).max(0)
+            };
+            state.scroll_total = state.scroll_total.saturating_add(scrolled);
+            let scroll_total = state.scroll_total;
+            let cursor_absolute = scroll_total.saturating_add(cursor_row);
             // Rich and other cursor-addressed renderers may finish a PTY chunk by moving the
             // cursor back to the top of the region. Use the terminal's parser-owned damage rows
             // as well as the final cursor so the live extent records rows touched anywhere in the
@@ -399,7 +457,7 @@ impl TerminalSurfaceHandle {
                     TermDamage::Full => true,
                     TermDamage::Partial(rows) => {
                         for bounds in rows {
-                            let absolute = history
+                            let absolute = scroll_total
                                 .saturating_add(i64::try_from(bounds.line).unwrap_or(i64::MAX));
                             absolutes.push(absolute);
                             damaged_min_absolute = Some(match damaged_min_absolute {
@@ -443,8 +501,11 @@ impl TerminalSurfaceHandle {
                     // the cursor occupied before the swap. Record that boundary in primary
                     // coordinates (read pre-advance) so completion can still attribute the
                     // block's pre-alt output after the buffer is restored.
-                    anchor.alt_entry_absolute =
-                        Some(history_before.saturating_add(cursor_line_before));
+                    anchor.alt_entry_absolute = Some(
+                        scroll_total
+                            .saturating_sub(scrolled)
+                            .saturating_add(cursor_line_before),
+                    );
                 }
                 // While the alt buffer is active, damage and cursor rows are expressed in
                 // alt-grid coordinates (its history size is zero). Folding them into the
@@ -484,16 +545,25 @@ impl TerminalSurfaceHandle {
         revision
     }
 
-    pub fn begin_block(&self, block_id: BlockId) {
+    /// Start a new block at the cursor.
+    ///
+    /// Returns `true` when a dead alternate screen had to be left first, so the caller can tell
+    /// the semantic projection the same thing (see [`leave_dead_alternate_screen`]).
+    #[must_use]
+    pub fn begin_block(&self, block_id: BlockId) -> bool {
         let mut state = self.inner.lock();
-        let history = i64::try_from(state.term.grid().history_size()).unwrap_or(i64::MAX);
+        let left_alternate_screen = leave_dead_alternate_screen(&mut state);
         let cursor_line = i64::from(state.term.grid().cursor.point.line.0);
         // Native submit happens while the prompt/command echo still owns the current row. Until a
         // trusted OSC 133;C boundary arrives, the conservative output anchor is the next row.
+        let anchor_line = state
+            .scroll_total
+            .saturating_add(cursor_line)
+            .saturating_add(1);
         let anchor = BlockAnchor {
-            absolute_line: history.saturating_add(cursor_line).saturating_add(1),
-            max_absolute_line: history.saturating_add(cursor_line).saturating_add(1),
-            min_absolute_line: history.saturating_add(cursor_line).saturating_add(1),
+            absolute_line: anchor_line,
+            max_absolute_line: anchor_line,
+            min_absolute_line: anchor_line,
             output_boundary_confirmed: false,
             alt_entry_absolute: None,
             geometry_epoch: state.geometry_epoch,
@@ -506,6 +576,7 @@ impl TerminalSurfaceHandle {
         // prompt/echo phase, not to this block's output extent. Drop it so the next advance
         // tracks only rows written under the new anchor.
         state.term.reset_damage();
+        left_alternate_screen
     }
 
     /// Move an already-active block to the exact trusted command-output boundary. OSC 133;C is
@@ -682,8 +753,10 @@ impl TerminalSurfaceHandle {
             && anchor.geometry_epoch == state.geometry_epoch
         {
             let (start_relative, anchor_truncated) = resolve_anchor_line(&state, anchor);
-            let history = i64::try_from(state.term.grid().history_size()).unwrap_or(i64::MAX);
-            let end_relative = entry_absolute.saturating_sub(history).saturating_sub(1);
+            let scroll_total = state.scroll_total;
+            let end_relative = entry_absolute
+                .saturating_sub(scroll_total)
+                .saturating_sub(1);
             let pre_budget = max_live_lines.max(1).saturating_sub(lines.len());
             let has_prefix = !lines.is_empty();
             if end_relative >= i64::from(start_relative) && pre_budget > 0 {
@@ -694,7 +767,7 @@ impl TerminalSurfaceHandle {
                     pre_budget,
                     true,
                 );
-                let first_absolute = history.saturating_add(i64::from(first_grid_line));
+                let first_absolute = scroll_total.saturating_add(i64::from(first_grid_line));
                 let front_loss =
                     usize::try_from(first_absolute.saturating_sub(anchor.absolute_line).max(0))
                         .unwrap_or(usize::MAX);
@@ -795,7 +868,9 @@ fn frame_for_block_locked(
     let anchor = active_block.and_then(|block_id| state.anchors.get(&block_id).copied());
     let (start_line, anchor_truncated) =
         anchor.map_or((0, false), |anchor| resolve_anchor_line(state, anchor));
-    let history = i64::try_from(state.term.grid().history_size()).unwrap_or(i64::MAX);
+    // Absolute ids are `scroll_total + grid_row`; `history_size()` alone would stop tracking the
+    // content as soon as the scrollback is full (see `TerminalSurfaceState::scroll_total`).
+    let scroll_total = state.scroll_total;
     // Freeze-time tail guard: when the completing batch carried a fresh trusted
     // OSC 133;A, the projection counted every printable cell since that marker.
     // If the live cursor column equals that count, the row under the cursor holds
@@ -816,7 +891,7 @@ fn frame_for_block_locked(
     let anchor = match anchor {
         Some(anchor) if clamps_prompt_row => {
             let cursor_absolute =
-                history.saturating_add(i64::from(state.term.grid().cursor.point.line.0));
+                scroll_total.saturating_add(i64::from(state.term.grid().cursor.point.line.0));
             let clamped_max = cursor_absolute.saturating_sub(1);
             let mut anchor = anchor;
             if clamped_max >= anchor.min_absolute_line {
@@ -828,7 +903,7 @@ fn frame_for_block_locked(
     };
     let start_line = match anchor {
         Some(anchor) if anchor.geometry_epoch == state.geometry_epoch => {
-            let relative_min = anchor.min_absolute_line.saturating_sub(history);
+            let relative_min = anchor.min_absolute_line.saturating_sub(scroll_total);
             let candidate = i32::try_from(relative_min).unwrap_or(if relative_min.is_negative() {
                 i32::MIN
             } else {
@@ -840,14 +915,16 @@ fn frame_for_block_locked(
     };
     let end_line = anchor.map_or(state.term.grid().cursor.point.line.0, |anchor| {
         if anchor.geometry_epoch == state.geometry_epoch {
-            i32::try_from(anchor.max_absolute_line.saturating_sub(history)).unwrap_or(
-                if anchor.max_absolute_line < history {
+            i32::try_from(anchor.max_absolute_line.saturating_sub(scroll_total)).unwrap_or(
+                if anchor.max_absolute_line < scroll_total {
                     i32::MIN
                 } else {
                     i32::MAX
                 },
             )
         } else {
+            // A stale epoch cannot resolve rows above the cursor; `resolve_anchor_line` already
+            // widened the start to the top of the retained screen, so end at the cursor.
             state.term.grid().cursor.point.line.0
         }
     });
@@ -876,7 +953,7 @@ fn frame_for_block_locked(
         grid_budget,
         trim_trailing_blank_rows,
     );
-    let first_absolute = history.saturating_add(i64::from(first_grid_line));
+    let first_absolute = scroll_total.saturating_add(i64::from(first_grid_line));
     let anchor_absolute = anchor.map_or(first_absolute, |anchor| anchor.absolute_line);
     let front_loss = usize::try_from(first_absolute.saturating_sub(anchor_absolute).max(0))
         .unwrap_or(usize::MAX);
@@ -983,13 +1060,13 @@ fn plan_reflow_carryover(
         // A previous carry-over in this same block already covers everything resolvable.
         return None;
     }
-    let history = i64::try_from(state.term.grid().history_size()).unwrap_or(i64::MAX);
+    let scroll_total = state.scroll_total;
     let cursor_row = i64::from(state.term.grid().cursor.point.line.0);
-    let start_relative = anchor.min_absolute_line.saturating_sub(history);
+    let start_relative = anchor.min_absolute_line.saturating_sub(scroll_total);
     let end_relative = anchor
         .max_absolute_line
-        .saturating_sub(history)
-        .min(history.saturating_add(cursor_row).saturating_sub(1));
+        .saturating_sub(scroll_total)
+        .min(cursor_row.saturating_sub(1));
     let Ok(start_line) = i32::try_from(start_relative) else {
         return None;
     };
@@ -1141,13 +1218,18 @@ fn resolve_anchor_line(state: &TerminalSurfaceState, anchor: BlockAnchor) -> (i3
     let earliest_line = history.saturating_neg();
     if anchor.geometry_epoch != state.geometry_epoch {
         // Alacritty reflow can move physical rows. Until a stable reflow anchor API is available,
-        // never reinterpret unrelated pre-command history as block output. Retain the current
-        // cursor row as the conservative post-resize tail and mark the prefix truncated. This is
-        // loss-reporting rather than false ownership; completion keeps the same contract.
-        return (state.term.grid().cursor.point.line.0, true);
+        // never reinterpret unrelated pre-command history as block output. Retain the whole
+        // visible screen above the cursor and mark the prefix truncated.
+        //
+        // This used to retain only the cursor row, which turned any stale epoch into a permanent
+        // one-line frame — the reported "output collapses to a single changing line". The visible
+        // screen is bounded by the pane height, so this degrades to a classic terminal instead of
+        // to a frame that cannot be read at all, and it never materializes a whole scrollback that
+        // the block cannot prove it owns.
+        return (0, true);
     }
 
-    let relative = anchor.absolute_line.saturating_sub(history);
+    let relative = anchor.absolute_line.saturating_sub(state.scroll_total);
     if relative < earliest_line {
         (i32::try_from(earliest_line).unwrap_or(i32::MIN), true)
     } else {
@@ -1213,7 +1295,9 @@ fn snapshot_rows_incremental(
     if max_lines == 0 {
         return (Vec::new(), start_line, None);
     }
-    let absolute_history = i64::try_from(state.term.grid().history_size()).unwrap_or(i64::MAX);
+    // Memo keys are absolute row ids, so they must use the same monotone space as the anchors:
+    // `history_size()` starts aliasing rows once the scrollback is full.
+    let absolute_history = state.scroll_total;
     let term = &state.term;
     let history = i32::try_from(term.grid().history_size()).unwrap_or(i32::MAX);
     let earliest = history.saturating_neg();
@@ -1403,6 +1487,18 @@ fn terminal_modes(mode: TermMode) -> TerminalModes {
         application_cursor: mode.contains(TermMode::APP_CURSOR),
         application_keypad: mode.contains(TermMode::APP_KEYPAD),
         mouse_reporting: mode.intersects(TermMode::MOUSE_MODE),
+        // `1003` implies `1002` implies `1000` in alacritty's flag set, so test the most
+        // specific first: the encoder must know whether plain hover is reportable.
+        mouse_tracking: if mode.contains(TermMode::MOUSE_MOTION) {
+            MouseTracking::Motion
+        } else if mode.contains(TermMode::MOUSE_DRAG) {
+            MouseTracking::Drag
+        } else if mode.contains(TermMode::MOUSE_REPORT_CLICK) {
+            MouseTracking::Click
+        } else {
+            MouseTracking::Off
+        },
+        mouse_sgr: mode.contains(TermMode::SGR_MOUSE),
         focus_reporting: mode.contains(TermMode::FOCUS_IN_OUT),
         synchronized_output: false,
         // alacritty_terminal does not model DECTCEM; the projection layer refines this
@@ -1508,7 +1604,7 @@ mod tests {
         // reanchor is what makes the head leak reachable here, as it is in production.
         let command = PreparedCommand::prepare("pwd", CommandSource::Typed).expect("valid command");
         let block = engine.submit_command_with_history_policy(&command, false);
-        surface.begin_block(block);
+        let _ = surface.begin_block(block);
 
         // ONE coalesced chunk: echo + trusted C + output + trusted D + trusted A +
         // next PS1. TCP coalescing on a real SSH session produces exactly this shape.
@@ -1584,7 +1680,7 @@ mod tests {
 
         let command = PreparedCommand::prepare("pwd", CommandSource::Typed).expect("valid command");
         let block = engine.submit_command_with_history_policy(&command, false);
-        surface.begin_block(block);
+        let _ = surface.begin_block(block);
 
         // Completion chunk with NO fresh A: echo + trusted C + unterminated output +
         // trusted D. The next prompt is painted by a later batch.
@@ -1648,7 +1744,7 @@ mod tests {
 
         let command = PreparedCommand::prepare("pwd", CommandSource::Typed).expect("valid command");
         let block = engine.submit_command_with_history_policy(&command, false);
-        surface.begin_block(block);
+        let _ = surface.begin_block(block);
 
         // Markers first: the echo, the trusted C, the trusted D and the next A/B pair — with no
         // output rows at all.
@@ -1739,7 +1835,7 @@ mod tests {
             1_000,
         );
         let block = BlockId::new();
-        surface.begin_block(block);
+        let _ = surface.begin_block(block);
         surface.reanchor_block_at_cursor(block);
         surface.advance(b"\x1b[31mred\x1b[0m");
 
@@ -1765,7 +1861,7 @@ mod tests {
             1_000,
         );
         let block = BlockId::new();
-        surface.begin_block(block);
+        let _ = surface.begin_block(block);
         surface.reanchor_block_at_cursor(block);
         surface.advance(b"alpha\r\nbeta\r\ngamma");
 
@@ -1815,7 +1911,7 @@ mod tests {
             1_000,
         );
         let block = BlockId::new();
-        surface.begin_block(block);
+        let _ = surface.begin_block(block);
         surface.advance(b"before resize\r\nsecond row");
         let _ = surface.frame_for_active_block(100);
 
@@ -1853,7 +1949,7 @@ mod tests {
             1_000,
         );
         let block = BlockId::new();
-        surface.begin_block(block);
+        let _ = surface.begin_block(block);
         // The submitted command's echo lands on the prompt row; the trusted C
         // marker then re-anchors the extent onto the first real output row.
         surface.advance(b"$ cmd\r\n");
@@ -1908,7 +2004,7 @@ mod tests {
             1_000,
         );
         let block = BlockId::new();
-        surface.begin_block(block);
+        let _ = surface.begin_block(block);
         // The echoed command ends with CR/LF before output starts, and the trusted
         // C marker re-anchors the extent onto the first real output row.
         surface.advance(b"$ cmd\r\n");
@@ -1959,7 +2055,7 @@ mod tests {
             1_000,
         );
         let block = BlockId::new();
-        surface.begin_block(block);
+        let _ = surface.begin_block(block);
         surface.advance(b"$ make run\r\n");
         surface.reanchor_block_at_cursor(block);
         surface.advance(b"building project\r\n");
@@ -2000,7 +2096,7 @@ mod tests {
             1_000,
         );
         let block = BlockId::new();
-        surface.begin_block(block);
+        let _ = surface.begin_block(block);
         surface.reanchor_block_at_cursor(block);
         // A TUI that dies without releasing the screen leaves the primary grid unreachable;
         // the freeze reports bounded output instead of presenting the dead interface.
@@ -2021,7 +2117,7 @@ mod tests {
             1_000,
         );
         let block = BlockId::new();
-        carried_surface.begin_block(block);
+        let _ = carried_surface.begin_block(block);
         carried_surface.reanchor_block_at_cursor(block);
         carried_surface.advance(b"pre tui log\r\n");
         carried_surface.resize(
@@ -2054,7 +2150,7 @@ mod tests {
             1_000,
         );
         let block = BlockId::new();
-        surface.begin_block(block);
+        let _ = surface.begin_block(block);
         surface.reanchor_block_at_cursor(block);
         surface.advance(b"first line of output\r\nsecond line\r\n");
         surface.advance(b"third line");
@@ -2091,7 +2187,7 @@ mod tests {
             1_000,
         );
         let block = BlockId::new();
-        surface.begin_block(block);
+        let _ = surface.begin_block(block);
         surface.reanchor_block_at_cursor(block);
         surface.advance(b"early log\r\n");
         surface.resize(
@@ -2130,7 +2226,7 @@ mod tests {
             1_000,
         );
         let block = BlockId::new();
-        surface.begin_block(block);
+        let _ = surface.begin_block(block);
         surface.advance(b"$ make run\r\n");
         surface.reanchor_block_at_cursor(block);
         // The TUI redraws deep into the alt grid; its damage rows are alt coordinates
@@ -2156,7 +2252,7 @@ mod tests {
             1_000,
         );
         let block = BlockId::new();
-        surface.begin_block(block);
+        let _ = surface.begin_block(block);
         surface.reanchor_block_at_cursor(block);
         surface.advance("A✅B🔄C界D".as_bytes());
 
@@ -2190,7 +2286,7 @@ mod tests {
             1_000,
         );
         let block = BlockId::new();
-        surface.begin_block(block);
+        let _ = surface.begin_block(block);
         surface.reanchor_block_at_cursor(block);
         surface.advance("A⚡B\r\n".as_bytes());
 
@@ -2215,7 +2311,7 @@ mod tests {
             1_000,
         );
         let block = BlockId::new();
-        surface.begin_block(block);
+        let _ = surface.begin_block(block);
         surface.reanchor_block_at_cursor(block);
         // Grid layout: A@0, 🔥@1(+spacer@2), B@3, |@4 — the pipe must stay at the
         // emulator's column 4, matching what a program assuming a 2-cell emoji expects.
@@ -2281,7 +2377,7 @@ mod tests {
             1_000,
         );
         let block = BlockId::new();
-        surface.begin_block(block);
+        let _ = surface.begin_block(block);
         // The echoed command ends with CR/LF before output starts, and the trusted
         // C marker re-anchors the extent onto the first real output row.
         surface.advance(b"$ cmd\r\n");
@@ -2314,7 +2410,7 @@ mod tests {
             1_000,
         );
         let block = BlockId::new();
-        surface.begin_block(block);
+        let _ = surface.begin_block(block);
         surface.reanchor_block_at_cursor(block);
         surface.advance(b"one\r\ntwo\r\nthree");
         assert_eq!(surface.frame_for_active_block(100).lines.len(), 3);
@@ -2344,7 +2440,7 @@ mod tests {
             1_000,
         );
         let block = BlockId::new();
-        surface.begin_block(block);
+        let _ = surface.begin_block(block);
         surface.reanchor_block_at_cursor(block);
         surface.advance(b"one\r\ntwo\r\nthree\x1b[2A\r");
 
@@ -2415,7 +2511,7 @@ mod tests {
             1_000,
         );
         let block = BlockId::new();
-        surface.begin_block(block);
+        let _ = surface.begin_block(block);
         surface.advance(b"echo command\r\n");
         surface.reanchor_block_at_cursor(block);
         surface.advance(b"first output\r\nsecond output");
@@ -2454,7 +2550,7 @@ mod tests {
             64,
         );
         let block = BlockId::new();
-        surface.begin_block(block);
+        let _ = surface.begin_block(block);
         surface.reanchor_block_at_cursor(block);
         for index in 0..10 {
             surface.advance(format!("line {index}\r\n").as_bytes());
@@ -2472,7 +2568,7 @@ mod tests {
     fn resize_without_active_block_stays_loss_free_for_the_next_lifecycle() {
         let surface = TerminalSurfaceHandle::new(TerminalDimensions::default(), 1_000);
         let block = BlockId::new();
-        surface.begin_block(block);
+        let _ = surface.begin_block(block);
         surface.resize(
             TerminalDimensions {
                 cols: 80,
@@ -2513,7 +2609,7 @@ mod tests {
             1_000,
         );
         let block = BlockId::new();
-        surface.begin_block(block);
+        let _ = surface.begin_block(block);
         surface.reanchor_block_at_cursor(block);
         surface.advance(b"marker-before-resize\r\n");
         let _ = surface.frame_for_active_block(200);
@@ -2561,7 +2657,7 @@ mod tests {
             1_000,
         );
         let block = BlockId::new();
-        surface.begin_block(block);
+        let _ = surface.begin_block(block);
         surface.reanchor_block_at_cursor(block);
         let long_line = format!("{}\r\n", "A".repeat(45));
         surface.advance(long_line.as_bytes());
@@ -2596,6 +2692,139 @@ mod tests {
             full_row.len(),
             45,
             "no content may stay clipped at the stale width: {full_row:?}"
+        );
+    }
+
+    /// Long-lived panes reach the configured scrollback limit; from that point on
+    /// `history_size()` stops growing while the grid keeps rotating. Absolute row ids derived
+    /// from it then alias different content, and a block anchored before saturation reported a
+    /// window that collapsed to the single row under the cursor — the reported "one line that
+    /// keeps changing instead of the program log".
+    #[test]
+    fn saturated_scrollback_keeps_the_running_block_output_visible() {
+        let surface = TerminalSurfaceHandle::new(
+            TerminalDimensions {
+                cols: 40,
+                rows: 6,
+                ..TerminalDimensions::default()
+            },
+            // Small on purpose: the same state a 100k-line pane reaches after a long session.
+            20,
+        );
+        for index in 0..60 {
+            surface.advance(format!("filler line {index:02}\r\n").as_bytes());
+        }
+        let block = BlockId::new();
+        let _ = surface.begin_block(block);
+        surface.reanchor_block_at_cursor(block);
+        for index in 0..30 {
+            surface.advance(format!("log line {index:02} payload\r\n").as_bytes());
+        }
+
+        let plain = frame_plain_lines(&surface, 1_000);
+        assert!(
+            plain.len() >= 20,
+            "a saturated scrollback must not collapse the block window: {} rows ({plain:?})",
+            plain.len()
+        );
+        assert!(
+            plain
+                .iter()
+                .any(|line| line.contains("log line 29 payload")),
+            "the newest output row must stay visible: {plain:?}"
+        );
+        assert!(
+            plain
+                .iter()
+                .any(|line| line.contains("log line 05 payload")),
+            "rows streamed earlier in the same block must stay visible: {plain:?}"
+        );
+        assert!(
+            !plain.iter().any(|line| line.contains("filler line")),
+            "the block must not claim the previous command's rows: {plain:?}"
+        );
+    }
+
+    /// A TUI that is force-killed never restores the alternate screen. The next command used to
+    /// inherit that alt grid, which has no scrollback at all, so its output collapsed to one row.
+    #[test]
+    fn a_dead_alternate_screen_does_not_poison_the_next_block() {
+        let surface = TerminalSurfaceHandle::new(
+            TerminalDimensions {
+                cols: 40,
+                rows: 6,
+                ..TerminalDimensions::default()
+            },
+            1_000,
+        );
+        surface.advance(b"before the tui\r\n");
+        // The TUI grabs the screen and dies without ever sending `\x1b[?1049l`.
+        surface.advance(b"\x1b[?1049h\x1b[2J\x1b[H");
+
+        let block = BlockId::new();
+        let left_alternate_screen = surface.begin_block(block);
+        assert!(
+            left_alternate_screen,
+            "starting a block on a dead alternate screen must force-leave it"
+        );
+        surface.reanchor_block_at_cursor(block);
+        for index in 0..30 {
+            surface.advance(format!("log line {index:02} payload\r\n").as_bytes());
+        }
+
+        let frame = surface.frame_for_active_block(1_000);
+        assert!(
+            !frame.modes.alternate_screen,
+            "the primary grid must be active again"
+        );
+        assert!(
+            frame.lines.len() >= 20,
+            "the next block must render on the primary grid: {} rows",
+            frame.lines.len()
+        );
+    }
+
+    /// Resizing while a TUI owns the alternate screen reflows the primary grid underneath the
+    /// block anchor. The anchor keeps its old geometry epoch, and that stale epoch used to pin
+    /// the frame to the single row under the cursor for the rest of the block's life.
+    #[test]
+    fn resize_during_the_alternate_screen_does_not_collapse_the_running_frame() {
+        let surface = TerminalSurfaceHandle::new(
+            TerminalDimensions {
+                cols: 40,
+                rows: 6,
+                ..TerminalDimensions::default()
+            },
+            1_000,
+        );
+        let block = BlockId::new();
+        let _ = surface.begin_block(block);
+        surface.reanchor_block_at_cursor(block);
+        surface.advance(b"first\r\nsecond\r\nthird\r\n");
+        surface.advance(b"\x1b[?1049h\x1b[2J\x1b[H");
+        surface.advance(b"tui line\r\n");
+        surface.resize(
+            TerminalDimensions {
+                cols: 41,
+                rows: 6,
+                ..TerminalDimensions::default()
+            },
+            1_000,
+        );
+        surface.advance(b"\x1b[?1049l");
+        for index in 0..30 {
+            surface.advance(format!("log line {index:02} payload\r\n").as_bytes());
+        }
+
+        let frame = surface.frame_for_active_block(1_000);
+        assert!(
+            frame.lines.len() > 1,
+            "a stale geometry epoch must not collapse the window to {} row(s)",
+            frame.lines.len()
+        );
+        assert!(
+            frame.truncated_before,
+            "the pre-resize rows are unrecoverable and must be reported as such"
         );
     }
 }

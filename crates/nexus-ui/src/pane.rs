@@ -18,14 +18,16 @@ use crate::{
     terminal_glyph_presentation, terminal_text_presentation_candidate,
     theme::{Palette, domain_color},
 };
+use alacritty_terminal::index::Point as AlacPoint;
 use alacritty_terminal::term::TermMode;
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, ContentMask, Context, Entity, EntityInputHandler,
     ExternalPaths, FocusHandle, FontId, FontWeight, GlyphId, HighlightStyle, Hsla, IntoElement,
-    KeyDownEvent, Keystroke, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle, ScrollWheelEvent,
-    SharedString, Subscription, Task, TextRun, Timer, UniformListScrollHandle, Window, bounds,
-    canvas, deferred, div, fill, font, list, point, prelude::*, px, size, uniform_list,
+    KeyDownEvent, Keystroke, ListAlignment, ListOffset, ListState, Modifiers, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle,
+    ScrollWheelEvent, SharedString, Subscription, Task, TextRun, Timer, UniformListScrollHandle,
+    Window, bounds, canvas, deferred, div, fill, font, list, point, prelude::*, px, size,
+    uniform_list,
 };
 use gpui_component::PixelsExt;
 use gpui_component::input::{
@@ -36,6 +38,9 @@ use gpui_component::input::{
 use gpui_component::scroll::{ScrollableElement, Scrollbar, ScrollbarHandle, ScrollbarShow};
 use gpui_component::spinner::Spinner;
 use gpui_terminal::input::keystroke_to_bytes;
+use gpui_terminal::mouse::{
+    encode_modifiers, mouse_button_report, pixel_to_cell, pixels_to_scroll_lines, scroll_report,
+};
 use nexus_ai::{
     AiContextSnapshot, AiEvent, AiTurnControl, AiTurnRequest, parse_command_suggestion_json_result,
     sanitize_context_fragment,
@@ -43,9 +48,9 @@ use nexus_ai::{
 use nexus_context::ActiveContextSnapshot;
 use nexus_domain::{
     AppConfig, BlockId, BlockRecord, BlockStatus, ByteRange, ClipboardRequest, CommandSource,
-    HistoryEntryId, IntegrationTrust, InteractionMode, Osc52Policy, PaneKind, ProjectionSnapshot,
-    RemoteInteractionMode, RequestId, RgbColor, RunningCommandPresentation, SessionId,
-    SessionStatus, ShellFamily, StyledLine, StyledRun, TabLineageId, TerminalDimensions,
+    HistoryEntryId, IntegrationTrust, InteractionMode, MouseTracking, Osc52Policy, PaneKind,
+    ProjectionSnapshot, RemoteInteractionMode, RequestId, RgbColor, RunningCommandPresentation,
+    SessionId, SessionStatus, ShellFamily, StyledLine, StyledRun, TabLineageId, TerminalDimensions,
     TerminalModes, TextStyle,
 };
 use nexus_ergonomics::next_command::{
@@ -4452,6 +4457,11 @@ pub struct PaneView {
     /// Cached per-cell paint chunk for the capture surface, rebuilt only when the frame
     /// revision, typography, or cell geometry changes.
     capture_scene: Option<CaptureScenePaint>,
+    /// Last grid cell reported to a foreground program in `MOUSE_DRAG`/`MOUSE_MOTION` mode.
+    /// A pointer that stays inside one cell must not emit another report: real terminals dedupe
+    /// motion per cell, and without it every pixel of travel would push an escape sequence down
+    /// the PTY of a TUI that is already busy repainting.
+    foreground_pointer_cell: Option<AlacPoint>,
     terminal_cell_width_px: f32,
     /// Memoized monospace advance measurement. `single_line_text_width` shapes text through
     /// the platform font system; rich animation wakes the pane many times per second and a
@@ -4971,6 +4981,7 @@ impl PaneView {
             last_pty_dimensions: None,
             capture_surface_bounds: Rc::new(Cell::new(None)),
             capture_scene: None,
+            foreground_pointer_cell: None,
             terminal_cell_width_px: 0.0,
             terminal_cell_measure_key: None,
             terminal_cell_measured_px: 0.0,
@@ -13113,6 +13124,51 @@ impl PaneView {
                             }
                         },
                     ))
+                    // Pointer forwarding for programs that negotiated mouse reporting
+                    // (DECSET 1000/1002/1003/1006). `render_capture` is the only surface an
+                    // alternate-screen TUI is painted on, so this is where a TUI such as
+                    // opencode gets its clicks, drags and wheel. Every handler is gated twice —
+                    // on `foreground_input_active()` and on the mode the program itself
+                    // requested — so a plain running command keeps Nexus semantics.
+                    .on_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                        if this.forward_mouse_button_to_foreground(
+                            event.button,
+                            true,
+                            event.position,
+                            event.modifiers,
+                            cx,
+                        ) {
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseUpEvent, _, cx| {
+                            this.report_mouse_up_to_foreground(event, cx);
+                        }),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Middle,
+                        cx.listener(|this, event: &MouseUpEvent, _, cx| {
+                            this.report_mouse_up_to_foreground(event, cx);
+                        }),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Right,
+                        cx.listener(|this, event: &MouseUpEvent, _, cx| {
+                            this.report_mouse_up_to_foreground(event, cx);
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                        if this.forward_mouse_motion_to_foreground(event, cx) {
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
+                        if this.forward_wheel_to_foreground(event, cx) {
+                            cx.stop_propagation();
+                        }
+                    }))
             })
             .on_click(cx.listener(|this, _, window, cx| {
                 this.focus_terminal(window, cx);
@@ -16776,6 +16832,138 @@ impl PaneView {
             self.status_message = Some(error.to_string());
             cx.notify();
         }
+    }
+
+    /// Terminal cell height for the current typography. Shared by the capture-surface mouse
+    /// mapping and the wheel-to-lines conversion so both agree with the painted grid.
+    fn terminal_cell_height(&self) -> Pixels {
+        px(
+            (self.config.effective_terminal_font_size() * self.config.terminal.line_height)
+                .max(1.0),
+        )
+    }
+
+    /// Grid cell under a window position on the capture surface, or `None` when the pointer is
+    /// outside the PTY-content element. The measurer canvas is inset exactly like the paint
+    /// canvas, so its origin is the grid origin and row 0 sits at the top (the scene painter
+    /// top-aligns at `item_bounds.origin.y`).
+    fn capture_mouse_cell(&self, position: Point<Pixels>) -> Option<AlacPoint> {
+        let bounds = self.capture_surface_bounds.get()?;
+        let offset = point(position.x - bounds.origin.x, position.y - bounds.origin.y);
+        if offset.x < px(0.0)
+            || offset.y < px(0.0)
+            || offset.x >= bounds.size.width
+            || offset.y >= bounds.size.height
+        {
+            return None;
+        }
+        Some(pixel_to_cell(
+            position,
+            bounds.origin,
+            px(self.terminal_cell_width_px.max(1.0)),
+            self.terminal_cell_height(),
+        ))
+    }
+
+    /// Forward a pointer button to the foreground program when it negotiated mouse reporting.
+    /// Returns `true` when the event was consumed and must not also reach Nexus selection.
+    fn forward_mouse_button_to_foreground(
+        &mut self,
+        button: MouseButton,
+        pressed: bool,
+        position: Point<Pixels>,
+        modifiers: Modifiers,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.foreground_input_active() {
+            return false;
+        }
+        let modes = self.effective_terminal_modes();
+        if !modes.mouse_tracking.reports() {
+            return false;
+        }
+        let Some(cell) = self.capture_mouse_cell(position) else {
+            return false;
+        };
+        let Some(bytes) = foreground_mouse_button_bytes(button, pressed, cell, modifiers, &modes)
+        else {
+            return false;
+        };
+        self.foreground_pointer_cell = Some(cell);
+        self.write_foreground_bytes(bytes, cx);
+        true
+    }
+
+    /// Release report for a pointer button. gpui exposes per-button `on_mouse_up` handlers
+    /// rather than a single "any button" bubble hook, so the three terminal buttons share this.
+    fn report_mouse_up_to_foreground(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
+        if self.forward_mouse_button_to_foreground(
+            event.button,
+            false,
+            event.position,
+            event.modifiers,
+            cx,
+        ) {
+            cx.stop_propagation();
+        }
+    }
+
+    /// Forward pointer motion to the foreground program (DECSET 1002/1003). Motion is reported
+    /// once per cell, like a real terminal, so a slow drag cannot flood the PTY.
+    fn forward_mouse_motion_to_foreground(
+        &mut self,
+        event: &MouseMoveEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.foreground_input_active() {
+            return false;
+        }
+        let modes = self.effective_terminal_modes();
+        if !matches!(
+            modes.mouse_tracking,
+            MouseTracking::Drag | MouseTracking::Motion
+        ) {
+            return false;
+        }
+        let Some(cell) = self.capture_mouse_cell(event.position) else {
+            return false;
+        };
+        let held = event.pressed_button;
+        let Some(bytes) = foreground_mouse_motion_bytes(cell, held, event.modifiers, &modes) else {
+            return false;
+        };
+        if self.foreground_pointer_cell == Some(cell) {
+            return true;
+        }
+        self.foreground_pointer_cell = Some(cell);
+        self.write_foreground_bytes(bytes, cx);
+        true
+    }
+
+    /// Forward a wheel gesture to the foreground program. Returns `false` when the program did not
+    /// claim the wheel, in which case Nexus keeps it for its own scrollback.
+    fn forward_wheel_to_foreground(
+        &mut self,
+        event: &ScrollWheelEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.foreground_input_active() {
+            return false;
+        }
+        let modes = self.effective_terminal_modes();
+        let cell_height = self.terminal_cell_height();
+        let lines = pixels_to_scroll_lines(event.delta.pixel_delta(cell_height).y, cell_height);
+        if lines == 0 {
+            return false;
+        }
+        let Some(cell) = self.capture_mouse_cell(event.position) else {
+            return false;
+        };
+        let Some(bytes) = foreground_scroll_bytes(lines, cell, event.modifiers, &modes) else {
+            return false;
+        };
+        self.write_foreground_bytes(bytes, cx);
+        true
     }
 
     fn overlay_exit_boundary(&self, cx: &Context<Self>) -> bool {
@@ -26723,6 +26911,104 @@ fn is_c_key(key: &str) -> bool {
     key.eq_ignore_ascii_case("c")
 }
 
+/// The alacritty flag set behind the modes Nexus publishes.
+///
+/// `gpui_terminal::mouse` gates its encoders on exactly these flags, so rebuilding them from
+/// [`TerminalModes`] keeps a single source of truth (the authoritative surface) while reusing the
+/// already-correct SGR encoders instead of hand-rolling escape sequences here.
+fn foreground_mouse_mode(modes: &TerminalModes) -> TermMode {
+    let mut mode = TermMode::empty();
+    match modes.mouse_tracking {
+        MouseTracking::Off => {}
+        MouseTracking::Click => {
+            mode.insert(TermMode::MOUSE_REPORT_CLICK);
+        }
+        MouseTracking::Drag => {
+            mode.insert(TermMode::MOUSE_DRAG);
+        }
+        MouseTracking::Motion => {
+            mode.insert(TermMode::MOUSE_MOTION);
+        }
+    }
+    if modes.alternate_screen {
+        mode.insert(TermMode::ALT_SCREEN);
+    }
+    if modes.application_cursor {
+        mode.insert(TermMode::APP_CURSOR);
+    }
+    mode
+}
+
+/// SGR 1006 button report for a foreground program, or `None` when the program asked for no
+/// mouse input (in which case the pointer keeps its Nexus meaning).
+fn foreground_mouse_button_bytes(
+    button: MouseButton,
+    pressed: bool,
+    cell: AlacPoint,
+    modifiers: Modifiers,
+    modes: &TerminalModes,
+) -> Option<Vec<u8>> {
+    mouse_button_report(
+        button,
+        pressed,
+        cell,
+        encode_modifiers(modifiers.shift, modifiers.alt, modifiers.control),
+        foreground_mouse_mode(modes),
+    )
+}
+
+/// Wheel report for a foreground program. In the alternate screen without mouse reporting the
+/// encoder degrades to arrow keys, which is what a real terminal does; on the primary screen it
+/// returns `None` so Nexus keeps the wheel for its own history.
+fn foreground_scroll_bytes(
+    lines: i32,
+    cell: AlacPoint,
+    modifiers: Modifiers,
+    modes: &TerminalModes,
+) -> Option<Vec<u8>> {
+    scroll_report(
+        lines,
+        cell,
+        encode_modifiers(modifiers.shift, modifiers.alt, modifiers.control),
+        foreground_mouse_mode(modes),
+    )
+}
+
+/// Motion report for a foreground program (DECSET 1002 drag / 1003 any-motion).
+///
+/// `gpui_terminal::mouse` only encodes buttons and the wheel, so the motion form is built here.
+/// The wire format is the same SGR 1006 shape with bit 5 (32) set on the button code; 3 means
+/// "no button held" (`\x1b[<35;col;rowM`), which is what a terminal sends for plain hover.
+/// Returns `None` when the program asked for no motion reporting, or when `MOUSE_DRAG` is the
+/// only mode enabled and no button is down.
+fn foreground_mouse_motion_bytes(
+    cell: AlacPoint,
+    held: Option<MouseButton>,
+    modifiers: Modifiers,
+    modes: &TerminalModes,
+) -> Option<Vec<u8>> {
+    let button_code = match held {
+        Some(MouseButton::Left) => 0,
+        Some(MouseButton::Middle) => 1,
+        Some(MouseButton::Right) => 2,
+        Some(_) => return None,
+        None => 3,
+    };
+    let drag = modes.mouse_tracking == MouseTracking::Drag;
+    let motion = modes.mouse_tracking == MouseTracking::Motion;
+    if !drag && !motion {
+        return None;
+    }
+    if drag && held.is_none() {
+        // 1002 reports motion only while a button is held; hovering stays silent.
+        return None;
+    }
+    let value =
+        32 | button_code | encode_modifiers(modifiers.shift, modifiers.alt, modifiers.control);
+    let sequence = format!("\x1b[<{};{};{}M", value, cell.column.0 + 1, cell.line.0 + 1);
+    Some(sequence.into_bytes())
+}
+
 fn foreground_keystroke_bytes(keystroke: &Keystroke, modes: &TerminalModes) -> Option<Vec<u8>> {
     if let Some(bytes) = modified_terminal_key_bytes(keystroke) {
         return Some(bytes);
@@ -27366,7 +27652,8 @@ mod tests {
         direct_output_uses_physical_rows, direct_output_wrap_columns, directory_change_command,
         drag_scroll_offset_in_first_visible_item, drag_scroll_reached_top, ellipsize_middle_text,
         exact_timeline_tail_offset, floor_char_boundary, foreground_input_active_for,
-        foreground_keystroke_bytes, foreground_paste_bytes, git_context_summary,
+        foreground_keystroke_bytes, foreground_mouse_button_bytes, foreground_mouse_motion_bytes,
+        foreground_paste_bytes, foreground_scroll_bytes, git_context_summary,
         git_review_render_rows, header_command_visual_row_at, history_display_command,
         history_draft_command, incremental_merge_range, inline_capture_visible_for,
         inline_suggestion_is_safe, internal_command_query, is_backspace_key, is_down_key,
@@ -27393,12 +27680,16 @@ mod tests {
         workspace_search_row_presentation,
     };
     use crate::semantic_output::ipv4_segments;
-    use gpui::{Bounds, Keystroke, ListAlignment, ListOffset, ListState, bounds, point, px, size};
+    use alacritty_terminal::index::{Column, Line, Point as AlacPoint};
+    use gpui::{
+        Bounds, Keystroke, ListAlignment, ListOffset, ListState, Modifiers, MouseButton, bounds,
+        point, px, size,
+    };
     use gpui_component::input::Position;
     use nexus_domain::{
-        BlockId, BlockRecord, BlockStatus, ByteRange, CommandSource, InteractionMode, PaneId,
-        PaneKind, ProjectionSnapshot, RemoteInteractionMode, SessionId, SessionStatus, StyledLine,
-        StyledRun, TerminalDimensions, TerminalModes, TextStyle,
+        BlockId, BlockRecord, BlockStatus, ByteRange, CommandSource, InteractionMode,
+        MouseTracking, PaneId, PaneKind, ProjectionSnapshot, RemoteInteractionMode, SessionId,
+        SessionStatus, StyledLine, StyledRun, TerminalDimensions, TerminalModes, TextStyle,
     };
     use nexus_ergonomics::{
         CommandDecoration, CommandValidityState, CompletionSource, InputSemanticKind,
@@ -31498,5 +31789,173 @@ mod tests {
         let russian = super::composer_word_range(text, ru_offset).expect("Russian word range");
         assert_eq!(&text[russian], "процессы");
         assert!(super::composer_word_range("   ", 1).is_none());
+    }
+
+    /// A mouse-aware TUI is a byte-level protocol: the report has to carry the 1-based SGR 1006
+    /// cell, the button code, and `M`/`m` for press/release. Everything below pins that wire
+    /// format so a refactor of the encoder cannot silently break click handling in a TUI.
+    fn mouse_aware_modes(tracking: MouseTracking) -> TerminalModes {
+        TerminalModes {
+            mouse_reporting: tracking.reports(),
+            mouse_tracking: tracking,
+            mouse_sgr: true,
+            ..TerminalModes::default()
+        }
+    }
+
+    fn cell(line: i32, column: usize) -> AlacPoint {
+        AlacPoint::new(Line(line), Column(column))
+    }
+
+    #[test]
+    fn mouse_tracking_reports_only_for_enabled_modes() {
+        assert!(!MouseTracking::Off.reports());
+        assert!(MouseTracking::Click.reports());
+        assert!(MouseTracking::Drag.reports());
+        assert!(MouseTracking::Motion.reports());
+    }
+
+    #[test]
+    fn mouse_press_and_release_use_sgr_1006_one_based_cells() {
+        let modes = mouse_aware_modes(MouseTracking::Click);
+        let target = cell(4, 9);
+        let press = foreground_mouse_button_bytes(
+            MouseButton::Left,
+            true,
+            target,
+            Modifiers::default(),
+            &modes,
+        )
+        .expect("left press is reported");
+        assert_eq!(String::from_utf8(press).unwrap(), "\x1b[<0;10;5M");
+        let release = foreground_mouse_button_bytes(
+            MouseButton::Left,
+            false,
+            target,
+            Modifiers::default(),
+            &modes,
+        )
+        .expect("left release is reported");
+        assert_eq!(String::from_utf8(release).unwrap(), "\x1b[<0;10;5m");
+        let right = foreground_mouse_button_bytes(
+            MouseButton::Right,
+            true,
+            cell(0, 0),
+            Modifiers::default(),
+            &modes,
+        )
+        .expect("right press is reported");
+        assert_eq!(String::from_utf8(right).unwrap(), "\x1b[<2;1;1M");
+        let middle = foreground_mouse_button_bytes(
+            MouseButton::Middle,
+            true,
+            cell(0, 0),
+            Modifiers::default(),
+            &modes,
+        )
+        .expect("middle press is reported");
+        assert_eq!(String::from_utf8(middle).unwrap(), "\x1b[<1;1;1M");
+    }
+
+    #[test]
+    fn mouse_press_carries_modifier_bits() {
+        let modes = mouse_aware_modes(MouseTracking::Click);
+        let shift_alt_ctrl = Modifiers {
+            shift: true,
+            alt: true,
+            control: true,
+            ..Modifiers::default()
+        };
+        let bytes = foreground_mouse_button_bytes(
+            MouseButton::Left,
+            true,
+            cell(0, 0),
+            shift_alt_ctrl,
+            &modes,
+        )
+        .expect("modified press is reported");
+        // Shift 4 | Alt 8 | Ctrl 16 = 28, added to the left-button code 0.
+        assert_eq!(String::from_utf8(bytes).unwrap(), "\x1b[<28;1;1M");
+    }
+
+    #[test]
+    fn a_program_without_mouse_reporting_keeps_the_pointer_for_nexus() {
+        let modes = TerminalModes::default();
+        assert!(
+            foreground_mouse_button_bytes(
+                MouseButton::Left,
+                true,
+                cell(2, 2),
+                Modifiers::default(),
+                &modes,
+            )
+            .is_none()
+        );
+        assert!(
+            foreground_mouse_motion_bytes(
+                cell(2, 2),
+                Some(MouseButton::Left),
+                Modifiers::default(),
+                &modes
+            )
+            .is_none()
+        );
+        assert!(
+            foreground_scroll_bytes(3, cell(2, 2), Modifiers::default(), &modes).is_none(),
+            "an unclaimed wheel must stay with the Nexus timeline"
+        );
+    }
+
+    #[test]
+    fn mouse_wheel_becomes_wheel_buttons_for_a_mouse_aware_tui() {
+        let modes = mouse_aware_modes(MouseTracking::Click);
+        let up = foreground_scroll_bytes(3, cell(5, 10), Modifiers::default(), &modes)
+            .expect("wheel up is forwarded");
+        assert_eq!(String::from_utf8(up).unwrap(), "\x1b[<64;11;6M");
+        let down = foreground_scroll_bytes(-2, cell(5, 10), Modifiers::default(), &modes)
+            .expect("wheel down is forwarded");
+        assert_eq!(String::from_utf8(down).unwrap(), "\x1b[<65;11;6M");
+    }
+
+    #[test]
+    fn mouse_wheel_in_an_alternate_screen_without_mouse_mode_scrolls_the_tui() {
+        // A pager-style TUI that never asked for mouse reporting still has to move on the wheel.
+        let modes = TerminalModes {
+            alternate_screen: true,
+            ..TerminalModes::default()
+        };
+        let up = foreground_scroll_bytes(2, cell(0, 0), Modifiers::default(), &modes)
+            .expect("alternate screen degrades the wheel to arrow keys");
+        assert_eq!(up, b"\x1b[A\x1b[A");
+    }
+
+    #[test]
+    fn drag_and_hover_motion_use_bit_five() {
+        let drag = mouse_aware_modes(MouseTracking::Drag);
+        let dragged = foreground_mouse_motion_bytes(
+            cell(1, 3),
+            Some(MouseButton::Left),
+            Modifiers::default(),
+            &drag,
+        )
+        .expect("a held button is reported while dragging");
+        assert_eq!(String::from_utf8(dragged).unwrap(), "\x1b[<32;4;2M");
+        assert!(
+            foreground_mouse_motion_bytes(cell(1, 3), None, Modifiers::default(), &drag).is_none(),
+            "DECSET 1002 stays silent while no button is held"
+        );
+
+        let motion = mouse_aware_modes(MouseTracking::Motion);
+        let hover = foreground_mouse_motion_bytes(cell(1, 3), None, Modifiers::default(), &motion)
+            .expect("DECSET 1003 reports bare motion");
+        assert_eq!(String::from_utf8(hover).unwrap(), "\x1b[<35;4;2M");
+        let dragged = foreground_mouse_motion_bytes(
+            cell(1, 3),
+            Some(MouseButton::Right),
+            Modifiers::default(),
+            &motion,
+        )
+        .expect("DECSET 1003 reports motion with a button");
+        assert_eq!(String::from_utf8(dragged).unwrap(), "\x1b[<34;4;2M");
     }
 }

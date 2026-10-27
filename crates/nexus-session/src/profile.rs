@@ -302,14 +302,17 @@ fn command_for_posix(
     {
         args.push(OsString::from("-l"));
     }
-    let cwd = workspace_cwd.map(Path::to_path_buf).unwrap_or_else(|| {
-        config
-            .initial_cwd
-            .clone()
-            .or_else(|| env::var_os("NEXUS_INITIAL_CWD").map(PathBuf::from))
-            .or_else(|| env::current_dir().ok())
-            .unwrap_or_else(|| PathBuf::from("/"))
-    });
+    let cwd = workspace_cwd.map_or_else(
+        || {
+            config
+                .initial_cwd
+                .clone()
+                .or_else(|| env::var_os("NEXUS_INITIAL_CWD").map(PathBuf::from))
+                .or_else(|| env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from("/"))
+        },
+        Path::to_path_buf,
+    );
     let family = ShellFamily::from_executable_path(&executable);
     let runtime =
         ShellFamily::runtime_from_executable_path(&executable).unwrap_or(ShellRuntime::Other);
