@@ -342,6 +342,50 @@ fn anchor_block_at_cursor_locked(state: &mut TerminalSurfaceState, block_id: Blo
     );
 }
 
+/// Feed one PTY chunk and report how many rows actually left the top of the primary grid.
+///
+/// `history_size()` is exact until the scrollback saturates, but from then on it is a constant
+/// while the ring keeps rotating. The previous fallback counted every `\n` in the chunk and
+/// compared it against the screen height, which only holds for output that appends at the bottom:
+/// a cursor-addressed renderer (rich's `Live`, any progress bar redrawn in place) erases its
+/// region, moves the cursor up and rewrites the same rows, so one chunk carries many line feeds
+/// and zero scrolls. Counting those feeds inflated `scroll_total` by the region height on every
+/// repaint; the running block's window then slid up through the scrollback and re-displayed rows
+/// the block had already emitted, which is the duplicated rich output this pass fixes.
+///
+/// A line feed either moves the cursor down or scrolls — never neither. Splitting the chunk at
+/// every `\n` costs one extra parser call per line and lets the measurement read the row where the
+/// feed actually applies, so a feed that leaves the cursor in place counts as one scroll: correct
+/// on a full screen, and equally inside a scroll region.
+fn advance_observing_scroll(
+    term: &mut Term<SurfaceEvents>,
+    parser: &mut Processor,
+    bytes: &[u8],
+) -> i64 {
+    let mut scrolled = 0i64;
+    let mut rest = bytes;
+    while let Some(index) = rest.iter().position(|byte| *byte == b'\n') {
+        parser.advance(term, &rest[..index]);
+        let row_before_feed = i64::from(term.grid().cursor.point.line.0);
+        let alt_before_feed = term.mode().contains(TermMode::ALT_SCREEN);
+        parser.advance(term, b"\n");
+        let alt_after_feed = term.mode().contains(TermMode::ALT_SCREEN);
+        // An alt-grid feed never moves a primary row id, and a feed that did move the cursor down
+        // did not scroll. Everything else pushed one row off the top of the primary screen.
+        if !alt_before_feed
+            && !alt_after_feed
+            && i64::from(term.grid().cursor.point.line.0) == row_before_feed
+        {
+            scrolled = scrolled.saturating_add(1);
+        }
+        rest = &rest[index + 1..];
+    }
+    if !rest.is_empty() {
+        parser.advance(term, rest);
+    }
+    scrolled
+}
+
 impl std::fmt::Debug for TerminalSurfaceHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let state = self.inner.lock();
@@ -410,7 +454,7 @@ impl TerminalSurfaceHandle {
             let alt_screen_before = term.mode().contains(TermMode::ALT_SCREEN);
             let history_before = i64::try_from(term.grid().history_size()).unwrap_or(i64::MAX);
             let cursor_line_before = i64::from(term.grid().cursor.point.line.0);
-            parser.advance(term, bytes);
+            let observed_scroll = advance_observing_scroll(term, parser, bytes);
             let alt_screen_after = state.term.mode().contains(TermMode::ALT_SCREEN);
             let history = i64::try_from(state.term.grid().history_size()).unwrap_or(i64::MAX);
             let cursor_row = i64::from(state.term.grid().cursor.point.line.0);
@@ -419,28 +463,22 @@ impl TerminalSurfaceHandle {
             // be recovered from the chunk itself. Both estimates agree in the healthy case, and the
             // larger one wins so an under-estimate can never shrink the block's window.
             //
-            // A chunk that touches the alternate screen never moves the primary row-id space: the
-            // alt grid has its own (empty) history, so `history_size()` jumps to zero on entry and
-            // back on exit. Folding that jump would shift every primary id by a whole scrollback.
+            // A chunk that touches the alternate screen cannot use `history_size()` at all: the alt
+            // grid has its own (empty) history, so it jumps to zero on entry and back on exit, and
+            // folding that jump would shift every primary id by a whole scrollback. `observed_scroll`
+            // already ignores feeds taken while the alt grid is active, so it is the only estimate
+            // that survives such a chunk — and unlike a blanket zero it still counts the primary rows
+            // that scrolled before the swap.
             let scrolled = if alt_screen_before || alt_screen_after {
-                0
-            } else if state.active_block.is_some() {
-                let history_growth = history.saturating_sub(history_before).max(0);
-                let screen_rows = i64::try_from(state.term.screen_lines()).unwrap_or(i64::MAX);
-                let line_feeds =
-                    i64::try_from(bytes.split(|byte| *byte == b'\n').count().saturating_sub(1))
-                        .unwrap_or(i64::MAX);
-                // A line feed only scrolls once the cursor already sits on the last screen row, so
-                // this is the number of rows that left the screen even when `history_size()` could
-                // not record them (saturated scrollback, or a screen-sized burst that overflows it
-                // mid-chunk).
-                let overflow = cursor_line_before
-                    .saturating_add(line_feeds)
-                    .saturating_sub(screen_rows.saturating_sub(1))
-                    .max(0);
-                history_growth.max(overflow)
+                observed_scroll
             } else {
-                history.saturating_sub(history_before).max(0)
+                // `observed_scroll` counts the feeds that really pushed a row off the top (see
+                // `advance_observing_scroll`); `history_size()` growth is exact while the ring is
+                // not saturated and also catches scrolls that no line feed produced (`CSI S`).
+                history
+                    .saturating_sub(history_before)
+                    .max(0)
+                    .max(observed_scroll)
             };
             state.scroll_total = state.scroll_total.saturating_add(scrolled);
             let scroll_total = state.scroll_total;
@@ -2825,6 +2863,85 @@ mod tests {
         assert!(
             frame.truncated_before,
             "the pre-resize rows are unrecoverable and must be reported as such"
+        );
+    }
+
+    /// Rich's `Live`/`Progress` redraws its region in place: erase the line, move the cursor up,
+    /// rewrite. Such a chunk carries many line feeds and scrolls nothing, but the previous
+    /// measurement turned every feed above the last screen row into a scrolled row. With a
+    /// saturated scrollback (a tab that has been open for a while) `scroll_total` ran ahead of the
+    /// grid, the block window slid up into the scrollback and the running block re-displayed rows it
+    /// had already emitted — the reported duplicated rich output. A fresh tab never shows it because
+    /// the window has no scrollback to slide into.
+    #[test]
+    fn a_redrawn_live_region_does_not_repeat_its_rows() {
+        use std::fmt::Write as _;
+
+        let surface = TerminalSurfaceHandle::new(
+            TerminalDimensions {
+                cols: 40,
+                rows: 12,
+                ..TerminalDimensions::default()
+            },
+            8,
+        );
+        // Saturate the scrollback exactly like a long-lived pane.
+        let mut filler = String::new();
+        for index in 0..40 {
+            write!(filler, "history-{index}\r\n").expect("writing to a String cannot fail");
+        }
+        surface.advance(filler.as_bytes());
+        let block = BlockId::new();
+        let _ = surface.begin_block(block);
+        surface.reanchor_block_at_cursor(block);
+
+        // A six-row live region pinned to the bottom of the screen, redrawn twelve times. Each
+        // redraw starts on the region's first row and leaves the cursor on the last screen row,
+        // which is what made the old chunk-level estimate report five scrolls per redraw.
+        for frame_index in 0..12 {
+            let mut chunk = String::from("\x1b[7;1H");
+            for row in 0..6 {
+                chunk.push_str("\x1b[2K");
+                write!(chunk, "frame-{frame_index:02} row-{row}").expect("infallible");
+                chunk.push_str(if row == 5 { "\r" } else { "\r\n" });
+            }
+            surface.advance(chunk.as_bytes());
+        }
+
+        let frame = surface.frame_for_active_block(1_000);
+        let texts: Vec<String> = frame.lines.iter().map(StyledLine::plain_text).collect();
+        assert!(
+            texts.len() <= 7,
+            "the block must hold one live region, not its redraw history: {} rows {texts:?}",
+            texts.len()
+        );
+        let mut seen = std::collections::HashSet::new();
+        for text in texts.iter().filter(|text| !text.trim().is_empty()) {
+            assert!(
+                seen.insert(text.as_str()),
+                "a redrawn row was emitted twice: {texts:?}"
+            );
+        }
+        assert!(
+            texts.iter().any(|text| text.contains("frame-11")),
+            "the newest redraw must be the visible one: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|text| text.contains("history-")),
+            "the block must not claim rows from before its own anchor: {texts:?}"
+        );
+
+        // Completion freezes the same extent, so the duplicated rows must not survive into the
+        // finished block either.
+        let frozen = surface.frame_for_completed_block(1_000, None, false);
+        let frozen_texts: Vec<String> = frozen.lines.iter().map(StyledLine::plain_text).collect();
+        assert!(
+            frozen_texts.len() <= 7,
+            "the finished block must freeze one live region: {frozen_texts:?}"
+        );
+        assert!(
+            frozen_texts.iter().any(|text| text.contains("frame-11")),
+            "the finished block must keep the last redraw: {frozen_texts:?}"
         );
     }
 }

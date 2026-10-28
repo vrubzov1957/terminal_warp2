@@ -272,7 +272,15 @@ def terminal_core_contract() -> None:
         fail("terminal-core contract: pane adapter no longer consumes the authoritative terminal surface")
     if "TerminalSurfaceHandle::new_with_writer" not in session_source:
         fail("terminal-core contract: session no longer constructs one authoritative terminal surface")
-    if "Term<SurfaceEvents>" not in surface_source or "parser.advance(term, bytes)" not in surface_source:
+    # The chunk must reach exactly one `Term` through exactly one parser. Iteration 140 feeds it line
+    # by line (`advance_observing_scroll`) so the scroll can be measured where each line feed applies;
+    # the bytes still go through a single `Processor::advance` call chain and no second emulator is
+    # involved, so both spellings satisfy the contract.
+    applies_chunk = (
+        "parser.advance(term, bytes)" in surface_source
+        or "advance_observing_scroll(term, parser, bytes)" in surface_source
+    )
+    if "Term<SurfaceEvents>" not in surface_source or not applies_chunk:
         fail("terminal-core contract: authoritative alacritty terminal surface is incomplete")
     if "TerminalView::new(" in pane_source:
         fail("terminal-core contract: a second gpui-terminal TerminalView must not be constructed")
