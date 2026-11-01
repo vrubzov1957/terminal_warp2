@@ -154,10 +154,17 @@ fn meaningful_inherited_directory_among(
 }
 
 /// Case-insensitive, separator-insensitive directory comparison.
+///
+/// Both separators are folded to `/` and trailing ones are dropped, because Windows path spelling is
+/// not stable across the callers that produce it — and because this comparison is made on **every**
+/// host: the system-root rule builds `root.join("System32")`, which spells the separator of the host
+/// it was compiled for. Comparing without folding them made the same pair equal on Windows and
+/// different on macOS, which is the one thing a "separator-insensitive" comparison must not do.
 fn same_directory(left: &Path, right: &Path) -> bool {
     fn normalized(path: &Path) -> String {
         path.to_string_lossy()
             .trim_end_matches(['\\', '/'])
+            .replace('\\', "/")
             .to_lowercase()
     }
     normalized(left) == normalized(right)
@@ -216,11 +223,14 @@ mod tests {
         values.iter().map(OsString::from).collect()
     }
 
+    /// A real directory as the **product** will see it: `validated_directory` canonicalises, and on
+    /// macOS a temp directory under `/var` canonicalises to `/private/var`. Returning the raw path
+    /// here made every assertion below compare two spellings of the same folder on that host only.
     fn temporary_directory(label: &str) -> PathBuf {
         let directory =
             std::env::temp_dir().join(format!("nexus-launch-{label}-{}", std::process::id()));
         std::fs::create_dir_all(&directory).expect("create test directory");
-        directory
+        std::fs::canonicalize(&directory).expect("canonicalise test directory")
     }
 
     #[test]

@@ -21,8 +21,8 @@ if ! command -v rustup >/dev/null 2>&1; then
   exit 1
 fi
 
-rustup toolchain install 1.97.1 --profile minimal --component rustfmt,clippy
-rustup override set 1.97.1
+rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy
+rustup override set 1.99.1
 
 if command -v brew >/dev/null 2>&1; then
   brew list cmake >/dev/null 2>&1 || brew install cmake
