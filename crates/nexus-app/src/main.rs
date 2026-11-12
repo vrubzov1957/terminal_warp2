@@ -8,8 +8,8 @@
 )]
 
 use gpui::{
-    App, AppContext, Application, Menu, MenuItem, SystemMenuType, TitlebarOptions, WindowBounds,
-    WindowHandle, WindowOptions, actions, px, size,
+    App, AppContext, Menu, MenuItem, SystemMenuType, TitlebarOptions, WindowBounds, WindowHandle,
+    WindowOptions, actions, px, size,
 };
 use gpui_component::{Root, Theme, ThemeMode, highlighter::HighlightTheme};
 use nexus_domain::AppConfig;
@@ -52,7 +52,9 @@ fn main() -> anyhow::Result<()> {
     // A reopened window restores the user's session set; the directory this process was started
     // with is a property of the launch, not of every later window it opens.
     let reopen_launch = LaunchRequest::default();
-    let application = Application::new();
+    // GPUI 0.3 has no `Application::new()`: a process picks its windowing and text backends
+    // through `gpui_platform`, which is the only constructor the new line exposes.
+    let application = gpui_platform::application();
     application.on_reopen(move |cx| {
         if cx.windows().is_empty()
             && let Err(error) = open_main_window(cx, &reopen_launch, None)
@@ -70,7 +72,7 @@ fn main() -> anyhow::Result<()> {
         // Closing the last window must terminate the process so a developer shell that
         // launched the binary (just dev / run-dev.sh) regains its prompt instead of
         // silently keeping a windowless app alive.
-        cx.on_window_closed(|cx| {
+        cx.on_window_closed(|cx, _window_id| {
             if cx.windows().is_empty() {
                 tracing::info!("last window closed; quitting Nexus Terminal");
                 cx.quit();
@@ -256,6 +258,7 @@ fn configure_native_application(cx: &mut App) {
     cx.on_action(quit_nexus);
     cx.set_menus(vec![Menu {
         name: "Nexus Terminal".into(),
+        disabled: false,
         items: vec![
             MenuItem::os_submenu("Services", SystemMenuType::Services),
             MenuItem::separator(),

@@ -24,10 +24,10 @@ case "$HOST_OS" in
   *) IS_WINDOWS=0 ;;
 esac
 
-# 1. Materialize the exact patched gpui-component 0.5.1 source (semantic composer input).
+# 1. Materialize the exact patched gpui-base 0.7.3 source (semantic composer input).
 # This patch is host-neutral and must be present on every platform.
-GPUI_SOURCE="$("$ROOT/scripts/prepare-gpui-component-semantic-patch.sh")"
-EXPECTED_GPUI="$CONFIG_DIR/gpui-component-0.5.1"
+GPUI_SOURCE="$("$ROOT/scripts/prepare-gpui-base-semantic-patch.sh")"
+EXPECTED_GPUI="$CONFIG_DIR/gpui-base-0.7.3"
 if [[ "$GPUI_SOURCE" != "$EXPECTED_GPUI" ]]; then
   echo "[nexus-semantic-input] unexpected prepared gpui-component path: $GPUI_SOURCE" >&2
   exit 2
@@ -65,7 +65,7 @@ if [[ -n "$PTY_SOURCE" ]]; then
 fi
 cat > "$CONFIG_FILE" <<EOF_CONFIG
 [patch.crates-io]
-gpui-component = { path = "${NATIVE_GPUI_SOURCE}" }
+gpui-base = { path = "${NATIVE_GPUI_SOURCE}" }
 ${PTY_PATCH_ENTRY}
 
 [resolver]

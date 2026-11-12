@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Stage the exact gpui-base 0.7.3 source that carries Nexus' semantic composer seam.
+#
+# The seam used to live in gpui-component (0.5.1); from 0.6 on the editing engine — and therefore
+# `InputState`, its `LayoutMode` and the element that paints it — is the `gpui-base` crate that
+# gpui-component depends on. gpui-component itself is no longer patched, so this script stages one
+# crate, not two.
+
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/toolchain.sh"
 REAL_CARGO="${NEXUS_REAL_CARGO:-$(command -v cargo || true)}"
@@ -9,13 +16,14 @@ if [[ -z "$REAL_CARGO" ]]; then
   exit 127
 fi
 
+GPUI_BASE_VERSION="0.7.3"
 CARGO_HOME_DIR="${CARGO_HOME:-${HOME}/.cargo}"
 find_source() {
   local candidate
-  for candidate in "$CARGO_HOME_DIR"/registry/src/*/gpui-component-0.5.1; do
+  for candidate in "$CARGO_HOME_DIR"/registry/src/*/"gpui-base-${GPUI_BASE_VERSION}"; do
     [[ -d "$candidate" ]] || continue
-    if grep -q '^name = "gpui-component"$' "$candidate/Cargo.toml" \
-      && grep -q '^version = "0.5.1"$' "$candidate/Cargo.toml"; then
+    if grep -q '^name = "gpui-base"$' "$candidate/Cargo.toml" \
+      && grep -q "^version = \"${GPUI_BASE_VERSION}\"$" "$candidate/Cargo.toml"; then
       printf '%s\n' "$candidate"
       return 0
     fi
@@ -25,7 +33,7 @@ find_source() {
 
 SOURCE="$(find_source || true)"
 if [[ -z "$SOURCE" ]]; then
-  echo "[nexus-semantic-input] fetching locked dependencies to obtain gpui-component 0.5.1" >&2
+  echo "[nexus-semantic-input] fetching locked dependencies to obtain gpui-base ${GPUI_BASE_VERSION}" >&2
   # Cargo discovers config from the current working directory. Fetch from outside the workspace
   # so the repo-local generated-path patch is not consulted before that path exists.
   FETCH_CWD="${TMPDIR:-/tmp}"
@@ -37,26 +45,23 @@ if [[ -z "$SOURCE" ]]; then
 fi
 
 if [[ -z "$SOURCE" ]]; then
-  echo "[nexus-semantic-input] exact gpui-component 0.5.1 source was not found after cargo fetch --locked" >&2
+  echo "[nexus-semantic-input] exact gpui-base ${GPUI_BASE_VERSION} source was not found after cargo fetch --locked" >&2
   exit 2
 fi
 
 DEST_ROOT="$ROOT/target/nexus-third-party"
-DEST="$DEST_ROOT/gpui-component-0.5.1"
+DEST="$DEST_ROOT/gpui-base-${GPUI_BASE_VERSION}"
 STAMP="$DEST/.nexus-semantic-input-source"
-if [[ -f "$SOURCE/src/input/state.rs" && -f "$SOURCE/src/input/element.rs" ]]; then
-  INPUT_SOURCE_ROOT="$SOURCE/src/input"
-elif [[ -f "$SOURCE/crates/ui/src/input/state.rs" && -f "$SOURCE/crates/ui/src/input/element.rs" ]]; then
-  INPUT_SOURCE_ROOT="$SOURCE/crates/ui/src/input"
-else
-  echo "[nexus-semantic-input] gpui-component 0.5.1 input source layout is unsupported" >&2
+INPUT_SOURCE_ROOT="$SOURCE/src/input/base"
+if [[ ! -f "$INPUT_SOURCE_ROOT/state.rs" || ! -f "$INPUT_SOURCE_ROOT/element.rs" ]]; then
+  echo "[nexus-semantic-input] gpui-base ${GPUI_BASE_VERSION} input source layout is unsupported" >&2
   exit 2
 fi
 SOURCE_FINGERPRINT="$(cksum "$INPUT_SOURCE_ROOT/state.rs" "$INPUT_SOURCE_ROOT/element.rs" | cksum | awk '{print $1":"$2}')"
 # The prepared copy is generated code. Its validity depends on both the upstream source and the
 # Nexus patch implementation; otherwise an old target/ copy can silently keep obsolete runtime
-# behavior after the patcher itself changes (for example DEBUG-vs-TRACE paint instrumentation).
-PATCH_FINGERPRINT="$(cksum "$ROOT/scripts/patch-gpui-component-semantic-input.py" | awk '{print $1":"$2}')"
+# behavior after the patcher itself changes.
+PATCH_FINGERPRINT="$(cksum "$ROOT/scripts/patch-gpui-base-semantic-input.py" | awk '{print $1":"$2}')"
 EXPECTED_STAMP="$SOURCE_FINGERPRINT|$PATCH_FINGERPRINT"
 
 if [[ ! -f "$STAMP" ]] || [[ "$(cat "$STAMP" 2>/dev/null || true)" != "$EXPECTED_STAMP" ]]; then
@@ -84,5 +89,5 @@ if [[ ! -f "$PATCH_LOCKFILE" ]] || [[ "$(cat "$LOCK_STAMP" 2>/dev/null || true)"
 fi
 
 # Keep stdout machine-readable for scripts/cargo-nexus.sh: it must contain only the path.
-"$ROOT/scripts/patch-gpui-component-semantic-input.py" "$DEST" >&2
+"$ROOT/scripts/patch-gpui-base-semantic-input.py" "$DEST" >&2
 printf '%s\n' "$DEST"

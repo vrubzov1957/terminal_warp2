@@ -1,3 +1,7 @@
+use crate::terminal_keys::keystroke_to_bytes;
+use crate::terminal_mouse::{
+    encode_modifiers, mouse_button_report, pixel_to_cell, pixels_to_scroll_lines, scroll_report,
+};
 use crate::{
     TerminalFallbackFontFamilies, TerminalGlyphPresentation,
     actions::{
@@ -25,22 +29,17 @@ use gpui::{
     ExternalPaths, FocusHandle, FontId, FontWeight, GlyphId, HighlightStyle, Hsla, IntoElement,
     KeyDownEvent, Keystroke, ListAlignment, ListOffset, ListState, Modifiers, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle,
-    ScrollWheelEvent, SharedString, Subscription, Task, TextRun, Timer, UniformListScrollHandle,
-    Window, bounds, canvas, deferred, div, fill, font, list, point, prelude::*, px, size,
-    uniform_list,
+    ScrollWheelEvent, SharedString, Subscription, Task, TextRun, UniformListScrollHandle, Window,
+    bounds, canvas, deferred, div, fill, font, list, point, prelude::*, px, size, uniform_list,
 };
-use gpui_component::PixelsExt;
+use gpui_base::input::{InputBaseState, InputModeKind};
 use gpui_component::input::{
     Copy as InputCopy, IndentInline, Input, InputEvent, InputState, MoveDown, MoveLeft, MoveRight,
     MoveToNextWord, MoveUp, Position, SelectAll as InputSelectAll,
-    SelectToNextWordEnd as InputSelectToNextWordEnd,
+    SelectToNextWordEnd as InputSelectToNextWordEnd, Textarea, TextareaState,
 };
-use gpui_component::scroll::{ScrollableElement, Scrollbar, ScrollbarHandle, ScrollbarShow};
+use gpui_component::scroll::{ScrollableElement, Scrollbar, ScrollbarHandle, ScrollbarMode};
 use gpui_component::spinner::Spinner;
-use gpui_terminal::input::keystroke_to_bytes;
-use gpui_terminal::mouse::{
-    encode_modifiers, mouse_button_report, pixel_to_cell, pixels_to_scroll_lines, scroll_report,
-};
 use nexus_ai::{
     AiContextSnapshot, AiEvent, AiTurnControl, AiTurnRequest, parse_command_suggestion_json_result,
     sanitize_context_fragment,
@@ -1708,8 +1707,8 @@ impl TerminalGlyphAtlas {
                 requested_family = %effective_requested_family,
                 presentation_mode,
                 shaped_fonts = ?shaped_fonts,
-                shaped_first_x = shaped_first_x.as_f32(),
-                normalized_first_x = positioned.first().map_or(0.0, |glyph| glyph.position.x.as_f32()),
+                shaped_first_x = f32::from(shaped_first_x),
+                normalized_first_x = positioned.first().map_or(0.0, |glyph| f32::from(glyph.position.x)),
                 "terminal grapheme shaped with deterministic presentation and cell origin"
             );
         }
@@ -1891,6 +1890,10 @@ impl TimelineScrollbarHandle {
 }
 
 impl ScrollbarHandle for TimelineScrollbarHandle {
+    fn viewport_bounds(&self) -> Bounds<Pixels> {
+        self.list.viewport_bounds()
+    }
+
     fn offset(&self) -> Point<Pixels> {
         point(px(0.0), -self.scroll_offset_in_content())
     }
@@ -4470,7 +4473,7 @@ pub struct PaneView {
     terminal_cell_measure_key: Option<(String, u32)>,
     terminal_cell_measured_px: f32,
     terminal_fallback_fonts: TerminalFallbackFontFamilies,
-    composer: Entity<InputState>,
+    composer: Entity<TextareaState>,
     composer_enhanced: bool,
     composer_focused: bool,
     foreground_input_focus: FocusHandle,
@@ -4911,19 +4914,25 @@ impl PaneView {
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("/"));
         let composer = cx.new(|cx| {
-            // Keep one native InputState for the lifetime of the pane. AutoGrow measures
-            // gpui-component's wrapped visual rows, while Nexus derives AutoGrow's max_rows
-            // from half the viewport; cursor/selection/IME/undo/scroll stay editor-owned.
-            InputState::new(window, cx)
+            // Keep one native TextareaState for the lifetime of the pane: the composer is a
+            // multi-line document, and only the multi-line engine has AutoGrow. AutoGrow measures
+            // gpui-base's wrapped visual rows, while Nexus derives its max_rows from half the
+            // viewport; cursor/selection/IME/undo/scroll stay editor-owned.
+            let mut composer = TextareaState::new(window, cx)
                 .auto_grow(
                     1,
                     composer_auto_grow_max_rows(
                         config.effective_terminal_font_size(),
                         config.terminal.line_height,
-                        window.viewport_size().height.as_f32(),
+                        f32::from(window.viewport_size().height),
                     ),
                 )
-                .soft_wrap(true)
+                .soft_wrap(true);
+            // The composer paints its prompt, placeholder and completion ghost from one row box;
+            // gpui-component's inner editor insets would move only the edited text and its caret,
+            // so the edited surface stays unpadded and the host owns the spacing.
+            composer.nexus_use_unpadded_surface(cx);
+            composer
         });
         let foreground_input_focus = cx.focus_handle();
         let overlay_query = cx.new(|cx| InputState::new(window, cx).placeholder("Filter results"));
@@ -5220,12 +5229,17 @@ impl PaneView {
                     let query = state.read(cx).value().to_string();
                     this.overlay_query_changed(query, window, cx);
                 }
-                InputEvent::PressEnter { secondary: false } => {
+                InputEvent::PressEnter {
+                    secondary: false,
+                    shift: _,
+                } => {
                     this.accept_picker(&PickerAccept, window, cx);
                 }
                 InputEvent::Blur
                 | InputEvent::Focus
-                | InputEvent::PressEnter { secondary: true } => {}
+                | InputEvent::PressEnter {
+                    secondary: true, ..
+                } => {}
             },
         )
         .detach();
@@ -5246,14 +5260,19 @@ impl PaneView {
                         cx.notify();
                     }
                 }
-                InputEvent::PressEnter { secondary: false } => {
+                InputEvent::PressEnter {
+                    secondary: false,
+                    shift: _,
+                } => {
                     this.active_search_block = None;
                     this.restore_prompt_focus_after_timeline_interaction(window, cx);
                     cx.notify();
                 }
                 InputEvent::Blur
                 | InputEvent::Focus
-                | InputEvent::PressEnter { secondary: true } => {}
+                | InputEvent::PressEnter {
+                    secondary: true, ..
+                } => {}
             },
         )
         .detach();
@@ -5261,7 +5280,9 @@ impl PaneView {
         if view.workspace_bootstrap.is_some() {
             let timeout_task = cx.spawn_in(window, async move |this, cx| {
                 loop {
-                    Timer::after(Duration::from_millis(250)).await;
+                    cx.background_executor()
+                        .timer(Duration::from_millis(250))
+                        .await;
                     let keep_running = this
                         .update_in(cx, |this, _, cx| {
                             this.reconcile_workspace_bootstrap(cx);
@@ -5282,7 +5303,7 @@ impl PaneView {
     }
 
     fn subscribe_composer(
-        composer: &Entity<InputState>,
+        composer: &Entity<TextareaState>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -5297,7 +5318,7 @@ impl PaneView {
                     // makes clearing a wrapped draft deterministically collapse back to one row.
                     state.update(
                         cx,
-                        gpui_component::input::InputState::nexus_reconcile_auto_grow_rows,
+                        gpui_component::input::TextareaState::nexus_reconcile_auto_grow_rows,
                     );
                     let new_text = state.read(cx).value().to_string();
                     this.invalidate_intent_tip(IntentTipSuppressReason::Stale);
@@ -5411,9 +5432,12 @@ impl PaneView {
                     // resurrect or recompute a suggestion; explicit RequestIntentTip remains available.
                     cx.notify();
                 }
-                InputEvent::PressEnter { secondary: false } => {
+                InputEvent::PressEnter {
+                    secondary: false,
+                    shift: false,
+                } => {
                     // The composer capture handler normally consumes plain Enter before the
-                    // multi-line InputState sees it. Keep this recovery path for IME/platform
+                    // multi-line TextareaState sees it. Keep this recovery path for IME/platform
                     // dispatches that reach InputState directly: remove only the newline that
                     // InputState just inserted, then preserve the terminal contract that Enter
                     // submits while Shift+Enter edits a multi-line draft.
@@ -5436,10 +5460,10 @@ impl PaneView {
                         this.submit_prompt(&SubmitPrompt, window, cx);
                     }
                 }
-                InputEvent::PressEnter { secondary: true } => {
-                    // Secondary Enter is the framework fallback for Shift+Enter. The
-                    // capture handler normally consumes the physical key event first;
-                    // this path covers IME and platform dispatches that bypass it.
+                InputEvent::PressEnter { .. } => {
+                    // Any non-plain Enter — Shift+Enter, the secondary chord, or an IME/platform
+                    // dispatch that bypasses the capture handler — edits the draft instead of
+                    // submitting it.
                     this.insert_composer_newline(window, cx);
                 }
                 InputEvent::Blur => {
@@ -5518,7 +5542,7 @@ impl PaneView {
         if self.terminal_cell_measure_key != measure_key {
             let measured_cell_width =
                 single_line_text_width("m", font_family.clone().into(), font_size, window);
-            self.terminal_cell_measured_px = measured_cell_width.as_f32();
+            self.terminal_cell_measured_px = f32::from(measured_cell_width);
             self.terminal_cell_measure_key = measure_key;
         }
         let cell_width_px = snapped_terminal_cell_width_px(
@@ -5532,7 +5556,7 @@ impl PaneView {
         let cell_height = px(cell_height_px);
         let cols = stabilized_terminal_columns(
             self.last_pty_dimensions.map(|dimensions| dimensions.cols),
-            usable_width.as_f32(),
+            f32::from(usable_width),
             cell_width_px,
         );
         let dimensions = TerminalDimensions {
@@ -6142,7 +6166,7 @@ impl PaneView {
         self.bootstrap_watchdog_armed = true;
         let deadline = bootstrap_slow_deadline(environment_bootstrap_enabled());
         let task = cx.spawn_in(window, async move |this, cx| {
-            Timer::after(deadline).await;
+            cx.background_executor().timer(deadline).await;
             this.update_in(cx, |this, _, cx| {
                 if !matches!(
                     this.session_bootstrap_phase,
@@ -6929,7 +6953,7 @@ impl PaneView {
             // A submitted/running block owns stdin even during the brief interval where
             // shell integration has not yet switched the projected mode away from
             // NativePrompt. Check foreground ownership before the mode-only prompt branch.
-            self.foreground_input_focus.focus(window);
+            self.foreground_input_focus.focus(window, cx);
         } else if matches!(mode, InteractionMode::NativePrompt) {
             self.composer
                 .update(cx, |input, cx| input.focus(window, cx));
@@ -7033,8 +7057,8 @@ impl PaneView {
                 .is_some_and(BlockRecord::is_running)
     }
 
-    fn focus_terminal(&self, window: &mut Window, _cx: &mut Context<Self>) {
-        self.foreground_input_focus.focus(window);
+    fn focus_terminal(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.foreground_input_focus.focus(window, cx);
     }
 
     fn collapse_inline_capture(&mut self, cx: &mut Context<Self>) {
@@ -7084,7 +7108,7 @@ impl PaneView {
         cx.notify();
     }
 
-    fn prepare_running_command_surface(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
+    fn prepare_running_command_surface(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.inline_capture_expanded = false;
         self.logged_foreground_key_stream = false;
 
@@ -7092,7 +7116,7 @@ impl PaneView {
         // event-driven: a long-lived command must not install an animation or a
         // periodic status timer that wakes the whole pane while output is idle.
         self.composer_focused = false;
-        self.foreground_input_focus.focus(window);
+        self.foreground_input_focus.focus(window, cx);
     }
 
     #[allow(clippy::needless_pass_by_value)]
@@ -7100,7 +7124,7 @@ impl PaneView {
         &mut self,
         command: String,
         source: CommandSource,
-        state: &Entity<InputState>,
+        state: &Entity<TextareaState>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -7487,7 +7511,7 @@ impl PaneView {
         let fallback_allowed_for_invocation = invocation.is_explicit();
         let task = cx.spawn_in(window, async move |this, cx| {
             let debounce_ms = if invocation.is_explicit() { 0 } else { config.debounce_ms };
-            Timer::after(Duration::from_millis(debounce_ms)).await;
+            cx.background_executor().timer(Duration::from_millis(debounce_ms)).await;
             if cancellation.is_cancelled() {
                 return;
             }
@@ -7951,14 +7975,12 @@ impl PaneView {
         let (text, cursor, selection, ime_active) = self.composer.update(cx, |input, cx| {
             let text = input.value().to_string();
             let cursor = input_cursor_byte(input);
-            let selection =
-                <InputState as EntityInputHandler>::selected_text_range(input, false, window, cx)
-                    .and_then(|selection| {
-                        utf16_range_to_byte_range(&text, selection.range.start, selection.range.end)
-                    })
-                    .filter(|range| !range.is_empty());
-            let ime_active =
-                <InputState as EntityInputHandler>::marked_text_range(input, window, cx).is_some();
+            let selection = EntityInputHandler::selected_text_range(input, false, window, cx)
+                .and_then(|selection| {
+                    utf16_range_to_byte_range(&text, selection.range.start, selection.range.end)
+                })
+                .filter(|range| !range.is_empty());
+            let ime_active = EntityInputHandler::marked_text_range(input, window, cx).is_some();
             (text, cursor, selection, ime_active)
         });
         let editor_is_empty = text.trim().is_empty();
@@ -10349,7 +10371,9 @@ impl PaneView {
         }
         let service = self.services.workspace_search.clone();
         let task = cx.spawn_in(window, async move |this, cx| {
-            Timer::after(Duration::from_millis(config.debounce_ms)).await;
+            cx.background_executor()
+                .timer(Duration::from_millis(config.debounce_ms))
+                .await;
             if cancellation.is_cancelled() {
                 return;
             }
@@ -12129,7 +12153,9 @@ impl PaneView {
         self.timeline_autoscroll_active = true;
         let task = cx.spawn_in(window, async move |this, cx| {
             loop {
-                Timer::after(Duration::from_millis(TIMELINE_AUTOSCROLL_TICK_MS)).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(TIMELINE_AUTOSCROLL_TICK_MS))
+                    .await;
                 let keep_scrolling = this
                     .update_in(cx, |this, _window, cx| {
                         this.run_timeline_autoscroll_tick(cx)
@@ -12431,12 +12457,11 @@ impl PaneView {
     ) -> Option<String> {
         self.composer.update(cx, |input, cx| {
             let text = input.value().to_string();
-            let range =
-                <InputState as EntityInputHandler>::selected_text_range(input, false, window, cx)
-                    .and_then(|selection| {
-                        utf16_range_to_byte_range(&text, selection.range.start, selection.range.end)
-                    })
-                    .filter(|range| !range.is_empty())?;
+            let range = EntityInputHandler::selected_text_range(input, false, window, cx)
+                .and_then(|selection| {
+                    utf16_range_to_byte_range(&text, selection.range.start, selection.range.end)
+                })
+                .filter(|range| !range.is_empty())?;
             text.get(range.start..range.end).map(ToOwned::to_owned)
         })
     }
@@ -13118,9 +13143,9 @@ impl PaneView {
                     .on_action(cx.listener(Self::forward_tab_to_foreground))
                     .on_action(cx.listener(Self::forward_shift_tab_to_foreground))
                     .capture_any_mouse_down(cx.listener(
-                        |this, event: &MouseDownEvent, window, _| {
+                        |this, event: &MouseDownEvent, window, cx| {
                             if event.button == MouseButton::Left && this.foreground_input_active() {
-                                this.foreground_input_focus.focus(window);
+                                this.foreground_input_focus.focus(window, cx);
                             }
                         },
                     ))
@@ -14850,7 +14875,7 @@ impl PaneView {
                     return;
                 }
                 if event.button == MouseButton::Left && this.foreground_input_active() {
-                    this.foreground_input_focus.focus(window);
+                    this.foreground_input_focus.focus(window, cx);
                 }
                 if event.button == MouseButton::Left {
                     let hit_block = this.timeline_block_at_virtual_position(event.position);
@@ -15004,7 +15029,7 @@ impl PaneView {
                     .child(
                         Scrollbar::vertical(&timeline_scrollbar_handle)
                             .id("timeline-position-scrollbar")
-                            .scrollbar_show(ScrollbarShow::Always),
+                            .mode(ScrollbarMode::Always),
                     )
                     .when_some(scroll_block_to_bottom, |this, block_id| {
                         this.child(
@@ -15213,7 +15238,7 @@ impl PaneView {
                         // Clicking output must not strand keyboard focus on an incidental child.
                         // While a foreground process owns stdin, the pane-level terminal input
                         // focus remains authoritative in both pinned and Warp-style layouts.
-                        this.foreground_input_focus.focus(window);
+                        this.foreground_input_focus.focus(window, cx);
                     }
                     if event.button == MouseButton::Left {
                         let hit_block = this
@@ -16422,7 +16447,7 @@ impl PaneView {
         let max_rows = composer_auto_grow_max_rows(
             self.config.effective_terminal_font_size(),
             self.config.terminal.line_height,
-            window.viewport_size().height.as_f32(),
+            f32::from(window.viewport_size().height),
         );
         self.composer.update(cx, |input, cx| {
             input.nexus_set_auto_grow_max_rows(max_rows, cx);
@@ -16434,7 +16459,7 @@ impl PaneView {
             self.config.effective_terminal_font_size(),
             self.config.terminal.line_height,
             self.composer_visual_rows(cx),
-            window.viewport_size().height.as_f32(),
+            f32::from(window.viewport_size().height),
         )
         .total_height
     }
@@ -16573,11 +16598,10 @@ impl PaneView {
         let (text, cursor, selected) = self.composer.update(cx, |input, cx| {
             let text = input.value().to_string();
             let cursor = input_cursor_byte(input);
-            let selected =
-                <InputState as EntityInputHandler>::selected_text_range(input, false, window, cx)
-                    .and_then(|selection| {
-                        utf16_range_to_byte_range(&text, selection.range.start, selection.range.end)
-                    });
+            let selected = EntityInputHandler::selected_text_range(input, false, window, cx)
+                .and_then(|selection| {
+                    utf16_range_to_byte_range(&text, selection.range.start, selection.range.end)
+                });
             (text, cursor, selected)
         });
         let probe = selected
@@ -17159,7 +17183,7 @@ impl PaneView {
             self.config.effective_terminal_font_size(),
             self.config.terminal.line_height,
             visual_rows,
-            window.viewport_size().height.as_f32(),
+            f32::from(window.viewport_size().height),
         );
         let composer_scrolls = wrapped_visual_rows > visual_rows;
         // Semantic custom ranges own classified token colors. Keep a neutral base foreground
@@ -17335,9 +17359,9 @@ impl PaneView {
             .flex_shrink_0()
             .w_full()
             .min_h(px(composer_height))
-            .max_h(px(composer_height_limit(
-                window.viewport_size().height.as_f32(),
-            )))
+            .max_h(px(composer_height_limit(f32::from(
+                window.viewport_size().height,
+            ))))
             .h_auto()
             .border_t_1()
             .border_color(Palette::border())
@@ -17626,7 +17650,7 @@ impl PaneView {
                                 )
                             })
                             .child(
-                                Input::new(&self.composer)
+                                Textarea::new(&self.composer)
                                     .appearance(false)
                                     .px_0()
                                     .py_0()
@@ -19508,22 +19532,16 @@ impl PaneView {
                                         let offset = this.git_review_horizontal_scroll.offset();
                                         let maximum =
                                             this.git_review_horizontal_scroll.max_offset();
-                                        let next_x = clamp_pixels(
-                                            offset.x + delta.x,
-                                            -maximum.width,
-                                            px(0.0),
-                                        );
+                                        let next_x =
+                                            clamp_pixels(offset.x + delta.x, -maximum.x, px(0.0));
                                         this.git_review_horizontal_scroll
                                             .set_offset(point(next_x, px(0.0)));
                                     } else if delta.y != px(0.0) {
                                         let offset = this.git_review_diff_scroll.offset();
                                         let maximum =
                                             uniform_list_max_offset(&this.git_review_diff_scroll);
-                                        let next_y = clamp_pixels(
-                                            offset.y + delta.y,
-                                            -maximum.height,
-                                            px(0.0),
-                                        );
+                                        let next_y =
+                                            clamp_pixels(offset.y + delta.y, -maximum.y, px(0.0));
                                         this.git_review_diff_scroll
                                             .set_offset(point(px(0.0), next_y));
                                     }
@@ -19555,7 +19573,7 @@ impl PaneView {
                                             .collect::<Vec<_>>()
                                     },
                                 )
-                                .track_scroll(self.git_review_diff_scroll.clone())
+                                .track_scroll(&self.git_review_diff_scroll)
                                 .flex_1()
                                 .h_full()
                                 .min_h_0()
@@ -20031,7 +20049,7 @@ impl Render for PaneView {
                     "foreground focus was cleared; re-asserting"
                 );
             }
-            self.foreground_input_focus.focus(window);
+            self.foreground_input_focus.focus(window, cx);
         }
         // Git Review is a full-pane surface; Search Review follows the same review-surface rule.
         // Do not build the occluded terminal/timeline tree while
@@ -20143,7 +20161,7 @@ fn terminal_size_authority_element(
             let mut applied = applied.lock();
             let cols = stabilized_terminal_columns(
                 applied.map(|dimensions| dimensions.cols),
-                usable_width.as_f32(),
+                f32::from(usable_width),
                 cell_width_px,
             );
             let dimensions = TerminalDimensions {
@@ -22561,7 +22579,7 @@ fn render_workspace_search_preview(
                             .collect::<Vec<_>>()
                     },
                 )
-                .track_scroll(full_file_scroll)
+                .track_scroll(&full_file_scroll)
                 .flex_1()
                 .h_full()
                 .min_h_0()
@@ -23638,7 +23656,7 @@ fn rgba_opacity_local(mut color: gpui::Rgba, opacity: f32) -> gpui::Rgba {
     color
 }
 
-fn uniform_list_max_offset(handle: &UniformListScrollHandle) -> gpui::Size<Pixels> {
+fn uniform_list_max_offset(handle: &UniformListScrollHandle) -> Point<Pixels> {
     handle.0.borrow().base_handle.max_offset()
 }
 
@@ -26091,7 +26109,7 @@ fn composer_word_range(text: &str, byte_offset: usize) -> Option<std::ops::Range
     })
 }
 
-fn input_cursor_byte(input: &InputState) -> usize {
+fn input_cursor_byte<M: InputModeKind>(input: &InputBaseState<M>) -> usize {
     let value = input.value();
     let position = input.cursor_position();
     position_to_byte(&value, position.line as usize, position.character as usize)
@@ -26114,25 +26132,31 @@ fn position_to_byte(value: &str, line: usize, character: usize) -> usize {
     value.len()
 }
 
-fn clear_input(input: &Entity<InputState>, window: &mut Window, cx: &mut gpui::App) {
+fn clear_input<M: InputModeKind>(
+    input: &Entity<InputBaseState<M>>,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) {
     input.update(cx, |input, cx| input.set_value(String::new(), window, cx));
 }
 
-fn set_input_value(
-    input: &mut InputState,
+// The composer is a `TextareaState` and the fields around it are `InputState`; both are the same
+// engine with a different mode marker, so the shared value helpers stay generic over that marker.
+fn set_input_value<M: InputModeKind>(
+    input: &mut InputBaseState<M>,
     value: &str,
     window: &mut Window,
-    cx: &mut Context<InputState>,
+    cx: &mut Context<InputBaseState<M>>,
 ) {
     set_input_value_with_cursor(input, value, value.len(), window, cx);
 }
 
-fn set_input_value_with_cursor(
-    input: &mut InputState,
+fn set_input_value_with_cursor<M: InputModeKind>(
+    input: &mut InputBaseState<M>,
     value: &str,
     cursor_byte: usize,
     window: &mut Window,
-    cx: &mut Context<InputState>,
+    cx: &mut Context<InputBaseState<M>>,
 ) {
     input.set_value(value.to_owned(), window, cx);
     input.nexus_reconcile_auto_grow_rows(cx);

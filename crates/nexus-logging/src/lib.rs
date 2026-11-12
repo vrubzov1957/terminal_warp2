@@ -30,10 +30,9 @@ use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitEx
 use sink::{LogSink, LogSinkHandle, NullWriter};
 
 /// Environment variable that raises file/line detail independently of the settings.
-const DETAIL_ENV_VARS: [&str; 5] = [
+const DETAIL_ENV_VARS: [&str; 4] = [
     "NEXUS_AI_TRACE",
     "NEXUS_SEMANTIC_TRACE",
-    "NEXUS_SEMANTIC_PAINT_TRACE",
     "NEXUS_TERMINAL_GLYPH_TRACE",
     "NEXUS_TERMINAL_LAYOUT_TRACE",
 ];

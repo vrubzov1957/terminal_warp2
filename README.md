@@ -240,9 +240,9 @@ Read-only MCP foundation использует Context Gateway и permission mode
 
 | Слой | Технология |
 |---|---|
-| Язык | **Rust 1.97.1**, edition 2024 |
-| UI | **GPUI 0.2.2** |
-| UI components | `gpui-component 0.5.1` + репозиторный semantic-input patch |
+| Язык | **Rust 1.99.1**, edition 2024 |
+| UI | **GPUI `gpui-pre 0.3.9`** |
+| UI components | `gpui-component 0.7.3` на `gpui-base 0.7.3` + репозиторный semantic-input patch |
 | Terminal state | `alacritty_terminal 0.25.1` |
 | PTY | `portable-pty` |
 | Async/runtime | Tokio + bounded channels/workers |
@@ -283,7 +283,7 @@ xcode-select --install
 ./scripts/bootstrap-macos.sh
 ```
 
-Bootstrap закрепляет Rust `1.97.1`, готовит точный локальный patch `gpui-component 0.5.1` и проверяет Cargo resolution.
+Bootstrap закрепляет Rust `1.99.1`, готовит точный локальный patch `gpui-base 0.7.3` (движок ввода, на котором стоит `gpui-component 0.7.3`) и проверяет Cargo resolution.
 
 ### 2. Запустить
 
@@ -326,7 +326,7 @@ just qa
 # Канонический native Rust gate set
 just native-rust
 
-# Проверить, что Cargo действительно использует Nexus-patched gpui-component
+# Проверить, что Cargo действительно использует Nexus-patched gpui-base
 just verify-gpui-patch
 
 # Release build
@@ -345,7 +345,7 @@ cargo fmt --all -- --check
 ./scripts/cargo-nexus.sh test --workspace --all-features
 ```
 
-Почему wrapper? Потому что Nexus использует точный подготовленный source patch `gpui-component`; `cargo-nexus.sh` не даёт dependency graph незаметно откатиться на registry-копию без нужного input renderer contract.
+Почему wrapper? Потому что Nexus использует точный подготовленный source patch `gpui-base` (input renderer contract), а крейт `gpui` берётся не из реестра, а из пакета `gpui-pre`: `cargo-nexus.sh` не даёт dependency graph незаметно откатиться на registry-копию без нужного контракта.
 
 ---
 
@@ -363,13 +363,7 @@ just run-semantic-trace
 just run-ai-trace
 ```
 
-Глубокий per-frame semantic paint trace:
-
-```bash
-just run-semantic-paint-trace
-```
-
-> ⚠️ `run-semantic-paint-trace` пишет TRACE на каждом paint pass и **не подходит для измерения latency**. Для оценки responsiveness используйте обычный запуск или `run-semantic-trace`.
+> ⚠️ Семантические доказательства публикуются один раз на изменение (`nexus::composer_semantics=debug`), а не на каждый paint: с iteration 142 рендерер живёт в `gpui-base`, у которого нет зависимости от логирования, поэтому покадрового paint-trace режима больше нет. Для responsiveness используйте обычный запуск или `run-semantic-trace`.
 
 ---
 

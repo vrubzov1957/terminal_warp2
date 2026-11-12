@@ -62,7 +62,7 @@ project = json.loads(read('.llm/project.json'))
 path_rs = read('crates/nexus-intelligence/src/path.rs')
 ergonomics = read('crates/nexus-ergonomics/src/lib.rs')
 pane = read('crates/nexus-ui/src/pane.rs')
-patcher = read('scripts/patch-gpui-component-semantic-input.py')
+patcher = read('scripts/patch-gpui-base-semantic-input.py')
 check_sh = read('scripts/check.sh')
 run_dev = read('scripts/run-dev.sh')
 justfile = read('Justfile')
@@ -152,29 +152,36 @@ check(
     and 'InputSemanticKind::CommandMissing' in pane,
 )
 check(
-    'semantic DEBUG is change-driven while per-frame paint evidence is TRACE-only',
-    'gpui input accepted custom semantic highlight ranges' in patcher
-    and 'gpui input accepted semantic highlight range' in patcher
-    and 'tracing::trace!(' in patcher
-    and 'gpui input semantic paint pass' in patcher
-    and 'gpui input semantic paint range' in patcher
-    and 'Per-frame renderer logging is TRACE-only' in patcher,
+    'semantic evidence is change-driven DEBUG and the renderer stays logging-free',
+    # Iteration 142 moved the seam into gpui-base, which has no logging dependency. The accepted
+    # ranges are therefore logged where they are published (once per change), never per frame from
+    # inside the paint path.
+    'publishing composer semantic ranges to InputState renderer' in pane
+    and 'composer semantic render range' in pane
+    and 'nexus::composer_semantics' in pane
+    and 'tracing::trace!(' not in patcher
+    and 'tracing::debug!(' not in patcher,
 )
-# Reject a regression where the paint messages are moved back to tracing::debug!.
-for message in ('gpui input semantic paint pass', 'gpui input semantic paint range'):
-    idx = patcher.find(message)
-    prefix = patcher[max(0, idx - 500):idx] if idx >= 0 else ''
-    check(
-        f'{message} is not emitted through DEBUG',
-        idx >= 0 and prefix.rfind('tracing::trace!(') > prefix.rfind('tracing::debug!('),
-    )
 check(
-    'deep per-frame paint evidence requires an explicit trace opt-in',
-    'NEXUS_SEMANTIC_PAINT_TRACE' in run_dev
-    and ('nexus::composer_semantics=trace' in run_dev or 'nexus::composer_semantic_paint=trace' in run_dev)
+    'composer semantic evidence is change-driven only, with no per-frame paint mode',
+    # Iteration 142 moved the renderer seam into gpui-base, which has no logging dependency, so the
+    # per-frame paint TRACE (and the `run-semantic-paint-trace` recipe) no longer exist. The
+    # semantic evidence is published where the snapshot changes, not where it is painted.
+    'NEXUS_SEMANTIC_TRACE' in run_dev
     and 'nexus::composer_semantics=debug' in run_dev
-    and 'run-semantic-paint-trace:' in justfile
-    and 'NEXUS_SEMANTIC_PAINT_TRACE=1' in justfile,
+    and 'NEXUS_SEMANTIC_PAINT_TRACE' not in run_dev
+    and 'run-semantic-paint-trace:' not in justfile,
+)
+check(
+    'composer edits an unpadded surface so text, caret and host siblings share one origin',
+    # Iteration 142 repair: gpui-component publishes its own `Size::input_px/py` insets on every
+    # frame, which moved only the edited text and its caret (measured +10/+8 px) away from the
+    # prompt column, placeholder and completion ghost that Nexus lays out from one row box.
+    'nexus_use_unpadded_surface' in patcher
+    and 'pub fn nexus_use_unpadded_surface' in patcher
+    and 'pub fn nexus_editor_paddings' in patcher
+    and 'if self.nexus_unpadded_surface {' in patcher
+    and 'composer.nexus_use_unpadded_surface(cx)' in pane,
 )
 check(
     'iteration 96 validator is wired before native Cargo gates',

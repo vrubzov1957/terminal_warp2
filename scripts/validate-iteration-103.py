@@ -28,7 +28,7 @@ ergo = read('crates/nexus-ergonomics/src/lib.rs')
 zsh = read('assets/shell-integration/nexus-zsh-integration.zsh')
 bash = read('assets/shell-integration/nexus-bash-integration.bash')
 check_sh = read('scripts/check.sh')
-patcher = read('scripts/patch-gpui-component-semantic-input.py')
+patcher = read('scripts/patch-gpui-base-semantic-input.py')
 
 check('iteration metadata advanced to 103', isinstance(meta.get('iteration'), int) and meta.get('iteration') >= 103)
 check(
@@ -112,9 +112,12 @@ check(
     and 'HighlightStyle::default()' in patcher,
 )
 check(
-    'per-frame semantic paint remains isolated on explicit TRACE target',
-    'target: "nexus::composer_semantic_paint"' in patcher
-    and 'tracing::trace!' in patcher,
+    'composer semantic evidence stays change-driven, never per-frame',
+    # gpui-base has no logging dependency, so the renderer cannot trace from inside the paint path
+    # (iteration 142 moved the seam there). The evidence lives at the change-driven publication
+    # point in the host, where a repeated snapshot is already a no-op.
+    'target: "nexus::composer_semantics"' in pane
+    and 'tracing::trace!' not in patcher,
 )
 check(
     'multiline history and AutoGrow shrink invariants remain present',

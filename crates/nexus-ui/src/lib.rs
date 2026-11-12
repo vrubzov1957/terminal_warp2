@@ -9,6 +9,8 @@ mod pane;
 mod semantic_output;
 mod services;
 mod terminal_batch;
+mod terminal_keys;
+mod terminal_mouse;
 mod theme;
 mod workspace;
 

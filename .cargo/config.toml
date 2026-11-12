@@ -10,17 +10,20 @@ rustflags = ["-C", "link-arg=-Wl,-dead_strip"]
 [target.x86_64-apple-darwin]
 rustflags = ["-C", "link-arg=-Wl,-dead_strip"]
 
-# Authoritative dependency wiring for the exact patched gpui-component 0.5.1.
+# Authoritative dependency wiring for the exact patched gpui-base 0.7.3 (the crate that now owns
+# `InputState`; gpui-component 0.7.3 depends on it and is itself unpatched).
 # `scripts/cargo-nexus.sh` passes an equivalent generated config explicitly, but this
 # checked-in section keeps direct Cargo invocations (clippy included) on the prepared
 # local source instead of silently resolving to the crates.io InputState.
 # Cargo resolves config-file patch paths against the invocation working directory, so
 # this assumes the canonical entry points that run from the repository root.
+#
+# portable-pty is intentionally absent here: its Nexus patch is Windows-only and its source
+# is materialized only on Windows hosts, so an unconditional entry would break every
+# macOS/Linux build with "patch location ... does not contain packages matching portable-pty".
+# `scripts/cargo-nexus.sh` injects that entry into its generated config on Windows only.
 [patch.crates-io]
-gpui-component = { path = "target/nexus-third-party/gpui-component-0.5.1" }
-# Exact Nexus Windows patch of the locked portable-pty 0.9.0 (inbox ConPTY, Job Object
-# containment, corrected kill semantics). Prepared by scripts/prepare-portable-pty-windows-patch.sh.
-portable-pty = { path = "target/nexus-third-party/portable-pty-0.9.0" }
+gpui-base = { path = "target/nexus-third-party/gpui-base-0.7.3" }
 
 [resolver]
 lockfile-path = "target/nexus-third-party/Cargo.lock"

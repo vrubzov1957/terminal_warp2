@@ -60,9 +60,28 @@ unicode-width = "0.2.2"
 unicode-segmentation = "1.12.0"
 unicode-normalization = "0.1.25"
 strip-ansi-escapes = "0.2.1"
-gpui = "0.2.2"
-gpui-component = { version = "0.5.1", default-features = false, features = ["tree-sitter-languages"] }
-gpui-terminal = "0.1.0"
+# `gpui-pre` is the rolling republish of Zed's `gpui` main branch; its library is named `gpui`,
+# so the rename here is what keeps every `use gpui::…` in the workspace unchanged. The `gpui`
+# crate on crates.io is a one-off October 2025 snapshot that is no longer updated. Pinned
+# exactly: GPUI is pre-1.0 and breaks on minor bumps (ADR-0033).
+gpui = { package = "gpui-pre", version = "=0.3.9" }
+# The platform constructor. GPUI 0.3.x no longer exposes `Application::new()`; an app is built by
+# `gpui_platform::application()`, which picks the host's windowing and text backends. `font-kit`
+# is the macOS text system, `x11`/`wayland` are the Linux backends (inert elsewhere), and both
+# Linux features are required because the backend panics on the first frame without one.
+gpui-platform = { package = "gpui-pre-platform", version = "=0.3.9", features = [
+    "font-kit",
+    "x11",
+    "wayland",
+] }
+# 0.7.3 is the gpui-component release whose manifest pins `gpui-pre =0.3.9` exactly, so the graph
+# carries exactly one GPUI. A `gpui-component` outside the 0.7 line targets another GPUI snapshot
+# and would compile a second, unusable copy of the framework (ADR-0033).
+gpui-component = { version = "=0.7.3", default-features = false }
+# The editing engine behind gpui-component's inputs. From 0.6 on it is its own crate, and Nexus
+# names its state types directly: the composer is `TextareaState` (multi-line, auto-grow) while a
+# field is `InputState`, and the helpers they share are generic over `InputModeKind`.
+gpui-base = "=0.7.3"
 objc2 = "0.6.4"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSEvent", "NSResponder", "NSWindow"] }
 smallvec = { version = "1.15.1", features = ["serde"] }
@@ -116,6 +135,10 @@ unused_must_use = "deny"
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
+# `assert_is_empty` asks every `assert!(value.is_empty())` to become an equality against a sentinel,
+# which the lint's own suggestion cannot produce for the `Vec`/`HashSet` assertions it fires on. The
+# tests state emptiness directly; the lint adds nothing to them.
+assert_is_empty = "allow"
 module_name_repetitions = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"

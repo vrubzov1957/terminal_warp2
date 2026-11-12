@@ -14,7 +14,7 @@ bootstrap:
     ./scripts/bootstrap-macos.sh
 
 verify-gpui-patch:
-    ./scripts/verify-gpui-component-resolution.sh
+    ./scripts/verify-gpui-base-resolution.sh
 
 setup-cactus:
     ./scripts/prepare-cactus-needle.sh
@@ -140,10 +140,6 @@ run-ai-trace:
 # Per-frame GPUI paint evidence is intentionally excluded so diagnostics do not skew typing latency.
 run-semantic-trace:
     NEXUS_SEMANTIC_TRACE=1 ./scripts/run-dev.sh
-
-# Deep renderer proof only. This enables per-frame paint TRACE and should not be used for latency measurements.
-run-semantic-paint-trace:
-    NEXUS_SEMANTIC_TRACE=1 NEXUS_SEMANTIC_PAINT_TRACE=1 ./scripts/run-dev.sh
 
 dev:
     ./scripts/dev-macos.sh

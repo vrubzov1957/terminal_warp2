@@ -8,17 +8,17 @@ if [[ -z "$REAL_CARGO" ]]; then
   echo "[nexus-semantic-input] cargo: command not found" >&2
   exit 127
 fi
-EXPECTED="$ROOT/target/nexus-third-party/gpui-component-0.5.1"
+EXPECTED="$ROOT/target/nexus-third-party/gpui-base-0.7.3"
 
 # Materialize first so the checked-in relative path exists even on a pristine checkout.
-"$ROOT/scripts/prepare-gpui-component-semantic-patch.sh" >/dev/null
+"$ROOT/scripts/prepare-gpui-base-semantic-patch.sh" >/dev/null
 
 # Verify both supported entry paths. Raw Cargo proves .cargo/config.toml is intact; the wrapper
 # proves its explicit generated --config fallback is intact. Either mismatch is a release blocker.
 (
   cd "$ROOT"
   "$REAL_CARGO" metadata --format-version 1
-) | python3 "$ROOT/scripts/verify-gpui-component-resolution.py" "$EXPECTED"
+) | python3 "$ROOT/scripts/verify-gpui-base-resolution.py" "$EXPECTED"
 
 "$ROOT/scripts/cargo-nexus.sh" metadata --format-version 1 \
-  | python3 "$ROOT/scripts/verify-gpui-component-resolution.py" "$EXPECTED"
+  | python3 "$ROOT/scripts/verify-gpui-base-resolution.py" "$EXPECTED"

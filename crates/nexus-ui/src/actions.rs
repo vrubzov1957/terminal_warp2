@@ -224,9 +224,15 @@ pub fn init(cx: &mut App) {
             Some("NexusPrompt && Input"),
         ),
         KeyBinding::new("ctrl-y", RequestIntentTip, Some("NexusPrompt && Input")),
+        // Shift+Enter edits a multi-line draft instead of submitting. gpui-base names that key
+        // with its own `shift` flag (0.7's `Enter` carries both `secondary` and `shift`), so the
+        // binding states the modifier it is bound to instead of borrowing the secondary one.
         KeyBinding::new(
             "shift-enter",
-            Enter { secondary: true },
+            Enter {
+                secondary: false,
+                shift: true,
+            },
             Some("NexusPrompt && Input"),
         ),
         KeyBinding::new("ctrl-c", ClearPromptInput, Some("NexusPrompt && Input")),

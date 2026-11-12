@@ -148,7 +148,7 @@ check(
 )
 check(
     "InputState remains sole draft owner and ghost/Cactus stay separate",
-    "Input::new(&self.composer)" in pane
+    "Textarea::new(&self.composer)" in pane
     and "let inline_ghost" in pane
     and "let command_tip" in pane
     and "let cactus_tip" in pane

@@ -22,10 +22,10 @@ def check(label: str, condition: bool) -> None:
         print(f"FAIL: {label}")
 
 pane = read('crates/nexus-ui/src/pane.rs')
-patcher = read('scripts/patch-gpui-component-semantic-input.py')
+patcher = read('scripts/patch-gpui-base-semantic-input.py')
 history = read('crates/nexus-intelligence/src/shell_history.rs')
 check_sh = read('scripts/check.sh')
-prepare = read('scripts/prepare-gpui-component-semantic-patch.sh')
+prepare = read('scripts/prepare-gpui-base-semantic-patch.sh')
 meta = json.loads(read('.llm/project.json'))
 
 check('iteration metadata is iteration 102 or newer', meta.get('iteration', 0) >= 102)
@@ -47,9 +47,9 @@ check(
 )
 check(
     'AutoGrow fills neutral gaps with default highlight style',
-    'let mut complete_styles = Vec::with_capacity(custom_styles.len() * 2 + 1);' in patcher
+    'Vec::with_capacity(state.custom_highlights.len() * 2 + 1)' in patcher
     and 'HighlightStyle::default()' in patcher
-    and 'covered_until..range.start' in patcher
+    and 'covered_until..start' in patcher
     and 'covered_until..visible_byte_range.end' in patcher,
 )
 check(
@@ -91,14 +91,17 @@ check(
 )
 check(
     'CodeEditor syntax diagnostic merge remains intact',
-    'InputMode::CodeEditor {' in patcher
-    and 'gpui::combine_highlights(custom_styles, styles)' in patcher
-    and 'diagnostics.styles_for_range(&visible_byte_range, cx)' in patcher,
+    # gpui-base 0.7 keeps diagnostics composition inside the element; the seam only merges the
+    # host's classified ranges on top of the syntax+semantic composition that already exists.
+    'gpui::combine_highlights(custom_styles, styles)' in patcher
+    and 'nexus_semantic_styles(state, &visible_byte_range)' in patcher,
 )
 check(
-    'per-frame paint instrumentation remains isolated on TRACE target',
-    'target: "nexus::composer_semantic_paint"' in patcher
-    and 'tracing::trace!' in patcher,
+    'composer semantic evidence stays change-driven, never per-frame',
+    # gpui-base has no logging dependency, so the renderer cannot trace from inside paint. The
+    # host publishes at the change-driven point, where a repeated snapshot is already a no-op.
+    'target: "nexus::composer_semantics"' in pane
+    and 'tracing::trace!' not in patcher,
 )
 
 change_block = pane[pane.index('InputEvent::Change => {', pane.index('fn subscribe_composer')):pane.index('InputEvent::Blur', pane.index('fn subscribe_composer'))]

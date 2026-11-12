@@ -78,9 +78,9 @@ python3 scripts/validate-iteration-124.py
 python3 scripts/validate-iteration-125.py
 python3 scripts/validate-iteration-126.py
 python3 scripts/validate-iteration-127.py
-./scripts/prepare-gpui-component-semantic-patch.sh >/dev/null
+./scripts/prepare-gpui-base-semantic-patch.sh >/dev/null
 cargo fmt --all -- --check
-# cargo check --workspace --all-targets --all-features (canonical; wrapper supplies patched gpui-component)
+# cargo check --workspace --all-targets --all-features (canonical; wrapper supplies patched gpui-base)
 ./scripts/cargo-nexus.sh check --workspace --all-targets --all-features
 # cargo clippy --workspace --all-targets --all-features -- -D warnings
 ./scripts/cargo-nexus.sh clippy --workspace --all-targets --all-features -- -D warnings
@@ -89,7 +89,7 @@ cargo fmt --all -- --check
 bash -n scripts/setup-cactus-needle.sh
 bash -n scripts/prepare-cactus-needle.sh
 bash -n scripts/run-dev.sh
-bash -n scripts/prepare-gpui-component-semantic-patch.sh
+bash -n scripts/prepare-gpui-base-semantic-patch.sh
 bash -n scripts/cargo-nexus.sh
 bash -n scripts/dev-macos.sh
 bash -n scripts/package-macos.sh

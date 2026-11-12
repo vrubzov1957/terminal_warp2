@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Materialize the exact locked portable-pty 0.9.0 source and apply the Nexus Windows patch.
 #
-# Mirrors scripts/prepare-gpui-component-semantic-patch.sh: it only *consumes* registry sources and
+# Mirrors scripts/prepare-gpui-base-semantic-patch.sh: it only *consumes* registry sources and
 # never edits the cargo registry cache. stdout contains exactly one line — the prepared source path
 # — so scripts/cargo-nexus.sh can capture it.
 #

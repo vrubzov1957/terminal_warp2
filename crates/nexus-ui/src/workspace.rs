@@ -15,11 +15,12 @@ use crate::{
 use gpui::{
     AnyElement, ClipboardItem, Context, DragMoveEvent, Entity, ExternalPaths, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle,
-    SharedString, Task, TextRun, Timer, Window, WindowControlArea, div, font, prelude::*, px,
+    SharedString, Task, TextRun, Window, WindowControlArea, div, font, prelude::*, px,
 };
-use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_base::input::{InputBaseState, InputModeKind};
+use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_component::scroll::ScrollableElement;
 use gpui_component::spinner::Spinner;
-use gpui_component::{PixelsExt, scroll::ScrollableElement};
 use nexus_activity::{
     PersistedPaneKind, PersistedTabState, PersistedWorkspaceState, SessionTopologyStore,
 };
@@ -968,13 +969,13 @@ pub struct WorkspaceView {
     pending_project_workspace: Option<ProjectWorkspaceDefinition>,
     project_workspace_loading: bool,
     project_workspace_notice: Option<String>,
-    ai_prompt: Entity<InputState>,
+    ai_prompt: Entity<TextareaState>,
     ai_provider_name: Entity<InputState>,
     ai_provider_kind: AiProviderProfileKind,
     ai_provider_form_open: bool,
     ai_endpoint: Entity<InputState>,
     ai_model: Entity<InputState>,
-    ai_system_prompt: Entity<InputState>,
+    ai_system_prompt: Entity<TextareaState>,
     ai_api_key: Entity<InputState>,
     ai_messages: Vec<AiMessage>,
     ai_mode: AiMode,
@@ -1278,12 +1279,18 @@ impl WorkspaceView {
             &terminal_line_height_input,
             window,
             |this, _, event, window, cx| match event {
-                InputEvent::PressEnter { secondary: false } | InputEvent::Blur => {
+                InputEvent::PressEnter {
+                    secondary: false,
+                    shift: _,
+                }
+                | InputEvent::Blur => {
                     this.commit_terminal_line_height_input(window, cx);
                 }
                 InputEvent::Change
                 | InputEvent::Focus
-                | InputEvent::PressEnter { secondary: true } => {}
+                | InputEvent::PressEnter {
+                    secondary: true, ..
+                } => {}
             },
         )
         .detach();
@@ -1326,8 +1333,7 @@ impl WorkspaceView {
                 .clean_on_escape()
         });
         let ai_prompt = cx.new(|cx| {
-            InputState::new(window, cx)
-                .multi_line(true)
+            TextareaState::new(window, cx)
                 .rows(4)
                 .soft_wrap(true)
                 .placeholder("Ask about the active terminal context…")
@@ -1337,8 +1343,7 @@ impl WorkspaceView {
         let ai_endpoint = cx.new(|cx| InputState::new(window, cx).placeholder("Provider endpoint"));
         let ai_model = cx.new(|cx| InputState::new(window, cx).placeholder("Model ID"));
         let ai_system_prompt = cx.new(|cx| {
-            InputState::new(window, cx)
-                .multi_line(true)
+            TextareaState::new(window, cx)
                 .rows(5)
                 .soft_wrap(true)
                 .placeholder("Optional system prompt for this agent preset")
@@ -1599,7 +1604,9 @@ impl WorkspaceView {
         }
         let task = cx.spawn_in(window, async move |this, cx| {
             loop {
-                Timer::after(Duration::from_millis(8)).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(8))
+                    .await;
                 let keep_running = this
                     .update_in(cx, |this, window, cx| {
                         let started = Instant::now();
@@ -1840,7 +1847,7 @@ impl WorkspaceView {
         let frame_delay = mascot_frame_delay(self.config.mascot.max_fps);
         let mascot_task = cx.spawn_in(window, async move |this, cx| {
             loop {
-                Timer::after(frame_delay).await;
+                cx.background_executor().timer(frame_delay).await;
                 let keep_running = this.update_in(cx, |this, window, cx| {
                     let started = Instant::now();
                     let terminal_busy = this
@@ -1908,7 +1915,7 @@ impl WorkspaceView {
         let task = cx.spawn_in(window, async move |this, cx| {
             let mut poll_interval = WORKSPACE_TOPOLOGY_POLL_INTERVAL;
             loop {
-                Timer::after(poll_interval).await;
+                cx.background_executor().timer(poll_interval).await;
                 let next_interval = this.update_in(cx, |this, _, cx| {
                     let started = Instant::now();
                     let signature = this.topology_signature(cx);
@@ -5609,7 +5616,7 @@ impl WorkspaceView {
                             .border_color(Palette::border())
                             .bg(Palette::background())
                             .p_2()
-                            .child(Input::new(&self.ai_prompt).appearance(false)),
+                            .child(Textarea::new(&self.ai_prompt).appearance(false)),
                     )
                     .child(
                         div()
@@ -10538,7 +10545,7 @@ impl WorkspaceView {
                                         ),
                                 ),
                         )
-                        .child(form_input(
+                        .child(form_textarea(
                             "System prompt · main assistant only",
                             &self.ai_system_prompt,
                         ))
@@ -12315,7 +12322,7 @@ fn font_probe_width(window: &mut Window, family: &str, text: &'static str) -> f3
         .text_system()
         .shape_line(text, px(14.0), &[run], None)
         .width
-        .as_f32()
+        .into()
 }
 
 fn font_family_is_terminal_monospace(window: &mut Window, family: &str) -> bool {
@@ -13055,6 +13062,16 @@ fn side_panel_icon_button(
 }
 
 fn form_input(label: &'static str, input: &Entity<InputState>) -> impl IntoElement {
+    form_field(label, Input::new(input).appearance(false))
+}
+
+/// The multi-line sibling of [`form_input`]: the composer/assistant fields are `TextareaState`, and
+/// gpui-base renders a different element for that kind.
+fn form_textarea(label: &'static str, input: &Entity<TextareaState>) -> impl IntoElement {
+    form_field(label, Textarea::new(input).appearance(false))
+}
+
+fn form_field(label: &'static str, input: impl IntoElement) -> impl IntoElement {
     div()
         .flex()
         .flex_col()
@@ -13073,7 +13090,7 @@ fn form_input(label: &'static str, input: &Entity<InputState>) -> impl IntoEleme
                 .bg(Palette::surface_muted())
                 .px_2()
                 .py_1()
-                .child(Input::new(input).appearance(false)),
+                .child(input),
         )
 }
 
@@ -13351,8 +13368,8 @@ fn sort_ssh_hosts_for_manager(hosts: &mut [SshHost]) {
     });
 }
 
-fn set_input_value(
-    input: &Entity<InputState>,
+fn set_input_value<M: InputModeKind>(
+    input: &Entity<InputBaseState<M>>,
     value: impl Into<String>,
     window: &mut Window,
     cx: &mut gpui::App,
@@ -13363,7 +13380,11 @@ fn set_input_value(
     });
 }
 
-fn clear_input(input: &Entity<InputState>, window: &mut Window, cx: &mut gpui::App) {
+fn clear_input<M: InputModeKind>(
+    input: &Entity<InputBaseState<M>>,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) {
     input.update(cx, |input, cx| {
         input.set_value(String::new(), window, cx);
     });

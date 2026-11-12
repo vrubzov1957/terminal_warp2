@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify that Cargo metadata resolves gpui-component 0.5.1 to Nexus' prepared source."""
+"""Verify that Cargo metadata resolves gpui-base 0.7.3 to Nexus' prepared source."""
 from __future__ import annotations
 
 import json
@@ -14,7 +14,7 @@ def fail(message: str) -> None:
 
 def main() -> None:
     if len(sys.argv) != 2:
-        fail("usage: verify-gpui-component-resolution.py <expected-source-dir>")
+        fail("usage: verify-gpui-base-resolution.py <expected-source-dir>")
     expected = Path(sys.argv[1]).resolve()
     try:
         metadata = json.load(sys.stdin)
@@ -24,10 +24,10 @@ def main() -> None:
     matches = [
         package
         for package in metadata.get("packages", [])
-        if package.get("name") == "gpui-component" and package.get("version") == "0.5.1"
+        if package.get("name") == "gpui-base" and package.get("version") == "0.7.3"
     ]
     if len(matches) != 1:
-        fail(f"expected exactly one gpui-component 0.5.1 package, found {len(matches)}")
+        fail(f"expected exactly one gpui-base 0.7.3 package, found {len(matches)}")
 
     package = matches[0]
     manifest = Path(package.get("manifest_path", "")).resolve()
@@ -36,7 +36,7 @@ def main() -> None:
     if package.get("source") is not None:
         fail(f"expected path source with source=null, got {package.get('source')!r}")
 
-    print(f"[nexus-semantic-input] verified gpui-component 0.5.1 path source: {expected}")
+    print(f"[nexus-semantic-input] verified gpui-base 0.7.3 path source: {expected}")
 
 
 if __name__ == "__main__":

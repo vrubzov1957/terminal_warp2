@@ -36,8 +36,8 @@ command -v uv >/dev/null 2>&1 || {
   exit 1
 }
 uv run --project tools/icons python tools/icons/generate_icons.py
-./scripts/prepare-gpui-component-semantic-patch.sh >/dev/null
-./scripts/verify-gpui-component-resolution.sh
+./scripts/prepare-gpui-base-semantic-patch.sh >/dev/null
+./scripts/verify-gpui-base-resolution.sh
 
-echo "Nexus Terminal development environment is ready (exact gpui-component patch prepared and resolution verified)."
+echo "Nexus Terminal development environment is ready (exact gpui-base patch prepared and resolution verified)."
 

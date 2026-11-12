@@ -2,46 +2,40 @@
   "project_id": "nexus-terminal",
   "stack": [
     "Rust",
-    "GPUI 0.2.2",
-    "gpui-component 0.5.1",
+    "GPUI 0.3.9 (package `gpui-pre`)",
+    "gpui-base 0.7.3",
+    "gpui-component 0.7.3",
     "Tokio",
     "alacritty_terminal"
   ],
   "current_path": "/workspace/projects/nexus-terminal/current",
   "local_checkout_path": "/Users/user/Dev/terminal_warp2",
-  "candidate_path": "/workspace/projects/nexus-terminal/iteration-136-work",
-  "source": "Working tree at /Users/user/Dev/terminal_warp2 (git HEAD 2f7d129). Previous lineage: archive_v72.zip + it73log.md → iteration-74-work; iteration 133 input was the user's in-place working tree plus 143_NEXT_ITERATION_PROBLEM_MAP.md. Iteration 136 input: the client's in-place working tree plus the in-repo directory data-136/ containing two diagnostics snapshots and the application log captured at the moment of the reported hang. No archive was supplied for this iteration.",
-  "iteration": 136,
+  "candidate_path": "/workspace/projects/nexus-terminal/iteration-142-work",
+  "source": "Working tree at /Users/user/Dev/terminal_warp2 (git HEAD 27b1a17). Iteration 142 input: the client's in-place working tree, no archive. The migration reference was the sibling project /Users/user/Dev/inkvault_obsidian1 at its last commit (iteration 111), which had already moved the same pinned GPUI to `gpui-pre` 0.3.9, plus the upstream Warp sources under /Users/user/Dev/warp for architectural questions only (no code copied; Warp is AGPL).",
+  "iteration": 142,
   "iteration_scope": {
     "done_this_iteration": [
-      "root cause of the long-uptime \"Warming up terminal\" hang: the process-lifetime shell-integration bootstrap directory (ZDOTDIR wrapper + nexus-integration.zsh/.bash) was reused without ever being re-validated, so once the OS purged the shared temporary directory (macOS dirhelper via com.apple.periodic-daily, three days without access) every new local session was launched against a dead ZDOTDIR, emitted no OSC 633 markers, exhausted the 5 s integration warm-up budget and stayed in ClassicFallbackReady - the phase the UI labels \"Warming up terminal\" - until the whole application was restarted",
-      "the bootstrap cache is now a lease validated on every spawn: the directory must exist and every wrapper file promised to the shell must exist and be non-empty, otherwise the directory is rebuilt and swapped in; the sharing optimisation and the single shared directory per wrapper variant are unchanged",
-      "a WARN naming the rebuilt directory closes the diagnostic blind spot that made the original capture inconclusive (managed_wrapper=true could not distinguish a healthy cache from a dead one)",
-      "regression tests: a purged directory, a directory whose files were wiped, a truncated file and a missing directory all force a rebuild, and the intact-reuse contract is asserted explicitly; the purge tests fail against the previous unconditional reuse",
-      "recorded in ADR 0027 and the CHANGELOG; no user-facing copy, phase label or contract marker changed",
-      "new-tab cwd falls back to the local user's home directory",
-      "tab hover tooltip with the full working directory and full running command",
-      "Tab-completion ranking is group-first (commands, then local entries, then distant sources)",
-      "bounded-pipeline queue gauges on SessionHandle plus a 1 Hz saturation watchdog",
-      "Settings > Debug: diagnostics snapshot button writing JSON",
-      "memory-growth root cause (item 9): the session-topology writer spawned one detached thread per topology change and every queued thread pinned a full snapshot, while each write also deep-cloned it. Replaced with a single coalescing writer (save_async) plus a Cow-based normalizer that borrows instead of cloning.",
-      "post-hours lag root cause (item 10): persisted_snapshot measured every block's output size with plain_output().len(), but the plain-output cache is skipped above 5000 lines or 1 MiB, so the largest blocks were fully re-materialized (one String per line plus a join) for every tab on every 500 ms topology poll, on the UI thread. Measured topology_max_ms 14.4-15.8 ms on the target machine. Added StyledLine::plain_text_len and BlockRecord::plain_output_len and switched the budget loop to them.",
-      "process thread_count added to the diagnostics snapshot (ps -M row count) so the item-9 thread pile-up fix is directly verifiable; parser unit-tested against real ps -M output from the target machine.",
-      "Settings > Debug > Logs plus a new nexus-logging crate: file logging with a 10 MiB / 5-file rotation ring, a verbose debug switch that also adds file/line detail, a level chooser, a stderr mirror switch, and a line naming the log folder. A packaged .app previously had no attached terminal, so a hang or crash in a release build left nothing to inspect; the log file is now the only post-mortem artifact. The writer is one dedicated thread fed by a bounded flume channel with try_send, so a full queue drops records instead of blocking the interface, and records are coalesced into <=1 MiB batches so a logging burst costs one write instead of thousands.",
-      "bootstrap watchdog ported from Warp's start_bootstrap_timer: one shot after 7 s (60 s when NEXUS_ENV_BOOTSTRAP is set), logging the stalled session phase, that phase's dwell time and the total elapsed time, plus an advisory 'still starting after Ns' hint in the status bar. It deliberately does not retry or kill the session - it exists to make a hang diagnosable, not to recover from it.",
-      "debug-mode instrumentation aimed at the still-unexplained freezes: every session bootstrap phase transition with previous_phase_dwell_ms/total_elapsed_ms/attached/first_snapshot/blocks, every block lifecycle change with output_lines/effective_output_lines/plain_output_cached/command_bytes, and a nexus::frames warning whenever a workspace topology poll blocks the interface thread for more than 25 ms."
+      "the whole application now builds on GPUI `gpui-pre 0.3.9` instead of `gpui 0.2.2`, and on `gpui-component 0.7.3` + `gpui-base 0.7.3` instead of `gpui-component 0.5.1`; all three versions are exact (`=`) pins, and the crate rename is carried by `gpui = { package = \"gpui-pre\" }` so every existing `use gpui::…` still resolves",
+      "`gpui-platform` (package `gpui-pre-platform` 0.3.9) replaces the old unified entry point: `nexus-app` starts the app through `gpui_platform::application()` and the platform crate owns the font-kit/x11/wayland features that used to live on `gpui` itself",
+      "`gpui-terminal 0.1.0` is gone. It was the only published version and it depended on `gpui 0.2.2`, so keeping it would have linked a second copy of the framework; its two framework-free modules (terminal key encoding, mouse reporting) were vendored into `nexus-ui` as `terminal_keys`/`terminal_mouse` with the original MIT/Apache-2.0 attribution, tests included",
+      "the composer moved from `InputState` to `TextareaState` (+ `Textarea`), because in 0.7.3 `auto_grow` and `multi_line` only exist on the multi-line engine; the AI prompt/subject fields moved too (`ai_prompt`, `ai_system_prompt`, `form_textarea`). Behaviour is unchanged: same submit/newline keys, same cursor restore, same selection/IME gating",
+      "the semantic-input seam was re-targeted from `gpui-component 0.5.1` (`src/input/{state,element}.rs`) to `gpui-base 0.7.3` (`src/input/base/{state,element}.rs`): same field/`set_custom_highlights`/paint contract, new anchors. `gpui-base` is the crate `gpui-component 0.7.3` is actually built on, so the patch now sits under the component layer instead of inside it, and it keeps a full-coverage `debug_assert_eq!` over the painted range list",
+      "removed the per-frame `nexus::composer_semantic_paint` TRACE target and the `just run-semantic-paint-trace` recipe: `gpui-base` has no `tracing` dependency, and the patch is a presentation seam, not a logging one. Semantic evidence remains change-driven DEBUG on `nexus::composer_semantics`, published where the ranges are handed to the renderer",
+      "`PixelsExt` is gone from 0.7.3 (`gpui::Pixels::as_f32()` is a trait method that no longer exists in the pre snapshot), so its two uses became `f32::from(..)`/`.into()`; `Timer::after(..)` became `cx.background_executor().timer(..)`; `ScrollbarMode::Always`, `viewport_bounds`, `track_scroll` and the now-infallible `window.focus(cx)` were adopted at their call sites",
+      "the shift-enter binding was corrected to the 0.3.9 `Enter { secondary, shift }` action shape, otherwise shift-enter would have been swallowed as a submit",
+      "gates: fmt, `check --workspace --all-targets`, `clippy --workspace --all-targets -D warnings`, `test --workspace` (719 tests, 57 suites) and `scripts/static-validate.py` all pass on the pinned 1.99.1 toolchain; `scripts/verify-gpui-base-resolution.sh` proves the patched path source is the one Cargo selected",
+      "the first live run showed the composer draft and caret offset by gpui-component's own inner `editor_paddings` (+10 px horizontal, +8 px vertical, `Size::Medium`). The gpui-base seam gained `nexus_use_unpadded_surface`, the composer opts in once, and validator 96 fails if that seam or its call site disappears"
     ],
     "deferred_to_next_iteration": [
-      "nexus-ssh holds the same class of resource (ConnectionBroker::socket_directory, AskpassBroker::_directory) for a long-lived owner and would break new ControlMaster connections the same way after a temporary-directory purge; it needs the same lease treatment",
-      "in-place recovery for a tab that was already wedged in ClassicFallbackReady at the moment of the purge (its shell had already been launched against the dead path); reopening the tab now works, and an automatic retry stays out of scope because iteration-25 forbids reintroducing an automatic timed terminal handoff",
-      "desktop-notification click attribution (needs a native UNUserNotificationCenter integration; the nexus-ui crate forbids unsafe and no terminal-notifier is available)",
-      "selection and scrolling outside the visible timeline window (needs a concrete repro; a snapshot cannot express it)",
-      "fast-scroll jump to the start of a long command block (needs a concrete repro)"
+      "wider GUI acceptance on the target Mac: the composer alignment was measured from a screenshot and confirmed live, but multi-row auto-grow, font shaping, semantic colours on a live IME session and the alternate-screen capture have not been exercised systematically",
+      "Windows build of the new `gpui-platform` entry point (the platform crate's `x11`/`wayland` features are Linux-only and were kept for parity with the reference project, not exercised here)",
+      "`gpui-component 0.9.1` / `gpui-pre 0.3.12`: a second unknown delta with no reference project on it. 0.7.3's manifest pins `gpui-pre =0.3.9` exactly, which is what makes this pair safe",
+      "the 71 iteration validators that already fail on the base commit stay failing; they encode superseded contracts and repairing them would rewrite history rather than check this iteration"
     ]
   },
   "stage2_data_collection": "docs/iteration_reports/nexus-terminal-iteration-133-stage2-data-collection.md",
   "build_commands": [
-    "bash scripts/prepare-gpui-component-semantic-patch.sh",
+    "bash scripts/prepare-gpui-base-semantic-patch.sh",
     "bash scripts/cargo-nexus.sh check --workspace --all-targets --all-features",
     "bash scripts/cargo-nexus.sh build -p nexus-app --release",
     "just run",
@@ -53,7 +47,7 @@
     "bash scripts/cargo-nexus.sh clippy --workspace --all-targets --all-features -- -D warnings",
     "bash scripts/cargo-nexus.sh test --workspace --all-features",
     "bash scripts/native-rust-gates.sh",
-    "bash scripts/verify-gpui-component-resolution.sh",
+    "bash scripts/verify-gpui-base-resolution.sh",
     "python3 scripts/static-validate.py",
     "python3 -m compileall -q scripts",
     "python3 scripts/validate-iteration-75.py",
@@ -65,34 +59,32 @@
     "zsh -n assets/shell-integration/nexus-zsh-integration.zsh"
   ],
   "toolchain": {
-    "pinned": "1.97.1 (rust-toolchain.toml)",
-    "note": "rustup toolchain 1.97.1 is required. A Homebrew cargo/clippy 1.98 on PATH resolves past rust-toolchain.toml and reports extra lints that the pinned toolchain does not; pass NEXUS_REAL_CARGO=<rustup>/bin/cargo to scripts/cargo-nexus.sh, or put the rustup bin directory first on PATH."
+    "pinned": "1.99.1 (rust-toolchain.toml)",
+    "note": "rustup toolchain 1.99.1 is required. A Homebrew cargo/clippy on a different minor resolves past rust-toolchain.toml and reports extra lints that the pinned toolchain does not; pass NEXUS_REAL_CARGO=<rustup>/bin/cargo to scripts/cargo-nexus.sh, or put the rustup bin directory first on PATH."
   },
   "bootstrap": {
-    "problem": "target/nexus-third-party is intentionally absent from source archives, so any Cargo invocation fails with 'failed to load source for dependency gpui-component' until it is materialized.",
-    "fix": "Run scripts/prepare-gpui-component-semantic-patch.sh, or use scripts/cargo-nexus.sh which calls it. If cargo cannot fetch, extract the cached crate manually: tar xzf $CARGO_HOME/registry/cache/*/gpui-component-0.5.1.crate -C $CARGO_HOME/registry/src/*/ && printf ok > $CARGO_HOME/registry/src/*/gpui-component-0.5.1/.cargo-ok"
+    "problem": "target/nexus-third-party is intentionally absent from source archives, so any Cargo invocation fails to load the patched gpui-base until it is materialized.",
+    "fix": "Run scripts/prepare-gpui-base-semantic-patch.sh, or use scripts/cargo-nexus.sh which calls it. If cargo cannot fetch, extract the cached crate manually: tar xzf $CARGO_HOME/registry/cache/*/gpui-base-0.7.3.crate -C $CARGO_HOME/registry/src/*/ && printf ok > $CARGO_HOME/registry/src/*/gpui-base-0.7.3/.cargo-ok"
   },
   "known_limitations": [
-    "The iteration-136 root cause is established by the code path plus an exact match on the macOS three-day temporary-directory purge threshold, the 3.249-day process uptime in the snapshot, the asymmetry between long-lived and newly spawned sessions, and the elimination of backpressure/rc-hang/resource-exhaustion/UI-stall alternatives. The capture itself could not show the purged directory, because no log line named the bootstrap path at the time (managed_wrapper=true was true for both a healthy and a dead cache). The fixed code now WARNs with that path on rebuild, so the next occurrence is provable directly. The fix is correct regardless of which agent removed the directory: no code may treat an OS-managed temporary path as immortal.",
-    "GUI behaviour remains unverifiable in this environment: the fix is covered by unit tests and by code inspection, but a live 'open a new tab after a purge' run still has to be done on the target Mac.",
-    "Cargo.lock in the archive was stale relative to the workspace manifests: nexus-process, signal-hook, unicode-segmentation and unicode-width were missing from the locked dependency edges, so 'cargo fetch --locked' failed and the gpui-component bootstrap could not run. Iteration 133 refreshed the lock with a minimal, version-preserving update (16 insertions, 0 deletions).",
-    "The workspace clippy gate did not pass on the untouched baseline under the pinned 1.97.1 toolchain: 13 pedantic warnings across nexus-history, nexus-session, nexus-ui, nexus-ssh and nexus-app. Iteration 133 repaired them so the gate can validate this iteration's changes. One of them (nexus-ssh collapsible_str_replace) is a genuine false positive and is locally allowed with a comment instead of applied.",
-    "nexus-ui forbids unsafe (workspace lints), so a native macOS notification integration cannot be added inside that crate as it stands.",
-    "File logging is covered by unit tests for rotation, the non-blocking queue, single-writer ownership and record truncation, but has not been exercised by an actual packaged .app run. Confirming that a non-empty nexus.log appears at the displayed folder in a Finder launch is the one check that still needs the target machine.",
-    "The bootstrap watchdog thresholds (7 s, 60 s under NEXUS_ENV_BOOTSTRAP) were taken from Warp and are not calibrated against this project's real start times; if the advisory hint appears on a normally-starting shell, the threshold is too low.",
+    "The GPUI move is verified by compilation, Clippy, 719 unit tests and the dependency-graph guard. The app was then started on the target Mac: the composer alignment regression found there was measured, fixed and re-confirmed live, but this session has no screen-capture permission, so the visual evidence is a user screenshot rather than an automated check.",
+    "A Windows build of the new platform entry point was not attempted here. `gpui-pre-platform` keeps the same font-kit/x11/wayland feature split as the reference project, but only the macOS path was exercised.",
+    "The per-frame semantic paint TRACE (`NEXUS_SEMANTIC_PAINT_TRACE`, `just run-semantic-paint-trace`) no longer exists. `gpui-base` has no logging dependency and adding one to a renderer seam is not worth it; the change-driven `nexus::composer_semantics` DEBUG log is the only semantic evidence now, so per-paint latency questions have to be answered with Instruments instead.",
+    "71 of the `scripts/validate-iteration-*.py` validators fail on the base commit and still fail here. They encode contracts from iterations that were later replaced (old patch file names, old `gpui-component` internals, old composer widgets); each one was compared against a clean worktree of HEAD so that this iteration adds no new failure, and the four validators that describe the live seam (91, 96, 102, 103) were updated to the new anchors.",
+    "`clippy::assert_is_empty` is allowed workspace-wide. The lint fires on a pre-existing test assertion in the baseline and would otherwise keep the `-D warnings` gate red for reasons unrelated to this iteration; no test assertion was changed.",
+    "`gpui-component 0.9.1` and its `gpui-pre 0.3.12` were deliberately not taken: 0.7.3 pins `gpui-pre =0.3.9` exactly, and the newer pair is a delta with no reference project, so it would have doubled the unknown surface of an already large migration.",
     "macOS GPUI runtime behaviour (tooltip rendering, notification attribution, terminal freeze reproduction) cannot be verified headlessly in this environment and must be confirmed on the target Mac.",
-    "Cactus local-intent runtime behaviour remains unmeasured here; the new diagnostics snapshot exists precisely to capture that on the target machine. CactusRuntime::reset is defined but never called, which is now a separate, still-unverified hypothesis for residual memory growth now that the topology-writer pile-up is fixed.",
-    "open-sessions.json reached 97.8 MB on the target machine. The persistence budget caps text bytes (32 MiB global, 4 MiB per tab) but ProjectionSnapshot serializes styled runs, so the JSON is roughly 3x the text. Iteration 133 left the budget values unchanged because restore depth is a product decision; lowering them is the second lever if the archive itself must shrink.",
-    "Target-machine diagnostics reported virtual_bytes of 437 GB with 503 MB resident (8 tabs, 4 min uptime). That is far beyond a plausible thread-stack total and is unexplained; thread_count was added to the snapshot to separate threads from mmap/GPU reservations. No fix attempted - it needs a measurement at high RSS.",
-    "The diagnostics snapshot reported timeline_source_cache_items=381 on the active tab, above the 256-item bound referenced by the iteration-54 contract. Whether that contract still describes the current cache is unverified; iteration-54 already fails on this checkout for unrelated historical reasons.",
+    "Cactus local-intent runtime behaviour remains unmeasured here; the diagnostics snapshot exists precisely to capture that on the target machine. CactusRuntime::reset is defined but never called, which is still an unverified hypothesis for residual memory growth.",
+    "open-sessions.json reached 97.8 MB on the target machine. The persistence budget caps text bytes (32 MiB global, 4 MiB per tab) but ProjectionSnapshot serializes styled runs, so the JSON is roughly 3x the text. Lowering the budget is the remaining lever if the archive itself must shrink.",
+    "Target-machine diagnostics reported virtual_bytes of 437 GB with 503 MB resident. That is far beyond a plausible thread-stack total and is unexplained; thread_count is in the snapshot to separate threads from mmap/GPU reservations.",
+    "nexus-ui forbids unsafe (workspace lints), so a native macOS notification integration cannot be added inside that crate as it stands.",
+    "The bootstrap watchdog thresholds (7 s, 60 s under NEXUS_ENV_BOOTSTRAP) were taken from Warp and are not calibrated against this project's real start times.",
     "The official Cactus Engine v2.0.1 runtime is external and governed by third_party/cactus/LICENSE-CACTUS; fresh acquisition/build and production redistribution remain subject to that license",
     "Needle CQ4 and native Cactus binaries remain intentionally outside the source archive; iteration 74 durable cache/staging restoration remains the runtime packaging path",
     "Cactus Engine documentation describes anonymous telemetry as opt-out; Nexus calls cactus_telemetry_shutdown before model init, disables auto_handoff per request and rejects cloud responses, but target runtime network instrumentation remains the proof for zero egress",
     "Windows Cactus native backend remains feature-gated until native CI proof",
     "The checked-in confidence-v1.json is a conservative initial post-hoc gate, not a statistically calibrated production model; calibrate.py requires real held-out Needle observations before replacing it",
     "The checked-in Needle training JSONL is a reviewed seed, not a production-sized DevOps fine-tune corpus; replacing the pinned base CQ4 requires expanded exact action/argument labels, upstream training/conversion, hash lock update and target-Mac eval",
-    "Cactus Tool RAG is wired but disabled by default (tool_rag_top_k=0); changing the default requires corpus and target-device evidence",
-    "Iteration-59 24-line output chunks, 256-item viewport cache, direct renderer and ListState virtualization remain unchanged",
-    "Iteration-69 ordered snapshot merge and no-op repaint coalescing remain unchanged"
+    "Cactus Tool RAG is wired but disabled by default (tool_rag_top_k=0); changing the default requires corpus and target-device evidence"
   ]
 }

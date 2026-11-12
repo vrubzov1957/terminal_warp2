@@ -111,6 +111,14 @@ def local_package_lock_dependencies() -> None:
     except Exception as error:  # noqa: BLE001
         fail(f"Cargo.lock parse failed: {error}")
         return
+    workspace_renames: dict[str, str] = {}
+    try:
+        root_manifest = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+        for name, value in root_manifest.get("workspace", {}).get("dependencies", {}).items():
+            if isinstance(value, dict) and "package" in value:
+                workspace_renames[name] = value["package"]
+    except Exception:  # noqa: BLE001
+        workspace_renames = {}
     locked_by_name = {
         package.get("name"): package
         for package in lock.get("package", [])
@@ -128,7 +136,14 @@ def local_package_lock_dependencies() -> None:
         expected = set()
         for section in ("dependencies", "dev-dependencies", "build-dependencies"):
             for name, value in data.get(section, {}).items():
-                package = value.get("package", name) if isinstance(value, dict) else name
+                # A `dep.workspace = true` entry inherits the rename declared by the workspace
+                # manifest (`gpui = { package = "gpui-pre", ... }`), and Cargo.lock records the real
+                # package name, so the rename has to be resolved here too.
+                package = (
+                    value.get("package")
+                    if isinstance(value, dict)
+                    else None
+                ) or workspace_renames.get(name, name)
                 expected.add(package)
         locked_names = {str(item).split(" ", 1)[0] for item in locked.get("dependencies", [])}
         missing = sorted(expected - locked_names)
@@ -256,14 +271,21 @@ def terminal_core_contract() -> None:
         return
 
     workspace_dependencies = root_manifest.get("workspace", {}).get("dependencies", {})
-    for dependency in ("gpui-terminal", "alacritty_terminal"):
+    for dependency in ("alacritty_terminal",):
         if dependency not in workspace_dependencies:
             fail(f"terminal-core contract: missing workspace dependency {dependency}")
 
+    # Iteration 142: the PTY key/mouse encoders are Nexus modules, not the `gpui-terminal` crate.
+    # That crate is published only against `gpui 0.2.2`; keeping it would compile a second,
+    # unusable copy of the framework (ADR-0033). The contract is that the encoders still exist and
+    # are the single owner of that wire format, not which crate ships them.
     ui_dependencies = ui_manifest.get("dependencies", {})
-    terminal_dependency = ui_dependencies.get("gpui-terminal")
-    if not (isinstance(terminal_dependency, dict) and terminal_dependency.get("workspace") is True):
-        fail("terminal-core contract: nexus-ui must depend on workspace gpui-terminal")
+    if "gpui-terminal" in ui_dependencies or "gpui-terminal" in workspace_dependencies:
+        fail("terminal-core contract: gpui-terminal must not return (it targets gpui 0.2.2)")
+    ui_lib = (ROOT / "crates/nexus-ui/src/lib.rs").read_text(encoding="utf-8", errors="replace")
+    for module in ("terminal_keys", "terminal_mouse"):
+        if f"mod {module};" not in ui_lib:
+            fail(f"terminal-core contract: nexus-ui must own the {module} encoder module")
 
     pane_source = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(encoding="utf-8", errors="replace")
     session_source = (ROOT / "crates/nexus-session/src/session.rs").read_text(encoding="utf-8", errors="replace")
