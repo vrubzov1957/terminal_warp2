@@ -292,7 +292,13 @@ def terminal_core_contract() -> None:
     surface_source = (ROOT / "crates/nexus-session/src/terminal_surface.rs").read_text(encoding="utf-8", errors="replace")
     if "TerminalSurfaceHandle" not in pane_source:
         fail("terminal-core contract: pane adapter no longer consumes the authoritative terminal surface")
-    if "TerminalSurfaceHandle::new_with_writer" not in session_source:
+    # Iteration 143 routes construction through `new_budgeted_with_writer` so the process-wide
+    # cell budget is claimed at creation; the contract is still a single authoritative surface.
+    constructs_surface = (
+        "TerminalSurfaceHandle::new_with_writer" in session_source
+        or "TerminalSurfaceHandle::new_budgeted_with_writer" in session_source
+    )
+    if not constructs_surface:
         fail("terminal-core contract: session no longer constructs one authoritative terminal surface")
     # The chunk must reach exactly one `Term` through exactly one parser. Iteration 140 feeds it line
     # by line (`advance_observing_scroll`) so the scroll can be measured where each line feed applies;

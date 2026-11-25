@@ -59,6 +59,10 @@ struct ProcessSection {
     /// still useful without it, so a failed probe must never fail the whole export.
     resident_bytes: Option<u64>,
     virtual_bytes: Option<u64>,
+    /// macOS `Physical footprint` in bytes. This is the number Activity Monitor reports and the
+    /// only one that answers "how much does this process cost": RSS can sit at 40 MiB while the
+    /// same process is swapped out at 2.4 GiB. Reading only RSS was the report's §10.12 finding.
+    physical_footprint_bytes: Option<u64>,
     /// Live OS threads. Session-topology persistence used to spawn one detached thread per change,
     /// each pinning a full snapshot, so this is the metric that shows whether that pile-up is gone.
     thread_count: Option<usize>,
@@ -78,6 +82,16 @@ struct TabSection {
     terminal_revision: u64,
     blocks_total: usize,
     blocks_running: usize,
+    block_output_bytes: usize,
+    plain_cache_bytes: usize,
+    restored_blocks: usize,
+    grid_rows: usize,
+    grid_columns: usize,
+    grid_history_rows: usize,
+    grid_row_capacity: usize,
+    grid_reserved_cells: usize,
+    grid_estimated_bytes: usize,
+    row_memo_entries: usize,
     timeline_source_cache_items: usize,
     timeline_paint_cache_items: usize,
     glyph_cache_items: usize,
@@ -144,6 +158,16 @@ fn tab_section(index: usize, active: bool, tab: &TabDiagnostics) -> TabSection {
         terminal_revision: tab.pane.terminal_revision,
         blocks_total: tab.pane.blocks_total,
         blocks_running: tab.pane.blocks_running,
+        block_output_bytes: tab.pane.block_output_bytes,
+        plain_cache_bytes: tab.pane.plain_cache_bytes,
+        restored_blocks: tab.pane.restored_blocks,
+        grid_rows: tab.pane.grid_rows,
+        grid_columns: tab.pane.grid_columns,
+        grid_history_rows: tab.pane.grid_history_rows,
+        grid_row_capacity: tab.pane.grid_row_capacity,
+        grid_reserved_cells: tab.pane.grid_reserved_cells,
+        grid_estimated_bytes: tab.pane.grid_estimated_bytes,
+        row_memo_entries: tab.pane.row_memo_entries,
         timeline_source_cache_items: tab.pane.timeline_source_cache_items,
         timeline_paint_cache_items: tab.pane.timeline_paint_cache_items,
         glyph_cache_items: tab.pane.glyph_cache_items,
@@ -168,6 +192,7 @@ fn process_section() -> ProcessSection {
         pid,
         resident_bytes,
         virtual_bytes,
+        physical_footprint_bytes: nexus_platform_memory::physical_footprint_bytes(pid),
         thread_count: thread_count(pid),
     }
 }
@@ -271,6 +296,16 @@ mod tests {
                 terminal_revision: 42,
                 blocks_total: 7,
                 blocks_running: 1,
+                block_output_bytes: 0,
+                plain_cache_bytes: 0,
+                restored_blocks: 0,
+                grid_rows: 36,
+                grid_columns: 120,
+                grid_history_rows: 100,
+                grid_row_capacity: 120,
+                grid_reserved_cells: 16_320,
+                grid_estimated_bytes: 391_680,
+                row_memo_entries: 4,
                 timeline_source_cache_items: 12,
                 timeline_paint_cache_items: 3,
                 glyph_cache_items: 900,
@@ -310,6 +345,8 @@ mod tests {
         assert_eq!(value["tabs"][0]["channels"][0]["depth"], 128);
         assert_eq!(value["tabs"][0]["channels"][0]["saturation_percent"], 100);
         assert_eq!(value["tabs"][0]["channels"][1]["saturation_percent"], 0);
+        assert_eq!(value["tabs"][0]["grid_reserved_cells"], 16_320);
+        assert_eq!(value["tabs"][0]["row_memo_entries"], 4);
         // A process probe must always yield a pid, even where RSS cannot be read.
         assert_eq!(value["process"]["pid"], std::process::id());
         // The thread probe may be unavailable in a restricted sandbox, but the field must exist.
@@ -319,8 +356,35 @@ mod tests {
                 .expect("process section")
                 .contains_key("thread_count")
         );
+        assert!(
+            value["process"]
+                .as_object()
+                .expect("process section")
+                .contains_key("physical_footprint_bytes")
+        );
 
         let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn footprint_parser_reads_the_current_line_not_the_peak() {
+        let sample = "\
+Process:         nexus-terminal [1076]
+Physical footprint:         2.3G
+Physical footprint (peak):  3.1G
+";
+        assert_eq!(
+            nexus_platform_memory::parse_footprint_bytes(sample),
+            Some(2_469_606_195)
+        );
+        assert_eq!(
+            nexus_platform_memory::parse_footprint_bytes("Physical footprint:  512M\n"),
+            Some(536_870_912)
+        );
+        assert_eq!(
+            nexus_platform_memory::parse_footprint_bytes("no footprint here\n"),
+            None
+        );
     }
 
     /// Real `ps -M` shape captured on the target Mac: one header row, then one row per thread.

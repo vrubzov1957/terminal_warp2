@@ -58,6 +58,12 @@ use std::{
 
 const WORKSPACE_TOPOLOGY_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const WORKSPACE_TOPOLOGY_IDLE_POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// Draft text is persisted on this cadence instead of on every keystroke.
+///
+/// The topology clock runs at 500 ms and used to hash `draft_text`, so typing rebuilt the whole
+/// `PersistedWorkspaceState` (all tabs, all block metadata) and serialized the archive twice a
+/// second. A three-second debounce keeps crash-safety while removing that rewrite storm.
+const WORKSPACE_DRAFT_SAVE_DEBOUNCE: Duration = Duration::from_secs(3);
 /// A topology pass slower than this is a dropped frame on the interface thread.
 const TOPOLOGY_SLOW_PASS: Duration = Duration::from_millis(25);
 const MASCOT_EFFECTIVE_MAX_FPS: u8 = 2;
@@ -66,7 +72,7 @@ const MASCOT_EFFECTIVE_MAX_FPS: u8 = 2;
 /// (ids, timestamps, cwd, status, command) was ~20 KiB across 147 blocks — about 0.07% of the
 /// file. Lowering this cap would discard restored history for no measurable size benefit, so
 /// the byte and per-block-line budgets below are the levers that actually matter.
-const MAX_PERSISTED_BLOCKS_PER_TAB: usize = 500;
+const MAX_PERSISTED_BLOCKS_PER_TAB: usize = 100;
 const MAX_PERSISTED_OUTPUT_PER_TAB: usize = 4 * 1024 * 1024;
 /// Warp's `MAX_SERIALIZED_STYLIZED_OUTPUT_LINES`, adopted verbatim.
 ///
@@ -928,6 +934,9 @@ pub struct WorkspaceView {
     pending_persisted_activation: Option<PendingPersistedActivation>,
     topology_clock_running: bool,
     last_topology_signature: u64,
+    last_draft_signature: u64,
+    last_draft_save_at: Option<Instant>,
+    last_pressure_level: nexus_platform_memory::MemoryPressureLevel,
     background_metrics: WorkspaceBackgroundMetrics,
     tab_scroll: ScrollHandle,
     tab_menu: Option<TabMenuState>,
@@ -1372,6 +1381,9 @@ impl WorkspaceView {
             pending_persisted_activation: None,
             topology_clock_running: false,
             last_topology_signature: 0,
+            last_draft_signature: 0,
+            last_draft_save_at: None,
+            last_pressure_level: nexus_platform_memory::MemoryPressureLevel::Normal,
             background_metrics: WorkspaceBackgroundMetrics::default(),
             tab_scroll: ScrollHandle::new(),
             tab_menu: None,
@@ -1919,9 +1931,30 @@ impl WorkspaceView {
                 let next_interval = this.update_in(cx, |this, _, cx| {
                     let started = Instant::now();
                     let signature = this.topology_signature(cx);
-                    let changed = signature != this.last_topology_signature;
+                    let draft_signature = this.draft_signature(cx);
+                    let topology_changed = signature != this.last_topology_signature;
+                    // Draft-only changes are saved on a slow debounce: the draft belongs in the
+                    // archive, but not at the 500 ms topology cadence.
+                    let draft_due = draft_signature != this.last_draft_signature
+                        && this
+                            .last_draft_save_at
+                            .is_none_or(|at| at.elapsed() >= WORKSPACE_DRAFT_SAVE_DEBOUNCE);
+                    let changed = topology_changed || draft_due;
+                    let pressure = nexus_platform_memory::current_level();
+                    if pressure != this.last_pressure_level {
+                        this.last_pressure_level = pressure;
+                        for tab in &this.tabs {
+                            tab.pane
+                                .update(cx, |pane, cx| pane.handle_memory_pressure(pressure, cx));
+                        }
+                        if pressure.is_critical() {
+                            nexus_platform_memory::relieve_allocator_pressure_in_background();
+                        }
+                    }
                     if changed {
                         this.last_topology_signature = signature;
+                        this.last_draft_signature = draft_signature;
+                        this.last_draft_save_at = Some(Instant::now());
                         // Child status remains visible through normal entity notifications. This
                         // clock is a persistence safety net, so unchanged topology backs off to a
                         // low idle cadence instead of waking the UI thread twice per second forever.
@@ -1960,13 +1993,23 @@ impl WorkspaceView {
             tab.ssh_host_id.map(|id| id.to_string()).hash(&mut hasher);
             if let Some(dormant) = &tab.dormant {
                 dormant.snapshot.generation.hash(&mut hasher);
-                dormant.draft.hash(&mut hasher);
                 true.hash(&mut hasher);
             } else {
                 let pane = tab.pane.read(cx);
                 pane.persistence_generation().hash(&mut hasher);
-                pane.draft_text(cx).hash(&mut hasher);
                 false.hash(&mut hasher);
+            }
+        }
+        hasher.finish()
+    }
+
+    /// Cheap hash of editable drafts only. A change here persists the archive on a multi-second
+    /// debounce instead of rebuilding it on every keystroke.
+    fn draft_signature(&self, cx: &gpui::App) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        for tab in &self.tabs {
+            if tab.dormant.is_none() {
+                tab.pane.read(cx).draft_text(cx).hash(&mut hasher);
             }
         }
         hasher.finish()
@@ -2577,6 +2620,10 @@ impl WorkspaceView {
         let assistant = AiMessage::assistant(String::new());
         let assistant_id = assistant.id;
         self.ai_messages.push(assistant);
+        if self.ai_messages.len() > MAX_AI_MESSAGES {
+            let excess = self.ai_messages.len() - MAX_AI_MESSAGES;
+            self.ai_messages.drain(..excess);
+        }
         self.ai_stream_message_id = Some(assistant_id);
         self.ai_input_tokens = None;
         self.ai_output_tokens = None;
@@ -4284,6 +4331,7 @@ impl WorkspaceView {
                     );
                 }
                 self.transfers.insert(snapshot.id, snapshot);
+                prune_finished_transfers(&mut self.transfers);
                 if refresh_remote_directory {
                     self.refresh_remote_browser(window, cx);
                 }
@@ -13460,6 +13508,34 @@ fn transfer_direction_label(direction: TransferDirection) -> &'static str {
     match direction {
         TransferDirection::Upload => "Upload",
         TransferDirection::Download => "Download",
+    }
+}
+
+/// Terminal-state transfer records kept for the transfers panel. The map used to grow for the
+/// lifetime of the window: one entry per SSH transfer, never removed.
+const MAX_FINISHED_TRANSFERS: usize = 50;
+/// Chat turns kept in the AI panel. The whole vector is cloned into every render and into each
+/// request, so it cannot be unbounded for a window that lives for days.
+const MAX_AI_MESSAGES: usize = 400;
+
+fn prune_finished_transfers(
+    transfers: &mut HashMap<nexus_ssh::TransferId, nexus_ssh::TransferSnapshot>,
+) {
+    let finished = transfers
+        .values()
+        .filter(|transfer| !transfer_state_is_active(transfer.state))
+        .count();
+    let Some(overflow) = finished.checked_sub(MAX_FINISHED_TRANSFERS) else {
+        return;
+    };
+    let mut doomed = transfers
+        .iter()
+        .filter(|(_, transfer)| !transfer_state_is_active(transfer.state))
+        .map(|(id, _)| *id)
+        .take(overflow)
+        .collect::<Vec<_>>();
+    for id in doomed.drain(..) {
+        transfers.remove(&id);
     }
 }
 

@@ -135,6 +135,23 @@ pub fn step_terminal_line_height(value: f32, direction: i8) -> f32 {
     normalize_terminal_line_height(stepped).unwrap_or(TERMINAL_LINE_HEIGHT_DEFAULT)
 }
 
+/// Bytes one `alacritty_terminal::term::cell::Cell` occupies on this build.
+///
+/// `char` (4) + foreground (4) + background (4) + flags (2) + padding + `Option<Arc<CellExtra>>` (8)
+/// rounds to 24. The memory budget has to use this number rather than a per-line guess: a scrollback
+/// row is `capacity × Cell`, not a fixed 256 bytes. Kept here as a constant so the domain crate does
+/// not have to depend on the terminal emulator just to size its own budget.
+pub const TERMINAL_CELL_BYTES: usize = 24;
+/// Allocator header and `Row` bookkeeping charged once per scrollback row.
+pub const TERMINAL_ROW_OVERHEAD_BYTES: usize = 32;
+/// Public ceiling on retained grid history until a dense scrollback format exists. `alacritty`
+/// itself defaults to 10 000; Nexus used to accept 2 000 000, which is what turned one wide pane
+/// into a gigabyte.
+pub const TERMINAL_SCROLLBACK_LINES_MIN: usize = 1_000;
+pub const TERMINAL_SCROLLBACK_LINES_MAX: usize = 10_000;
+pub const TERMINAL_SCROLLBACK_MAX_ESTIMATED_MIB_MIN: usize = 8;
+pub const TERMINAL_SCROLLBACK_MAX_ESTIMATED_MIB_MAX: usize = 256;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TerminalConfig {
@@ -166,8 +183,8 @@ impl Default for TerminalConfig {
             font_family_customized: false,
             font_size: 10.0,
             line_height: TERMINAL_LINE_HEIGHT_DEFAULT,
-            scrollback_lines: 100_000,
-            scrollback_max_estimated_mib: 96,
+            scrollback_lines: 10_000,
+            scrollback_max_estimated_mib: 64,
             cursor_blink: true,
             cursor_style: CursorStyle::Beam,
             running_command_presentation: RunningCommandPresentation::PersistentComposer,
@@ -182,16 +199,37 @@ impl TerminalConfig {
     /// to be available to third-party applications and can silently fall back
     /// to a proportional face in the renderer.
     #[must_use]
-    pub fn effective_scrollback_lines(&self) -> usize {
-        // 256 bytes per logical line is intentionally conservative for styles,
-        // hyperlinks, wide cells and block metadata. The line and byte budgets
-        // are both enforced by selecting the lower cap.
-        let byte_cap = self
-            .scrollback_max_estimated_mib
+    pub fn scrollback_budget_bytes(&self) -> usize {
+        self.scrollback_max_estimated_mib
             .saturating_mul(1024 * 1024)
-            .saturating_div(256)
-            .max(1_000);
+    }
+
+    /// Retained history for a row whose `Vec<Cell>` can hold `row_capacity` cells.
+    ///
+    /// The old formula divided the MiB budget by a flat 256 bytes per *line*. A grid row is
+    /// `capacity × size_of::<Cell>()`; at 268 columns and a doubled `Vec` capacity that is
+    /// 9 600 bytes, i.e. the "96 MiB" ceiling really admitted 0.5–1.1 GiB per pane. The caller
+    /// passes the modelled capacity (see `nexus-session`), so the budget can no longer lie.
+    #[must_use]
+    pub fn effective_scrollback_lines(&self, row_capacity: usize) -> usize {
+        let bytes_per_row = row_capacity
+            .max(1)
+            .saturating_mul(TERMINAL_CELL_BYTES)
+            .saturating_add(TERMINAL_ROW_OVERHEAD_BYTES);
+        let byte_cap = self
+            .scrollback_budget_bytes()
+            .saturating_div(bytes_per_row.max(1));
         self.scrollback_lines.min(byte_cap)
+    }
+
+    /// Conservative retained history for a pane that is currently `columns` wide.
+    ///
+    /// A widening resize lets `Vec::reserve` double the row capacity, so the budget is computed
+    /// against `2 × columns`. That keeps the *next* column of drag inside the same byte ceiling
+    /// instead of adding an unbudgeted step.
+    #[must_use]
+    pub fn effective_scrollback_lines_for_columns(&self, columns: usize) -> usize {
+        self.effective_scrollback_lines(columns.saturating_mul(2))
     }
 
     #[must_use]
@@ -464,6 +502,12 @@ pub struct BlockUiConfig {
     /// Disabled by default to keep the hot timeline header compact and allocation-free.
     pub show_syntax_selector: bool,
     pub max_live_lines: usize,
+    /// Completed blocks retained in one session's snapshot. Older blocks are dropped from the
+    /// timeline, which is what actually frees their frozen output.
+    pub max_retained_blocks: usize,
+    /// Total frozen output bytes retained per session before the oldest completed blocks are
+    /// evicted.
+    pub max_total_output_bytes: usize,
     pub max_materialized_blocks: usize,
     pub max_materialized_lines_per_block: usize,
     pub submit_confirmation_timeout_ms: u64,
@@ -476,7 +520,9 @@ impl Default for BlockUiConfig {
             show_cwd: true,
             show_duration: true,
             show_syntax_selector: false,
-            max_live_lines: 100_000,
+            max_live_lines: 5_000,
+            max_retained_blocks: 500,
+            max_total_output_bytes: 128 * 1024 * 1024,
             max_materialized_blocks: 24,
             max_materialized_lines_per_block: 160,
             submit_confirmation_timeout_ms: 2_000,
@@ -1247,9 +1293,15 @@ impl AppConfig {
             .ok_or_else(|| {
                 ConfigError::Validation("terminal.line_height must be a finite number".to_owned())
             })?;
-        self.terminal.scrollback_lines = self.terminal.scrollback_lines.clamp(1_000, 2_000_000);
+        self.terminal.scrollback_lines = self
+            .terminal
+            .scrollback_lines
+            .clamp(TERMINAL_SCROLLBACK_LINES_MIN, TERMINAL_SCROLLBACK_LINES_MAX);
         self.terminal.scrollback_max_estimated_mib =
-            self.terminal.scrollback_max_estimated_mib.clamp(8, 1_024);
+            self.terminal.scrollback_max_estimated_mib.clamp(
+                TERMINAL_SCROLLBACK_MAX_ESTIMATED_MIB_MIN,
+                TERMINAL_SCROLLBACK_MAX_ESTIMATED_MIB_MAX,
+            );
         if !self.appearance.typography_customized && self.terminal.font_size >= 11.5 {
             self.terminal.font_size = 10.0;
         }
@@ -1269,7 +1321,12 @@ impl AppConfig {
         trim_url_in_place(&mut self.updates.manifest_url);
         self.security.max_osc_payload_bytes =
             self.security.max_osc_payload_bytes.clamp(1_024, 1_048_576);
-        self.blocks.max_live_lines = self.blocks.max_live_lines.clamp(1_000, 1_000_000);
+        self.blocks.max_live_lines = self.blocks.max_live_lines.clamp(1_000, 100_000);
+        self.blocks.max_retained_blocks = self.blocks.max_retained_blocks.clamp(10, 10_000);
+        self.blocks.max_total_output_bytes = self
+            .blocks
+            .max_total_output_bytes
+            .clamp(8 * 1024 * 1024, 512 * 1024 * 1024);
         self.blocks.max_materialized_blocks = self.blocks.max_materialized_blocks.clamp(10, 500);
         self.blocks.max_materialized_lines_per_block = self
             .blocks
@@ -1460,7 +1517,7 @@ mod tests {
         let encoded = toml::to_string(&value).expect("serialize");
         let decoded: AppConfig = toml::from_str(&encoded).expect("parse");
         assert_eq!(decoded.terminal.term, "xterm-256color");
-        assert_eq!(decoded.blocks.max_live_lines, 100_000);
+        assert_eq!(decoded.blocks.max_live_lines, 5_000);
         assert!(!decoded.blocks.show_syntax_selector);
         assert_eq!(decoded.ergonomics.history.max_entries, 1_000_000);
         assert!(decoded.git_review.enabled);
@@ -1687,5 +1744,54 @@ keep_command_bar_for_short_commands = false
         let saved = toml::to_string(&migrated).expect("serialize migrated config");
         assert!(!saved.contains("keep_command_bar_for_short_commands"));
         assert!(saved.contains("running_command_presentation = \"warp_like\""));
+    }
+
+    #[test]
+    fn scrollback_budget_uses_real_cell_cost_not_a_flat_256_bytes() {
+        let config = TerminalConfig::default();
+        // 10 000 lines at 268 columns with a doubled capacity is 10 000 × 536 × 24 ≈ 128 MiB,
+        // so the 64 MiB budget must select fewer rows instead of pretending 10 000 fits.
+        let rows = config.effective_scrollback_lines(268 * 2);
+        assert!(rows < 10_000, "unexpected rows: {rows}");
+        let bytes = rows * (268 * 2 * TERMINAL_CELL_BYTES + TERMINAL_ROW_OVERHEAD_BYTES);
+        assert!(
+            bytes <= config.scrollback_budget_bytes(),
+            "budget exceeded: {bytes} > {}",
+            config.scrollback_budget_bytes()
+        );
+        // The old 256-byte formula would have admitted the full 100k line setting at any width.
+        assert_eq!(config.effective_scrollback_lines(53 * 2), 10_000);
+    }
+
+    #[test]
+    fn iteration_143_scrollback_and_block_limits_are_hard_capped() {
+        let mut config = AppConfig::default();
+        config.terminal.scrollback_lines = 2_000_000;
+        config.terminal.scrollback_max_estimated_mib = 4_096;
+        config.blocks.max_live_lines = 1_000_000;
+        config.blocks.max_retained_blocks = 1_000_000;
+        config.blocks.max_total_output_bytes = usize::MAX;
+        let config = config.validated().expect("bounded config");
+        assert_eq!(
+            config.terminal.scrollback_lines,
+            TERMINAL_SCROLLBACK_LINES_MAX
+        );
+        assert_eq!(
+            config.terminal.scrollback_max_estimated_mib,
+            TERMINAL_SCROLLBACK_MAX_ESTIMATED_MIB_MAX
+        );
+        assert_eq!(config.blocks.max_live_lines, 100_000);
+        assert_eq!(config.blocks.max_retained_blocks, 10_000);
+        assert_eq!(config.blocks.max_total_output_bytes, 512 * 1024 * 1024);
+    }
+
+    #[test]
+    fn iteration_143_defaults_fit_the_memory_budget() {
+        let config = AppConfig::default().validated().expect("default config");
+        assert_eq!(config.terminal.scrollback_lines, 10_000);
+        assert_eq!(config.terminal.scrollback_max_estimated_mib, 64);
+        assert_eq!(config.blocks.max_live_lines, 5_000);
+        assert_eq!(config.blocks.max_retained_blocks, 500);
+        assert_eq!(config.blocks.max_total_output_bytes, 128 * 1024 * 1024);
     }
 }

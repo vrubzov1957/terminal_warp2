@@ -3926,6 +3926,7 @@ version = "0.3.0"
 dependencies = [
  "directories",
  "nexus-domain",
+ "nexus-platform-memory",
  "serde",
  "serde_json",
  "tempfile",
@@ -3969,6 +3970,7 @@ dependencies = [
  "gpui-pre-platform",
  "nexus-domain",
  "nexus-logging",
+ "nexus-platform-memory",
  "nexus-process",
  "nexus-ssh",
  "nexus-ui",
@@ -4173,6 +4175,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexus-platform-memory"
+version = "0.3.0"
+
+[[package]]
 name = "nexus-policy"
 version = "0.3.0"
 dependencies = [
@@ -4330,6 +4336,7 @@ dependencies = [
  "nexus-mascot",
  "nexus-mcp",
  "nexus-picker",
+ "nexus-platform-memory",
  "nexus-policy",
  "nexus-process",
  "nexus-project-workspace",

@@ -20,6 +20,7 @@ nexus-process = { path = "../nexus-process" }
 nexus-ui = { path = "../nexus-ui" }
 nexus-ssh = { path = "../nexus-ssh" }
 nexus-logging = { path = "../nexus-logging" }
+nexus-platform-memory = { path = "../nexus-platform-memory" }
 flume.workspace = true
 serde_json.workspace = true
 tracing.workspace = true

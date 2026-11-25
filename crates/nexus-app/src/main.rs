@@ -49,6 +49,12 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     let launch_feed = start_launch_feed();
+    // One background probe for the process footprint. It is started here, not in a library, so
+    // tests and tooling never pay for it; the workspace reads the published level on its topology
+    // clock and releases caches when the process approaches the memory budget.
+    let _memory_pressure_monitor = nexus_platform_memory::MemoryPressureMonitor::start(
+        nexus_platform_memory::DEFAULT_MONITOR_INTERVAL,
+    );
     // A reopened window restores the user's session set; the directory this process was started
     // with is a property of the launch, not of every later window it opens.
     let reopen_launch = LaunchRequest::default();

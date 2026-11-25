@@ -719,6 +719,9 @@ impl TranscriptBuffer {
             {
                 runs.pop();
             }
+            for run in &mut runs {
+                run.compact_cell_widths();
+            }
             result.push(StyledLine {
                 runs,
                 wrapped: false,
@@ -983,7 +986,8 @@ mod tests {
         }
         let text_line = text.styled_lines().remove(0);
         assert_eq!(text_line.plain_text(), "A☁B");
-        assert_eq!(text_line.runs[0].cell_widths, vec![1, 1, 1]);
+        // All-one widths are compacted away; the cursor column is the observable width proof.
+        assert!(text_line.runs[0].cell_widths.is_empty());
 
         let mut emoji = TranscriptBuffer::new(TranscriptLimits::default());
         for character in "A☁️B".chars() {
@@ -1004,7 +1008,7 @@ mod tests {
         }
         let line = transcript.styled_lines().remove(0);
         assert_eq!(line.plain_text(), "A☁️B");
-        assert_eq!(line.runs[0].cell_widths, vec![1, 1, 1]);
+        assert!(line.runs[0].cell_widths.is_empty());
         assert_eq!(transcript.cursor_col, 3);
     }
 
@@ -1049,7 +1053,14 @@ mod tests {
             .styled_lines()
             .into_iter()
             .flat_map(|line| line.runs.into_iter())
-            .flat_map(|run| run.cell_widths.into_iter())
+            .flat_map(|run| {
+                if run.cell_widths.is_empty() {
+                    // All-one widths are compacted away; expand them back for this assertion.
+                    vec![1; run.text.chars().count()]
+                } else {
+                    run.cell_widths
+                }
+            })
             .collect::<Vec<_>>();
         assert_eq!(widths, vec![1, 1, 2, 2, 1]);
         assert_eq!(
@@ -1075,7 +1086,7 @@ mod tests {
         let lines = transcript.styled_lines();
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].plain_text(), "ab☁️☁️Z");
-        assert_eq!(lines[0].runs[0].cell_widths, vec![1, 1, 1, 1, 1]);
+        assert!(lines[0].runs[0].cell_widths.is_empty());
         assert_eq!(transcript.cursor_col, 5);
     }
 

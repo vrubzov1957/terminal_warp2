@@ -384,13 +384,6 @@ impl SessionTopologyStore {
         // schema-current, tab-count-bounded, index-valid state. Borrowing in that case avoids a
         // deep clone of every tab's output, which is a multi-megabyte allocation per write.
         let normalized = normalize_for_write(state);
-        let bytes = serde_json::to_vec(&*normalized)?;
-        if bytes.len() as u64 > MAX_TOPOLOGY_FILE_BYTES {
-            return Err(SessionTopologyError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "session topology exceeds the 128 MiB safety limit",
-            )));
-        }
         let temporary = path.with_extension("json.tmp");
         let mut file = OpenOptions::new()
             .create(true)
@@ -398,9 +391,28 @@ impl SessionTopologyStore {
             .write(true)
             .open(&temporary)?;
         secure_topology_file(&temporary)?;
-        file.write_all(&bytes)?;
+        // Serialize straight into the file. `serde_json::to_vec` allocated one contiguous buffer
+        // the size of the whole archive — 58 MiB in the measured profile — on every save, which is
+        // what left the `Malloc Large (empty)` step behind. A `BufWriter` keeps the peak at its
+        // 64 KiB buffer and the counter enforces the same safety limit without buffering.
+        {
+            let mut writer =
+                CountingWriter::new(std::io::BufWriter::new(&mut file), MAX_TOPOLOGY_FILE_BYTES);
+            if let Err(error) = serde_json::to_writer(&mut writer, &*normalized) {
+                drop(writer);
+                let _ = fs::remove_file(&temporary);
+                return Err(error.into());
+            }
+            writer.flush()?;
+        }
         file.sync_all()?;
         fs::rename(&temporary, path)?;
+        // A multi-megabyte archive leaves freed allocator pages behind even though the BufWriter
+        // kept the live peak small. Returning them off-thread keeps the footprint flat after the
+        // save instead of waiting for the next OS pressure event.
+        if fs::metadata(path).is_ok_and(|metadata| metadata.len() > 8 * 1024 * 1024) {
+            nexus_platform_memory::relieve_allocator_pressure_in_background();
+        }
         Ok(())
     }
 
@@ -466,6 +478,45 @@ impl SessionTopologyStore {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error.into()),
         }
+    }
+}
+
+/// Write adapter that fails once a serialization exceeds `limit` bytes.
+///
+/// This replaces the pre-flight `to_vec` size check: the document is written straight to the file
+/// and the counter stops an unexpectedly large archive without ever holding it in memory.
+struct CountingWriter<W> {
+    inner: W,
+    written: u64,
+    limit: u64,
+}
+
+impl<W> CountingWriter<W> {
+    fn new(inner: W, limit: u64) -> Self {
+        Self {
+            inner,
+            written: 0,
+            limit,
+        }
+    }
+}
+
+impl<W: Write> Write for CountingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let next = self.written.saturating_add(buf.len() as u64);
+        if next > self.limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "session topology exceeds the 128 MiB safety limit",
+            ));
+        }
+        let written = self.inner.write(buf)?;
+        self.written = self.written.saturating_add(written as u64);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
     }
 }
 

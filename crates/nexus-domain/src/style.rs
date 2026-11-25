@@ -112,10 +112,10 @@ pub struct StyledRun {
     /// output fills this vector once in the terminal model; synthetic/read-only UI lines may
     /// leave it empty and use the renderer fallback.
     ///
-    /// Deliberately **not** trimmed when it is populated: reflow treats a non-empty vector
-    /// as authoritative, so dropping it would change how restored output wraps. An empty
-    /// vector is omitted because the reader already treats that as "no authoritative data".
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Never serialized: the archive already carries the text, and a restore can derive widths
+    /// with `unicode-width`. All-one vectors are additionally dropped in memory by
+    /// [`StyledRun::compact_cell_widths`].
+    #[serde(default, skip_serializing)]
     pub cell_widths: Vec<u8>,
 }
 
@@ -125,6 +125,21 @@ pub struct StyledLine {
     pub runs: Vec<StyledRun>,
     #[serde(skip_serializing_if = "is_false")]
     pub wrapped: bool,
+}
+
+impl StyledRun {
+    /// Drop a width vector that carries no information.
+    ///
+    /// `cell_widths` used to keep one byte per grapheme for every run, i.e. a second copy of the
+    /// text on top of `String`, and the persistence format wrote it out too. For a monospace
+    /// terminal the overwhelmingly common case is "every grapheme is one column"; readers already
+    /// fall back to `unicode-width` when the vector is empty, so that case can be erased. Wide and
+    /// zero-width runs keep their authoritative widths.
+    pub fn compact_cell_widths(&mut self) {
+        if !self.cell_widths.is_empty() && self.cell_widths.iter().all(|width| *width == 1) {
+            self.cell_widths = Vec::new();
+        }
+    }
 }
 
 impl StyledLine {
@@ -182,6 +197,27 @@ mod tests {
     }
 
     #[test]
+    fn all_one_cell_widths_are_compacted_away() {
+        let mut narrow = StyledRun {
+            text: "plain".to_owned(),
+            style: TextStyle::default(),
+            hyperlink: None,
+            cell_widths: vec![1, 1, 1, 1, 1],
+        };
+        narrow.compact_cell_widths();
+        assert!(narrow.cell_widths.is_empty());
+
+        let mut wide = StyledRun {
+            text: "寬x".to_owned(),
+            style: TextStyle::default(),
+            hyperlink: None,
+            cell_widths: vec![2, 1],
+        };
+        wide.compact_cell_widths();
+        assert_eq!(wide.cell_widths, vec![2, 1]);
+    }
+
+    #[test]
     fn a_default_style_serializes_to_an_empty_object() {
         // The whole point of omitting defaults: an unstyled run must not carry a 160-byte
         // style object into the session archive.
@@ -213,8 +249,15 @@ mod tests {
             cell_widths: vec![1, 2, 1],
         };
         let json = serde_json::to_string(&styled).expect("serialize styled run");
+        assert!(
+            !json.contains("cell_widths"),
+            "widths are derived, not archived"
+        );
         let restored: StyledRun = serde_json::from_str(&json).expect("deserialize styled run");
-        assert_eq!(restored, styled);
+        assert!(restored.cell_widths.is_empty());
+        assert_eq!(restored.text, styled.text);
+        assert_eq!(restored.style, styled.style);
+        assert_eq!(restored.hyperlink, styled.hyperlink);
 
         let unstyled = StyledRun {
             text: "plain".to_owned(),

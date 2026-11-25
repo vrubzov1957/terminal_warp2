@@ -14,6 +14,39 @@ const DEFAULT_OSC_LIMIT: usize = 32 * 1024;
 const MAX_DIAGNOSTICS: usize = 100;
 const MAX_CATALOG_ITEMS: usize = 10_000;
 const MAX_STARTUP_SNAPSHOT_LINES: usize = 256;
+/// Fallback retention for callers that do not pass one (`with_defaults`, tests).
+const DEFAULT_RETENTION: BlockRetention = BlockRetention {
+    max_blocks: 500,
+    max_output_bytes: 128 * 1024 * 1024,
+};
+
+/// Bounds on completed block output retained by one projection.
+///
+/// The snapshot used to only ever `push` blocks. "Delete block" and clear-history wrote a
+/// `removed_from_timeline` flag, so the frozen `Arc<Vec<StyledLine>>` stayed reachable forever.
+/// These two limits are what make the block side of the memory budget real.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BlockRetention {
+    pub max_blocks: usize,
+    pub max_output_bytes: usize,
+}
+
+impl Default for BlockRetention {
+    fn default() -> Self {
+        DEFAULT_RETENTION
+    }
+}
+
+/// Rough retained size of one block: one `Cell`-equivalent per retained column plus the plain cache.
+fn retained_block_bytes(block: &BlockRecord) -> usize {
+    let columns = usize::from(block.output_terminal_columns.unwrap_or(80).max(1));
+    block
+        .output
+        .len()
+        .saturating_mul(columns)
+        .saturating_mul(nexus_domain::TERMINAL_CELL_BYTES)
+        .saturating_add(block.plain_output_cache.as_deref().map_or(0, str::len))
+}
 
 #[derive(Clone, Debug)]
 #[allow(clippy::large_enum_variant)] // Public API: boxing Snapshot would be a breaking type change.
@@ -28,6 +61,7 @@ pub enum ProjectionEvent {
 pub struct ProjectionEngine {
     parser: Parser,
     performer: SemanticPerformer,
+    retention: BlockRetention,
 }
 
 impl std::fmt::Debug for ProjectionEngine {
@@ -62,7 +96,17 @@ impl ProjectionEngine {
                 max_osc_payload_bytes.clamp(1_024, 1_048_576),
                 allow_file_links,
             ),
+            retention: DEFAULT_RETENTION,
         }
+    }
+
+    /// Override the completed-block retention budget (from `blocks.*` config).
+    pub fn set_retention(&mut self, retention: BlockRetention) -> &mut Self {
+        self.retention = BlockRetention {
+            max_blocks: retention.max_blocks.max(1),
+            max_output_bytes: retention.max_output_bytes.max(1),
+        };
+        self
     }
 
     #[must_use]
@@ -284,8 +328,60 @@ impl ProjectionEngine {
             .find(|block| block.id == block_id)
         {
             block.flags.removed_from_timeline = true;
+            // The flag hides the block; dropping the data is what actually frees memory. The UI
+            // rebuilds its timeline from the visible snapshot on the same generation bump.
+            block.output = Arc::new(Vec::new());
+            block.plain_output_cache = None;
+            block.output_start_line = block.output_total_lines;
             self.performer.bump_generation(true);
         }
+    }
+
+    /// Evict the oldest completed blocks until both retention limits hold.
+    ///
+    /// Returns how many blocks were dropped. Running blocks are never evicted: the active command
+    /// still owns the cursor and its frozen output arrives at completion.
+    pub fn enforce_retention(&mut self) -> usize {
+        let mut total = self
+            .performer
+            .snapshot
+            .blocks
+            .iter()
+            .map(retained_block_bytes)
+            .sum::<usize>();
+        let mut removed = 0usize;
+        while self.performer.snapshot.blocks.len() > self.retention.max_blocks
+            || total > self.retention.max_output_bytes
+        {
+            let Some(index) = self
+                .performer
+                .snapshot
+                .blocks
+                .iter()
+                .position(|block| !block.is_running())
+            else {
+                break;
+            };
+            let freed = retained_block_bytes(&self.performer.snapshot.blocks[index]);
+            self.performer.snapshot.blocks.remove(index);
+            total = total.saturating_sub(freed);
+            removed += 1;
+        }
+        if removed > 0 {
+            self.performer.bump_generation(true);
+        }
+        removed
+    }
+
+    /// Bytes currently retained by completed-block output (diagnostics only).
+    #[must_use]
+    pub fn retained_output_bytes(&self) -> usize {
+        self.performer
+            .snapshot
+            .blocks
+            .iter()
+            .map(retained_block_bytes)
+            .sum()
     }
 
     #[must_use]
@@ -317,6 +413,7 @@ impl ProjectionEngine {
         if self.performer.snapshot.active_block.is_none() {
             self.performer.flush_startup_snapshot();
         }
+        self.enforce_retention();
         self.performer
             .snapshot
             .bounded_clone(usize::MAX, usize::MAX)
@@ -368,6 +465,7 @@ impl ProjectionEngine {
             truncated_before,
             terminal_columns,
         );
+        self.enforce_retention();
         self.performer.bump_generation(true);
         true
     }
@@ -1030,6 +1128,11 @@ impl SemanticPerformer {
     fn clear_visual_history(&mut self) {
         for block in &mut self.snapshot.blocks {
             block.flags.removed_from_timeline = true;
+            // Clearing history has to release the frozen output, not just hide it: the old flag
+            // kept every byte reachable for the lifetime of the session.
+            block.output = Arc::new(Vec::new());
+            block.plain_output_cache = None;
+            block.output_start_line = block.output_total_lines;
         }
         self.snapshot.visual_epoch = self.snapshot.visual_epoch.wrapping_add(1);
         self.bump_generation(true);
@@ -1930,7 +2033,7 @@ mod tests {
         );
         let lines = engine.performer.startup_transcript.styled_lines();
         assert_eq!(lines[0].runs[0].cell_widths.first().copied(), Some(2));
-        assert_eq!(lines[1].runs[0].cell_widths.first().copied(), Some(1));
+        assert!(lines[1].runs[0].cell_widths.is_empty());
     }
 
     #[test]
@@ -1948,5 +2051,57 @@ mod tests {
             InteractionMode::ClassicTerminalFallback
         );
         assert!(!engine.integration_timeout());
+    }
+
+    #[test]
+    fn remove_block_releases_frozen_output_instead_of_only_hiding_it() {
+        let mut engine = engine();
+        advance_trusted_marker(&mut engine, "A");
+        advance_trusted_marker(&mut engine, "B");
+        let block_id = engine.submit_command(&command("seq 1 10"));
+        advance_trusted_marker(&mut engine, "C");
+        let lines = (0..10)
+            .map(|index| plain_line(format!("line {index}")))
+            .collect();
+        assert!(engine.freeze_completed_output(block_id, Arc::new(lines), 0, 10, false, Some(80),));
+        assert!(!engine.snapshot().blocks[0].output.is_empty());
+        engine.remove_block(block_id);
+        let snapshot = engine.snapshot();
+        assert!(snapshot.blocks[0].flags.removed_from_timeline);
+        assert!(snapshot.blocks[0].output.is_empty());
+        assert!(snapshot.blocks[0].plain_output_cache.is_none());
+    }
+
+    #[test]
+    fn completed_blocks_are_evicted_at_the_retention_count() {
+        let mut engine = engine();
+        engine.set_retention(BlockRetention {
+            max_blocks: 2,
+            max_output_bytes: 1024 * 1024,
+        });
+        for _ in 0..5 {
+            engine.record_empty_prompt(CommandSource::Typed);
+        }
+        let snapshot = engine.snapshot();
+        assert_eq!(snapshot.blocks.len(), 2);
+    }
+
+    #[test]
+    fn completed_blocks_are_evicted_at_the_retention_byte_budget() {
+        let mut engine = engine();
+        engine.set_retention(BlockRetention {
+            max_blocks: 100,
+            max_output_bytes: 1,
+        });
+        advance_trusted_marker(&mut engine, "A");
+        advance_trusted_marker(&mut engine, "B");
+        let block_id = engine.submit_command(&command("generate"));
+        advance_trusted_marker(&mut engine, "C");
+        advance_trusted_marker(&mut engine, "D");
+        let lines = (0..10)
+            .map(|index| plain_line(format!("line {index}")))
+            .collect();
+        assert!(engine.freeze_completed_output(block_id, Arc::new(lines), 0, 10, false, Some(80),));
+        assert!(engine.snapshot().blocks.is_empty());
     }
 }

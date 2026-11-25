@@ -1,0 +1,11 @@
+[package]
+name = "nexus-platform-memory"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+
+# Intentionally not inheriting `[workspace.lints]`: this is the one crate that must call the
+# macOS allocator C API (`malloc_zone_pressure_relief`), and the workspace forbids `unsafe`.

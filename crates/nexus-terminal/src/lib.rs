@@ -8,7 +8,7 @@ mod projection;
 mod synchronized_output;
 mod transcript;
 
-pub use projection::{ProjectionEngine, ProjectionEvent};
+pub use projection::{BlockRetention, ProjectionEngine, ProjectionEvent};
 pub use synchronized_output::{
     SynchronizedOutputConfig, SynchronizedOutputFlushReason, SynchronizedOutputFrame,
     SynchronizedOutputFramer,

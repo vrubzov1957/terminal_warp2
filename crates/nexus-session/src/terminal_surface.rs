@@ -22,7 +22,10 @@ use nexus_domain::{
 use parking_lot::Mutex;
 use std::{
     collections::{HashMap, VecDeque},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -120,6 +123,164 @@ impl Dimensions for TerminalSize {
     }
 }
 
+/// Process-wide ceiling on cells reserved by live grids.
+///
+/// A per-pane byte budget is not enough: six 10 000-line panes at 268 columns are still ~370 MiB
+/// of cells. This is the "global cell budget" from the memory report (~4 M cells ≈ 96 MiB at the
+/// 24-byte `Cell`). Panes reserve their current `history × row_capacity`; a pane that cannot fit
+/// gets a shorter history instead of pushing the process over the ceiling.
+const GLOBAL_GRID_CELL_BUDGET: usize = 4_000_000;
+static GLOBAL_GRID_CELLS_IN_USE: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Clone, Copy, Debug)]
+pub struct GridBudget {
+    limit: usize,
+    global: bool,
+}
+
+impl GridBudget {
+    #[must_use]
+    pub const fn global() -> Self {
+        Self {
+            limit: GLOBAL_GRID_CELL_BUDGET,
+            global: true,
+        }
+    }
+
+    /// Unbounded budget for tests and embedders that own their own accounting.
+    #[must_use]
+    pub const fn unlimited() -> Self {
+        Self {
+            limit: usize::MAX,
+            global: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn limit_cells(self) -> usize {
+        self.limit
+    }
+
+    fn try_reserve(self, cells: usize) -> bool {
+        if !self.global {
+            return true;
+        }
+        let mut used = GLOBAL_GRID_CELLS_IN_USE.load(Ordering::Relaxed);
+        loop {
+            let next = used.saturating_add(cells);
+            if next > self.limit {
+                return false;
+            }
+            match GLOBAL_GRID_CELLS_IN_USE.compare_exchange_weak(
+                used,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => used = actual,
+            }
+        }
+    }
+
+    fn release(self, cells: usize) {
+        if self.global && cells > 0 {
+            GLOBAL_GRID_CELLS_IN_USE.fetch_sub(cells, Ordering::AcqRel);
+        }
+    }
+
+    #[must_use]
+    pub fn used_cells(self) -> usize {
+        if self.global {
+            GLOBAL_GRID_CELLS_IN_USE.load(Ordering::Relaxed)
+        } else {
+            0
+        }
+    }
+}
+
+/// Live grid accounting for diagnostics.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TerminalGridStats {
+    pub rows: usize,
+    pub columns: usize,
+    pub history_rows: usize,
+    /// Modelled `Vec<Cell>` capacity per retained row. It can be twice the column count because
+    /// `Vec::reserve` doubles, which is exactly why the old 256-byte-per-line budget was wrong.
+    pub row_capacity: usize,
+    /// `(history_rows + screen_rows) × row_capacity`.
+    pub reserved_cells: usize,
+    /// Materialized rows currently cached for the live frame.
+    pub row_memo_entries: usize,
+}
+
+fn row_bytes(row_capacity: usize) -> usize {
+    row_capacity
+        .max(1)
+        .saturating_mul(nexus_domain::TERMINAL_CELL_BYTES)
+        .saturating_add(nexus_domain::TERMINAL_ROW_OVERHEAD_BYTES)
+}
+
+/// `Vec<T>` growth for an already allocated row: the new capacity is the larger of twice the old
+/// one and the requested length. `alacritty`'s `Row::grow` ends in `resize_with`, which is exactly
+/// this reserve.
+fn grown_row_capacity(current: usize, columns: usize) -> usize {
+    if columns <= current {
+        current
+    } else {
+        columns.max(current.saturating_mul(2))
+    }
+}
+
+fn reserved_cells(history: usize, screen_rows: usize, row_capacity: usize) -> usize {
+    history
+        .saturating_add(screen_rows)
+        .saturating_mul(row_capacity)
+}
+
+/// Retained history that fits both the byte budget and the process-wide cell budget.
+///
+/// Returns the history and the exact number of cells that were reserved, so release can never
+/// subtract cells this surface did not own. The cell budget is claimed here; a failed claim shrinks
+/// this pane's history rather than letting the process exceed the global ceiling.
+fn budgeted_history(
+    line_limit: usize,
+    byte_budget: usize,
+    row_capacity: usize,
+    screen_rows: usize,
+    budget: GridBudget,
+) -> (usize, usize) {
+    let by_bytes = if byte_budget == usize::MAX {
+        line_limit
+    } else {
+        byte_budget.saturating_div(row_bytes(row_capacity).max(1))
+    };
+    let mut history = line_limit.min(by_bytes);
+    if !budget.global {
+        return (history, reserved_cells(history, screen_rows, row_capacity));
+    }
+    loop {
+        let cells = reserved_cells(history, screen_rows, row_capacity);
+        if budget.try_reserve(cells) {
+            return (history, cells);
+        }
+        if history == 0 {
+            // Even the screen does not fit the ceiling. Reserve nothing and report an empty
+            // reservation; the pane still works, it just contributes no claim it cannot back.
+            return (0, 0);
+        }
+        let remaining = budget.limit_cells().saturating_sub(budget.used_cells());
+        let fit = remaining / row_capacity.max(1);
+        history = fit.min(history.saturating_sub(1));
+    }
+}
+
+impl Drop for TerminalSurfaceState {
+    fn drop(&mut self) {
+        self.budget.release(self.budget_cells);
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct BlockAnchor {
     absolute_line: i64,
@@ -169,7 +330,12 @@ const TERMINAL_REPLY_BYTES_LIMIT: usize = 64 * 1024;
 /// Upper bound on memoized row materializations. Long sessions keep appending rows to
 /// scrollback; past this cap the memo clears and the next frame rebuilds from scratch,
 /// which is exactly today's behavior, so correctness never depends on the cap.
-const TERMINAL_ROW_MEMO_ENTRY_LIMIT: usize = 128 * 1024;
+///
+/// Iteration 143 lowered this from 128k entries: each entry owns a full `StyledLine` (runs,
+/// strings and width metadata), so the old cap allowed ~50–65 MiB per pane of materialized rows
+/// that only the next live frame could ever read. 8k covers the tallest realistic viewport plus
+/// its damage window; the memo is also cleared when a block is frozen.
+const TERMINAL_ROW_MEMO_ENTRY_LIMIT: usize = 8 * 1024;
 
 /// Above this captured-row count the post-reflow relocation scan stops being negligible
 /// during interactive drags; those carries keep the exact frozen shapes.
@@ -220,7 +386,9 @@ impl RowMaterializationMemo {
             self.entries.remove(&absolute);
         }
         if self.entries.len() > TERMINAL_ROW_MEMO_ENTRY_LIMIT {
-            self.entries.clear();
+            // Rebuild instead of `clear()`: clearing keeps the bucket array at its high-water
+            // size, which is the same retention the materialized entries had.
+            self.entries = HashMap::new();
         }
     }
 }
@@ -281,6 +449,17 @@ impl EventListener for SurfaceEvents {
 struct TerminalSurfaceState {
     term: Term<SurfaceEvents>,
     parser: Processor,
+    /// The exact `alacritty` config the term was built with. `set_options` is how the retained
+    /// history is reduced before a widening resize, so the modified config has to stay in sync.
+    surface_config: AlacrittyConfig,
+    /// Configured line ceiling (before the byte budget is applied).
+    line_limit: usize,
+    /// Per-pane byte budget for grid cells; `usize::MAX` for unbudgeted constructors.
+    byte_budget: usize,
+    /// Modelled `Vec<Cell>` capacity per row, reconstructed from every resize.
+    row_capacity: usize,
+    budget: GridBudget,
+    budget_cells: usize,
     revision: u64,
     geometry_epoch: u64,
     /// Monotone count of rows that have ever scrolled off the top of the visible grid.
@@ -399,7 +578,13 @@ impl std::fmt::Debug for TerminalSurfaceHandle {
 impl TerminalSurfaceHandle {
     #[must_use]
     pub fn new(dimensions: TerminalDimensions, scrollback_lines: usize) -> Self {
-        Self::new_inner(dimensions, scrollback_lines, None)
+        Self::new_inner(
+            dimensions,
+            scrollback_lines,
+            usize::MAX,
+            GridBudget::unlimited(),
+            None,
+        )
     }
 
     #[must_use]
@@ -408,20 +593,55 @@ impl TerminalSurfaceHandle {
         scrollback_lines: usize,
         pty_writer: flume::Sender<Vec<u8>>,
     ) -> Self {
-        Self::new_inner(dimensions, scrollback_lines, Some(pty_writer))
+        Self::new_inner(
+            dimensions,
+            scrollback_lines,
+            usize::MAX,
+            GridBudget::unlimited(),
+            Some(pty_writer),
+        )
+    }
+
+    /// Budgeted constructor used by real sessions.
+    ///
+    /// `line_limit` is the configured line ceiling and `byte_budget` the scrollback MiB budget.
+    /// The surface owns the arithmetic from here: it models the per-row `Vec<Cell>` capacity and
+    /// reserves cells from the process-wide [`GridBudget`], so both limits are enforced at
+    /// creation and again before every resize.
+    #[must_use]
+    pub fn new_budgeted_with_writer(
+        dimensions: TerminalDimensions,
+        line_limit: usize,
+        byte_budget: usize,
+        budget: GridBudget,
+        pty_writer: flume::Sender<Vec<u8>>,
+    ) -> Self {
+        Self::new_inner(
+            dimensions,
+            line_limit,
+            byte_budget,
+            budget,
+            Some(pty_writer),
+        )
     }
 
     fn new_inner(
         dimensions: TerminalDimensions,
-        scrollback_lines: usize,
+        line_limit: usize,
+        byte_budget: usize,
+        budget: GridBudget,
         pty_writer: Option<flume::Sender<Vec<u8>>>,
     ) -> Self {
+        let size = TerminalSize::from(dimensions);
+        let row_capacity = size.columns();
+        let (history, budget_cells) =
+            budgeted_history(line_limit, byte_budget, row_capacity, size.rows, budget);
         let config = AlacrittyConfig {
-            scrolling_history: scrollback_lines,
+            scrolling_history: history,
             ..AlacrittyConfig::default()
         };
         let events = SurfaceEvents::default();
-        let mut term = Term::new(config, &TerminalSize::from(dimensions), events.clone());
+        let mut term = Term::new(config.clone(), &size, events.clone());
         // A freshly built grid reports Full damage once for state nobody observed. Reset it
         // here so the first live chunk yields Partial rows for the active-extent tracker.
         term.reset_damage();
@@ -429,6 +649,12 @@ impl TerminalSurfaceHandle {
             inner: Arc::new(Mutex::new(TerminalSurfaceState {
                 term,
                 parser: Processor::new(),
+                surface_config: config,
+                line_limit,
+                byte_budget,
+                row_capacity,
+                budget,
+                budget_cells,
                 revision: 1,
                 geometry_epoch: 1,
                 scroll_total: 0,
@@ -662,6 +888,11 @@ impl TerminalSurfaceHandle {
         {
             state.reflow_carryover = None;
         }
+        // The block's output is frozen in the projection now. Memoized rows existed only to make
+        // live frames cheap; keeping up to 8k materialized lines per pane after completion is the
+        // "row memo" retention the report calls out.
+        state.row_memo.entries.clear();
+        state.last_incremental_frame = None;
     }
 
     /// The returned revision is advisory, like [`TerminalSurfaceHandle::advance`].
@@ -680,7 +911,32 @@ impl TerminalSurfaceHandle {
         {
             return state.revision;
         }
+        // Capture the running block's still-resolvable output *before* the retention budget may
+        // shrink the scrollback: losing those rows here would silently truncate a live command.
         let planned_carryover = plan_reflow_carryover(&mut state, max_live_lines);
+        // The resize ratchet fix (report §10.1.1, variant B): `Row::grow` ends in
+        // `Vec::resize_with`, so growing 200 → 268 columns doubles each row's capacity to 400.
+        // Model that capacity and cut the retained history *before* applying the new width, so the
+        // step happens against the byte budget instead of on top of it. A 100k-line pane can no
+        // longer gain half a gigabyte from one column of drag.
+        let new_capacity = grown_row_capacity(state.row_capacity, size.columns());
+        state.budget.release(state.budget_cells);
+        let (new_history, budget_cells) = budgeted_history(
+            state.line_limit,
+            state.byte_budget,
+            new_capacity,
+            size.rows,
+            state.budget,
+        );
+        state.budget_cells = budget_cells;
+        state.row_capacity = new_capacity;
+        if state.surface_config.scrolling_history != new_history {
+            state.surface_config.scrolling_history = new_history;
+            let config = state.surface_config.clone();
+            // Also updates the inactive grid while an alternate-screen program owns the display,
+            // which is the hidden primary history that used to double during a resize.
+            state.term.set_options(config);
+        }
         state.term.resize(size);
         // Reflow marks the whole grid damaged; no observer saw that state, so reset it to
         // keep the next chunk's Partial rows meaningful for the active-extent tracker.
@@ -725,6 +981,64 @@ impl TerminalSurfaceHandle {
             pixel_width: 0,
             pixel_height: 0,
         }
+    }
+
+    /// Live grid accounting for the diagnostics snapshot.
+    #[must_use]
+    pub fn grid_stats(&self) -> TerminalGridStats {
+        let state = self.inner.lock();
+        TerminalGridStats {
+            rows: state.term.screen_lines(),
+            columns: state.term.columns(),
+            history_rows: state.term.grid().history_size(),
+            row_capacity: state.row_capacity,
+            reserved_cells: reserved_cells(
+                state.term.grid().history_size(),
+                state.term.screen_lines(),
+                state.row_capacity,
+            ),
+            row_memo_entries: state.row_memo.entries.len(),
+        }
+    }
+
+    /// Release cached row materializations without touching grid content.
+    ///
+    /// Called on memory-pressure warnings and after a block is frozen; the next frame simply
+    /// re-materializes the visible rows.
+    pub fn clear_row_memo(&self) {
+        let mut state = self.inner.lock();
+        state.row_memo.entries.clear();
+        state.last_incremental_frame = None;
+    }
+
+    /// Reduce retained history to `keep_lines` (never below zero) and re-account the budget.
+    ///
+    /// Used by the memory-pressure reaction for panes that are not visible. The scrollbar reads
+    /// only the screen (`frame_for_viewport`), so this cannot blank the transcript: completed
+    /// output lives in the block projection.
+    #[must_use]
+    pub fn trim_history(&self, keep_lines: usize) -> usize {
+        let mut state = self.inner.lock();
+        let history = state
+            .term
+            .grid()
+            .history_size()
+            .min(keep_lines)
+            .min(state.line_limit);
+        if state.surface_config.scrolling_history == history {
+            return history;
+        }
+        state.surface_config.scrolling_history = history;
+        let config = state.surface_config.clone();
+        state.term.set_options(config);
+        state.budget.release(state.budget_cells);
+        let cells = reserved_cells(history, state.term.screen_lines(), state.row_capacity);
+        state.budget_cells = if !state.budget.global || state.budget.try_reserve(cells) {
+            cells
+        } else {
+            0
+        };
+        history
     }
 
     /// Snapshot only the currently relevant visual tail. Completed history is frozen once from
@@ -1365,7 +1679,7 @@ fn snapshot_rows_incremental(
             .entries
             .insert(absolute, Arc::new(line.clone()));
         if state.row_memo.entries.len() > TERMINAL_ROW_MEMO_ENTRY_LIMIT {
-            state.row_memo.entries.clear();
+            state.row_memo.entries = HashMap::new();
         }
         let index = lines.len();
         match &mut changed {
@@ -1466,6 +1780,9 @@ fn styled_line_from_grid(term: &Term<SurfaceEvents>, line: i32) -> StyledLine {
         }
     }
 
+    for run in &mut runs {
+        run.compact_cell_widths();
+    }
     StyledLine { runs, wrapped }
 }
 
@@ -2943,5 +3260,54 @@ mod tests {
             frozen_texts.iter().any(|text| text.contains("frame-11")),
             "the finished block must keep the last redraw: {frozen_texts:?}"
         );
+    }
+
+    #[test]
+    fn row_capacity_growth_models_vec_doubling() {
+        // These numbers come from `alacritty_terminal`'s `Row::grow` → `Vec::resize_with`.
+        assert_eq!(grown_row_capacity(200, 201), 400);
+        assert_eq!(grown_row_capacity(200, 268), 400);
+        assert_eq!(grown_row_capacity(268, 269), 536);
+        assert_eq!(grown_row_capacity(270, 271), 540);
+        // Narrowing never releases capacity, which is why the model keeps the high-water value.
+        assert_eq!(grown_row_capacity(400, 300), 400);
+    }
+
+    #[test]
+    fn widening_resize_cuts_history_before_it_costs_more() {
+        let budget = 8 * 1024 * 1024;
+        let (narrow, _) = budgeted_history(10_000, budget, 200, 50, GridBudget::unlimited());
+        let (wide, _) = budgeted_history(10_000, budget, 400, 50, GridBudget::unlimited());
+        assert!(wide < narrow, "history must shrink when capacity doubles");
+        assert!(narrow * (200 * 24 + 32) <= budget);
+        assert!(wide * (400 * 24 + 32) <= budget);
+    }
+
+    #[test]
+    fn grid_stats_report_capacity_not_just_columns() {
+        let surface = TerminalSurfaceHandle::new(
+            TerminalDimensions {
+                cols: 200,
+                rows: 40,
+                pixel_width: 0,
+                pixel_height: 0,
+            },
+            10_000,
+        );
+        let before = surface.grid_stats();
+        // `resize` keeps the surface unbudgeted here, but the capacity model still moves.
+        surface.resize(
+            TerminalDimensions {
+                cols: 268,
+                rows: 40,
+                pixel_width: 0,
+                pixel_height: 0,
+            },
+            10_000,
+        );
+        let after = surface.grid_stats();
+        assert_eq!(after.columns, 268);
+        assert_eq!(after.row_capacity, 400);
+        assert!(after.row_capacity > before.row_capacity);
     }
 }

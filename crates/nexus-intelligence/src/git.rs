@@ -119,6 +119,23 @@ pub struct GitContextService {
     failures: Arc<Mutex<HashMap<PathBuf, FailureState>>>,
 }
 
+/// Distinct working directories kept in the git-context cache. One entry per visited cwd with no
+/// eviction was the report's §10.10 finding; 32 covers an active multi-project workspace.
+const MAX_GIT_CONTEXT_CACHE_ENTRIES: usize = 32;
+
+fn trim_context_cache(cache: &mut HashMap<PathBuf, CachedContext>) {
+    while cache.len() > MAX_GIT_CONTEXT_CACHE_ENTRIES {
+        let Some(oldest) = cache
+            .iter()
+            .min_by_key(|(_, cached)| cached.stored_at)
+            .map(|(path, _)| path.clone())
+        else {
+            break;
+        };
+        cache.remove(&oldest);
+    }
+}
+
 #[derive(Debug)]
 struct GitJob {
     request: GitRequest,
@@ -188,13 +205,17 @@ impl GitContextService {
             return Err(GitError::CircuitOpen);
         }
         let context = query_context(cwd, timeout, include_ahead_behind)?;
-        self.cache.lock().insert(
-            cwd.to_path_buf(),
-            CachedContext {
-                value: context.clone(),
-                stored_at: Instant::now(),
-            },
-        );
+        {
+            let mut cache = self.cache.lock();
+            cache.insert(
+                cwd.to_path_buf(),
+                CachedContext {
+                    value: context.clone(),
+                    stored_at: Instant::now(),
+                },
+            );
+            trim_context_cache(&mut cache);
+        }
         self.failures.lock().remove(cwd);
         Ok(context)
     }
@@ -273,13 +294,17 @@ fn worker_loop(
             job.request.include_ahead_behind,
         ) {
             Ok(context) => {
-                cache.lock().insert(
-                    job.request.cwd.clone(),
-                    CachedContext {
-                        value: context.clone(),
-                        stored_at: Instant::now(),
-                    },
-                );
+                {
+                    let mut cache = cache.lock();
+                    cache.insert(
+                        job.request.cwd.clone(),
+                        CachedContext {
+                            value: context.clone(),
+                            stored_at: Instant::now(),
+                        },
+                    );
+                    trim_context_cache(&mut cache);
+                }
                 failures.lock().remove(&job.request.cwd);
                 let _ = job.result.send(Ok(GitResponse {
                     request_id: job.request.request_id,

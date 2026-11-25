@@ -237,7 +237,8 @@ struct TabCompletionIntent {
 
 /// Upper bound for automatic directory descents started by one Tab press chain.
 const MAX_TAB_COMPLETION_DESCEND_DEPTH: u8 = 8;
-
+/// Upper bound on blocks a restored archive may put back into a pane (Warp persists 100/session).
+const MAX_RESTORED_BLOCKS_PER_PANE: usize = 100;
 #[derive(Clone, Debug)]
 struct MiniAppLaunchState {
     summary: SkillSummary,
@@ -3030,6 +3031,18 @@ fn trim_persisted_output_tails(blocks: &mut [BlockRecord], max_lines: usize) {
     }
 }
 
+/// Copy at most [`MAX_RESTORED_BLOCKS_PER_PANE`] of an archive's newest blocks into `target`.
+///
+/// Replaces the contents rather than assuming `target` already has the same length: an archive
+/// may be empty, shorter or far longer than the cap, and `clone_from_slice` aborts on a length
+/// mismatch. That abort ran on the `AppKit` launch callback and killed the app before the first
+/// window could appear, which is why this lives in a function with its own test.
+fn replace_restored_blocks(target: &mut Vec<BlockRecord>, blocks: &[BlockRecord]) {
+    let keep_from = blocks.len().saturating_sub(MAX_RESTORED_BLOCKS_PER_PANE);
+    target.clear();
+    target.extend_from_slice(&blocks[keep_from..]);
+}
+
 fn desktop_completion_notification(
     window_active: bool,
     previous: Option<(BlockId, BlockStatus, Option<i32>)>,
@@ -4368,6 +4381,16 @@ pub(crate) struct PaneDiagnostics {
     pub terminal_revision: u64,
     pub blocks_total: usize,
     pub blocks_running: usize,
+    pub block_output_bytes: usize,
+    pub plain_cache_bytes: usize,
+    pub restored_blocks: usize,
+    pub grid_rows: usize,
+    pub grid_columns: usize,
+    pub grid_history_rows: usize,
+    pub grid_row_capacity: usize,
+    pub grid_reserved_cells: usize,
+    pub grid_estimated_bytes: usize,
+    pub row_memo_entries: usize,
     pub timeline_source_cache_items: usize,
     pub timeline_paint_cache_items: usize,
     pub glyph_cache_items: usize,
@@ -6363,12 +6386,57 @@ impl PaneView {
         self.snapshot.status
     }
 
+    /// React to a process-wide pressure level from the background footprint monitor.
+    ///
+    /// Warning releases derived caches (row memo, last frame) that are rebuilt on the next paint.
+    /// Critical also trims hidden panes' grid history: the transcript is owned by the block
+    /// projection, and `frame_for_viewport` reads only the screen, so this cannot blank output.
+    pub fn handle_memory_pressure(
+        &mut self,
+        level: nexus_platform_memory::MemoryPressureLevel,
+        cx: &mut Context<Self>,
+    ) {
+        if !level.is_warning() {
+            return;
+        }
+        if let Some(surface) = &self.terminal_surface {
+            surface.clear_row_memo();
+            if level.is_critical() {
+                let _ = surface.trim_history(2_000);
+            }
+        }
+        self.terminal_surface_frame = None;
+        cx.notify();
+    }
+
     /// A read-only view of this pane for the on-demand diagnostics snapshot.
     ///
     /// Reads only state the pane already holds, so it is safe to call on a tab that looks frozen:
     /// it cannot block on the terminal pipeline, and it never mutates anything.
     #[must_use]
     pub(crate) fn diagnostics(&self) -> PaneDiagnostics {
+        let grid = self
+            .terminal_surface
+            .as_ref()
+            .map(TerminalSurfaceHandle::grid_stats);
+        let block_output_bytes = self
+            .snapshot
+            .blocks
+            .iter()
+            .map(|block| {
+                block
+                    .output
+                    .len()
+                    .saturating_mul(usize::from(block.output_terminal_columns.unwrap_or(80)))
+                    .saturating_mul(nexus_domain::TERMINAL_CELL_BYTES)
+            })
+            .sum();
+        let plain_cache_bytes = self
+            .snapshot
+            .blocks
+            .iter()
+            .map(|block| block.plain_output_cache.as_deref().map_or(0, str::len))
+            .sum();
         PaneDiagnostics {
             cwd: Some(self.effective_cwd().to_string_lossy().into_owned()),
             bootstrap_phase: self.session_bootstrap_phase.label().to_owned(),
@@ -6386,6 +6454,20 @@ impl PaneView {
                 .iter()
                 .filter(|block| block.is_running())
                 .count(),
+            block_output_bytes,
+            plain_cache_bytes,
+            restored_blocks: self.restored_blocks.len(),
+            grid_rows: grid.map_or(0, |stats| stats.rows),
+            grid_columns: grid.map_or(0, |stats| stats.columns),
+            grid_history_rows: grid.map_or(0, |stats| stats.history_rows),
+            grid_row_capacity: grid.map_or(0, |stats| stats.row_capacity),
+            grid_reserved_cells: grid.map_or(0, |stats| stats.reserved_cells),
+            grid_estimated_bytes: grid.map_or(0, |stats| {
+                stats
+                    .reserved_cells
+                    .saturating_mul(nexus_domain::TERMINAL_CELL_BYTES)
+            }),
+            row_memo_entries: grid.map_or(0, |stats| stats.row_memo_entries),
             timeline_source_cache_items: self.performance_metrics.terminal_source_cache_items,
             timeline_paint_cache_items: self.performance_metrics.terminal_chunk_cache_items,
             glyph_cache_items: self.performance_metrics.glyph_cache_items,
@@ -6431,8 +6513,8 @@ impl PaneView {
             if !block.is_running() {
                 block
                     .plain_output_cache
-                    .as_ref()
-                    .map_or(block.output.len(), String::len)
+                    .as_deref()
+                    .map_or(block.output.len(), str::len)
                     .hash(&mut hasher);
             }
         }
@@ -6451,7 +6533,31 @@ impl PaneView {
         max_output_bytes: usize,
         max_output_lines_per_block: usize,
     ) -> ProjectionSnapshot {
-        let mut snapshot = self.snapshot.clone();
+        // Apply the block cap *before* cloning. `BlockRecord::clone` is cheap now (output is an
+        // `Arc` and the plain cache is `Arc<str>`), but there is no reason to build records that
+        // the drain would drop one line later.
+        let keep_from = self.snapshot.blocks.len().saturating_sub(max_blocks);
+        let source = &self.snapshot;
+        let mut snapshot = ProjectionSnapshot {
+            generation: source.generation,
+            pane_id: source.pane_id,
+            pane_kind: source.pane_kind.clone(),
+            status: source.status,
+            interaction_mode: source.interaction_mode,
+            cwd: source.cwd.clone(),
+            cwd_is_remote: source.cwd_is_remote,
+            remote_cwd_confidence: source.remote_cwd_confidence,
+            title: source.title.clone(),
+            active_block: source.active_block,
+            blocks: source.blocks[keep_from..].to_vec(),
+            startup_lines: source.startup_lines.clone(),
+            modes: source.modes.clone(),
+            shell_integration: source.shell_integration.clone(),
+            shell_catalog: source.shell_catalog.clone(),
+            diagnostics: source.diagnostics.clone(),
+            clipboard_request: source.clipboard_request.clone(),
+            visual_epoch: source.visual_epoch,
+        };
         if snapshot.active_block.is_some() {
             let model = self.timeline_virtual_model.borrow();
             let accumulated = model
@@ -6483,10 +6589,6 @@ impl PaneView {
         snapshot.active_block = None;
         snapshot.status = SessionStatus::Exited;
         snapshot.interaction_mode = InteractionMode::NativePrompt;
-        if snapshot.blocks.len() > max_blocks {
-            let keep_from = snapshot.blocks.len().saturating_sub(max_blocks);
-            snapshot.blocks.drain(..keep_from);
-        }
         trim_persisted_output_tails(&mut snapshot.blocks, max_output_lines_per_block);
         let mut remaining = max_output_bytes;
         for block in snapshot.blocks.iter_mut().rev() {
@@ -6500,8 +6602,8 @@ impl PaneView {
             }
             let bytes = block
                 .plain_output_cache
-                .as_ref()
-                .map_or_else(|| block.plain_output_len(), std::string::String::len);
+                .as_deref()
+                .map_or_else(|| block.plain_output_len(), str::len);
             if bytes <= remaining {
                 remaining = remaining.saturating_sub(bytes);
             } else {
@@ -6523,9 +6625,12 @@ impl PaneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.restored_blocks.clone_from(&snapshot.blocks);
+        // Bound what a restored archive can re-materialize. The archive itself is written at
+        // 100 blocks/tab, but an older file may carry more; keeping every record here would put
+        // the process above its budget before the user types a single character.
+        replace_restored_blocks(&mut self.restored_blocks, &snapshot.blocks);
         if self.snapshot.blocks.is_empty() {
-            self.snapshot.blocks.clone_from(&snapshot.blocks);
+            replace_restored_blocks(&mut self.snapshot.blocks, &snapshot.blocks);
             self.snapshot
                 .startup_lines
                 .clone_from(&snapshot.startup_lines);
@@ -8597,6 +8702,11 @@ impl PaneView {
     fn close_git_review(&mut self, cx: &mut Context<Self>) {
         self.git_review_open = false;
         self.git_review_error = None;
+        // The snapshot can be several megabytes and is re-requested from the service cache on the
+        // next open; keeping it here was one of the unbounded secondary caches in the report.
+        self.git_review_snapshot = None;
+        self.git_review_render_rows = Arc::from(Vec::new());
+        self.git_review_selected_file = 0;
         cx.notify();
     }
 
@@ -10217,7 +10327,7 @@ impl PaneView {
         );
         block.output_start_line = 0;
         block.output_total_lines = block.output.len();
-        block.plain_output_cache = Some(lines.join("\n"));
+        block.plain_output_cache = Some(Arc::<str>::from(lines.join("\n")));
         let exit_code = if result.processes.iter().all(|process| process.success) {
             Some(0)
         } else {
@@ -27652,10 +27762,10 @@ mod tests {
     use super::{
         BLOCK_FILTER_CONTROL_HEIGHT, BLOCK_FILTER_POPOVER_WIDTH, BLOCK_FILTER_TEXT_SIZE,
         BlockFilterMatcher, BlockSyntaxMode, COMPOSER_CHROME_HEIGHT, COMPOSER_MIN_EDITOR_HEIGHT,
-        ComposerVerticalRoute, GitReviewLayout, GitReviewRenderRow, NOTIFICATION_PREVIEW_LIMIT,
-        OverlayPayload, PANE_OWNED_INLINE_REFLOW_LINE_BUDGET, PANE_OWNED_REFLOW_SETTLE_CAP,
-        PANE_OWNED_REFLOW_STARTUP_SETTLE, PromptHistoryNavigation, PromptHistoryStep,
-        SessionBootstrapPhase, SnapshotSemanticRefresh, SyntaxTone,
+        ComposerVerticalRoute, GitReviewLayout, GitReviewRenderRow, MAX_RESTORED_BLOCKS_PER_PANE,
+        NOTIFICATION_PREVIEW_LIMIT, OverlayPayload, PANE_OWNED_INLINE_REFLOW_LINE_BUDGET,
+        PANE_OWNED_REFLOW_SETTLE_CAP, PANE_OWNED_REFLOW_STARTUP_SETTLE, PromptHistoryNavigation,
+        PromptHistoryStep, SessionBootstrapPhase, SnapshotSemanticRefresh, SyntaxTone,
         TERMINAL_GLYPH_ATLAS_VARIANT_LIMIT, TIMELINE_OUTPUT_CHUNK_LINES, TerminalColorToken,
         TerminalFontVariant, TerminalFrameDelta, TerminalGlyphVariant, TerminalPaintColor,
         TerminalRunFragment, TerminalScenePaintCell, TerminalScenePaintChunk,
@@ -27687,16 +27797,16 @@ mod tests {
         output_line_offset_to_item_index, output_replacement_damage, pane_owned_reflow_candidates,
         pane_owned_reflow_geometry_settled, picker_is_composer_inverted, prompt_history_matches,
         pty_resize_is_material, reflow_visible_pane_owned_records, remap_timeline_chunk_index,
-        remove_inserted_newline_before_cursor, restore_timeline_scroll_anchor,
-        running_command_status, selected_timeline_block_ids_for, shell_diagnostics_enabled,
-        skill_gui_arguments, snapped_terminal_cell_width_px, snapshot_has_meaningful_activity,
-        snapshot_repaint_required, snapshot_semantic_refreshes, stabilized_bootstrap_phase,
-        stabilized_terminal_columns, styled_line_display_width, styled_line_fits_terminal_row,
-        styled_line_hard_wrap_ranges, styled_line_slice, styled_line_visual_ranges,
-        styled_run_grapheme_spans, submit_phase_accepts_commands, syntax_highlight_ranges,
-        terminal_ascii_repertoire, terminal_ascii_row_source, terminal_grid_fragments,
-        terminal_hard_wrap_ranges, terminal_row_geometry, terminal_scene_source,
-        timeline_drag_edge_step, timeline_fallback_item_range,
+        remove_inserted_newline_before_cursor, replace_restored_blocks,
+        restore_timeline_scroll_anchor, running_command_status, selected_timeline_block_ids_for,
+        shell_diagnostics_enabled, skill_gui_arguments, snapped_terminal_cell_width_px,
+        snapshot_has_meaningful_activity, snapshot_repaint_required, snapshot_semantic_refreshes,
+        stabilized_bootstrap_phase, stabilized_terminal_columns, styled_line_display_width,
+        styled_line_fits_terminal_row, styled_line_hard_wrap_ranges, styled_line_slice,
+        styled_line_visual_ranges, styled_run_grapheme_spans, submit_phase_accepts_commands,
+        syntax_highlight_ranges, terminal_ascii_repertoire, terminal_ascii_row_source,
+        terminal_grid_fragments, terminal_hard_wrap_ranges, terminal_row_geometry,
+        terminal_scene_source, timeline_drag_edge_step, timeline_fallback_item_range,
         timeline_output_horizontal_padding_px, timeline_overdraw_pixels,
         timeline_selection_range_for, timeline_text_drag_exceeded, transcript_line_selection_range,
         trim_persisted_output_tails, virtual_output_total_lines, workspace_search_overlay_items,
@@ -31271,6 +31381,50 @@ mod tests {
         let mut exact = vec![untouched];
         trim_persisted_output_tails(&mut exact, fitting_len);
         assert_eq!(exact[0].output.len(), fitting_len);
+    }
+
+    /// The launch crash: restoring an archive into a fresh pane reached
+    /// `Vec::clone_from_slice` with an empty destination and a non-empty source, which aborts
+    /// inside the `AppKit` did-finish-launching callback. Restoring must replace the contents and
+    /// keep only the newest `MAX_RESTORED_BLOCKS_PER_PANE` blocks.
+    #[test]
+    fn restored_blocks_are_capped_and_replace_any_target_length() {
+        fn make_blocks(count: usize) -> Vec<BlockRecord> {
+            (0..count)
+                .map(|index| {
+                    BlockRecord::submitted(
+                        SessionId::new(),
+                        nexus_domain::PaneId::new(),
+                        format!("command {index}"),
+                        CommandSource::Typed,
+                        None,
+                        u64::try_from(index).unwrap_or(0),
+                    )
+                })
+                .collect()
+        }
+
+        let archive = make_blocks(MAX_RESTORED_BLOCKS_PER_PANE + 25);
+        let newest = archive.last().map(|block| block.id);
+        let first_kept = archive
+            .get(archive.len() - MAX_RESTORED_BLOCKS_PER_PANE)
+            .map(|block| block.command.clone());
+
+        // A fresh pane has an empty destination, which is the exact crash shape.
+        let mut fresh = Vec::new();
+        replace_restored_blocks(&mut fresh, &archive);
+        assert_eq!(fresh.len(), MAX_RESTORED_BLOCKS_PER_PANE);
+        assert_eq!(fresh.last().map(|block| block.id), newest);
+        assert_eq!(fresh.first().map(|block| block.command.clone()), first_kept);
+
+        // A target that already has a different length is replaced, not appended to.
+        let mut existing = make_blocks(3);
+        replace_restored_blocks(&mut existing, &archive);
+        assert_eq!(existing.len(), MAX_RESTORED_BLOCKS_PER_PANE);
+
+        // An empty archive clears any previous restore instead of leaving stale blocks.
+        replace_restored_blocks(&mut existing, &[]);
+        assert!(existing.is_empty());
     }
 
     #[test]

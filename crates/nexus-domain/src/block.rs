@@ -81,7 +81,11 @@ pub struct BlockRecord {
     /// records deserialize as `None` and retain the adaptive history layout.
     #[serde(default)]
     pub output_terminal_columns: Option<u16>,
-    pub plain_output_cache: Option<String>,
+    /// Derivative of `output`: keeping it in the archive duplicated the whole block text next to
+    /// the styled runs, and cloning a `String` per snapshot duplicated it again in memory. It is
+    /// rebuilt on demand after restore and is never serialized.
+    #[serde(skip)]
+    pub plain_output_cache: Option<Arc<str>>,
     pub flags: BlockFlags,
     pub collapsed: bool,
     pub visual_epoch: u64,
@@ -204,7 +208,7 @@ impl BlockRecord {
         let estimated_bytes = self.plain_output_len();
         self.plain_output_cache = (self.output.len() <= MAX_PLAIN_OUTPUT_CACHE_LINES
             && estimated_bytes <= MAX_PLAIN_OUTPUT_CACHE_BYTES)
-            .then(|| self.render_plain_output());
+            .then(|| Arc::<str>::from(self.render_plain_output()));
     }
 
     pub fn fail_submission(&mut self) {
@@ -233,8 +237,8 @@ impl BlockRecord {
     #[must_use]
     pub fn plain_output(&self) -> String {
         self.plain_output_cache
-            .clone()
-            .unwrap_or_else(|| self.render_plain_output())
+            .as_deref()
+            .map_or_else(|| self.render_plain_output(), str::to_owned)
     }
 
     /// Byte length of [`Self::plain_output`] without materializing it.
@@ -377,6 +381,23 @@ mod tests {
 
         // An empty block contributes nothing rather than underflowing the separator count.
         assert_eq!(frozen_record(Vec::new(), None).plain_output_len(), 0);
+    }
+
+    #[test]
+    fn plain_output_cache_is_derived_and_never_serialized() {
+        let record = frozen_record(
+            vec![StyledLine {
+                runs: vec![grid_run("hello")],
+                wrapped: false,
+            }],
+            Some(5),
+        );
+        assert!(record.plain_output_cache.is_some());
+        let json = serde_json::to_string(&record).expect("serialize record");
+        assert!(!json.contains("plain_output_cache"));
+        let restored: BlockRecord = serde_json::from_str(&json).expect("deserialize record");
+        assert!(restored.plain_output_cache.is_none());
+        assert_eq!(restored.plain_output(), record.plain_output());
     }
 
     #[test]

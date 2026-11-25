@@ -26,6 +26,7 @@ members = [
   "crates/nexus-skills",
   "crates/nexus-update",
   "crates/nexus-logging",
+  "crates/nexus-platform-memory",
   "tools/nexus-mcp-stdio",
 ]
 resolver = "2"

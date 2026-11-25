@@ -226,6 +226,23 @@ struct CachedSnapshot {
     snapshot: GitReviewSnapshot,
 }
 
+/// Repositories × modes kept in the review cache. A snapshot is up to the request's byte cap, so
+/// this is the secondary-cache bound the memory report asked for.
+const MAX_GIT_REVIEW_CACHE_ENTRIES: usize = 16;
+
+fn trim_review_cache(cache: &mut HashMap<CacheKey, CachedSnapshot>) {
+    while cache.len() > MAX_GIT_REVIEW_CACHE_ENTRIES {
+        let Some(oldest) = cache
+            .iter()
+            .min_by_key(|(_, cached)| cached.stored_at)
+            .map(|(key, _)| key.clone())
+        else {
+            break;
+        };
+        cache.remove(&oldest);
+    }
+}
+
 #[derive(Debug)]
 struct GitReviewJob {
     request: GitReviewRequest,
@@ -313,13 +330,17 @@ fn worker_loop(
             job.request.limits,
         ) {
             Ok(snapshot) => {
-                cache.lock().insert(
-                    key,
-                    CachedSnapshot {
-                        stored_at: Instant::now(),
-                        snapshot: snapshot.clone(),
-                    },
-                );
+                {
+                    let mut cache = cache.lock();
+                    cache.insert(
+                        key,
+                        CachedSnapshot {
+                            stored_at: Instant::now(),
+                            snapshot: snapshot.clone(),
+                        },
+                    );
+                    trim_review_cache(&mut cache);
+                }
                 let _ = job.result.send(Ok(GitReviewResponse {
                     request_id: job.request.request_id,
                     generation: job.request.generation,

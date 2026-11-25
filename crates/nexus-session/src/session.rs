@@ -1,5 +1,6 @@
 use crate::{
-    SessionCommand, ShellProfile, TerminalSurfaceHandle, TerminalWakeup, TerminalWakeupReason,
+    GridBudget, SessionCommand, ShellProfile, TerminalSurfaceHandle, TerminalWakeup,
+    TerminalWakeupReason,
 };
 use nexus_domain::{
     AppConfig, BlockId, CommandRejection, CommandSource, PaneId, PreparedCommand,
@@ -446,6 +447,29 @@ impl Drop for SessionControl {
                 let _ = nexus_process::hangup_process_group(pid);
             }
             let _ = self.killer.lock().kill();
+            // A child that ignores SIGHUP (or a wedged PTY) would otherwise keep its nine
+            // worker threads and the whole grid alive forever: "the tab is closed but the process
+            // is still there". Give the graceful path five seconds, then kill the process group.
+            // The watchdog is detached because `Drop` must return immediately.
+            if let Some(pid) = self.child_pid {
+                let _ = thread::Builder::new()
+                    .name(format!("nexus-session-reap-{pid}"))
+                    .spawn(move || {
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        while Instant::now() < deadline {
+                            if !nexus_process::signal_process_group(pid, 0) {
+                                return;
+                            }
+                            thread::sleep(Duration::from_millis(250));
+                        }
+                        if nexus_process::signal_process_group(pid, 9) {
+                            tracing::warn!(
+                                %pid,
+                                "session process group ignored shutdown for 5s; sent SIGKILL"
+                            );
+                        }
+                    });
+            }
         }
     }
 }
@@ -789,9 +813,11 @@ impl SessionManager {
         let (watchdog_guard, watchdog_shutdown) = flume::bounded::<()>(1);
         spawn_channel_watchdog(session_id, gauges.clone(), watchdog_shutdown);
 
-        let terminal_surface = TerminalSurfaceHandle::new_with_writer(
+        let terminal_surface = TerminalSurfaceHandle::new_budgeted_with_writer(
             dimensions,
-            config.terminal.effective_scrollback_lines(),
+            config.terminal.scrollback_lines,
+            config.terminal.scrollback_budget_bytes(),
+            GridBudget::global(),
             writer_tx.clone(),
         );
         // Forced welcome restoration replays the captured SSH MOTD into both the
@@ -856,6 +882,10 @@ impl SessionManager {
             profile.integration_timeout,
             Duration::from_millis(config.blocks.submit_confirmation_timeout_ms),
             config.blocks.max_live_lines,
+            nexus_terminal::BlockRetention {
+                max_blocks: config.blocks.max_retained_blocks,
+                max_output_bytes: config.blocks.max_total_output_bytes,
+            },
             config.security.max_osc_payload_bytes,
             config.security.allow_file_links,
             semantic_rx,
@@ -1710,6 +1740,7 @@ fn spawn_projection_worker(
     integration_timeout: Duration,
     submit_confirmation_timeout: Duration,
     max_live_lines: usize,
+    retention: nexus_terminal::BlockRetention,
     max_osc_payload_bytes: usize,
     allow_file_links: bool,
     bytes_rx: flume::Receiver<Vec<u8>>,
@@ -1733,6 +1764,7 @@ fn spawn_projection_worker(
                     max_osc_payload_bytes,
                     allow_file_links,
                 );
+                engine.set_retention(retention);
                 engine.set_pane_kind(pane_kind.clone());
                 let markers_precede_rows = markers_precede_screen_rows(&pane_kind);
                 // Welcome/MOTD bytes are NOT advanced here because the PTY replays
