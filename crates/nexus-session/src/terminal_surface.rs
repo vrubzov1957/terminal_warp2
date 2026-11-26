@@ -126,11 +126,22 @@ impl Dimensions for TerminalSize {
 /// Process-wide ceiling on cells reserved by live grids.
 ///
 /// A per-pane byte budget is not enough: six 10 000-line panes at 268 columns are still ~370 MiB
-/// of cells. This is the "global cell budget" from the memory report (~4 M cells ≈ 96 MiB at the
-/// 24-byte `Cell`). Panes reserve their current `history × row_capacity`; a pane that cannot fit
-/// gets a shorter history instead of pushing the process over the ceiling.
-const GLOBAL_GRID_CELL_BUDGET: usize = 4_000_000;
+/// of cells. This is the "global cell budget" from the memory report (~12 M cells ≈ 288 MiB at
+/// the 24-byte `Cell`). The budget is divided fairly between the live surfaces and rebalanced
+/// whenever a surface is created or destroyed; no pane is silently starved because it happened to
+/// open third.
+const GLOBAL_GRID_CELL_BUDGET: usize = 12_000_000;
 static GLOBAL_GRID_CELLS_IN_USE: AtomicUsize = AtomicUsize::new(0);
+static GLOBAL_GRID_ACTIVE_SURFACES: AtomicUsize = AtomicUsize::new(0);
+static GRID_BUDGET_EPOCH: AtomicUsize = AtomicUsize::new(0);
+
+fn active_grid_surfaces() -> usize {
+    GLOBAL_GRID_ACTIVE_SURFACES.load(Ordering::Relaxed).max(1)
+}
+
+fn grid_budget_epoch() -> usize {
+    GRID_BUDGET_EPOCH.load(Ordering::Relaxed)
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct GridBudget {
@@ -205,6 +216,10 @@ pub struct TerminalGridStats {
     pub rows: usize,
     pub columns: usize,
     pub history_rows: usize,
+    /// Configured line ceiling before the process-wide fair share is applied.
+    pub history_limit: usize,
+    /// Cells this surface may use under the current fair share.
+    pub budget_share_cells: usize,
     /// Modelled `Vec<Cell>` capacity per retained row. It can be twice the column count because
     /// `Vec::reserve` doubles, which is exactly why the old 256-byte-per-line budget was wrong.
     pub row_capacity: usize,
@@ -259,6 +274,16 @@ fn budgeted_history(
     if !budget.global {
         return (history, reserved_cells(history, screen_rows, row_capacity));
     }
+    // Fair share first: every live surface gets `budget / surface_count` cells, so five panes at
+    // 200 columns can each keep the full 10k-line history instead of the first two taking
+    // everything and the rest reporting zero. The share covers the screen rows too; only the
+    // remainder is available for history.
+    let share = budget.limit_cells().saturating_div(active_grid_surfaces());
+    let screen_cells = screen_rows.saturating_mul(row_capacity);
+    let fair_history = share
+        .saturating_sub(screen_cells)
+        .saturating_div(row_capacity.max(1));
+    history = history.min(fair_history);
     loop {
         let cells = reserved_cells(history, screen_rows, row_capacity);
         if budget.try_reserve(cells) {
@@ -269,15 +294,68 @@ fn budgeted_history(
             // reservation; the pane still works, it just contributes no claim it cannot back.
             return (0, 0);
         }
-        let remaining = budget.limit_cells().saturating_sub(budget.used_cells());
-        let fit = remaining / row_capacity.max(1);
-        history = fit.min(history.saturating_sub(1));
+        history = history.saturating_sub(1);
     }
 }
 
 impl Drop for TerminalSurfaceState {
     fn drop(&mut self) {
         self.budget.release(self.budget_cells);
+        if self.budget.global {
+            GLOBAL_GRID_ACTIVE_SURFACES.fetch_sub(1, Ordering::AcqRel);
+            GRID_BUDGET_EPOCH.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Recompute this surface's fair share after another surface was created or destroyed.
+///
+/// Only the *delta* is reserved or released: releasing the whole reservation first would let a
+/// concurrent surface take the cells and leave this pane at zero, which is the starvation bug.
+fn rebalance_grid_budget(state: &mut TerminalSurfaceState) {
+    let epoch = grid_budget_epoch();
+    if state.budget_epoch_seen == epoch {
+        return;
+    }
+    state.budget_epoch_seen = epoch;
+    if !state.budget.global || state.line_limit == 0 {
+        return;
+    }
+    let share = state
+        .budget
+        .limit_cells()
+        .saturating_div(active_grid_surfaces());
+    let screen_rows = state.term.screen_lines();
+    let screen_cells = screen_rows.saturating_mul(state.row_capacity);
+    let fair_history = share
+        .saturating_sub(screen_cells)
+        .saturating_div(state.row_capacity.max(1))
+        .min(state.desired_history);
+    let current = state.term.grid().history_size().min(state.line_limit);
+    if fair_history > current {
+        let delta_cells = fair_history
+            .saturating_sub(current)
+            .saturating_mul(state.row_capacity);
+        if !state.budget.try_reserve(delta_cells) {
+            return;
+        }
+        state.budget_cells = state.budget_cells.saturating_add(delta_cells);
+        state.surface_config.scrolling_history = fair_history;
+        let config = state.surface_config.clone();
+        state.term.set_options(config);
+    } else if fair_history < current {
+        if state.active_block.is_some() {
+            // Never discard rows a running command can still show; the next frame after the block
+            // finishes will apply the smaller share. Growth is always safe.
+            return;
+        }
+        let keep_cells = reserved_cells(fair_history, screen_rows, state.row_capacity);
+        let release = state.budget_cells.saturating_sub(keep_cells);
+        state.budget.release(release);
+        state.budget_cells = keep_cells;
+        state.surface_config.scrolling_history = fair_history;
+        let config = state.surface_config.clone();
+        state.term.set_options(config);
     }
 }
 
@@ -322,6 +400,122 @@ struct ReflowCarryover {
     block_id: BlockId,
     lines: Vec<StyledLine>,
     truncated_before: bool,
+}
+
+/// Streams rows into the durable output store as they leave the visible primary grid.
+///
+/// `anchor_absolute` is the first logical line of the block. `next_absolute` is the first row not
+/// yet handed to the store; comparing against it makes repeated damage/redraws idempotent. Rows are
+/// buffered here (not in the store queue) so a fast `seq` does not put one message per line on the
+/// channel.
+struct LiveOutputCapture {
+    block_id: BlockId,
+    anchor_absolute: i64,
+    next_absolute: i64,
+    columns: u16,
+    /// Number of rows already handed to (or buffered for) the store. This counter is independent
+    /// of absolute grid ids so a resize/re-anchor cannot restart logical line numbering and make
+    /// the writer mistake fresh rows for duplicates.
+    next_logical: usize,
+    pending_start: usize,
+    pending: Vec<StyledLine>,
+    store: Arc<nexus_output_store::OutputStore>,
+}
+
+const LIVE_CAPTURE_FLUSH_LINES: usize = 256;
+
+impl LiveOutputCapture {
+    fn new(
+        block_id: BlockId,
+        anchor_absolute: i64,
+        columns: u16,
+        store: Arc<nexus_output_store::OutputStore>,
+    ) -> Self {
+        Self {
+            block_id,
+            anchor_absolute,
+            next_absolute: anchor_absolute,
+            columns,
+            next_logical: 0,
+            pending_start: 0,
+            pending: Vec::new(),
+            store,
+        }
+    }
+
+    fn captured_lines(&self) -> usize {
+        self.next_logical
+    }
+
+    fn reanchor(&mut self, anchor_absolute: i64, columns: u16) {
+        // A trusted OSC 133;C boundary or a resize re-anchors the block. Flush the rows that are
+        // already attributed to it, then move the absolute filter window. `next_logical` keeps
+        // increasing: the store's line space is the block's output sequence, not grid coordinates.
+        if anchor_absolute != self.anchor_absolute {
+            self.flush();
+            self.pending.clear();
+            self.anchor_absolute = anchor_absolute;
+            self.next_absolute = anchor_absolute;
+            self.pending_start = self.next_logical;
+        }
+        self.columns = columns;
+    }
+
+    fn push_row(&mut self, term: &Term<SurfaceEvents>, absolute: i64) {
+        if absolute < self.anchor_absolute || absolute < self.next_absolute {
+            return;
+        }
+        if term.grid().history_size() == 0 {
+            return;
+        }
+        let line = styled_line_from_grid(term, -1);
+        self.push_line(absolute, line);
+    }
+
+    fn push_line(&mut self, absolute: i64, line: StyledLine) {
+        if absolute < self.anchor_absolute || absolute < self.next_absolute {
+            return;
+        }
+        if self.pending.is_empty() {
+            self.pending_start = self.next_logical;
+        }
+        self.pending.push(line);
+        self.next_logical = self.next_logical.saturating_add(1);
+        self.next_absolute = absolute.saturating_add(1);
+        if self.pending.len() >= LIVE_CAPTURE_FLUSH_LINES {
+            self.flush();
+        }
+    }
+
+    /// Fill any rows that scrolled without a line feed (`CSI S`, or a chunk that crossed the
+    /// history ring) from the rows that are still in history. `scroll_total` is the post-chunk
+    /// monotone row counter.
+    fn catch_up(&mut self, term: &Term<SurfaceEvents>, scroll_total: i64) {
+        if self.next_absolute >= scroll_total {
+            return;
+        }
+        let history = i64::try_from(term.grid().history_size()).unwrap_or(0);
+        let earliest = scroll_total
+            .saturating_sub(history)
+            .max(self.anchor_absolute);
+        let from = self.next_absolute.max(earliest);
+        for absolute in from..scroll_total {
+            let grid_line =
+                i32::try_from(absolute.saturating_sub(scroll_total)).unwrap_or(i32::MIN);
+            let line = styled_line_from_grid(term, grid_line);
+            self.push_line(absolute, line);
+        }
+        self.flush();
+    }
+
+    fn flush(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let lines = std::mem::take(&mut self.pending);
+        self.store
+            .append_rows(self.block_id, self.pending_start, self.columns, lines);
+    }
 }
 
 const TERMINAL_REPLY_EVENT_LIMIT: usize = 64;
@@ -460,6 +654,9 @@ struct TerminalSurfaceState {
     row_capacity: usize,
     budget: GridBudget,
     budget_cells: usize,
+    /// Configured history before the global fair share is applied.
+    desired_history: usize,
+    budget_epoch_seen: usize,
     revision: u64,
     geometry_epoch: u64,
     /// Monotone count of rows that have ever scrolled off the top of the visible grid.
@@ -473,6 +670,8 @@ struct TerminalSurfaceState {
     scroll_total: i64,
     active_block: Option<BlockId>,
     anchors: HashMap<BlockId, BlockAnchor>,
+    /// Rows already handed to the durable output store for the active block.
+    capture: Option<LiveOutputCapture>,
     reflow_carryover: Option<ReflowCarryover>,
     row_memo: RowMaterializationMemo,
     last_incremental_frame: Option<LastIncrementalFrame>,
@@ -506,19 +705,28 @@ fn leave_dead_alternate_screen(state: &mut TerminalSurfaceState) -> bool {
 
 fn anchor_block_at_cursor_locked(state: &mut TerminalSurfaceState, block_id: BlockId) {
     let cursor_line = i64::from(state.term.grid().cursor.point.line.0);
+    let anchor_absolute = state.scroll_total.saturating_add(cursor_line);
     state.active_block = Some(block_id);
     let geometry_epoch = state.geometry_epoch;
     state.anchors.insert(
         block_id,
         BlockAnchor {
-            absolute_line: state.scroll_total.saturating_add(cursor_line),
-            max_absolute_line: state.scroll_total.saturating_add(cursor_line),
-            min_absolute_line: state.scroll_total.saturating_add(cursor_line),
+            absolute_line: anchor_absolute,
+            max_absolute_line: anchor_absolute,
+            min_absolute_line: anchor_absolute,
             output_boundary_confirmed: true,
             alt_entry_absolute: None,
             geometry_epoch,
         },
     );
+    let columns = u16::try_from(state.term.columns()).unwrap_or(u16::MAX);
+    if let Some(capture) = state
+        .capture
+        .as_mut()
+        .filter(|capture| capture.block_id == block_id)
+    {
+        capture.reanchor(anchor_absolute, columns);
+    }
 }
 
 /// Feed one PTY chunk and report how many rows actually left the top of the primary grid.
@@ -540,21 +748,37 @@ fn advance_observing_scroll(
     term: &mut Term<SurfaceEvents>,
     parser: &mut Processor,
     bytes: &[u8],
+    capture: Option<&mut LiveOutputCapture>,
+    scroll_base: i64,
+    history_limit: usize,
 ) -> i64 {
     let mut scrolled = 0i64;
+    let mut capture = capture;
     let mut rest = bytes;
     while let Some(index) = rest.iter().position(|byte| *byte == b'\n') {
         parser.advance(term, &rest[..index]);
         let row_before_feed = i64::from(term.grid().cursor.point.line.0);
         let alt_before_feed = term.mode().contains(TermMode::ALT_SCREEN);
+        let history_before_feed = term.grid().history_size();
         parser.advance(term, b"\n");
         let alt_after_feed = term.mode().contains(TermMode::ALT_SCREEN);
+        let history_after_feed = term.grid().history_size();
         // An alt-grid feed never moves a primary row id, and a feed that did move the cursor down
         // did not scroll. Everything else pushed one row off the top of the primary screen.
         if !alt_before_feed
             && !alt_after_feed
             && i64::from(term.grid().cursor.point.line.0) == row_before_feed
         {
+            // A scroll region below line 0 rotates the screen without entering history; do not
+            // capture a stale history tail for it. Once the ring is saturated its size stops
+            // growing, so a full history is the only way to tell that the push still happened.
+            let pushed_to_history = history_after_feed > history_before_feed
+                || (history_limit > 0 && history_after_feed >= history_limit);
+            if pushed_to_history && let Some(capture) = capture.as_deref_mut() {
+                // The row that was at grid line 0 before the feed is now `Line(-1)`; its absolute
+                // id is the pre-feed scroll counter plus the pushes already observed.
+                capture.push_row(term, scroll_base.saturating_add(scrolled));
+            }
             scrolled = scrolled.saturating_add(1);
         }
         rest = &rest[index + 1..];
@@ -634,6 +858,18 @@ impl TerminalSurfaceHandle {
     ) -> Self {
         let size = TerminalSize::from(dimensions);
         let row_capacity = size.columns();
+        if budget.global {
+            GLOBAL_GRID_ACTIVE_SURFACES.fetch_add(1, Ordering::AcqRel);
+            GRID_BUDGET_EPOCH.fetch_add(1, Ordering::AcqRel);
+        }
+        let desired_history = {
+            let by_bytes = if byte_budget == usize::MAX {
+                line_limit
+            } else {
+                byte_budget.saturating_div(row_bytes(row_capacity).max(1))
+            };
+            line_limit.min(by_bytes)
+        };
         let (history, budget_cells) =
             budgeted_history(line_limit, byte_budget, row_capacity, size.rows, budget);
         let config = AlacrittyConfig {
@@ -655,11 +891,14 @@ impl TerminalSurfaceHandle {
                 row_capacity,
                 budget,
                 budget_cells,
+                desired_history,
+                budget_epoch_seen: grid_budget_epoch(),
                 revision: 1,
                 geometry_epoch: 1,
                 scroll_total: 0,
                 active_block: None,
                 anchors: HashMap::new(),
+                capture: None,
                 reflow_carryover: None,
                 row_memo: RowMaterializationMemo::new(1, false),
                 last_incremental_frame: None,
@@ -676,11 +915,22 @@ impl TerminalSurfaceHandle {
     pub fn advance(&self, bytes: &[u8]) -> u64 {
         let revision = {
             let mut state = self.inner.lock();
+            rebalance_grid_budget(&mut state);
+            let mut capture = state.capture.take();
+            let scroll_base = state.scroll_total;
+            let history_limit = state.surface_config.scrolling_history;
             let TerminalSurfaceState { term, parser, .. } = &mut *state;
             let alt_screen_before = term.mode().contains(TermMode::ALT_SCREEN);
             let history_before = i64::try_from(term.grid().history_size()).unwrap_or(i64::MAX);
             let cursor_line_before = i64::from(term.grid().cursor.point.line.0);
-            let observed_scroll = advance_observing_scroll(term, parser, bytes);
+            let observed_scroll = advance_observing_scroll(
+                term,
+                parser,
+                bytes,
+                capture.as_mut(),
+                scroll_base,
+                history_limit,
+            );
             let alt_screen_after = state.term.mode().contains(TermMode::ALT_SCREEN);
             let history = i64::try_from(state.term.grid().history_size()).unwrap_or(i64::MAX);
             let cursor_row = i64::from(state.term.grid().cursor.point.line.0);
@@ -789,6 +1039,15 @@ impl TerminalSurfaceHandle {
                     anchor.min_absolute_line = anchor.min_absolute_line.min(reached_min_output);
                 }
             }
+            if history > history_before
+                && let Some(capture) = capture.as_mut()
+            {
+                // `CSI S` and other non-newline scrolls still entered history while the ring had
+                // room. A saturated ring is handled by the per-feed capture path; filling from the
+                // tail here would duplicate rows for scroll regions that never pushed to history.
+                capture.catch_up(&state.term, scroll_total);
+            }
+            state.capture = capture;
             state.revision = state.revision.wrapping_add(1).max(1);
             state.revision
         };
@@ -834,6 +1093,13 @@ impl TerminalSurfaceHandle {
         };
         state.active_block = Some(block_id);
         state.anchors.insert(block_id, anchor);
+        if let Some(mut previous) = state.capture.take() {
+            previous.flush();
+        }
+        let columns = u16::try_from(state.term.columns()).unwrap_or(u16::MAX);
+        state.capture = nexus_output_store::global()
+            .filter(|store| store.is_enabled())
+            .map(|store| LiveOutputCapture::new(block_id, anchor_line, columns, Arc::clone(store)));
         // A new lifecycle never inherits another command's reflow carry-over.
         state.reflow_carryover = None;
         // Anchor points are lifecycle boundaries: damage observed before them belongs to the
@@ -875,8 +1141,28 @@ impl TerminalSurfaceHandle {
         true
     }
 
+    /// Rows the live capture has already handed to the durable store for this block, plus the
+    /// column width used for those rows. Flushes the pending buffer first.
+    #[must_use]
+    pub fn capture_progress(&self, block_id: BlockId) -> Option<(usize, u16)> {
+        let mut state = self.inner.lock();
+        let capture = state
+            .capture
+            .as_mut()
+            .filter(|capture| capture.block_id == block_id)?;
+        capture.flush();
+        Some((capture.captured_lines(), capture.columns))
+    }
+
     pub fn finish_block(&self, block_id: BlockId) {
         let mut state = self.inner.lock();
+        if let Some(mut capture) = state.capture.take() {
+            if capture.block_id == block_id {
+                capture.flush();
+            } else {
+                state.capture = Some(capture);
+            }
+        }
         if state.active_block == Some(block_id) {
             state.active_block = None;
         }
@@ -991,6 +1277,11 @@ impl TerminalSurfaceHandle {
             rows: state.term.screen_lines(),
             columns: state.term.columns(),
             history_rows: state.term.grid().history_size(),
+            history_limit: state.desired_history,
+            budget_share_cells: state
+                .budget
+                .limit_cells()
+                .saturating_div(active_grid_surfaces()),
             row_capacity: state.row_capacity,
             reserved_cells: reserved_cells(
                 state.term.grid().history_size(),
@@ -1163,6 +1454,7 @@ impl TerminalSurfaceHandle {
         trim_trailing_blank_rows: bool,
     ) -> TerminalSurfaceFrame {
         let mut state = self.inner.lock();
+        rebalance_grid_budget(&mut state);
         frame_for_block_locked(
             &mut state,
             max_live_lines,
@@ -1175,6 +1467,7 @@ impl TerminalSurfaceHandle {
     #[must_use]
     pub fn frame_for_viewport(&self) -> TerminalSurfaceFrame {
         let mut state = self.inner.lock();
+        rebalance_grid_budget(&mut state);
         let lines = Arc::new(snapshot_viewport_rows(&state.term));
         let modes = terminal_modes(*state.term.mode());
         let cursor = terminal_cursor_position(&state.term);
@@ -3309,5 +3602,116 @@ mod tests {
         assert_eq!(after.columns, 268);
         assert_eq!(after.row_capacity, 400);
         assert!(after.row_capacity > before.row_capacity);
+    }
+
+    #[test]
+    #[allow(clippy::format_collect)]
+    fn five_wide_panes_all_get_scrollback_instead_of_the_last_three_getting_zero() {
+        let mut surfaces = Vec::new();
+        let dimensions = TerminalDimensions {
+            cols: 200,
+            rows: 51,
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+        for _ in 0..5 {
+            let (writer, _reader) = flume::unbounded();
+            surfaces.push(TerminalSurfaceHandle::new_budgeted_with_writer(
+                dimensions,
+                10_000,
+                96 * 1024 * 1024,
+                GridBudget::global(),
+                writer,
+            ));
+        }
+        let payload = (0..2_000)
+            .map(|index| format!("row {index}\r\n"))
+            .collect::<String>();
+        for surface in &surfaces {
+            surface.advance(payload.as_bytes());
+        }
+        let stats = surfaces
+            .iter()
+            .map(TerminalSurfaceHandle::grid_stats)
+            .collect::<Vec<_>>();
+        for (index, stats) in stats.iter().enumerate() {
+            assert!(
+                stats.history_rows > 0,
+                "pane {index} was starved: {stats:?}"
+            );
+            assert!(
+                stats.history_limit > 0,
+                "pane {index} has a zero configured history: {stats:?}"
+            );
+            assert!(
+                stats.reserved_cells > stats.rows * stats.columns,
+                "pane {index} reserved only the screen: {stats:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::format_collect)]
+    fn live_capture_writes_every_scrolled_row_before_the_ring_rotates() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let store = nexus_output_store::OutputStore::open(
+            nexus_output_store::OutputStoreConfig::at_path(directory.path().join("output.sqlite3")),
+        );
+        let block_id = BlockId::new();
+        let mut term = Term::new(
+            AlacrittyConfig {
+                scrolling_history: 1_000,
+                ..AlacrittyConfig::default()
+            },
+            &TerminalSize { cols: 80, rows: 10 },
+            SurfaceEvents::default(),
+        );
+        let mut parser = Processor::new();
+        let mut capture = LiveOutputCapture::new(block_id, 0, 80, Arc::clone(&store));
+        let payload = (0..300)
+            .map(|index| format!("line {index}\r\n"))
+            .collect::<String>();
+        let scrolled = advance_observing_scroll(
+            &mut term,
+            &mut parser,
+            payload.as_bytes(),
+            Some(&mut capture),
+            0,
+            1_000,
+        );
+        assert!(scrolled >= 250, "expected the output to scroll: {scrolled}");
+        capture.flush();
+        assert!(
+            capture.captured_lines() >= 250,
+            "capture stopped after {} rows",
+            capture.captured_lines()
+        );
+        store.finish_block(
+            nexus_output_store::StoredBlockMeta {
+                block_id,
+                status: "completed".to_owned(),
+                command: "seq 1 300".to_owned(),
+                ..nexus_output_store::StoredBlockMeta::default()
+            },
+            300,
+            80,
+            false,
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            if let Some(line) = store.line(block_id, 0) {
+                assert!(
+                    line.plain_text().contains("line 0"),
+                    "first captured row was {:?}",
+                    line.plain_text()
+                );
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "captured rows never became readable"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 }

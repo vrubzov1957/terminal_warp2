@@ -154,19 +154,38 @@ pub fn physical_footprint_bytes(_pid: u32) -> Option<u64> {
     None
 }
 
-/// Parse the `Physical footprint:` line of `footprint(1)` output (not the `(peak)` line).
+/// Parse the footprint line of `footprint(1)` output (not the `(peak)` line).
+///
+/// macOS 26 and earlier print `Physical footprint: 276 MB`. macOS 27 prints a single header line,
+/// `nexus-terminal [40017]: 64-bit    Footprint: 276 MB (16384 bytes per page)`, so matching only
+/// the old prefix silently disabled the memory-pressure monitor. Both shapes are accepted here.
 #[must_use]
 pub fn parse_footprint_bytes(output: &str) -> Option<u64> {
     let line = output.lines().find(|line| {
-        line.trim_start().starts_with("Physical footprint:") && !line.contains("(peak)")
+        if line.contains("(peak)") {
+            return false;
+        }
+        let trimmed = line.trim_start();
+        trimmed.starts_with("Physical footprint:")
+            || trimmed.contains("Footprint:")
+            || trimmed.contains("footprint:")
     })?;
-    let value = line.split_once(':')?.1.trim();
+    let index = line
+        .rfind("Footprint:")
+        .or_else(|| line.rfind("footprint:"))?
+        + "Footprint:".len();
+    let value = line[index..].trim();
     let split = value
         .find(|character: char| !character.is_ascii_digit() && character != '.')
         .unwrap_or(value.len());
     let (number, unit) = value.split_at(split);
     let number: f64 = number.trim().parse().ok()?;
-    let multiplier = match unit.trim() {
+    let unit = unit
+        .trim()
+        .chars()
+        .take_while(char::is_ascii_alphabetic)
+        .collect::<String>();
+    let multiplier = match unit.as_str() {
         "" | "B" => 1.0,
         "K" | "KB" => 1024.0,
         "M" | "MB" => 1024.0 * 1024.0,
@@ -253,6 +272,12 @@ Physical footprint (peak):  3.1G
         assert_eq!(
             parse_footprint_bytes("Physical footprint:  512M\n"),
             Some(536_870_912)
+        );
+        assert_eq!(
+            parse_footprint_bytes(
+                "nexus-terminal [40017]: 64-bit    Footprint: 276 MB (16384 bytes per page)\n"
+            ),
+            Some(276 * 1024 * 1024)
         );
         assert_eq!(parse_footprint_bytes("no footprint here\n"), None);
     }

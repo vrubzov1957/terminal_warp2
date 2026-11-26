@@ -55,6 +55,10 @@ fn main() -> anyhow::Result<()> {
     let _memory_pressure_monitor = nexus_platform_memory::MemoryPressureMonitor::start(
         nexus_platform_memory::DEFAULT_MONITOR_INTERVAL,
     );
+    // Durable block output. Installed before any window/session exists so the terminal model can
+    // stream rows into it from the first command. The store is fail-open: if the database cannot
+    // be opened, sessions keep the previous in-memory behavior.
+    let _output_store = nexus_output_store::install_default();
     // A reopened window restores the user's session set; the directory this process was started
     // with is a property of the launch, not of every later window it opens.
     let reopen_launch = LaunchRequest::default();
@@ -89,6 +93,9 @@ fn main() -> anyhow::Result<()> {
             .expect("failed to open Nexus Terminal window");
     });
 
+    // `application.run` returns after the event loop quits. Flush the last <256-row capture
+    // buffer so a command that finished just before the user closed the window is not lost.
+    nexus_output_store::flush_global();
     Ok(())
 }
 

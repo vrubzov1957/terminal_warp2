@@ -70,11 +70,24 @@ pub struct BlockRecord {
     pub duration_ms: Option<u64>,
     /// Immutable output for completed/restored history. While a block is running this stays
     /// empty; the UI reads live cells from the authoritative terminal surface for that pane.
+    ///
+    /// For a durable block (see [`Self::output_durable`]) this holds only a bounded preview tail;
+    /// the rest lives in `nexus-output-store` and is loaded on demand by the timeline.
     pub output: Arc<Vec<StyledLine>>,
+    /// First logical line that is still available. It is zero for a complete archive and greater
+    /// than zero for a legacy/restored block whose prefix was dropped.
     #[serde(default)]
     pub output_start_line: usize,
     #[serde(default)]
     pub output_total_lines: usize,
+    /// The complete output body is in the durable store. `output` then holds a preview only and
+    /// `output_start_line` is the first durable logical line.
+    #[serde(default)]
+    pub output_durable: bool,
+    /// Logical line offset of `output[0]` when [`Self::output_durable`] is true. For legacy blocks
+    /// it mirrors `output_start_line`.
+    #[serde(default)]
+    pub output_preview_start: usize,
     /// Terminal column geometry captured when immutable output was frozen directly from the
     /// authoritative terminal grid. `Some` means every `StyledLine` is already one physical
     /// terminal row and must not be hard-wrapped again by the UI. Legacy/restored synthetic
@@ -121,6 +134,8 @@ impl BlockRecord {
             output: Arc::new(Vec::new()),
             output_start_line: 0,
             output_total_lines: 0,
+            output_durable: false,
+            output_preview_start: 0,
             output_terminal_columns: None,
             plain_output_cache: None,
             flags: BlockFlags::default(),
@@ -168,10 +183,38 @@ impl BlockRecord {
     ) {
         self.output = output;
         self.output_start_line = output_start_line;
+        self.output_preview_start = output_start_line;
+        self.output_durable = false;
         self.output_total_lines =
             output_total_lines.max(self.output_start_line.saturating_add(self.output.len()));
         self.output_terminal_columns = terminal_columns.filter(|columns| *columns > 0);
         self.flags.output_truncated_before = truncated_before || self.output_start_line > 0;
+        self.refresh_plain_output_cache();
+    }
+
+    /// Install a bounded preview while the authoritative body lives in the durable store.
+    ///
+    /// `durable_start` is the first logical line the store can serve. `preview_start` is the
+    /// logical line of `preview[0]`; both are zero-based from the block's original anchor. The
+    /// preview is never treated as a truncation: it is an in-memory convenience, not missing data.
+    pub fn set_durable_output(
+        &mut self,
+        preview: Arc<Vec<StyledLine>>,
+        durable_start: usize,
+        preview_start: usize,
+        output_total_lines: usize,
+        truncated_before: bool,
+        terminal_columns: Option<u16>,
+    ) {
+        self.output = preview;
+        self.output_start_line = durable_start;
+        self.output_preview_start = preview_start.max(durable_start);
+        self.output_durable = true;
+        self.output_total_lines = output_total_lines
+            .max(self.output_preview_start.saturating_add(self.output.len()))
+            .max(durable_start);
+        self.output_terminal_columns = terminal_columns.filter(|columns| *columns > 0);
+        self.flags.output_truncated_before = truncated_before || durable_start > 0;
         self.refresh_plain_output_cache();
     }
 
@@ -186,6 +229,11 @@ impl BlockRecord {
     /// never changes which characters the output contains, so copy semantics stay stable
     /// across resizes without re-building megabyte-sized strings on every drag step.
     pub fn reflow_output_to_columns(&mut self, columns: u16) -> bool {
+        if self.output_durable {
+            // Durable rows are stored with their physical width; reflowing the preview would
+            // desynchronize it from the body in SQLite.
+            return false;
+        }
         let Some(previous) = self.output_terminal_columns else {
             return false;
         };
@@ -284,10 +332,16 @@ impl BlockRecord {
             } else {
                 Arc::new(self.output[start..].to_vec())
             },
-            output_start_line: self.output_start_line.saturating_add(start),
+            output_start_line: if self.output_durable {
+                self.output_start_line
+            } else {
+                self.output_start_line.saturating_add(start)
+            },
             output_total_lines: self
                 .output_total_lines
                 .max(self.output_start_line.saturating_add(self.output.len())),
+            output_durable: self.output_durable,
+            output_preview_start: self.output_preview_start.saturating_add(start),
             output_terminal_columns: self.output_terminal_columns,
             plain_output_cache: if start == 0 {
                 self.plain_output_cache.clone()
@@ -303,7 +357,11 @@ impl BlockRecord {
 
     #[must_use]
     pub fn output_end_line(&self) -> usize {
-        self.output_start_line.saturating_add(self.output.len())
+        if self.output_durable {
+            self.output_total_lines
+        } else {
+            self.output_start_line.saturating_add(self.output.len())
+        }
     }
 
     #[must_use]
@@ -347,6 +405,78 @@ mod tests {
         let total = lines.len();
         record.set_materialized_output(Arc::new(lines), 0, total, false, columns);
         record
+    }
+
+    #[test]
+    fn durable_record_keeps_preview_separate_from_the_stored_start() {
+        let mut record = BlockRecord::submitted(
+            SessionId::new(),
+            PaneId::new(),
+            "seq 1 600".to_owned(),
+            CommandSource::Typed,
+            None,
+            1,
+        );
+        record.complete(Some(0), None);
+        let preview = Arc::new(vec![
+            StyledLine {
+                runs: vec![grid_run("line 598")],
+                wrapped: false,
+            },
+            StyledLine {
+                runs: vec![grid_run("line 599")],
+                wrapped: false,
+            },
+        ]);
+        record.set_durable_output(Arc::clone(&preview), 0, 598, 600, false, Some(80));
+        assert!(record.output_durable);
+        assert_eq!(record.output_start_line, 0);
+        assert_eq!(record.output_preview_start, 598);
+        assert_eq!(record.output_total_lines, 600);
+        assert_eq!(record.output_end_line(), 600);
+        assert_eq!(record.output.len(), 2);
+        // The preview is not a truncation: the body is durable and pageable from line zero.
+        assert!(!record.flags.output_truncated_before);
+        assert!(!record.reflow_output_to_columns(120));
+
+        let json = serde_json::to_string(&record).expect("serialize");
+        assert!(json.contains("\"output_durable\":true"));
+        assert!(json.contains("\"output_preview_start\":598"));
+        let restored: BlockRecord = serde_json::from_str(&json).expect("deserialize");
+        assert!(restored.output_durable);
+        assert_eq!(restored.output_preview_start, 598);
+
+        let tail = record.clone_with_output_tail(1);
+        assert_eq!(tail.output_start_line, 0);
+        assert_eq!(tail.output_preview_start, 599);
+        assert_eq!(tail.output.len(), 1);
+        assert_eq!(tail.output_end_line(), 600);
+    }
+
+    #[test]
+    fn durable_record_can_start_at_a_later_line_after_quota_loss() {
+        let mut record = frozen_record(
+            vec![StyledLine {
+                runs: vec![grid_run("kept")],
+                wrapped: false,
+            }],
+            Some(80),
+        );
+        record.set_durable_output(
+            Arc::new(vec![StyledLine {
+                runs: vec![grid_run("kept")],
+                wrapped: false,
+            }]),
+            40,
+            40,
+            41,
+            true,
+            Some(80),
+        );
+        assert_eq!(record.output_start_line, 40);
+        assert_eq!(record.output_preview_start, 40);
+        assert_eq!(record.output_total_lines, 41);
+        assert!(record.flags.output_truncated_before);
     }
 
     #[test]

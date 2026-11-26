@@ -3970,6 +3970,7 @@ dependencies = [
  "gpui-pre-platform",
  "nexus-domain",
  "nexus-logging",
+ "nexus-output-store",
  "nexus-platform-memory",
  "nexus-process",
  "nexus-ssh",
@@ -4164,6 +4165,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexus-output-store"
+version = "0.3.0"
+dependencies = [
+ "crc32fast",
+ "directories",
+ "flate2",
+ "flume",
+ "nexus-domain",
+ "parking_lot",
+ "pretty_assertions",
+ "rusqlite",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "nexus-picker"
 version = "0.3.0"
 dependencies = [
@@ -4223,6 +4243,7 @@ dependencies = [
  "directories",
  "flume",
  "nexus-domain",
+ "nexus-output-store",
  "nexus-process",
  "nexus-terminal",
  "parking_lot",
@@ -4335,6 +4356,7 @@ dependencies = [
  "nexus-logging",
  "nexus-mascot",
  "nexus-mcp",
+ "nexus-output-store",
  "nexus-picker",
  "nexus-platform-memory",
  "nexus-policy",
@@ -4351,6 +4373,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "tempfile",
  "time",
  "tracing",
  "unicode-segmentation",

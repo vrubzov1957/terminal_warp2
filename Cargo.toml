@@ -11,6 +11,7 @@ members = [
   "crates/nexus-cactus-runtime",
   "crates/nexus-local-intent",
   "crates/nexus-history",
+  "crates/nexus-output-store",
   "crates/nexus-intelligence",
   "crates/nexus-picker",
   "crates/nexus-project-workspace",

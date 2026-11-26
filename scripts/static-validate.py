@@ -306,7 +306,13 @@ def terminal_core_contract() -> None:
     # involved, so both spellings satisfy the contract.
     applies_chunk = (
         "parser.advance(term, bytes)" in surface_source
-        or "advance_observing_scroll(term, parser, bytes)" in surface_source
+        # Iteration 144 added the live capture sinks after the byte slice, so the call may now span
+        # several lines and carry more arguments; the leading `term, parser, bytes` stays the
+        # contract.
+        or re.search(
+            r"advance_observing_scroll\(\s*term,\s*parser,\s*bytes\b", surface_source
+        )
+        is not None
     )
     if "Term<SurfaceEvents>" not in surface_source or not applies_chunk:
         fail("terminal-core contract: authoritative alacritty terminal surface is incomplete")

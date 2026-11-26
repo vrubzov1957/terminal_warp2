@@ -324,23 +324,141 @@ impl BlockSyntaxMode {
 }
 
 #[derive(Clone, Debug)]
-struct TimelineOutputStorage(Arc<Vec<StyledLine>>);
+struct TimelineOutputStorage {
+    inner: TimelineOutputSource,
+}
+
+#[derive(Clone, Debug)]
+enum TimelineOutputSource {
+    InMemory(Arc<Vec<StyledLine>>),
+    Paged(Arc<PagedTimelineOutput>),
+}
+
+#[derive(Debug)]
+struct PagedTimelineOutput {
+    block_id: BlockId,
+    /// First logical line the durable store can serve.
+    start_line: usize,
+    /// Full logical line count, including rows that are only in SQLite.
+    total_lines: usize,
+    /// Logical line of `preview[0]`.
+    preview_start: usize,
+    preview: Arc<Vec<StyledLine>>,
+}
+
+/// One row from either the resident vector or the durable page cache.
+enum StoredOutputLine<'a> {
+    Borrowed(&'a StyledLine),
+    Paged(Arc<StyledLine>),
+}
+
+impl StoredOutputLine<'_> {
+    fn as_line(&self) -> &StyledLine {
+        match self {
+            Self::Borrowed(line) => line,
+            Self::Paged(line) => line,
+        }
+    }
+}
+
+impl std::ops::Deref for StoredOutputLine<'_> {
+    type Target = StyledLine;
+
+    fn deref(&self) -> &Self::Target {
+        self.as_line()
+    }
+}
 
 impl TimelineOutputStorage {
-    fn len(&self) -> usize {
-        self.0.len()
+    fn in_memory(lines: Arc<Vec<StyledLine>>) -> Self {
+        Self {
+            inner: TimelineOutputSource::InMemory(lines),
+        }
     }
 
-    fn get(&self, index: usize) -> Option<&StyledLine> {
-        self.0.get(index)
+    fn for_record(block: &BlockRecord) -> Self {
+        if block.output_durable
+            && let Some(store) = nexus_output_store::global().filter(|store| store.is_enabled())
+        {
+            let start_line = block.output_start_line;
+            let total_lines = block.effective_output_total_lines();
+            if total_lines > start_line {
+                store.ensure_layout(block.id);
+                return Self {
+                    inner: TimelineOutputSource::Paged(Arc::new(PagedTimelineOutput {
+                        block_id: block.id,
+                        start_line,
+                        total_lines,
+                        preview_start: block.output_preview_start.max(start_line),
+                        preview: Arc::clone(&block.output),
+                    })),
+                };
+            }
+        }
+        Self::in_memory(Arc::clone(&block.output))
+    }
+
+    fn is_paged(&self) -> bool {
+        matches!(self.inner, TimelineOutputSource::Paged(_))
+    }
+
+    fn len(&self) -> usize {
+        match &self.inner {
+            TimelineOutputSource::InMemory(lines) => lines.len(),
+            TimelineOutputSource::Paged(paged) => {
+                paged.total_lines.saturating_sub(paged.start_line)
+            }
+        }
+    }
+
+    fn get(&self, index: usize) -> Option<StoredOutputLine<'_>> {
+        match &self.inner {
+            TimelineOutputSource::InMemory(lines) => {
+                lines.get(index).map(StoredOutputLine::Borrowed)
+            }
+            TimelineOutputSource::Paged(paged) => {
+                let absolute = paged.start_line.saturating_add(index);
+                if absolute >= paged.total_lines {
+                    return None;
+                }
+                if absolute >= paged.preview_start {
+                    let offset = absolute.saturating_sub(paged.preview_start);
+                    if let Some(line) = paged.preview.get(offset) {
+                        return Some(StoredOutputLine::Borrowed(line));
+                    }
+                }
+                nexus_output_store::global()
+                    .and_then(|store| store.line(paged.block_id, absolute))
+                    .map(StoredOutputLine::Paged)
+            }
+        }
     }
 
     fn to_arc(&self) -> Arc<Vec<StyledLine>> {
-        Arc::clone(&self.0)
+        match &self.inner {
+            TimelineOutputSource::InMemory(lines) => Arc::clone(lines),
+            TimelineOutputSource::Paged(paged) => Arc::clone(&paged.preview),
+        }
+    }
+
+    /// Rows that are resident without touching SQLite. Used by filtering/selection paths, which
+    /// must never materialize a million-line block on the UI thread.
+    fn resident_arc(&self) -> Arc<Vec<StyledLine>> {
+        self.to_arc()
     }
 
     fn cache_identity(&self) -> usize {
-        Arc::as_ptr(&self.0) as usize
+        match &self.inner {
+            TimelineOutputSource::InMemory(lines) => Arc::as_ptr(lines) as usize,
+            TimelineOutputSource::Paged(paged) => Arc::as_ptr(paged) as usize,
+        }
+    }
+
+    fn preview_start(&self) -> usize {
+        match &self.inner {
+            TimelineOutputSource::InMemory(_) => 0,
+            TimelineOutputSource::Paged(paged) => paged.preview_start,
+        }
     }
 }
 
@@ -519,7 +637,11 @@ impl TimelineVirtualModel {
             .map(|block| {
                 let mut record = block.record.as_ref().clone();
                 record.output = block.output.to_arc();
-                record.output_start_line = block.output_start_line;
+                record.output_start_line = if block.output.is_paged() {
+                    block.output.preview_start()
+                } else {
+                    block.output_start_line
+                };
                 record.output_total_lines = block.output_total_lines;
                 record
             })
@@ -2148,7 +2270,7 @@ impl TimelineViewportPipeline {
                 let source_key = TerminalChunkSourceKey {
                     block_id: block.record.id,
                     output_identity: 0,
-                    output_generation: styled_line_cache_signature(line),
+                    output_generation: styled_line_cache_signature(line.as_line()),
                     line_offset: key_line_offset,
                     line_count: 1,
                     wrap_columns,
@@ -3043,6 +3165,67 @@ fn replace_restored_blocks(target: &mut Vec<BlockRecord>, blocks: &[BlockRecord]
     target.extend_from_slice(&blocks[keep_from..]);
 }
 
+/// One-time migration of a pre-store archive into the durable output database.
+///
+/// The old JSON carried the complete `Vec<StyledLine>` of every block. Keeping that while SQLite
+/// is available would leave the process at exactly the memory footprint the store exists to
+/// remove, and every subsequent topology save would write the same bytes back. Blocks whose
+/// import fails are deliberately left untouched: the user loses no output because the database
+/// was unavailable.
+pub(crate) fn migrate_snapshot_output_to_store(snapshot: &mut ProjectionSnapshot) {
+    migrate_restored_output_to_store(&mut snapshot.blocks);
+}
+
+fn migrate_restored_output_to_store(blocks: &mut [BlockRecord]) {
+    let Some(store) = nexus_output_store::global().filter(|store| store.is_enabled()) else {
+        return;
+    };
+    for block in blocks {
+        if block.output_durable || block.output.is_empty() {
+            continue;
+        }
+        let total_lines = block.effective_output_total_lines();
+        let start_line = block.output_start_line;
+        let columns = block.output_terminal_columns.unwrap_or(80).max(1);
+        let meta = nexus_output_store::StoredBlockMeta {
+            block_id: block.id,
+            session_id: block.session_id.to_string(),
+            pane_id: block.pane_id.to_string(),
+            command: block.command.clone(),
+            cwd: block
+                .cwd_before
+                .as_ref()
+                .map(|path| path.display().to_string()),
+            status: if block.is_running() {
+                "interrupted".to_owned()
+            } else {
+                "completed".to_owned()
+            },
+            created_at_ms: i64::try_from(block.created_at.unix_timestamp_nanos() / 1_000_000)
+                .unwrap_or(0),
+            completed_at_ms: block
+                .completed_at
+                .map(|time| i64::try_from(time.unix_timestamp_nanos() / 1_000_000).unwrap_or(0))
+                .filter(|value| *value > 0),
+            exit_code: block.exit_code,
+        };
+        if store.import_block_sync(
+            meta,
+            start_line,
+            (*block.output).clone(),
+            total_lines,
+            columns,
+            block.flags.output_truncated_before,
+        ) {
+            block.output_durable = true;
+            block.output_preview_start = start_line;
+            block.output = Arc::new(Vec::new());
+            block.plain_output_cache = None;
+            block.output_total_lines = total_lines;
+        }
+    }
+}
+
 fn desktop_completion_notification(
     window_active: bool,
     previous: Option<(BlockId, BlockStatus, Option<i32>)>,
@@ -3379,6 +3562,14 @@ fn styled_line_cache_signature(line: &StyledLine) -> u64 {
     hasher.finish()
 }
 
+fn output_lines_equal(previous: Option<StoredOutputLine<'_>>, next: Option<&StyledLine>) -> bool {
+    match (previous, next) {
+        (Some(previous), Some(next)) => previous.as_line() == next,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 fn output_replacement_damage(
     previous: &TimelineOutputStorage,
     next: &[StyledLine],
@@ -3386,7 +3577,8 @@ fn output_replacement_damage(
     let previous_len = previous.len();
     let next_len = next.len();
     let shared = previous_len.min(next_len);
-    if let Some(first_changed) = (0..shared).find(|index| previous.get(*index) != next.get(*index))
+    if let Some(first_changed) =
+        (0..shared).find(|index| !output_lines_equal(previous.get(*index), next.get(*index)))
     {
         // Progress-style redraws rewrite a handful of trailing rows out of a long tail, so
         // trim the unchanged back edge instead of invalidating every chunk after the first
@@ -3394,7 +3586,7 @@ fn output_replacement_damage(
         // individually equal; their content-keyed paint caches absorb that without rebuilding.
         let last_changed = (first_changed..shared)
             .rev()
-            .find(|index| previous.get(*index) != next.get(*index))
+            .find(|index| !output_lines_equal(previous.get(*index), next.get(*index)))
             .map_or(first_changed, |index| index + 1);
         let mut merge = TimelineOutputMerge::default();
         let end = if previous_len == next_len {
@@ -4387,6 +4579,8 @@ pub(crate) struct PaneDiagnostics {
     pub grid_rows: usize,
     pub grid_columns: usize,
     pub grid_history_rows: usize,
+    pub grid_history_limit: usize,
+    pub grid_budget_share_cells: usize,
     pub grid_row_capacity: usize,
     pub grid_reserved_cells: usize,
     pub grid_estimated_bytes: usize,
@@ -6460,6 +6654,8 @@ impl PaneView {
             grid_rows: grid.map_or(0, |stats| stats.rows),
             grid_columns: grid.map_or(0, |stats| stats.columns),
             grid_history_rows: grid.map_or(0, |stats| stats.history_rows),
+            grid_history_limit: grid.map_or(0, |stats| stats.history_limit),
+            grid_budget_share_cells: grid.map_or(0, |stats| stats.budget_share_cells),
             grid_row_capacity: grid.map_or(0, |stats| stats.row_capacity),
             grid_reserved_cells: grid.map_or(0, |stats| stats.reserved_cells),
             grid_estimated_bytes: grid.map_or(0, |stats| {
@@ -6576,6 +6772,10 @@ impl PaneView {
                 .collect::<HashMap<_, _>>();
             drop(model);
             for block in &mut snapshot.blocks {
+                if block.output_durable {
+                    // Durable rows live in SQLite; only the metadata belongs in the archive.
+                    continue;
+                }
                 if let Some((output, output_start_line, output_total_lines)) =
                     accumulated.get(&block.id)
                 {
@@ -6592,6 +6792,12 @@ impl PaneView {
         trim_persisted_output_tails(&mut snapshot.blocks, max_output_lines_per_block);
         let mut remaining = max_output_bytes;
         for block in snapshot.blocks.iter_mut().rev() {
+            if block.output_durable {
+                block.output = Arc::new(Vec::new());
+                block.output_preview_start = block.output_start_line;
+                block.plain_output_cache = None;
+                continue;
+            }
             if block.is_running() {
                 block.status = BlockStatus::Interrupted;
                 block.flags.interrupted = true;
@@ -6620,11 +6826,15 @@ impl PaneView {
     #[allow(clippy::needless_pass_by_value)]
     pub fn seed_restored_snapshot(
         &mut self,
-        snapshot: ProjectionSnapshot,
+        mut snapshot: ProjectionSnapshot,
         draft: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Move pre-store archives into SQLite once. After this, `persisted_snapshot` writes only
+        // metadata and the 26 MB JSON shrinks to a few hundred kilobytes. A block whose import
+        // fails keeps its in-memory output, so an unavailable database never loses the archive.
+        migrate_restored_output_to_store(&mut snapshot.blocks);
         // Bound what a restored archive can re-materialize. The archive itself is written at
         // 100 blocks/tab, but an older file may carry more; keeping every record here would put
         // the process above its budget before the user types a single character.
@@ -13457,7 +13667,7 @@ impl PaneView {
         }
 
         let state = self.capture_render_state(cx);
-        let storage = TimelineOutputStorage(Arc::clone(&frame.lines));
+        let storage = TimelineOutputStorage::in_memory(Arc::clone(&frame.lines));
         let chunk = self
             .timeline_viewport_pipeline
             .borrow_mut()
@@ -14213,6 +14423,48 @@ impl PaneView {
         let regex_enabled = self.block_filter_regex.contains(&block.id);
         cached.filter_source_lines = source.len();
 
+        if live_surface.is_none() && block.output_durable {
+            // Durable rows are read lazily by `TimelineOutputStorage::Paged`; there is no full
+            // vector to diff here. Search/filter is intentionally bounded to the resident preview
+            // this iteration, because filtering a million stored rows on the UI thread would
+            // reintroduce exactly the stall the store exists to prevent.
+            if let Some(query) = query {
+                let matcher = BlockFilterMatcher::new(query, case_sensitive, regex_enabled);
+                if matcher.is_valid() {
+                    let preview = cached.output.resident_arc();
+                    let filtered = preview
+                        .iter()
+                        .filter(|line| matcher.matches(&line.plain_text()))
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    let mut merge = TimelineOutputMerge::default();
+                    merge.record_range(0, cached.output.len().max(filtered.len()).max(1));
+                    cached.output = TimelineOutputStorage::in_memory(Arc::new(filtered));
+                    cached.output_start_line = block.output_preview_start;
+                    cached.output_total_lines = block
+                        .output_preview_start
+                        .saturating_add(cached.output.len());
+                    cached.filter_query = Some(Arc::from(query));
+                    cached.output_generation = source_generation;
+                    return merge;
+                }
+            } else if cached.filter_query.is_some() {
+                let mut merge = TimelineOutputMerge::default();
+                merge.record_range(0, cached.output.len().max(source.len()).max(1));
+                cached.output = TimelineOutputStorage::for_record(block);
+                cached.output_start_line = block.output_start_line;
+                cached.output_total_lines = source_total;
+                cached.filter_query = None;
+                cached.output_generation = source_generation;
+                return merge;
+            }
+            cached.output_start_line = block.output_start_line;
+            cached.output_total_lines = source_total;
+            cached.terminal_columns = block.output_terminal_columns;
+            cached.output_generation = source_generation;
+            return TimelineOutputMerge::default();
+        }
+
         if let Some(query) = query {
             let matcher = BlockFilterMatcher::new(query, case_sensitive, regex_enabled);
             if matcher.is_valid() {
@@ -14225,7 +14477,7 @@ impl PaneView {
                 if cached.terminal_columns.take().is_some() {
                     merge.record_range(0, cached.output.len().max(filtered.len()).max(1));
                 }
-                cached.output = TimelineOutputStorage(Arc::new(filtered));
+                cached.output = TimelineOutputStorage::in_memory(Arc::new(filtered));
                 cached.output_start_line = 0;
                 cached.output_total_lines = source_total;
                 cached.filter_query = Some(Arc::from(query));
@@ -14271,7 +14523,7 @@ impl PaneView {
         }
         cached.terminal_columns = next_terminal_columns;
         cached.filter_query = None;
-        cached.output = TimelineOutputStorage(source);
+        cached.output = TimelineOutputStorage::in_memory(source);
         cached.output_start_line = source_start;
         cached.output_total_lines = source_total;
         cached.output_generation = source_generation;
@@ -14286,7 +14538,7 @@ impl PaneView {
         let (output, output_start_line, output_total_lines, output_generation, terminal_columns) =
             if let Some(live) = self.live_surface_output(block) {
                 (
-                    live.lines,
+                    TimelineOutputStorage::in_memory(live.lines),
                     live.start_line,
                     live.total_lines,
                     live.revision,
@@ -14294,7 +14546,7 @@ impl PaneView {
                 )
             } else {
                 (
-                    Arc::clone(&block.output),
+                    TimelineOutputStorage::for_record(block),
                     block.output_start_line,
                     virtual_output_total_lines(block),
                     self.snapshot.generation,
@@ -14303,7 +14555,7 @@ impl PaneView {
             };
         let mut virtual_block = TimelineVirtualBlock {
             record: Arc::new(block.clone()),
-            output: TimelineOutputStorage(output),
+            output,
             output_start_line,
             output_total_lines,
             output_generation,
@@ -14469,8 +14721,8 @@ impl PaneView {
         let mut selected = None;
         for offset in 0..line_count {
             let source_index = line_offset.saturating_add(offset);
-            let styled = block.output.get(source_index)?;
-            let ranges = styled_line_visual_ranges(styled, wrap_columns, physical_rows);
+            let styled = block.output.get(source_index)?.as_line().clone();
+            let ranges = styled_line_visual_ranges(&styled, wrap_columns, physical_rows);
             let visual_rows = ranges.len().max(1);
             let start_y = line_height * row_cursor as f32;
             let end_y = start_y + line_height * visual_rows as f32;
@@ -14495,7 +14747,7 @@ impl PaneView {
         });
         let raw_column = ((position.x - body_left) / cell_width).floor();
         let column = raw_column.max(0.0) as usize;
-        let local_offset = styled_line_slice(styled, range.clone()).map_or_else(
+        let local_offset = styled_line_slice(&styled, range.clone()).map_or_else(
             || byte_offset_for_terminal_column(row_text, column),
             |slice| byte_offset_for_styled_line_column(&slice, column),
         );
@@ -14507,7 +14759,7 @@ impl PaneView {
             kind: TranscriptLineKind::Output,
             styled: None,
         };
-        let target = output_targets_for_line(&line, Some(styled))
+        let target = output_targets_for_line(&line, Some(&styled))
             .into_iter()
             .find(|target| {
                 line_offset_bytes >= target.range.start && line_offset_bytes < target.range.end
@@ -16092,7 +16344,10 @@ impl PaneView {
                         {
                             visible_lines.push((
                                 line,
-                                block.output.get(visible_start + output_index),
+                                block
+                                    .output
+                                    .get(visible_start + output_index)
+                                    .cloned(),
                             ));
                         }
                     }
@@ -16120,7 +16375,7 @@ impl PaneView {
                                     ("transcript-line", index * 100_000 + line_index),
                                     block,
                                     line,
-                                    styled,
+                                    styled.as_ref(),
                                     selection_range,
                                     font_family.clone(),
                                     false,
@@ -20989,18 +21244,22 @@ fn render_timeline_virtual_output_chunk(
         TimelineOutputChunkPresentation::Rich => {
             let started = Instant::now();
             let children = (0..line_count)
-                .filter_map(|relative| {
+                .map(|relative| {
                     let offset = line_offset.saturating_add(relative);
                     let absolute_line = block.output_start_line.saturating_add(offset);
-                    let line = block.output.get(offset)?;
-                    Some(render_timeline_virtual_output_line(
-                        block,
-                        offset,
-                        absolute_line,
-                        line,
-                        state,
-                        window,
-                    ))
+                    block.output.get(offset).map_or_else(
+                        || render_timeline_virtual_loading_line(block, offset, state),
+                        |line| {
+                            render_timeline_virtual_output_line(
+                                block,
+                                offset,
+                                absolute_line,
+                                line.as_line(),
+                                state,
+                                window,
+                            )
+                        },
+                    )
                 })
                 .collect::<Vec<_>>();
             let result = div()
@@ -21063,6 +21322,34 @@ fn render_timeline_virtual_output_chunk(
         .into_any_element()
 }
 
+fn render_timeline_virtual_loading_line(
+    block: &TimelineVirtualBlock,
+    offset: usize,
+    state: &TimelineVirtualRenderState,
+) -> AnyElement {
+    let absolute = block.output_start_line.saturating_add(offset);
+    let label = if offset.is_multiple_of(TIMELINE_OUTPUT_CHUNK_LINES) {
+        "Loading history…"
+    } else {
+        ""
+    };
+    div()
+        .id(SharedString::from(format!(
+            "virtual-output-loading-{}-{absolute}",
+            block.record.id
+        )))
+        .flex()
+        .items_center()
+        .w_full()
+        .min_w_0()
+        .min_h(px(state.font_size * state.line_height))
+        .px_3()
+        .text_size(px((state.font_size * 0.92).max(8.0)))
+        .text_color(Palette::faint())
+        .child(label)
+        .into_any_element()
+}
+
 fn render_timeline_virtual_display_chunk(
     block: &TimelineVirtualBlock,
     line_offset: usize,
@@ -21073,19 +21360,23 @@ fn render_timeline_virtual_display_chunk(
     let started = Instant::now();
     let mut run_count = 0usize;
     let lines = (0..line_count)
-        .filter_map(|relative| {
+        .map(|relative| {
             let offset = line_offset.saturating_add(relative);
-            let line = block.output.get(offset)?;
-            let (element, runs) = render_timeline_virtual_display_line(
-                line,
-                state,
-                SharedString::from(format!(
-                    "{id}-{}",
-                    block.output_start_line.saturating_add(offset)
-                )),
-            );
-            run_count = run_count.saturating_add(runs);
-            Some(element)
+            block.output.get(offset).map_or_else(
+                || render_timeline_virtual_loading_line(block, offset, state),
+                |line| {
+                    let (element, runs) = render_timeline_virtual_display_line(
+                        line.as_line(),
+                        state,
+                        SharedString::from(format!(
+                            "{id}-{}",
+                            block.output_start_line.saturating_add(offset)
+                        )),
+                    );
+                    run_count = run_count.saturating_add(runs);
+                    element
+                },
+            )
         })
         .collect::<Vec<_>>();
     let built_line_count = lines.len();
@@ -21776,13 +22067,13 @@ fn terminal_selection_spans_for_output_chunk(
             continue;
         };
         let selected = transcript_line_selection_range(transcript_line, selection);
-        let ranges = styled_line_visual_ranges(styled_line, wrap_columns, physical_rows);
+        let ranges = styled_line_visual_ranges(styled_line.as_line(), wrap_columns, physical_rows);
         for range in ranges {
             if let Some(selected) = selected.as_ref() {
                 let start = selected.start.max(range.start);
                 let end = selected.end.min(range.end);
                 if start < end
-                    && let Some(row) = styled_line_slice(styled_line, range.clone())
+                    && let Some(row) = styled_line_slice(styled_line.as_line(), range.clone())
                 {
                     let start_column =
                         styled_line_column_for_byte(&row, start.saturating_sub(range.start));
@@ -27764,17 +28055,17 @@ mod tests {
         BlockFilterMatcher, BlockSyntaxMode, COMPOSER_CHROME_HEIGHT, COMPOSER_MIN_EDITOR_HEIGHT,
         ComposerVerticalRoute, GitReviewLayout, GitReviewRenderRow, MAX_RESTORED_BLOCKS_PER_PANE,
         NOTIFICATION_PREVIEW_LIMIT, OverlayPayload, PANE_OWNED_INLINE_REFLOW_LINE_BUDGET,
-        PANE_OWNED_REFLOW_SETTLE_CAP, PANE_OWNED_REFLOW_STARTUP_SETTLE, PromptHistoryNavigation,
-        PromptHistoryStep, SessionBootstrapPhase, SnapshotSemanticRefresh, SyntaxTone,
-        TERMINAL_GLYPH_ATLAS_VARIANT_LIMIT, TIMELINE_OUTPUT_CHUNK_LINES, TerminalColorToken,
-        TerminalFontVariant, TerminalFrameDelta, TerminalGlyphVariant, TerminalPaintColor,
-        TerminalRunFragment, TerminalScenePaintCell, TerminalScenePaintChunk,
+        PANE_OWNED_REFLOW_SETTLE_CAP, PANE_OWNED_REFLOW_STARTUP_SETTLE, PagedTimelineOutput,
+        PromptHistoryNavigation, PromptHistoryStep, SessionBootstrapPhase, SnapshotSemanticRefresh,
+        SyntaxTone, TERMINAL_GLYPH_ATLAS_VARIANT_LIMIT, TIMELINE_OUTPUT_CHUNK_LINES,
+        TerminalColorToken, TerminalFontVariant, TerminalFrameDelta, TerminalGlyphVariant,
+        TerminalPaintColor, TerminalRunFragment, TerminalScenePaintCell, TerminalScenePaintChunk,
         TerminalSceneRejectReason, TerminalSceneRowSpan, TerminalSceneSource, TimelineAnchorItem,
-        TimelineChunkRemap, TimelineOutputStorage, TimelineScrollAnchor, TimelineScrollbarHandle,
-        TimelineSelection, TimelineTranscript, TimelineViewportPipeline, TimelineVirtualBlock,
-        TimelineVirtualItem, TimelineVirtualModel, TranscriptBlock, TranscriptLine,
-        TranscriptLineKind, WARP_RUNNING_BLOCK_MIN_HEIGHT, WARP_RUNNING_FOOTER_RESERVE,
-        apply_pane_owned_reflow, apply_timeline_item_count_delta,
+        TimelineChunkRemap, TimelineOutputSource, TimelineOutputStorage, TimelineScrollAnchor,
+        TimelineScrollbarHandle, TimelineSelection, TimelineTranscript, TimelineViewportPipeline,
+        TimelineVirtualBlock, TimelineVirtualItem, TimelineVirtualModel, TranscriptBlock,
+        TranscriptLine, TranscriptLineKind, WARP_RUNNING_BLOCK_MIN_HEIGHT,
+        WARP_RUNNING_FOOTER_RESERVE, apply_pane_owned_reflow, apply_timeline_item_count_delta,
         authoritative_terminal_wrap_columns, block_menu_copy_prefers_selection,
         bootstrap_phase_for_snapshot, bootstrap_slow_deadline, brief_status,
         build_workspace_search_preview, byte_offset_for_styled_line_column,
@@ -27857,7 +28148,7 @@ mod tests {
             }],
             wrapped: false,
         };
-        let wide_output = TimelineOutputStorage(Arc::new(vec![wide_line]));
+        let wide_output = TimelineOutputStorage::in_memory(Arc::new(vec![wide_line]));
         let wide_source =
             terminal_scene_source(&wide_output, 0, 1, 16, true).expect("wide scene source");
         let wide_columns = wide_source
@@ -27880,7 +28171,7 @@ mod tests {
             }],
             wrapped: false,
         };
-        let narrow_output = TimelineOutputStorage(Arc::new(vec![narrow_line]));
+        let narrow_output = TimelineOutputStorage::in_memory(Arc::new(vec![narrow_line]));
         let narrow_source =
             terminal_scene_source(&narrow_output, 0, 1, 16, true).expect("narrow scene source");
         let narrow_columns = narrow_source
@@ -27907,7 +28198,7 @@ mod tests {
             }],
             wrapped: false,
         };
-        let output = TimelineOutputStorage(Arc::new(vec![long_line]));
+        let output = TimelineOutputStorage::in_memory(Arc::new(vec![long_line]));
         let source = terminal_scene_source(&output, 0, 1, 12, true).expect("physical source");
         assert_eq!(source.visual_row_count, 1);
         let columns = source
@@ -27928,7 +28219,7 @@ mod tests {
             }],
             wrapped: false,
         };
-        let wrapped_output = TimelineOutputStorage(Arc::new(vec![wrapped_line]));
+        let wrapped_output = TimelineOutputStorage::in_memory(Arc::new(vec![wrapped_line]));
         let wrapped =
             terminal_scene_source(&wrapped_output, 0, 1, 12, false).expect("wrapped source");
         assert_eq!(wrapped.visual_row_count, 2);
@@ -27947,7 +28238,7 @@ mod tests {
             }],
             wrapped: false,
         };
-        let output = TimelineOutputStorage(Arc::new(vec![boundary_line]));
+        let output = TimelineOutputStorage::in_memory(Arc::new(vec![boundary_line]));
         let source = terminal_scene_source(&output, 0, 1, 4, true).expect("boundary source");
         assert_eq!(source.visual_row_count, 1);
         let columns = source
@@ -28192,7 +28483,7 @@ mod tests {
                 .collect(),
         );
         record.complete(Some(0), None);
-        let output = TimelineOutputStorage(Arc::clone(&record.output));
+        let output = TimelineOutputStorage::in_memory(Arc::clone(&record.output));
         TimelineVirtualBlock {
             record: Arc::new(record),
             output,
@@ -28486,7 +28777,7 @@ mod tests {
         // After narrowing, the same block occupies 24 lines (1 chunk); a real sync keeps the
         // block identity, so reuse A's record when rebuilding.
         let mut narrowed = before.blocks[0].clone();
-        narrowed.output = TimelineOutputStorage(Arc::new(
+        narrowed.output = TimelineOutputStorage::in_memory(Arc::new(
             (0..24)
                 .map(|index| test_styled_line(&format!("narrow-{index}")))
                 .collect(),
@@ -28558,7 +28849,7 @@ mod tests {
 
         // The same block now spans 96 lines (4 chunks) after a tail append.
         let mut grown = before.blocks[0].clone();
-        grown.output = TimelineOutputStorage(Arc::new(
+        grown.output = TimelineOutputStorage::in_memory(Arc::new(
             (0..96)
                 .map(|index| test_styled_line(&format!("grown-{index}")))
                 .collect(),
@@ -28867,7 +29158,7 @@ mod tests {
                 .collect(),
         );
         record.output_total_lines = record.output.len();
-        let output = TimelineOutputStorage(Arc::clone(&record.output));
+        let output = TimelineOutputStorage::in_memory(Arc::clone(&record.output));
         let block = TimelineVirtualBlock {
             record: Arc::new(record),
             output,
@@ -28948,7 +29239,7 @@ mod tests {
 
     #[test]
     fn terminal_chunk_source_is_built_only_for_requested_slice() {
-        let output = TimelineOutputStorage(Arc::new(
+        let output = TimelineOutputStorage::in_memory(Arc::new(
             (0..50)
                 .map(|index| test_styled_line(&format!("line-{index}")))
                 .collect(),
@@ -28963,14 +29254,14 @@ mod tests {
     fn hyperlink_metadata_keeps_visual_chunk_on_direct_path() {
         let mut linked = test_styled_line("https://example.test");
         linked.runs[0].hyperlink = Some("https://example.test".to_owned());
-        let output = TimelineOutputStorage(Arc::new(vec![linked]));
+        let output = TimelineOutputStorage::in_memory(Arc::new(vec![linked]));
         assert!(terminal_scene_source(&output, 0, 1, 153, false).is_ok());
 
         let mut decorated = test_styled_line("inverse");
         decorated.runs[0].style.inverse = true;
         decorated.runs[0].style.underline = true;
         decorated.runs[0].style.strikethrough = true;
-        let output = TimelineOutputStorage(Arc::new(vec![decorated]));
+        let output = TimelineOutputStorage::in_memory(Arc::new(vec![decorated]));
         let source = terminal_scene_source(&output, 0, 1, 153, false)
             .expect("visual decorations stay on the terminal scene path");
         assert_eq!(source.visual_row_count, 1);
@@ -28998,7 +29289,7 @@ mod tests {
 
     #[test]
     fn authoritative_physical_terminal_rows_are_never_reflowed_twice() {
-        let output = TimelineOutputStorage(Arc::new(vec![test_styled_line("123456 ")]));
+        let output = TimelineOutputStorage::in_memory(Arc::new(vec![test_styled_line("123456 ")]));
 
         let synthetic = terminal_scene_source(&output, 0, 1, 6, false)
             .expect("synthetic history lines may reflow to the layout width");
@@ -29011,7 +29302,10 @@ mod tests {
         assert_eq!(physical.row_spans.len(), 1);
         assert_eq!(physical.cells.len(), 6);
         let row = output.get(0).expect("row");
-        assert_eq!(styled_line_visual_ranges(row, 6, true), vec![0..7]);
+        assert_eq!(
+            styled_line_visual_ranges(row.as_line(), 6, true),
+            vec![0..7]
+        );
     }
 
     #[test]
@@ -29024,7 +29318,7 @@ mod tests {
             test_styled_line("| cells |"),
             test_styled_line("neko box bottom"),
         ];
-        let output = TimelineOutputStorage(Arc::new(lines));
+        let output = TimelineOutputStorage::in_memory(Arc::new(lines));
         let source = terminal_scene_source(&output, 0, 3, 11, true)
             .expect("a full TUI frame must stay on the per-cell scene path");
         assert_eq!(source.visual_row_count, 3);
@@ -29056,13 +29350,13 @@ mod tests {
     fn terminal_scene_accepts_terminal_soft_wrap_metadata() {
         let mut line = test_styled_line("wrapped-row");
         line.wrapped = true;
-        let output = TimelineOutputStorage(Arc::new(vec![line]));
+        let output = TimelineOutputStorage::in_memory(Arc::new(vec![line]));
         assert!(terminal_scene_source(&output, 0, 1, 20, false).is_ok());
     }
 
     #[test]
     fn terminal_scene_wraps_long_lines_without_display_fallback() {
-        let output = TimelineOutputStorage(Arc::new(vec![test_styled_line("123456")]));
+        let output = TimelineOutputStorage::in_memory(Arc::new(vec![test_styled_line("123456")]));
         let source = terminal_scene_source(&output, 0, 1, 5, false)
             .expect("long visual rows must stay on the direct scene path");
         assert_eq!(source.visual_row_count, 2);
@@ -29087,7 +29381,7 @@ mod tests {
         let line = test_styled_line(text);
         assert_eq!(styled_line_display_width(&line), 15);
 
-        let output = TimelineOutputStorage(Arc::new(vec![line]));
+        let output = TimelineOutputStorage::in_memory(Arc::new(vec![line]));
         let source = terminal_scene_source(&output, 0, 1, 6, false)
             .expect("complex emoji must stay on the direct terminal scene path");
         assert_eq!(source.visual_row_count, 3);
@@ -29124,7 +29418,7 @@ mod tests {
             }],
             wrapped: false,
         };
-        let output = TimelineOutputStorage(Arc::new(vec![line]));
+        let output = TimelineOutputStorage::in_memory(Arc::new(vec![line]));
         let source = terminal_scene_source(&output, 0, 1, 20, true)
             .expect("grid-backed emoji must stay on the direct scene path");
         assert_eq!(source.visual_row_count, 1);
@@ -29142,7 +29436,7 @@ mod tests {
 
     #[test]
     fn terminal_scene_accepts_unicode_graphemes() {
-        let output = TimelineOutputStorage(Arc::new(vec![test_styled_line("λ🙂界")]));
+        let output = TimelineOutputStorage::in_memory(Arc::new(vec![test_styled_line("λ🙂界")]));
         let source = terminal_scene_source(&output, 0, 1, 20, false)
             .expect("printable unicode must stay on the direct scene path");
         assert_eq!(source.visual_row_count, 1);
@@ -29152,7 +29446,8 @@ mod tests {
 
     #[test]
     fn terminal_scene_rejects_only_unsupported_controls() {
-        let output = TimelineOutputStorage(Arc::new(vec![test_styled_line("ok\u{0007}")]));
+        let output =
+            TimelineOutputStorage::in_memory(Arc::new(vec![test_styled_line("ok\u{0007}")]));
         assert_eq!(
             terminal_scene_source(&output, 0, 1, 20, false).unwrap_err(),
             TerminalSceneRejectReason::UnsupportedControl
@@ -29232,7 +29527,7 @@ mod tests {
 
     #[test]
     fn authoritative_surface_replacement_reports_only_changed_tail() {
-        let previous = TimelineOutputStorage(Arc::new(vec![
+        let previous = TimelineOutputStorage::in_memory(Arc::new(vec![
             test_styled_line("stable"),
             test_styled_line("10%"),
             test_styled_line("done"),
@@ -29250,7 +29545,7 @@ mod tests {
 
     #[test]
     fn replacement_damage_trims_unchanged_rows_after_the_last_edit() {
-        let previous = TimelineOutputStorage(Arc::new(vec![
+        let previous = TimelineOutputStorage::in_memory(Arc::new(vec![
             test_styled_line("one"),
             test_styled_line("two"),
             test_styled_line("three"),
@@ -32105,6 +32400,160 @@ mod tests {
         let up = foreground_scroll_bytes(2, cell(0, 0), Modifiers::default(), &modes)
             .expect("alternate screen degrades the wheel to arrow keys");
         assert_eq!(up, b"\x1b[A\x1b[A");
+    }
+
+    #[test]
+    fn paged_storage_exposes_the_full_height_and_serves_the_resident_preview() {
+        let block_id = BlockId::new();
+        let block = BlockRecord::submitted(
+            SessionId::new(),
+            PaneId::new(),
+            "seq 1 600".to_owned(),
+            nexus_domain::CommandSource::Typed,
+            None,
+            1,
+        );
+        let preview = Arc::new(vec![
+            test_styled_line("line 598"),
+            test_styled_line("line 599"),
+        ]);
+        let storage = TimelineOutputStorage {
+            inner: TimelineOutputSource::Paged(Arc::new(PagedTimelineOutput {
+                block_id,
+                start_line: 0,
+                total_lines: 600,
+                preview_start: 598,
+                preview: Arc::clone(&preview),
+            })),
+        };
+        assert!(storage.is_paged());
+        assert_eq!(storage.len(), 600);
+        // Without an installed store the non-preview rows are reported as not-yet-loaded instead
+        // of shifting the preview into their place.
+        assert!(storage.get(0).is_none());
+        assert_eq!(
+            storage
+                .get(598)
+                .expect("preview row")
+                .as_line()
+                .plain_text(),
+            "line 598"
+        );
+        assert_eq!(
+            storage
+                .get(599)
+                .expect("preview tail")
+                .as_line()
+                .plain_text(),
+            "line 599"
+        );
+        assert!(storage.get(600).is_none());
+        assert_eq!(storage.preview_start(), 598);
+        assert!(Arc::ptr_eq(&storage.to_arc(), &preview));
+        drop(block);
+    }
+
+    #[test]
+    fn paged_storage_respects_a_durable_start_offset() {
+        let storage = TimelineOutputStorage {
+            inner: TimelineOutputSource::Paged(Arc::new(PagedTimelineOutput {
+                block_id: BlockId::new(),
+                start_line: 40,
+                total_lines: 100,
+                preview_start: 98,
+                preview: Arc::new(vec![
+                    test_styled_line("line 98"),
+                    test_styled_line("line 99"),
+                ]),
+            })),
+        };
+        assert_eq!(storage.len(), 60);
+        assert_eq!(
+            storage.get(58).expect("preview row").as_line().plain_text(),
+            "line 98"
+        );
+        assert!(
+            storage
+                .get(59)
+                .as_ref()
+                .is_some_and(|line| line.as_line().plain_text() == "line 99")
+        );
+    }
+
+    #[test]
+    fn paged_storage_loads_non_preview_rows_from_the_installed_store() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let store = nexus_output_store::OutputStore::open(
+            nexus_output_store::OutputStoreConfig::at_path(directory.path().join("output.sqlite3")),
+        );
+        let block_id = BlockId::new();
+        let lines = (0..300)
+            .map(|index| test_styled_line(&format!("stored {index}")))
+            .collect::<Vec<_>>();
+        assert!(store.import_block_sync(
+            nexus_output_store::StoredBlockMeta {
+                block_id,
+                command: "seq 1 300".to_owned(),
+                status: "completed".to_owned(),
+                ..nexus_output_store::StoredBlockMeta::default()
+            },
+            0,
+            lines,
+            300,
+            80,
+            false,
+        ));
+        let installed = nexus_output_store::install(Arc::clone(&store));
+        assert!(
+            installed || nexus_output_store::global().is_some(),
+            "a global store must be available for paging"
+        );
+        assert!(
+            nexus_output_store::global().is_some_and(|global| Arc::ptr_eq(global, &store)),
+            "the paging store must be the store opened by this test"
+        );
+        let mut record = BlockRecord::submitted(
+            SessionId::new(),
+            PaneId::new(),
+            "seq 1 300".to_owned(),
+            nexus_domain::CommandSource::Typed,
+            None,
+            1,
+        );
+        record.id = block_id;
+        record.complete(Some(0), None);
+        let preview = vec![
+            test_styled_line("stored 298"),
+            test_styled_line("stored 299"),
+        ];
+        record.set_durable_output(Arc::new(preview), 0, 298, 300, false, Some(80));
+        let storage = TimelineOutputStorage::for_record(&record);
+        assert!(storage.is_paged());
+        assert_eq!(storage.len(), 300);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let _ = store.line(block_id, 0);
+            if let Some(line) = storage.get(0) {
+                assert_eq!(line.as_line().plain_text(), "stored 0");
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the first stored chunk never loaded: layout={:?} state={:?} status={:?}",
+                store.layout(block_id),
+                store.chunk_state(block_id, 0),
+                store.status()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            storage
+                .get(299)
+                .expect("preview tail")
+                .as_line()
+                .plain_text(),
+            "stored 299"
+        );
     }
 
     #[test]

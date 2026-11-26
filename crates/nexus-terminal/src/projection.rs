@@ -449,6 +449,42 @@ impl ProjectionEngine {
         truncated_before: bool,
         terminal_columns: Option<u16>,
     ) -> bool {
+        self.freeze_with(block_id, |block| {
+            block.set_materialized_output(
+                output,
+                output_start_line,
+                output_total_lines,
+                truncated_before,
+                terminal_columns,
+            );
+        })
+    }
+
+    /// Attach a bounded preview for a block whose complete body is in the durable output store.
+    #[allow(clippy::too_many_arguments)]
+    pub fn freeze_durable_output(
+        &mut self,
+        block_id: BlockId,
+        preview: Arc<Vec<StyledLine>>,
+        durable_start_line: usize,
+        preview_start_line: usize,
+        output_total_lines: usize,
+        truncated_before: bool,
+        terminal_columns: Option<u16>,
+    ) -> bool {
+        self.freeze_with(block_id, |block| {
+            block.set_durable_output(
+                preview,
+                durable_start_line,
+                preview_start_line,
+                output_total_lines,
+                truncated_before,
+                terminal_columns,
+            );
+        })
+    }
+
+    fn freeze_with(&mut self, block_id: BlockId, update: impl FnOnce(&mut BlockRecord)) -> bool {
         let Some(block) = self
             .performer
             .snapshot
@@ -458,16 +494,21 @@ impl ProjectionEngine {
         else {
             return false;
         };
-        block.set_materialized_output(
-            output,
-            output_start_line,
-            output_total_lines,
-            truncated_before,
-            terminal_columns,
-        );
+        update(block);
         self.enforce_retention();
         self.performer.bump_generation(true);
         true
+    }
+
+    /// Clone one block record (output is `Arc`-backed) for metadata writes.
+    #[must_use]
+    pub fn block_record(&self, block_id: BlockId) -> Option<BlockRecord> {
+        self.performer
+            .snapshot
+            .blocks
+            .iter()
+            .find(|block| block.id == block_id)
+            .cloned()
     }
 
     /// Re-wrap every completed block's frozen output to `columns`, the way Warp eagerly

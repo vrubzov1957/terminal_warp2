@@ -37,7 +37,23 @@ struct SnapshotDocument {
     generated_at_unix_ms: u64,
     application: ApplicationSection,
     process: ProcessSection,
+    output_store: OutputStoreSection,
     tabs: Vec<TabSection>,
+}
+
+#[derive(Serialize)]
+struct OutputStoreSection {
+    installed: bool,
+    enabled: bool,
+    database_path: Option<String>,
+    database_bytes: u64,
+    stored_blocks: usize,
+    stored_lines: usize,
+    cache_bytes: usize,
+    cache_hits: u64,
+    cache_misses: u64,
+    pending_writes: usize,
+    last_error: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -88,6 +104,8 @@ struct TabSection {
     grid_rows: usize,
     grid_columns: usize,
     grid_history_rows: usize,
+    grid_history_limit: usize,
+    grid_budget_share_cells: usize,
     grid_row_capacity: usize,
     grid_reserved_cells: usize,
     grid_estimated_bytes: usize,
@@ -128,6 +146,7 @@ pub(crate) fn write_snapshot(
             tab_count: tabs.len(),
         },
         process: process_section(),
+        output_store: output_store_section(),
         tabs: tabs
             .iter()
             .enumerate()
@@ -164,6 +183,8 @@ fn tab_section(index: usize, active: bool, tab: &TabDiagnostics) -> TabSection {
         grid_rows: tab.pane.grid_rows,
         grid_columns: tab.pane.grid_columns,
         grid_history_rows: tab.pane.grid_history_rows,
+        grid_history_limit: tab.pane.grid_history_limit,
+        grid_budget_share_cells: tab.pane.grid_budget_share_cells,
         grid_row_capacity: tab.pane.grid_row_capacity,
         grid_reserved_cells: tab.pane.grid_reserved_cells,
         grid_estimated_bytes: tab.pane.grid_estimated_bytes,
@@ -194,6 +215,38 @@ fn process_section() -> ProcessSection {
         virtual_bytes,
         physical_footprint_bytes: nexus_platform_memory::physical_footprint_bytes(pid),
         thread_count: thread_count(pid),
+    }
+}
+
+fn output_store_section() -> OutputStoreSection {
+    let Some(store) = nexus_output_store::global() else {
+        return OutputStoreSection {
+            installed: false,
+            enabled: false,
+            database_path: None,
+            database_bytes: 0,
+            stored_blocks: 0,
+            stored_lines: 0,
+            cache_bytes: 0,
+            cache_hits: 0,
+            cache_misses: 0,
+            pending_writes: 0,
+            last_error: None,
+        };
+    };
+    let status = store.status();
+    OutputStoreSection {
+        installed: true,
+        enabled: status.enabled,
+        database_path: status.database_path.map(|path| path.display().to_string()),
+        database_bytes: status.database_bytes,
+        stored_blocks: status.stored_blocks,
+        stored_lines: status.stored_lines,
+        cache_bytes: status.cache_bytes,
+        cache_hits: status.cache_hits,
+        cache_misses: status.cache_misses,
+        pending_writes: status.pending_writes,
+        last_error: status.last_error,
     }
 }
 
@@ -302,6 +355,8 @@ mod tests {
                 grid_rows: 36,
                 grid_columns: 120,
                 grid_history_rows: 100,
+                grid_history_limit: 10_000,
+                grid_budget_share_cells: 2_400_000,
                 grid_row_capacity: 120,
                 grid_reserved_cells: 16_320,
                 grid_estimated_bytes: 391_680,

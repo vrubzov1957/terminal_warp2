@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 nexus-domain = { path = "../nexus-domain" }
+nexus-output-store = { path = "../nexus-output-store" }
 nexus-platform-memory = { path = "../nexus-platform-memory" }
 nexus-session = { path = "../nexus-session" }
 nexus-process = { path = "../nexus-process" }
@@ -50,4 +51,7 @@ objc2-app-kit.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 

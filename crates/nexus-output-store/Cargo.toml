@@ -1,0 +1,26 @@
+[package]
+name = "nexus-output-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+nexus-domain = { path = "../nexus-domain" }
+rusqlite.workspace = true
+flate2 = "1.1.10"
+crc32fast = "1.5.3"
+flume.workspace = true
+parking_lot.workspace = true
+directories.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+pretty_assertions.workspace = true
+
+[lints]
+workspace = true

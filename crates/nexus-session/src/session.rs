@@ -1577,6 +1577,7 @@ fn freeze_surface_output(
     prompt_cells: Option<usize>,
     prompt_under_cursor: bool,
 ) -> bool {
+    let capture = terminal.capture_progress(block_id);
     let frame = terminal.frame_for_completed_block(
         max_live_lines.max(1),
         prompt_cells,
@@ -1591,6 +1592,40 @@ fn freeze_surface_output(
         return false;
     }
     let frozen = !frame.lines.is_empty();
+    if let Some(store) = nexus_output_store::global().filter(|store| store.is_enabled()) {
+        let captured_lines = capture.map_or(0, |(lines, _)| lines);
+        let total_lines = frame.output_total_lines.max(captured_lines);
+        let frame_start = frame.output_start_line;
+        let append_from = frame_start.max(captured_lines);
+        if append_from < total_lines {
+            let offset = append_from.saturating_sub(frame_start);
+            let lines = frame.lines.get(offset..).unwrap_or(&[]).to_vec();
+            if !lines.is_empty() {
+                store.append_rows(block_id, append_from, frame.columns, lines);
+            }
+        }
+        let meta = block_store_meta(engine, block_id);
+        store.finish_block(meta, total_lines, frame.columns, frame.truncated_before);
+        // Keep the last 512 rows resident for an immediate first paint and for an inexpensive
+        // selection/copy of the visible tail. The rest is paged from SQLite.
+        let preview_len = frame.lines.len().min(512);
+        let preview_start = total_lines.saturating_sub(preview_len);
+        let preview = if preview_len == 0 {
+            Vec::new()
+        } else {
+            frame.lines[frame.lines.len() - preview_len..].to_vec()
+        };
+        let _ = engine.freeze_durable_output(
+            block_id,
+            std::sync::Arc::new(preview),
+            0,
+            preview_start,
+            total_lines,
+            frame.truncated_before,
+            Some(frame.columns),
+        );
+        return frozen || total_lines > 0;
+    }
     let _ = engine.freeze_completed_output(
         block_id,
         frame.lines,
@@ -1600,6 +1635,40 @@ fn freeze_surface_output(
         Some(frame.columns),
     );
     frozen
+}
+
+fn block_store_meta(
+    engine: &ProjectionEngine,
+    block_id: BlockId,
+) -> nexus_output_store::StoredBlockMeta {
+    let Some(block) = engine.block_record(block_id) else {
+        return nexus_output_store::StoredBlockMeta {
+            block_id,
+            status: "completed".to_owned(),
+            ..nexus_output_store::StoredBlockMeta::default()
+        };
+    };
+    let to_ms = |time: time::OffsetDateTime| {
+        i64::try_from(time.unix_timestamp_nanos() / 1_000_000).unwrap_or(0)
+    };
+    nexus_output_store::StoredBlockMeta {
+        block_id,
+        session_id: block.session_id.to_string(),
+        pane_id: block.pane_id.to_string(),
+        command: block.command.clone(),
+        cwd: block
+            .cwd_before
+            .as_ref()
+            .map(|path| path.display().to_string()),
+        status: match block.status {
+            nexus_domain::BlockStatus::Interrupted => "interrupted".to_owned(),
+            nexus_domain::BlockStatus::Cancelled => "cancelled".to_owned(),
+            _ => "completed".to_owned(),
+        },
+        created_at_ms: to_ms(block.created_at),
+        completed_at_ms: block.completed_at.map(to_ms),
+        exit_code: block.exit_code,
+    }
 }
 
 /// Whether this session's shell hands its lifecycle markers over before the screen rows they

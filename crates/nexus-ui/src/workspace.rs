@@ -7,6 +7,7 @@ use crate::{
         TogglePinTab, ToggleSidePanel,
     },
     font_family_available, native_window, normalized_font_family_names,
+    pane::migrate_snapshot_output_to_store,
     resolve_runtime_terminal_font_family,
     services::AppServices,
     terminal_font_family_name_is_usable,
@@ -1188,7 +1189,11 @@ impl WorkspaceView {
             PersistedWorkspaceState::default()
         });
         let mut restored_tabs = Vec::new();
-        for state in persisted_topology.tabs.iter().cloned() {
+        for mut state in persisted_topology.tabs.iter().cloned() {
+            // Move the old JSON payload into SQLite for dormant tabs too, not only the tab the
+            // window activates. Otherwise a restart would keep the 26 MB archive alive until every
+            // tab is visited at least once.
+            migrate_snapshot_output_to_store(&mut state.snapshot);
             let previous_cwd = state.snapshot.cwd.clone();
             let command_count = state.snapshot.blocks.len();
             let restored_context = RestoredSessionContext {
@@ -1949,6 +1954,13 @@ impl WorkspaceView {
                         }
                         if pressure.is_critical() {
                             nexus_platform_memory::relieve_allocator_pressure_in_background();
+                        }
+                    }
+                    // Durable output chunks load on a reader thread. Repaint exactly once when a
+                    // batch lands instead of polling each pane's timeline on a timer.
+                    if nexus_output_store::global().is_some_and(|store| store.take_updates() > 0) {
+                        for tab in &this.tabs {
+                            tab.pane.update(cx, |_, cx| cx.notify());
                         }
                     }
                     if changed {
