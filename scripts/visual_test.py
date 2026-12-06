@@ -145,6 +145,7 @@ class Session:
     log_path: Path
     capture_dir: Path
     commands: list[str] = field(default_factory=list)
+    actions: list[str] = field(default_factory=list)
     resize_spec: str | None = None
     chunks: list[bytes] = field(default_factory=list)
     master: int | None = None
@@ -183,6 +184,9 @@ class Session:
             NEXUS_VISUAL_TEST_COMMANDS="\n".join(self.commands),
             NEXUS_VISUAL_TEST_COMMAND_STARTUP_MS="2500",
             NEXUS_VISUAL_TEST_COMMAND_DELAY_MS="1500",
+            NEXUS_VISUAL_TEST_ACTIONS="\n".join(self.actions),
+            NEXUS_VISUAL_TEST_ACTION_STARTUP_MS="2500",
+            NEXUS_VISUAL_TEST_ACTION_DELAY_MS="1500",
             **({"NEXUS_VISUAL_TEST_RESIZE": self.resize_spec} if self.resize_spec else {}),
             RUST_LOG="nexus_session=debug,nexus_terminal=debug,nexus_ui=info,nexus_app=info",
         )
@@ -275,6 +279,12 @@ def main() -> int:
         default=[],
         help="command run by the app itself (repeatable, scheduled 1.5 s apart)",
     )
+    parser.add_argument(
+        "--action",
+        action="append",
+        default=[],
+        help="workspace action dispatched by name (repeatable, sent 1.5 s apart)",
+    )
     parser.add_argument("--wait", type=float, default=8.0, help="seconds before the first screenshot")
     parser.add_argument(
         "--screenshot",
@@ -333,6 +343,7 @@ def main() -> int:
         log_path=log_path,
         capture_dir=capture_dir,
         commands=list(args.command),
+        actions=list(args.action),
         resize_spec=resize_spec,
     )
     print(f"[visual-test] launching {binary} with HOME={home}")
@@ -399,6 +410,10 @@ def main() -> int:
         "requested_geometry": requested_geometry,
         "window": window,
         "commands": sent,
+        "actions": [
+            {"action": action, "scheduled_at": round(2.5 + index * 1.5, 2)}
+            for index, action in enumerate(args.action)
+        ],
         "app_captures": captures,
         "screenshots": screenshots,
         "memory": memory,

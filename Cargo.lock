@@ -4246,6 +4246,7 @@ dependencies = [
  "nexus-output-store",
  "nexus-process",
  "nexus-terminal",
+ "nexus-vt-engine",
  "parking_lot",
  "portable-pty",
  "pretty_assertions",
@@ -4391,6 +4392,19 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "nexus-vt-engine"
+version = "0.3.0"
+
+[[package]]
+name = "nexus-vt-ghostty"
+version = "0.3.0"
+dependencies = [
+ "nexus-domain",
+ "nexus-session",
+ "nexus-vt-engine",
 ]
 
 [[package]]

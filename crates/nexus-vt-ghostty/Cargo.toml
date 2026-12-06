@@ -1,0 +1,33 @@
+[package]
+name = "nexus-vt-ghostty"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+# The spike links the prebuilt libghostty-vt C library. It is off by default so ordinary
+# workspace builds never need the downloaded xcframework.
+libghostty-vt = []
+
+[dependencies]
+nexus-vt-engine = { path = "../nexus-vt-engine" }
+
+[dev-dependencies]
+nexus-domain = { path = "../nexus-domain" }
+nexus-session = { path = "../nexus-session" }
+
+[lints.rust]
+# This crate is the only FFI boundary in the workspace (see ADR 0039).
+unsafe_code = "allow"
+missing_debug_implementations = "warn"
+unused_must_use = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+assert_is_empty = "allow"
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+too_many_lines = "allow"

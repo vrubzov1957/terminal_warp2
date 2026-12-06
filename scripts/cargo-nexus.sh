@@ -57,6 +57,19 @@ if [[ "$IS_WINDOWS" -eq 1 ]]; then
   fi
 fi
 
+# 4. Optional libghostty-vt spike (ADR 0039). Nothing in the normal workspace enables it; when
+# `NEXUS_LIBGHOSTTY_VT=1` is set, stage the verified prebuilt archive and hand its library path to
+# the `nexus-vt-ghostty` build script.
+if [[ "${NEXUS_LIBGHOSTTY_VT:-0}" == "1" ]]; then
+  if [[ -n "${GHOSTTY_VT_LIB_DIR:-}" ]]; then
+    # A CI or developer-provided build (any platform) takes precedence.
+    :
+  else
+    GHOSTTY_VT_DIR="$("$ROOT/scripts/prepare-libghostty-vt.sh")"
+    export GHOSTTY_VT_LIB_DIR="$GHOSTTY_VT_DIR/lib"
+  fi
+fi
+
 if [[ ! -f "$PATCH_LOCKFILE" ]]; then
   echo "[nexus-semantic-input] prepared Cargo lockfile is missing: $PATCH_LOCKFILE" >&2
   exit 2

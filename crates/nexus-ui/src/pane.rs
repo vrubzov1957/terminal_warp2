@@ -547,6 +547,9 @@ struct TimelineVirtualBlock {
     presentation_signature: u64,
     filter_query: Option<Arc<str>>,
     filter_source_lines: usize,
+    /// Source-row ranges for this block's virtual chunks. `None` means uniform 24-row ranges;
+    /// small completed blocks store ranges that end only at a logical line boundary.
+    output_chunks: Option<Arc<Vec<std::ops::Range<usize>>>>,
 }
 
 impl TimelineVirtualBlock {
@@ -555,16 +558,43 @@ impl TimelineVirtualBlock {
     }
 
     fn visible_output_chunk_len(&self) -> usize {
-        self.visible_output_len()
-            .div_ceil(TIMELINE_OUTPUT_CHUNK_LINES)
+        if self.collapsed {
+            0
+        } else if let Some(chunks) = self.output_chunks.as_ref() {
+            chunks.len()
+        } else {
+            self.visible_output_len()
+                .div_ceil(TIMELINE_OUTPUT_CHUNK_LINES)
+        }
     }
 
     fn output_chunk_range(&self, chunk_index: usize) -> std::ops::Range<usize> {
+        if let Some(chunks) = self.output_chunks.as_ref() {
+            return chunks.get(chunk_index).cloned().unwrap_or(0..0);
+        }
         let start = chunk_index.saturating_mul(TIMELINE_OUTPUT_CHUNK_LINES);
         let end = start
             .saturating_add(TIMELINE_OUTPUT_CHUNK_LINES)
             .min(self.visible_output_len());
         start..end
+    }
+
+    /// Virtual item that contains an output line. Running/paged blocks keep the uniform layout;
+    /// logical chunks make this a search instead of division.
+    fn item_index_for_line(&self, line_offset: usize) -> usize {
+        let chunk = if let Some(chunks) = self.output_chunks.as_ref() {
+            chunks
+                .partition_point(|range| range.end <= line_offset)
+                .min(chunks.len().saturating_sub(1))
+        } else {
+            line_offset / TIMELINE_OUTPUT_CHUNK_LINES
+        };
+        self.item_start.saturating_add(1).saturating_add(chunk)
+    }
+
+    fn rebuild_output_chunks(&mut self) {
+        self.output_chunks =
+            logical_output_chunks(&self.output, self.record.is_running()).map(Arc::new);
     }
 
     fn item_count(&self) -> usize {
@@ -1001,6 +1031,13 @@ const TIMELINE_TERMINAL_PAINT_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const TIMELINE_TERMINAL_SOURCE_LRU_TOUCH_LIMIT: usize = TIMELINE_TERMINAL_SOURCE_CACHE_LIMIT * 4;
 const TIMELINE_TERMINAL_PAINT_LRU_TOUCH_LIMIT: usize = TIMELINE_TERMINAL_PAINT_CACHE_LIMIT * 4;
 const TIMELINE_OUTPUT_CHUNK_LINES: usize = 24;
+/// Completed blocks up to this many source rows are packed into logical chunks (a chunk never
+/// splits a soft-wrapped line). Larger/paged blocks keep the uniform 24-row layout so the UI never
+/// scans an unbounded store from the paint path.
+const TIMELINE_LOGICAL_CHUNK_SCAN_MAX: usize = 4_096;
+/// Hard ceiling for one logical chunk. A single unit longer than this is split because the direct
+/// scene builder is bounded by `u8::MAX` rows.
+const TIMELINE_LOGICAL_CHUNK_MAX_ROWS: usize = TIMELINE_OUTPUT_CHUNK_LINES * 4;
 const TIMELINE_OUTPUT_HORIZONTAL_PADDING_AT_100_PCT_PX: f32 = 20.0;
 const TERMINAL_COLUMN_HYSTERESIS_PX: f32 = 1.0;
 /// Startup PTY geometry settles in a few quick steps (first measure, the real window frame,
@@ -1125,12 +1162,6 @@ const TERMINAL_GLYPH_ATLAS_VARIANT_LIMIT: usize = 4;
 const TERMINAL_DYNAMIC_GLYPH_CACHE_LIMIT: usize = 4_096;
 const TERMINAL_ASCII_REPERTOIRE_START: u8 = 0x21;
 const TERMINAL_ASCII_REPERTOIRE_END: u8 = 0x7e;
-
-fn output_line_offset_to_item_index(item_start: usize, line_offset: usize) -> usize {
-    item_start
-        .saturating_add(1)
-        .saturating_add(line_offset / TIMELINE_OUTPUT_CHUNK_LINES)
-}
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct TerminalFontVariant {
@@ -14436,15 +14467,11 @@ impl PaneView {
                             .changed_from
                             .unwrap_or(old_visible_len.min(new_visible_len))
                     };
-                    let output_change =
-                        output_line_offset_to_item_index(old_item_start, changed_line);
+                    let output_change = cached.item_index_for_line(changed_line);
                     changed_from =
                         Some(changed_from.map_or(output_change, |value| value.min(output_change)));
                 } else if let Some(offset) = merge.changed_from {
-                    let output_change = output_line_offset_to_item_index(
-                        old_item_start,
-                        offset.min(old_visible_len),
-                    );
+                    let output_change = cached.item_index_for_line(offset.min(old_visible_len));
                     changed_from =
                         Some(changed_from.map_or(output_change, |value| value.min(output_change)));
                 }
@@ -14652,6 +14679,7 @@ impl PaneView {
                     let mut merge = TimelineOutputMerge::default();
                     merge.record_range(0, cached.output.len().max(filtered.len()).max(1));
                     cached.output = TimelineOutputStorage::in_memory(Arc::new(filtered));
+                    cached.rebuild_output_chunks();
                     cached.output_start_line = block.output_preview_start;
                     cached.output_total_lines = block
                         .output_preview_start
@@ -14664,6 +14692,7 @@ impl PaneView {
                 let mut merge = TimelineOutputMerge::default();
                 merge.record_range(0, cached.output.len().max(source.len()).max(1));
                 cached.output = TimelineOutputStorage::for_record(block);
+                cached.rebuild_output_chunks();
                 cached.output_start_line = block.output_start_line;
                 cached.output_total_lines = source_total;
                 cached.filter_query = None;
@@ -14679,6 +14708,7 @@ impl PaneView {
                 let mut merge = TimelineOutputMerge::default();
                 let previous_len = cached.output.len();
                 cached.output = TimelineOutputStorage::for_record(block);
+                cached.rebuild_output_chunks();
                 merge.record_range(0, previous_len.max(cached.output.len()).max(1));
                 cached.output_start_line = block.output_start_line;
                 cached.output_total_lines = source_total;
@@ -14706,6 +14736,7 @@ impl PaneView {
                     merge.record_range(0, cached.output.len().max(filtered.len()).max(1));
                 }
                 cached.output = TimelineOutputStorage::in_memory(Arc::new(filtered));
+                cached.rebuild_output_chunks();
                 cached.output_start_line = 0;
                 cached.output_total_lines = source_total;
                 cached.filter_query = Some(Arc::from(query));
@@ -14825,9 +14856,11 @@ impl PaneView {
                     block.output_terminal_columns,
                 )
             };
+        let output_chunks = logical_output_chunks(&output, block.is_running()).map(Arc::new);
         let mut virtual_block = TimelineVirtualBlock {
             record: Arc::new(block.clone()),
             output,
+            output_chunks,
             output_start_line,
             output_total_lines,
             output_generation,
@@ -22059,12 +22092,80 @@ fn finish_terminal_scene_row(
     Ok(())
 }
 
+/// Build the source-row ranges for a block's virtual chunks.
+///
+/// Small completed blocks end a chunk only after a line that is not continued by the next row, so
+/// `reflow_output_chunk_rows` always sees whole logical lines. The target is still 24 rows; a chunk
+/// can be taller when the last unit crosses that mark. Running and large/paged blocks keep exact
+/// 24-row ranges: they are append-heavy and must never trigger a full store scan from paint.
+fn logical_output_chunks(
+    output: &TimelineOutputStorage,
+    running: bool,
+) -> Option<Vec<std::ops::Range<usize>>> {
+    let len = output.len();
+    if len == 0 {
+        return None;
+    }
+    let fully_resident =
+        !output.is_paged() || (output.resident_start() == 0 && output.resident_len() >= len);
+    if running || len > TIMELINE_LOGICAL_CHUNK_SCAN_MAX || !fully_resident {
+        return None;
+    }
+
+    let mut ranges = Vec::new();
+    let mut chunk_start = 0usize;
+    let mut chunk_rows = 0usize;
+    let mut unit_start = 0usize;
+    let mut unit_rows = 0usize;
+    for index in 0..len {
+        unit_rows = unit_rows.saturating_add(1);
+        // `wrapped` is stored on the row that continues into the next one, so the current row
+        // ends its logical unit when the flag is clear (or it is the last row).
+        let continues = output.get(index).is_some_and(|line| line.as_line().wrapped);
+        if continues {
+            continue;
+        }
+        if chunk_rows > 0 && chunk_rows.saturating_add(unit_rows) > TIMELINE_LOGICAL_CHUNK_MAX_ROWS
+        {
+            ranges.push(chunk_start..unit_start);
+            chunk_start = unit_start;
+            chunk_rows = 0;
+        }
+        if unit_rows > TIMELINE_LOGICAL_CHUNK_MAX_ROWS {
+            if chunk_start < unit_start {
+                ranges.push(chunk_start..unit_start);
+            }
+            let mut cursor = unit_start;
+            while cursor < index + 1 {
+                let end = (cursor + TIMELINE_LOGICAL_CHUNK_MAX_ROWS).min(index + 1);
+                ranges.push(cursor..end);
+                cursor = end;
+            }
+            chunk_start = index + 1;
+            chunk_rows = 0;
+        } else {
+            chunk_rows = chunk_rows.saturating_add(unit_rows);
+            if chunk_rows >= TIMELINE_OUTPUT_CHUNK_LINES {
+                ranges.push(chunk_start..index + 1);
+                chunk_start = index + 1;
+                chunk_rows = 0;
+            }
+        }
+        unit_start = index + 1;
+        unit_rows = 0;
+    }
+    if chunk_start < len {
+        ranges.push(chunk_start..len);
+    }
+    Some(ranges)
+}
+
 /// Join a visible chunk's rows by their wrap chain and re-wrap each logical line at `columns`.
 ///
-/// Chunks are 24 physical rows, so units that span a chunk boundary are reflowed as two
-/// fragments; the boundary then stays a hard break. That is deliberate: every row is still
-/// painted exactly once and no store read is needed past the chunk, while ordinary (shorter)
-/// lines reflow and join immediately. Returns `None` if any row of the chunk is not resident yet,
+/// Small completed blocks are chunked at logical line boundaries, so a unit is normally complete
+/// inside one chunk. The uniform 24-row fallback for running or large/paged blocks can still split
+/// a unit at a chunk boundary; that boundary stays a hard break, every row is painted exactly once
+/// and no store scan happens from paint. Returns `None` if any row of the chunk is not resident yet,
 /// so the caller can paint loading placeholders instead of a partial line.
 fn reflow_output_chunk_rows(
     output: &TimelineOutputStorage,
@@ -28497,8 +28598,8 @@ mod tests {
         inline_suggestion_is_safe, internal_command_query, is_backspace_key, is_down_key,
         is_enter_key, is_escape_key, is_internal_command_draft, is_left_key,
         is_overlay_enter_artifact, is_right_key, is_tab_key, is_up_key, known_internal_command,
-        move_picker_selection_by_wheel, normalize_foreground_paste,
-        output_line_offset_to_item_index, output_replacement_damage, pane_owned_reflow_candidates,
+        logical_output_chunks, move_picker_selection_by_wheel, normalize_foreground_paste,
+        output_replacement_damage, pane_owned_reflow_candidates,
         pane_owned_reflow_geometry_settled, picker_is_composer_inverted, prompt_history_matches,
         pty_resize_is_material, reflow_output_chunk_rows, reflow_visible_pane_owned_records,
         remap_timeline_chunk_index, remove_inserted_newline_before_cursor, replace_restored_blocks,
@@ -28947,9 +29048,11 @@ mod tests {
         );
         record.complete(Some(0), None);
         let output = TimelineOutputStorage::in_memory(Arc::clone(&record.output));
+        let output_chunks = logical_output_chunks(&output, false).map(Arc::new);
         TimelineVirtualBlock {
             record: Arc::new(record),
             output,
+            output_chunks,
             output_start_line: 0,
             output_total_lines: lines,
             output_generation: 1,
@@ -29245,6 +29348,7 @@ mod tests {
                 .map(|index| test_styled_line(&format!("narrow-{index}")))
                 .collect(),
         ));
+        narrowed.rebuild_output_chunks();
         let after = anchor_model(vec![narrowed]);
         restore_timeline_scroll_anchor(&list, anchor, &after, TimelineChunkRemap::Proportional);
         let restored = list.logical_scroll_top();
@@ -29317,6 +29421,7 @@ mod tests {
                 .map(|index| test_styled_line(&format!("grown-{index}")))
                 .collect(),
         ));
+        grown.rebuild_output_chunks();
         let after = anchor_model(vec![grown]);
 
         restore_timeline_scroll_anchor(&list, anchor, &after, TimelineChunkRemap::Identity);
@@ -29622,9 +29727,11 @@ mod tests {
         );
         record.output_total_lines = record.output.len();
         let output = TimelineOutputStorage::in_memory(Arc::clone(&record.output));
+        let output_chunks = logical_output_chunks(&output, false).map(Arc::new);
         let block = TimelineVirtualBlock {
             record: Arc::new(record),
             output,
+            output_chunks,
             output_start_line: 100,
             output_total_lines: 49,
             output_generation: 1,
@@ -29656,10 +29763,10 @@ mod tests {
         );
         assert_eq!(block.item_count(), 5);
         assert_eq!(block.footer_index(), 11);
-        assert_eq!(output_line_offset_to_item_index(block.item_start, 0), 8);
-        assert_eq!(output_line_offset_to_item_index(block.item_start, 23), 8);
-        assert_eq!(output_line_offset_to_item_index(block.item_start, 24), 9);
-        assert_eq!(output_line_offset_to_item_index(block.item_start, 48), 10);
+        assert_eq!(block.item_index_for_line(0), 8);
+        assert_eq!(block.item_index_for_line(23), 8);
+        assert_eq!(block.item_index_for_line(24), 9);
+        assert_eq!(block.item_index_for_line(48), 10);
 
         let mut model = TimelineVirtualModel {
             blocks: vec![block],
@@ -29698,6 +29805,72 @@ mod tests {
             model.item(4),
             Some(TimelineVirtualItem::BlockFooter(_))
         ));
+    }
+
+    #[test]
+    fn logical_chunks_do_not_split_a_soft_wrapped_line() {
+        let mut record = BlockRecord::submitted(
+            SessionId::new(),
+            PaneId::new(),
+            "wrapped".to_owned(),
+            CommandSource::Typed,
+            None,
+            0,
+        );
+        let lines: Vec<_> = (0..30)
+            .map(|index| {
+                let mut line = test_styled_line(&format!("line-{index}"));
+                // Rows 22, 23 and 24 continue into the next row; row 25 ends the unit.
+                line.wrapped = (22..=24).contains(&index);
+                line
+            })
+            .collect();
+        record.output = Arc::new(lines);
+        record.output_total_lines = 30;
+        record.complete(Some(0), None);
+        let output = TimelineOutputStorage::in_memory(Arc::clone(&record.output));
+        let chunks = logical_output_chunks(&output, false).expect("logical chunks");
+        let mut boundaries = vec![0usize];
+        boundaries.extend(chunks.iter().map(|range| range.start).skip(1));
+        boundaries.push(30);
+        assert!(
+            boundaries
+                .iter()
+                .all(|boundary| !(22 < *boundary && *boundary < 26)),
+            "a chunk boundary split the wrapped unit: {chunks:?}"
+        );
+        assert_ne!(
+            chunks.first(),
+            Some(&(0..24)),
+            "fixed 24-row layout was used"
+        );
+        let owner = chunks
+            .iter()
+            .find(|range| range.contains(&22))
+            .expect("the wrapped unit has an owning chunk");
+        let reflowed = reflow_output_chunk_rows(&output, owner.start, owner.len(), 200)
+            .expect("the owning chunk is resident");
+        assert!(
+            reflowed
+                .iter()
+                .any(|line| line.plain_text().contains("line-22line-23line-24line-25")),
+            "reflow did not join the logical unit: {:?}",
+            reflowed
+                .iter()
+                .map(nexus_domain::StyledLine::plain_text)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn large_or_running_output_keeps_uniform_chunk_ranges() {
+        let output = TimelineOutputStorage::in_memory(Arc::new(
+            (0..4_097)
+                .map(|index| test_styled_line(&format!("line-{index}")))
+                .collect(),
+        ));
+        assert!(logical_output_chunks(&output, false).is_none());
+        assert!(logical_output_chunks(&output, true).is_none());
     }
 
     #[test]

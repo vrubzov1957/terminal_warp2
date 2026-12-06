@@ -1,4 +1,4 @@
-use gpui::{App, KeyBinding, actions};
+use gpui::{App, KeyBinding, Window, actions};
 use gpui_component::input::{Enter, SelectAll as InputSelectAll};
 
 actions!(
@@ -67,6 +67,41 @@ actions!(
         ResetTextSize,
     ]
 );
+
+/// Dispatch one of the workspace/prompt actions by a stable harness name.
+///
+/// This is the deterministic interaction path for `scripts/visual-test.sh`: it exercises the
+/// same action handlers as a menu item or a key binding without synthesising pointer coordinates.
+/// Returns `false` for an unknown name so the harness can fail loudly.
+pub fn dispatch_named_action(name: &str, window: &mut Window, cx: &mut App) -> bool {
+    match name {
+        "new-tab" => window.dispatch_action(Box::new(NewTab), cx),
+        "close-tab" => window.dispatch_action(Box::new(CloseTab), cx),
+        "reopen-closed-tab" => {
+            window.dispatch_action(Box::new(ReopenClosedTab), cx);
+        }
+        "next-tab" => window.dispatch_action(Box::new(NextTab), cx),
+        "previous-tab" => window.dispatch_action(Box::new(PreviousTab), cx),
+        "duplicate-tab" => window.dispatch_action(Box::new(DuplicateTab), cx),
+        "open-settings" => window.dispatch_action(Box::new(OpenSettings), cx),
+        "toggle-side-panel" => {
+            window.dispatch_action(Box::new(ToggleSidePanel), cx);
+        }
+        "open-ai-panel" => window.dispatch_action(Box::new(OpenAiPanel), cx),
+        "open-session-launcher" => {
+            window.dispatch_action(Box::new(OpenSessionLauncher), cx);
+        }
+        "toggle-cwd-filter" => window.dispatch_action(Box::new(ToggleCwdFilter), cx),
+        "toggle-repository-filter" => {
+            window.dispatch_action(Box::new(ToggleRepositoryFilter), cx);
+        }
+        "interrupt-running-command" => {
+            window.dispatch_action(Box::new(InterruptRunningCommand), cx);
+        }
+        _ => return false,
+    }
+    true
+}
 
 #[allow(clippy::large_stack_arrays)]
 // gpui::App::bind_keys takes the binding table as a fixed array.

@@ -9,6 +9,7 @@ license.workspace = true
 nexus-domain = { path = "../nexus-domain" }
 nexus-output-store = { path = "../nexus-output-store" }
 nexus-terminal = { path = "../nexus-terminal" }
+nexus-vt-engine = { path = "../nexus-vt-engine" }
 anyhow.workspace = true
 base64.workspace = true
 thiserror.workspace = true

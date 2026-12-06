@@ -6,6 +6,7 @@ mod io;
 mod profile;
 mod session;
 mod terminal_surface;
+mod vt_engine;
 #[cfg(windows)]
 mod windows;
 
@@ -18,6 +19,8 @@ pub use session::{
     ResizeHandle, SessionChannelGauge, SessionEvent, SessionHandle, SessionIo, SessionManager,
     SessionSpawnError,
 };
+
+pub use vt_engine::SurfaceVtEngine;
 
 pub use terminal_surface::{
     GridBudget, TerminalCursorPosition, TerminalDamageRow, TerminalDamageSnapshot,

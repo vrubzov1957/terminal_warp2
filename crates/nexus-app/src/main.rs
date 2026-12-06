@@ -484,6 +484,8 @@ fn open_main_window(
     install_visual_test_capture(handle, cx);
     #[cfg(feature = "visual-test-capture")]
     install_visual_test_resize(handle, cx);
+    #[cfg(feature = "visual-test-capture")]
+    install_visual_test_actions(handle, cx);
     Ok(handle)
 }
 
@@ -590,6 +592,59 @@ fn install_visual_test_resize(handle: WindowHandle<Root>, cx: &mut App) {
             }
             elapsed = elapsed.saturating_add(wait);
             let _ = handle.update(cx, |_, window, _| window.resize(target));
+        }
+    })
+    .detach();
+}
+
+/// Dispatch workspace actions on a schedule for the visual regression run.
+///
+/// Format: newline-separated stable names handled by `nexus_ui::dispatch_named_action`
+/// (`new-tab`, `close-tab`, `open-settings`, filters, …). This drives the real action handlers
+/// without synthetic pointer coordinates. Compiled only with the `visual-test-capture` feature.
+#[cfg(feature = "visual-test-capture")]
+fn install_visual_test_actions(handle: WindowHandle<Root>, cx: &mut App) {
+    use std::time::Duration;
+
+    let Ok(script) = std::env::var("NEXUS_VISUAL_TEST_ACTIONS") else {
+        return;
+    };
+    let startup_ms = std::env::var("NEXUS_VISUAL_TEST_ACTION_STARTUP_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(2_500);
+    let delay_ms = std::env::var("NEXUS_VISUAL_TEST_ACTION_DELAY_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(1_500)
+        .max(100);
+    let actions = script
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(ToOwned::to_owned)
+        .collect::<Vec<_>>();
+    if actions.is_empty() {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        cx.background_executor()
+            .timer(Duration::from_millis(startup_ms))
+            .await;
+        for action in actions {
+            match handle.update(cx, |_, window, cx| {
+                nexus_ui::dispatch_named_action(&action, window, cx)
+            }) {
+                Ok(true) => {}
+                Ok(false) => tracing::warn!(%action, "visual-test action is unknown"),
+                Err(error) => {
+                    tracing::debug!(%error, "visual-test window closed; stopping actions");
+                    break;
+                }
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(delay_ms))
+                .await;
         }
     })
     .detach();

@@ -6,6 +6,8 @@ members = [
   "crates/nexus-session",
   "crates/nexus-ssh",
   "crates/nexus-terminal",
+  "crates/nexus-vt-ghostty",
+  "crates/nexus-vt-engine",
   "crates/nexus-ui",
   "crates/nexus-ergonomics",
   "crates/nexus-cactus-runtime",

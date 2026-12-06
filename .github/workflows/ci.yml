@@ -6,6 +6,12 @@ on:
 permissions:
   contents: read
 
+# TODO(iteration 146, ADR 0039): once CI is introduced for the app itself, add a `vt-ghostty`
+# matrix job for macOS, Ubuntu and Windows. It must stage libghostty-vt via
+# scripts/prepare-libghostty-vt.sh (or GHOSTTY_VT_LIB_DIR) and run
+# `cargo test -p nexus-vt-ghostty --features libghostty-vt`. The shared corpus in
+# crates/nexus-vt-engine is the anti-drift gate between the alacritty and Ghostty backends.
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true

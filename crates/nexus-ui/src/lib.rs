@@ -14,7 +14,7 @@ mod terminal_mouse;
 mod theme;
 mod workspace;
 
-pub use actions::init;
+pub use actions::{dispatch_named_action, init};
 pub use font_support::{
     TerminalFallbackFontFamilies, TerminalGlyphPresentation, font_family_available,
     normalized_font_family_names, resolve_runtime_terminal_font_family,
