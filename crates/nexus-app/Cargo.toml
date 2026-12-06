@@ -9,6 +9,11 @@ license.workspace = true
 name = "nexus-terminal"
 path = "src/main.rs"
 
+[features]
+# Permission-free self-capture for the visual test harness: renders the application's own frame
+# to PNG through GPUI's offscreen path. Never enabled in a normal build.
+visual-test-capture = ["gpui/test-support", "gpui-platform/test-support"]
+
 [dependencies]
 anyhow.workspace = true
 signal-hook.workspace = true

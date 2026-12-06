@@ -11,12 +11,14 @@ rustflags = ["-C", "link-arg=-Wl,-dead_strip"]
 rustflags = ["-C", "link-arg=-Wl,-dead_strip"]
 
 # Authoritative dependency wiring for the exact patched gpui-base 0.7.3 (the crate that now owns
-# `InputState`; gpui-component 0.7.3 depends on it and is itself unpatched).
+# `InputState`; gpui-component 0.7.3 depends on it and is itself unpatched) and the patched
+# alacritty_terminal 0.25.1 (exact primary-screen scroll batches for the durable output store).
 # `scripts/cargo-nexus.sh` passes an equivalent generated config explicitly, but this
 # checked-in section keeps direct Cargo invocations (clippy included) on the prepared
-# local source instead of silently resolving to the crates.io InputState.
+# local sources instead of silently resolving to crates.io.
 # Cargo resolves config-file patch paths against the invocation working directory, so
-# this assumes the canonical entry points that run from the repository root.
+# this assumes the canonical entry points that run from the repository root. Both patched
+# trees are materialized by `scripts/cargo-nexus.sh` (see the prepare-* scripts).
 #
 # portable-pty is intentionally absent here: its Nexus patch is Windows-only and its source
 # is materialized only on Windows hosts, so an unconditional entry would break every
@@ -24,6 +26,7 @@ rustflags = ["-C", "link-arg=-Wl,-dead_strip"]
 # `scripts/cargo-nexus.sh` injects that entry into its generated config on Windows only.
 [patch.crates-io]
 gpui-base = { path = "target/nexus-third-party/gpui-base-0.7.3" }
+alacritty_terminal = { path = "target/nexus-third-party/alacritty_terminal-0.25.1" }
 
 [resolver]
 lockfile-path = "target/nexus-third-party/Cargo.lock"

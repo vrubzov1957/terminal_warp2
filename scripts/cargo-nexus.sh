@@ -33,7 +33,17 @@ if [[ "$GPUI_SOURCE" != "$EXPECTED_GPUI" ]]; then
   exit 2
 fi
 
-# 2. Materialize the exact patched portable-pty 0.9.0 source (Windows ConPTY + Job Object).
+# 2. Materialize the exact patched alacritty_terminal 0.25.1 source. The patch adds the only
+# authoritative signal the durable output store needs: the exact rows that leave the primary
+# screen. It is host-neutral and must be present on every platform.
+ALACRITTY_SOURCE="$("$ROOT/scripts/prepare-alacritty-line-scroll-patch.sh")"
+EXPECTED_ALACRITTY="$CONFIG_DIR/alacritty_terminal-0.25.1"
+if [[ "$ALACRITTY_SOURCE" != "$EXPECTED_ALACRITTY" ]]; then
+  echo "[nexus-line-scroll] unexpected prepared alacritty_terminal path: $ALACRITTY_SOURCE" >&2
+  exit 2
+fi
+
+# 3. Materialize the exact patched portable-pty 0.9.0 source (Windows ConPTY + Job Object).
 # This one is deliberately Windows-only: its code is `cfg(windows)`, and on macOS/Linux the
 # upstream crate must stay untouched so a Windows fix can never break the macOS build. The
 # `[patch.crates-io]` entry is emitted below only when this host actually needs it.
@@ -56,6 +66,7 @@ fi
 # reproduces the dependency wiring proven on macOS. Paths written *inside* a generated file are not
 # subject to MSYS argument rewriting, so convert them for a native Windows cargo first.
 NATIVE_GPUI_SOURCE="$(nexus_native_path "$GPUI_SOURCE")"
+NATIVE_ALACRITTY_SOURCE="$(nexus_native_path "$ALACRITTY_SOURCE")"
 NATIVE_PATCH_LOCKFILE="$(nexus_native_path "$PATCH_LOCKFILE")"
 NATIVE_CONFIG_FILE="$(nexus_native_path "$CONFIG_FILE")"
 PTY_PATCH_ENTRY=""
@@ -66,6 +77,7 @@ fi
 cat > "$CONFIG_FILE" <<EOF_CONFIG
 [patch.crates-io]
 gpui-base = { path = "${NATIVE_GPUI_SOURCE}" }
+alacritty_terminal = { path = "${NATIVE_ALACRITTY_SOURCE}" }
 ${PTY_PATCH_ENTRY}
 
 [resolver]
@@ -86,6 +98,7 @@ hash_file() {
 }
 BASE_LOCK_SHA="$(hash_file "$ROOT/Cargo.lock")"
 GPUI_STAMP="$(cat "$GPUI_SOURCE/.nexus-semantic-input-source" 2>/dev/null || true)"
+ALACRITTY_STAMP="$(cat "$ALACRITTY_SOURCE/.nexus-line-scroll-source" 2>/dev/null || true)"
 PTY_STAMP="none"
 if [[ -n "$PTY_SOURCE" ]]; then
   PTY_STAMP="$(cat "$PTY_SOURCE/.nexus-pty-patch-source" 2>/dev/null || true)"
@@ -93,7 +106,7 @@ fi
 # The host is part of the fingerprint: a target directory reachable from more than one OS (shared
 # checkout, synced workspace) must regenerate the effective config/lockfile instead of reusing the
 # other platform's patch set.
-FINGERPRINT="$HOST_OS|$BASE_LOCK_SHA|$GPUI_STAMP|$PTY_STAMP"
+FINGERPRINT="$HOST_OS|$BASE_LOCK_SHA|$GPUI_STAMP|$ALACRITTY_STAMP|$PTY_STAMP"
 
 cd "$ROOT"
 if [[ "$(cat "$FINGERPRINT_FILE" 2>/dev/null || true)" != "$FINGERPRINT" ]]; then

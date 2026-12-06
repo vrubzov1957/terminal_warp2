@@ -961,7 +961,7 @@ pub struct WorkspaceView {
     /// Anchor for the uptime reported by the diagnostics snapshot.
     opened_at: Instant,
     diagnostics_running: bool,
-    close_confirmation: Option<usize>,
+    close_confirmation: Option<TabId>,
     window_close_pending: bool,
     allow_window_close_once: bool,
     side_panel_open: bool,
@@ -4554,7 +4554,7 @@ impl WorkspaceView {
         self.window_close_pending = true;
         self.active_tab = index;
         self.screen = WorkspaceScreen::Terminal;
-        self.close_confirmation = Some(index);
+        self.close_confirmation = Some(self.tabs[index].id);
         cx.notify();
         false
     }
@@ -4572,16 +4572,28 @@ impl WorkspaceView {
         };
         self.active_tab = index;
         self.screen = WorkspaceScreen::Terminal;
-        self.close_confirmation = Some(index);
+        self.close_confirmation = Some(self.tabs[index].id);
         cx.notify();
     }
 
+    /// Single guarded close entry used by the tab "×", Cmd-W, the context menu and the
+    /// confirmation dialog. The request is keyed by stable `TabId`, never by a render-time index:
+    /// a drag-reorder, background activation or bulk close between paint and click must not move
+    /// the guard to a different tab.
     fn request_close_at(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get(index) else {
+        let Some(tab_id) = self.tabs.get(index).map(|tab| tab.id) else {
             return;
         };
-        if tab.pane.read(cx).requires_close_confirmation() {
-            self.close_confirmation = Some(index);
+        self.request_close_tab(tab_id, cx);
+    }
+
+    fn request_close_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
+            self.close_confirmation = None;
+            return;
+        };
+        if self.tabs[index].pane.read(cx).requires_close_confirmation() {
+            self.close_confirmation = Some(tab_id);
             cx.notify();
             return;
         }
@@ -4818,6 +4830,18 @@ impl WorkspaceView {
             tab.pane
                 .update(cx, |pane, cx| pane.focus_prompt(window, cx));
         }
+    }
+
+    /// Submit a command to the active tab for automation.
+    ///
+    /// Used by `scripts/visual-test.py`: the app is a GUI process, so its stdin is not the shell.
+    /// This runs the same session submit path the composer uses and returns whether it was accepted.
+    pub fn run_programmatic_command(&mut self, command: &str, cx: &mut Context<Self>) -> bool {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return false;
+        };
+        tab.pane
+            .update(cx, |pane, cx| pane.run_programmatic_command(command, cx))
     }
 
     fn sync_tab_activity(&mut self, cx: &mut Context<Self>) {
@@ -7714,12 +7738,32 @@ impl WorkspaceView {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .pl(px(52.0 * zoom))
-                                    .pr(px(48.0 * zoom))
+                                    // Narrow tabs keep the title from sliding under the close
+                                    // button: the reserved gutters shrink first, then the title
+                                    // gets a real, shrinkable box.
+                                    .pl(if tab_width < px(120.0 * zoom) {
+                                        px(10.0 * zoom)
+                                    } else {
+                                        px(52.0 * zoom)
+                                    })
+                                    .pr(if tab_width < px(120.0 * zoom) {
+                                        px(26.0 * zoom)
+                                    } else {
+                                        px(48.0 * zoom)
+                                    })
                                     .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .child(title),
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .child(title),
+                                    ),
                             )
                             .child(
                                 div()
@@ -7799,9 +7843,19 @@ impl WorkspaceView {
                                                 this.bg(rgba_opacity(Palette::background(), 0.65))
                                             })
                                             .child("×")
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|_, _, _, cx| {
+                                                    // Do not let the press reach the tab's activation
+                                                    // handler: closing a background tab must evaluate the
+                                                    // guard on the tab the user clicked, not rehydrate it
+                                                    // into a fresh shell first.
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
-                                                this.request_close_at(index, cx);
+                                                this.request_close_tab(tab_id, cx);
                                             })),
                                     ),
                             )
@@ -7838,7 +7892,18 @@ impl WorkspaceView {
                                     Palette::muted()
                                 })
                                 .hover(|this| this.bg(Palette::background()))
-                                .child("Settings")
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .child("Settings"),
+                                )
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.open_settings(cx);
                                     this.tab_scroll.scroll_to_item(this.tabs.len());
@@ -11642,7 +11707,9 @@ impl WorkspaceView {
     }
 
     fn render_close_confirmation(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let index = self.close_confirmation.unwrap_or(self.active_tab);
+        let tab_id = self
+            .close_confirmation
+            .or_else(|| self.tabs.get(self.active_tab).map(|tab| tab.id));
         div()
             .absolute()
             .inset_0()
@@ -11692,7 +11759,14 @@ impl WorkspaceView {
                                 "Terminate and close",
                                 true,
                                 cx.listener(move |this, _, window, cx| {
-                                    this.close_tab_at(index, cx);
+                                    if let Some(tab_id) = tab_id
+                                        && let Some(index) =
+                                            this.tabs.iter().position(|tab| tab.id == tab_id)
+                                    {
+                                        this.close_tab_at(index, cx);
+                                    } else {
+                                        this.close_confirmation = None;
+                                    }
                                     if this.window_close_pending {
                                         this.continue_window_close(window, cx);
                                     }

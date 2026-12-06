@@ -7,8 +7,8 @@
 
 use alacritty_terminal::{
     event::{Event, EventListener},
-    grid::Dimensions,
-    index::{Column, Line, Point},
+    grid::{Dimensions, Row},
+    index::{Column, Line},
     term::{
         Config as AlacrittyConfig, Term, TermDamage, TermMode,
         cell::{Cell, Flags},
@@ -461,14 +461,10 @@ impl LiveOutputCapture {
         self.columns = columns;
     }
 
-    fn push_row(&mut self, term: &Term<SurfaceEvents>, absolute: i64) {
+    fn push_row(&mut self, absolute: i64, line: StyledLine) {
         if absolute < self.anchor_absolute || absolute < self.next_absolute {
             return;
         }
-        if term.grid().history_size() == 0 {
-            return;
-        }
-        let line = styled_line_from_grid(term, -1);
         self.push_line(absolute, line);
     }
 
@@ -487,25 +483,13 @@ impl LiveOutputCapture {
         }
     }
 
-    /// Fill any rows that scrolled without a line feed (`CSI S`, or a chunk that crossed the
-    /// history ring) from the rows that are still in history. `scroll_total` is the post-chunk
-    /// monotone row counter.
-    fn catch_up(&mut self, term: &Term<SurfaceEvents>, scroll_total: i64) {
-        if self.next_absolute >= scroll_total {
-            return;
+    /// Feed the exact rows the emulator scrolled off this advance, in document order.
+    fn push_batch(&mut self, first_absolute: i64, rows: &[Row<Cell>], columns: usize) {
+        let mut absolute = first_absolute;
+        for row in rows {
+            self.push_row(absolute, styled_line_from_row(row, columns));
+            absolute = absolute.saturating_add(1);
         }
-        let history = i64::try_from(term.grid().history_size()).unwrap_or(0);
-        let earliest = scroll_total
-            .saturating_sub(history)
-            .max(self.anchor_absolute);
-        let from = self.next_absolute.max(earliest);
-        for absolute in from..scroll_total {
-            let grid_line =
-                i32::try_from(absolute.saturating_sub(scroll_total)).unwrap_or(i32::MIN);
-            let line = styled_line_from_grid(term, grid_line);
-            self.push_line(absolute, line);
-        }
-        self.flush();
     }
 
     fn flush(&mut self) {
@@ -729,64 +713,36 @@ fn anchor_block_at_cursor_locked(state: &mut TerminalSurfaceState, block_id: Blo
     }
 }
 
-/// Feed one PTY chunk and report how many rows actually left the top of the primary grid.
+/// Feed one PTY chunk to the authoritative emulator.
 ///
-/// `history_size()` is exact until the scrollback saturates, but from then on it is a constant
-/// while the ring keeps rotating. The previous fallback counted every `\n` in the chunk and
-/// compared it against the screen height, which only holds for output that appends at the bottom:
-/// a cursor-addressed renderer (rich's `Live`, any progress bar redrawn in place) erases its
-/// region, moves the cursor up and rewrites the same rows, so one chunk carries many line feeds
-/// and zero scrolls. Counting those feeds inflated `scroll_total` by the region height on every
-/// repaint; the running block's window then slid up through the scrollback and re-displayed rows
-/// the block had already emitted, which is the duplicated rich output this pass fixes.
+/// The emulator itself reports the exact rows that left the top of the primary screen (see the
+/// `alacritty_terminal` line-scroll patch). That makes capture independent of how a program draws:
+/// line feeds, carriage-return redraws, `CSI S`, scroll regions and a saturated scrollback ring all
+/// produce one ordered batch, so a row can never be stored twice or skipped.
 ///
-/// A line feed either moves the cursor down or scrolls — never neither. Splitting the chunk at
-/// every `\n` costs one extra parser call per line and lets the measurement read the row where the
-/// feed actually applies, so a feed that leaves the cursor in place counts as one scroll: correct
-/// on a full screen, and equally inside a scroll region.
+/// The previous implementation split the chunk at every `\n` and inferred scrolls from
+/// `history_size()` and cursor movement. That guess was wrong for cursor-addressed renderers such
+/// as `brew upgrade` and `rich.Live`: a redraw carries many line feeds but zero scrolls, which
+/// inflated the counter and duplicated rows in the running block.
 fn advance_observing_scroll(
     term: &mut Term<SurfaceEvents>,
     parser: &mut Processor,
     bytes: &[u8],
     capture: Option<&mut LiveOutputCapture>,
     scroll_base: i64,
-    history_limit: usize,
 ) -> i64 {
-    let mut scrolled = 0i64;
-    let mut capture = capture;
-    let mut rest = bytes;
-    while let Some(index) = rest.iter().position(|byte| *byte == b'\n') {
-        parser.advance(term, &rest[..index]);
-        let row_before_feed = i64::from(term.grid().cursor.point.line.0);
-        let alt_before_feed = term.mode().contains(TermMode::ALT_SCREEN);
-        let history_before_feed = term.grid().history_size();
-        parser.advance(term, b"\n");
-        let alt_after_feed = term.mode().contains(TermMode::ALT_SCREEN);
-        let history_after_feed = term.grid().history_size();
-        // An alt-grid feed never moves a primary row id, and a feed that did move the cursor down
-        // did not scroll. Everything else pushed one row off the top of the primary screen.
-        if !alt_before_feed
-            && !alt_after_feed
-            && i64::from(term.grid().cursor.point.line.0) == row_before_feed
-        {
-            // A scroll region below line 0 rotates the screen without entering history; do not
-            // capture a stale history tail for it. Once the ring is saturated its size stops
-            // growing, so a full history is the only way to tell that the push still happened.
-            let pushed_to_history = history_after_feed > history_before_feed
-                || (history_limit > 0 && history_after_feed >= history_limit);
-            if pushed_to_history && let Some(capture) = capture.as_deref_mut() {
-                // The row that was at grid line 0 before the feed is now `Line(-1)`; its absolute
-                // id is the pre-feed scroll counter plus the pushes already observed.
-                capture.push_row(term, scroll_base.saturating_add(scrolled));
-            }
-            scrolled = scrolled.saturating_add(1);
-        }
-        rest = &rest[index + 1..];
+    // Only clone rows when a durable consumer is attached; the count is always maintained so the
+    // monotone absolute line space stays exact even when the store is unavailable.
+    term.set_scroll_capture(capture.is_some());
+    parser.advance(term, bytes);
+    let (scrolled, rows) = term.take_scrolled_rows();
+    if let Some(capture) = capture {
+        let dropped = scrolled.saturating_sub(rows.len());
+        let first_absolute = scroll_base.saturating_add(i64::try_from(dropped).unwrap_or(i64::MAX));
+        let columns = usize::from(capture.columns);
+        capture.push_batch(first_absolute, &rows, columns);
     }
-    if !rest.is_empty() {
-        parser.advance(term, rest);
-    }
-    scrolled
+    i64::try_from(scrolled).unwrap_or(i64::MAX)
 }
 
 impl std::fmt::Debug for TerminalSurfaceHandle {
@@ -918,44 +874,18 @@ impl TerminalSurfaceHandle {
             rebalance_grid_budget(&mut state);
             let mut capture = state.capture.take();
             let scroll_base = state.scroll_total;
-            let history_limit = state.surface_config.scrolling_history;
             let TerminalSurfaceState { term, parser, .. } = &mut *state;
             let alt_screen_before = term.mode().contains(TermMode::ALT_SCREEN);
-            let history_before = i64::try_from(term.grid().history_size()).unwrap_or(i64::MAX);
             let cursor_line_before = i64::from(term.grid().cursor.point.line.0);
-            let observed_scroll = advance_observing_scroll(
-                term,
-                parser,
-                bytes,
-                capture.as_mut(),
-                scroll_base,
-                history_limit,
-            );
+            let observed_scroll =
+                advance_observing_scroll(term, parser, bytes, capture.as_mut(), scroll_base);
             let alt_screen_after = state.term.mode().contains(TermMode::ALT_SCREEN);
-            let history = i64::try_from(state.term.grid().history_size()).unwrap_or(i64::MAX);
             let cursor_row = i64::from(state.term.grid().cursor.point.line.0);
-            // Advance the monotone row-id space. `history_size()` is exact until the scrollback is
-            // full; past that point the grid keeps rotating without a counter, so the scroll has to
-            // be recovered from the chunk itself. Both estimates agree in the healthy case, and the
-            // larger one wins so an under-estimate can never shrink the block's window.
-            //
-            // A chunk that touches the alternate screen cannot use `history_size()` at all: the alt
-            // grid has its own (empty) history, so it jumps to zero on entry and back on exit, and
-            // folding that jump would shift every primary id by a whole scrollback. `observed_scroll`
-            // already ignores feeds taken while the alt grid is active, so it is the only estimate
-            // that survives such a chunk — and unlike a blanket zero it still counts the primary rows
-            // that scrolled before the swap.
-            let scrolled = if alt_screen_before || alt_screen_after {
-                observed_scroll
-            } else {
-                // `observed_scroll` counts the feeds that really pushed a row off the top (see
-                // `advance_observing_scroll`); `history_size()` growth is exact while the ring is
-                // not saturated and also catches scrolls that no line feed produced (`CSI S`).
-                history
-                    .saturating_sub(history_before)
-                    .max(0)
-                    .max(observed_scroll)
-            };
+            // Advance the monotone row-id space. The emulator's scroll batch is exact: it counts
+            // every row that left the top of the primary screen, including a scroll region, a
+            // saturated ring and a `CSI S` that produced no line feed. Alternate-buffer scrolling
+            // is excluded by the patch itself, so a TUI never shifts primary ids.
+            let scrolled = observed_scroll;
             state.scroll_total = state.scroll_total.saturating_add(scrolled);
             let scroll_total = state.scroll_total;
             let cursor_absolute = scroll_total.saturating_add(cursor_row);
@@ -1038,14 +968,6 @@ impl TerminalSurfaceHandle {
                     };
                     anchor.min_absolute_line = anchor.min_absolute_line.min(reached_min_output);
                 }
-            }
-            if history > history_before
-                && let Some(capture) = capture.as_mut()
-            {
-                // `CSI S` and other non-newline scrolls still entered history while the ring had
-                // room. A saturated ring is handled by the per-feed capture path; filling from the
-                // tail here would duplicate rows for scroll regions that never pushed to history.
-                capture.catch_up(&state.term, scroll_total);
             }
             state.capture = capture;
             state.revision = state.revision.wrapping_add(1).max(1);
@@ -2003,7 +1925,15 @@ fn snapshot_viewport_rows(term: &Term<SurfaceEvents>) -> Vec<StyledLine> {
 }
 
 fn styled_line_from_grid(term: &Term<SurfaceEvents>, line: i32) -> StyledLine {
-    let grid = term.grid();
+    let row = &term.grid()[Line(line)];
+    styled_line_from_row(row, term.columns())
+}
+
+/// Materialize one grid row into the presentation model.
+///
+/// The same function is used for rows read from the live grid and for rows the emulator handed to
+/// the durable store, so a stored row is byte-for-byte the line the user saw.
+fn styled_line_from_row(row: &Row<Cell>, columns: usize) -> StyledLine {
     let mut runs = Vec::<StyledRun>::new();
     let mut wrapped = false;
 
@@ -2012,8 +1942,8 @@ fn styled_line_from_grid(term: &Term<SurfaceEvents>, line: i32) -> StyledLine {
     // a TUI status bar drawn as background-colored or inverse spaces survives the trim and
     // keeps its fill to the right margin.
     let mut visible_end = 0usize;
-    for column in 0..term.columns() {
-        let cell = &grid[Point::new(Line(line), Column(column))];
+    for column in 0..columns {
+        let cell = &row[Column(column)];
         if cell.flags.contains(Flags::WRAPLINE) {
             wrapped = true;
         }
@@ -2028,7 +1958,7 @@ fn styled_line_from_grid(term: &Term<SurfaceEvents>, line: i32) -> StyledLine {
     }
 
     for column in 0..visible_end {
-        let cell = &grid[Point::new(Line(line), Column(column))];
+        let cell = &row[Column(column)];
         if cell
             .flags
             .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
@@ -3677,7 +3607,6 @@ mod tests {
             payload.as_bytes(),
             Some(&mut capture),
             0,
-            1_000,
         );
         assert!(scrolled >= 250, "expected the output to scroll: {scrolled}");
         capture.flush();
@@ -3712,6 +3641,132 @@ mod tests {
                 "captured rows never became readable"
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn carriage_return_redraw_captures_only_the_settled_row() {
+        // A one-row screen turns the terminating line feed into a scroll, so the progress line
+        // leaves the screen exactly once. The old line-feed splitter emitted one row per `\r`
+        // rewrite (the "brew upgrade duplicated every line" class); the exact emulator batch must
+        // carry only the settled text.
+        let directory = tempfile::tempdir().expect("tempdir");
+        let store = nexus_output_store::OutputStore::open(
+            nexus_output_store::OutputStoreConfig::at_path(directory.path().join("output.sqlite3")),
+        );
+        let block_id = BlockId::new();
+        let mut term = Term::new(
+            AlacrittyConfig {
+                scrolling_history: 100,
+                ..AlacrittyConfig::default()
+            },
+            &TerminalSize { cols: 80, rows: 1 },
+            SurfaceEvents::default(),
+        );
+        let mut parser = Processor::new();
+        let mut capture = LiveOutputCapture::new(block_id, 0, 80, Arc::clone(&store));
+        let scrolled = advance_observing_scroll(
+            &mut term,
+            &mut parser,
+            b"10%\r50%\r99%\r\n",
+            Some(&mut capture),
+            0,
+        );
+        assert_eq!(scrolled, 1, "only the settled row may enter history");
+        capture.flush();
+        assert_eq!(capture.captured_lines(), 1);
+        store.finish_block(
+            nexus_output_store::StoredBlockMeta {
+                block_id,
+                status: "completed".to_owned(),
+                command: "progress".to_owned(),
+                ..nexus_output_store::StoredBlockMeta::default()
+            },
+            1,
+            80,
+            false,
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            if let Some(line) = store.line(block_id, 0) {
+                assert!(
+                    line.plain_text().starts_with("99%"),
+                    "captured the wrong redraw: {:?}",
+                    line.plain_text()
+                );
+                assert!(!line.plain_text().contains("10%"));
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the settled row never became readable"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    #[allow(clippy::format_collect)]
+    fn scroll_up_sequence_captures_the_exact_top_rows() {
+        // Cursor-addressed redraws also scroll with `CSI n S`. The batch must be the rows the
+        // emulator actually rotated out (row0 from the line feed, then row1..row5 from `CSI 5 S`).
+        let directory = tempfile::tempdir().expect("tempdir");
+        let store = nexus_output_store::OutputStore::open(
+            nexus_output_store::OutputStoreConfig::at_path(directory.path().join("output.sqlite3")),
+        );
+        let block_id = BlockId::new();
+        let mut term = Term::new(
+            AlacrittyConfig {
+                scrolling_history: 1_000,
+                ..AlacrittyConfig::default()
+            },
+            &TerminalSize { cols: 80, rows: 10 },
+            SurfaceEvents::default(),
+        );
+        let mut parser = Processor::new();
+        let mut capture = LiveOutputCapture::new(block_id, 0, 80, Arc::clone(&store));
+        let mut payload = (0..10)
+            .map(|index| format!("row{index}\r\n"))
+            .collect::<String>();
+        payload.push_str("\x1b[5S");
+        let scrolled = advance_observing_scroll(
+            &mut term,
+            &mut parser,
+            payload.as_bytes(),
+            Some(&mut capture),
+            0,
+        );
+        assert_eq!(scrolled, 6, "one line-feed row plus five CSI-S rows");
+        capture.flush();
+        assert_eq!(capture.captured_lines(), 6);
+        store.finish_block(
+            nexus_output_store::StoredBlockMeta {
+                block_id,
+                status: "completed".to_owned(),
+                command: "scroll-up".to_owned(),
+                ..nexus_output_store::StoredBlockMeta::default()
+            },
+            6,
+            80,
+            false,
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        for index in 0..6 {
+            loop {
+                if let Some(line) = store.line(block_id, index) {
+                    let text = line.plain_text();
+                    assert!(
+                        text.starts_with(&format!("row{index}")),
+                        "row {index} was captured as {text:?}"
+                    );
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "row {index} never became readable"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
         }
     }
 }

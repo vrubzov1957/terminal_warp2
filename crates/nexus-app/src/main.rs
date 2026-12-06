@@ -468,6 +468,8 @@ fn open_main_window(
                     }
                     workspace
                 });
+                #[cfg(feature = "visual-test-capture")]
+                spawn_visual_test_commands(workspace.downgrade(), cx);
                 let weak_workspace = workspace.downgrade();
                 window.on_window_should_close(cx, move |_window, cx| {
                     weak_workspace
@@ -478,7 +480,169 @@ fn open_main_window(
             }
         },
     )?;
+    #[cfg(feature = "visual-test-capture")]
+    install_visual_test_capture(handle, cx);
+    #[cfg(feature = "visual-test-capture")]
+    install_visual_test_resize(handle, cx);
     Ok(handle)
+}
+
+/// Permission-free self-capture for `scripts/visual-test.sh`.
+///
+/// The harness must not ask the developer to grant Screen Recording to their terminal (that would
+/// expose every window they have). GPUI can render the last frame of *this* window to an RGBA
+/// image offscreen; this task writes those frames as PNGs at a fixed cadence. It is compiled only
+/// with the `visual-test-capture` feature and does nothing when the environment variable is unset.
+#[cfg(feature = "visual-test-capture")]
+fn install_visual_test_capture(handle: WindowHandle<Root>, cx: &mut App) {
+    use std::{path::PathBuf, time::Duration};
+
+    let Some(directory) = std::env::var_os("NEXUS_VISUAL_TEST_CAPTURE_DIR").map(PathBuf::from)
+    else {
+        return;
+    };
+    let interval_ms = std::env::var("NEXUS_VISUAL_TEST_CAPTURE_INTERVAL_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(500)
+        .max(50);
+    let limit = std::env::var("NEXUS_VISUAL_TEST_CAPTURE_LIMIT")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(240)
+        .max(1);
+    if let Err(error) = std::fs::create_dir_all(&directory) {
+        tracing::warn!(%error, path = %directory.display(), "visual-test capture directory unavailable");
+        return;
+    }
+    cx.spawn(async move |cx| {
+        for index in 0..limit {
+            cx.background_executor()
+                .timer(Duration::from_millis(interval_ms))
+                .await;
+            let path = directory.join(format!("app-{index:04}.png"));
+            let saved = handle.update(cx, |_, window, _| {
+                let image = window.render_to_image()?;
+                image.save(&path).map_err(anyhow::Error::from)
+            });
+            match saved {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, path = %path.display(), "visual-test capture failed");
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "visual-test window closed; stopping capture");
+                    break;
+                }
+            }
+        }
+    })
+    .detach();
+}
+
+/// Resize the window on a schedule for the visual regression run.
+///
+/// Format: `WxH@MILLISECONDS[,WxH@MILLISECONDS…]`, measured from window creation. This exercises
+/// the real resize path (PTY geometry, completed-output reflow, timeline re-anchoring) without
+/// Accessibility automation or a window manager.
+#[cfg(feature = "visual-test-capture")]
+fn install_visual_test_resize(handle: WindowHandle<Root>, cx: &mut App) {
+    use std::time::Duration;
+
+    let Ok(spec) = std::env::var("NEXUS_VISUAL_TEST_RESIZE") else {
+        return;
+    };
+    let mut schedule = Vec::new();
+    for entry in spec
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+    {
+        let Some((geometry, delay)) = entry.split_once('@') else {
+            tracing::warn!(entry, "visual-test resize entry is missing '@'");
+            continue;
+        };
+        let Some((width, height)) = geometry.split_once('x') else {
+            tracing::warn!(entry, "visual-test resize entry is missing 'x'");
+            continue;
+        };
+        let (Ok(width), Ok(height), Ok(delay)) = (
+            width.parse::<f32>(),
+            height.parse::<f32>(),
+            delay.parse::<u64>(),
+        ) else {
+            tracing::warn!(entry, "visual-test resize entry is malformed");
+            continue;
+        };
+        schedule.push((size(px(width), px(height)), delay));
+    }
+    if schedule.is_empty() {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        let mut elapsed = 0u64;
+        for (target, at) in schedule {
+            let wait = at.saturating_sub(elapsed);
+            if wait > 0 {
+                cx.background_executor()
+                    .timer(Duration::from_millis(wait))
+                    .await;
+            }
+            elapsed = elapsed.saturating_add(wait);
+            let _ = handle.update(cx, |_, window, _| window.resize(target));
+        }
+    })
+    .detach();
+}
+
+/// Drive the shell from the visual test harness.
+///
+/// The application is a GUI process: writing to its stdin does not reach the PTY it spawned. The
+/// harness therefore passes a newline-separated script in `NEXUS_VISUAL_TEST_COMMANDS`, and this
+/// task submits each line through the same session path the composer uses. Compiled only with the
+/// `visual-test-capture` feature.
+#[cfg(feature = "visual-test-capture")]
+fn spawn_visual_test_commands(workspace: gpui::WeakEntity<WorkspaceView>, cx: &mut App) {
+    use std::time::Duration;
+
+    let Ok(script) = std::env::var("NEXUS_VISUAL_TEST_COMMANDS") else {
+        return;
+    };
+    let startup_ms = std::env::var("NEXUS_VISUAL_TEST_COMMAND_STARTUP_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(2_500);
+    let delay_ms = std::env::var("NEXUS_VISUAL_TEST_COMMAND_DELAY_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(1_500)
+        .max(100);
+    let commands = script
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(ToOwned::to_owned)
+        .collect::<Vec<_>>();
+    if commands.is_empty() {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        cx.background_executor()
+            .timer(Duration::from_millis(startup_ms))
+            .await;
+        for command in commands {
+            let accepted = workspace.update(cx, |workspace, cx| {
+                workspace.run_programmatic_command(&command, cx)
+            });
+            if !matches!(accepted, Ok(true)) {
+                tracing::warn!(command, ?accepted, "visual-test command was not accepted");
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(delay_ms))
+                .await;
+        }
+    })
+    .detach();
 }
 
 fn configure_theme(config: &AppConfig, cx: &mut App) {

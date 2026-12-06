@@ -209,6 +209,28 @@ impl PickerItem for OverlayItem {
     fn search_text(&self) -> &str {
         &self.primary
     }
+
+    fn dedupe_key(&self) -> Option<String> {
+        match &self.payload {
+            // The same command can arrive from a Nexus row, a shell history line and a
+            // completion provider. They are one suggestion to the user; keep the best-ranked
+            // row and its own badge instead of showing the command three times.
+            OverlayPayload::History(_)
+            | OverlayPayload::ShellHistory(_)
+            | OverlayPayload::Completion(_)
+            | OverlayPayload::InternalCommand(_)
+            | OverlayPayload::Skill(_) => Some(normalized_command_key(&self.primary)),
+            OverlayPayload::File { .. }
+            | OverlayPayload::DirectoryNavigation(_)
+            | OverlayPayload::WorkspaceSearch(_) => None,
+        }
+    }
+}
+
+/// Whitespace-insensitive command identity used only for display deduplication.
+/// Case is preserved: `Make` and `make` are different commands.
+fn normalized_command_key(command: &str) -> String {
+    command.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[derive(Clone, Debug)]
@@ -398,8 +420,55 @@ impl TimelineOutputStorage {
         Self::in_memory(Arc::clone(&block.output))
     }
 
+    /// Storage for a still-running block: the live grid tail is resident, and any older row that
+    /// already scrolled into the durable store is paged on demand.
+    ///
+    /// Without this the timeline only knew the tail the surface could still resolve from its
+    /// bounded grid and reported the rest as "retained but not materialized" — the running command
+    /// looked like it had ~50 lines even though the store held hundreds.
+    fn running_live(
+        block_id: BlockId,
+        preview: Arc<Vec<StyledLine>>,
+        preview_start: usize,
+        total_lines: usize,
+        start_line: usize,
+    ) -> Self {
+        let store_ready = nexus_output_store::global().is_some_and(|store| store.is_enabled());
+        if !store_ready || preview_start <= start_line || total_lines <= start_line {
+            return Self::in_memory(preview);
+        }
+        if let Some(store) = nexus_output_store::global() {
+            store.ensure_layout(block_id);
+        }
+        Self {
+            inner: TimelineOutputSource::Paged(Arc::new(PagedTimelineOutput {
+                block_id,
+                start_line,
+                total_lines,
+                preview_start,
+                preview,
+            })),
+        }
+    }
+
     fn is_paged(&self) -> bool {
         matches!(self.inner, TimelineOutputSource::Paged(_))
+    }
+
+    /// Number of resident tail rows and the logical line they start at. The incremental live
+    /// delta is computed against the tail, not against the full paged height.
+    fn resident_start(&self) -> usize {
+        match &self.inner {
+            TimelineOutputSource::InMemory(_) => 0,
+            TimelineOutputSource::Paged(paged) => paged.preview_start,
+        }
+    }
+
+    fn resident_len(&self) -> usize {
+        match &self.inner {
+            TimelineOutputSource::InMemory(lines) => lines.len(),
+            TimelineOutputSource::Paged(paged) => paged.preview.len(),
+        }
     }
 
     fn len(&self) -> usize {
@@ -506,6 +575,21 @@ impl TimelineVirtualBlock {
         self.item_start
             .saturating_add(1)
             .saturating_add(self.visible_output_chunk_len())
+    }
+
+    /// When this completed block was frozen at a terminal width the current layout no longer
+    /// uses, the rows are physical captures of the old grid: their `wrapped` flags must be joined
+    /// back into logical lines and re-wrapped at the current column count. Running output is
+    /// excluded — the live surface reflows its own grid and its rows are still being rewritten.
+    fn logical_reflow_target(&self, layout_columns: usize) -> Option<u16> {
+        if self.record.is_running() || self.filter_query.is_some() || layout_columns == 0 {
+            return None;
+        }
+        let captured = self.terminal_columns?;
+        if usize::from(captured) == layout_columns {
+            return None;
+        }
+        Some(u16::try_from(layout_columns).unwrap_or(u16::MAX))
     }
 }
 
@@ -793,7 +877,16 @@ fn apply_timeline_item_count_delta(list: &ListState, new_count: usize) {
     let current = list.item_count();
     match new_count.cmp(&current) {
         std::cmp::Ordering::Equal => {}
-        std::cmp::Ordering::Greater => list.splice(current..current, new_count - current),
+        std::cmp::Ordering::Greater => {
+            let following_tail = list.logical_scroll_top().item_ix >= current;
+            list.splice(current..current, new_count - current);
+            if following_tail {
+                // GPUI keeps a logical top of `{old_count, 0}` across an append, which pins the
+                // viewport to the *first new chunk*. If that chunk is taller than the viewport the
+                // bottom is below the fold. Re-anchor to the exact tail when the user was there.
+                list.scroll_to_end();
+            }
+        }
         std::cmp::Ordering::Less => list.splice(new_count..current, 0),
     }
 }
@@ -1239,7 +1332,9 @@ struct TerminalCursorOverlay {
 #[derive(Clone, Debug)]
 enum TimelineOutputChunkPresentation {
     Direct(Arc<TerminalScenePaintGroup>),
-    DisplayFallback,
+    /// The DOM renderer builds this chunk. `Some(columns)` means the source rows were captured at
+    /// a different width and must be joined by their wrap chain and re-wrapped at `columns`.
+    DisplayFallback(Option<u16>),
     Rich,
 }
 
@@ -2077,6 +2172,9 @@ struct TerminalChunkSourceKey {
     /// reflowed a second time in the GPUI scene builder, even if reconstructed styled metadata
     /// happens to measure one cell beyond the terminal margin.
     physical_rows: bool,
+    /// Join `wrapped` rows and re-wrap the logical line at `wrap_columns` before building the
+    /// scene. Used when a completed block was captured at a width the window no longer has.
+    reflow_units: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -2232,20 +2330,31 @@ impl TimelineViewportPipeline {
             return Some(TimelineOutputChunkPresentation::Rich);
         }
 
-        let wrap_columns = direct_output_wrap_columns(
-            block.record.is_running(),
-            block.filter_query.is_some(),
-            block.terminal_columns,
-            state.wrap_columns,
+        let reflow_target = block.logical_reflow_target(state.wrap_columns);
+        let wrap_columns = reflow_target.map_or_else(
+            || {
+                direct_output_wrap_columns(
+                    block.record.is_running(),
+                    block.filter_query.is_some(),
+                    block.terminal_columns,
+                    state.wrap_columns,
+                )
+            },
+            usize::from,
         );
-        let physical_rows = direct_output_uses_physical_rows(
-            block.record.is_running(),
-            block.filter_query.is_some(),
-            block.terminal_columns,
-        );
+        let physical_rows = reflow_target.is_none()
+            && direct_output_uses_physical_rows(
+                block.record.is_running(),
+                block.filter_query.is_some(),
+                block.terminal_columns,
+                state.wrap_columns,
+            );
+        let reflow_units = reflow_target.is_some();
         let Ok(wrap_columns) = u16::try_from(wrap_columns) else {
             self.record_terminal_scene_reject(TerminalSceneRejectReason::Capacity);
-            return Some(TimelineOutputChunkPresentation::DisplayFallback);
+            return Some(TimelineOutputChunkPresentation::DisplayFallback(
+                reflow_target,
+            ));
         };
 
         // Running progress output is mutable by row. Reusing the completed-block 24-row cache
@@ -2260,12 +2369,12 @@ impl TimelineViewportPipeline {
                 let source_line_offset = line_offset.saturating_add(relative);
                 let Some(line) = block.output.get(source_line_offset) else {
                     self.record_terminal_scene_reject(TerminalSceneRejectReason::MissingLine);
-                    return Some(TimelineOutputChunkPresentation::DisplayFallback);
+                    return Some(TimelineOutputChunkPresentation::DisplayFallback(None));
                 };
                 let absolute_line = block.output_start_line.saturating_add(source_line_offset);
                 let Ok(key_line_offset) = u32::try_from(absolute_line) else {
                     self.record_terminal_scene_reject(TerminalSceneRejectReason::Capacity);
-                    return Some(TimelineOutputChunkPresentation::DisplayFallback);
+                    return Some(TimelineOutputChunkPresentation::DisplayFallback(None));
                 };
                 let source_key = TerminalChunkSourceKey {
                     block_id: block.record.id,
@@ -2275,6 +2384,7 @@ impl TimelineViewportPipeline {
                     line_count: 1,
                     wrap_columns,
                     physical_rows,
+                    reflow_units: false,
                 };
                 self.install_active_row_source_key(source_key, state.glyph_typography_signature);
                 let Some(chunk) = self.cached_terminal_paint_chunk(
@@ -2299,7 +2409,7 @@ impl TimelineViewportPipeline {
                             "live terminal row rejected from the direct scene; DOM fallback"
                         );
                     }
-                    return Some(TimelineOutputChunkPresentation::DisplayFallback);
+                    return Some(TimelineOutputChunkPresentation::DisplayFallback(None));
                 };
                 visual_rows =
                     visual_rows.saturating_add(usize::from(chunk.source.visual_row_count));
@@ -2307,7 +2417,7 @@ impl TimelineViewportPipeline {
             }
             let Ok(visual_row_count) = u16::try_from(visual_rows) else {
                 self.record_terminal_scene_reject(TerminalSceneRejectReason::Capacity);
-                return Some(TimelineOutputChunkPresentation::DisplayFallback);
+                return Some(TimelineOutputChunkPresentation::DisplayFallback(None));
             };
             self.glyph_atlas.activity.terminal_chunk_direct_frames = self
                 .glyph_atlas
@@ -2328,11 +2438,15 @@ impl TimelineViewportPipeline {
 
         let Ok(key_line_offset) = u32::try_from(*line_offset) else {
             self.record_terminal_scene_reject(TerminalSceneRejectReason::Capacity);
-            return Some(TimelineOutputChunkPresentation::DisplayFallback);
+            return Some(TimelineOutputChunkPresentation::DisplayFallback(
+                reflow_target,
+            ));
         };
         let Ok(key_line_count) = u16::try_from(*line_count) else {
             self.record_terminal_scene_reject(TerminalSceneRejectReason::Capacity);
-            return Some(TimelineOutputChunkPresentation::DisplayFallback);
+            return Some(TimelineOutputChunkPresentation::DisplayFallback(
+                reflow_target,
+            ));
         };
         let source_key = TerminalChunkSourceKey {
             block_id: block.record.id,
@@ -2342,6 +2456,7 @@ impl TimelineViewportPipeline {
             line_count: key_line_count,
             wrap_columns,
             physical_rows,
+            reflow_units,
         };
         let Some(chunk) = self.cached_terminal_paint_chunk(
             source_key,
@@ -2351,7 +2466,9 @@ impl TimelineViewportPipeline {
             state,
             window,
         ) else {
-            return Some(TimelineOutputChunkPresentation::DisplayFallback);
+            return Some(TimelineOutputChunkPresentation::DisplayFallback(
+                reflow_target,
+            ));
         };
         self.glyph_atlas.activity.terminal_chunk_direct_frames = self
             .glyph_atlas
@@ -2463,12 +2580,13 @@ impl TimelineViewportPipeline {
             cached
         } else {
             let started = Instant::now();
-            let prepared = terminal_scene_source(
+            let prepared = terminal_scene_source_with_reflow(
                 output,
                 source_line_offset,
                 source_line_count,
                 usize::from(source_key.wrap_columns),
                 source_key.physical_rows,
+                source_key.reflow_units,
             );
             state.render_phase_telemetry.record_source_build(
                 started.elapsed(),
@@ -3365,12 +3483,15 @@ impl TimelineOutputMerge {
 }
 
 fn direct_output_wrap_columns(
-    _is_running: bool,
+    is_running: bool,
     is_filtered: bool,
     terminal_columns: Option<u16>,
     layout_wrap_columns: usize,
 ) -> usize {
-    if is_filtered {
+    let captured_width_mismatch = terminal_columns.is_some_and(|columns| {
+        !is_running && !is_filtered && usize::from(columns) != layout_wrap_columns
+    });
+    if is_filtered || captured_width_mismatch {
         layout_wrap_columns.max(1)
     } else {
         terminal_columns
@@ -3380,11 +3501,14 @@ fn direct_output_wrap_columns(
 }
 
 fn direct_output_uses_physical_rows(
-    _is_running: bool,
+    is_running: bool,
     is_filtered: bool,
     terminal_columns: Option<u16>,
+    layout_wrap_columns: usize,
 ) -> bool {
-    !is_filtered && terminal_columns.is_some()
+    !is_filtered
+        && terminal_columns
+            .is_some_and(|columns| is_running || usize::from(columns) == layout_wrap_columns)
 }
 
 fn terminal_grapheme_cell_width(grapheme: &str) -> usize {
@@ -3458,10 +3582,32 @@ enum TerminalRunFragment {
 }
 
 fn terminal_grid_fragments(text: &str) -> Vec<TerminalRunFragment> {
+    terminal_grid_fragments_from_spans(
+        text.graphemes(true)
+            .map(|grapheme| (grapheme, terminal_grapheme_cell_width(grapheme)))
+            .collect(),
+    )
+}
+
+/// Width-aware fragment builder for a grid-backed `StyledRun`.
+///
+/// The DOM fallback used to re-derive every width from `UnicodeWidthChar`, which can disagree
+/// with the emulator's authoritative `cell_widths` (VS16, ZWJ clusters, CJK). One wrong pinned
+/// box shifts every following glyph and shows up as a "lost space" after a fallback glyph.
+/// Here the same `styled_run_grapheme_spans` that feeds the direct painter owns the layout.
+fn terminal_grid_fragments_for_run(run: &StyledRun) -> Vec<TerminalRunFragment> {
+    terminal_grid_fragments_from_spans(
+        styled_run_grapheme_spans(run)
+            .into_iter()
+            .map(|(_, grapheme, cells)| (grapheme, cells))
+            .collect(),
+    )
+}
+
+fn terminal_grid_fragments_from_spans(spans: Vec<(&str, usize)>) -> Vec<TerminalRunFragment> {
     let mut fragments = Vec::new();
     let mut plain = String::new();
-    for grapheme in text.graphemes(true) {
-        let cells = terminal_grapheme_cell_width(grapheme);
+    for (grapheme, cells) in spans {
         let presentation =
             terminal_glyph_presentation(grapheme, u8::try_from(cells).unwrap_or(u8::MAX));
         if cells == 1 && presentation == TerminalGlyphPresentation::Base {
@@ -7012,9 +7158,41 @@ impl PaneView {
     }
 
     pub fn focus_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.tab_active = true;
-        self.background_completion_attention.acknowledge();
+        self.set_tab_active(true, cx);
         self.route_focus(self.effective_mode(), window, cx);
+    }
+
+    /// Run a command through the attached session exactly as a composer submission would.
+    ///
+    /// A GUI process does not read its stdin, so automation cannot type into the application the
+    /// way it types into a terminal multiplexer. The visual test harness uses this entry point to
+    /// exercise the real submit → engine → PTY → timeline path without synthetic key events.
+    pub fn run_programmatic_command(&mut self, command: &str, cx: &mut Context<Self>) -> bool {
+        if !submit_phase_accepts_commands(self.session_bootstrap_phase) {
+            self.status_message =
+                Some("Shell startup is still running; the command was not submitted".to_owned());
+            cx.notify();
+            return false;
+        }
+        let Some(session) = &self.session else {
+            self.status_message = Some("No live session is attached".to_owned());
+            cx.notify();
+            return false;
+        };
+        match session.submit(command) {
+            Ok(_) => {
+                self.pending_scroll_to_tail = true;
+                self.pending_submission_scroll_to_tail = true;
+                self.status_message = None;
+                cx.notify();
+                true
+            }
+            Err(error) => {
+                self.status_message = Some(error.to_string());
+                cx.notify();
+                false
+            }
+        }
     }
 
     pub fn set_tab_active(&mut self, active: bool, cx: &mut Context<Self>) {
@@ -7025,6 +7203,39 @@ impl PaneView {
             return;
         }
         self.tab_active = active;
+        if !active {
+            cx.notify();
+            return;
+        }
+
+        // A background tab keeps parsing into the authoritative surface, but its redraw
+        // wakeups are coalesced and the retained frame may predate the model. Re-read the
+        // model on activation instead of waiting for the next byte: otherwise a TUI or log
+        // snapshot stays frozen after `Ctrl-Tab` until the command prints again.
+        let mut refreshed = false;
+        if let Some(surface) = &self.terminal_surface {
+            let wakeup = TerminalWakeup {
+                revision: surface.revision(),
+                reason: TerminalWakeupReason::Lifecycle,
+            };
+            self.performance_metrics
+                .record_terminal_wakeup_request(wakeup);
+            self.pending_terminal_wakeup = Some(wakeup);
+            refreshed = true;
+        }
+        if let Some(session) = &self.session {
+            session.request_snapshot();
+            refreshed = true;
+        }
+        if refreshed {
+            if self.pending_scroll_to_tail || self.timeline_at_tail() {
+                self.pending_scroll_to_tail = true;
+            }
+            // The frame revision can be unchanged while the snapshot (status, cwd) and the
+            // running block's paged rows moved; force the virtual model past its signature
+            // early-out so the activation paints the current state, not the cached one.
+            self.pane_outputs_epoch = self.pane_outputs_epoch.wrapping_add(1);
+        }
         cx.notify();
     }
 
@@ -13034,6 +13245,7 @@ impl PaneView {
                     block.record.is_running(),
                     block.filter_query.is_some(),
                     block.terminal_columns,
+                    model.wrap_columns,
                 );
                 for offset in 0..line_count {
                     let transcript_line = transcript_block.lines.get(
@@ -14458,6 +14670,22 @@ impl PaneView {
                 cached.output_generation = source_generation;
                 return merge;
             }
+            // A running block's storage is the live frame; completion replaces it with the frozen
+            // preview plus paged store rows. Without this swap the cached in-memory tail survives
+            // completion and the footer reports "N retained output lines are not materialized"
+            // even though the writer stored every row. The Arc identity is the cheap completion
+            // signal: `for_record` now owns exactly the block's preview.
+            if !Arc::ptr_eq(&cached.output.resident_arc(), &block.output) {
+                let mut merge = TimelineOutputMerge::default();
+                let previous_len = cached.output.len();
+                cached.output = TimelineOutputStorage::for_record(block);
+                merge.record_range(0, previous_len.max(cached.output.len()).max(1));
+                cached.output_start_line = block.output_start_line;
+                cached.output_total_lines = source_total;
+                cached.terminal_columns = block.output_terminal_columns;
+                cached.output_generation = source_generation;
+                return merge;
+            }
             cached.output_start_line = block.output_start_line;
             cached.output_total_lines = source_total;
             cached.terminal_columns = block.output_terminal_columns;
@@ -14498,16 +14726,34 @@ impl PaneView {
             // The cached base must be exactly the frame this delta was computed against.
             .filter(|delta| cached.output_generation == delta.parent_revision)
             .and_then(|delta| {
+                let (cached_base_start, cached_base_len) = if cached.output.is_paged() {
+                    // The paged height covers the whole block; the delta describes the resident
+                    // live tail only, so compare against the preview bounds.
+                    (cached.output.resident_start(), cached.output.resident_len())
+                } else {
+                    (cached.output_start_line, cached.output.len())
+                };
                 incremental_merge_range(
                     delta,
-                    cached.output_start_line,
-                    cached.output.len(),
+                    cached_base_start,
+                    cached_base_len,
                     source_start,
                     source.len(),
                 )
             })
             .map_or_else(
-                || output_replacement_damage(&cached.output, source.as_slice()),
+                || {
+                    if cached.output.is_paged() && live_surface.is_some() {
+                        // Never walk a paged store from the paint path: `get` would enqueue cold
+                        // chunks. Record the resident tail as changed and let chunk-level caches
+                        // decide; this is only a paint-metric range.
+                        let mut merge = TimelineOutputMerge::default();
+                        merge.record_range(source_start, source_start.saturating_add(source.len()));
+                        merge
+                    } else {
+                        output_replacement_damage(&cached.output, source.as_slice())
+                    }
+                },
                 |range| {
                     let mut merge = TimelineOutputMerge::default();
                     merge.record_range(range.start, range.end);
@@ -14523,8 +14769,22 @@ impl PaneView {
         }
         cached.terminal_columns = next_terminal_columns;
         cached.filter_query = None;
-        cached.output = TimelineOutputStorage::in_memory(source);
-        cached.output_start_line = source_start;
+        cached.output = if let Some(live) = live_surface.as_ref() {
+            TimelineOutputStorage::running_live(
+                block.id,
+                Arc::clone(&live.lines),
+                live.start_line,
+                live.total_lines,
+                block.output_start_line,
+            )
+        } else {
+            TimelineOutputStorage::in_memory(source)
+        };
+        cached.output_start_line = if cached.output.is_paged() {
+            block.output_start_line
+        } else {
+            source_start
+        };
         cached.output_total_lines = source_total;
         cached.output_generation = source_generation;
         merge
@@ -14537,9 +14797,21 @@ impl PaneView {
     ) -> TimelineVirtualBlock {
         let (output, output_start_line, output_total_lines, output_generation, terminal_columns) =
             if let Some(live) = self.live_surface_output(block) {
-                (
-                    TimelineOutputStorage::in_memory(live.lines),
+                let output = TimelineOutputStorage::running_live(
+                    block.id,
+                    Arc::clone(&live.lines),
                     live.start_line,
+                    live.total_lines,
+                    block.output_start_line,
+                );
+                let start_line = if output.is_paged() {
+                    block.output_start_line
+                } else {
+                    live.start_line
+                };
+                (
+                    output,
+                    start_line,
                     live.total_lines,
                     live.revision,
                     Some(live.columns),
@@ -14715,6 +14987,7 @@ impl PaneView {
             block.record.is_running(),
             block.filter_query.is_some(),
             block.terminal_columns,
+            model.wrap_columns,
         );
 
         let mut row_cursor = 0usize;
@@ -14998,10 +15271,12 @@ impl PaneView {
         }
         if self.pending_scroll_to_tail {
             if item_count > 0 && !self.timeline_at_tail() {
-                // An explicit jump from older history may reveal the last item. If the list is
-                // already bottom-pinned, preserve GPUI's native Bottom sentinel so appended
-                // output continues following the tail instead of fighting ListState internals.
-                self.timeline_list.scroll_to_reveal_item(item_count - 1);
+                // `scroll_to_reveal_item(last)` computes the target from the *measured* height of
+                // the last item. A freshly appended 24-line chunk has no measurement yet, so the
+                // jump stops short and was silently accepted. `scroll_to_end` anchors on the item
+                // count and lets the layout pass walk backwards from a growing tail; that is the
+                // exact-bottom contract the jump button and new-output following need.
+                self.timeline_list.scroll_to_end();
             }
             self.pending_scroll_to_tail = false;
         }
@@ -15149,7 +15424,7 @@ impl PaneView {
                                         None
                                     }
                                 }
-                                TimelineOutputChunkPresentation::DisplayFallback
+                                TimelineOutputChunkPresentation::DisplayFallback(_)
                                 | TimelineOutputChunkPresentation::Rich => None,
                             });
                     let painted_bounds_pipeline = Rc::clone(&viewport_pipeline);
@@ -16785,6 +17060,7 @@ impl PaneView {
             .find(|command| {
                 command.len() > prefix.len()
                     && command.starts_with(prefix)
+                    && !command_reintroduces_draft(prefix, command)
                     && !command.chars().any(char::is_control)
             })?;
         let suffix = &command[prefix.len()..];
@@ -21234,13 +21510,16 @@ fn render_timeline_virtual_output_chunk(
         TimelineOutputChunkPresentation::Direct(chunk) => {
             render_timeline_virtual_terminal_scene_chunk(chunk, state, chunk_id.clone())
         }
-        TimelineOutputChunkPresentation::DisplayFallback => render_timeline_virtual_display_chunk(
-            block,
-            line_offset,
-            line_count,
-            state,
-            chunk_id.clone(),
-        ),
+        TimelineOutputChunkPresentation::DisplayFallback(reflow_target) => {
+            render_timeline_virtual_display_chunk(
+                block,
+                line_offset,
+                line_count,
+                reflow_target,
+                state,
+                chunk_id.clone(),
+            )
+        }
         TimelineOutputChunkPresentation::Rich => {
             let started = Instant::now();
             let children = (0..line_count)
@@ -21354,31 +21633,51 @@ fn render_timeline_virtual_display_chunk(
     block: &TimelineVirtualBlock,
     line_offset: usize,
     line_count: usize,
+    reflow_target: Option<u16>,
     state: &TimelineVirtualRenderState,
     id: SharedString,
 ) -> AnyElement {
     let started = Instant::now();
     let mut run_count = 0usize;
-    let lines = (0..line_count)
-        .map(|relative| {
-            let offset = line_offset.saturating_add(relative);
-            block.output.get(offset).map_or_else(
-                || render_timeline_virtual_loading_line(block, offset, state),
-                |line| {
-                    let (element, runs) = render_timeline_virtual_display_line(
-                        line.as_line(),
-                        state,
-                        SharedString::from(format!(
-                            "{id}-{}",
-                            block.output_start_line.saturating_add(offset)
-                        )),
-                    );
-                    run_count = run_count.saturating_add(runs);
-                    element
-                },
-            )
-        })
-        .collect::<Vec<_>>();
+    let reflowed = reflow_target.and_then(|columns| {
+        reflow_output_chunk_rows(&block.output, line_offset, line_count, usize::from(columns))
+    });
+    let lines = if let Some(reflowed) = reflowed {
+        reflowed
+            .iter()
+            .enumerate()
+            .map(|(index, line)| {
+                let (element, runs) = render_timeline_virtual_display_line(
+                    line,
+                    state,
+                    SharedString::from(format!("{id}-reflow-{index}")),
+                );
+                run_count = run_count.saturating_add(runs);
+                element
+            })
+            .collect::<Vec<_>>()
+    } else {
+        (0..line_count)
+            .map(|relative| {
+                let offset = line_offset.saturating_add(relative);
+                block.output.get(offset).map_or_else(
+                    || render_timeline_virtual_loading_line(block, offset, state),
+                    |line| {
+                        let (element, runs) = render_timeline_virtual_display_line(
+                            line.as_line(),
+                            state,
+                            SharedString::from(format!(
+                                "{id}-{}",
+                                block.output_start_line.saturating_add(offset)
+                            )),
+                        );
+                        run_count = run_count.saturating_add(runs);
+                        element
+                    },
+                )
+            })
+            .collect::<Vec<_>>()
+    };
     let built_line_count = lines.len();
     let result = div()
         .id(id)
@@ -21433,7 +21732,7 @@ fn render_timeline_virtual_display_line(
                     };
                     let style = run.style;
                     let cell_width = state.terminal_cell_width;
-                    terminal_grid_fragments(&run.text)
+                    terminal_grid_fragments_for_run(&run)
                         .into_iter()
                         .map(move |fragment| {
                             let pinned = fragment.layout_width(cell_width).is_some();
@@ -21760,6 +22059,53 @@ fn finish_terminal_scene_row(
     Ok(())
 }
 
+/// Join a visible chunk's rows by their wrap chain and re-wrap each logical line at `columns`.
+///
+/// Chunks are 24 physical rows, so units that span a chunk boundary are reflowed as two
+/// fragments; the boundary then stays a hard break. That is deliberate: every row is still
+/// painted exactly once and no store read is needed past the chunk, while ordinary (shorter)
+/// lines reflow and join immediately. Returns `None` if any row of the chunk is not resident yet,
+/// so the caller can paint loading placeholders instead of a partial line.
+fn reflow_output_chunk_rows(
+    output: &TimelineOutputStorage,
+    line_offset: usize,
+    line_count: usize,
+    columns: usize,
+) -> Option<Vec<StyledLine>> {
+    let target = u16::try_from(columns.max(1)).unwrap_or(u16::MAX);
+    let end = line_offset.saturating_add(line_count).min(output.len());
+    let mut source = Vec::with_capacity(end.saturating_sub(line_offset));
+    for index in line_offset..end {
+        source.push(output.get(index)?.as_line().clone());
+    }
+    if source.is_empty() {
+        return Some(source);
+    }
+    let mut rows = Vec::with_capacity(source.len());
+    let mut unit_start = 0usize;
+    for index in 0..source.len() {
+        if source[index].wrapped {
+            continue;
+        }
+        let unit = &source[unit_start..=index];
+        if let Some(reflowed) = nexus_domain::reflow_styled_lines(unit, target) {
+            rows.extend(reflowed);
+        } else {
+            rows.extend_from_slice(unit);
+        }
+        unit_start = index.saturating_add(1);
+    }
+    if unit_start < source.len() {
+        let unit = &source[unit_start..];
+        if let Some(reflowed) = nexus_domain::reflow_styled_lines(unit, target) {
+            rows.extend(reflowed);
+        } else {
+            rows.extend_from_slice(unit);
+        }
+    }
+    Some(rows)
+}
+
 fn terminal_scene_source(
     output: &TimelineOutputStorage,
     line_offset: usize,
@@ -21767,10 +22113,39 @@ fn terminal_scene_source(
     wrap_columns: usize,
     physical_rows: bool,
 ) -> Result<Arc<TerminalSceneSource>, TerminalSceneRejectReason> {
+    terminal_scene_source_with_reflow(
+        output,
+        line_offset,
+        line_count,
+        wrap_columns,
+        physical_rows,
+        false,
+    )
+}
+
+fn terminal_scene_source_with_reflow(
+    output: &TimelineOutputStorage,
+    line_offset: usize,
+    line_count: usize,
+    wrap_columns: usize,
+    physical_rows: bool,
+    reflow_units: bool,
+) -> Result<Arc<TerminalSceneSource>, TerminalSceneRejectReason> {
     if line_count == 0 || line_count > usize::from(u8::MAX) {
         return Err(TerminalSceneRejectReason::Capacity);
     }
     let wrap_columns = wrap_columns.max(1);
+    if reflow_units {
+        // Join rows chained by the wrap flag and re-wrap the logical line at `wrap_columns`
+        // before the scene walk. This is the resize path for completed blocks whose rows were
+        // captured at a width the window no longer has; the result is a plain in-memory row list
+        // that the normal (non-physical) builder can lay out without a second reflow.
+        let rows = reflow_output_chunk_rows(output, line_offset, line_count, wrap_columns)
+            .ok_or(TerminalSceneRejectReason::MissingLine)?;
+        let storage = TimelineOutputStorage::in_memory(Arc::new(rows));
+        let count = storage.len();
+        return terminal_scene_source(&storage, 0, count, wrap_columns, false);
+    }
     let estimated_cells = line_count.saturating_mul(wrap_columns.min(256));
     let mut cells = Vec::with_capacity(estimated_cells);
     let mut row_spans = Vec::with_capacity(line_count);
@@ -22054,6 +22429,7 @@ fn terminal_selection_spans_for_output_chunk(
         block.record.is_running(),
         block.filter_query.is_some(),
         block.terminal_columns,
+        state.wrap_columns,
     );
     for relative in 0..line_count {
         let source_line_offset = line_offset.saturating_add(relative);
@@ -26123,18 +26499,34 @@ fn styled_line_slice(line: &StyledLine, range: std::ops::Range<usize>) -> Option
             let cell_widths = if run.cell_widths.is_empty() {
                 Vec::new()
             } else {
-                run.text
-                    .grapheme_indices(true)
-                    .enumerate()
-                    .filter_map(|(index, (offset, grapheme))| {
-                        let grapheme_end = offset.saturating_add(grapheme.len());
-                        if offset >= local_start && grapheme_end <= local_end {
-                            run.cell_widths.get(index).copied()
-                        } else {
-                            None
-                        }
-                    })
-                    .collect()
+                // `cell_widths` stores one entry per grid CELL, while a grapheme cluster may span
+                // several cells. Consume the same number of entries per cluster that
+                // `styled_run_grapheme_spans` consumes; indexing by grapheme number shifted
+                // every later width in a row with an emoji (and with it the wrap boundary).
+                let mut widths = run.cell_widths.iter().copied();
+                let mut sliced = Vec::new();
+                for (offset, grapheme) in run.text.grapheme_indices(true) {
+                    let cells = grapheme
+                        .chars()
+                        .filter(|ch| UnicodeWidthChar::width(*ch) != Some(0))
+                        .count()
+                        .max(1);
+                    let mut cluster = Vec::with_capacity(cells);
+                    for _ in 0..cells {
+                        let Some(width) = widths.next() else {
+                            break;
+                        };
+                        cluster.push(width);
+                    }
+                    let grapheme_end = offset.saturating_add(grapheme.len());
+                    if offset >= local_start && grapheme_end <= local_end {
+                        sliced.extend(cluster);
+                    }
+                    if grapheme_end >= local_end {
+                        break;
+                    }
+                }
+                sliced
             };
             output.runs.push(StyledRun {
                 text,
@@ -27579,13 +27971,33 @@ fn inline_suggestion_is_safe(suggestion: &Suggestion, buffer: &str) -> bool {
 fn suggestion_full_command_is_duplicated(buffer: &str, suffix: &str) -> bool {
     let buffer = buffer.trim();
     let suffix = suffix.trim();
-    if buffer.len() < 5 || suffix.is_empty() {
+    if buffer.is_empty() || suffix.is_empty() {
         return false;
     }
     if suffix == buffer {
         return true;
     }
     buffer.split_whitespace().eq(suffix.split_whitespace())
+}
+
+/// True when a candidate continues the draft by gluing a second copy of the draft at a
+/// non-whitespace seam, e.g. prefix `brew upgrade` and command `brew upgradebrew upgrade`.
+///
+/// This is the shape corrupted/duplicated history rows produce. The ghost is *suffix-only*, but
+/// if that suffix happens to start with the draft the user sees the whole command twice. Reject
+/// the candidate instead of painting it; the next history row can still provide a clean match.
+fn command_reintroduces_draft(prefix: &str, command: &str) -> bool {
+    let Some(suffix) = command.strip_prefix(prefix) else {
+        return true;
+    };
+    if suffix.is_empty() {
+        return true;
+    }
+    if suffix.starts_with(char::is_whitespace) {
+        return false;
+    }
+    let draft = prefix.trim();
+    !draft.is_empty() && suffix.trim_start().starts_with(draft)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -28070,11 +28482,12 @@ mod tests {
         bootstrap_phase_for_snapshot, bootstrap_slow_deadline, brief_status,
         build_workspace_search_preview, byte_offset_for_styled_line_column,
         byte_offset_for_terminal_column, byte_range_to_input_positions, capture_surface_insets,
-        capture_timeline_scroll_anchor, command_display_name, compact_notification_preview,
-        composer_auto_grow_max_rows, composer_draft_editable_for, composer_height_limit,
-        composer_input_content_height, composer_metrics, composer_validation_color,
-        composer_vertical_route, composer_visible_metrics, desktop_completion_notification,
-        direct_output_uses_physical_rows, direct_output_wrap_columns, directory_change_command,
+        capture_timeline_scroll_anchor, command_display_name, command_reintroduces_draft,
+        compact_notification_preview, composer_auto_grow_max_rows, composer_draft_editable_for,
+        composer_height_limit, composer_input_content_height, composer_metrics,
+        composer_validation_color, composer_vertical_route, composer_visible_metrics,
+        desktop_completion_notification, direct_output_uses_physical_rows,
+        direct_output_wrap_columns, directory_change_command,
         drag_scroll_offset_in_first_visible_item, drag_scroll_reached_top, ellipsize_middle_text,
         exact_timeline_tail_offset, floor_char_boundary, foreground_input_active_for,
         foreground_keystroke_bytes, foreground_mouse_button_bytes, foreground_mouse_motion_bytes,
@@ -28087,8 +28500,8 @@ mod tests {
         move_picker_selection_by_wheel, normalize_foreground_paste,
         output_line_offset_to_item_index, output_replacement_damage, pane_owned_reflow_candidates,
         pane_owned_reflow_geometry_settled, picker_is_composer_inverted, prompt_history_matches,
-        pty_resize_is_material, reflow_visible_pane_owned_records, remap_timeline_chunk_index,
-        remove_inserted_newline_before_cursor, replace_restored_blocks,
+        pty_resize_is_material, reflow_output_chunk_rows, reflow_visible_pane_owned_records,
+        remap_timeline_chunk_index, remove_inserted_newline_before_cursor, replace_restored_blocks,
         restore_timeline_scroll_anchor, running_command_status, selected_timeline_block_ids_for,
         shell_diagnostics_enabled, skill_gui_arguments, snapped_terminal_cell_width_px,
         snapshot_has_meaningful_activity, snapshot_repaint_required, snapshot_semantic_refreshes,
@@ -28136,6 +28549,56 @@ mod tests {
         sync::Arc,
     };
     use uuid::Uuid;
+
+    #[test]
+    fn completed_captured_rows_reflow_to_the_live_layout_width() {
+        // A completed block frozen at 40 columns: two physical rows chained by the wrap flag
+        // plus a short final line. Widening/narrowing must join the chain back into one logical
+        // line before re-wrapping, otherwise the old capture width stays a hard line break.
+        let wrapped = StyledLine {
+            runs: vec![StyledRun {
+                text: "x".repeat(40),
+                style: TextStyle::default(),
+                hyperlink: None,
+                cell_widths: vec![1; 40],
+            }],
+            wrapped: true,
+        };
+        let tail = StyledLine {
+            runs: vec![StyledRun {
+                text: "y".repeat(10),
+                style: TextStyle::default(),
+                hyperlink: None,
+                cell_widths: vec![1; 10],
+            }],
+            wrapped: false,
+        };
+        let output = TimelineOutputStorage::in_memory(Arc::new(vec![wrapped, tail]));
+        let rows = reflow_output_chunk_rows(&output, 0, 2, 20).expect("rows are resident");
+        assert_eq!(
+            rows.len(),
+            3,
+            "50 columns at 20 columns wrap into three rows"
+        );
+        assert_eq!(rows[0].plain_text().len(), 20);
+        assert_eq!(rows[1].plain_text().len(), 20);
+        assert_eq!(rows[2].plain_text(), "y".repeat(10));
+        assert!(rows[0].wrapped && rows[1].wrapped && !rows[2].wrapped);
+
+        // Same-width captures are left to the direct physical-row path.
+        assert_eq!(direct_output_wrap_columns(false, false, Some(40), 40), 40);
+        assert!(direct_output_uses_physical_rows(false, false, Some(40), 40));
+        // A completed block captured at another width wraps at the live layout width and no
+        // longer claims physical rows; running output keeps its captured grid for carry-over.
+        assert_eq!(direct_output_wrap_columns(false, false, Some(40), 20), 20);
+        assert!(!direct_output_uses_physical_rows(
+            false,
+            false,
+            Some(40),
+            20
+        ));
+        assert!(direct_output_uses_physical_rows(true, false, Some(40), 20));
+    }
 
     #[test]
     fn terminal_scene_keeps_model_width_independent_from_emoji_artwork() {
@@ -29273,18 +29736,35 @@ mod tests {
     fn running_authoritative_rows_keep_the_terminal_column_geometry() {
         assert_eq!(direct_output_wrap_columns(true, false, Some(134), 132), 134);
         assert_eq!(direct_output_wrap_columns(true, true, Some(134), 132), 132);
+        // A completed block captured elsewhere follows the live layout width so narrowing the
+        // window cannot leave its old physical rows clipped at the right edge.
         assert_eq!(
             direct_output_wrap_columns(false, false, Some(134), 132),
-            134
+            132
         );
     }
 
     #[test]
     fn running_authoritative_rows_use_physical_scene_layout_only() {
-        assert!(direct_output_uses_physical_rows(true, false, Some(134)));
-        assert!(!direct_output_uses_physical_rows(true, true, Some(134)));
-        assert!(direct_output_uses_physical_rows(false, false, Some(134)));
-        assert!(!direct_output_uses_physical_rows(true, false, None));
+        assert!(direct_output_uses_physical_rows(
+            true,
+            false,
+            Some(134),
+            132
+        ));
+        assert!(!direct_output_uses_physical_rows(
+            true,
+            true,
+            Some(134),
+            132
+        ));
+        assert!(!direct_output_uses_physical_rows(
+            false,
+            false,
+            Some(134),
+            132
+        ));
+        assert!(!direct_output_uses_physical_rows(true, false, None, 132));
     }
 
     #[test]
@@ -31033,6 +31513,24 @@ mod tests {
     }
 
     #[test]
+    fn glued_draft_reintroduction_is_rejected_from_fallback_history() {
+        // The corrupted history row that produced "brew upgradebrew upgrade".
+        assert!(command_reintroduces_draft(
+            "brew upgrade",
+            "brew upgradebrew upgrade"
+        ));
+        // A normal continuation that happens to repeat a word is still valid.
+        assert!(!command_reintroduces_draft(
+            "brew upgrade",
+            "brew upgrade --formula"
+        ));
+        // The exact draft adds nothing and must not be painted as a ghost.
+        assert!(command_reintroduces_draft("brew upgrade", "brew upgrade"));
+        // A row that does not extend the draft cannot be a suffix-only ghost.
+        assert!(command_reintroduces_draft("brew", "cargo test"));
+    }
+
+    #[test]
     fn git_review_rows_are_flat_and_uniformly_addressable() {
         let file = GitFileDiff {
             old_path: Some(PathBuf::from("src/lib.rs")),
@@ -31894,6 +32392,7 @@ mod tests {
             line_count: 24,
             wrap_columns: 120,
             physical_rows: false,
+            reflow_units: false,
         }
     }
 
@@ -32002,6 +32501,7 @@ mod tests {
             line_count: 1,
             wrap_columns: 120,
             physical_rows: false,
+            reflow_units: false,
         };
         let new = super::TerminalChunkSourceKey {
             output_generation: 12,

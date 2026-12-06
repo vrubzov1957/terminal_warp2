@@ -914,13 +914,13 @@ fn import_block(
 
 fn flush_full_chunks(
     connection: &mut Connection,
-    _shared: &Shared,
+    shared: &Shared,
     block_id: BlockId,
     pending: &mut PendingBlock,
 ) -> rusqlite::Result<()> {
     while pending.buffer.len() >= CHUNK_LINES {
         let lines = pending.buffer.drain(..CHUNK_LINES).collect::<Vec<_>>();
-        write_chunk(connection, block_id, pending, &lines)?;
+        write_chunk(connection, shared, block_id, pending, &lines)?;
     }
     Ok(())
 }
@@ -934,7 +934,7 @@ fn flush_pending(
     while !pending.buffer.is_empty() {
         let count = pending.buffer.len().min(CHUNK_LINES);
         let lines = pending.buffer.drain(..count).collect::<Vec<_>>();
-        write_chunk(connection, block_id, pending, &lines)?;
+        write_chunk(connection, shared, block_id, pending, &lines)?;
     }
     shared.bump();
     Ok(())
@@ -942,6 +942,7 @@ fn flush_pending(
 
 fn write_chunk(
     connection: &mut Connection,
+    shared: &Shared,
     block_id: BlockId,
     pending: &mut PendingBlock,
     lines: &[StyledLine],
@@ -955,6 +956,7 @@ fn write_chunk(
     };
     let start_line = pending.start_line;
     let line_count = lines.len();
+    let chunk_index = pending.next_index;
     connection.execute(
         "INSERT OR IGNORE INTO output_block(block_id, created_at_ms) VALUES(?1, ?2)",
         params![block_id.to_string(), now_ms()],
@@ -965,7 +967,7 @@ fn write_chunk(
          VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             block_id.to_string(),
-            pending.next_index,
+            chunk_index,
             i64::try_from(start_line).unwrap_or(i64::MAX),
             i64::try_from(line_count).unwrap_or(i64::MAX),
             i64::from(pending.columns),
@@ -990,7 +992,52 @@ fn write_chunk(
         .stored_lines
         .max(start_line.saturating_add(line_count));
     pending.stored_from_line = pending.stored_from_line.min(start_line);
+    // Publish the committed chunk before the block finishes. A running command renders from the
+    // live grid tail plus this directory; without an incremental layout the rows that already
+    // scrolled into SQLite stay invisible until completion ("581 retained lines are not
+    // materialized"). The writer owns this map update; the UI only reads the Arc.
+    publish_chunk_layout(shared, block_id, chunk_index, start_line, line_count);
     Ok(())
+}
+
+/// Add one committed chunk to the resident page directory.
+///
+/// One Arc clone-on-write per 256-line chunk (not per row): the UI reads the directory without
+/// touching SQLite, and a running block can page rows that have already left the grid.
+fn publish_chunk_layout(
+    shared: &Shared,
+    block_id: BlockId,
+    chunk_index: i64,
+    start_line: usize,
+    line_count: usize,
+) {
+    let mut layouts = shared.layouts.write();
+    let mut layout = layouts.get(&block_id).map_or_else(
+        || BlockLayout {
+            block_id: Some(block_id),
+            ..BlockLayout::default()
+        },
+        |layout| layout.as_ref().clone(),
+    );
+    layout.block_id = Some(block_id);
+    layout.stored_from_line = if layout.chunks.is_empty() {
+        start_line
+    } else {
+        layout.stored_from_line.min(start_line)
+    };
+    layout.total_lines = layout
+        .total_lines
+        .max(start_line.saturating_add(line_count));
+    layout.chunks.retain(|chunk| chunk.index != chunk_index);
+    layout.chunks.push(ChunkInfo {
+        index: chunk_index,
+        start_line,
+        line_count,
+    });
+    layout
+        .chunks
+        .sort_by_key(|chunk| (chunk.start_line, chunk.index));
+    layouts.insert(block_id, Arc::new(layout));
 }
 
 fn load_layout(connection: &Connection, block_id: BlockId) -> rusqlite::Result<BlockLayout> {

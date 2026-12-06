@@ -13,6 +13,17 @@ pub trait PickerItem: Clone + Send + Sync + 'static {
 
     fn stable_id(&self) -> Self::Id;
     fn search_text(&self) -> &str;
+
+    /// Optional cross-source identity.
+    ///
+    /// `stable_id` must stay unique per source row (a Nexus history UUID and a `.zsh_history`
+    /// line are different records). Two records can still be *the same suggestion* to the user.
+    /// Returning the same key for both makes the picker show it once while keeping the source
+    /// metadata on the first, highest-ranked row. Items that are legitimately distinct (files,
+    /// navigation targets) return `None`.
+    fn dedupe_key(&self) -> Option<String> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -54,6 +65,8 @@ pub struct PickerState<T: PickerItem> {
     pub progress: Option<(usize, usize)>,
     match_mode: PickerMatchMode,
     source_items: Vec<T>,
+    /// Canonical keys of the deduped items, for sources that opt into `dedupe_key`.
+    source_keys: HashSet<String>,
 }
 
 impl<T: PickerItem> PickerState<T> {
@@ -71,6 +84,7 @@ impl<T: PickerItem> PickerState<T> {
             progress: None,
             match_mode: PickerMatchMode::Fuzzy,
             source_items: Vec::new(),
+            source_keys: HashSet::new(),
         }
     }
 
@@ -83,7 +97,17 @@ impl<T: PickerItem> PickerState<T> {
     }
 
     pub fn replace_items(&mut self, items: Vec<T>) {
-        self.source_items = dedupe(items);
+        let mut seen_ids = HashSet::new();
+        let mut seen_keys = HashSet::new();
+        self.source_items = items
+            .into_iter()
+            .filter(|item| {
+                let id_is_new = seen_ids.insert(item.stable_id());
+                let key_is_new = item.dedupe_key().is_none_or(|key| seen_keys.insert(key));
+                id_is_new && key_is_new
+            })
+            .collect();
+        self.source_keys = seen_keys;
         self.refilter();
     }
 
@@ -95,7 +119,10 @@ impl<T: PickerItem> PickerState<T> {
             .map(PickerItem::stable_id)
             .collect();
         for item in items {
-            if known.insert(item.stable_id()) {
+            let key_is_new = item
+                .dedupe_key()
+                .is_none_or(|key| self.source_keys.insert(key));
+            if known.insert(item.stable_id()) && key_is_new {
                 self.source_items.push(item);
             }
         }
@@ -243,14 +270,6 @@ fn prefix_match(query: &str, candidate: &str) -> Option<(i64, SmallVec<[u32; 16]
     Some((15_000_i64.saturating_sub(candidate_len), positions))
 }
 
-fn dedupe<T: PickerItem>(items: Vec<T>) -> Vec<T> {
-    let mut seen = HashSet::new();
-    items
-        .into_iter()
-        .filter(|item| seen.insert(item.stable_id()))
-        .collect()
-}
-
 #[must_use]
 pub fn fuzzy_match(query: &str, candidate: &str) -> Option<(i64, SmallVec<[u32; 16]>)> {
     let query = normalize(query);
@@ -345,6 +364,56 @@ mod tests {
         fn search_text(&self) -> &str {
             self.0
         }
+    }
+
+    /// Two rows from different sources that describe the same command.
+    #[derive(Clone, Debug)]
+    struct KeyedItem(&'static str, &'static str);
+
+    impl PickerItem for KeyedItem {
+        type Id = &'static str;
+
+        fn stable_id(&self) -> Self::Id {
+            self.0
+        }
+
+        fn search_text(&self) -> &str {
+            self.1
+        }
+
+        fn dedupe_key(&self) -> Option<String> {
+            Some(self.1.to_owned())
+        }
+    }
+
+    #[test]
+    fn cross_source_duplicates_collapse_without_dropping_the_first_row() {
+        let mut picker = PickerState::new(OverlayKind::History, String::new(), 0);
+        picker.replace_items(vec![
+            KeyedItem("nexus-uuid", "brew upgrade"),
+            KeyedItem("shell-history-9", "brew upgrade"),
+            KeyedItem("nexus-uuid-2", "git status"),
+        ]);
+        assert_eq!(picker.source_items.len(), 2);
+        assert_eq!(picker.source_items[0].0, "nexus-uuid");
+        assert!(
+            picker
+                .source_items
+                .iter()
+                .all(|item| item.0 != "shell-history-9")
+        );
+
+        picker.append_items(vec![
+            KeyedItem("completion-3", "brew upgrade"),
+            KeyedItem("completion-4", "cargo test"),
+        ]);
+        assert_eq!(picker.source_items.len(), 3);
+        assert!(
+            picker
+                .source_items
+                .iter()
+                .any(|item| item.0 == "completion-4")
+        );
     }
 
     #[test]
