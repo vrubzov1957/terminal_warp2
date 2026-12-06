@@ -115,7 +115,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -1154,6 +1154,10 @@ fn pty_resize_is_material(
     width_delta >= cell_width_px.round().max(1.0) as u16
         || height_delta >= cell_height_px.round().max(1.0) as u16
 }
+/// Split/window-resize geometry is coalesced to this cadence so a `120 Hz` spring does not send a
+/// shell resize every frame. The visual bounds still animate every frame; only `ioctl`/`ConPTY`
+/// geometry waits.
+const PTY_RESIZE_DEBOUNCE: Duration = Duration::from_millis(40);
 const NEXT_COMMAND_OUTPUT_TOP_LINES: usize = 100;
 const NEXT_COMMAND_OUTPUT_BOTTOM_LINES: usize = 200;
 const NEXT_COMMAND_MIN_BLOCK_CONTEXT_BYTES: usize = 4 * 1024;
@@ -4844,6 +4848,16 @@ pub struct PaneView {
     pending_terminal_wakeup: Option<TerminalWakeup>,
     pty_resize: Option<ResizeHandle>,
     pty_dimensions_state: Arc<Mutex<Option<TerminalDimensions>>>,
+    /// Last time a material PTY/grid geometry change was applied. Split springs move the pane
+    /// every frame; reflowing the shell on every frame makes `zsh`/`p10k`/`htop` thrash, so
+    /// geometry is coalesced to at most one resize per debounce window.
+    pty_resize_applied_at: Arc<Mutex<Instant>>,
+    /// Set by the workspace while a split spring is moving the pane bounds. While true, PTY
+    /// geometry is only queued; reflowing the shell mid-spring is what makes prompts visibly
+    /// twitch. The exact settled size is applied when the flag clears.
+    layout_animating: Arc<AtomicBool>,
+    pending_pty_dimensions: Option<TerminalDimensions>,
+    pty_resize_task: Option<Task<()>>,
     last_pty_dimensions: Option<TerminalDimensions>,
     /// Bounds of the element that actually paints PTY content while the pane is in
     /// alternate-screen/classic capture. Warp measures the PTY-content element itself
@@ -5381,6 +5395,10 @@ impl PaneView {
             pending_terminal_wakeup: None,
             pty_resize: None,
             pty_dimensions_state: Arc::new(Mutex::new(None)),
+            pty_resize_applied_at: Arc::new(Mutex::new(Instant::now())),
+            layout_animating: Arc::new(AtomicBool::new(false)),
+            pending_pty_dimensions: None,
+            pty_resize_task: None,
             last_pty_dimensions: None,
             capture_surface_bounds: Rc::new(Cell::new(None)),
             capture_scene: None,
@@ -5888,7 +5906,7 @@ impl PaneView {
     }
 
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    fn sync_pty_dimensions(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
+    fn sync_pty_dimensions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(resize) = self.pty_resize.as_ref() else {
             return;
         };
@@ -5965,18 +5983,41 @@ impl PaneView {
         let materially_changed = self.last_pty_dimensions.is_none_or(|previous| {
             pty_resize_is_material(previous, dimensions, cell_width_px, cell_height_px)
         });
-        if materially_changed {
-            tracing::debug!(
-                cols = dimensions.cols,
-                rows = dimensions.rows,
-                pixel_width = dimensions.pixel_width,
-                pixel_height = dimensions.pixel_height,
-                cell_width_px,
-                "resizing authoritative PTY/grid geometry"
-            );
-            resize.resize(dimensions);
-            *self.pty_dimensions_state.lock() = Some(dimensions);
-            self.last_pty_dimensions = Some(dimensions);
+        if materially_changed && self.layout_animating.load(Ordering::Relaxed) {
+            // A split spring is moving the pane. Keep only the newest target; the workspace
+            // clears the flag when the spring settles, which flushes exactly once.
+            self.pending_pty_dimensions = Some(dimensions);
+        } else if materially_changed {
+            let now = Instant::now();
+            let elapsed = now.duration_since(*self.pty_resize_applied_at.lock());
+            if elapsed >= PTY_RESIZE_DEBOUNCE {
+                tracing::debug!(
+                    cols = dimensions.cols,
+                    rows = dimensions.rows,
+                    pixel_width = dimensions.pixel_width,
+                    pixel_height = dimensions.pixel_height,
+                    cell_width_px,
+                    "resizing authoritative PTY/grid geometry"
+                );
+                resize.resize(dimensions);
+                *self.pty_dimensions_state.lock() = Some(dimensions);
+                self.last_pty_dimensions = Some(dimensions);
+                *self.pty_resize_applied_at.lock() = now;
+                self.pending_pty_dimensions = None;
+            } else {
+                // Keep the newest target and coalesce. A trailing task applies it even when the
+                // split spring (or a window-resize gesture) stops producing frames.
+                self.pending_pty_dimensions = Some(dimensions);
+                if self.pty_resize_task.is_none() {
+                    let remaining = PTY_RESIZE_DEBOUNCE.saturating_sub(elapsed);
+                    self.pty_resize_task = Some(cx.spawn_in(window, async move |this, cx| {
+                        cx.background_executor().timer(remaining).await;
+                        let _ = this.update_in(cx, |pane, _window, cx| {
+                            pane.flush_pending_pty_resize(cx);
+                        });
+                    }));
+                }
+            }
         } else if self.last_pty_dimensions != Some(dimensions) {
             tracing::trace!(
                 previous = ?self.last_pty_dimensions,
@@ -5985,6 +6026,42 @@ impl PaneView {
                 "suppressed sub-cell PTY geometry jitter"
             );
         }
+    }
+
+    pub fn set_layout_animating(&mut self, animating: bool, cx: &mut Context<Self>) {
+        self.layout_animating.store(animating, Ordering::Relaxed);
+        if !animating {
+            self.flush_pending_pty_resize(cx);
+        }
+    }
+
+    fn flush_pending_pty_resize(&mut self, cx: &mut Context<Self>) {
+        self.pty_resize_task = None;
+        let Some(dimensions) = self.pending_pty_dimensions.take() else {
+            return;
+        };
+        let Some(resize) = self.pty_resize.as_ref() else {
+            return;
+        };
+        let cell_width_px = self
+            .terminal_cell_width_px
+            .max(self.config.effective_terminal_font_size() * 0.60);
+        let cell_height_px = (self.config.effective_terminal_font_size()
+            * self.config.terminal.line_height)
+            .max(8.0);
+        let changed = self.last_pty_dimensions.is_none_or(|previous| {
+            pty_resize_is_material(previous, dimensions, cell_width_px, cell_height_px)
+        });
+        if changed {
+            resize.resize(dimensions);
+            *self.pty_dimensions_state.lock() = Some(dimensions);
+            self.last_pty_dimensions = Some(dimensions);
+            *self.pty_resize_applied_at.lock() = Instant::now();
+        }
+        // Repaint even when the pixel-delta was below the material threshold: the next render
+        // runs `sync_pty_dimensions` against the exact settled bounds, so the final PTY size is
+        // never one spring frame behind.
+        cx.notify();
     }
 
     fn attach_session_io(&mut self, io: SessionIo, window: &mut Window, cx: &mut Context<Self>) {
@@ -15683,6 +15760,8 @@ impl PaneView {
                         this.child(terminal_size_authority_element(
                             resize,
                             Arc::clone(&self.pty_dimensions_state),
+                            Arc::clone(&self.pty_resize_applied_at),
+                            Arc::clone(&self.layout_animating),
                             if self.terminal_cell_width_px > 1.0 {
                                 self.terminal_cell_width_px
                             } else {
@@ -20810,6 +20889,8 @@ impl Render for PaneView {
 fn terminal_size_authority_element(
     resize: ResizeHandle,
     applied: Arc<Mutex<Option<TerminalDimensions>>>,
+    applied_at: Arc<Mutex<Instant>>,
+    layout_animating: Arc<AtomicBool>,
     cell_width_px: f32,
     cell_height_px: f32,
     ui_zoom: f32,
@@ -20850,7 +20931,12 @@ fn terminal_size_authority_element(
             let materially_changed = applied.is_none_or(|previous| {
                 pty_resize_is_material(previous, dimensions, cell_width_px, cell_height_px)
             });
-            if materially_changed {
+            let now = Instant::now();
+            let throttle_elapsed = now.duration_since(*applied_at.lock());
+            if materially_changed
+                && !layout_animating.load(Ordering::Relaxed)
+                && throttle_elapsed >= PTY_RESIZE_DEBOUNCE
+            {
                 tracing::debug!(
                     cols = dimensions.cols,
                     rows = dimensions.rows,
@@ -20860,6 +20946,7 @@ fn terminal_size_authority_element(
                 );
                 resize.resize(dimensions);
                 *applied = Some(dimensions);
+                *applied_at.lock() = now;
             }
         },
         |_, (), _, _| {},

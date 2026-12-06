@@ -176,7 +176,9 @@ mod tests {
 /// 1 → 2: default-valued [`nexus_domain::TextStyle`] fields, `null` hyperlinks and empty
 /// `cell_widths` are no longer written. Measured on a real 28 MiB archive this removed 43% of
 /// the file with no change in meaning; the reader accepts both versions.
-pub const TOPOLOGY_SCHEMA_VERSION: u32 = 2;
+/// 2 → 3: a tab may carry a split tree and per-leaf pane state. Older files have no `panes`,
+/// `split` or `focused_pane`, so they restore as the original single leaf.
+pub const TOPOLOGY_SCHEMA_VERSION: u32 = 3;
 const MAX_TOPOLOGY_FILE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_PERSISTED_TABS: usize = 500;
 
@@ -186,6 +188,40 @@ pub enum PersistedPaneKind {
     Local { cwd: PathBuf },
     Project { root: PathBuf },
     Ssh { host_id: String },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PersistedSplitAxis {
+    /// Side by side (`Split Right`).
+    Horizontal,
+    /// Stacked (`Split Down`).
+    Vertical,
+}
+
+/// Persisted split tree. Leaves index into [`PersistedTabState::panes`], so a saved tab can
+/// restore every shell in its original arrangement without carrying entity ids on disk.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum PersistedSplitNode {
+    Leaf {
+        pane_index: usize,
+    },
+    Axis {
+        axis: PersistedSplitAxis,
+        flexes: Vec<f32>,
+        children: Vec<PersistedSplitNode>,
+    },
+}
+
+/// One pane inside a persisted tab.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PersistedPaneState {
+    pub pane_kind: PersistedPaneKind,
+    pub title: String,
+    pub tab_lineage_id: TabLineageId,
+    pub draft: String,
+    pub snapshot: ProjectionSnapshot,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -198,6 +234,15 @@ pub struct PersistedTabState {
     pub pane_kind: PersistedPaneKind,
     pub draft: String,
     pub snapshot: ProjectionSnapshot,
+    /// Every pane in the tab. Empty for files written before schema 3; readers then rebuild the
+    /// single pane from the fields above.
+    #[serde(default)]
+    pub panes: Vec<PersistedPaneState>,
+    #[serde(default)]
+    pub split: Option<PersistedSplitNode>,
+    /// Index into [`Self::panes`] for the focused leaf.
+    #[serde(default)]
+    pub focused_pane: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -750,5 +795,38 @@ mod topology_tests {
         std::thread::sleep(std::time::Duration::from_millis(50));
         store.save_async(PersistedWorkspaceState::default());
         assert!(store.path().is_none());
+    }
+
+    #[test]
+    fn persisted_split_tree_round_trips_nested_axes() {
+        let node = PersistedSplitNode::Axis {
+            axis: PersistedSplitAxis::Horizontal,
+            flexes: vec![0.4, 0.6],
+            children: vec![
+                PersistedSplitNode::Leaf { pane_index: 0 },
+                PersistedSplitNode::Axis {
+                    axis: PersistedSplitAxis::Vertical,
+                    flexes: vec![0.5, 0.5],
+                    children: vec![
+                        PersistedSplitNode::Leaf { pane_index: 1 },
+                        PersistedSplitNode::Leaf { pane_index: 2 },
+                    ],
+                },
+            ],
+        };
+        let encoded = serde_json::to_string(&node).unwrap();
+        let decoded: PersistedSplitNode = serde_json::from_str(&encoded).unwrap();
+        match decoded {
+            PersistedSplitNode::Axis {
+                axis,
+                flexes,
+                children,
+            } => {
+                assert_eq!(axis, PersistedSplitAxis::Horizontal);
+                assert_eq!(flexes, vec![0.4, 0.6]);
+                assert_eq!(children.len(), 2);
+            }
+            PersistedSplitNode::Leaf { .. } => panic!("root axis lost"),
+        }
     }
 }

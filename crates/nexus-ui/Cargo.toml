@@ -5,6 +5,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+# The mascot is an opt-in decoration. It is compiled out of the default build so the product
+# binary carries neither the animation runtime nor its assets, and the UI has no mascot slot.
+mascot = ["dep:nexus-mascot"]
+
 [dependencies]
 nexus-domain = { path = "../nexus-domain" }
 nexus-output-store = { path = "../nexus-output-store" }
@@ -19,7 +24,7 @@ nexus-picker = { path = "../nexus-picker" }
 nexus-project-workspace = { path = "../nexus-project-workspace" }
 nexus-ssh = { path = "../nexus-ssh" }
 nexus-git-review = { path = "../nexus-git-review" }
-nexus-mascot = { path = "../nexus-mascot" }
+nexus-mascot = { path = "../nexus-mascot", optional = true }
 nexus-ai = { path = "../nexus-ai" }
 nexus-context = { path = "../nexus-context" }
 nexus-mcp = { path = "../nexus-mcp" }

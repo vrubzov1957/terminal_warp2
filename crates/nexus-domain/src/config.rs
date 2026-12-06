@@ -819,7 +819,10 @@ pub struct MascotConfig {
 impl Default for MascotConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            // The mascot is an opt-in decoration. A fresh install gets the clean terminal
+            // chrome; users who want the character can still enable it in Settings and the
+            // `mascot` build feature keeps the implementation available.
+            enabled: false,
             animation: true,
             max_fps: 8,
         }

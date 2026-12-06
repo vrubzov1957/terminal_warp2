@@ -97,7 +97,7 @@ fn run_query() -> i32 {
     let deadline = Instant::now() + QUERY_TIMEOUT;
     let mut reply = String::new();
     while Instant::now() < deadline {
-        let seen = reader.lock().map(|buf| buf.clone()).unwrap_or_default();
+        let seen = reader.lock().map_or_else(|_| Vec::new(), |buf| buf.clone());
         if let Some(found) = extract_cursor_report(&seen) {
             reply = found;
             break;
@@ -141,7 +141,7 @@ fn run_interactive() -> i32 {
     let reader = stdin_reader();
     let mut consumed = 0;
     loop {
-        let seen = reader.lock().map(|buf| buf.clone()).unwrap_or_default();
+        let seen = reader.lock().map_or_else(|_| Vec::new(), |buf| buf.clone());
         if seen.len() > consumed {
             let fresh = seen[consumed..].to_vec();
             consumed = seen.len();

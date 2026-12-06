@@ -275,8 +275,7 @@ fn worker_loop(
             let mut stale = cache
                 .lock()
                 .get(&job.request.cwd)
-                .map(|entry| entry.value.clone())
-                .unwrap_or_default();
+                .map_or_else(Default::default, |entry| entry.value.clone());
             stale.stale = true;
             let _ = job.result.send(Ok(GitResponse {
                 request_id: job.request.request_id,

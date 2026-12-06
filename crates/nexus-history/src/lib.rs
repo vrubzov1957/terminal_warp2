@@ -769,8 +769,7 @@ const fn transition_source_is_user(source: CommandSource) -> bool {
 }
 
 fn optional_path_key(path: Option<&Path>) -> String {
-    path.map(|value| value.to_string_lossy().into_owned())
-        .unwrap_or_default()
+    path.map_or_else(String::new, |value| value.to_string_lossy().into_owned())
 }
 
 fn upsert_transition_stat(

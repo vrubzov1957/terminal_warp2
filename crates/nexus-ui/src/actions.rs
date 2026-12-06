@@ -65,8 +65,174 @@ actions!(
         IncreaseTextSize,
         DecreaseTextSize,
         ResetTextSize,
+        OpenCommandPalette,
+        SplitRight,
+        SplitDown,
+        ClosePane,
+        ToggleMaximizePane,
+        FocusPaneLeft,
+        FocusPaneRight,
+        FocusPaneUp,
+        FocusPaneDown,
+        OpenKeyboardShortcuts,
+        ShowTerminal,
     ]
 );
+
+/// One user-facing command, shared by the command palette and the visual harness.
+///
+/// `id` is the stable name accepted by [`dispatch_named_action`] and
+/// `scripts/visual_test.py --action`; `label` and `keywords` drive palette search. Keeping the
+/// action factory in the same record is what stops a command from existing in the palette but
+/// missing from the harness, or the other way round.
+#[derive(Debug)]
+pub struct CommandSpec {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub keywords: &'static [&'static str],
+    action: fn() -> Box<dyn gpui::Action>,
+}
+
+impl CommandSpec {
+    #[must_use]
+    pub fn action(&self) -> Box<dyn gpui::Action> {
+        (self.action)()
+    }
+}
+
+macro_rules! command {
+    ($id:literal, $label:literal, [$($keyword:literal),* $(,)?], $action:ident) => {
+        CommandSpec {
+            id: $id,
+            label: $label,
+            keywords: &[$($keyword),*],
+            action: || Box::new($action),
+        }
+    };
+}
+
+/// The palette's command list in display order.
+pub const COMMANDS: &[CommandSpec] = &[
+    command!(
+        "open-command-palette",
+        "Command Palette",
+        ["search", "commands"],
+        OpenCommandPalette
+    ),
+    command!(
+        "split-right",
+        "Split Right",
+        ["pane", "layout", "vertical"],
+        SplitRight
+    ),
+    command!(
+        "split-down",
+        "Split Down",
+        ["pane", "layout", "horizontal"],
+        SplitDown
+    ),
+    command!("close-pane", "Close Pane", ["pane", "split"], ClosePane),
+    command!(
+        "maximize-pane",
+        "Toggle Maximize Pane",
+        ["pane", "zoom", "full"],
+        ToggleMaximizePane
+    ),
+    command!("new-tab", "New Tab", ["session", "shell"], NewTab),
+    command!("close-tab", "Close Tab", ["session"], CloseTab),
+    command!(
+        "reopen-closed-tab",
+        "Reopen Closed Tab",
+        ["restore", "session"],
+        ReopenClosedTab
+    ),
+    command!("next-tab", "Next Tab", ["switch"], NextTab),
+    command!("previous-tab", "Previous Tab", ["switch"], PreviousTab),
+    command!(
+        "duplicate-tab",
+        "Duplicate Tab",
+        ["copy", "session"],
+        DuplicateTab
+    ),
+    command!("move-tab-left", "Move Tab Left", ["reorder"], MoveTabLeft),
+    command!(
+        "move-tab-right",
+        "Move Tab Right",
+        ["reorder"],
+        MoveTabRight
+    ),
+    command!(
+        "open-settings",
+        "Open Settings",
+        ["preferences", "config"],
+        OpenSettings
+    ),
+    command!(
+        "open-keyboard-shortcuts",
+        "Keyboard Shortcuts",
+        ["keys", "bindings", "settings"],
+        OpenKeyboardShortcuts
+    ),
+    command!(
+        "show-terminal",
+        "Back to Terminal",
+        ["workspace", "home"],
+        ShowTerminal
+    ),
+    command!(
+        "open-session-launcher",
+        "Toggle Hosts / SSH",
+        ["hosts", "remote", "ssh"],
+        OpenSessionLauncher
+    ),
+    command!(
+        "toggle-side-panel",
+        "Toggle Side Panel",
+        ["workspaces", "ai", "ssh"],
+        ToggleSidePanel
+    ),
+    command!(
+        "open-ai-panel",
+        "Open AI Panel",
+        ["assistant", "chat"],
+        OpenAiPanel
+    ),
+    command!(
+        "clear-terminal",
+        "Clear Terminal",
+        ["visual", "history"],
+        ClearVisualHistory
+    ),
+    command!(
+        "focus-pane-left",
+        "Focus Pane Left",
+        ["split", "navigation"],
+        FocusPaneLeft
+    ),
+    command!(
+        "focus-pane-right",
+        "Focus Pane Right",
+        ["split", "navigation"],
+        FocusPaneRight
+    ),
+    command!(
+        "focus-pane-up",
+        "Focus Pane Up",
+        ["split", "navigation"],
+        FocusPaneUp
+    ),
+    command!(
+        "focus-pane-down",
+        "Focus Pane Down",
+        ["split", "navigation"],
+        FocusPaneDown
+    ),
+];
+
+#[must_use]
+pub fn command_for(id: &str) -> Option<&'static CommandSpec> {
+    COMMANDS.iter().find(|command| command.id == id)
+}
 
 /// Dispatch one of the workspace/prompt actions by a stable harness name.
 ///
@@ -74,23 +240,11 @@ actions!(
 /// same action handlers as a menu item or a key binding without synthesising pointer coordinates.
 /// Returns `false` for an unknown name so the harness can fail loudly.
 pub fn dispatch_named_action(name: &str, window: &mut Window, cx: &mut App) -> bool {
+    if let Some(command) = command_for(name) {
+        window.dispatch_action(command.action(), cx);
+        return true;
+    }
     match name {
-        "new-tab" => window.dispatch_action(Box::new(NewTab), cx),
-        "close-tab" => window.dispatch_action(Box::new(CloseTab), cx),
-        "reopen-closed-tab" => {
-            window.dispatch_action(Box::new(ReopenClosedTab), cx);
-        }
-        "next-tab" => window.dispatch_action(Box::new(NextTab), cx),
-        "previous-tab" => window.dispatch_action(Box::new(PreviousTab), cx),
-        "duplicate-tab" => window.dispatch_action(Box::new(DuplicateTab), cx),
-        "open-settings" => window.dispatch_action(Box::new(OpenSettings), cx),
-        "toggle-side-panel" => {
-            window.dispatch_action(Box::new(ToggleSidePanel), cx);
-        }
-        "open-ai-panel" => window.dispatch_action(Box::new(OpenAiPanel), cx),
-        "open-session-launcher" => {
-            window.dispatch_action(Box::new(OpenSessionLauncher), cx);
-        }
         "toggle-cwd-filter" => window.dispatch_action(Box::new(ToggleCwdFilter), cx),
         "toggle-repository-filter" => {
             window.dispatch_action(Box::new(ToggleRepositoryFilter), cx);
@@ -111,7 +265,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-r", OpenHistory, Some("NexusOverlay")),
         KeyBinding::new("ctrl-t", OpenFiles, Some("NexusPrompt")),
         KeyBinding::new("cmd-shift-f", OpenWorkspaceSearch, Some("NexusPrompt")),
-        KeyBinding::new("cmd-p", OpenQuickOpen, Some("NexusPrompt")),
+        KeyBinding::new("cmd-o", OpenQuickOpen, Some("NexusPrompt")),
         KeyBinding::new("ctrl-space", OpenCompletion, Some("NexusPrompt")),
         KeyBinding::new("up", PreviousCommand, Some("NexusPrompt")),
         KeyBinding::new("down", NextCommand, Some("NexusPrompt")),
@@ -217,7 +371,19 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-shift-t", ReopenClosedTab, Some("NexusWorkspace")),
         KeyBinding::new("ctrl-tab", NextTab, Some("NexusWorkspace")),
         KeyBinding::new("ctrl-shift-tab", PreviousTab, Some("NexusWorkspace")),
-        KeyBinding::new("cmd-shift-d", DuplicateTab, Some("NexusWorkspace")),
+        KeyBinding::new("cmd-alt-d", DuplicateTab, Some("NexusWorkspace")),
+        KeyBinding::new("cmd-d", SplitRight, Some("NexusWorkspace")),
+        KeyBinding::new("cmd-shift-d", SplitDown, Some("NexusWorkspace")),
+        KeyBinding::new(
+            "cmd-shift-enter",
+            ToggleMaximizePane,
+            Some("NexusWorkspace"),
+        ),
+        KeyBinding::new("ctrl-cmd-left", FocusPaneLeft, Some("NexusWorkspace")),
+        KeyBinding::new("ctrl-cmd-right", FocusPaneRight, Some("NexusWorkspace")),
+        KeyBinding::new("ctrl-cmd-up", FocusPaneUp, Some("NexusWorkspace")),
+        KeyBinding::new("ctrl-cmd-down", FocusPaneDown, Some("NexusWorkspace")),
+        KeyBinding::new("cmd-p", OpenCommandPalette, Some("NexusWorkspace")),
         KeyBinding::new("cmd-shift-p", TogglePinTab, Some("NexusWorkspace")),
         KeyBinding::new("cmd-alt-left", MoveTabLeft, Some("NexusWorkspace")),
         KeyBinding::new("cmd-alt-right", MoveTabRight, Some("NexusWorkspace")),
@@ -288,7 +454,7 @@ pub fn init(cx: &mut App) {
             OpenWorkspaceSearch,
             Some("NexusOverlay && Input"),
         ),
-        KeyBinding::new("cmd-p", OpenQuickOpen, Some("NexusOverlay && Input")),
+        KeyBinding::new("cmd-o", OpenQuickOpen, Some("NexusOverlay && Input")),
         KeyBinding::new("up", PickerPrevious, Some("NexusOverlay && Input")),
         KeyBinding::new("down", PickerNext, Some("NexusOverlay && Input")),
         KeyBinding::new("enter", PickerAccept, Some("NexusOverlay && Input")),

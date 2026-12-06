@@ -1,33 +1,41 @@
 use crate::{
     LaunchRequest, PaneView, RestoredSessionContext,
     actions::{
-        ClearVisualHistory, CloseTab, DecreaseTextSize, DuplicateTab, IncreaseTextSize,
-        MoveTabLeft, MoveTabRight, NewTab, NextBlock, NextTab, OpenAiPanel, OpenSessionLauncher,
-        OpenSettings, PreviousBlock, PreviousTab, ReopenClosedTab, ResetTextSize, ToggleFullScreen,
+        ClearVisualHistory, ClosePane, CloseTab, DecreaseTextSize, DuplicateTab, FocusPaneDown,
+        FocusPaneLeft, FocusPaneRight, FocusPaneUp, IncreaseTextSize, MoveTabLeft, MoveTabRight,
+        NewTab, NextBlock, NextTab, OpenAiPanel, OpenCommandPalette, OpenKeyboardShortcuts,
+        OpenSessionLauncher, OpenSettings, PreviousBlock, PreviousTab, ReopenClosedTab,
+        ResetTextSize, ShowTerminal, SplitDown, SplitRight, ToggleFullScreen, ToggleMaximizePane,
         TogglePinTab, ToggleSidePanel,
     },
-    font_family_available, native_window, normalized_font_family_names,
+    font_family_available,
+    motion::{SpringValue, focus_config, overlay_config, split_config},
+    native_window, normalized_font_family_names,
     pane::migrate_snapshot_output_to_store,
     resolve_runtime_terminal_font_family,
     services::AppServices,
+    split_tree::{PaneId, SplitAxis, SplitId, SplitNode, SplitTree},
     terminal_font_family_name_is_usable,
     theme::Palette,
 };
 use gpui::{
     AnyElement, ClipboardItem, Context, DragMoveEvent, Entity, ExternalPaths, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle,
-    SharedString, Task, TextRun, Window, WindowControlArea, div, font, prelude::*, px,
+    SharedString, Task, TextRun, Window, WindowControlArea, canvas, div, font, point, prelude::*,
+    px,
 };
 use gpui_base::input::{InputBaseState, InputModeKind};
+use gpui_component::command::{Command, CommandItem, CommandState};
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::spinner::Spinner;
 use nexus_activity::{
-    PersistedPaneKind, PersistedTabState, PersistedWorkspaceState, SessionTopologyStore,
+    PersistedPaneKind, PersistedPaneState, PersistedSplitAxis, PersistedSplitNode,
+    PersistedTabState, PersistedWorkspaceState, SessionTopologyStore,
 };
-use nexus_ai::{
-    AiActivityState, AiEvent, AiMessage, AiMessageRole, AiMode, AiTurnControl, AiTurnRequest,
-};
+#[cfg(feature = "mascot")]
+use nexus_ai::AiActivityState;
+use nexus_ai::{AiEvent, AiMessage, AiMessageRole, AiMode, AiTurnControl, AiTurnRequest};
 use nexus_domain::{
     AiProviderProfile, AiProviderProfileKind, AppConfig, PaneKind, RunningCommandPresentation,
     SessionStatus, TERMINAL_LINE_HEIGHT_DEFAULT, TabId, TabLineageId, UpdatePolicy,
@@ -35,6 +43,7 @@ use nexus_domain::{
 };
 use nexus_history::HistoryClearScope;
 use nexus_intelligence::{TargetLocation, open_local_target};
+#[cfg(feature = "mascot")]
 use nexus_mascot::{
     ActivityOutcome, AiActivity, AppActivitySummary, MascotState, frame_for, project_mascot_state,
 };
@@ -50,9 +59,11 @@ use nexus_ssh::{
 };
 use nexus_update::{InstallMode, detect_install_mode};
 use std::{
+    cell::{Cell, RefCell},
     collections::{HashMap, VecDeque, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
     path::PathBuf,
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -67,6 +78,7 @@ const WORKSPACE_TOPOLOGY_IDLE_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const WORKSPACE_DRAFT_SAVE_DEBOUNCE: Duration = Duration::from_secs(3);
 /// A topology pass slower than this is a dropped frame on the interface thread.
 const TOPOLOGY_SLOW_PASS: Duration = Duration::from_millis(25);
+#[cfg(feature = "mascot")]
 const MASCOT_EFFECTIVE_MAX_FPS: u8 = 2;
 /// Per-tab block cap. Kept at 500 rather than Warp's 100: block metadata is not what fills
 /// the archive. Measured on a real 28 MiB `open-sessions.json`, all block metadata together
@@ -97,6 +109,7 @@ const SSH_HOST_PLATFORM_OPTIONS: [SshHostPlatform; 11] = [
     SshHostPlatform::Windows,
 ];
 
+#[cfg(feature = "mascot")]
 fn mascot_frame_delay(configured_max_fps: u8) -> Duration {
     let effective_fps = configured_max_fps.clamp(1, MASCOT_EFFECTIVE_MAX_FPS);
     Duration::from_millis(1_000_u64 / u64::from(effective_fps))
@@ -156,6 +169,7 @@ impl WorkspaceBackgroundMetrics {
         self.report_if_due();
     }
 
+    #[cfg(feature = "mascot")]
     fn record_mascot(&mut self, elapsed: Duration, notified: bool) {
         self.mascot_polls = self.mascot_polls.saturating_add(1);
         self.mascot_total = self.mascot_total.saturating_add(elapsed);
@@ -301,11 +315,13 @@ struct SettingsSearchEntry {
 }
 
 const SETTINGS_SEARCH_ENTRIES: &[SettingsSearchEntry] = &[
+    #[cfg(feature = "mascot")]
     SettingsSearchEntry {
         section: SettingsSection::General,
         title: "Show Nexus mascot",
         keywords: "assistant title bar icon",
     },
+    #[cfg(feature = "mascot")]
     SettingsSearchEntry {
         section: SettingsSection::General,
         title: "Animate mascot",
@@ -381,6 +397,7 @@ const SETTINGS_SEARCH_ENTRIES: &[SettingsSearchEntry] = &[
         title: "MCP protocol baseline",
         keywords: "version compatibility",
     },
+    #[cfg(feature = "mascot")]
     SettingsSearchEntry {
         section: SettingsSection::General,
         title: "Mascot frame asset",
@@ -761,6 +778,39 @@ struct TabDragPreview {
     width: Pixels,
 }
 
+#[derive(Clone, Debug)]
+struct SplitDragPayload {
+    split_id: SplitId,
+    index: usize,
+    axis: SplitAxis,
+}
+
+struct SplitDragPreview;
+
+#[derive(Clone, Copy, Debug)]
+enum PaneHeaderAction {
+    SplitRight,
+    SplitDown,
+    Duplicate,
+    Maximize,
+    Close,
+}
+
+fn split_node_contains(node: &SplitNode, pane_id: PaneId) -> bool {
+    match node {
+        SplitNode::Leaf { pane_id: id, .. } => *id == pane_id,
+        SplitNode::Axis { children, .. } => children
+            .iter()
+            .any(|child| split_node_contains(child, pane_id)),
+    }
+}
+
+impl Render for SplitDragPreview {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size(px(0.0))
+    }
+}
+
 impl Render for TabDragPreview {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         // GPUI preserves the cursor offset from the original hitbox when it positions a drag
@@ -821,13 +871,52 @@ struct TabMenuState {
 
 struct Tab {
     id: TabId,
-    pane: Entity<PaneView>,
+    group: SplitTree,
     pinned: bool,
     ssh_host_id: Option<SshHostId>,
     ssh_title: Option<String>,
     project_workspace_id: Option<ProjectWorkspaceId>,
     color: TabColor,
     dormant: Option<PersistedTabState>,
+    maximized: Option<PaneId>,
+}
+
+impl Tab {
+    /// The pane tab-level operations read: the focused leaf.
+    fn active_pane(&self) -> &Entity<PaneView> {
+        self.group.focused_pane()
+    }
+
+    fn pane_count(&self) -> usize {
+        self.group.leaf_count()
+    }
+
+    #[cfg(feature = "mascot")]
+    fn has_running_job(&self, cx: &gpui::App) -> bool {
+        let mut running = false;
+        self.group.visit_leaves(&mut |_, pane: &Entity<PaneView>| {
+            running |= pane.read(cx).has_running_job();
+        });
+        running
+    }
+
+    fn requires_close_confirmation(&self, cx: &gpui::App) -> bool {
+        let mut required = false;
+        self.group.visit_leaves(&mut |_, pane: &Entity<PaneView>| {
+            required |= pane.read(cx).requires_close_confirmation();
+        });
+        required
+    }
+
+    fn terminate_all_sessions(&self, cx: &mut gpui::App) {
+        for (_, pane) in self.group.panes() {
+            pane.update(cx, |pane, _| pane.terminate_session());
+        }
+    }
+
+    fn panes(&self) -> Vec<(PaneId, Entity<PaneView>)> {
+        self.group.panes()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -851,6 +940,14 @@ struct ClosedTab {
 struct PendingPersistedActivation {
     index: usize,
     state: PersistedTabState,
+}
+
+/// A removed pane that is still fading above the expanded neighbour. The live `PaneView` is kept
+/// only for this short presentation window; its session is already terminating in the background.
+struct ClosingPaneOverlay {
+    pane: Entity<PaneView>,
+    bounds: gpui::Bounds<Pixels>,
+    opacity: SpringValue,
 }
 
 #[derive(Clone, Debug)]
@@ -945,7 +1042,15 @@ pub struct WorkspaceView {
     last_tab_gap_click: Option<Instant>,
     screen: WorkspaceScreen,
     settings_tab_open: bool,
-    menu_open: bool,
+    command_palette_open: bool,
+    command_palette: Option<Entity<CommandState>>,
+    palette_opacity: SpringValue,
+    tab_opacity: HashMap<TabId, SpringValue>,
+    split_motion: HashMap<(SplitId, usize), SpringValue>,
+    pane_opacity: HashMap<PaneId, SpringValue>,
+    pane_bounds: Rc<RefCell<HashMap<PaneId, gpui::Bounds<Pixels>>>>,
+    tab_area_bounds: Rc<Cell<Option<gpui::Bounds<Pixels>>>>,
+    closing_panes: Vec<ClosingPaneOverlay>,
     settings_search: Entity<InputState>,
     terminal_font_search: Entity<InputState>,
     terminal_line_height_input: Entity<InputState>,
@@ -996,8 +1101,11 @@ pub struct WorkspaceView {
     ai_input_tokens: Option<u64>,
     ai_output_tokens: Option<u64>,
     ai_scroll: ScrollHandle,
+    #[cfg(feature = "mascot")]
     mascot_tick: u64,
+    #[cfg(feature = "mascot")]
     mascot_last_state: MascotState,
+    #[cfg(feature = "mascot")]
     mascot_clock_running: bool,
     ssh_hosts: Vec<SshHost>,
     ssh_status: HashMap<SshHostId, ConnectionStatus>,
@@ -1043,7 +1151,7 @@ impl std::fmt::Debug for WorkspaceView {
             .field("active_tab", &self.active_tab)
             .field("recently_closed_count", &self.recently_closed.len())
             .field("screen", &self.screen)
-            .field("menu_open", &self.menu_open)
+            .field("command_palette_open", &self.command_palette_open)
             .field(
                 "integration_plan_pending",
                 &self.pending_integration_plan.is_some(),
@@ -1088,7 +1196,7 @@ impl WorkspaceView {
             // Keep the safety skip for local running/interactive work, but terminate remote
             // session tabs as requested; SSH transfers/forwarding are broker-owned separately.
             if self.tabs[index].ssh_host_id.is_none()
-                && self.tabs[index].pane.read(cx).requires_close_confirmation()
+                && self.tabs[index].requires_close_confirmation(cx)
             {
                 skipped += 1;
                 continue;
@@ -1112,7 +1220,7 @@ impl WorkspaceView {
         let mut skipped = 0usize;
         for index in ((anchor + 1)..self.tabs.len()).rev() {
             if self.tabs[index].ssh_host_id.is_none()
-                && self.tabs[index].pane.read(cx).requires_close_confirmation()
+                && self.tabs[index].requires_close_confirmation(cx)
             {
                 skipped += 1;
                 continue;
@@ -1221,7 +1329,8 @@ impl WorkspaceView {
             };
             restored_tabs.push(Tab {
                 id: state.tab_id,
-                pane,
+                group: SplitTree::new(pane),
+                maximized: None,
                 pinned: state.pinned,
                 ssh_host_id,
                 ssh_title: ssh_host_id.map(|_| state.title.clone()),
@@ -1252,7 +1361,8 @@ impl WorkspaceView {
             };
             restored_tabs.push(Tab {
                 id: TabId::new(),
-                pane,
+                group: SplitTree::new(pane),
+                maximized: None,
                 pinned: false,
                 ssh_host_id: None,
                 ssh_title: None,
@@ -1396,7 +1506,15 @@ impl WorkspaceView {
             last_tab_gap_click: None,
             screen: WorkspaceScreen::Terminal,
             settings_tab_open: false,
-            menu_open: false,
+            command_palette_open: false,
+            command_palette: None,
+            palette_opacity: SpringValue::new(0.0, overlay_config()),
+            tab_opacity: HashMap::new(),
+            split_motion: HashMap::new(),
+            pane_opacity: HashMap::new(),
+            pane_bounds: Rc::new(RefCell::new(HashMap::new())),
+            tab_area_bounds: Rc::new(Cell::new(None)),
+            closing_panes: Vec::new(),
             settings_search,
             terminal_font_search,
             terminal_line_height_input,
@@ -1446,8 +1564,11 @@ impl WorkspaceView {
             ai_input_tokens: None,
             ai_output_tokens: None,
             ai_scroll: ScrollHandle::new(),
+            #[cfg(feature = "mascot")]
             mascot_tick: 0,
+            #[cfg(feature = "mascot")]
             mascot_last_state: MascotState::Idle,
+            #[cfg(feature = "mascot")]
             mascot_clock_running: false,
             ssh_hosts: Vec::new(),
             ssh_status: HashMap::new(),
@@ -1494,7 +1615,7 @@ impl WorkspaceView {
                     let pane_state = this.tabs.get(this.active_tab).map_or_else(
                         || "no-active-pane".to_owned(),
                         |tab| {
-                            tab.pane
+                            tab.active_pane()
                                 .read(cx)
                                 .foreground_key_delivery_state(focused.as_ref())
                         },
@@ -1545,6 +1666,7 @@ impl WorkspaceView {
         }
         view.sync_tab_activity(cx);
         view.ensure_font_catalog_scan(window, cx);
+        #[cfg(feature = "mascot")]
         view.ensure_mascot_clock(window, cx);
         view.ensure_topology_clock(window, cx);
 
@@ -1832,11 +1954,12 @@ impl WorkspaceView {
             .child(panel)
     }
 
+    #[cfg(feature = "mascot")]
     fn ensure_mascot_clock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let terminal_busy = self
             .tabs
             .get(self.active_tab)
-            .is_some_and(|tab| tab.pane.read(cx).has_running_job());
+            .is_some_and(|tab| tab.has_running_job(cx));
         if terminal_busy {
             // Terminal animation owns the presentation budget while a command is producing
             // output. Mascot state remains event-driven and resumes after the job completes.
@@ -1870,7 +1993,7 @@ impl WorkspaceView {
                     let terminal_busy = this
                         .tabs
                         .get(this.active_tab)
-                        .is_some_and(|tab| tab.pane.read(cx).has_running_job());
+                        .is_some_and(|tab| tab.has_running_job(cx));
                     if terminal_busy
                         || !this.config.mascot.enabled
                         || !this.config.mascot.animation
@@ -1924,6 +2047,10 @@ impl WorkspaceView {
         self.tasks.push(mascot_task);
     }
 
+    #[cfg(not(feature = "mascot"))]
+    #[allow(clippy::unused_self)]
+    fn ensure_mascot_clock(&mut self, _: &mut Window, _: &mut Context<Self>) {}
+
     fn ensure_topology_clock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.topology_clock_running {
             return;
@@ -1949,8 +2076,11 @@ impl WorkspaceView {
                     if pressure != this.last_pressure_level {
                         this.last_pressure_level = pressure;
                         for tab in &this.tabs {
-                            tab.pane
-                                .update(cx, |pane, cx| pane.handle_memory_pressure(pressure, cx));
+                            for (_, pane) in tab.panes() {
+                                pane.update(cx, |pane, cx| {
+                                    pane.handle_memory_pressure(pressure, cx);
+                                });
+                            }
                         }
                         if pressure.is_critical() {
                             nexus_platform_memory::relieve_allocator_pressure_in_background();
@@ -1960,7 +2090,9 @@ impl WorkspaceView {
                     // batch lands instead of polling each pane's timeline on a timer.
                     if nexus_output_store::global().is_some_and(|store| store.take_updates() > 0) {
                         for tab in &this.tabs {
-                            tab.pane.update(cx, |_, cx| cx.notify());
+                            for (_, pane) in tab.panes() {
+                                pane.update(cx, |_, cx| cx.notify());
+                            }
                         }
                     }
                     if changed {
@@ -2007,8 +2139,9 @@ impl WorkspaceView {
                 dormant.snapshot.generation.hash(&mut hasher);
                 true.hash(&mut hasher);
             } else {
-                let pane = tab.pane.read(cx);
-                pane.persistence_generation().hash(&mut hasher);
+                for (_, pane) in tab.panes() {
+                    pane.read(cx).persistence_generation().hash(&mut hasher);
+                }
                 false.hash(&mut hasher);
             }
         }
@@ -2021,7 +2154,9 @@ impl WorkspaceView {
         let mut hasher = DefaultHasher::new();
         for tab in &self.tabs {
             if tab.dormant.is_none() {
-                tab.pane.read(cx).draft_text(cx).hash(&mut hasher);
+                for (_, pane) in tab.panes() {
+                    pane.read(cx).draft_text(cx).hash(&mut hasher);
+                }
             }
         }
         hasher.finish()
@@ -2045,42 +2180,92 @@ impl WorkspaceView {
                     state.tab_id = tab.id;
                     state.pinned = tab.pinned;
                     tab.color.storage_name().clone_into(&mut state.color);
-                    state.snapshot = tab.pane.read(cx).persisted_snapshot(
+                    let pane = tab.active_pane().read(cx);
+                    state.snapshot = pane.persisted_snapshot(
                         MAX_PERSISTED_BLOCKS_PER_TAB,
                         output_budget,
                         MAX_PERSISTED_OUTPUT_LINES_PER_BLOCK,
                     );
+                    state.panes.clear();
+                    state.split = None;
+                    state.focused_pane = 0;
                     return state;
                 }
-                let pane = tab.pane.read(cx);
-                let pane_kind = if let Some(host_id) = tab.ssh_host_id {
-                    PersistedPaneKind::Ssh {
-                        host_id: host_id.to_string(),
-                    }
-                } else if tab.project_workspace_id.is_some() {
-                    PersistedPaneKind::Project {
-                        root: pane
-                            .project_workspace_root()
-                            .map_or_else(|| pane.current_cwd(), ToOwned::to_owned),
-                    }
-                } else {
-                    PersistedPaneKind::Local {
-                        cwd: pane.current_cwd(),
-                    }
-                };
+                let leaves = tab.panes();
+                let pane_budget = (output_budget / leaves.len().max(1))
+                    .clamp(MIN_OUTPUT_PER_TAB / 2, MAX_PERSISTED_OUTPUT_PER_TAB);
+                let mut index_of = HashMap::new();
+                let panes: Vec<PersistedPaneState> = leaves
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (pane_id, entity))| {
+                        index_of.insert(*pane_id, index);
+                        let pane = entity.read(cx);
+                        let pane_kind = if let Some(host_id) = tab.ssh_host_id {
+                            PersistedPaneKind::Ssh {
+                                host_id: host_id.to_string(),
+                            }
+                        } else if tab.project_workspace_id.is_some() {
+                            PersistedPaneKind::Project {
+                                root: pane
+                                    .project_workspace_root()
+                                    .map_or_else(|| pane.current_cwd(), ToOwned::to_owned),
+                            }
+                        } else {
+                            PersistedPaneKind::Local {
+                                cwd: pane.current_cwd(),
+                            }
+                        };
+                        PersistedPaneState {
+                            pane_kind,
+                            title: tab.ssh_title.clone().unwrap_or_else(|| pane.title()),
+                            tab_lineage_id: pane.tab_lineage_id(),
+                            draft: pane.draft_text(cx),
+                            snapshot: pane.persisted_snapshot(
+                                MAX_PERSISTED_BLOCKS_PER_TAB,
+                                pane_budget,
+                                MAX_PERSISTED_OUTPUT_LINES_PER_BLOCK,
+                            ),
+                        }
+                    })
+                    .collect();
+                let focused_pane = index_of.get(&tab.group.focused()).copied().unwrap_or(0);
+                let split = (!tab.group.is_single())
+                    .then(|| persisted_split_node(tab.group.root(), &index_of))
+                    .flatten();
+                let focused = tab.active_pane().read(cx);
+                let primary = panes.get(focused_pane);
                 PersistedTabState {
                     tab_id: tab.id,
-                    tab_lineage_id: pane.tab_lineage_id(),
-                    title: tab.ssh_title.clone().unwrap_or_else(|| pane.title()),
+                    tab_lineage_id: primary
+                        .map_or_else(|| focused.tab_lineage_id(), |pane| pane.tab_lineage_id),
+                    title: primary.map_or_else(
+                        || tab.ssh_title.clone().unwrap_or_else(|| focused.title()),
+                        |pane| pane.title.clone(),
+                    ),
                     pinned: tab.pinned,
                     color: tab.color.storage_name().to_owned(),
-                    pane_kind,
-                    draft: pane.draft_text(cx),
-                    snapshot: pane.persisted_snapshot(
-                        MAX_PERSISTED_BLOCKS_PER_TAB,
-                        output_budget,
-                        MAX_PERSISTED_OUTPUT_LINES_PER_BLOCK,
+                    pane_kind: primary.map_or_else(
+                        || PersistedPaneKind::Local {
+                            cwd: focused.current_cwd(),
+                        },
+                        |pane| pane.pane_kind.clone(),
                     ),
+                    draft: primary
+                        .map_or_else(|| focused.draft_text(cx), |pane| pane.draft.clone()),
+                    snapshot: primary.map_or_else(
+                        || {
+                            focused.persisted_snapshot(
+                                MAX_PERSISTED_BLOCKS_PER_TAB,
+                                output_budget,
+                                MAX_PERSISTED_OUTPUT_LINES_PER_BLOCK,
+                            )
+                        },
+                        |pane| pane.snapshot.clone(),
+                    ),
+                    panes,
+                    split,
+                    focused_pane,
                 }
             })
             .collect();
@@ -2111,33 +2296,83 @@ impl WorkspaceView {
         }
         match state.pane_kind.clone() {
             PersistedPaneKind::Local { cwd } => {
-                let restored_context = RestoredSessionContext {
-                    title: state.title.clone(),
-                    previous_cwd: Some(cwd.clone()),
-                    command_count: state.snapshot.blocks.len(),
-                };
-                let pane = cx.new(|cx| {
-                    PaneView::new_restored_local(
-                        window,
-                        cx,
-                        self.config.clone(),
-                        Arc::clone(&self.services),
-                        cwd,
-                        state.tab_lineage_id,
-                        restored_context,
-                    )
-                });
-                pane.update(cx, |pane, cx| {
-                    pane.seed_restored_snapshot(
-                        state.snapshot.clone(),
-                        state.draft.clone(),
-                        window,
-                        cx,
-                    );
-                });
-                if let Some(tab) = self.tabs.get_mut(index) {
-                    tab.pane = pane;
-                    tab.dormant = None;
+                if state.split.is_some() && state.panes.len() > 1 {
+                    let mut entities: Vec<(PaneId, Entity<PaneView>)> = Vec::new();
+                    for (pane_index, pane_state) in state.panes.iter().enumerate() {
+                        let pane_cwd = match &pane_state.pane_kind {
+                            PersistedPaneKind::Local { cwd } => cwd.clone(),
+                            _ => cwd.clone(),
+                        };
+                        let restored_context = RestoredSessionContext {
+                            title: pane_state.title.clone(),
+                            previous_cwd: Some(pane_cwd.clone()),
+                            command_count: pane_state.snapshot.blocks.len(),
+                        };
+                        let pane = cx.new(|cx| {
+                            PaneView::new_restored_local(
+                                window,
+                                cx,
+                                self.config.clone(),
+                                Arc::clone(&self.services),
+                                pane_cwd,
+                                pane_state.tab_lineage_id,
+                                restored_context,
+                            )
+                        });
+                        pane.update(cx, |pane, cx| {
+                            pane.seed_restored_snapshot(
+                                pane_state.snapshot.clone(),
+                                pane_state.draft.clone(),
+                                window,
+                                cx,
+                            );
+                        });
+                        entities.push((PaneId((pane_index + 1) as u64), pane));
+                    }
+                    let mut next_split = 0;
+                    let root = state
+                        .split
+                        .as_ref()
+                        .and_then(|node| build_restored_split(node, &entities, &mut next_split, 0));
+                    if let Some(root) = root {
+                        let focused_index = state.focused_pane.min(entities.len() - 1);
+                        let focused = entities[focused_index].0;
+                        if let Some(tab) = self.tabs.get_mut(index) {
+                            tab.group = SplitTree::from_parts(root, focused);
+                            tab.maximized = None;
+                            tab.dormant = None;
+                        }
+                    }
+                } else {
+                    let restored_context = RestoredSessionContext {
+                        title: state.title.clone(),
+                        previous_cwd: Some(cwd.clone()),
+                        command_count: state.snapshot.blocks.len(),
+                    };
+                    let pane = cx.new(|cx| {
+                        PaneView::new_restored_local(
+                            window,
+                            cx,
+                            self.config.clone(),
+                            Arc::clone(&self.services),
+                            cwd,
+                            state.tab_lineage_id,
+                            restored_context,
+                        )
+                    });
+                    pane.update(cx, |pane, cx| {
+                        pane.seed_restored_snapshot(
+                            state.snapshot.clone(),
+                            state.draft.clone(),
+                            window,
+                            cx,
+                        );
+                    });
+                    if let Some(tab) = self.tabs.get_mut(index) {
+                        tab.group = SplitTree::new(pane);
+                        tab.maximized = None;
+                        tab.dormant = None;
+                    }
                 }
                 self.settings_notice = Some(
                     "Started a new local process and retained the archived tab history.".to_owned(),
@@ -2178,7 +2413,7 @@ impl WorkspaceView {
             .tabs
             .get(self.active_tab)
             .filter(|tab| tab.ssh_host_id.is_none())
-            .map(|tab| tab.pane.read(cx).current_cwd())
+            .map(|tab| tab.active_pane().read(cx).current_cwd())
             .or_else(|| self.config.shell.initial_cwd.clone())
             .or_else(user_home_directory)
             .or_else(|| std::env::current_dir().ok())
@@ -2213,7 +2448,8 @@ impl WorkspaceView {
             index,
             Tab {
                 id: TabId::new(),
-                pane,
+                group: SplitTree::new(pane),
+                maximized: None,
                 pinned,
                 ssh_host_id: None,
                 ssh_title: None,
@@ -2223,9 +2459,12 @@ impl WorkspaceView {
             },
         );
         self.active_tab = index;
+        let tab_id = self.tabs[index].id;
+        self.tab_opacity
+            .insert(tab_id, SpringValue::new(0.0, focus_config()));
         self.tab_scroll.scroll_to_item(index);
         self.screen = WorkspaceScreen::Terminal;
-        self.menu_open = false;
+        self.command_palette_open = false;
         self.focus_active(window, cx);
         cx.notify();
     }
@@ -2341,7 +2580,7 @@ impl WorkspaceView {
     fn open_hosts_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.screen = WorkspaceScreen::Hosts;
         self.hosts_manager_section = HostsManagerSection::Hosts;
-        self.menu_open = false;
+        self.command_palette_open = false;
         self.tab_menu = None;
         self.notifications_open = false;
         self.settings_notice = None;
@@ -2358,7 +2597,7 @@ impl WorkspaceView {
     ) {
         self.side_panel_open = true;
         self.side_panel_section = SidePanelSection::Workspaces;
-        self.menu_open = false;
+        self.command_palette_open = false;
         self.tab_menu = None;
         self.project_workspace_notice = None;
         self.project_workspace_search_open = false;
@@ -2375,7 +2614,7 @@ impl WorkspaceView {
         self.side_panel_open = true;
         self.side_panel_section = SidePanelSection::Ai;
         self.screen = WorkspaceScreen::Terminal;
-        self.menu_open = false;
+        self.command_palette_open = false;
         self.tab_menu = None;
         self.ai_prompt
             .update(cx, |input, cx| input.focus(window, cx));
@@ -2583,7 +2822,7 @@ impl WorkspaceView {
             .tabs
             .get(self.active_tab)
             .map(|tab| {
-                tab.pane
+                tab.active_pane()
                     .read(cx)
                     .ai_context_snapshot(self.ai_include_latest_block)
             })
@@ -3057,7 +3296,8 @@ impl WorkspaceView {
                 .map_or(pending.state.tab_id, |tab| tab.id);
             self.tabs[pending.index] = Tab {
                 id: tab_id,
-                pane,
+                group: SplitTree::new(pane),
+                maximized: None,
                 pinned: pending.state.pinned,
                 ssh_host_id: None,
                 ssh_title: None,
@@ -3069,7 +3309,8 @@ impl WorkspaceView {
         } else {
             self.tabs.push(Tab {
                 id: TabId::new(),
-                pane,
+                group: SplitTree::new(pane),
+                maximized: None,
                 pinned: restored.as_ref().is_some_and(|closed| closed.pinned),
                 ssh_host_id: None,
                 ssh_title: None,
@@ -3204,7 +3445,8 @@ impl WorkspaceView {
                 .map_or(pending.state.tab_id, |tab| tab.id);
             self.tabs[pending.index] = Tab {
                 id: tab_id,
-                pane,
+                group: SplitTree::new(pane),
+                maximized: None,
                 pinned: pending.state.pinned,
                 ssh_host_id: Some(host_id),
                 ssh_title: Some(ssh_title),
@@ -3216,7 +3458,8 @@ impl WorkspaceView {
         } else {
             self.tabs.push(Tab {
                 id: TabId::new(),
-                pane,
+                group: SplitTree::new(pane),
+                maximized: None,
                 pinned: restored.as_ref().is_some_and(|closed| closed.pinned),
                 ssh_host_id: Some(host_id),
                 ssh_title: Some(ssh_title),
@@ -3311,7 +3554,7 @@ impl WorkspaceView {
             return;
         };
         let (restored_snapshot, restored_draft, tab_lineage_id, previous_title) = {
-            let existing_pane = existing_tab.pane.read(cx);
+            let existing_pane = existing_tab.active_pane().read(cx);
             (
                 existing_pane.persisted_snapshot(
                     MAX_PERSISTED_BLOCKS_PER_TAB,
@@ -3350,7 +3593,8 @@ impl WorkspaceView {
         let Some(tab) = self.tabs.get_mut(index) else {
             return;
         };
-        tab.pane = pane;
+        tab.group = SplitTree::new(pane);
+        tab.maximized = None;
         tab.ssh_host_id = Some(host_id);
         tab.ssh_title = Some(ssh_title);
         tab.project_workspace_id = None;
@@ -3428,12 +3672,12 @@ impl WorkspaceView {
         };
         if tab.ssh_host_id.is_none()
             || self.ssh_connecting.is_some()
-            || tab.pane.read(cx).is_dormant()
+            || tab.active_pane().read(cx).is_dormant()
         {
             return;
         }
         if matches!(
-            tab.pane.read(cx).status(),
+            tab.active_pane().read(cx).status(),
             SessionStatus::Exited | SessionStatus::Disconnected | SessionStatus::Failed
         ) {
             self.reconnect_ssh_tab(self.active_tab, window, cx);
@@ -3448,7 +3692,7 @@ impl WorkspaceView {
     ) {
         self.side_panel_open = !self.side_panel_open;
         self.screen = WorkspaceScreen::Terminal;
-        self.menu_open = false;
+        self.command_palette_open = false;
         self.tab_menu = None;
         if self.side_panel_open && self.side_panel_section == SidePanelSection::Workspaces {
             self.refresh_project_workspaces(window, cx);
@@ -3468,7 +3712,7 @@ impl WorkspaceView {
             "requesting native fullscreen transition; AppKit owns menu-bar and titlebar reveal"
         );
         window.toggle_fullscreen();
-        self.menu_open = false;
+        self.command_palette_open = false;
         cx.notify();
     }
 
@@ -3486,7 +3730,7 @@ impl WorkspaceView {
             .iter()
             .filter(|tab| tab.ssh_host_id == Some(host_id))
             .find_map(|tab| {
-                let pane = tab.pane.read(cx);
+                let pane = tab.active_pane().read(cx);
                 if pane.is_dormant() {
                     return None;
                 }
@@ -3508,7 +3752,7 @@ impl WorkspaceView {
             if index == self.active_tab {
                 active_match = Some(index);
             }
-            let pane = tab.pane.read(cx);
+            let pane = tab.active_pane().read(cx);
             if pane.is_dormant() {
                 presence.dormant_count += 1;
                 continue;
@@ -3545,7 +3789,7 @@ impl WorkspaceView {
             .filter(|(_, tab)| tab.ssh_host_id == Some(host_id))
             .filter(|(_, tab)| {
                 matches!(
-                    (tab.pane.read(cx).pane_kind(), desired_mode),
+                    (tab.active_pane().read(cx).pane_kind(), desired_mode),
                     (
                         PaneKind::Ssh {
                             remote_mode: nexus_domain::RemoteInteractionMode::Enhanced,
@@ -3561,7 +3805,7 @@ impl WorkspaceView {
                     )
                 )
             })
-            .map(|(index, tab)| (index, tab.pane.read(cx).status()))
+            .map(|(index, tab)| (index, tab.active_pane().read(cx).status()))
             .min_by_key(|(index, status)| {
                 let priority = match status {
                     SessionStatus::Ready | SessionStatus::Starting => 0usize,
@@ -3577,13 +3821,13 @@ impl WorkspaceView {
         };
         self.active_tab = index;
         self.screen = WorkspaceScreen::Terminal;
-        self.menu_open = false;
+        self.command_palette_open = false;
         self.tab_menu = None;
         self.tab_scroll.scroll_to_item(index);
         if self
             .tabs
             .get(index)
-            .is_some_and(|tab| tab.pane.read(cx).is_dormant())
+            .is_some_and(|tab| tab.active_pane().read(cx).is_dormant())
         {
             self.activate_persisted_tab(index, window, cx);
         } else {
@@ -4458,7 +4702,7 @@ impl WorkspaceView {
                     // Both menus stay open on other overlays; close them so the consent prompt reads as
                     // "this is what I asked for".
                     this.tab_menu = None;
-                    this.menu_open = false;
+                    this.command_palette_open = false;
                     this.notifications_open = false;
                     this.request_administrator_terminal(&cwd, cx);
                 }),
@@ -4482,7 +4726,7 @@ impl WorkspaceView {
         let cwd = self
             .tabs
             .get(tab_index)
-            .map(|tab| tab.pane.read(cx).current_cwd())
+            .map(|tab| tab.active_pane().read(cx).current_cwd())
             .or_else(user_home_directory)
             .unwrap_or_else(|| PathBuf::from("C:\\"));
         Self::administrator_menu_row(cwd, cx)
@@ -4530,6 +4774,12 @@ impl WorkspaceView {
             self.close_settings(window, cx);
         } else if self.screen == WorkspaceScreen::Hosts {
             self.show_terminal(window, cx);
+        } else if self
+            .tabs
+            .get(self.active_tab)
+            .is_some_and(|tab| tab.pane_count() > 1)
+        {
+            self.close_focused_pane(window, cx);
         } else {
             self.request_close_active(cx);
         }
@@ -4547,7 +4797,7 @@ impl WorkspaceView {
         let Some(index) = self
             .tabs
             .iter()
-            .position(|tab| tab.pane.read(cx).requires_close_confirmation())
+            .position(|tab| tab.requires_close_confirmation(cx))
         else {
             return true;
         };
@@ -4563,7 +4813,7 @@ impl WorkspaceView {
         let Some(index) = self
             .tabs
             .iter()
-            .position(|tab| tab.pane.read(cx).requires_close_confirmation())
+            .position(|tab| tab.requires_close_confirmation(cx))
         else {
             self.window_close_pending = false;
             self.allow_window_close_once = true;
@@ -4592,7 +4842,7 @@ impl WorkspaceView {
             self.close_confirmation = None;
             return;
         };
-        if self.tabs[index].pane.read(cx).requires_close_confirmation() {
+        if self.tabs[index].requires_close_confirmation(cx) {
             self.close_confirmation = Some(tab_id);
             cx.notify();
             return;
@@ -4606,7 +4856,7 @@ impl WorkspaceView {
         }
         let tab = self.tabs.remove(index);
         let (title, cwd, lineage, command_count, workspace_root) = {
-            let pane = tab.pane.read(cx);
+            let pane = tab.active_pane().read(cx);
             let context = pane.context_snapshot();
             (
                 pane.title(),
@@ -4637,7 +4887,7 @@ impl WorkspaceView {
             self.recently_closed
                 .truncate(self.config.session_archive.max_archives);
         }
-        tab.pane.update(cx, |pane, _| pane.terminate_session());
+        tab.terminate_all_sessions(cx);
         self.active_tab = self.active_tab.min(self.tabs.len().saturating_sub(1));
         self.sync_tab_activity(cx);
         self.close_confirmation = None;
@@ -4677,7 +4927,8 @@ impl WorkspaceView {
                 });
                 self.tabs.push(Tab {
                     id: TabId::new(),
-                    pane,
+                    group: SplitTree::new(pane),
+                    maximized: None,
                     pinned: closed.pinned,
                     ssh_host_id: None,
                     ssh_title: None,
@@ -4770,6 +5021,239 @@ impl WorkspaceView {
         self.open_settings(cx);
     }
 
+    fn open_keyboard_shortcuts(
+        &mut self,
+        _: &OpenKeyboardShortcuts,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings_section = SettingsSection::KeyboardShortcuts;
+        self.settings_notice = None;
+        self.open_settings(cx);
+    }
+
+    fn show_terminal_action(
+        &mut self,
+        _: &ShowTerminal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_terminal(window, cx);
+    }
+
+    fn open_command_palette_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.command_palette_open {
+            self.command_palette_open = false;
+            self.focus_active(window, cx);
+            cx.notify();
+            return;
+        }
+        self.command_palette_open = true;
+        self.palette_opacity.reset(0.0);
+        self.palette_opacity
+            .set_target(1.0, self.config.appearance.reduced_motion);
+        self.notifications_open = false;
+        self.tab_menu = None;
+        if self.command_palette.is_none() {
+            self.command_palette = Some(cx.new(|cx| CommandState::new(window, cx)));
+        }
+        if let Some(palette) = self.command_palette.clone() {
+            palette.update(cx, |palette, cx| {
+                palette.set_query("", window, cx);
+                palette.focus(window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    fn open_command_palette(
+        &mut self,
+        _: &OpenCommandPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_command_palette_action(window, cx);
+    }
+
+    fn split_right(&mut self, _: &SplitRight, window: &mut Window, cx: &mut Context<Self>) {
+        self.split_focused_pane(SplitAxis::Horizontal, window, cx);
+    }
+
+    fn split_down(&mut self, _: &SplitDown, window: &mut Window, cx: &mut Context<Self>) {
+        self.split_focused_pane(SplitAxis::Vertical, window, cx);
+    }
+
+    fn split_focused_pane(&mut self, axis: SplitAxis, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.tabs.get(self.active_tab).map(|_| self.active_tab) else {
+            return;
+        };
+        let unsupported = {
+            let tab = &self.tabs[index];
+            if tab.ssh_host_id.is_some() || tab.project_workspace_id.is_some() {
+                Some("Splits are available for local tabs in this release.")
+            } else if tab.dormant.is_some() {
+                Some("Restore this tab before splitting it.")
+            } else {
+                None
+            }
+        };
+        if let Some(message) = unsupported {
+            self.settings_notice = Some(message.to_owned());
+            cx.notify();
+            return;
+        }
+        let cwd = self.tabs[index].active_pane().read(cx).current_cwd();
+        let pane = cx.new(|cx| {
+            PaneView::new_local_at_cwd(
+                window,
+                cx,
+                self.config.clone(),
+                Arc::clone(&self.services),
+                cwd,
+            )
+        });
+        let Some((pane_id, split_id)) =
+            self.tabs[index]
+                .group
+                .split_focused(axis, pane.clone(), [1.0, 1.0])
+        else {
+            return;
+        };
+        self.tabs[index].maximized = None;
+        self.pane_opacity
+            .insert(pane_id, SpringValue::new(0.0, focus_config()));
+        let split_config = split_config();
+        self.split_motion
+            .insert((split_id, 0), SpringValue::new(0.01, split_config));
+        self.split_motion
+            .insert((split_id, 1), SpringValue::new(0.99, split_config));
+        self.begin_pane_layout_animation(window, cx);
+        self.sync_tab_activity(cx);
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    /// Defer PTY/grid geometry for the tab while a split spring is moving the bounds.
+    ///
+    /// The visual rectangle animates every frame, but reflowing the shell inside it every frame
+    /// makes the prompt visibly twitch. One exact geometry is applied 260 ms later, when the
+    /// spring has settled. Window drags still use the ordinary 40 ms coalescing path.
+    fn begin_pane_layout_animation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let panes: Vec<Entity<PaneView>> = self
+            .tabs
+            .get(self.active_tab)
+            .map(|tab| tab.panes().into_iter().map(|(_, pane)| pane).collect())
+            .unwrap_or_default();
+        if panes.is_empty() {
+            return;
+        }
+        for pane in &panes {
+            pane.update(cx, |pane, cx| pane.set_layout_animating(true, cx));
+        }
+        cx.spawn_in(window, async move |_this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(260))
+                .await;
+            for pane in panes {
+                pane.update(cx, |pane, cx| pane.set_layout_animating(false, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn close_pane_action(&mut self, _: &ClosePane, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_focused_pane(window, cx);
+    }
+
+    fn close_focused_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        if tab.pane_count() <= 1 {
+            self.request_close_active(cx);
+            return;
+        }
+        let pane_id = tab.group.focused();
+        let pane = tab.group.pane(pane_id).cloned();
+        let bounds = self.pane_bounds.borrow().get(&pane_id).copied();
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+            return;
+        };
+        tab.group.remove(pane_id);
+        tab.maximized = None;
+        if let Some(pane) = &pane {
+            pane.update(cx, |pane, _| pane.terminate_session());
+        }
+        self.pane_opacity.remove(&pane_id);
+        self.pane_bounds.borrow_mut().remove(&pane_id);
+        if let (Some(pane), Some(bounds)) = (pane, bounds) {
+            self.closing_panes.push(ClosingPaneOverlay {
+                pane,
+                bounds,
+                opacity: SpringValue::new(1.0, overlay_config()),
+            });
+        }
+        self.sync_tab_activity(cx);
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    fn toggle_maximize_pane(
+        &mut self,
+        _: &ToggleMaximizePane,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+            return;
+        };
+        if tab.pane_count() <= 1 {
+            return;
+        }
+        let focused = tab.group.focused();
+        tab.maximized = if tab.maximized == Some(focused) {
+            None
+        } else {
+            Some(focused)
+        };
+        cx.notify();
+    }
+
+    fn focus_pane_left(&mut self, _: &FocusPaneLeft, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_pane_step(false, window, cx);
+    }
+
+    fn focus_pane_right(
+        &mut self,
+        _: &FocusPaneRight,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_pane_step(true, window, cx);
+    }
+
+    fn focus_pane_up(&mut self, _: &FocusPaneUp, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_pane_step(false, window, cx);
+    }
+
+    fn focus_pane_down(&mut self, _: &FocusPaneDown, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_pane_step(true, window, cx);
+    }
+
+    fn focus_pane_step(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+            return;
+        };
+        if tab.pane_count() <= 1 {
+            return;
+        }
+        tab.group.focus_step(forward);
+        tab.maximized = None;
+        self.sync_tab_activity(cx);
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
     fn adjust_text_size(&mut self, delta: f32, window: &mut Window, cx: &mut Context<Self>) {
         self.config.appearance.zoom = (self.config.appearance.zoom + delta).clamp(0.8, 1.5);
         self.save_config(window, cx);
@@ -4805,21 +5289,21 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         if let Some(tab) = self.tabs.get(self.active_tab) {
-            tab.pane
+            tab.active_pane()
                 .update(cx, super::pane::PaneView::clear_visual_history);
         }
     }
 
     fn previous_block(&mut self, _: &PreviousBlock, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(tab) = self.tabs.get(self.active_tab) {
-            tab.pane
+            tab.active_pane()
                 .update(cx, |pane, cx| pane.navigate_block(true, cx));
         }
     }
 
     fn next_block(&mut self, _: &NextBlock, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(tab) = self.tabs.get(self.active_tab) {
-            tab.pane
+            tab.active_pane()
                 .update(cx, |pane, cx| pane.navigate_block(false, cx));
         }
     }
@@ -4827,7 +5311,7 @@ impl WorkspaceView {
     fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_tab_activity(cx);
         if let Some(tab) = self.tabs.get(self.active_tab) {
-            tab.pane
+            tab.active_pane()
                 .update(cx, |pane, cx| pane.focus_prompt(window, cx));
         }
     }
@@ -4840,29 +5324,32 @@ impl WorkspaceView {
         let Some(tab) = self.tabs.get(self.active_tab) else {
             return false;
         };
-        tab.pane
+        tab.active_pane()
             .update(cx, |pane, cx| pane.run_programmatic_command(command, cx))
     }
 
     fn sync_tab_activity(&mut self, cx: &mut Context<Self>) {
         for (index, tab) in self.tabs.iter().enumerate() {
-            let active = self.screen == WorkspaceScreen::Terminal && index == self.active_tab;
-            tab.pane
-                .update(cx, |pane, cx| pane.set_tab_active(active, cx));
+            let tab_active = self.screen == WorkspaceScreen::Terminal && index == self.active_tab;
+            let focused = tab.group.focused();
+            for (pane_id, pane) in tab.panes() {
+                let active = tab_active && pane_id == focused;
+                pane.update(cx, |pane, cx| pane.set_tab_active(active, cx));
+            }
         }
     }
 
     fn open_settings(&mut self, cx: &mut Context<Self>) {
         self.settings_tab_open = true;
         self.screen = WorkspaceScreen::Settings;
-        self.menu_open = false;
+        self.command_palette_open = false;
         self.sync_tab_activity(cx);
         cx.notify();
     }
 
     fn show_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.screen = WorkspaceScreen::Terminal;
-        self.menu_open = false;
+        self.command_palette_open = false;
         self.focus_active(window, cx);
         cx.notify();
     }
@@ -4962,7 +5449,7 @@ impl WorkspaceView {
         let cwd = self
             .tabs
             .get(self.active_tab)
-            .map(|tab| tab.pane.read(cx).current_cwd());
+            .map(|tab| tab.active_pane().read(cx).current_cwd());
         self.settings_notice = Some(match cwd {
             Some(cwd) => match self
                 .services
@@ -4982,7 +5469,7 @@ impl WorkspaceView {
         let root = self
             .tabs
             .get(self.active_tab)
-            .and_then(|tab| tab.pane.read(cx).current_git_root());
+            .and_then(|tab| tab.active_pane().read(cx).current_git_root());
         self.settings_notice = Some(match root {
             Some(root) => match self
                 .services
@@ -5167,7 +5654,7 @@ impl WorkspaceView {
             .tabs
             .iter()
             .map(|tab| {
-                let pane = tab.pane.read(cx);
+                let pane = tab.active_pane().read(cx);
                 crate::diagnostics::TabDiagnostics {
                     title: pane.title(),
                     remote: tab.ssh_host_id.is_some(),
@@ -5288,7 +5775,7 @@ impl WorkspaceView {
                     let panes = self
                         .tabs
                         .iter()
-                        .map(|tab| tab.pane.clone())
+                        .map(|tab| tab.active_pane().clone())
                         .collect::<Vec<_>>();
                     for pane in panes {
                         pane.update(cx, |pane, cx| {
@@ -6982,7 +7469,7 @@ impl WorkspaceView {
         let Some(host_id) = tab.ssh_host_id else {
             return div().id("empty-ssh-connection-overlay");
         };
-        let pane_status = tab.pane.read(cx).status();
+        let pane_status = tab.active_pane().read(cx).status();
         let connection_status = self
             .ssh_status
             .get(&host_id)
@@ -7121,6 +7608,7 @@ impl WorkspaceView {
             )
     }
 
+    #[cfg(feature = "mascot")]
     fn mascot_summary(&self, cx: &Context<Self>) -> AppActivitySummary {
         let activity = self.services.ai.activity();
         let ai_activity = match activity.state {
@@ -7135,7 +7623,7 @@ impl WorkspaceView {
         let active_block_count = self
             .tabs
             .iter()
-            .filter(|tab| tab.pane.read(cx).mascot_active_job())
+            .filter(|tab| tab.active_pane().read(cx).mascot_active_job())
             .count();
         let ai_outcome = if activity.changed_at.elapsed() <= Duration::from_secs(3) {
             match activity.state {
@@ -7148,7 +7636,7 @@ impl WorkspaceView {
             None
         };
         let terminal_outcome = self.tabs.get(self.active_tab).and_then(|tab| {
-            tab.pane
+            tab.active_pane()
                 .read(cx)
                 .recent_exit_failed(Duration::from_secs(3))
                 .map(|failed| {
@@ -7172,6 +7660,7 @@ impl WorkspaceView {
         }
     }
 
+    #[cfg(feature = "mascot")]
     fn render_mascot(&self, cx: &Context<Self>) -> impl IntoElement {
         let zoom = self.config.appearance.zoom;
         let state = project_mascot_state(self.mascot_summary(cx));
@@ -7230,6 +7719,12 @@ impl WorkspaceView {
             .on_click(cx.listener(|this, _, window, cx| {
                 this.open_ai_panel_action(&OpenAiPanel, window, cx);
             }))
+    }
+
+    #[cfg(not(feature = "mascot"))]
+    #[allow(clippy::unused_self)]
+    fn render_mascot(&self, _: &Context<Self>) -> impl IntoElement {
+        div()
     }
 
     #[allow(clippy::cast_possible_truncation)]
@@ -7372,7 +7867,25 @@ impl WorkspaceView {
         let active_tab = self.active_tab;
         let fullscreen = window.is_fullscreen();
         let zoom = self.config.appearance.zoom;
-        let mascot_width = if self.config.mascot.enabled {
+        let reduce_motion = self.config.appearance.reduced_motion;
+        let tab_ids: Vec<TabId> = self.tabs.iter().map(|tab| tab.id).collect();
+        let mut tab_motion = false;
+        let tab_opacities: HashMap<TabId, f32> = tab_ids
+            .into_iter()
+            .map(|tab_id| {
+                let spring = self
+                    .tab_opacity
+                    .entry(tab_id)
+                    .or_insert_with(|| SpringValue::new(1.0, focus_config()));
+                spring.set_target(1.0, reduce_motion);
+                tab_motion |= spring.step(reduce_motion);
+                (tab_id, spring.position().clamp(0.0, 1.0))
+            })
+            .collect();
+        if tab_motion {
+            window.request_animation_frame();
+        }
+        let mascot_width = if cfg!(feature = "mascot") && self.config.mascot.enabled {
             74.0 * zoom
         } else {
             0.0
@@ -7387,7 +7900,7 @@ impl WorkspaceView {
             42.0 * zoom
         };
         let hosts_manager_width = 76.0 * zoom;
-        let fixed_width = (92.0 + 42.0 + 42.0 + 54.0 + 42.0 + 24.0) * zoom
+        let fixed_width = (92.0 + 42.0 + 42.0 + 42.0 + 42.0 + 24.0) * zoom
             + hosts_manager_width
             + fullscreen_width
             + mascot_width
@@ -7578,7 +8091,7 @@ impl WorkspaceView {
                     .children(self.tabs.iter().enumerate().map(|(index, tab)| {
                         let selected =
                             self.screen == WorkspaceScreen::Terminal && index == active_tab;
-                        let pane = tab.pane.read(cx);
+                        let pane = tab.active_pane().read(cx);
                         let running_command = pane.active_command_name();
                         let command_running = running_command.is_some();
                         let title_source = if let Some(host_id) = tab.ssh_host_id {
@@ -7649,6 +8162,7 @@ impl WorkspaceView {
                                 Palette::muted()
                             })
                             .bg(tab_color.background(selected))
+                            .opacity(*tab_opacities.get(&tab.id).unwrap_or(&1.0))
                             .border_r_1()
                             .border_color(Palette::border())
                             .when(dragging_source, |this| this.opacity(0.0))
@@ -7699,7 +8213,7 @@ impl WorkspaceView {
                                     };
                                     this.active_tab = index;
                                     this.screen = WorkspaceScreen::Terminal;
-                                    this.menu_open = false;
+                                    this.command_palette_open = false;
                                     this.tab_menu = None;
                                     this.tab_scroll.scroll_to_item(index);
                                     this.activate_persisted_tab(index, window, cx);
@@ -8067,7 +8581,7 @@ impl WorkspaceView {
                         this.toggle_full_screen(&ToggleFullScreen, window, cx);
                     })),
             )
-            .when(self.config.mascot.enabled, |this| {
+            .when(cfg!(feature = "mascot") && self.config.mascot.enabled, |this| {
                 this.child(self.render_mascot(cx))
             })
             .child(
@@ -8091,7 +8605,7 @@ impl WorkspaceView {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.side_panel_open = !this.side_panel_open;
                         this.screen = WorkspaceScreen::Terminal;
-                        this.menu_open = false;
+                        this.command_palette_open = false;
                         this.tab_menu = None;
                         if this.side_panel_open
                             && this.side_panel_section == SidePanelSection::Workspaces
@@ -8141,43 +8655,666 @@ impl WorkspaceView {
                                 item.unread = false;
                             }
                         }
-                        this.menu_open = false;
+                        this.command_palette_open = false;
                         this.tab_menu = None;
                         cx.notify();
                     }))
             })
             .child(
                 div()
-                    .id("workspace-menu")
+                    .id("open-command-palette")
                     .flex()
                     .items_center()
                     .justify_center()
-                    .w(px(54.0 * zoom))
+                    .w(px(42.0 * zoom))
                     .h_full()
                     .flex_shrink_0()
                     .cursor_pointer()
-                    .text_size(px(12.0 * zoom))
-                    .text_color(Palette::background())
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(24.0 * zoom))
-                            .rounded_full()
-                            .bg(Palette::accent())
-                            .child("N"),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.menu_open = !this.menu_open;
-                        this.notifications_open = false;
-                        this.tab_menu = None;
-                        cx.notify();
+                    .text_size(px(14.0 * zoom))
+                    .text_color(if self.command_palette_open {
+                        Palette::accent()
+                    } else {
+                        Palette::muted()
+                    })
+                    .hover(|this| {
+                        this.bg(Palette::surface_raised())
+                            .text_color(Palette::foreground())
+                    })
+                    .child("⌘")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_command_palette_action(window, cx);
                     })),
             )
             // Windows has no native caption to host system buttons: the app draws them itself,
             // hard right. macOS never renders them (AppKit owns the traffic lights on the left).
             .children(windows_caption_buttons(zoom))
+    }
+
+    fn render_tab_group(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(index) = self.tabs.get(self.active_tab).map(|_| self.active_tab) else {
+            return div().into_any_element();
+        };
+        let (root, focused, maximized, chrome) = {
+            let tab = &self.tabs[index];
+            (
+                tab.group.root().clone(),
+                tab.group.focused(),
+                tab.maximized,
+                !tab.group.is_single(),
+            )
+        };
+        let body = self.render_split_node(&root, focused, maximized, chrome, window, cx);
+        let reduce_motion = self.config.appearance.reduced_motion;
+        let mut closing = std::mem::take(&mut self.closing_panes);
+        closing.retain_mut(|overlay| {
+            overlay.opacity.set_target(0.0, reduce_motion);
+            let moving = overlay.opacity.step(reduce_motion);
+            if moving {
+                window.request_animation_frame();
+            }
+            moving
+        });
+        self.closing_panes = closing;
+        let tab_area = self.tab_area_bounds.get();
+        let overlays = self
+            .closing_panes
+            .iter()
+            .map(|overlay| {
+                let bounds = overlay.bounds;
+                let relative = tab_area.map_or(bounds.origin, |area| {
+                    point(
+                        bounds.origin.x - area.origin.x,
+                        bounds.origin.y - area.origin.y,
+                    )
+                });
+                div()
+                    .absolute()
+                    .left(relative.x)
+                    .top(relative.y)
+                    .w(bounds.size.width)
+                    .h(bounds.size.height)
+                    .opacity(overlay.opacity.position().clamp(0.0, 1.0))
+                    .overflow_hidden()
+                    .child(overlay.pane.clone())
+            })
+            .collect::<Vec<_>>();
+        div()
+            .relative()
+            .flex()
+            .flex_1()
+            .w_full()
+            .h_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .child(body)
+            .children(overlays)
+            .child({
+                let tab_area = Rc::clone(&self.tab_area_bounds);
+                canvas(
+                    move |bounds, _, _| tab_area.set(Some(bounds)),
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .inset_0()
+            })
+            .into_any_element()
+    }
+
+    fn render_split_node(
+        &mut self,
+        node: &SplitNode,
+        focused: PaneId,
+        maximized: Option<PaneId>,
+        chrome: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if let Some(maximized) = maximized
+            && !split_node_contains(node, maximized)
+        {
+            return div().flex_1().min_w_0().min_h_0().into_any_element();
+        }
+        match node {
+            SplitNode::Leaf { pane_id, pane } => self.render_pane_card(
+                *pane_id,
+                pane.clone(),
+                *pane_id == focused,
+                chrome,
+                window,
+                cx,
+            ),
+            SplitNode::Axis {
+                id,
+                axis,
+                children,
+                flexes,
+            } => {
+                let reduce_motion = self.config.appearance.reduced_motion;
+                let config = split_config();
+                let mut moving = false;
+                let weights: Vec<f32> = flexes
+                    .iter()
+                    .enumerate()
+                    .map(|(index, flex)| {
+                        let spring = self
+                            .split_motion
+                            .entry((*id, index))
+                            .or_insert_with(|| SpringValue::new(*flex, config));
+                        spring.set_target(*flex, reduce_motion);
+                        moving |= spring.step(reduce_motion);
+                        spring.position().max(0.001)
+                    })
+                    .collect();
+                if moving {
+                    window.request_animation_frame();
+                }
+                let mut container = div()
+                    .flex()
+                    .flex_1()
+                    .w_full()
+                    .h_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .gap(px(6.0))
+                    .when(axis.is_horizontal(), gpui::Styled::flex_row)
+                    .when(!axis.is_horizontal(), gpui::Styled::flex_col);
+                let visible_total = children
+                    .iter()
+                    .filter(|child| maximized.is_none_or(|pane| split_node_contains(child, pane)))
+                    .count();
+                let mut visible_children = 0usize;
+                for (index, child) in children.iter().enumerate() {
+                    if maximized.is_some_and(|pane| !split_node_contains(child, pane)) {
+                        continue;
+                    }
+                    visible_children += 1;
+                    let weight = if visible_total == 1 {
+                        1.0
+                    } else {
+                        weights.get(index).copied().unwrap_or(1.0)
+                    };
+                    if visible_children > 1 {
+                        container = container.child(Self::render_split_divider(*id, index, *axis));
+                    }
+                    container =
+                        container.child(
+                            div()
+                                .flex_grow(weight)
+                                .flex_basis(px(0.0))
+                                .min_w_0()
+                                .min_h_0()
+                                .overflow_hidden()
+                                .child(self.render_split_node(
+                                    child, focused, maximized, chrome, window, cx,
+                                )),
+                        );
+                }
+                let axis_id = *id;
+                container = container.on_drag_move::<SplitDragPayload>(cx.listener(
+                    move |this, event: &DragMoveEvent<SplitDragPayload>, _, cx| {
+                        let payload = event.drag(cx).clone();
+                        if payload.split_id != axis_id {
+                            return;
+                        }
+                        let pointer = event.event.position;
+                        let origin = event.bounds.origin;
+                        let size = event.bounds.size;
+                        let fraction = if payload.axis.is_horizontal() {
+                            if size.width > px(0.0) {
+                                (pointer.x - origin.x) / size.width
+                            } else {
+                                0.5
+                            }
+                        } else if size.height > px(0.0) {
+                            (pointer.y - origin.y) / size.height
+                        } else {
+                            0.5
+                        };
+                        let Some(tab) = this.tabs.get_mut(this.active_tab) else {
+                            return;
+                        };
+                        tab.group.resize_from_axis_position(
+                            payload.split_id,
+                            payload.index,
+                            fraction.clamp(0.0, 1.0),
+                        );
+                        this.split_motion
+                            .retain(|(id, _), _| *id != payload.split_id);
+                        this.sync_tab_activity(cx);
+                        cx.notify();
+                    },
+                ));
+                container.into_any_element()
+            }
+        }
+    }
+
+    fn render_split_divider(split_id: SplitId, index: usize, axis: SplitAxis) -> AnyElement {
+        let divider_id = usize::try_from(split_id.0)
+            .unwrap_or(usize::MAX / 16)
+            .saturating_mul(16)
+            .saturating_add(index);
+        div()
+            .id(("split-divider", divider_id))
+            .flex_shrink_0()
+            .when(axis.is_horizontal(), |this| {
+                this.w(px(3.0)).h_full().cursor_col_resize()
+            })
+            .when(!axis.is_horizontal(), |this| {
+                this.h(px(3.0)).w_full().cursor_row_resize()
+            })
+            .bg(Palette::border())
+            .hover(|this| this.bg(Palette::accent()))
+            .on_drag(
+                SplitDragPayload {
+                    split_id,
+                    index,
+                    axis,
+                },
+                |_, _, _, cx| cx.new(|_| SplitDragPreview),
+            )
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_pane_card(
+        &mut self,
+        pane_id: PaneId,
+        pane: Entity<PaneView>,
+        active: bool,
+        chrome: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let reduce_motion = self.config.appearance.reduced_motion;
+        let opacity = self
+            .pane_opacity
+            .entry(pane_id)
+            .or_insert_with(|| SpringValue::new(if active { 1.0 } else { 0.58 }, focus_config()));
+        opacity.set_target(if active { 1.0 } else { 0.58 }, reduce_motion);
+        let moving = opacity.step(reduce_motion);
+        if moving {
+            window.request_animation_frame();
+        }
+        let content_opacity = opacity.position().clamp(0.0, 1.0);
+        let zoom = self.config.appearance.zoom;
+        let index = self.active_tab;
+        let bounds_map = Rc::clone(&self.pane_bounds);
+        let header = chrome.then(|| self.render_pane_header(pane_id, &pane, active, zoom, cx));
+        let mut card = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .w_full()
+            .h_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    this.focus_pane_in_tab(index, pane_id, window, cx);
+                }),
+            );
+        if chrome {
+            card = card
+                .rounded_lg()
+                .border_1()
+                .border_color(if active {
+                    rgba_opacity(Palette::accent(), 0.45)
+                } else {
+                    Palette::border()
+                })
+                .bg(Palette::surface());
+        }
+        if let Some(header) = header {
+            card = card.child(header);
+        }
+        card.child(
+            div()
+                .relative()
+                .flex()
+                .flex_1()
+                .w_full()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .opacity(content_opacity)
+                .child(pane)
+                .child(
+                    canvas(
+                        move |bounds, _, _| {
+                            bounds_map.borrow_mut().insert(pane_id, bounds);
+                        },
+                        |_, (), _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                ),
+        )
+        .into_any_element()
+    }
+
+    fn render_pane_header(
+        &mut self,
+        pane_id: PaneId,
+        pane: &Entity<PaneView>,
+        active: bool,
+        zoom: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (title, cwd) = {
+            let pane = pane.read(cx);
+            (
+                pane.active_command_name()
+                    .unwrap_or_else(|| pane.tab_directory_name()),
+                pane.current_cwd().display().to_string(),
+            )
+        };
+        let (title, _) = tail_tab_title(&title, 28);
+        let (cwd, _) = tail_tab_title(&cwd, 40);
+        let index = self.active_tab;
+        let button_opacity = if active { 0.78 } else { 0.18 };
+        let icon = |label: &'static str,
+                    id: (&'static str, usize),
+                    action: PaneHeaderAction,
+                    cx: &mut Context<Self>| {
+            let mut button = div()
+                .id(id)
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(20.0 * zoom))
+                .rounded_md()
+                .cursor_pointer()
+                .text_size(px(12.0 * zoom))
+                .text_color(Palette::muted())
+                .opacity(button_opacity)
+                .hover(|this| {
+                    this.bg(Palette::surface_raised())
+                        .text_color(Palette::foreground())
+                        .opacity(1.0)
+                })
+                .child(label);
+            button = button.on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                match action {
+                    PaneHeaderAction::SplitRight => {
+                        this.split_focused_pane(SplitAxis::Horizontal, window, cx);
+                    }
+                    PaneHeaderAction::SplitDown => {
+                        this.split_focused_pane(SplitAxis::Vertical, window, cx);
+                    }
+                    PaneHeaderAction::Duplicate => {
+                        this.duplicate_focused_pane(window, cx);
+                    }
+                    PaneHeaderAction::Maximize => {
+                        this.toggle_maximize_pane(&ToggleMaximizePane, window, cx);
+                    }
+                    PaneHeaderAction::Close => {
+                        this.focus_pane_in_tab(index, pane_id, window, cx);
+                        this.close_focused_pane(window, cx);
+                    }
+                }
+            }));
+            button
+        };
+        div()
+            .relative()
+            .flex()
+            .flex_row()
+            .items_center()
+            .w_full()
+            .h(px(28.0 * zoom))
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(Palette::border())
+            .bg(Palette::surface_muted())
+            .pl_2()
+            .pr_1()
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(px(10.0 * zoom))
+                    .text_color(if active {
+                        Palette::foreground()
+                    } else {
+                        Palette::muted()
+                    })
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(Palette::accent())
+                            .child(">_"),
+                    )
+                    .child(div().flex_shrink_0().child(title))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .text_color(Palette::faint())
+                            .child(cwd),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .flex_shrink_0()
+                    .w(px(116.0 * zoom))
+                    .justify_end()
+                    .child(icon(
+                        "⬌",
+                        (
+                            "pane-split-right",
+                            usize::try_from(pane_id.0).unwrap_or(usize::MAX),
+                        ),
+                        PaneHeaderAction::SplitRight,
+                        cx,
+                    ))
+                    .child(icon(
+                        "⬍",
+                        (
+                            "pane-split-down",
+                            usize::try_from(pane_id.0).unwrap_or(usize::MAX),
+                        ),
+                        PaneHeaderAction::SplitDown,
+                        cx,
+                    ))
+                    .child(icon(
+                        "❐",
+                        (
+                            "pane-duplicate",
+                            usize::try_from(pane_id.0).unwrap_or(usize::MAX),
+                        ),
+                        PaneHeaderAction::Duplicate,
+                        cx,
+                    ))
+                    .child(icon(
+                        "⤢",
+                        (
+                            "pane-maximize",
+                            usize::try_from(pane_id.0).unwrap_or(usize::MAX),
+                        ),
+                        PaneHeaderAction::Maximize,
+                        cx,
+                    ))
+                    .child(icon(
+                        "×",
+                        (
+                            "pane-close",
+                            usize::try_from(pane_id.0).unwrap_or(usize::MAX),
+                        ),
+                        PaneHeaderAction::Close,
+                        cx,
+                    )),
+            )
+            .into_any_element()
+    }
+
+    fn focus_pane_in_tab(
+        &mut self,
+        tab_index: usize,
+        pane_id: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.get_mut(tab_index) else {
+            return;
+        };
+        if !tab.group.set_focused(pane_id) {
+            return;
+        }
+        self.sync_tab_activity(cx);
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    fn duplicate_focused_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cwd = self
+            .tabs
+            .get(self.active_tab)
+            .map(|tab| tab.active_pane().read(cx).current_cwd());
+        let Some(cwd) = cwd else {
+            return;
+        };
+        let Some(index) = self.tabs.get(self.active_tab).map(|_| self.active_tab) else {
+            return;
+        };
+        if self.tabs[index].ssh_host_id.is_some()
+            || self.tabs[index].project_workspace_id.is_some()
+            || self.tabs[index].dormant.is_some()
+        {
+            self.settings_notice =
+                Some("Splits are available for local tabs in this release.".to_owned());
+            cx.notify();
+            return;
+        }
+        let pane = cx.new(|cx| {
+            PaneView::new_local_at_cwd(
+                window,
+                cx,
+                self.config.clone(),
+                Arc::clone(&self.services),
+                cwd,
+            )
+        });
+        let Some((pane_id, split_id)) =
+            self.tabs[index]
+                .group
+                .split_focused(SplitAxis::Horizontal, pane, [1.0, 1.0])
+        else {
+            return;
+        };
+        self.tabs[index].maximized = None;
+        self.pane_opacity
+            .insert(pane_id, SpringValue::new(0.0, focus_config()));
+        let config = split_config();
+        self.split_motion
+            .insert((split_id, 0), SpringValue::new(0.01, config));
+        self.split_motion
+            .insert((split_id, 1), SpringValue::new(0.99, config));
+        self.begin_pane_layout_animation(window, cx);
+        self.sync_tab_activity(cx);
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    fn render_command_palette(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(palette) = self.command_palette.clone() else {
+            return div().into_any_element();
+        };
+        let workspace = cx.entity();
+        let mut command = Command::new(&palette)
+            .placeholder("Search commands, tabs and settings…")
+            .max_h(px(380.0));
+        for spec in crate::actions::COMMANDS {
+            command = command.item(
+                CommandItem::new()
+                    .label(spec.label)
+                    .keywords(spec.keywords.iter().copied())
+                    .action(spec.action()),
+            );
+        }
+        let workspace_for_confirm = workspace.clone();
+        let workspace_for_cancel = workspace;
+        let command = command
+            .on_confirm(move |_, window, cx| {
+                workspace_for_confirm.update(cx, |this, cx| {
+                    this.command_palette_open = false;
+                    if this.screen == WorkspaceScreen::Terminal {
+                        this.focus_active(window, cx);
+                    }
+                    cx.notify();
+                });
+            })
+            .on_cancel(move |window, cx| {
+                workspace_for_cancel.update(cx, |this, cx| {
+                    this.command_palette_open = false;
+                    if this.screen == WorkspaceScreen::Terminal {
+                        this.focus_active(window, cx);
+                    }
+                    cx.notify();
+                });
+            });
+        self.palette_opacity
+            .set_target(1.0, self.config.appearance.reduced_motion);
+        let moving = self
+            .palette_opacity
+            .step(self.config.appearance.reduced_motion);
+        if moving {
+            window.request_animation_frame();
+        }
+        div()
+            .id("command-palette-layer")
+            .absolute()
+            .inset_0()
+            .flex()
+            .justify_center()
+            .items_start()
+            .pt(px(110.0))
+            .opacity(self.palette_opacity.position().clamp(0.0, 1.0))
+            .bg(rgba_opacity(Palette::background(), 0.42))
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.command_palette_open = false;
+                    this.focus_active(window, cx);
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .w(px(540.0))
+                    .max_w_full()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgba_opacity(Palette::foreground(), 0.12))
+                    .bg(rgba_opacity(Palette::surface(), 0.97))
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(command),
+            )
+            .into_any_element()
     }
 
     fn render_tab_menu_overlay(
@@ -8458,72 +9595,6 @@ impl WorkspaceView {
                     }),
             )
             .into_any_element()
-    }
-
-    #[allow(clippy::unused_self)]
-    fn render_menu(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        // Elevation has to be reachable from the application menu as well: the top-right menu is
-        // where a Windows user looks for "do something as admin", and a tab's context menu is a
-        // discovery dead end. The elevated window opens in the active tab's directory.
-        #[cfg(target_os = "windows")]
-        let administrator_entry = {
-            let active_cwd = self
-                .tabs
-                .get(self.active_tab)
-                .map(|tab| tab.pane.read(cx).current_cwd())
-                .or_else(user_home_directory)
-                .unwrap_or_else(|| PathBuf::from("C:\\"));
-            Some(Self::administrator_menu_row(active_cwd, cx))
-        };
-        #[cfg(not(target_os = "windows"))]
-        let administrator_entry: Option<AnyElement> = None;
-        div()
-            .absolute()
-            .top(px(42.0))
-            .right(px(10.0))
-            .w(px(238.0))
-            .rounded_lg()
-            .bg(Palette::surface_raised())
-            .border_1()
-            .border_color(Palette::border())
-            .shadow_lg()
-            .p_2()
-            .text_size(px(11.5))
-            .text_color(Palette::foreground())
-            .child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .text_size(px(10.0))
-                    .text_color(Palette::faint())
-                    .child("Nexus Terminal · local-first"),
-            )
-            .child(menu_item(
-                "menu-settings",
-                "Settings",
-                cx.listener(|this, _, _, cx| {
-                    this.open_settings(cx);
-                }),
-            ))
-            .child(menu_item(
-                "menu-shortcuts",
-                "Keyboard shortcuts",
-                cx.listener(|this, _, _, cx| {
-                    this.settings_section = SettingsSection::KeyboardShortcuts;
-                    this.settings_notice = None;
-                    this.open_settings(cx);
-                }),
-            ))
-            .child(div().mx_2().my_1().h(px(1.0)).bg(Palette::border()))
-            .child(menu_item(
-                "menu-terminal",
-                "Back to terminal",
-                cx.listener(|this, _, window, cx| this.show_terminal(window, cx)),
-            ))
-            .when_some(administrator_entry, |this, entry| {
-                this.child(div().mx_2().my_1().h(px(1.0)).bg(Palette::border()))
-                    .child(entry)
-            })
     }
 
     fn render_hosts_manager(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -9729,28 +10800,30 @@ impl WorkspaceView {
 
         let page = match section {
             SettingsSection::General => header
-                .child(toggle_row(
-                    "Show Nexus mascot",
-                    "Display the compact assistant status projection in the title bar.",
-                    self.config.mascot.enabled,
-                    "general-mascot-toggle",
-                    cx.listener(|this, _, window, cx| {
-                        this.config.mascot.enabled = !this.config.mascot.enabled;
-                        this.ensure_mascot_clock(window, cx);
-                        this.save_config(window, cx);
-                    }),
-                ))
-                .child(toggle_row(
-                    "Animate mascot",
-                    "Use the bounded TOML frame sequence with a low refresh budget.",
-                    self.config.mascot.animation,
-                    "general-mascot-animation-toggle",
-                    cx.listener(|this, _, window, cx| {
-                        this.config.mascot.animation = !this.config.mascot.animation;
-                        this.ensure_mascot_clock(window, cx);
-                        this.save_config(window, cx);
-                    }),
-                ))
+                .when(cfg!(feature = "mascot"), |this| {
+                    this.child(toggle_row(
+                        "Show Nexus mascot",
+                        "Display the compact assistant status projection in the title bar.",
+                        self.config.mascot.enabled,
+                        "general-mascot-toggle",
+                        cx.listener(|this, _, window, cx| {
+                            this.config.mascot.enabled = !this.config.mascot.enabled;
+                            this.ensure_mascot_clock(window, cx);
+                            this.save_config(window, cx);
+                        }),
+                    ))
+                    .child(toggle_row(
+                        "Animate mascot",
+                        "Use the bounded TOML frame sequence with a low refresh budget.",
+                        self.config.mascot.animation,
+                        "general-mascot-animation-toggle",
+                        cx.listener(|this, _, window, cx| {
+                            this.config.mascot.animation = !this.config.mascot.animation;
+                            this.ensure_mascot_clock(window, cx);
+                            this.save_config(window, cx);
+                        }),
+                    ))
+                })
                 .child(toggle_row(
                     "Reduced motion",
                     "Keep status poses static and disable decorative animation.",
@@ -10851,8 +11924,13 @@ impl WorkspaceView {
                         ),
                 ),
             SettingsSection::KeyboardShortcuts => header
+                .child(shortcut_row("Command palette", "⌘P"))
+                .child(shortcut_row("Quick open", "⌘O"))
                 .child(shortcut_row("New tab", "⌘T"))
-                .child(shortcut_row("Close tab / virtual page", "⌘W"))
+                .child(shortcut_row("Close pane / tab", "⌘W"))
+                .child(shortcut_row("Split right", "⌘D"))
+                .child(shortcut_row("Split down", "⇧⌘D"))
+                .child(shortcut_row("Maximize pane", "⇧⌘↩"))
                 .child(shortcut_row("Reopen closed tab", "⇧⌘T"))
                 .child(shortcut_row("Switch tab", "Ctrl+Tab"))
                 .child(shortcut_row("History search", "Ctrl+R"))
@@ -10872,7 +11950,7 @@ impl WorkspaceView {
                         .p_4()
                         .text_size(px(10.5))
                         .text_color(Palette::muted())
-                        .child("Local-first terminal UI. Git Review and the mascot remain useful when AI is disabled."),
+                        .child("Local-first terminal UI. Git Review stays useful when AI is disabled."),
                 ),
         };
 
@@ -11566,7 +12644,7 @@ impl WorkspaceView {
                         .child("+ Workspace")
                         .on_click(cx.listener(|this, _, window, cx| {
                             let active_cwd = this.tabs.get(this.active_tab).and_then(|tab| {
-                                let pane = tab.pane.read(cx);
+                                let pane = tab.active_pane().read(cx);
                                 matches!(pane.pane_kind(), PaneKind::LocalShell)
                                     .then(|| pane.current_cwd())
                             });
@@ -11777,6 +12855,7 @@ impl WorkspaceView {
     }
 }
 
+#[cfg(feature = "mascot")]
 fn mascot_state_needs_animation(state: MascotState) -> bool {
     matches!(
         state,
@@ -11785,6 +12864,96 @@ fn mascot_state_needs_animation(state: MascotState) -> bool {
             | MascotState::Listening
             | MascotState::AwaitingApproval
     )
+}
+
+fn persisted_split_node(
+    node: &SplitNode,
+    index_of: &HashMap<PaneId, usize>,
+) -> Option<PersistedSplitNode> {
+    match node {
+        SplitNode::Leaf { pane_id, .. } => index_of
+            .get(pane_id)
+            .map(|index| PersistedSplitNode::Leaf { pane_index: *index }),
+        SplitNode::Axis {
+            axis,
+            children,
+            flexes,
+            ..
+        } => Some(PersistedSplitNode::Axis {
+            axis: match axis {
+                SplitAxis::Horizontal => PersistedSplitAxis::Horizontal,
+                SplitAxis::Vertical => PersistedSplitAxis::Vertical,
+            },
+            flexes: flexes.clone(),
+            children: children
+                .iter()
+                .filter_map(|child| persisted_split_node(child, index_of))
+                .collect(),
+        }),
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn build_restored_split(
+    node: &PersistedSplitNode,
+    entities: &[(PaneId, Entity<PaneView>)],
+    next_split: &mut u64,
+    depth: usize,
+) -> Option<SplitNode> {
+    if depth > 16 {
+        return None;
+    }
+    match node {
+        PersistedSplitNode::Leaf { pane_index } => {
+            entities
+                .get(*pane_index)
+                .map(|(pane_id, pane)| SplitNode::Leaf {
+                    pane_id: *pane_id,
+                    pane: pane.clone(),
+                })
+        }
+        PersistedSplitNode::Axis {
+            axis,
+            flexes,
+            children,
+        } => {
+            let children: Vec<SplitNode> = children
+                .iter()
+                .filter_map(|child| build_restored_split(child, entities, next_split, depth + 1))
+                .collect();
+            match children.len() {
+                0 => None,
+                1 => children.into_iter().next(),
+                len => {
+                    let id = SplitId(*next_split);
+                    *next_split = next_split.saturating_add(1);
+                    let flexes = if flexes.len() == len {
+                        normalize_restored_flexes(flexes)
+                    } else {
+                        vec![1.0 / len as f32; len]
+                    };
+                    Some(SplitNode::Axis {
+                        id,
+                        axis: match axis {
+                            PersistedSplitAxis::Horizontal => SplitAxis::Horizontal,
+                            PersistedSplitAxis::Vertical => SplitAxis::Vertical,
+                        },
+                        children,
+                        flexes,
+                    })
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn normalize_restored_flexes(flexes: &[f32]) -> Vec<f32> {
+    let total: f32 = flexes.iter().copied().filter(|flex| *flex > 0.0).sum();
+    if total <= 0.0 {
+        return vec![1.0 / flexes.len().max(1) as f32; flexes.len()];
+    }
+    flexes.iter().map(|flex| (flex.max(0.0)) / total).collect()
 }
 
 fn side_panel_visible_for_terminal_surface(
@@ -11796,13 +12965,17 @@ fn side_panel_visible_for_terminal_surface(
 
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(feature = "mascot")]
         self.ensure_mascot_clock(window, cx);
         if let Some(tab) = self.tabs.get(self.active_tab) {
             self.services
                 .context
-                .update_active_context(tab.pane.read(cx).context_snapshot());
+                .update_active_context(tab.active_pane().read(cx).context_snapshot());
         }
-        let active_pane = self.tabs.get(self.active_tab).map(|tab| tab.pane.clone());
+        let active_pane = self
+            .tabs
+            .get(self.active_tab)
+            .map(|tab| tab.active_pane().clone());
         let alternate_screen_capture = active_pane
             .as_ref()
             .is_some_and(|pane| pane.read(cx).alternate_screen_capture_active());
@@ -11814,7 +12987,7 @@ impl Render for WorkspaceView {
                 if event.button == MouseButton::Left
                     && let Some(tab) = this.tabs.get(this.active_tab)
                 {
-                    tab.pane
+                    tab.active_pane()
                         .update(cx, super::pane::PaneView::clear_focused_block);
                 }
             }))
@@ -11828,6 +13001,17 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::move_tab_left))
             .on_action(cx.listener(Self::move_tab_right))
             .on_action(cx.listener(Self::open_settings_action))
+            .on_action(cx.listener(Self::open_keyboard_shortcuts))
+            .on_action(cx.listener(Self::show_terminal_action))
+            .on_action(cx.listener(Self::open_command_palette))
+            .on_action(cx.listener(Self::split_right))
+            .on_action(cx.listener(Self::split_down))
+            .on_action(cx.listener(Self::close_pane_action))
+            .on_action(cx.listener(Self::toggle_maximize_pane))
+            .on_action(cx.listener(Self::focus_pane_left))
+            .on_action(cx.listener(Self::focus_pane_right))
+            .on_action(cx.listener(Self::focus_pane_up))
+            .on_action(cx.listener(Self::focus_pane_down))
             .on_action(cx.listener(Self::clear_visual_history))
             .on_action(cx.listener(Self::previous_block))
             .on_action(cx.listener(Self::next_block))
@@ -11858,22 +13042,8 @@ impl Render for WorkspaceView {
                         .w_full()
                         .h_full()
                         .min_h_0()
-                        .when_some(active_pane, |this, pane| {
-                            this.child(
-                                div()
-                                    .relative()
-                                    .flex()
-                                    .flex_col()
-                                    .w_full()
-                                    .h_full()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .min_h_0()
-                                    .overflow_hidden()
-                                    .child(pane)
-                                    .child(ssh_connection_overlay),
-                            )
-                        })
+                        .child(self.render_tab_group(window, cx))
+                        .child(ssh_connection_overlay)
                         .when(
                             side_panel_visible_for_terminal_surface(
                                 self.side_panel_open,
@@ -11939,7 +13109,9 @@ impl Render for WorkspaceView {
                 self.tab_menu.filter(|menu| menu.color_submenu_open),
                 |this, menu| this.child(self.render_tab_color_submenu_overlay(menu, window, cx)),
             )
-            .when(self.menu_open, |this| this.child(self.render_menu(cx)))
+            .when(self.command_palette_open, |this| {
+                this.child(self.render_command_palette(window, cx))
+            })
             .when(self.notifications_open, |this| {
                 this.child(self.render_notifications(cx))
             })
@@ -12198,23 +13370,6 @@ fn brief_ssh_detail(detail: &str) -> String {
     let mut value = normalized.chars().take(MAX_CHARS).collect::<String>();
     value.push('…');
     value
-}
-
-fn menu_item(
-    id: impl Into<gpui::ElementId>,
-    label: &'static str,
-    listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .rounded_md()
-        .px_3()
-        .py_2()
-        .cursor_pointer()
-        .text_color(Palette::foreground())
-        .hover(|this| this.bg(Palette::surface()))
-        .child(label)
-        .on_click(listener)
 }
 
 fn ai_provider_selection_label(current: Option<&str>, providers: &[AiProviderProfile]) -> String {
@@ -13794,16 +14949,20 @@ fn format_bytes(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "mascot")]
     use super::{
-        MASCOT_EFFECTIVE_MAX_FPS, SettingsSection, SshTabPresence,
-        WORKSPACE_TOPOLOGY_IDLE_POLL_INTERVAL, WORKSPACE_TOPOLOGY_POLL_INTERVAL,
-        ai_provider_selection_label, displayed_ssh_host_platform, ellipsize_middle, format_bytes,
-        human_bytes, inferred_ssh_host_platform, mascot_frame_delay, mascot_state_needs_animation,
-        parse_ssh_tags, remote_path_display, resolve_user_home, resolved_ssh_host_platform,
+        MASCOT_EFFECTIVE_MAX_FPS, WORKSPACE_TOPOLOGY_IDLE_POLL_INTERVAL,
+        WORKSPACE_TOPOLOGY_POLL_INTERVAL, mascot_frame_delay, mascot_state_needs_animation,
+    };
+    use super::{
+        SettingsSection, SshTabPresence, ai_provider_selection_label, displayed_ssh_host_platform,
+        ellipsize_middle, format_bytes, human_bytes, inferred_ssh_host_platform, parse_ssh_tags,
+        remote_path_display, resolve_user_home, resolved_ssh_host_platform,
         settings_section_matches, side_panel_visible_for_terminal_surface, ssh_host_matches_query,
         ssh_host_platform_from_remote, ssh_presence_status, tail_tab_title,
     };
     use nexus_domain::AiProviderProfile;
+    #[cfg(feature = "mascot")]
     use nexus_mascot::MascotState;
     use nexus_ssh::{
         AuthMode, ConnectionStatus, HostKeyPolicy, RemoteMode, RemotePath, SshHost, SshHostId,
@@ -13910,6 +15069,7 @@ mod tests {
         assert!(!side_panel_visible_for_terminal_surface(false, true));
     }
 
+    #[cfg(feature = "mascot")]
     #[test]
     fn mascot_clock_is_change_driven_for_static_states() {
         for state in [
@@ -13931,6 +15091,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "mascot")]
     #[test]
     fn workspace_periodic_work_uses_a_bounded_refresh_budget() {
         assert_eq!(MASCOT_EFFECTIVE_MAX_FPS, 2);
