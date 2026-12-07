@@ -8,7 +8,9 @@ license.workspace = true
 [features]
 # The libghostty-vt backend. Off by default: the normal workspace build never needs the C
 # library. Build through `NEXUS_LIBGHOSTTY_VT=1 scripts/cargo-nexus.sh ...` with this feature to
-# stage and link it. Runtime selection still defaults to alacritty.
+# stage and link it. When the feature is compiled, the engine default is Ghostty
+# (`default_vt_engine`); a build without it keeps alacritty. `NEXUS_VT_ENGINE=alacritty` remains
+# the runtime kill switch.
 vt-ghostty = ["dep:nexus-vt-ghostty", "nexus-vt-ghostty/libghostty-vt", "nexus-domain/vt-ghostty"]
 
 [dependencies]
