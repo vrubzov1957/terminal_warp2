@@ -94,8 +94,9 @@ This revision is deliberate and evidence-based; it is not a relaxation to hide a
 
 ## Consequences
 
-- New installs use Ghostty on macOS and Windows builds that link the library; Linux follows when its
-  CI job and packaging are green.
+- New installs use Ghostty on macOS and on Linux builds that link the library. Windows currently
+  ships the alacritty fallback because the published archive is not MSVC-linkable; the CI job keeps
+  that fallback build green.
 - Users can return to alacritty with `NEXUS_VT_ENGINE=alacritty` or the Terminal settings toggle.
   The toggle applies to new panes; existing panes keep the engine they were created with.
 - The alacritty crate, its patch and its tests remain compiled and green in every configuration. They

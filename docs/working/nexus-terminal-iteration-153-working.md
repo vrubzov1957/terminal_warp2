@@ -269,7 +269,7 @@ and an 8.95 s 5 000-row block tail before the render-state bulk path and oversca
   | Target | `vt-ghostty` in release | Fallback |
   |---|---|---|
   | macOS arm64/x86_64 | yes (universal xcframework) | build without the feature ships alacritty |
-  | Windows x86_64/aarch64 | yes (published static lib) | same |
+  | Windows x86_64/aarch64 | no: the 1.0.2 prebuilt is windows-gnu and MSVC link fails with LNK1143 | Windows ships alacritty |
   | Linux x86_64/aarch64 | yes when Zig staging is available in CI, else no | same |
 
 - Add `VtEngineKind::effective(available: bool)` **next to `with_environment_override` in

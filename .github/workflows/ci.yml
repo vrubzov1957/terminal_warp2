@@ -56,7 +56,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest, windows-latest]
+        # Windows is absent on purpose: the 1.0.2 prebuilt is a windows-gnu archive and the
+        # MSVC linker rejects its compiler_rt object (LNK1143). Windows ships the alacritty
+        # fallback until an MSVC-compatible library is published.
+        os: [macos-latest, ubuntu-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -80,3 +83,19 @@ jobs:
           export PATH="$(dirname "$(rustup which cargo)"):$PATH"
           NEXUS_LIBGHOSTTY_VT=1 scripts/cargo-nexus.sh build -p nexus-app \
             --features visual-test-capture,vt-ghostty
+
+  windows-fallback:
+    name: Windows alacritty fallback
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.99.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the app without libghostty-vt
+        shell: bash
+        run: |
+          export PATH="$(dirname "$(rustup which cargo)"):$PATH"
+          scripts/cargo-nexus.sh build -p nexus-app --features visual-test-capture
