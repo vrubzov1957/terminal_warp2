@@ -94,6 +94,9 @@ if [[ -n "$ARCHIVE" ]]; then
   else
     ACTUAL=""
   fi
+  # Git Bash can prefix a binary-mode backslash and keep a CR; normalize before comparing.
+  ACTUAL="${ACTUAL#\\}"
+  ACTUAL="${ACTUAL%$'\r'}"
   if [[ -n "$ACTUAL" && "$ACTUAL" != "$EXPECTED_CHECKSUM" ]]; then
     echo "[nexus-pty-patch] portable-pty $EXPECTED_VERSION archive checksum mismatch" >&2
     echo "[nexus-pty-patch]   expected $EXPECTED_CHECKSUM" >&2

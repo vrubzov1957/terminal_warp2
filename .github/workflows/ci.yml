@@ -30,11 +30,17 @@ jobs:
       - name: Format
         run: cargo fmt --all -- --check
       - name: Check
-        run: cargo check --workspace --all-targets
+        run: |
+          export PATH="$(dirname "$(rustup which cargo)"):$PATH"
+          scripts/cargo-nexus.sh check --workspace --all-targets
       - name: Test
-        run: cargo test --workspace
+        run: |
+          export PATH="$(dirname "$(rustup which cargo)"):$PATH"
+          scripts/cargo-nexus.sh test --workspace
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: |
+          export PATH="$(dirname "$(rustup which cargo)"):$PATH"
+          scripts/cargo-nexus.sh clippy --workspace --all-targets -- -D warnings
       - name: Shell syntax
         run: |
           bash -n assets/shell-integration/nexus-bash-integration.bash

@@ -25,14 +25,19 @@ DEST_ROOT="$ROOT/target/nexus-third-party"
 DEST="$DEST_ROOT/libghostty-vt-${VERSION}"
 
 sha256_file() {
+  local value
   if command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 "$1" | awk '{print $1}'
+    value="$(shasum -a 256 "$1" | awk '{print $1}')"
   elif command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$1" | awk '{print $1}'
+    value="$(sha256sum "$1" | awk '{print $1}')"
   else
     echo "[libghostty-vt] no sha256 tool found" >&2
     return 1
   fi
+  # Git Bash can prefix a binary-mode backslash and keep a CR; normalize before comparing.
+  value="${value#\\}"
+  value="${value%$'\r'}"
+  printf '%s\n' "$value"
 }
 
 verify_archive() {
