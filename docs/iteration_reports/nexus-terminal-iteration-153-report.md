@@ -96,7 +96,7 @@ gone.
   local bench prove the link; the release packaging copies the DLL next to the executable.
 - **Line-based renderer stays incremental.** Text is already shaped per logical line and painted in
   batched spans, but the grid still uses the gpui `ListState` timeline, so scrolling is a pixel
-  offset with native momentum. The single `TerminalCanvas` stays a conditional 157 item.
+  offset with native momentum. The single `TerminalCanvas` stays a conditional 158 item.
 
 ## Verification
 
@@ -167,15 +167,16 @@ python3 scripts/static-validate.py
 ## Notes for the next iteration
 
 - Rex-style line scrolling (whole rows, native momentum, optional `smooth` pixel mode) was evaluated
-  against the shipped Rex app; a 0.5–1 day spike decides whether it lands as a short 154A or with
-  the 157 A2 canvas. It is a scroll-model flag, not part of the 153 renderer.
+  against the shipped Rex app and is scheduled as iteration 154 together with the settings rebuild
+  and the Rex theme port. It is a scroll-model flag, not part of the 153 renderer; the A2 canvas
+  stays conditional at 158.
 - Accepted limits: a history range deeper than 65 535 rows keeps the per-row Ghostty path; pointer
   drags and a true mixed-kind tab are still not product shapes (iterations 152 and ADR 0045); the
   Linux/Windows app-layer benchmark is not executed, only the corpus and the app build.
 - The release bundles now include Ghostty; the first packaged build still needs a manual smoke
   run on each OS before it replaces the alacritty-only artifact.
 - Re-run `scripts/bench-vt-engines.sh` before pinning `libghostty-vt` 1.1 and compare the same table.
-- Iteration 154 (sessions) should build on a settled engine default; the daemon does not need to
+- Iteration 155 (sessions) should build on a settled engine default; the daemon does not need to
   carry two engines.
 - If the archive retention cap ever exceeds 65 535 rows, revisit the overscan path or add a bulk
   history iterator; do not silently fall back to the per-row path in a visible frame.
