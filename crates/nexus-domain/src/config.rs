@@ -152,6 +152,36 @@ pub const TERMINAL_SCROLLBACK_LINES_MAX: usize = 10_000;
 pub const TERMINAL_SCROLLBACK_MAX_ESTIMATED_MIB_MIN: usize = 8;
 pub const TERMINAL_SCROLLBACK_MAX_ESTIMATED_MIB_MAX: usize = 256;
 
+/// Terminal VT engine selected for new sessions.
+///
+/// `Alacritty` is the shipping default. `Ghostty` needs the `vt-ghostty` build feature
+/// (see `scripts/cargo-nexus.sh`); when it is unavailable the session logs a warning and
+/// falls back to alacritty instead of failing to start.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VtEngineKind {
+    /// The `alacritty_terminal` backend (default).
+    #[default]
+    Alacritty,
+    /// The `libghostty-vt` backend behind the `vt-ghostty` feature.
+    Ghostty,
+}
+
+impl VtEngineKind {
+    /// Resolve the `NEXUS_VT_ENGINE` environment override, if any.
+    ///
+    /// This exists so packaging and the visual harness can select an engine without editing the
+    /// user's config file. Unknown values keep the configured engine.
+    #[must_use]
+    pub fn with_environment_override(self) -> Self {
+        match std::env::var("NEXUS_VT_ENGINE").ok().as_deref() {
+            Some("ghostty") => Self::Ghostty,
+            Some("alacritty") => Self::Alacritty,
+            _ => self,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TerminalConfig {
@@ -174,6 +204,8 @@ pub struct TerminalConfig {
     #[serde(skip_serializing)]
     pub keep_command_bar_for_short_commands: Option<bool>,
     pub term: String,
+    /// VT engine for new panes. Defaults to the shipping alacritty backend.
+    pub vt_engine: VtEngineKind,
 }
 
 impl Default for TerminalConfig {
@@ -190,6 +222,7 @@ impl Default for TerminalConfig {
             running_command_presentation: RunningCommandPresentation::PersistentComposer,
             keep_command_bar_for_short_commands: None,
             term: "xterm-256color".to_owned(),
+            vt_engine: VtEngineKind::Alacritty,
         }
     }
 }

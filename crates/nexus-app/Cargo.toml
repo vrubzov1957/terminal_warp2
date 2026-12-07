@@ -17,6 +17,8 @@ visual-test-capture = ["gpui/test-support", "gpui-platform/test-support"]
 mascot = ["nexus-ui/mascot"]
 # Opt-in Lua/skills runtime. Off by default so the shipped binary has no `mlua`.
 skills = ["nexus-ui/skills"]
+# Runtime-selectable libghostty-vt backend; see nexus-session/Cargo.toml.
+vt-ghostty = ["nexus-ui/vt-ghostty"]
 
 [dependencies]
 anyhow.workspace = true

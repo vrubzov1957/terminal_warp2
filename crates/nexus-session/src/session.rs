@@ -813,12 +813,13 @@ impl SessionManager {
         let (watchdog_guard, watchdog_shutdown) = flume::bounded::<()>(1);
         spawn_channel_watchdog(session_id, gauges.clone(), watchdog_shutdown);
 
-        let terminal_surface = TerminalSurfaceHandle::new_budgeted_with_writer(
+        let terminal_surface = TerminalSurfaceHandle::new_budgeted_with_writer_for_engine(
             dimensions,
             config.terminal.scrollback_lines,
             config.terminal.scrollback_budget_bytes(),
             GridBudget::global(),
             writer_tx.clone(),
+            config.terminal.vt_engine,
         );
         // Forced welcome restoration replays the captured SSH MOTD into both the
         // authoritative terminal surface and the block projection. When disabled,

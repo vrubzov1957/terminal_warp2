@@ -17,7 +17,7 @@ use alacritty_terminal::{
 };
 use nexus_domain::{
     BlockId, MouseTracking, RgbColor, StyledLine, StyledRun, TerminalDimensions, TerminalModes,
-    TerminalPalette, TextStyle,
+    TerminalPalette, TextStyle, VtEngineKind,
 };
 use parking_lot::Mutex;
 use std::{
@@ -662,7 +662,7 @@ struct TerminalSurfaceState {
 }
 
 #[derive(Clone)]
-pub struct TerminalSurfaceHandle {
+pub struct AlacrittySurface {
     inner: Arc<Mutex<TerminalSurfaceState>>,
     pty_writer: Option<flume::Sender<Vec<u8>>>,
     events: SurfaceEvents,
@@ -745,17 +745,17 @@ fn advance_observing_scroll(
     i64::try_from(scrolled).unwrap_or(i64::MAX)
 }
 
-impl std::fmt::Debug for TerminalSurfaceHandle {
+impl std::fmt::Debug for AlacrittySurface {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let state = self.inner.lock();
-        f.debug_struct("TerminalSurfaceHandle")
+        f.debug_struct("AlacrittySurface")
             .field("revision", &state.revision)
             .field("active_block", &state.active_block)
             .finish_non_exhaustive()
     }
 }
 
-impl TerminalSurfaceHandle {
+impl AlacrittySurface {
     #[must_use]
     pub fn new(dimensions: TerminalDimensions, scrollback_lines: usize) -> Self {
         Self::new_inner(
@@ -1103,7 +1103,7 @@ impl TerminalSurfaceHandle {
         state.last_incremental_frame = None;
     }
 
-    /// The returned revision is advisory, like [`TerminalSurfaceHandle::advance`].
+    /// The returned revision is advisory, like [`AlacrittySurface::advance`].
     ///
     /// A resize must never collapse a running command's block: Warp keeps block content in a
     /// per-block model, so reflowing the shared grid cannot lose it. The equivalent guarantee
@@ -1601,7 +1601,7 @@ fn frame_for_block_locked(
 /// partial line that reflow keeps under the re-anchored cursor, so capturing them here
 /// would duplicate the seam once rendering resumes.
 ///
-/// The capture runs in three phases inside [`TerminalSurfaceHandle::resize`]: plan (read the
+/// The capture runs in three phases inside [`AlacrittySurface::resize`]: plan (read the
 /// still-resolvable range off the pre-reflow grid), reflow, then relocate — the same logical
 /// sequence is searched directly above the reflowed cursor and re-materialized from the NEW
 /// grid, so widening applies to already-streamed content exactly like a real terminal.
@@ -2119,11 +2119,358 @@ fn take_damage(term: &mut Term<SurfaceEvents>) -> TerminalDamageSnapshot {
     damage
 }
 
+/// Runtime-selectable terminal surface.
+///
+/// The alacritty implementation is the shipping default and keeps its full frame/capture
+/// behaviour. The Ghostty implementation (feature `vt-ghostty`) implements the same frame contract
+/// and is selected per session from [`nexus_domain::config::VtEngineKind`] or the
+/// `NEXUS_VT_ENGINE` environment override. Any failure to construct it logs and falls back to
+/// alacritty, so the default build never depends on the C library.
+#[derive(Clone)]
+pub struct TerminalSurfaceHandle {
+    inner: SurfaceHandleInner,
+    engine: VtEngineKind,
+}
+
+#[derive(Clone)]
+enum SurfaceHandleInner {
+    Alacritty(AlacrittySurface),
+    #[cfg(feature = "vt-ghostty")]
+    Ghostty(crate::ghostty_surface::GhosttySurface),
+}
+
+impl std::fmt::Debug for TerminalSurfaceHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TerminalSurfaceHandle")
+            .field("engine", &self.engine)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TerminalSurfaceHandle {
+    #[must_use]
+    pub fn new(dimensions: TerminalDimensions, scrollback_lines: usize) -> Self {
+        Self::new_inner(
+            dimensions,
+            scrollback_lines,
+            usize::MAX,
+            GridBudget::unlimited(),
+            None,
+            VtEngineKind::Alacritty.with_environment_override(),
+        )
+    }
+
+    #[must_use]
+    pub fn new_with_writer(
+        dimensions: TerminalDimensions,
+        scrollback_lines: usize,
+        pty_writer: flume::Sender<Vec<u8>>,
+    ) -> Self {
+        Self::new_inner(
+            dimensions,
+            scrollback_lines,
+            usize::MAX,
+            GridBudget::unlimited(),
+            Some(pty_writer),
+            VtEngineKind::Alacritty.with_environment_override(),
+        )
+    }
+
+    /// Budgeted constructor used by real sessions.
+    #[must_use]
+    pub fn new_budgeted_with_writer(
+        dimensions: TerminalDimensions,
+        line_limit: usize,
+        byte_budget: usize,
+        budget: GridBudget,
+        pty_writer: flume::Sender<Vec<u8>>,
+    ) -> Self {
+        Self::new_budgeted_with_writer_for_engine(
+            dimensions,
+            line_limit,
+            byte_budget,
+            budget,
+            pty_writer,
+            VtEngineKind::Alacritty,
+        )
+    }
+
+    /// Budgeted constructor with an explicit engine preference.
+    #[must_use]
+    pub fn new_budgeted_with_writer_for_engine(
+        dimensions: TerminalDimensions,
+        line_limit: usize,
+        byte_budget: usize,
+        budget: GridBudget,
+        pty_writer: flume::Sender<Vec<u8>>,
+        engine: VtEngineKind,
+    ) -> Self {
+        Self::new_inner(
+            dimensions,
+            line_limit,
+            byte_budget,
+            budget,
+            Some(pty_writer),
+            engine.with_environment_override(),
+        )
+    }
+
+    fn new_inner(
+        dimensions: TerminalDimensions,
+        line_limit: usize,
+        byte_budget: usize,
+        budget: GridBudget,
+        pty_writer: Option<flume::Sender<Vec<u8>>>,
+        engine: VtEngineKind,
+    ) -> Self {
+        if engine == VtEngineKind::Ghostty {
+            #[cfg(feature = "vt-ghostty")]
+            {
+                match crate::ghostty_surface::GhosttySurface::new(
+                    dimensions,
+                    line_limit,
+                    byte_budget,
+                    pty_writer.clone(),
+                ) {
+                    Ok(surface) => {
+                        tracing::info!("libghostty-vt terminal surface selected");
+                        return Self {
+                            inner: SurfaceHandleInner::Ghostty(surface.with_budget(budget)),
+                            engine: VtEngineKind::Ghostty,
+                        };
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "libghostty-vt init failed; falling back to alacritty");
+                    }
+                }
+            }
+            #[cfg(not(feature = "vt-ghostty"))]
+            tracing::warn!(
+                "NEXUS_VT_ENGINE/config requested libghostty-vt, but this build has no \
+                 `vt-ghostty` feature; using alacritty"
+            );
+        }
+        let surface = match pty_writer {
+            Some(writer) => {
+                if line_limit == usize::MAX && byte_budget == usize::MAX {
+                    AlacrittySurface::new_with_writer(dimensions, line_limit, writer)
+                } else {
+                    AlacrittySurface::new_budgeted_with_writer(
+                        dimensions,
+                        line_limit,
+                        byte_budget,
+                        budget,
+                        writer,
+                    )
+                }
+            }
+            None => AlacrittySurface::new(dimensions, line_limit),
+        };
+        Self {
+            inner: SurfaceHandleInner::Alacritty(surface),
+            engine: VtEngineKind::Alacritty,
+        }
+    }
+
+    /// The engine actually in use after fallback.
+    #[must_use]
+    pub fn engine(&self) -> VtEngineKind {
+        self.engine
+    }
+
+    #[allow(clippy::must_use_candidate)]
+    pub fn advance(&self, bytes: &[u8]) -> u64 {
+        match &self.inner {
+            SurfaceHandleInner::Alacritty(surface) => surface.advance(bytes),
+            #[cfg(feature = "vt-ghostty")]
+            SurfaceHandleInner::Ghostty(surface) => surface.advance(bytes),
+        }
+    }
+
+    #[must_use]
+    pub fn begin_block(&self, block_id: BlockId) -> bool {
+        match &self.inner {
+            SurfaceHandleInner::Alacritty(surface) => surface.begin_block(block_id),
+            #[cfg(feature = "vt-ghostty")]
+            SurfaceHandleInner::Ghostty(surface) => surface.begin_block(block_id),
+        }
+    }
+
+    pub fn reanchor_block_at_cursor(&self, block_id: BlockId) {
+        match &self.inner {
+            SurfaceHandleInner::Alacritty(surface) => surface.reanchor_block_at_cursor(block_id),
+            #[cfg(feature = "vt-ghostty")]
+            SurfaceHandleInner::Ghostty(surface) => surface.reanchor_block_at_cursor(block_id),
+        }
+    }
+
+    #[must_use]
+    pub fn confirm_active_block_output_boundary_at_cursor(&self) -> bool {
+        match &self.inner {
+            SurfaceHandleInner::Alacritty(surface) => {
+                surface.confirm_active_block_output_boundary_at_cursor()
+            }
+            #[cfg(feature = "vt-ghostty")]
+            SurfaceHandleInner::Ghostty(surface) => {
+                surface.confirm_active_block_output_boundary_at_cursor()
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn capture_progress(&self, block_id: BlockId) -> Option<(usize, u16)> {
+        match &self.inner {
+            SurfaceHandleInner::Alacritty(surface) => surface.capture_progress(block_id),
+            #[cfg(feature = "vt-ghostty")]
+            SurfaceHandleInner::Ghostty(surface) => surface.capture_progress(block_id),
+        }
+    }
+
+    pub fn finish_block(&self, block_id: BlockId) {
+        match &self.inner {
+            SurfaceHandleInner::Alacritty(surface) => surface.finish_block(block_id),
+            #[cfg(feature = "vt-ghostty")]
+            SurfaceHandleInner::Ghostty(surface) => surface.finish_block(block_id),
+        }
+    }
+
+    #[allow(clippy::must_use_candidate)]
+    pub fn resize(&self, dimensions: TerminalDimensions, max_live_lines: usize) -> u64 {
+        match &self.inner {
+            SurfaceHandleInner::Alacritty(surface) => surface.resize(dimensions, max_live_lines),
+            #[cfg(feature = "vt-ghostty")]
+            SurfaceHandleInner::Ghostty(surface) => surface.resize(dimensions, max_live_lines),
+        }
+    }
+
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        match &self.inner {
+            SurfaceHandleInner::Alacritty(surface) => surface.revision(),
+            #[cfg(feature = "vt-ghostty")]
+            SurfaceHandleInner::Ghostty(surface) => surface.revision(),
+        }
+    }
+
+    #[must_use]
+    pub fn active_block(&self) -> Option<BlockId> {
+        match &self.inner {
+            SurfaceHandleInner::Alacritty(surface) => surface.active_block(),
+            #[cfg(feature = "vt-ghostty")]
+            SurfaceHandleInner::Ghostty(surface) => surface.active_block(),
+        }
+    }
+
+    #[must_use]
+    pub fn dimensions(&self) -> TerminalDimensions {
+        match &self.inner {
+            SurfaceHandleInner::Alacritty(surface) => surface.dimensions(),
+            #[cfg(feature = "vt-ghostty")]
+            SurfaceHandleInner::Ghostty(surface) => surface.dimensions(),
+        }
+    }
+
+    #[must_use]
+    pub fn grid_stats(&self) -> TerminalGridStats {
+        match &self.inner {
+            SurfaceHandleInner::Alacritty(surface) => surface.grid_stats(),
+            #[cfg(feature = "vt-ghostty")]
+            SurfaceHandleInner::Ghostty(surface) => surface.grid_stats(),
+        }
+    }
+
+    pub fn clear_row_memo(&self) {
+        match &self.inner {
+            SurfaceHandleInner::Alacritty(surface) => surface.clear_row_memo(),
+            #[cfg(feature = "vt-ghostty")]
+            SurfaceHandleInner::Ghostty(surface) => surface.clear_row_memo(),
+        }
+    }
+
+    #[must_use]
+    pub fn trim_history(&self, keep_lines: usize) -> usize {
+        match &self.inner {
+            SurfaceHandleInner::Alacritty(surface) => surface.trim_history(keep_lines),
+            #[cfg(feature = "vt-ghostty")]
+            SurfaceHandleInner::Ghostty(surface) => surface.trim_history(keep_lines),
+        }
+    }
+
+    #[must_use]
+    pub fn frame_for_active_block(&self, max_live_lines: usize) -> TerminalSurfaceFrame {
+        match &self.inner {
+            SurfaceHandleInner::Alacritty(surface) => {
+                surface.frame_for_active_block(max_live_lines)
+            }
+            #[cfg(feature = "vt-ghostty")]
+            SurfaceHandleInner::Ghostty(surface) => surface.frame_for_active_block(max_live_lines),
+        }
+    }
+
+    #[must_use]
+    pub fn frame_for_completed_block(
+        &self,
+        max_live_lines: usize,
+        prompt_cells: Option<usize>,
+        prompt_under_cursor: bool,
+    ) -> TerminalSurfaceFrame {
+        match &self.inner {
+            SurfaceHandleInner::Alacritty(surface) => {
+                surface.frame_for_completed_block(max_live_lines, prompt_cells, prompt_under_cursor)
+            }
+            #[cfg(feature = "vt-ghostty")]
+            SurfaceHandleInner::Ghostty(surface) => {
+                surface.frame_for_completed_block(max_live_lines, prompt_cells, prompt_under_cursor)
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn frame_for_viewport(&self) -> TerminalSurfaceFrame {
+        match &self.inner {
+            SurfaceHandleInner::Alacritty(surface) => surface.frame_for_viewport(),
+            #[cfg(feature = "vt-ghostty")]
+            SurfaceHandleInner::Ghostty(surface) => surface.frame_for_viewport(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use nexus_domain::{CommandSource, PaneId, PreparedCommand, SessionId};
     use nexus_terminal::ProjectionEngine;
+
+    #[cfg(feature = "vt-ghostty")]
+    #[test]
+    fn ghostty_engine_can_be_selected_explicitly() {
+        let (writer, _reader) = flume::bounded(8);
+        let surface = TerminalSurfaceHandle::new_budgeted_with_writer_for_engine(
+            TerminalDimensions {
+                cols: 40,
+                rows: 8,
+                pixel_width: 0,
+                pixel_height: 0,
+            },
+            1_000,
+            usize::MAX,
+            GridBudget::unlimited(),
+            writer,
+            VtEngineKind::Ghostty,
+        );
+        assert_eq!(surface.engine(), VtEngineKind::Ghostty);
+        let block = BlockId::new();
+        let _ = surface.begin_block(block);
+        surface.advance(b"\r\nhello\r\n");
+        let frame = surface.frame_for_completed_block(1_000, None, false);
+        let lines: Vec<String> = frame
+            .lines
+            .iter()
+            .map(|line| line.plain_text().trim_end().to_owned())
+            .collect();
+        assert!(lines.iter().any(|line| line == "hello"), "{lines:?}");
+    }
 
     fn osc(value: &str) -> Vec<u8> {
         format!("\x1b]{value}\x1b\\").into_bytes()
@@ -2154,7 +2501,7 @@ mod tests {
         // arrive inside a single chunk, no isolated trusted-C transition exists for
         // the reanchor gate, and the unguarded anchor extent absorbs both the
         // echoed-command row (head leak) and the next prompt row (tail leak).
-        let surface = TerminalSurfaceHandle::new(
+        let surface = AlacrittySurface::new(
             TerminalDimensions {
                 cols: 40,
                 rows: 8,
@@ -2234,7 +2581,7 @@ mod tests {
         // is stale (startup PS1 + echo + output cells) and cannot equal the live
         // cursor column, so the freeze-time clamp must stay inert and the whole
         // unterminated output row must survive.
-        let surface = TerminalSurfaceHandle::new(
+        let surface = AlacrittySurface::new(
             TerminalDimensions {
                 cols: 40,
                 rows: 8,
@@ -2298,7 +2645,7 @@ mod tests {
         // the next prompt arrive afterwards in one screen diff. The completing batch therefore has
         // no fresh trusted `A` to compare cell counts against, and the prompt row would be frozen as
         // output — unless the caller states that the row under the cursor is the shell's prompt.
-        let surface = TerminalSurfaceHandle::new(
+        let surface = AlacrittySurface::new(
             TerminalDimensions {
                 cols: 40,
                 rows: 8,
@@ -2404,7 +2751,7 @@ mod tests {
 
     #[test]
     fn authoritative_frame_preserves_terminal_columns_and_nexus_ansi_palette() {
-        let surface = TerminalSurfaceHandle::new(
+        let surface = AlacrittySurface::new(
             TerminalDimensions {
                 cols: 37,
                 rows: 6,
@@ -2430,7 +2777,7 @@ mod tests {
 
     #[test]
     fn live_frames_publish_changed_row_lineage_for_undamaged_tails() {
-        let surface = TerminalSurfaceHandle::new(
+        let surface = AlacrittySurface::new(
             TerminalDimensions {
                 cols: 24,
                 rows: 6,
@@ -2480,7 +2827,7 @@ mod tests {
 
     #[test]
     fn resize_breaks_incremental_lineage_until_the_next_frame_rebuilds() {
-        let surface = TerminalSurfaceHandle::new(
+        let surface = AlacrittySurface::new(
             TerminalDimensions {
                 cols: 24,
                 rows: 6,
@@ -2518,7 +2865,7 @@ mod tests {
 
     #[test]
     fn alternate_screen_transitions_never_serve_stale_primary_memo_rows() {
-        let surface = TerminalSurfaceHandle::new(
+        let surface = AlacrittySurface::new(
             TerminalDimensions {
                 cols: 24,
                 rows: 6,
@@ -2573,7 +2920,7 @@ mod tests {
 
     #[test]
     fn scrolling_output_keeps_frames_consistent_with_the_grid() {
-        let surface = TerminalSurfaceHandle::new(
+        let surface = AlacrittySurface::new(
             TerminalDimensions {
                 cols: 24,
                 rows: 3,
@@ -2624,7 +2971,7 @@ mod tests {
 
     #[test]
     fn completed_alternate_screen_block_keeps_only_primary_output_like_warp() {
-        let surface = TerminalSurfaceHandle::new(
+        let surface = AlacrittySurface::new(
             TerminalDimensions {
                 cols: 24,
                 rows: 6,
@@ -2665,7 +3012,7 @@ mod tests {
 
     #[test]
     fn crashed_alternate_screen_freeze_drops_the_unreachable_tui_surface() {
-        let surface = TerminalSurfaceHandle::new(
+        let surface = AlacrittySurface::new(
             TerminalDimensions {
                 cols: 24,
                 rows: 6,
@@ -2686,7 +3033,7 @@ mod tests {
         assert!(frame.truncated_before);
 
         // With a mid-run resize the carried primary output survives the crash.
-        let carried_surface = TerminalSurfaceHandle::new(
+        let carried_surface = AlacrittySurface::new(
             TerminalDimensions {
                 cols: 24,
                 rows: 6,
@@ -2719,7 +3066,7 @@ mod tests {
 
     #[test]
     fn resize_preserves_streamed_output_of_running_block() {
-        let surface = TerminalSurfaceHandle::new(
+        let surface = AlacrittySurface::new(
             TerminalDimensions {
                 cols: 24,
                 rows: 6,
@@ -2756,7 +3103,7 @@ mod tests {
 
     #[test]
     fn resize_between_log_phases_still_freezes_full_pre_tui_output() {
-        let surface = TerminalSurfaceHandle::new(
+        let surface = AlacrittySurface::new(
             TerminalDimensions {
                 cols: 24,
                 rows: 6,
@@ -2795,7 +3142,7 @@ mod tests {
 
     #[test]
     fn alternate_screen_damage_does_not_corrupt_the_block_anchor() {
-        let surface = TerminalSurfaceHandle::new(
+        let surface = AlacrittySurface::new(
             TerminalDimensions {
                 cols: 24,
                 rows: 6,
@@ -2821,7 +3168,7 @@ mod tests {
 
     #[test]
     fn block_snapshot_keeps_model_cells_for_every_glyph_class_like_the_viewport() {
-        let surface = TerminalSurfaceHandle::new(
+        let surface = AlacrittySurface::new(
             TerminalDimensions {
                 cols: 16,
                 rows: 4,
@@ -2855,7 +3202,7 @@ mod tests {
 
     #[test]
     fn completed_block_freeze_keeps_model_cells_too() {
-        let surface = TerminalSurfaceHandle::new(
+        let surface = AlacrittySurface::new(
             TerminalDimensions {
                 cols: 8,
                 rows: 3,
@@ -2880,7 +3227,7 @@ mod tests {
     fn wide_emoji_mid_line_keeps_following_columns_on_the_grid() {
         use unicode_width::UnicodeWidthChar;
 
-        let surface = TerminalSurfaceHandle::new(
+        let surface = AlacrittySurface::new(
             TerminalDimensions {
                 cols: 12,
                 rows: 3,
@@ -2923,7 +3270,7 @@ mod tests {
 
     #[test]
     fn exact_width_crlf_does_not_create_a_phantom_physical_row() {
-        let surface = TerminalSurfaceHandle::new(
+        let surface = AlacrittySurface::new(
             TerminalDimensions {
                 cols: 6,
                 rows: 4,
@@ -2946,7 +3293,7 @@ mod tests {
 
     #[test]
     fn progress_carriage_return_mutates_one_authoritative_row() {
-        let surface = TerminalSurfaceHandle::new(
+        let surface = AlacrittySurface::new(
             TerminalDimensions {
                 cols: 24,
                 rows: 8,
@@ -2979,7 +3326,7 @@ mod tests {
 
     #[test]
     fn active_rich_extent_does_not_collapse_during_erase_redraw_phase() {
-        let surface = TerminalSurfaceHandle::new(
+        let surface = AlacrittySurface::new(
             TerminalDimensions {
                 cols: 24,
                 rows: 8,
@@ -3009,7 +3356,7 @@ mod tests {
 
     #[test]
     fn active_extent_uses_damage_when_chunk_returns_cursor_to_region_top() {
-        let surface = TerminalSurfaceHandle::new(
+        let surface = AlacrittySurface::new(
             TerminalDimensions {
                 cols: 24,
                 rows: 8,
@@ -3029,7 +3376,7 @@ mod tests {
 
     #[test]
     fn frame_reports_the_hardware_cursor_cell() {
-        let surface = TerminalSurfaceHandle::new(
+        let surface = AlacrittySurface::new(
             TerminalDimensions {
                 cols: 20,
                 rows: 6,
@@ -3053,7 +3400,7 @@ mod tests {
 
     #[test]
     fn trailing_painted_spaces_survive_row_trim() {
-        let surface = TerminalSurfaceHandle::new(
+        let surface = AlacrittySurface::new(
             TerminalDimensions {
                 cols: 24,
                 rows: 4,
@@ -3080,7 +3427,7 @@ mod tests {
 
     #[test]
     fn trusted_output_reanchor_keeps_the_first_output_row() {
-        let surface = TerminalSurfaceHandle::new(
+        let surface = AlacrittySurface::new(
             TerminalDimensions {
                 cols: 32,
                 rows: 8,
@@ -3108,8 +3455,7 @@ mod tests {
     #[test]
     fn terminal_generated_dsr_reply_uses_the_authoritative_model_writer() {
         let (tx, rx) = flume::bounded(4);
-        let surface =
-            TerminalSurfaceHandle::new_with_writer(TerminalDimensions::default(), 1_000, tx);
+        let surface = AlacrittySurface::new_with_writer(TerminalDimensions::default(), 1_000, tx);
         surface.advance(b"\x1b[5n");
         let reply = rx
             .recv_timeout(std::time::Duration::from_millis(50))
@@ -3119,7 +3465,7 @@ mod tests {
 
     #[test]
     fn active_frame_is_one_revision_and_reports_truncated_prefix() {
-        let surface = TerminalSurfaceHandle::new(
+        let surface = AlacrittySurface::new(
             TerminalDimensions {
                 cols: 24,
                 rows: 3,
@@ -3144,7 +3490,7 @@ mod tests {
 
     #[test]
     fn resize_without_active_block_stays_loss_free_for_the_next_lifecycle() {
-        let surface = TerminalSurfaceHandle::new(TerminalDimensions::default(), 1_000);
+        let surface = AlacrittySurface::new(TerminalDimensions::default(), 1_000);
         let block = BlockId::new();
         let _ = surface.begin_block(block);
         surface.resize(
@@ -3163,7 +3509,7 @@ mod tests {
         assert_eq!(frame.output_start_line, 0);
     }
 
-    fn frame_plain_lines(surface: &TerminalSurfaceHandle, max_live_lines: usize) -> Vec<String> {
+    fn frame_plain_lines(surface: &AlacrittySurface, max_live_lines: usize) -> Vec<String> {
         surface
             .frame_for_active_block(max_live_lines)
             .lines
@@ -3178,7 +3524,7 @@ mod tests {
     // seam row that was still in flight when the pty resized.
     #[test]
     fn streaming_output_follows_a_widened_grid_without_stale_clipping() {
-        let surface = TerminalSurfaceHandle::new(
+        let surface = AlacrittySurface::new(
             TerminalDimensions {
                 cols: 40,
                 rows: 6,
@@ -3226,7 +3572,7 @@ mod tests {
     // user observes against Warp during interactive drags.
     #[test]
     fn widening_unwraps_pre_resize_wrapped_history_like_a_real_terminal() {
-        let surface = TerminalSurfaceHandle::new(
+        let surface = AlacrittySurface::new(
             TerminalDimensions {
                 cols: 40,
                 rows: 8,
@@ -3280,7 +3626,7 @@ mod tests {
     /// keeps changing instead of the program log".
     #[test]
     fn saturated_scrollback_keeps_the_running_block_output_visible() {
-        let surface = TerminalSurfaceHandle::new(
+        let surface = AlacrittySurface::new(
             TerminalDimensions {
                 cols: 40,
                 rows: 6,
@@ -3327,7 +3673,7 @@ mod tests {
     /// inherit that alt grid, which has no scrollback at all, so its output collapsed to one row.
     #[test]
     fn a_dead_alternate_screen_does_not_poison_the_next_block() {
-        let surface = TerminalSurfaceHandle::new(
+        let surface = AlacrittySurface::new(
             TerminalDimensions {
                 cols: 40,
                 rows: 6,
@@ -3367,7 +3713,7 @@ mod tests {
     /// the frame to the single row under the cursor for the rest of the block's life.
     #[test]
     fn resize_during_the_alternate_screen_does_not_collapse_the_running_frame() {
-        let surface = TerminalSurfaceHandle::new(
+        let surface = AlacrittySurface::new(
             TerminalDimensions {
                 cols: 40,
                 rows: 6,
@@ -3417,7 +3763,7 @@ mod tests {
     fn a_redrawn_live_region_does_not_repeat_its_rows() {
         use std::fmt::Write as _;
 
-        let surface = TerminalSurfaceHandle::new(
+        let surface = AlacrittySurface::new(
             TerminalDimensions {
                 cols: 40,
                 rows: 12,
@@ -3508,7 +3854,7 @@ mod tests {
 
     #[test]
     fn grid_stats_report_capacity_not_just_columns() {
-        let surface = TerminalSurfaceHandle::new(
+        let surface = AlacrittySurface::new(
             TerminalDimensions {
                 cols: 200,
                 rows: 40,
@@ -3546,7 +3892,7 @@ mod tests {
         };
         for _ in 0..5 {
             let (writer, _reader) = flume::unbounded();
-            surfaces.push(TerminalSurfaceHandle::new_budgeted_with_writer(
+            surfaces.push(AlacrittySurface::new_budgeted_with_writer(
                 dimensions,
                 10_000,
                 96 * 1024 * 1024,
@@ -3562,7 +3908,7 @@ mod tests {
         }
         let stats = surfaces
             .iter()
-            .map(TerminalSurfaceHandle::grid_stats)
+            .map(AlacrittySurface::grid_stats)
             .collect::<Vec<_>>();
         for (index, stats) in stats.iter().enumerate() {
             assert!(

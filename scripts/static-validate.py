@@ -136,6 +136,10 @@ def local_package_lock_dependencies() -> None:
         expected = set()
         for section in ("dependencies", "dev-dependencies", "build-dependencies"):
             for name, value in data.get(section, {}).items():
+                # Optional dependencies are resolved only when their feature is enabled, so a
+                # default resolution legitimately omits them from Cargo.lock.
+                if isinstance(value, dict) and value.get("optional") is True:
+                    continue
                 # A `dep.workspace = true` entry inherits the rename declared by the workspace
                 # manifest (`gpui = { package = "gpui-pre", ... }`), and Cargo.lock records the real
                 # package name, so the rename has to be resolved here too.

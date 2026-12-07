@@ -1,10 +1,13 @@
 //! Adapter from the shipping alacritty-backed surface to the engine-neutral [`nexus_vt_engine::VtEngine`]
-//! contract. This is the comparison baseline for the `libghostty-vt` spike, not a second engine.
+//! contract. This is the comparison baseline for the `libghostty-vt` backend, not a second engine.
 
 use std::convert::Infallible;
 
-use nexus_domain::TerminalDimensions;
-use nexus_vt_engine::VtEngine;
+use nexus_domain::{MouseTracking, RgbColor, StyledLine, TerminalDimensions, TerminalModes};
+use nexus_vt_engine::{
+    VtColor, VtCursor, VtDirty, VtEngine, VtModes, VtMouseTracking, VtRow, VtRun, VtSnapshot,
+    VtStyle,
+};
 
 use crate::TerminalSurfaceHandle;
 
@@ -77,5 +80,96 @@ impl VtEngine for SurfaceVtEngine {
             .iter()
             .map(|line| line.plain_text().trim_end().to_owned())
             .collect())
+    }
+
+    fn snapshot(&self) -> Result<VtSnapshot, Self::Error> {
+        let frame = self.surface.frame_for_viewport();
+        let stats = self.surface.grid_stats();
+        let viewport = frame.lines.iter().map(row_from_styled_line).collect();
+        Ok(VtSnapshot {
+            columns: frame.columns,
+            rows: u16::try_from(frame.lines.len()).unwrap_or(u16::MAX),
+            viewport,
+            cursor: VtCursor {
+                row: frame.cursor.row,
+                column: frame.cursor.column,
+                visible: frame.modes.cursor_visible,
+            },
+            modes: modes_from_surface(&frame.modes),
+            dirty: dirty_from_damage(frame.damage.full, frame.damage.rows.is_empty()),
+            scrollback_rows: stats.history_rows,
+            total_rows: stats.history_rows.saturating_add(frame.lines.len()),
+        })
+    }
+}
+
+fn row_from_styled_line(line: &StyledLine) -> VtRow {
+    VtRow {
+        runs: line.runs.iter().map(run_from_styled_run).collect(),
+        wrapped: line.wrapped,
+    }
+}
+
+fn run_from_styled_run(run: &nexus_domain::StyledRun) -> VtRun {
+    VtRun {
+        text: run.text.clone(),
+        widths: if run.cell_widths.is_empty() {
+            vec![1; run.text.chars().count()]
+        } else {
+            run.cell_widths.clone()
+        },
+        style: style_from_domain(&run.style),
+        hyperlink: run.hyperlink.clone(),
+    }
+}
+
+fn style_from_domain(style: &nexus_domain::TextStyle) -> VtStyle {
+    VtStyle {
+        foreground: style.foreground.map(color_from_rgb),
+        background: style.background.map(color_from_rgb),
+        bold: style.bold,
+        faint: style.faint,
+        italic: style.italic,
+        underline: style.underline,
+        inverse: style.inverse,
+        strikethrough: style.strikethrough,
+    }
+}
+
+fn color_from_rgb(color: RgbColor) -> VtColor {
+    VtColor::Rgb {
+        r: color.r,
+        g: color.g,
+        b: color.b,
+    }
+}
+
+fn modes_from_surface(modes: &TerminalModes) -> VtModes {
+    VtModes {
+        alternate_screen: modes.alternate_screen,
+        bracketed_paste: modes.bracketed_paste,
+        application_cursor: modes.application_cursor,
+        application_keypad: modes.application_keypad,
+        mouse_reporting: modes.mouse_reporting,
+        mouse_tracking: match modes.mouse_tracking {
+            MouseTracking::Off => VtMouseTracking::Off,
+            MouseTracking::Click => VtMouseTracking::Click,
+            MouseTracking::Drag => VtMouseTracking::Drag,
+            MouseTracking::Motion => VtMouseTracking::Motion,
+        },
+        mouse_sgr: modes.mouse_sgr,
+        focus_reporting: modes.focus_reporting,
+        synchronized_output: modes.synchronized_output,
+        cursor_visible: modes.cursor_visible,
+    }
+}
+
+fn dirty_from_damage(full: bool, rows_empty: bool) -> VtDirty {
+    if full {
+        VtDirty::Full
+    } else if rows_empty {
+        VtDirty::Clean
+    } else {
+        VtDirty::Partial
     }
 }

@@ -12,6 +12,8 @@ mascot = ["dep:nexus-mascot"]
 # Trusted-local Luau skills and mini-apps are opt-in. The default product build omits the
 # runtime, the `mlua` dependency and every skill/mini-app surface.
 skills = ["dep:nexus-skills"]
+# Select the libghostty-vt terminal backend at runtime (`NEXUS_VT_ENGINE=ghostty`).
+vt-ghostty = ["nexus-session/vt-ghostty"]
 
 [dependencies]
 nexus-domain = { path = "../nexus-domain" }

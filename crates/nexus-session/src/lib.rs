@@ -1,6 +1,8 @@
 // The POSIX shell bootstrap (zsh/bash rc wrappers) is only used by the non-Windows resolver.
 #[cfg(not(windows))]
 mod bootstrap;
+#[cfg(feature = "vt-ghostty")]
+mod ghostty_surface;
 mod integration;
 mod io;
 mod profile;

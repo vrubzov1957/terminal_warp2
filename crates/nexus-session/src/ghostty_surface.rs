@@ -1,0 +1,990 @@
+//! Ghostty-backed terminal surface (iteration 150, ADR 0043).
+//!
+//! This is the second implementation of the frame contract in [`crate::terminal_surface`]. It owns
+//! one `libghostty-vt` terminal per pane and derives block frames from engine scrollback instead of
+//! a live row capture:
+//!
+//! - a block anchor is one monotone absolute row id (`trimmed_total + screen_y`);
+//! - the active extent grows from cursor/damage rows, exactly like the alacritty path;
+//! - a completed block is materialized once from `anchor..max` via the grid-reference API;
+//! - `LiveOutputCapture` is not used: the archive is written from the engine rows at completion.
+//!
+//! Reflow is engine-owned. A resize freezes the still-resolvable running block into the reflow
+//! carry-over, resizes the engine, and re-anchors at the cursor, mirroring the shipping semantics.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use nexus_domain::{
+    BlockId, MouseTracking, RgbColor, StyledLine, StyledRun, TerminalDimensions, TerminalModes,
+    TerminalPalette, TextStyle,
+};
+use nexus_vt_engine::{VtColor, VtDirty, VtModes, VtStyle};
+use nexus_vt_ghostty::{GhosttyPalette, GhosttyRgb, GhosttyTrackedRef, GhosttyVt};
+use parking_lot::Mutex;
+
+use crate::{
+    GridBudget, TerminalCursorPosition, TerminalDamageRow, TerminalDamageSnapshot,
+    TerminalGridStats, TerminalSurfaceFrame,
+};
+
+/// Maximum number of materialized rows cached per pane while a block is live.
+const GHOSTTY_ROW_MEMO_LIMIT: usize = 8 * 1024;
+
+/// Rows per tracked write. Small enough that the tracked bottom row survives pruning even with a
+/// modest scrollback, large enough that a fast `seq` does not pay one FFI round-trip per line.
+const GHOSTTY_WRITE_CHUNK_LINES: usize = 256;
+
+/// Matches the alacritty path's bounded reply queue.
+const GHOSTTY_REPLY_LIMIT: usize = 64;
+
+fn newline_chunks(bytes: &[u8], lines: usize) -> Vec<&[u8]> {
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    let mut seen = 0usize;
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte == b'\n' {
+            seen += 1;
+            if seen >= lines {
+                chunks.push(&bytes[start..=index]);
+                start = index + 1;
+                seen = 0;
+            }
+        }
+    }
+    if start < bytes.len() {
+        chunks.push(&bytes[start..]);
+    }
+    if chunks.is_empty() {
+        chunks.push(bytes);
+    }
+    chunks
+}
+
+#[derive(Clone)]
+pub(crate) struct GhosttySurface {
+    inner: Arc<Mutex<GhosttySurfaceState>>,
+    replies: Arc<Mutex<Vec<Vec<u8>>>>,
+    pty_writer: Option<flume::Sender<Vec<u8>>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BlockAnchor {
+    /// First logical output row.
+    absolute_line: i64,
+    /// Furthest row reached while the block is live.
+    max_absolute_line: i64,
+    /// Earliest row touched (may move above the anchor after a trusted boundary).
+    min_absolute_line: i64,
+    confirmed: bool,
+}
+
+impl BlockAnchor {
+    fn at(absolute_line: i64, confirmed: bool) -> Self {
+        Self {
+            absolute_line,
+            max_absolute_line: absolute_line,
+            min_absolute_line: absolute_line,
+            confirmed,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ReflowCarryover {
+    block_id: BlockId,
+    lines: Vec<StyledLine>,
+    truncated_before: bool,
+}
+
+struct GhosttySurfaceState {
+    vt: GhosttyVt,
+    /// Requested line ceiling (diagnostics and `trim_history`).
+    line_limit: usize,
+    /// Byte ceiling applied at construction.
+    byte_budget: usize,
+    budget: GridBudget,
+    /// Rows dropped from the front of scrollback by explicit trims, resize resets or the engine.
+    trimmed_total: i64,
+    revision: u64,
+    active_block: Option<BlockId>,
+    anchors: HashMap<BlockId, BlockAnchor>,
+    carryover: Option<ReflowCarryover>,
+    row_memo: HashMap<i64, Arc<StyledLine>>,
+    damage: TerminalDamageSnapshot,
+    /// Palette the memoized rows were materialized with; a theme switch clears the memo.
+    palette: GhosttyPalette,
+}
+
+impl GhosttySurface {
+    pub(crate) fn new(
+        dimensions: TerminalDimensions,
+        line_limit: usize,
+        byte_budget: usize,
+        pty_writer: Option<flume::Sender<Vec<u8>>>,
+    ) -> Result<Self, nexus_vt_ghostty::GhosttyError> {
+        let cols = dimensions.cols.max(2);
+        let rows = dimensions.rows.max(1);
+        let mut vt = GhosttyVt::new(cols, rows)?;
+        let replies: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink_queue = Arc::clone(&replies);
+        vt.set_reply_sink(Box::new(move |bytes: &[u8]| {
+            let mut queue = sink_queue.lock();
+            if queue.len() >= GHOSTTY_REPLY_LIMIT {
+                tracing::warn!("dropping terminal-generated reply because the queue is full");
+                return;
+            }
+            queue.push(bytes.to_vec());
+        }));
+        let palette = product_palette();
+        vt.set_palette(palette);
+        let lines = line_limit.max(1);
+        let bytes = if byte_budget == usize::MAX {
+            usize::MAX / 2
+        } else {
+            byte_budget.max(1)
+        };
+        vt.set_scrollback_limits(lines, bytes);
+        Ok(Self {
+            replies,
+            pty_writer,
+            inner: Arc::new(Mutex::new(GhosttySurfaceState {
+                vt,
+                line_limit,
+                byte_budget,
+                budget: GridBudget::unlimited(),
+                trimmed_total: 0,
+                revision: 1,
+                active_block: None,
+                anchors: HashMap::new(),
+                carryover: None,
+                row_memo: HashMap::new(),
+                damage: TerminalDamageSnapshot::default(),
+                palette,
+            })),
+        })
+    }
+
+    pub(crate) fn with_budget(self, budget: GridBudget) -> Self {
+        self.inner.lock().budget = budget;
+        self
+    }
+
+    pub(crate) fn advance(&self, bytes: &[u8]) -> u64 {
+        let revision = {
+            let mut state = self.inner.lock();
+            state.refresh_palette();
+            let alt_before = state.vt.alternate_screen();
+            let cursor_before = state.cursor_screen_y();
+            state.write_tracked(bytes);
+            let (dirty, dirty_rows) = state.vt.dirty().unwrap_or((VtDirty::Full, Vec::new()));
+            let alt_after = state.vt.alternate_screen();
+            let cursor_after = state.cursor_screen_y();
+            state.damage = damage_from_dirty(dirty, &dirty_rows, state.vt.columns());
+            state.invalidate_damage(&dirty_rows);
+            state.update_extent(
+                dirty_rows.iter().copied(),
+                cursor_after,
+                alt_before,
+                alt_after,
+                cursor_before,
+            );
+            state.revision = state.revision.wrapping_add(1).max(1);
+            state.revision
+        };
+        self.flush_replies();
+        revision
+    }
+
+    /// Drain terminal-generated replies outside the model lock, like the alacritty path.
+    fn flush_replies(&self) {
+        let replies = std::mem::take(&mut *self.replies.lock());
+        if let Some(writer) = &self.pty_writer {
+            for reply in replies {
+                if writer.send(reply).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn begin_block(&self, block_id: BlockId) -> bool {
+        let mut state = self.inner.lock();
+        state.refresh_palette();
+        let left_alternate_screen = if state.vt.alternate_screen() {
+            // A force-killed TUI never restores the primary screen. Leave it before anchoring, the
+            // same "force-leave at block completion" contract the shipping surface applies.
+            state.vt.write(b"\x1b[?1049l");
+            state.damage = TerminalDamageSnapshot::default();
+            true
+        } else {
+            false
+        };
+        let cursor = state.cursor_screen_y();
+        let anchor_line = state.trimmed_total.saturating_add(cursor).saturating_add(1);
+        state.active_block = Some(block_id);
+        state
+            .anchors
+            .insert(block_id, BlockAnchor::at(anchor_line, false));
+        state.carryover = None;
+        left_alternate_screen
+    }
+
+    pub(crate) fn reanchor_block_at_cursor(&self, block_id: BlockId) {
+        let mut state = self.inner.lock();
+        state.reanchor(block_id, true);
+    }
+
+    pub(crate) fn confirm_active_block_output_boundary_at_cursor(&self) -> bool {
+        let mut state = self.inner.lock();
+        let Some(block_id) = state.active_block else {
+            return false;
+        };
+        if state
+            .anchors
+            .get(&block_id)
+            .is_some_and(|anchor| anchor.confirmed)
+        {
+            return false;
+        }
+        state.reanchor(block_id, true);
+        true
+    }
+
+    /// The Ghostty path feeds the archive from engine rows at completion, not from a live capture.
+    /// The receiver is kept for the uniform surface API so the wrapper can dispatch blindly.
+    #[allow(clippy::unused_self)]
+    pub(crate) fn capture_progress(&self, _block_id: BlockId) -> Option<(usize, u16)> {
+        None
+    }
+
+    pub(crate) fn finish_block(&self, block_id: BlockId) {
+        let mut state = self.inner.lock();
+        state.anchors.remove(&block_id);
+        if state.active_block == Some(block_id) {
+            state.active_block = None;
+        }
+        if state
+            .carryover
+            .as_ref()
+            .is_some_and(|carry| carry.block_id == block_id)
+        {
+            state.carryover = None;
+        }
+        state.row_memo.clear();
+    }
+
+    pub(crate) fn resize(&self, dimensions: TerminalDimensions, max_live_lines: usize) -> u64 {
+        let mut state = self.inner.lock();
+        let cols = dimensions.cols.max(2);
+        let rows = dimensions.rows.max(1);
+        if state.vt.columns() == cols && state.vt.rows() == rows {
+            return state.revision;
+        }
+        state.plan_carryover(max_live_lines);
+        if let Err(error) = state.vt.resize(cols, rows) {
+            tracing::warn!(%error, "libghostty-vt resize failed");
+            return state.revision;
+        }
+        // Reflow changes the history shape, so absolute ids are rebased for the new generation.
+        state.trimmed_total = 0;
+        state.row_memo.clear();
+        state.damage = TerminalDamageSnapshot {
+            full: true,
+            rows: Vec::new(),
+        };
+        if let Some(block_id) = state.active_block
+            && !state.vt.alternate_screen()
+        {
+            state.reanchor(block_id, false);
+        }
+        state.revision = state.revision.wrapping_add(1).max(1);
+        state.revision
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.inner.lock().revision
+    }
+
+    pub(crate) fn active_block(&self) -> Option<BlockId> {
+        self.inner.lock().active_block
+    }
+
+    pub(crate) fn dimensions(&self) -> TerminalDimensions {
+        let state = self.inner.lock();
+        TerminalDimensions {
+            cols: state.vt.columns(),
+            rows: state.vt.rows(),
+            pixel_width: 0,
+            pixel_height: 0,
+        }
+    }
+
+    pub(crate) fn grid_stats(&self) -> TerminalGridStats {
+        let state = self.inner.lock();
+        let history = state.vt.scrollback_rows();
+        let columns = usize::from(state.vt.columns());
+        TerminalGridStats {
+            rows: usize::from(state.vt.rows()),
+            columns,
+            history_rows: history,
+            history_limit: state.line_limit,
+            budget_share_cells: state.budget.limit_cells(),
+            row_capacity: columns,
+            reserved_cells: history
+                .saturating_add(usize::from(state.vt.rows()))
+                .saturating_mul(columns),
+            row_memo_entries: state.row_memo.len(),
+        }
+    }
+
+    pub(crate) fn clear_row_memo(&self) {
+        self.inner.lock().row_memo.clear();
+    }
+
+    pub(crate) fn trim_history(&self, keep_lines: usize) -> usize {
+        let mut state = self.inner.lock();
+        if state.vt.alternate_screen() {
+            return state.vt.scrollback_rows();
+        }
+        let before = state.vt.scrollback_rows();
+        let keep = keep_lines.min(state.line_limit).max(1);
+        if keep >= before {
+            return before;
+        }
+        let byte_budget = state.byte_budget;
+        state.vt.set_scrollback_limits(keep, byte_budget);
+        let after = state.vt.scrollback_rows();
+        let dropped = before.saturating_sub(after);
+        state.trimmed_total = state
+            .trimmed_total
+            .saturating_add(i64::try_from(dropped).unwrap_or(i64::MAX));
+        let trimmed_total = state.trimmed_total;
+        state
+            .row_memo
+            .retain(|absolute, _| *absolute >= trimmed_total);
+        after
+    }
+
+    pub(crate) fn frame_for_active_block(&self, max_live_lines: usize) -> TerminalSurfaceFrame {
+        let mut state = self.inner.lock();
+        state.refresh_palette();
+        let damage = std::mem::take(&mut state.damage);
+        let revision = state.revision;
+        let block_id = state.active_block;
+        let alt_active = state.vt.alternate_screen();
+        if alt_active || block_id.is_none() {
+            let lines = state.viewport_lines();
+            return state.frame_from_lines(lines, 0, false, revision, block_id, damage);
+        }
+        let block_id = block_id.expect("checked above");
+        let anchor = state.anchors.get(&block_id).copied();
+        let Some(anchor) = anchor else {
+            let lines = state.viewport_lines();
+            return state.frame_from_lines(lines, 0, false, revision, Some(block_id), damage);
+        };
+        let end = anchor
+            .max_absolute_line
+            .max(state.trimmed_total.saturating_add(state.cursor_screen_y()));
+        let start = anchor.min_absolute_line;
+        let (lines, first_absolute, truncated) =
+            state.snapshot_range(start, end, max_live_lines, false);
+        let output_start_line =
+            usize::try_from((first_absolute - anchor.absolute_line).max(0)).unwrap_or(usize::MAX);
+        state.frame_from_lines(
+            lines,
+            output_start_line,
+            truncated,
+            revision,
+            Some(block_id),
+            damage,
+        )
+    }
+
+    pub(crate) fn frame_for_completed_block(
+        &self,
+        max_live_lines: usize,
+        _prompt_cells: Option<usize>,
+        _prompt_under_cursor: bool,
+    ) -> TerminalSurfaceFrame {
+        let mut state = self.inner.lock();
+        state.refresh_palette();
+        let damage = std::mem::take(&mut state.damage);
+        let revision = state.revision;
+        let block_id = state.active_block;
+        let alt_active = state.vt.alternate_screen();
+        let anchor = block_id.and_then(|block_id| state.anchors.get(&block_id).copied());
+        let Some(anchor) = anchor else {
+            let lines = state.viewport_lines();
+            return state.frame_from_lines(lines, 0, false, revision, block_id, damage);
+        };
+        if alt_active {
+            // Crash path: the primary grid is behind the active alternate buffer. Only the
+            // carry-over captured at the last resize is attributable to this block.
+            let carry = state
+                .carryover
+                .take()
+                .filter(|carry| Some(carry.block_id) == block_id);
+            let (lines, truncated) = carry.map_or((Vec::new(), true), |carry| (carry.lines, true));
+            return state.frame_from_lines(lines, 0, truncated, revision, block_id, damage);
+        }
+        let end = anchor
+            .max_absolute_line
+            .max(state.trimmed_total.saturating_add(state.cursor_screen_y()));
+        let start = anchor.min_absolute_line;
+        let (mut lines, first_absolute, mut truncated) =
+            state.snapshot_range(start, end, max_live_lines, true);
+        if let Some(carry) = state
+            .carryover
+            .take()
+            .filter(|carry| Some(carry.block_id) == block_id)
+        {
+            let mut merged = carry.lines;
+            merged.extend(lines);
+            lines = merged;
+            truncated |= carry.truncated_before;
+        }
+        let output_start_line =
+            usize::try_from((first_absolute - anchor.absolute_line).max(0)).unwrap_or(usize::MAX);
+        state.frame_from_lines(
+            lines,
+            output_start_line,
+            truncated,
+            revision,
+            block_id,
+            damage,
+        )
+    }
+
+    pub(crate) fn frame_for_viewport(&self) -> TerminalSurfaceFrame {
+        let mut state = self.inner.lock();
+        state.refresh_palette();
+        let damage = std::mem::take(&mut state.damage);
+        let lines = state.viewport_lines();
+        let revision = state.revision;
+        let block_id = state.active_block;
+        state.frame_from_lines(lines, 0, false, revision, block_id, damage)
+    }
+}
+
+impl GhosttySurfaceState {
+    /// Keep the engine palette in sync with the active theme without re-materializing unchanged
+    /// rows. Alacritty stores color indices and resolves them per frame; Ghostty stores colors in
+    /// the style table, so a theme switch has to be pushed into the engine.
+    fn refresh_palette(&mut self) {
+        let palette = product_palette();
+        if palette == self.palette {
+            return;
+        }
+        self.palette = palette;
+        self.vt.set_palette(palette);
+        self.row_memo.clear();
+    }
+
+    /// Feed one PTY batch, splitting it at newline boundaries so a single write cannot scroll
+    /// more rows than the history keeps. The tracked bottom row separates appended rows from
+    /// trimmed rows even when the scrollback ring is at its cap.
+    fn write_tracked(&mut self, bytes: &[u8]) {
+        if self.vt.alternate_screen() {
+            self.vt.write(bytes);
+            return;
+        }
+        for chunk in newline_chunks(bytes, GHOSTTY_WRITE_CHUNK_LINES) {
+            if self.vt.alternate_screen() {
+                self.vt.write(chunk);
+                continue;
+            }
+            let history_before = self.vt.scrollback_rows();
+            let bottom = history_before
+                .saturating_add(usize::from(self.vt.rows()))
+                .saturating_sub(1);
+            let total_before = self.vt.total_rows();
+            let bottom = bottom.min(total_before.saturating_sub(1));
+            let tracked = self.vt.track_screen_point(0, bottom).ok();
+            let before_y = tracked.as_ref().and_then(GhosttyTrackedRef::screen_point);
+            self.vt.write(chunk);
+            if self.vt.alternate_screen() {
+                // The chunk switched to the alternate screen (or is still in it): primary
+                // history is not the active screen's row space, so trim accounting is skipped.
+                continue;
+            }
+            let history_after = self.vt.scrollback_rows();
+            let after_y = tracked.as_ref().and_then(GhosttyTrackedRef::screen_point);
+            let appended = match (before_y, after_y) {
+                (Some((_, before)), Some((_, after))) => before.saturating_sub(after),
+                _ => {
+                    u32::try_from(history_after.saturating_sub(history_before)).unwrap_or(u32::MAX)
+                }
+            };
+            let appended = usize::try_from(appended).unwrap_or(usize::MAX);
+            let trimmed = history_before
+                .saturating_add(appended)
+                .saturating_sub(history_after);
+            if trimmed > 0 {
+                self.trimmed_total = self
+                    .trimmed_total
+                    .saturating_add(i64::try_from(trimmed).unwrap_or(i64::MAX));
+                self.row_memo
+                    .retain(|absolute, _| *absolute >= self.trimmed_total);
+            }
+        }
+    }
+
+    fn cursor_screen_y(&self) -> i64 {
+        let cursor = self.vt.cursor().unwrap_or_default();
+        i64::try_from(self.vt.scrollback_rows())
+            .unwrap_or(i64::MAX)
+            .saturating_add(i64::from(cursor.row))
+    }
+
+    fn invalidate_damage(&mut self, viewport_rows: &[u16]) {
+        let history = self.vt.scrollback_rows();
+        let mut damaged = Vec::with_capacity(viewport_rows.len());
+        for row in viewport_rows {
+            let absolute = self
+                .trimmed_total
+                .saturating_add(i64::try_from(history).unwrap_or(i64::MAX))
+                .saturating_add(i64::from(*row));
+            damaged.push(absolute);
+        }
+        for absolute in &damaged {
+            self.row_memo.remove(absolute);
+        }
+    }
+
+    fn update_extent(
+        &mut self,
+        damaged_rows: impl Iterator<Item = u16>,
+        cursor_after: i64,
+        alt_before: bool,
+        alt_after: bool,
+        cursor_before: i64,
+    ) {
+        let Some(block_id) = self.active_block else {
+            return;
+        };
+        let trimmed_total = self.trimmed_total;
+        let history = self.vt.scrollback_rows();
+        let cursor_absolute = trimmed_total.saturating_add(cursor_after);
+        let mut min = cursor_absolute;
+        let mut max = cursor_absolute;
+        for row in damaged_rows {
+            let absolute = trimmed_total
+                .saturating_add(i64::try_from(history).unwrap_or(i64::MAX))
+                .saturating_add(i64::from(row));
+            min = min.min(absolute);
+            max = max.max(absolute);
+        }
+        let Some(anchor) = self.anchors.get_mut(&block_id) else {
+            return;
+        };
+        let _ = (alt_before, cursor_before);
+        if alt_after {
+            // Alternate-screen coordinates have no primary history; folding them into the primary
+            // extent is what used to corrupt finished TUI blocks.
+            return;
+        }
+        anchor.max_absolute_line = anchor.max_absolute_line.max(max);
+        let min_output = if anchor.confirmed {
+            min
+        } else {
+            anchor.absolute_line
+        };
+        anchor.min_absolute_line = anchor.min_absolute_line.min(min_output);
+    }
+
+    fn reanchor(&mut self, block_id: BlockId, confirmed: bool) {
+        let cursor = self.cursor_screen_y();
+        let absolute = self.trimmed_total.saturating_add(cursor);
+        let existing = self.anchors.get(&block_id).copied();
+        let anchor = match existing {
+            Some(mut anchor) => {
+                anchor.absolute_line = absolute;
+                anchor.max_absolute_line = anchor.max_absolute_line.max(absolute);
+                anchor.min_absolute_line = anchor.min_absolute_line.min(absolute);
+                anchor.confirmed = confirmed;
+                anchor
+            }
+            None => BlockAnchor::at(absolute, confirmed),
+        };
+        self.anchors.insert(block_id, anchor);
+        self.active_block = Some(block_id);
+    }
+
+    fn plan_carryover(&mut self, max_live_lines: usize) {
+        let Some(block_id) = self.active_block else {
+            return;
+        };
+        if self.vt.alternate_screen() {
+            return;
+        }
+        let Some(anchor) = self.anchors.get(&block_id).copied() else {
+            return;
+        };
+        let end = anchor
+            .max_absolute_line
+            .max(self.trimmed_total.saturating_add(self.cursor_screen_y()));
+        let (lines, _first, truncated) =
+            self.snapshot_range(anchor.min_absolute_line, end, max_live_lines.max(1), false);
+        self.carryover = Some(ReflowCarryover {
+            block_id,
+            lines,
+            truncated_before: truncated,
+        });
+    }
+
+    fn viewport_lines(&mut self) -> Vec<StyledLine> {
+        let rows = self.vt.viewport_rows().unwrap_or_default();
+        rows.iter().map(styled_line).collect()
+    }
+
+    /// Materialize an absolute row range, keeping only the tail when it exceeds `max_lines`.
+    fn snapshot_range(
+        &mut self,
+        start: i64,
+        end: i64,
+        max_lines: usize,
+        trim_trailing_blank_rows: bool,
+    ) -> (Vec<StyledLine>, i64, bool) {
+        if max_lines == 0 {
+            return (Vec::new(), start, false);
+        }
+        let retained_start = self.trimmed_total;
+        let total = i64::try_from(self.vt.total_rows()).unwrap_or(i64::MAX);
+        let last_absolute = retained_start.saturating_add(total).saturating_sub(1);
+        let end = end.min(last_absolute).max(retained_start);
+        let earliest = retained_start;
+        let truncated_start = start < earliest;
+        let requested_start = start.max(earliest);
+        let bounded_start = end
+            .saturating_sub(i64::try_from(max_lines.saturating_sub(1)).unwrap_or(i64::MAX))
+            .max(requested_start);
+        let truncated = truncated_start || bounded_start > requested_start;
+        let screen_start = usize::try_from(bounded_start - retained_start).unwrap_or(usize::MAX);
+        let screen_end = usize::try_from(end - retained_start).unwrap_or(usize::MAX);
+        let mut lines = Vec::with_capacity(screen_end.saturating_sub(screen_start) + 1);
+        for screen_y in screen_start..=screen_end {
+            let absolute =
+                retained_start.saturating_add(i64::try_from(screen_y).unwrap_or(i64::MAX));
+            if let Some(cached) = self.row_memo.get(&absolute) {
+                lines.push((**cached).clone());
+                continue;
+            }
+            let Ok(row) = self.vt.screen_row(screen_y) else {
+                continue;
+            };
+            let line = styled_line(&row);
+            if self.row_memo.len() >= GHOSTTY_ROW_MEMO_LIMIT {
+                self.row_memo.clear();
+            }
+            // Only rows in immutable history are safe to cache; the visible viewport is
+            // invalidated by damage above.
+            if absolute
+                < retained_start
+                    .saturating_add(i64::try_from(self.vt.scrollback_rows()).unwrap_or(i64::MAX))
+            {
+                self.row_memo.insert(absolute, Arc::new(line.clone()));
+            }
+            lines.push(line);
+        }
+        if trim_trailing_blank_rows {
+            while lines
+                .last()
+                .is_some_and(|line| line.runs.iter().all(|run| run.text.trim().is_empty()))
+            {
+                lines.pop();
+            }
+        }
+        (lines, bounded_start, truncated)
+    }
+
+    fn frame_from_lines(
+        &self,
+        lines: Vec<StyledLine>,
+        output_start_line: usize,
+        truncated_before: bool,
+        revision: u64,
+        block_id: Option<BlockId>,
+        damage: TerminalDamageSnapshot,
+    ) -> TerminalSurfaceFrame {
+        let modes = surface_modes(self.vt.modes());
+        let cursor = self.vt.cursor().unwrap_or_default();
+        TerminalSurfaceFrame {
+            revision,
+            block_id,
+            output_start_line,
+            output_total_lines: output_start_line.saturating_add(lines.len()),
+            lines: Arc::new(lines),
+            columns: self.vt.columns(),
+            modes,
+            cursor: TerminalCursorPosition {
+                row: cursor.row,
+                column: cursor.column,
+            },
+            damage,
+            truncated_before,
+            changed_rows: None,
+            parent_revision: 0,
+            previous_line_count: 0,
+        }
+    }
+}
+
+fn damage_from_dirty(dirty: VtDirty, rows: &[u16], columns: u16) -> TerminalDamageSnapshot {
+    match dirty {
+        VtDirty::Clean => TerminalDamageSnapshot::default(),
+        VtDirty::Full => TerminalDamageSnapshot {
+            full: true,
+            rows: Vec::new(),
+        },
+        VtDirty::Partial => TerminalDamageSnapshot {
+            full: false,
+            rows: rows
+                .iter()
+                .map(|row| TerminalDamageRow {
+                    line: usize::from(*row),
+                    left: 0,
+                    right: usize::from(columns),
+                })
+                .collect(),
+        },
+    }
+}
+
+fn styled_line(row: &nexus_vt_ghostty::GhosttyRowSnapshot) -> StyledLine {
+    StyledLine {
+        runs: row
+            .runs
+            .iter()
+            .map(|run| StyledRun {
+                text: run.text.clone(),
+                style: text_style(&run.style),
+                hyperlink: run.hyperlink.clone(),
+                cell_widths: run.widths.clone(),
+            })
+            .collect(),
+        wrapped: row.wrapped,
+    }
+}
+
+fn text_style(style: &VtStyle) -> TextStyle {
+    TextStyle {
+        foreground: rgb(style.foreground),
+        background: rgb(style.background),
+        bold: style.bold,
+        faint: style.faint,
+        italic: style.italic,
+        underline: style.underline,
+        inverse: style.inverse,
+        strikethrough: style.strikethrough,
+    }
+}
+
+fn rgb(color: Option<VtColor>) -> Option<RgbColor> {
+    match color {
+        Some(VtColor::Rgb { r, g, b }) => Some(RgbColor::new(r, g, b)),
+        _ => None,
+    }
+}
+
+fn surface_modes(modes: VtModes) -> TerminalModes {
+    TerminalModes {
+        alternate_screen: modes.alternate_screen,
+        bracketed_paste: modes.bracketed_paste,
+        application_cursor: modes.application_cursor,
+        application_keypad: modes.application_keypad,
+        mouse_reporting: modes.mouse_reporting,
+        mouse_tracking: match modes.mouse_tracking {
+            nexus_vt_engine::VtMouseTracking::Off => MouseTracking::Off,
+            nexus_vt_engine::VtMouseTracking::Click => MouseTracking::Click,
+            nexus_vt_engine::VtMouseTracking::Drag => MouseTracking::Drag,
+            nexus_vt_engine::VtMouseTracking::Motion => MouseTracking::Motion,
+        },
+        mouse_sgr: modes.mouse_sgr,
+        focus_reporting: modes.focus_reporting,
+        synchronized_output: modes.synchronized_output,
+        cursor_visible: modes.cursor_visible,
+    }
+}
+
+fn product_palette() -> GhosttyPalette {
+    let mut ansi = [GhosttyRgb::default(); 16];
+    for (index, slot) in ansi.iter_mut().enumerate() {
+        let color = TerminalPalette::ansi(u8::try_from(index).unwrap_or(0));
+        *slot = GhosttyRgb {
+            r: color.r,
+            g: color.g,
+            b: color.b,
+        };
+    }
+    let foreground = TerminalPalette::foreground();
+    let background = TerminalPalette::background();
+    GhosttyPalette {
+        ansi,
+        foreground: GhosttyRgb {
+            r: foreground.r,
+            g: foreground.g,
+            b: foreground.b,
+        },
+        background: GhosttyRgb {
+            r: background.r,
+            g: background.g,
+            b: background.b,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nexus_domain::BlockId;
+    use std::fmt::Write as _;
+
+    fn dimensions(cols: u16, rows: u16) -> TerminalDimensions {
+        TerminalDimensions {
+            cols,
+            rows,
+            pixel_width: 0,
+            pixel_height: 0,
+        }
+    }
+
+    fn surface() -> GhosttySurface {
+        GhosttySurface::new(dimensions(40, 6), 5_000, usize::MAX, None).expect("ghostty surface")
+    }
+
+    fn plain_lines(frame: &TerminalSurfaceFrame) -> Vec<String> {
+        frame
+            .lines
+            .iter()
+            .map(|line| line.plain_text().trim_end().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn completed_block_freezes_engine_rows() {
+        let surface = surface();
+        let block = BlockId::new();
+        surface.begin_block(block);
+        surface.advance(b"\r\none\r\ntwo\r\nthree\r\n");
+        let frame = surface.frame_for_completed_block(5_000, None, false);
+        let lines = plain_lines(&frame);
+        assert_eq!(frame.block_id, Some(block));
+        assert!(lines.iter().any(|line| line == "one"), "{lines:?}");
+        assert!(lines.iter().any(|line| line == "two"), "{lines:?}");
+        assert!(lines.iter().any(|line| line == "three"), "{lines:?}");
+    }
+
+    #[test]
+    fn carriage_return_progress_does_not_duplicate_rows() {
+        let surface = surface();
+        let block = BlockId::new();
+        surface.begin_block(block);
+        // One PTY batch with many CR redraws, exactly like a progress renderer.
+        surface.advance(b"\r\n10%\r50%\r100%\r\n");
+        let frame = surface.frame_for_completed_block(5_000, None, false);
+        let lines = plain_lines(&frame);
+        assert_eq!(
+            lines.iter().filter(|line| line.contains("100%")).count(),
+            1,
+            "{lines:?}"
+        );
+        assert_eq!(
+            lines.iter().filter(|line| line.contains("10%")).count(),
+            0,
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn running_frame_keeps_the_live_tail_and_reports_dropped_prefix() {
+        let surface = surface();
+        let block = BlockId::new();
+        surface.begin_block(block);
+        surface.advance(b"\r\n");
+        let mut output = String::new();
+        for index in 0..1_000 {
+            let _ = write!(output, "line {index}\r\n");
+        }
+        surface.advance(output.as_bytes());
+        let frame = surface.frame_for_active_block(100);
+        let lines = plain_lines(&frame);
+        assert!(
+            frame.output_total_lines >= 1_000,
+            "total {}",
+            frame.output_total_lines
+        );
+        assert!(lines.iter().any(|line| line == "line 999"), "{lines:?}");
+        assert!(
+            frame.output_start_line > 0,
+            "start {}",
+            frame.output_start_line
+        );
+        assert!(frame.truncated_before);
+    }
+
+    #[test]
+    fn trim_history_rebases_absolute_ids() {
+        let surface = surface();
+        let block = BlockId::new();
+        surface.begin_block(block);
+        surface.advance(b"\r\n");
+        let mut output = String::new();
+        for index in 0..2_000 {
+            let _ = write!(output, "line {index}\r\n");
+        }
+        surface.advance(output.as_bytes());
+        let before = surface.grid_stats().history_rows;
+        assert!(before > 1_000, "history {before}");
+        let after = surface.trim_history(500);
+        println!(
+            "before={before} after={after} stats={:?}",
+            surface.grid_stats()
+        );
+        assert!(after <= before);
+        surface.advance(b"tail\r\n");
+        let frame = surface.frame_for_completed_block(5_000, None, false);
+        let lines = plain_lines(&frame);
+        println!(
+            "frame start={} total={} len={} first={:?} last={:?}",
+            frame.output_start_line,
+            frame.output_total_lines,
+            lines.len(),
+            lines.first(),
+            lines.last()
+        );
+        assert!(lines.iter().any(|line| line == "tail"), "{lines:?}");
+        assert!(
+            lines.last().is_some_and(|line| line == "tail"),
+            "tail must stay at the logical end: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn terminal_replies_are_forwarded_to_the_pty_writer() {
+        let (writer, reader) = flume::bounded(4);
+        let surface = GhosttySurface::new(dimensions(20, 4), 1_000, usize::MAX, Some(writer))
+            .expect("ghostty surface");
+        surface.advance(b"\x1b[6n");
+        let reply = reader
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("cursor position report");
+        assert!(reply.starts_with(b"\x1b["), "{reply:?}");
+        assert!(reply.ends_with(b"R"), "{reply:?}");
+    }
+
+    #[test]
+    fn alt_screen_completion_does_not_freeze_tui_pixels() {
+        let surface = surface();
+        let block = BlockId::new();
+        surface.begin_block(block);
+        surface.advance(b"\r\nbefore\r\n");
+        surface.advance(b"\x1b[?1049h");
+        surface.advance(b"tui");
+        surface.advance(b"\x1b[?1049l");
+        let frame = surface.frame_for_completed_block(5_000, None, false);
+        let lines = plain_lines(&frame);
+        assert!(lines.iter().any(|line| line == "before"), "{lines:?}");
+        assert!(!lines.iter().any(|line| line == "tui"), "{lines:?}");
+    }
+}
