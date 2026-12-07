@@ -68,7 +68,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config libfontconfig1-dev libfreetype6-dev libwayland-dev libxkbcommon-dev
+            pkg-config libfontconfig-dev libfreetype-dev libwayland-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev
       - name: Install Zig for the Linux source build
         if: runner.os == 'Linux'
         uses: mlugg/setup-zig@v2
