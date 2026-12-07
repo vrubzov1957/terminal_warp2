@@ -432,8 +432,8 @@ impl TimelineOutputStorage {
     /// already scrolled into the durable store is paged on demand.
     ///
     /// Without this the timeline only knew the tail the surface could still resolve from its
-    /// bounded grid and reported the rest as "retained but not materialized" — the running command
-    /// looked like it had ~50 lines even though the store held hundreds.
+    /// bounded grid, so a running command looked like it had ~50 lines even though the store
+    /// held hundreds.
     fn running_live(
         block_id: BlockId,
         preview: Arc<Vec<StyledLine>>,
@@ -555,9 +555,6 @@ struct TimelineVirtualBlock {
     presentation_signature: u64,
     filter_query: Option<Arc<str>>,
     filter_source_lines: usize,
-    /// Source-row ranges for this block's virtual chunks. `None` means uniform 24-row ranges;
-    /// small completed blocks store ranges that end only at a logical line boundary.
-    output_chunks: Option<Arc<Vec<std::ops::Range<usize>>>>,
 }
 
 impl TimelineVirtualBlock {
@@ -565,54 +562,22 @@ impl TimelineVirtualBlock {
         if self.collapsed { 0 } else { self.output.len() }
     }
 
-    fn visible_output_chunk_len(&self) -> usize {
-        if self.collapsed {
-            0
-        } else if let Some(chunks) = self.output_chunks.as_ref() {
-            chunks.len()
-        } else {
-            self.visible_output_len()
-                .div_ceil(TIMELINE_OUTPUT_CHUNK_LINES)
-        }
-    }
-
-    fn output_chunk_range(&self, chunk_index: usize) -> std::ops::Range<usize> {
-        if let Some(chunks) = self.output_chunks.as_ref() {
-            return chunks.get(chunk_index).cloned().unwrap_or(0..0);
-        }
-        let start = chunk_index.saturating_mul(TIMELINE_OUTPUT_CHUNK_LINES);
-        let end = start
-            .saturating_add(TIMELINE_OUTPUT_CHUNK_LINES)
-            .min(self.visible_output_len());
-        start..end
-    }
-
-    /// Virtual item that contains an output line. Running/paged blocks keep the uniform layout;
-    /// logical chunks make this a search instead of division.
+    /// Virtual item that contains an output line. Iteration 149 renders one row per output
+    /// item, so a line offset maps directly to an item instead of searching chunk ranges.
     fn item_index_for_line(&self, line_offset: usize) -> usize {
-        let chunk = if let Some(chunks) = self.output_chunks.as_ref() {
-            chunks
-                .partition_point(|range| range.end <= line_offset)
-                .min(chunks.len().saturating_sub(1))
-        } else {
-            line_offset / TIMELINE_OUTPUT_CHUNK_LINES
-        };
-        self.item_start.saturating_add(1).saturating_add(chunk)
-    }
-
-    fn rebuild_output_chunks(&mut self) {
-        self.output_chunks =
-            logical_output_chunks(&self.output, self.record.is_running()).map(Arc::new);
+        self.item_start
+            .saturating_add(1)
+            .saturating_add(line_offset.min(self.visible_output_len()))
     }
 
     fn item_count(&self) -> usize {
-        self.visible_output_chunk_len().saturating_add(2)
+        self.visible_output_len().saturating_add(2)
     }
 
     fn footer_index(&self) -> usize {
         self.item_start
             .saturating_add(1)
-            .saturating_add(self.visible_output_chunk_len())
+            .saturating_add(self.visible_output_len())
     }
 
     /// When this completed block was frozen at a terminal width the current layout no longer
@@ -640,10 +605,9 @@ enum TimelineVirtualItem {
         line: StyledLine,
     },
     BlockHeader(TimelineVirtualBlock),
-    BlockOutputChunk {
+    BlockOutputRow {
         block: TimelineVirtualBlock,
         line_offset: usize,
-        line_count: usize,
     },
     BlockFooter(TimelineVirtualBlock),
 }
@@ -723,17 +687,14 @@ impl TimelineVirtualModel {
         if local_index == 0 {
             return Some(TimelineVirtualItem::BlockHeader(block.clone()));
         }
-        let output_chunk_len = block.visible_output_chunk_len();
-        if local_index <= output_chunk_len {
-            let chunk_index = local_index.saturating_sub(1);
-            let range = block.output_chunk_range(chunk_index);
-            return Some(TimelineVirtualItem::BlockOutputChunk {
+        let output_len = block.visible_output_len();
+        if local_index <= output_len {
+            return Some(TimelineVirtualItem::BlockOutputRow {
                 block: block.clone(),
-                line_offset: range.start,
-                line_count: range.len(),
+                line_offset: local_index.saturating_sub(1),
             });
         }
-        (local_index == output_chunk_len.saturating_add(1))
+        (local_index == output_len.saturating_add(1))
             .then(|| TimelineVirtualItem::BlockFooter(block.clone()))
     }
 
@@ -778,7 +739,7 @@ impl TimelineVirtualModel {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TimelineAnchorItem {
     BlockHeader,
-    OutputChunk { index: usize },
+    OutputRow { index: usize },
     BlockFooter,
 }
 
@@ -789,38 +750,33 @@ struct TimelineScrollAnchor {
     /// fallback hint when the block itself no longer exists after the reset.
     block_hint: usize,
     item: TimelineAnchorItem,
-    old_chunk_count: usize,
+    old_row_count: usize,
     offset_in_item: Pixels,
 }
 
-/// How to map a captured anchor chunk index onto the rebuilt model.
+/// How to map a captured anchor row index onto the rebuilt model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TimelineChunkRemap {
-    /// Chunk boundaries moved proportionally across the whole block (structure rebuild:
+enum TimelineRowRemap {
+    /// Row boundaries moved proportionally across the whole block (structure rebuild:
     /// filter/collapse/rewrap), so the relative position must be sampled at the midpoint.
     Proportional,
-    /// Chunk indices stay valid: the mutation appended or removed content at the TAIL of
-    /// the block, so a chunk keeps its index. Using proportional remapping for a plain
+    /// Row indices stay valid: the mutation appended or removed content at the TAIL of
+    /// the block, so a row keeps its index. Using proportional remapping for a plain
     /// tail append would drift the viewport toward the tail on every growth event of a
     /// running command (the iteration-134 jump class).
     Identity,
 }
 
-/// Map a chunk index from an `old_chunk_count`-chunk layout into a `new_chunk_count`-chunk
-/// layout, preserving the relative position via midpoint sampling. Re-wrapping changes how
-/// many physical rows — and therefore chunks — an output occupies, so a raw index would
-/// drift toward either end of long outputs.
-fn remap_timeline_chunk_index(
-    index: usize,
-    old_chunk_count: usize,
-    new_chunk_count: usize,
-) -> usize {
-    if old_chunk_count == 0 || new_chunk_count == 0 {
+/// Map a row index from an `old_row_count`-row layout into a `new_row_count`-row layout,
+/// preserving the relative position via midpoint sampling. Re-wrapping changes how many
+/// physical rows an output occupies, so a raw index would drift toward either end.
+fn remap_timeline_row_index(index: usize, old_row_count: usize, new_row_count: usize) -> usize {
+    if old_row_count == 0 || new_row_count == 0 {
         return 0;
     }
-    ((index.saturating_mul(2).saturating_add(1)).saturating_mul(new_chunk_count)
-        / old_chunk_count.saturating_mul(2))
-    .min(new_chunk_count.saturating_sub(1))
+    ((index.saturating_mul(2).saturating_add(1)).saturating_mul(new_row_count)
+        / old_row_count.saturating_mul(2))
+    .min(new_row_count.saturating_sub(1))
 }
 
 /// Snapshot where the viewport top sits, expressed against block content rather than raw
@@ -841,11 +797,11 @@ fn capture_timeline_scroll_anchor(
         .checked_sub(1)?;
     let block = model.blocks.get(block_index)?;
     let local_index = saved.item_ix.checked_sub(block.item_start)?;
-    let chunk_count = block.visible_output_chunk_len();
+    let row_count = block.visible_output_len();
     let item = if local_index == 0 {
         TimelineAnchorItem::BlockHeader
-    } else if local_index <= chunk_count {
-        TimelineAnchorItem::OutputChunk {
+    } else if local_index <= row_count {
+        TimelineAnchorItem::OutputRow {
             index: local_index - 1,
         }
     } else {
@@ -855,7 +811,7 @@ fn capture_timeline_scroll_anchor(
         block_id: block.record.id,
         block_hint: block_index,
         item,
-        old_chunk_count: chunk_count,
+        old_row_count: row_count,
         offset_in_item: saved.offset_in_item,
     })
 }
@@ -868,7 +824,7 @@ fn restore_timeline_scroll_anchor(
     list: &ListState,
     anchor: TimelineScrollAnchor,
     model: &TimelineVirtualModel,
-    remap: TimelineChunkRemap,
+    remap: TimelineRowRemap,
 ) {
     let Some(block_index) = model
         .blocks
@@ -879,19 +835,19 @@ fn restore_timeline_scroll_anchor(
         return;
     };
     let block = &model.blocks[block_index];
-    let new_chunk_count = block.visible_output_chunk_len();
+    let new_row_count = block.visible_output_len();
     let local_index = match anchor.item {
         TimelineAnchorItem::BlockHeader => 0,
-        TimelineAnchorItem::OutputChunk { index } => {
+        TimelineAnchorItem::OutputRow { index } => {
             let mapped = match remap {
-                TimelineChunkRemap::Proportional => {
-                    remap_timeline_chunk_index(index, anchor.old_chunk_count, new_chunk_count)
+                TimelineRowRemap::Proportional => {
+                    remap_timeline_row_index(index, anchor.old_row_count, new_row_count)
                 }
-                TimelineChunkRemap::Identity => index.min(new_chunk_count.saturating_sub(1)),
+                TimelineRowRemap::Identity => index.min(new_row_count.saturating_sub(1)),
             };
             mapped.saturating_add(1)
         }
-        TimelineAnchorItem::BlockFooter => new_chunk_count.saturating_add(1),
+        TimelineAnchorItem::BlockFooter => new_row_count.saturating_add(1),
     };
     let item_ix = block.item_start.saturating_add(local_index);
     tracing::debug!(
@@ -1038,14 +994,6 @@ const TIMELINE_TERMINAL_PAINT_CACHE_BYTES: usize = 16 * 1024 * 1024;
 // records are compacted periodically so a very hot viewport cannot grow the queues unbounded.
 const TIMELINE_TERMINAL_SOURCE_LRU_TOUCH_LIMIT: usize = TIMELINE_TERMINAL_SOURCE_CACHE_LIMIT * 4;
 const TIMELINE_TERMINAL_PAINT_LRU_TOUCH_LIMIT: usize = TIMELINE_TERMINAL_PAINT_CACHE_LIMIT * 4;
-const TIMELINE_OUTPUT_CHUNK_LINES: usize = 24;
-/// Completed blocks up to this many source rows are packed into logical chunks (a chunk never
-/// splits a soft-wrapped line). Larger/paged blocks keep the uniform 24-row layout so the UI never
-/// scans an unbounded store from the paint path.
-const TIMELINE_LOGICAL_CHUNK_SCAN_MAX: usize = 4_096;
-/// Hard ceiling for one logical chunk. A single unit longer than this is split because the direct
-/// scene builder is bounded by `u8::MAX` rows.
-const TIMELINE_LOGICAL_CHUNK_MAX_ROWS: usize = TIMELINE_OUTPUT_CHUNK_LINES * 4;
 const TIMELINE_OUTPUT_HORIZONTAL_PADDING_AT_100_PCT_PX: f32 = 20.0;
 const TERMINAL_COLUMN_HYSTERESIS_PX: f32 = 1.0;
 /// Startup PTY geometry settles in a few quick steps (first measure, the real window frame,
@@ -2348,14 +2296,11 @@ impl TimelineViewportPipeline {
         state: &TimelineVirtualRenderState,
         window: &mut Window,
     ) -> Option<TimelineOutputChunkPresentation> {
-        let TimelineVirtualItem::BlockOutputChunk {
-            block,
-            line_offset,
-            line_count,
-        } = item
-        else {
+        let TimelineVirtualItem::BlockOutputRow { block, line_offset } = item else {
             return None;
         };
+        // Iteration 149 draws one visual row per item, so a slice is always one row deep.
+        let line_count = 1usize;
 
         if !timeline_direct_output_chunk_allowed(block, state) {
             self.glyph_atlas.activity.terminal_chunk_fallbacks = self
@@ -2406,9 +2351,9 @@ impl TimelineViewportPipeline {
         // their content signatures make unchanged rows stable across animation frames while the
         // completed-history path below keeps its compact immutable chunk cache.
         if block.record.is_running() && block.filter_query.is_none() {
-            let mut segments = Vec::with_capacity(*line_count);
+            let mut segments = Vec::with_capacity(line_count);
             let mut visual_rows = 0usize;
-            for relative in 0..*line_count {
+            for relative in 0..line_count {
                 let source_line_offset = line_offset.saturating_add(relative);
                 let Some(line) = block.output.get(source_line_offset) else {
                     self.record_terminal_scene_reject(TerminalSceneRejectReason::MissingLine);
@@ -2485,7 +2430,7 @@ impl TimelineViewportPipeline {
                 reflow_target,
             ));
         };
-        let Ok(key_line_count) = u16::try_from(*line_count) else {
+        let Ok(key_line_count) = u16::try_from(line_count) else {
             self.record_terminal_scene_reject(TerminalSceneRejectReason::Capacity);
             return Some(TimelineOutputChunkPresentation::DisplayFallback(
                 reflow_target,
@@ -2505,7 +2450,7 @@ impl TimelineViewportPipeline {
             source_key,
             &block.output,
             *line_offset,
-            *line_count,
+            line_count,
             state,
             window,
         ) else {
@@ -4405,7 +4350,7 @@ impl PanePerformanceMetrics {
                 direct_paint_decoration_spans = self.direct_paint_decoration_spans,
                 terminal_cell_rows = self.terminal_cell_rows,
                 terminal_cell_glyphs = self.terminal_cell_glyphs,
-                terminal_chunk_lines = TIMELINE_OUTPUT_CHUNK_LINES,
+                terminal_chunk_lines = 1,
                 terminal_chunk_preparations = self.terminal_chunk_preparations,
                 terminal_chunk_rows = self.terminal_chunk_rows,
                 terminal_chunk_cache_hits = self.terminal_chunk_cache_hits,
@@ -4498,7 +4443,7 @@ impl PanePerformanceMetrics {
                 direct_paint_decoration_spans = self.direct_paint_decoration_spans,
                 terminal_cell_rows = self.terminal_cell_rows,
                 terminal_cell_glyphs = self.terminal_cell_glyphs,
-                terminal_chunk_lines = TIMELINE_OUTPUT_CHUNK_LINES,
+                terminal_chunk_lines = 1,
                 terminal_chunk_preparations = self.terminal_chunk_preparations,
                 terminal_chunk_rows = self.terminal_chunk_rows,
                 terminal_chunk_cache_hits = self.terminal_chunk_cache_hits,
@@ -13428,12 +13373,8 @@ impl PaneView {
                 };
                 Some(line.start + local)
             }
-            TimelineVirtualItem::BlockOutputChunk {
-                block,
-                line_offset,
-                line_count,
-                ..
-            } => {
+            TimelineVirtualItem::BlockOutputRow { block, line_offset } => {
+                let line_count = 1usize;
                 let transcript_block = transcript.block(block.record.id)?;
                 let line_height = px((self.config.effective_terminal_font_size()
                     * self.config.terminal.line_height)
@@ -14605,7 +14546,7 @@ impl PaneView {
                     &self.timeline_list,
                     anchor,
                     &model,
-                    TimelineChunkRemap::Proportional,
+                    TimelineRowRemap::Proportional,
                 );
             }
         } else {
@@ -14676,7 +14617,7 @@ impl PaneView {
                         &self.timeline_list,
                         anchor,
                         &model,
-                        TimelineChunkRemap::Proportional,
+                        TimelineRowRemap::Proportional,
                     );
                 }
             } else if let Some(start) = changed_from {
@@ -14711,7 +14652,7 @@ impl PaneView {
                             &self.timeline_list,
                             anchor,
                             &model,
-                            TimelineChunkRemap::Identity,
+                            TimelineRowRemap::Identity,
                         );
                     }
                     tracing::debug!(
@@ -14854,7 +14795,6 @@ impl PaneView {
                     let mut merge = TimelineOutputMerge::default();
                     merge.record_range(0, cached.output.len().max(filtered.len()).max(1));
                     cached.output = TimelineOutputStorage::in_memory(Arc::new(filtered));
-                    cached.rebuild_output_chunks();
                     cached.output_start_line = block.output_preview_start;
                     cached.output_total_lines = block
                         .output_preview_start
@@ -14867,7 +14807,6 @@ impl PaneView {
                 let mut merge = TimelineOutputMerge::default();
                 merge.record_range(0, cached.output.len().max(source.len()).max(1));
                 cached.output = TimelineOutputStorage::for_record(block);
-                cached.rebuild_output_chunks();
                 cached.output_start_line = block.output_start_line;
                 cached.output_total_lines = source_total;
                 cached.filter_query = None;
@@ -14876,14 +14815,13 @@ impl PaneView {
             }
             // A running block's storage is the live frame; completion replaces it with the frozen
             // preview plus paged store rows. Without this swap the cached in-memory tail survives
-            // completion and the footer reports "N retained output lines are not materialized"
+            // completion and the footer used to report retained-but-not-materialized rows.
             // even though the writer stored every row. The Arc identity is the cheap completion
             // signal: `for_record` now owns exactly the block's preview.
             if !Arc::ptr_eq(&cached.output.resident_arc(), &block.output) {
                 let mut merge = TimelineOutputMerge::default();
                 let previous_len = cached.output.len();
                 cached.output = TimelineOutputStorage::for_record(block);
-                cached.rebuild_output_chunks();
                 merge.record_range(0, previous_len.max(cached.output.len()).max(1));
                 cached.output_start_line = block.output_start_line;
                 cached.output_total_lines = source_total;
@@ -14911,7 +14849,6 @@ impl PaneView {
                     merge.record_range(0, cached.output.len().max(filtered.len()).max(1));
                 }
                 cached.output = TimelineOutputStorage::in_memory(Arc::new(filtered));
-                cached.rebuild_output_chunks();
                 cached.output_start_line = 0;
                 cached.output_total_lines = source_total;
                 cached.filter_query = Some(Arc::from(query));
@@ -15031,11 +14968,9 @@ impl PaneView {
                     block.output_terminal_columns,
                 )
             };
-        let output_chunks = logical_output_chunks(&output, block.is_running()).map(Arc::new);
         let mut virtual_block = TimelineVirtualBlock {
             record: Arc::new(block.clone()),
             output,
-            output_chunks,
             output_start_line,
             output_total_lines,
             output_generation,
@@ -15171,15 +15106,10 @@ impl PaneView {
         let (item_index, bounds) = self.timeline_virtual_item_at_position(position)?;
         let model = self.timeline_virtual_model.borrow();
         let item = model.item(item_index)?;
-        let TimelineVirtualItem::BlockOutputChunk {
-            block,
-            line_offset,
-            line_count,
-            ..
-        } = item
-        else {
+        let TimelineVirtualItem::BlockOutputRow { block, line_offset } = item else {
             return None;
         };
+        let line_count = 1usize;
 
         let line_height = px((self.config.effective_terminal_font_size()
             * self.config.terminal.line_height)
@@ -15580,8 +15510,7 @@ impl PaneView {
         #[allow(clippy::cast_precision_loss)]
         let fallback_item_height = px((self.config.effective_terminal_font_size()
             * self.config.terminal.line_height)
-            .max(1.0)
-            * TIMELINE_OUTPUT_CHUNK_LINES as f32);
+            .max(1.0));
         let timeline_scrollbar_handle = TimelineScrollbarHandle::new(
             &self.timeline_list,
             self.timeline_viewport_pipeline
@@ -15613,10 +15542,9 @@ impl PaneView {
                             .as_ref()
                             .and_then(|presentation| match presentation {
                                 TimelineOutputChunkPresentation::Direct(group) => {
-                                    if let TimelineVirtualItem::BlockOutputChunk {
+                                    if let TimelineVirtualItem::BlockOutputRow {
                                         block,
                                         line_offset,
-                                        line_count,
                                     } = &item
                                     {
                                         Some((
@@ -15624,7 +15552,7 @@ impl PaneView {
                                             terminal_selection_spans_for_output_chunk(
                                                 block,
                                                 *line_offset,
-                                                *line_count,
+                                                1,
                                                 &list_render_state,
                                             ),
                                         ))
@@ -16850,7 +16778,7 @@ impl PaneView {
                                     .text_size(px(10.0))
                                     .text_color(Palette::faint())
                                     .child(format!(
-                                        "{visible_start} older lines retained but not materialized"
+                                        "{visible_start} older lines are above this view"
                                     )),
                             )
                         })
@@ -16907,7 +16835,7 @@ impl PaneView {
                                     .text_size(px(10.0))
                                     .text_color(Palette::faint())
                                     .child(format!(
-                                        "{visible_start} older lines retained but not materialized"
+                                        "{visible_start} older lines are above this view"
                                     )),
                             )
                         })
@@ -16950,7 +16878,7 @@ impl PaneView {
                                     .text_size(px(10.0))
                                     .text_color(Palette::faint())
                                     .child(format!(
-                                        "{visible_start} older lines retained but not materialized"
+                                        "{visible_start} older lines are above this view"
                                     )),
                             )
                         })
@@ -20904,19 +20832,15 @@ fn render_timeline_virtual_item(
         TimelineVirtualItem::BlockHeader(block) => {
             render_timeline_virtual_block_header(block, state, window, cx)
         }
-        TimelineVirtualItem::BlockOutputChunk {
-            block,
-            line_offset,
-            line_count,
-            ..
-        } => render_timeline_virtual_output_chunk(
-            block,
-            *line_offset,
-            *line_count,
-            output_presentation,
-            state,
-            window,
-        ),
+        TimelineVirtualItem::BlockOutputRow { block, line_offset } => {
+            render_timeline_virtual_output_row(
+                block,
+                *line_offset,
+                output_presentation,
+                state,
+                window,
+            )
+        }
         TimelineVirtualItem::BlockFooter(block) => {
             render_timeline_virtual_block_footer(block, state, window)
         }
@@ -21483,14 +21407,16 @@ fn timeline_direct_output_chunk_allowed(
         && !state.styled_blocks.contains(&record.id)
 }
 
-fn render_timeline_virtual_output_chunk(
+fn render_timeline_virtual_output_row(
     block: &TimelineVirtualBlock,
     line_offset: usize,
-    line_count: usize,
     output_presentation: Option<TimelineOutputChunkPresentation>,
     state: &Arc<TimelineVirtualRenderState>,
     window: &mut Window,
 ) -> AnyElement {
+    // One item owns exactly one output row. The row renderer still wraps its text at the
+    // current width, but the item boundary never merges rows across a line.
+    let line_count = 1usize;
     let record = block.record.as_ref();
     let block_id = record.id;
     let absolute_start = block.output_start_line.saturating_add(line_offset);
@@ -21599,26 +21525,18 @@ fn render_timeline_virtual_loading_line(
     offset: usize,
     state: &TimelineVirtualRenderState,
 ) -> AnyElement {
+    // Iteration 149: a cold row reserves its final rectangle and paints nothing. A text
+    // placeholder used to change the measured height when the page landed, which is what
+    // made `scroll_to_bottom` land above the tail.
     let absolute = block.output_start_line.saturating_add(offset);
-    let label = if offset.is_multiple_of(TIMELINE_OUTPUT_CHUNK_LINES) {
-        "Loading history…"
-    } else {
-        ""
-    };
     div()
         .id(SharedString::from(format!(
             "virtual-output-loading-{}-{absolute}",
             block.record.id
         )))
-        .flex()
-        .items_center()
         .w_full()
         .min_w_0()
-        .min_h(px(state.font_size * state.line_height))
-        .px_3()
-        .text_size(px((state.font_size * 0.92).max(8.0)))
-        .text_color(Palette::faint())
-        .child(label)
+        .h(px(state.font_size * state.line_height))
         .into_any_element()
 }
 
@@ -22050,74 +21968,6 @@ fn finish_terminal_scene_row(
     });
     *row_start = cells.len();
     Ok(())
-}
-
-/// Build the source-row ranges for a block's virtual chunks.
-///
-/// Small completed blocks end a chunk only after a line that is not continued by the next row, so
-/// `reflow_output_chunk_rows` always sees whole logical lines. The target is still 24 rows; a chunk
-/// can be taller when the last unit crosses that mark. Running and large/paged blocks keep exact
-/// 24-row ranges: they are append-heavy and must never trigger a full store scan from paint.
-fn logical_output_chunks(
-    output: &TimelineOutputStorage,
-    running: bool,
-) -> Option<Vec<std::ops::Range<usize>>> {
-    let len = output.len();
-    if len == 0 {
-        return None;
-    }
-    let fully_resident =
-        !output.is_paged() || (output.resident_start() == 0 && output.resident_len() >= len);
-    if running || len > TIMELINE_LOGICAL_CHUNK_SCAN_MAX || !fully_resident {
-        return None;
-    }
-
-    let mut ranges = Vec::new();
-    let mut chunk_start = 0usize;
-    let mut chunk_rows = 0usize;
-    let mut unit_start = 0usize;
-    let mut unit_rows = 0usize;
-    for index in 0..len {
-        unit_rows = unit_rows.saturating_add(1);
-        // `wrapped` is stored on the row that continues into the next one, so the current row
-        // ends its logical unit when the flag is clear (or it is the last row).
-        let continues = output.get(index).is_some_and(|line| line.as_line().wrapped);
-        if continues {
-            continue;
-        }
-        if chunk_rows > 0 && chunk_rows.saturating_add(unit_rows) > TIMELINE_LOGICAL_CHUNK_MAX_ROWS
-        {
-            ranges.push(chunk_start..unit_start);
-            chunk_start = unit_start;
-            chunk_rows = 0;
-        }
-        if unit_rows > TIMELINE_LOGICAL_CHUNK_MAX_ROWS {
-            if chunk_start < unit_start {
-                ranges.push(chunk_start..unit_start);
-            }
-            let mut cursor = unit_start;
-            while cursor < index + 1 {
-                let end = (cursor + TIMELINE_LOGICAL_CHUNK_MAX_ROWS).min(index + 1);
-                ranges.push(cursor..end);
-                cursor = end;
-            }
-            chunk_start = index + 1;
-            chunk_rows = 0;
-        } else {
-            chunk_rows = chunk_rows.saturating_add(unit_rows);
-            if chunk_rows >= TIMELINE_OUTPUT_CHUNK_LINES {
-                ranges.push(chunk_start..index + 1);
-                chunk_start = index + 1;
-                chunk_rows = 0;
-            }
-        }
-        unit_start = index + 1;
-        unit_rows = 0;
-    }
-    if chunk_start < len {
-        ranges.push(chunk_start..len);
-    }
-    Some(ranges)
 }
 
 /// Join a visible chunk's rows by their wrap chain and re-wrap each logical line at `columns`.
@@ -22862,78 +22712,49 @@ fn render_timeline_virtual_block_footer(
 ) -> AnyElement {
     let record = block.record.as_ref();
     let id = record.id;
+    // Iteration 149 keeps the footer a fixed-height band. Retention and paging facts used to
+    // be extra text rows, so the measured item height changed after the fact and a scroll to
+    // the tail could land above it. They are now a hover tooltip on a compact badge.
     let retained_before = block.output_start_line;
     let retained_end = block.output_start_line.saturating_add(block.output.len());
     let retained_after = block.output_total_lines.saturating_sub(retained_end);
-    let notices = [
-        (block.filter_query.is_none() && retained_before > 0).then(|| {
-            format!("{retained_before} older lines were dropped by the transcript retention limit")
-        }),
-        (block.filter_query.is_none() && retained_after > 0)
-            .then(|| format!("{retained_after} retained output lines are not materialized")),
-        (record.flags.output_truncated_after)
-            .then(|| "Output ended beyond the configured retention limit".to_owned()),
-        block
-            .collapsed
-            .then(|| format!("{} output lines collapsed", block.output.len())),
-    ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>();
+    let mut details = Vec::new();
+    if block.filter_query.is_none() && retained_before > 0 {
+        details.push(format!(
+            "{retained_before} older lines are outside the transcript retention limit"
+        ));
+    }
+    if block.filter_query.is_none() && retained_after > 0 {
+        details.push(format!(
+            "{retained_after} older lines are available on scroll"
+        ));
+    }
+    if record.flags.output_truncated_after {
+        details.push("Output ended beyond the configured retention limit".to_owned());
+    }
+    if block.collapsed {
+        details.push(format!("{} output lines collapsed", block.output.len()));
+    }
+    let details = details.join(" · ");
+    let has_details = !details.is_empty();
     let warp_running_block =
         record.is_running() && state.warp_running && state.active_block == Some(id);
-
-    if notices.is_empty() {
-        let pane_for_mouse = state.pane.clone();
-        return div()
-            .id(SharedString::from(format!("virtual-block-footer-{id}")))
-            .w_full()
-            .min_h(px(if warp_running_block {
-                WARP_RUNNING_FOOTER_RESERVE
-            } else {
-                10.0
-            }))
-            .bg(virtual_block_surface_color(record, state))
-            .capture_any_mouse_down(window.listener_for(
-                &pane_for_mouse,
-                move |this, event: &MouseDownEvent, _, cx| match event.button {
-                    MouseButton::Left => {
-                        if event.modifiers.platform || event.modifiers.shift {
-                            cx.stop_propagation();
-                            this.select_block_with_modifiers(
-                                id,
-                                event.modifiers.platform,
-                                event.modifiers.shift,
-                            );
-                            this.open_block_menu = None;
-                            cx.notify();
-                            return;
-                        }
-                        this.begin_timeline_pointer_interaction(id, event.position);
-                        cx.notify();
-                    }
-                    MouseButton::Right => {
-                        cx.stop_propagation();
-                        this.prepare_block_context_selection(id);
-                        this.open_block_menu = Some(BlockMenuState {
-                            block_id: id,
-                            anchor: event.position,
-                            output_target: None,
-                        });
-                        cx.notify();
-                    }
-                    _ => {}
-                },
-            ))
-            .into_any_element();
-    }
+    let height = if warp_running_block {
+        WARP_RUNNING_FOOTER_RESERVE
+    } else {
+        12.0
+    };
 
     let pane_for_mouse = state.pane.clone();
-    div()
+    let footer = div()
         .id(SharedString::from(format!("virtual-block-footer-{id}")))
         .w_full()
         .min_w_0()
+        .h(px(height))
         .px_2()
+        .flex()
+        .items_center()
+        .justify_end()
         .bg(virtual_block_surface_color(record, state))
         .capture_any_mouse_down(window.listener_for(
             &pane_for_mouse,
@@ -22965,22 +22786,29 @@ fn render_timeline_virtual_block_footer(
                 }
                 _ => {}
             },
-        ))
-        .child(
-            div()
-                .w_full()
-                .min_w_0()
-                .px_3()
-                .pb_2()
-                .children(notices.into_iter().map(|notice| {
-                    div()
-                        .pt_1()
-                        .text_size(px(9.5))
-                        .text_color(Palette::muted())
-                        .child(notice)
-                })),
-        )
-        .into_any_element()
+        ));
+    if has_details {
+        footer
+            .child(
+                div()
+                    .id(SharedString::from(format!(
+                        "virtual-block-footer-details-{id}"
+                    )))
+                    .text_size(px(9.5))
+                    .text_color(Palette::faint())
+                    .child("…")
+                    .tooltip(move |window, cx| {
+                        let details = details.clone();
+                        gpui_component::tooltip::Tooltip::element(move |_, _| {
+                            div().max_w(px(420.0)).child(details.clone())
+                        })
+                        .build(window, cx)
+                    }),
+            )
+            .into_any_element()
+    } else {
+        footer.into_any_element()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -28383,15 +28211,15 @@ mod tests {
         NOTIFICATION_PREVIEW_LIMIT, OverlayPayload, PANE_OWNED_INLINE_REFLOW_LINE_BUDGET,
         PANE_OWNED_REFLOW_SETTLE_CAP, PANE_OWNED_REFLOW_STARTUP_SETTLE, PagedTimelineOutput,
         PromptHistoryNavigation, PromptHistoryStep, SessionBootstrapPhase, SnapshotSemanticRefresh,
-        SyntaxTone, TERMINAL_GLYPH_ATLAS_VARIANT_LIMIT, TIMELINE_OUTPUT_CHUNK_LINES,
-        TerminalColorToken, TerminalFontVariant, TerminalFrameDelta, TerminalGlyphVariant,
-        TerminalPaintColor, TerminalRunFragment, TerminalScenePaintCell, TerminalScenePaintChunk,
-        TerminalSceneRejectReason, TerminalSceneRowSpan, TerminalSceneSource, TimelineAnchorItem,
-        TimelineChunkRemap, TimelineOutputSource, TimelineOutputStorage, TimelineScrollAnchor,
-        TimelineScrollbarHandle, TimelineSelection, TimelineTranscript, TimelineViewportPipeline,
-        TimelineVirtualBlock, TimelineVirtualItem, TimelineVirtualModel, TranscriptBlock,
-        TranscriptLine, TranscriptLineKind, WARP_RUNNING_BLOCK_MIN_HEIGHT,
-        WARP_RUNNING_FOOTER_RESERVE, apply_pane_owned_reflow, apply_timeline_item_count_delta,
+        SyntaxTone, TERMINAL_GLYPH_ATLAS_VARIANT_LIMIT, TerminalColorToken, TerminalFontVariant,
+        TerminalFrameDelta, TerminalGlyphVariant, TerminalPaintColor, TerminalRunFragment,
+        TerminalScenePaintCell, TerminalScenePaintChunk, TerminalSceneRejectReason,
+        TerminalSceneRowSpan, TerminalSceneSource, TimelineAnchorItem, TimelineOutputSource,
+        TimelineOutputStorage, TimelineRowRemap, TimelineScrollAnchor, TimelineScrollbarHandle,
+        TimelineSelection, TimelineTranscript, TimelineViewportPipeline, TimelineVirtualBlock,
+        TimelineVirtualItem, TimelineVirtualModel, TranscriptBlock, TranscriptLine,
+        TranscriptLineKind, WARP_RUNNING_BLOCK_MIN_HEIGHT, WARP_RUNNING_FOOTER_RESERVE,
+        apply_pane_owned_reflow, apply_timeline_item_count_delta,
         authoritative_terminal_wrap_columns, block_menu_copy_prefers_selection,
         bootstrap_phase_for_snapshot, bootstrap_slow_deadline, brief_status,
         build_workspace_search_preview, byte_offset_for_styled_line_column,
@@ -28410,11 +28238,11 @@ mod tests {
         history_draft_command, incremental_merge_range, inline_capture_visible_for,
         inline_suggestion_is_safe, internal_command_query, is_backspace_key, is_down_key,
         is_enter_key, is_escape_key, is_internal_command_draft, is_left_key,
-        is_overlay_enter_artifact, is_right_key, is_tab_key, is_up_key, logical_output_chunks,
+        is_overlay_enter_artifact, is_right_key, is_tab_key, is_up_key,
         move_picker_selection_by_wheel, normalize_foreground_paste, output_replacement_damage,
         pane_owned_reflow_candidates, pane_owned_reflow_geometry_settled,
         picker_is_composer_inverted, prompt_history_matches, pty_resize_is_material,
-        reflow_output_chunk_rows, reflow_visible_pane_owned_records, remap_timeline_chunk_index,
+        reflow_output_chunk_rows, reflow_visible_pane_owned_records, remap_timeline_row_index,
         remove_inserted_newline_before_cursor, replace_restored_blocks,
         restore_timeline_scroll_anchor, running_command_status, selected_timeline_block_ids_for,
         shell_diagnostics_enabled, snapped_terminal_cell_width_px,
@@ -28863,11 +28691,9 @@ mod tests {
         );
         record.complete(Some(0), None);
         let output = TimelineOutputStorage::in_memory(Arc::clone(&record.output));
-        let output_chunks = logical_output_chunks(&output, false).map(Arc::new);
         TimelineVirtualBlock {
             record: Arc::new(record),
             output,
-            output_chunks,
             output_start_line: 0,
             output_total_lines: lines,
             output_generation: 1,
@@ -28891,16 +28717,16 @@ mod tests {
 
     #[test]
     fn timeline_chunk_remap_preserves_relative_position_and_clamps() {
-        assert_eq!(remap_timeline_chunk_index(0, 0, 8), 0);
-        assert_eq!(remap_timeline_chunk_index(0, 4, 0), 0);
+        assert_eq!(remap_timeline_row_index(0, 0, 8), 0);
+        assert_eq!(remap_timeline_row_index(0, 4, 0), 0);
         // Narrowing 4 -> 3 chunks keeps the midpoint ordering.
-        assert_eq!(remap_timeline_chunk_index(0, 4, 3), 0);
-        assert_eq!(remap_timeline_chunk_index(2, 4, 3), 1);
-        assert_eq!(remap_timeline_chunk_index(3, 4, 3), 2);
+        assert_eq!(remap_timeline_row_index(0, 4, 3), 0);
+        assert_eq!(remap_timeline_row_index(2, 4, 3), 1);
+        assert_eq!(remap_timeline_row_index(3, 4, 3), 2);
         // Widening spreads proportionally through the source midpoints.
-        assert_eq!(remap_timeline_chunk_index(1, 2, 100), 75);
+        assert_eq!(remap_timeline_row_index(1, 2, 100), 75);
         // The last source chunk never maps past the final target chunk.
-        assert_eq!(remap_timeline_chunk_index(3, 4, 8), 7);
+        assert_eq!(remap_timeline_row_index(3, 4, 8), 7);
     }
 
     #[test]
@@ -29093,27 +28919,27 @@ mod tests {
     fn timeline_scroll_anchor_capture_maps_items_to_content_positions() {
         let list = ListState::new(0, ListAlignment::Bottom, px(0.));
         let model = anchor_model(vec![anchor_test_block(49), anchor_test_block(10)]);
-        // Block A: 49 lines -> 3 chunks (items 0..4); block B: 10 lines -> 1 chunk (items 5..7).
-        assert_eq!(model.item_count, 8);
+        // Iteration 149: block A = header + 49 rows + footer (51 items); block B = 12 items.
+        assert_eq!(model.item_count, 63);
         // Size the state's internal tree exactly like a real sync frame would.
         list.splice(0..0, model.item_count);
 
         // The tail sentinel resolves to follow-the-tail semantics.
         list.scroll_to(ListOffset {
-            item_ix: 8,
+            item_ix: 63,
             offset_in_item: px(0.),
         });
         assert_eq!(capture_timeline_scroll_anchor(&list, &model), None);
 
         list.scroll_to(ListOffset {
-            item_ix: 6,
+            item_ix: 52,
             offset_in_item: px(3.),
         });
         let anchor = capture_timeline_scroll_anchor(&list, &model).expect("mid-list viewport");
         assert_eq!(anchor.block_id, model.blocks[1].record.id);
         assert_eq!(anchor.block_hint, 1);
-        assert_eq!(anchor.item, TimelineAnchorItem::OutputChunk { index: 0 });
-        assert_eq!(anchor.old_chunk_count, 1);
+        assert_eq!(anchor.item, TimelineAnchorItem::OutputRow { index: 0 });
+        assert_eq!(anchor.old_row_count, 10);
         assert_eq!(anchor.offset_in_item, px(3.));
 
         list.scroll_to(ListOffset {
@@ -29128,7 +28954,7 @@ mod tests {
         );
 
         list.scroll_to(ListOffset {
-            item_ix: 7,
+            item_ix: 62,
             offset_in_item: px(0.),
         });
         assert_eq!(
@@ -29142,49 +28968,43 @@ mod tests {
     #[test]
     fn timeline_scroll_restore_remaps_reflowed_chunks_and_falls_back_to_previous_block() {
         let list = ListState::new(0, ListAlignment::Bottom, px(0.));
-        // Wide layout: A=49 lines (3 chunks), B=10 lines (1 chunk).
+        // Wide layout: A=49 rows, B=10 rows.
         let before = anchor_model(vec![anchor_test_block(49), anchor_test_block(10)]);
         list.splice(0..0, before.item_count);
-        // Item 3 = header(0) + chunk index 2 (A's last of three chunks).
+        // Item 3 = header(0) + row 2 of block A.
         list.scroll_to(ListOffset {
             item_ix: 3,
             offset_in_item: px(2.),
         });
-        let anchor =
-            capture_timeline_scroll_anchor(&list, &before).expect("anchor on A's last chunk");
-        assert_eq!(anchor.item, TimelineAnchorItem::OutputChunk { index: 2 });
-        assert_eq!(anchor.old_chunk_count, 3);
+        let anchor = capture_timeline_scroll_anchor(&list, &before).expect("anchor on A row 2");
+        assert_eq!(anchor.item, TimelineAnchorItem::OutputRow { index: 2 });
+        assert_eq!(anchor.old_row_count, 49);
 
-        // After narrowing, the same block occupies 24 lines (1 chunk); a real sync keeps the
-        // block identity, so reuse A's record when rebuilding.
+        // After narrowing, the same block occupies 24 rows; a real sync keeps the block
+        // identity, so reuse A's record when rebuilding.
         let mut narrowed = before.blocks[0].clone();
         narrowed.output = TimelineOutputStorage::in_memory(Arc::new(
             (0..24)
                 .map(|index| test_styled_line(&format!("narrow-{index}")))
                 .collect(),
         ));
-        narrowed.rebuild_output_chunks();
         let after = anchor_model(vec![narrowed]);
-        restore_timeline_scroll_anchor(&list, anchor, &after, TimelineChunkRemap::Proportional);
+        restore_timeline_scroll_anchor(&list, anchor, &after, TimelineRowRemap::Proportional);
         let restored = list.logical_scroll_top();
-        assert_eq!(restored.item_ix, after.blocks[0].item_start + 1);
+        // Row 2 of 49 maps into row 1 of 24; the item is header + 1.
+        assert_eq!(restored.item_ix, after.blocks[0].item_start + 2);
         assert_eq!(restored.offset_in_item, px(2.));
 
         // A vanished block (filter/collapse) falls back to the nearest surviving predecessor:
         // B's footer resolves onto the rebuilt A's footer.
         list.scroll_to(ListOffset {
-            item_ix: 7,
+            item_ix: 62,
             offset_in_item: px(0.),
         });
         let gone_anchor =
             capture_timeline_scroll_anchor(&list, &before).expect("anchor on B's footer");
         assert_eq!(gone_anchor.block_hint, 1);
-        restore_timeline_scroll_anchor(
-            &list,
-            gone_anchor,
-            &after,
-            TimelineChunkRemap::Proportional,
-        );
+        restore_timeline_scroll_anchor(&list, gone_anchor, &after, TimelineRowRemap::Proportional);
         assert_eq!(
             list.logical_scroll_top().item_ix,
             after.blocks[0].footer_index()
@@ -29199,14 +29019,14 @@ mod tests {
             block_id: BlockId::new(),
             block_hint: 0,
             item: TimelineAnchorItem::BlockFooter,
-            old_chunk_count: 2,
+            old_row_count: 2,
             offset_in_item: px(4.),
         };
         restore_timeline_scroll_anchor(
             &list,
             orphaned,
             &TimelineVirtualModel::default(),
-            TimelineChunkRemap::Proportional,
+            TimelineRowRemap::Proportional,
         );
         assert_eq!(list.logical_scroll_top().item_ix, 5);
     }
@@ -29219,37 +29039,32 @@ mod tests {
         // reshuffle) would slide the viewport toward the tail on every growth event — the
         // jump class reported on iteration 134.
         let list = ListState::new(0, ListAlignment::Bottom, px(0.));
-        // Wide layout: A = 49 lines (3 chunks), B = 10 lines (1 chunk).
+        // Wide layout: A = 49 rows, B = 10 rows.
         let before = anchor_model(vec![anchor_test_block(49), anchor_test_block(10)]);
         list.splice(0..0, before.item_count);
         list.scroll_to(ListOffset {
             item_ix: 3,
             offset_in_item: px(2.),
         });
-        let anchor = capture_timeline_scroll_anchor(&list, &before).expect("anchor on A chunk 2");
-        assert_eq!(anchor.item, TimelineAnchorItem::OutputChunk { index: 2 });
+        let anchor = capture_timeline_scroll_anchor(&list, &before).expect("anchor on A row 2");
+        assert_eq!(anchor.item, TimelineAnchorItem::OutputRow { index: 2 });
 
-        // The same block now spans 96 lines (4 chunks) after a tail append.
+        // The same block now spans 96 rows after a tail append.
         let mut grown = before.blocks[0].clone();
         grown.output = TimelineOutputStorage::in_memory(Arc::new(
             (0..96)
                 .map(|index| test_styled_line(&format!("grown-{index}")))
                 .collect(),
         ));
-        grown.rebuild_output_chunks();
         let after = anchor_model(vec![grown]);
 
-        restore_timeline_scroll_anchor(&list, anchor, &after, TimelineChunkRemap::Identity);
-        assert_eq!(
-            list.logical_scroll_top().item_ix,
-            3,
-            "chunk 2 stays chunk 2"
-        );
+        restore_timeline_scroll_anchor(&list, anchor, &after, TimelineRowRemap::Identity);
+        assert_eq!(list.logical_scroll_top().item_ix, 3, "row 2 stays row 2");
 
-        restore_timeline_scroll_anchor(&list, anchor, &after, TimelineChunkRemap::Proportional);
+        restore_timeline_scroll_anchor(&list, anchor, &after, TimelineRowRemap::Proportional);
         assert_eq!(
             list.logical_scroll_top().item_ix,
-            4,
+            5,
             "proportional remap documents the drift that Identity avoids"
         );
     }
@@ -29526,7 +29341,7 @@ mod tests {
     }
 
     #[test]
-    fn timeline_output_chunk_maps_lines_and_footer() {
+    fn timeline_output_rows_map_lines_and_footer_one_to_one() {
         let mut record = BlockRecord::submitted(
             SessionId::new(),
             PaneId::new(),
@@ -29542,11 +29357,9 @@ mod tests {
         );
         record.output_total_lines = record.output.len();
         let output = TimelineOutputStorage::in_memory(Arc::clone(&record.output));
-        let output_chunks = logical_output_chunks(&output, false).map(Arc::new);
         let block = TimelineVirtualBlock {
             record: Arc::new(record),
             output,
-            output_chunks,
             output_start_line: 100,
             output_total_lines: 49,
             output_generation: 1,
@@ -29558,30 +29371,20 @@ mod tests {
             filter_source_lines: 49,
         };
 
-        assert_eq!(TIMELINE_OUTPUT_CHUNK_LINES, 24);
-        assert_eq!(block.visible_output_chunk_len(), 3);
-        assert_eq!(block.output_chunk_range(0), 0..24);
-        assert_eq!(block.output_chunk_range(1), 24..48);
-        assert_eq!(block.output_chunk_range(2), 48..49);
-        let first_source = terminal_scene_source(&block.output, 0, 24, 153, false)
-            .expect("visible chunk should be prepared lazily");
-        assert_eq!(first_source.row_spans.len(), 24);
+        let first_source = terminal_scene_source(&block.output, 0, 1, 153, false)
+            .expect("a visible row should be prepared lazily");
+        assert_eq!(first_source.row_spans.len(), 1);
         assert_eq!(first_source.row_spans[0].start, 0);
         assert_eq!(
-            usize::try_from(first_source.row_spans[23].end).ok(),
+            usize::try_from(first_source.row_spans[0].end).ok(),
             Some(first_source.cells.len())
         );
-        assert_eq!(
-            terminal_scene_source(&block.output, 48, 1, 153, false)
-                .map(|chunk| chunk.visual_row_count),
-            Ok(1)
-        );
-        assert_eq!(block.item_count(), 5);
-        assert_eq!(block.footer_index(), 11);
+        assert_eq!(block.item_count(), 51);
+        assert_eq!(block.footer_index(), 57);
         assert_eq!(block.item_index_for_line(0), 8);
-        assert_eq!(block.item_index_for_line(23), 8);
-        assert_eq!(block.item_index_for_line(24), 9);
-        assert_eq!(block.item_index_for_line(48), 10);
+        assert_eq!(block.item_index_for_line(23), 31);
+        assert_eq!(block.item_index_for_line(24), 32);
+        assert_eq!(block.item_index_for_line(48), 56);
 
         let mut model = TimelineVirtualModel {
             blocks: vec![block],
@@ -29594,36 +29397,31 @@ mod tests {
         ));
         assert!(matches!(
             model.item(1),
-            Some(TimelineVirtualItem::BlockOutputChunk {
-                line_offset: 0,
-                line_count: 24,
-                ..
-            })
+            Some(TimelineVirtualItem::BlockOutputRow { line_offset: 0, .. })
         ));
         assert!(matches!(
             model.item(2),
-            Some(TimelineVirtualItem::BlockOutputChunk {
-                line_offset: 24,
-                line_count: 24,
-                ..
-            })
+            Some(TimelineVirtualItem::BlockOutputRow { line_offset: 1, .. })
         ));
         assert!(matches!(
             model.item(3),
-            Some(TimelineVirtualItem::BlockOutputChunk {
+            Some(TimelineVirtualItem::BlockOutputRow { line_offset: 2, .. })
+        ));
+        assert!(matches!(
+            model.item(49),
+            Some(TimelineVirtualItem::BlockOutputRow {
                 line_offset: 48,
-                line_count: 1,
                 ..
             })
         ));
         assert!(matches!(
-            model.item(4),
+            model.item(50),
             Some(TimelineVirtualItem::BlockFooter(_))
         ));
     }
 
     #[test]
-    fn logical_chunks_do_not_split_a_soft_wrapped_line() {
+    fn row_items_keep_every_source_line_addressable_and_reflow_joins_units() {
         let mut record = BlockRecord::submitted(
             SessionId::new(),
             PaneId::new(),
@@ -29644,27 +29442,9 @@ mod tests {
         record.output_total_lines = 30;
         record.complete(Some(0), None);
         let output = TimelineOutputStorage::in_memory(Arc::clone(&record.output));
-        let chunks = logical_output_chunks(&output, false).expect("logical chunks");
-        let mut boundaries = vec![0usize];
-        boundaries.extend(chunks.iter().map(|range| range.start).skip(1));
-        boundaries.push(30);
-        assert!(
-            boundaries
-                .iter()
-                .all(|boundary| !(22 < *boundary && *boundary < 26)),
-            "a chunk boundary split the wrapped unit: {chunks:?}"
-        );
-        assert_ne!(
-            chunks.first(),
-            Some(&(0..24)),
-            "fixed 24-row layout was used"
-        );
-        let owner = chunks
-            .iter()
-            .find(|range| range.contains(&22))
-            .expect("the wrapped unit has an owning chunk");
-        let reflowed = reflow_output_chunk_rows(&output, owner.start, owner.len(), 200)
-            .expect("the owning chunk is resident");
+        // Every source row is addressable even when logical units span several rows.
+        let reflowed =
+            reflow_output_chunk_rows(&output, 22, 4, 200).expect("the wrapped unit is resident");
         assert!(
             reflowed
                 .iter()
@@ -29678,14 +29458,38 @@ mod tests {
     }
 
     #[test]
-    fn large_or_running_output_keeps_uniform_chunk_ranges() {
-        let output = TimelineOutputStorage::in_memory(Arc::new(
+    fn large_output_uses_one_row_per_line() {
+        let mut record = BlockRecord::submitted(
+            SessionId::new(),
+            PaneId::new(),
+            "seq".to_owned(),
+            CommandSource::Typed,
+            None,
+            0,
+        );
+        record.output = Arc::new(
             (0..4_097)
                 .map(|index| test_styled_line(&format!("line-{index}")))
                 .collect(),
-        ));
-        assert!(logical_output_chunks(&output, false).is_none());
-        assert!(logical_output_chunks(&output, true).is_none());
+        );
+        record.complete(Some(0), None);
+        let output = TimelineOutputStorage::in_memory(Arc::clone(&record.output));
+        let block = TimelineVirtualBlock {
+            record: Arc::new(record),
+            output,
+            output_start_line: 0,
+            output_total_lines: 4_097,
+            output_generation: 1,
+            terminal_columns: None,
+            item_start: 0,
+            collapsed: false,
+            presentation_signature: 0,
+            filter_query: None,
+            filter_source_lines: 4_097,
+        };
+        assert_eq!(block.item_count(), 4_099);
+        assert_eq!(block.item_index_for_line(4_096), 4_097);
+        assert_eq!(block.footer_index(), 4_098);
     }
 
     #[test]

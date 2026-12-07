@@ -1,3 +1,12 @@
+# Iteration 149 — line-exact timeline, one row per item and no placeholder rows
+
+- **One output line is one timeline item.** The 24-row chunk model (`TIMELINE_OUTPUT_CHUNK_LINES`, logical chunk ranges, `output_chunks`) is gone. `TimelineVirtualItem::BlockOutputRow { line_offset }` maps a source row directly to a list item, so `item_index_for_line` is arithmetic and scroll anchors count rows instead of chunks. The old chunk tests were migrated to row math.
+- **The footer and cold rows no longer change the measured height after paint.** The block footer is a fixed 12 px band (32 px for the Warp running block); retention/truncation/collapse facts moved into a hover tooltip on a compact `…` badge. Cold pages reserve one line and paint no text — `"Loading history…"` and `"N retained output lines are not materialized"` are removed from the timeline.
+- **Scroll-to-bottom is exact.** Tail following uses GPUI’s `scroll_to_end` sentinel against the source-row item count; `seq 1 200000` lands on the last line on the first attempt, and a running `seq 1 4000000` keeps its live tail without a materialization notice.
+- **Reflow, paging and rich glyphs keep their existing contracts.** Completed blocks are re-wrapped by the pane-owned reflow pass into physical rows at the current width; the durable store still serves rows on demand; the rich path keeps per-cell grid fragments so fallback glyphs stay pinned.
+- **`ListState` stays, `uniform_list` is deferred to Milestone A2.** The block header is still fixed 38 px chrome, so a uniform row list would be a product change; 149 removes every *unknown* height and uses the native bottom sentinel instead. The A2 canvas decision is recorded in ADR 0042.
+- Gates: `fmt --all`, workspace clippy `-D warnings`, `skills`/`mascot` feature clippy, `test --workspace`, static validation and the visual harness with a 200k-line tail, a running 4M-line tail, a resize and a split.
+
 # Iteration 148 — minimal chrome, Horizon themes, vertical tabs and opt-in Lua
 
 - **Lua and skills compile out of the default binary.** `nexus-skills` is an optional dependency behind the `skills` Cargo feature (forwarded from `nexus-app`), and `SkillsConfig::default().enabled = false` keeps the runtime off even when it is compiled in. The default `cargo tree -p nexus-ui` contains no `nexus-skills`/`mlua`; `--features skills` restores the picker, mini-apps, settings rows and commands.

@@ -210,6 +210,32 @@ def iteration_148_contracts() -> None:
         fail("iteration-148 contract: tab titles no longer resolve from the focused pane")
 
 
+def iteration_149_contracts() -> None:
+    """Guard the line-exact timeline: one row per item, no chunk ranges, no placeholder rows."""
+    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(encoding="utf-8", errors="replace")
+
+    for marker in ("BlockOutputRow", "fn item_index_for_line", "virtual-block-footer-details"):
+        if marker not in pane:
+            fail(f"iteration-149 contract: line timeline lost marker {marker!r}")
+    for forbidden in (
+        "TIMELINE_OUTPUT_CHUNK_LINES",
+        "logical_output_chunks",
+        "BlockOutputChunk",
+        "output_chunks",
+        "output_chunk_range",
+        "rebuild_output_chunks",
+    ):
+        if forbidden in pane:
+            fail(f"iteration-149 contract: the old 24-row chunk model returned ({forbidden!r})")
+    for forbidden in (
+        "retained but not materialized",
+        "retained output lines are not materialized",
+        "Loading history",
+    ):
+        if forbidden in pane:
+            fail(f"iteration-149 contract: a height-changing placeholder row returned ({forbidden!r})")
+
+
 def rust_source_sanity() -> None:
     unfinished = re.compile(r"\b(?:todo|unimplemented)!\s*\(|panic!\s*\(\s*\"not implemented", re.I)
     rust_paths = [
@@ -1038,6 +1064,7 @@ def main() -> int:
     iteration_25_contracts()
     iteration_26_contracts()
     iteration_148_contracts()
+    iteration_149_contracts()
     rust_source_sanity()
     required_assets()
     shell_syntax()
