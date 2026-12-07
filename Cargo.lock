@@ -4395,6 +4395,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexus-vt-bench"
+version = "0.3.0"
+dependencies = [
+ "flume",
+ "nexus-domain",
+ "nexus-session",
+ "serde_json",
+]
+
+[[package]]
 name = "nexus-vt-engine"
 version = "0.3.0"
 
