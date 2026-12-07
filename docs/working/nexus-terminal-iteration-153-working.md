@@ -269,7 +269,7 @@ and an 8.95 s 5 000-row block tail before the render-state bulk path and oversca
   | Target | `vt-ghostty` in release | Fallback |
   |---|---|---|
   | macOS arm64/x86_64 | yes (universal xcframework) | build without the feature ships alacritty |
-  | Windows x86_64/aarch64 | no: the 1.0.2 prebuilt is windows-gnu and MSVC link fails with LNK1143 | Windows ships alacritty |
+  | Windows x86_64/aarch64 | yes, via `ghostty-vt.dll` + import library | build without the feature ships alacritty |
   | Linux x86_64/aarch64 | yes when Zig staging is available in CI, else no | same |
 
 - Add `VtEngineKind::effective(available: bool)` **next to `with_environment_override` in
@@ -296,13 +296,30 @@ and an 8.95 s 5 000-row block tail before the render-state bulk path and oversca
   (`libghostty-vt` 1.0.x → 1.1) before pinning.
 - Record the packaging/signing recipe and licence audit in `docs/adr/0046-*`.
 
+## Windows link path (verified 2026-12-08)
+
+The 1.0.2 static archive is `windows-gnu` and MSVC rejects its `compiler_rt.obj` (LNK1143). The same
+release ships `ghostty-vt.dll` + `ghostty-vt.lib`; that import library is plain COFF and links:
+
+- `rust-lld -flavor link /entry:main /nodefaultlib t.obj ghostty-vt.lib` produced a PE32+ image, so
+  the MSVC-compatible linker accepts the import library.
+- `scripts/prepare-libghostty-vt.sh` now stages `lib/ghostty-vt.lib` + `bin/ghostty-vt.dll`;
+  `nexus-vt-ghostty/build.rs` links `dylib=ghostty-vt` on Windows and `scripts/cargo-nexus.sh` puts
+  `bin` on `PATH` for test binaries.
+- Local MSVC bench (`D:\Xeon\dev\terminal_warp2`, Rust 1.99.1 + VS 2022): 5 unit tests and 2
+  conformance tests pass in 6 s warm.
+- CI `vt-ghostty` matrix is macOS/Ubuntu/Windows; the silent `windows-fallback` job is removed.
+  Linux additionally installs `pkg-config libfontconfig1-dev libfreetype6-dev libwayland-dev
+  libxkbcommon-dev` (verified in Docker: all four `.pc` files resolve).
+
 ## 5. Acceptance checklist
 
 - [x] `scripts/bench-vt-engines.sh` runs both layers and emits JSON + Markdown.
 - [x] `crates/nexus-vt-ghostty/tests/conformance.rs` actually runs all 14 corpus cases against both
   engines; documented divergences are explicit.
 - [x] Threshold table from §3.3 is met on macOS under the accepted absolute budgets (§3.4); the
-  engine layer is recorded on macOS. Linux/Windows run through the manual CI matrix.
+  engine layer is recorded on macOS. Linux runs in the CI matrix; Windows is verified on the local
+  MSVC bench (`scripts/windows-check.sh`).
 - [x] CI corpus is configured on every target that ships Ghostty; the 146 TODO and stale comments are
   gone.
 - [x] Config clamps unavailable Ghostty to alacritty via `VtEngineKind::effective`; the fallback

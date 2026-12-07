@@ -21,6 +21,35 @@ cargo clippy --workspace --all-targets -- -D warnings
 python3 scripts/static-validate.py
 ```
 
+## Windows bench (local network)
+
+`scripts/windows-check.sh` drives a Windows machine over SSH. The bench is a test target, not a
+second source of truth: `main` is edited on macOS and the bench is moved to the requested commit.
+
+```bash
+scripts/windows-check.sh --mode corpus        # conformance corpus + unit tests (warm: seconds)
+scripts/windows-check.sh --mode app           # build nexus-app with vt-ghostty
+scripts/windows-check.sh --mode all --ref win/topic
+```
+
+Defaults come from `NEXUS_WIN_HOST`, `NEXUS_WIN_USER`, `NEXUS_WIN_REPO`, `NEXUS_WIN_BASH`.
+Windows links the published `ghostty-vt.dll` through its import library; the static archive in the
+same release is windows-gnu and MSVC rejects it (LNK1143).
+
+### Branching
+
+- `main` is the source of truth and is only edited on macOS.
+- Windows experiments use a short-lived `win/<topic>` branch; rebase it onto `origin/main` before
+  merging, then squash-merge. Do not keep a long-lived `platform/windows` branch.
+- Windows never pushes to `main`.
+
+### Future guardrails
+
+While the repository is a temporary working copy these stay off. Once it is a normal public
+repository, enable:
+- branch protection on `main` with the `rust` and `vt-ghostty` checks required;
+- a pre-push hook on the Windows bench that rejects `git push origin main`.
+
 ## Design constraints
 
 - Never write to PTY from GPUI callbacks.

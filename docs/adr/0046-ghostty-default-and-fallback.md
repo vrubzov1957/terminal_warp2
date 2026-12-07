@@ -92,11 +92,37 @@ contract is an absolute budget, so the accepted gate is:
 
 This revision is deliberate and evidence-based; it is not a relaxation to hide a visible regression.
 
+## Artifact strategy per platform (evaluated in 153)
+
+The goal is ABI-correct artifacts with the least CI and supply-chain risk, not one build recipe for
+everyone. The conformance corpus is the cross-platform contract; the artifact source may differ.
+
+| Target | Artifact | Why |
+|---|---|---|
+| macOS arm64 + x86_64 | Download the official universal xcframework | Apple-signed, static, ABI-matched to the system clang, no Zig in product CI, one archive covers both slices. A local source build would add signing/notarisation work and a second compiler to trust. |
+| Linux x86_64 + aarch64 | Build from the signed source/deps tarballs with pinned Zig | No official prebuilt exists. Build once in a dedicated job, pinned to Zig 0.17.1 and an old glibc target (`x86_64-linux-gnu.2.17` / `aarch64-linux-gnu.2.17`, `-Dcpu=baseline`), publish the archive with a SHA256 manifest, and let product/test jobs download it. Rebuilding in every job is slow and lets the host glibc leak into the artifact. |
+| Windows x86_64 + aarch64 | Download the published zip and link `ghostty-vt.dll` through its import library | The static archive in that zip is `windows-gnu` and MSVC rejects its `compiler_rt.obj` (LNK1143). The same release ships `ghostty-vt.dll` + `ghostty-vt.lib`; the import library is plain COFF, links with `link.exe`/`lld-link`, and the DLL imports only UCRT/Kernel32. Verified with `rust-lld -flavor link`, then by the Windows CI job and the local bench (5 unit tests + 2 conformance tests). Packaging is one DLL next to the executable. A MSVC source build remains an alternative, not a requirement. |
+
+Rules that follow from this:
+
+- Product builds must never build Zig from source; on Linux they may download the pinned Zig
+  binary only in the artifact job.
+- Every downloaded or built archive is SHA256-verified and recorded with version, target, Zig
+  version and build flags.
+- Do not switch the Windows app to `windows-gnu` only to reuse the published static archive; the
+  Windows toolchain/portable-pty patch is an MSVC contract and changing it is a product decision.
+- Windows links dynamically: `prepare-libghostty-vt.sh` stages the import library and the DLL, the
+  build script links `dylib=ghostty-vt`, and the wrapper puts the DLL directory on `PATH` so test
+  binaries start. The `windows-gnu` static archive must not be linked by MSVC.
+- A version bump (`1.0.x` to `1.1`) reruns the corpus and `scripts/bench-vt-engines.sh` before the
+  new artifact is pinned.
+
 ## Consequences
 
-- New installs use Ghostty on macOS and on Linux builds that link the library. Windows currently
-  ships the alacritty fallback because the published archive is not MSVC-linkable; the CI job keeps
-  that fallback build green.
+- New installs use Ghostty on macOS and on Linux builds that link the library. Windows CI links and
+  tests the DLL through the import library; packaging the DLL next to the executable is the last
+  step before Windows can ship Ghostty, and until then the alacritty fallback remains the product
+  default there.
 - Users can return to alacritty with `NEXUS_VT_ENGINE=alacritty` or the Terminal settings toggle.
   The toggle applies to new panes; existing panes keep the engine they were created with.
 - The alacritty crate, its patch and its tests remain compiled and green in every configuration. They
