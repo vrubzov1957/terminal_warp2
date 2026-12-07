@@ -1,13 +1,18 @@
 # Roadmap: iterations 152–158 (after 151 + follow-up)
 
-> **Document status: ACTIVE — 152 is closed (`7c86022`); 153 is next.**
+> **Document status: ACTIVE — 152 (`7c86022`) and 153 (`f5758ee`, CI follow-ups `1864961`/`87d8c46`)
+> are closed; 154 is next.**
 > Written 2026-12-07 after `f8f5d26` (151 + split follow-up); revalidated after 152. Each iteration
 > gets its own working document (152–156 exist) and its own report/ADR. Dates are expressed as order
 > and effort, not calendar promises; a gate that fails moves the iteration, it does not get skipped.
 
 ## 1. Where we are
 
-Iteration 151 is closed. Iteration 152 is also closed (`7c86022`): kind-aware local/SSH/project
+Iteration 151 is closed. Iteration 152 is closed (`7c86022`) and iteration 153 is closed
+(`f5758ee`, with the `macos-latest` and root-lockfile CI fixes in `1864961`/`87d8c46`): Ghostty is
+the default in builds that link it, the alacritty fallback stays first-class, the differential corpus
+and a macOS/Ubuntu/Windows CI matrix are the gate, and the benchmark tool records the engine and app
+tables. Iteration 152 shipped kind-aware local/SSH/project
 splits with homogeneous tabs, schema-3 restore, the relaunch harness, compact composer-attached
 search, the full-width Hosts page, content-sized tab slots with a 1/2/6/12 test, four-pane equal
 splits, click-focus ownership, the opt-in (`side-panel` feature) right panel, and the 200k-line
