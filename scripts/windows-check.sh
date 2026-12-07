@@ -8,10 +8,11 @@ set -euo pipefail
 # log back. Windows never pushes to `main`; experiments use a short-lived `win/<topic>` branch.
 #
 # Usage:
-#   scripts/windows-check.sh [--mode corpus|app|all] [--ref REF] [--force] [--no-sync]
+#   scripts/windows-check.sh [--mode corpus|app|package|all] [--ref REF] [--force] [--no-sync]
 #
 #   --mode corpus   differential conformance corpus + nexus-vt-ghostty unit tests (default)
 #   --mode app      build nexus-app with the Ghostty backend
+#   --mode package  run scripts/package-windows.sh and stage ghostty-vt.dll next to the exe
 #   --mode all      corpus, then the app build
 #   --ref REF       commit/branch to test (default origin/main)
 #   --force         discard tracked changes on the bench before switching
@@ -46,7 +47,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$MODE" in
-  corpus | app | all) ;;
+  corpus | app | package | all) ;;
   *) echo "[windows-check] --mode must be corpus, app or all" >&2; exit 2 ;;
 esac
 
@@ -61,6 +62,7 @@ jobs=()
 case "$MODE" in
   corpus) jobs+=("corpus") ;;
   app) jobs+=("app") ;;
+  package) jobs+=("package") ;;
   all) jobs+=("corpus" "app") ;;
 esac
 
@@ -91,6 +93,13 @@ NEXUS_LIBGHOSTTY_VT=1 scripts/cargo-nexus.sh test -p nexus-vt-ghostty --features
       run_script+="
 echo '[windows-check] app: nexus-app with the Ghostty backend'
 NEXUS_LIBGHOSTTY_VT=1 scripts/cargo-nexus.sh build -p nexus-app --features visual-test-capture,vt-ghostty
+"
+      ;;
+    package)
+      run_script+="
+echo '[windows-check] package: portable Windows folder with ghostty-vt.dll'
+scripts/package-windows.sh
+ls -la 'dist/Nexus Terminal/ghostty-vt.dll'
 "
       ;;
   esac

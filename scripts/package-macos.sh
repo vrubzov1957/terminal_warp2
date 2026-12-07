@@ -48,7 +48,10 @@ cd "$ROOT"
 if ! "$ROOT/scripts/prepare-cactus-needle.sh"; then
   echo "[nexus-cactus] packaging without local command tips" >&2
 fi
-"$ROOT/scripts/cargo-nexus.sh" build -p nexus-app --release
+# Ship the Ghostty engine: stage the signed universal xcframework and compile the feature so
+# `default_vt_engine()` selects Ghostty. The alacritty path stays compiled as the fallback.
+export NEXUS_LIBGHOSTTY_VT=1
+"$ROOT/scripts/cargo-nexus.sh" build -p nexus-app --release --features vt-ghostty
 
 rm -rf "$BUNDLE"
 mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources"

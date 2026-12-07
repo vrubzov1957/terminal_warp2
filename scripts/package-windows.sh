@@ -66,14 +66,24 @@ if ! "$ROOT/scripts/prepare-cactus-needle.sh"; then
   echo "[nexus-cactus] packaging without local command tips" >&2
 fi
 
+# Ship the Ghostty engine. Windows links the published DLL through its import library; the
+# windows-gnu static archive cannot be linked by MSVC (LNK1143).
+GHOSTTY_VT_DIR="$("$ROOT/scripts/prepare-libghostty-vt.sh")"
+GHOSTTY_VT_DLL="$GHOSTTY_VT_DIR/bin/ghostty-vt.dll"
+[[ -s "$GHOSTTY_VT_DLL" ]] ||
+  fail "staged libghostty-vt is missing $GHOSTTY_VT_DLL" "run scripts/prepare-libghostty-vt.sh manually and inspect its output"
+export NEXUS_LIBGHOSTTY_VT=1
+export GHOSTTY_VT_LIB_DIR="$GHOSTTY_VT_DIR/lib"
+
 # The release build is where GPUI compiles its HLSL shaders, which needs the Windows SDK's
 # fxc.exe. toolchain.sh discovers it (GPUI only probes one hardcoded SDK version).
-"$ROOT/scripts/cargo-nexus.sh" build --locked -p nexus-app --release
+"$ROOT/scripts/cargo-nexus.sh" build --locked -p nexus-app --release --features vt-ghostty
 [[ -s "$EXE" ]] || fail "release build did not produce $EXE" "inspect the cargo output above"
 
 rm -rf "$STAGE"
 mkdir -p "$RESOURCES" "$STAGE/licenses"
 cp "$EXE" "$STAGE/nexus-terminal.exe"
+cp "$GHOSTTY_VT_DLL" "$STAGE/ghostty-vt.dll"
 
 # Bundle payloads. Themes, shell-integration and the mascot frames are compiled into the
 # executable via include_str!/include_bytes!, but they are staged here as well so the portable
@@ -166,6 +176,7 @@ so you can delete or move this folder at any time.
 Layout
 ------
   nexus-terminal.exe        the application
+  ghostty-vt.dll            libghostty-vt runtime (required next to the exe)
   Resources/skills          bundled skill catalog
   Resources/themes          themes
   Resources/shell-integration  shell integration scripts

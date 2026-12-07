@@ -316,6 +316,25 @@ release ships `ghostty-vt.dll` + `ghostty-vt.lib`; that import library is plain 
   libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev` (verified in Docker: every `.pc` resolves and
   `-lxcb` / `-lxkbcommon-x11` have their development symlinks).
 
+## Release packaging (2026-12-08)
+
+- `scripts/package-macos.sh` exports `NEXUS_LIBGHOSTTY_VT=1` and builds
+  `nexus-app --release --features vt-ghostty`; `prepare-libghostty-vt.sh` stages the signed
+  universal xcframework before compile. `release.yml` uses `macos-latest` because the account
+  rejects `macos-14`.
+- `scripts/package-windows.sh` stages the import library + DLL, builds with `vt-ghostty` and copies
+  `ghostty-vt.dll` next to `nexus-terminal.exe`; the portable README documents the file.
+- Both bundles still compile the alacritty path and honour `NEXUS_VT_ENGINE=alacritty`.
+
+## Line-based rendering status
+
+The 148 track's milestone A (one line-based `TerminalCanvas`) is **not shipped**. What is shipped:
+rows are shaped as logical lines (`shape_line`) and the scene painter batches background,
+decoration and glyph spans per row instead of one quad per character. The grid still lives in the
+gpui `ListState` timeline, so scrolling is a pixel offset with native momentum, not line-snapped
+scrolling. The roadmap keeps the A2 visible-row canvas at iteration 157, conditional on the 153
+measurements; 153 is inside every budget, so the canvas is not currently demanded.
+
 ## 5. Acceptance checklist
 
 - [x] `scripts/bench-vt-engines.sh` runs both layers and emits JSON + Markdown.

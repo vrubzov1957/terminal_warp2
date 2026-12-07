@@ -68,6 +68,8 @@ gone.
 - `scripts/bench-vt-engines.sh` — new two-layer wrapper; `scripts/prepare-libghostty-vt.sh` comment.
 - `.github/workflows/ci.yml` — `vt-ghostty` matrix, Linux link packages, static validation, `macos-latest`.
 - `scripts/windows-check.sh` — SSH bench driver for the Windows machine (sync + corpus + app build).
+- `scripts/package-macos.sh`, `scripts/package-windows.sh`, `.github/workflows/release.yml` —
+  release bundles now compile `vt-ghostty`; Windows stages `ghostty-vt.dll` next to the exe.
 - `docs/adr/0046-ghostty-default-and-fallback.md` — decision, measurements, rollback.
 - `docs/working/nexus-terminal-iteration-153-working.md`, `CHANGELOG.md` — record.
 - `scripts/static-validate.py` — `iteration_153_contracts`.
@@ -90,7 +92,10 @@ gone.
   range is not wired in 153.
 - **Windows links dynamically.** The 1.0.2 static archive is windows-gnu and MSVC rejects it
   (LNK1143); the same release ships an import library and a DLL that `link.exe` accepts. CI and the
-  local bench prove the link; packaging the DLL next to the executable is a separate step.
+  local bench prove the link; the release packaging copies the DLL next to the executable.
+- **Line-based renderer stays incremental.** Text is already shaped per logical line and painted in
+  batched spans, but the grid still uses the gpui `ListState` timeline, so scrolling is a pixel
+  offset with native momentum. The single `TerminalCanvas` stays a conditional 157 item.
 
 ## Verification
 
@@ -116,6 +121,8 @@ gone.
   GitHub macOS runner-capacity failure), Ghostty Ubuntu and Ghostty Windows all green.
 - Windows MSVC bench (`scripts/windows-check.sh`): 5 unit + 2 conformance tests pass in 6 s warm;
   `nexus-app` with `vt-ghostty` builds in 7m21s and `nexus-terminal.exe` imports `ghostty-vt.dll`.
+- Release packaging: `package-macos.sh` builds `--features vt-ghostty` with the staged xcframework;
+  `package-windows.sh` copies `ghostty-vt.dll` next to `nexus-terminal.exe` (verified on the bench).
 - Linux link check in Docker: `pkg-config` resolves fontconfig, freetype2, wayland-client,
   wayland-cursor, xkbcommon and xkbcommon-x11; `-lxcb` and `-lxkbcommon-x11` symlinks exist.
 
@@ -159,8 +166,8 @@ python3 scripts/static-validate.py
 - Accepted limits: a history range deeper than 65 535 rows keeps the per-row Ghostty path; pointer
   drags and a true mixed-kind tab are still not product shapes (iterations 152 and ADR 0045); the
   Linux/Windows app-layer benchmark is not executed, only the corpus and the app build.
-- Windows packaging must copy `ghostty-vt.dll` next to `nexus-terminal.exe`; there is no Windows
-  packaging script yet.
+- The release bundles now include Ghostty; the first packaged build still needs a manual smoke
+  run on each OS before it replaces the alacritty-only artifact.
 - Re-run `scripts/bench-vt-engines.sh` before pinning `libghostty-vt` 1.1 and compare the same table.
 - Iteration 154 (sessions) should build on a settled engine default; the daemon does not need to
   carry two engines.
