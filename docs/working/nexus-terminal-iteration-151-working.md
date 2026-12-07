@@ -227,3 +227,45 @@ Every request is implemented in the working tree; gates and evidence are in the 
 | visual: palette (Horizon) | `/tmp/nexus-visual-151-palette2/palette.png` |
 | visual: palette (Horizon Bright) | `/tmp/nexus-visual-151-palette-bright4/initial.png` |
 | visual: new tab | `/tmp/nexus-visual-151-tabs/t5.png` |
+
+## 12. Follow-up: split end-flicker root cause (post-commit)
+
+The commit `1641653` shipped the near-target PTY flush, but the maintainer still saw the split
+"not deciding on its position" with two or three jumps and a 12–24 px empty strip right of the right
+pane. The visual harness cannot record a 200 ms spring at 60 Hz in the debug build, so the
+investigation used the self-capture frames plus temporary `NEXUS_SPLIT_DEBUG` instrumentation of:
+
+- each pane's card/body bounds,
+- the split slots and their `flex_grow` weights,
+- the divider bounds and the split container bounds.
+
+### Evidence
+
+- Bad frames had slot widths summing to 913 px in a 940 px container: `452.0 + 461.0`,
+  `456.5 + 456.5`, `439.5 + 473.5` — always exactly 12 px short.
+- The 12 px equals the two 6 px row gaps. taffy 0.13 only distributes all free space when
+  `sum(flex_grow) >= 1.0`; below that it multiplies the initial free space by the sum and subtracts
+  the gaps again, leaving the remainder at the end of the row.
+- The two independent child springs converge to `0.5 + 0.5`, which in `f32` is repeatedly
+  `0.99999994`. That is the entire trigger; no stale styles were involved.
+
+### Fix
+
+- `split_grow_factors(weights)` scales the factors to `SPLIT_GROW_TOTAL = 2.0`, preserving the
+  animated ratio and guaranteeing the full-fill branch. The raw weights are never passed to
+  `flex_grow`. Applies to both axes and to 3+ children.
+- The empty SSH connection overlay placeholder became `absolute().inset_0()`; a placeholder for an
+  overlay must never be a flex sibling of the pane tree.
+- Three unit tests cover the threshold (including `0.49999994 + 0.50000006`), ratio preservation and
+  degenerate inputs.
+
+### Verification
+
+- Three instrumented split runs: 58 rendered frames, zero frames with a short row.
+- `/tmp/nexus-split-clean`: 40 captured horizontal-split frames, the right card's border is at the
+  container edge in every frame.
+- `/tmp/nexus-split-v`: vertical split, the bottom card border stays at the window edge in every
+  captured frame, including the mid-animation frame.
+- Frame cadence during capture (~100 ms) is the self-capture cost of `render_to_image` + PNG encode
+  in the debug build, not the interactive frame rate; removing the instrumentation restored the
+  normal cadence.

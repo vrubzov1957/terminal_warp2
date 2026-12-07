@@ -56,6 +56,17 @@ the motion stopped. The flush now runs when every spring is within 0.4 % of its 
 (`SpringValue::near_target`), while the divider still has a few pixels to travel. The exact-settle
 path remains the final authority; `reduce_motion` still snaps.
 
+The remaining visible "completion flicker" had a different cause, found by recording frames and
+instrumenting the layout: taffy (GPUI's layout engine) only distributes the whole free space when
+the sum of a row's `flex_grow` factors is at least `1.0`. Two independent child springs converge to
+`0.5 + 0.5`, which is repeatedly `0.99999994` in `f32`; that sum takes taffy's partial-fill branch,
+which subtracts the row gaps a second time and leaves a gap-sized (12 px) hole at the end of the
+row. The hole appears at the right edge of the right pane — the scrollbar edge — for a frame or two,
+which reads as the pane "not deciding on a position". The render now normalizes the child factors to
+`SPLIT_GROW_TOTAL = 2.0` (`split_grow_factors`), preserving the animated ratio while guaranteeing
+the layout branch that fills the container. This applies to both axes; no raw spring position is
+ever handed to `flex_grow`.
+
 ### 5. Theme is a product palette, including gpui-component widgets
 
 The command palette painted `cx.theme().popover`, which stayed the library default near-black
@@ -86,3 +97,9 @@ keeps the change reversible without a second composer shape.
   but the rail does not animate individual rows in this iteration.
 - The palette must be re-synced on any future theme source that bypasses `apply_product_theme`.
 - The active/inactive pill still reserves the close-button hit box, so titles never slide under `×`.
+- Any animated flex layout in the workspace must go through `split_grow_factors` (or an equivalent
+  normalization): raw spring positions can sum to just below `1.0` and make taffy leave a gap-sized
+  hole at the end of the row. Tab presence springs are not flex-grow inside a gapped row, so they
+  keep using raw positions.
+- Scrollbars stay pane-owned overlays: a pane's `Scrollbar` never participates in layout and no
+  ancestor may reserve a global gutter, otherwise the same class of width jump returns.

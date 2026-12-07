@@ -7679,10 +7679,16 @@ impl WorkspaceView {
 
     fn render_ssh_connection_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(tab) = self.tabs.get(self.active_tab) else {
-            return div().id("empty-ssh-connection-overlay");
+            return div()
+                .id("empty-ssh-connection-overlay")
+                .absolute()
+                .inset_0();
         };
         let Some(host_id) = tab.ssh_host_id else {
-            return div().id("empty-ssh-connection-overlay");
+            return div()
+                .id("empty-ssh-connection-overlay")
+                .absolute()
+                .inset_0();
         };
         let pane_status = tab.active_pane().read(cx).status();
         let connection_status = self
@@ -9320,6 +9326,10 @@ impl WorkspaceView {
                         spring.position().max(0.001)
                     })
                     .collect();
+                // Layout gets normalized factors, never the raw spring positions: two springs that
+                // sum to `0.99999994` make taffy double-subtract the gaps and leave a 12 px hole at
+                // the end of the row (the split-completion flicker at the scrollbar edge).
+                let grows = split_grow_factors(&weights);
                 if moving {
                     window.request_animation_frame();
                 }
@@ -9355,9 +9365,9 @@ impl WorkspaceView {
                     }
                     visible_children += 1;
                     let weight = if visible_total == 1 {
-                        1.0
+                        SPLIT_GROW_TOTAL
                     } else {
-                        weights.get(index).copied().unwrap_or(1.0)
+                        grows.get(index).copied().unwrap_or(SPLIT_GROW_TOTAL)
                     };
                     if visible_children > 1 {
                         container = container.child(Self::render_split_divider(*id, index, *axis));
@@ -13672,6 +13682,45 @@ fn side_panel_visible_for_terminal_surface(
     side_panel_open && !alternate_screen_capture
 }
 
+/// Total flex-grow handed to the layout for one split axis.
+///
+/// taffy only distributes the *whole* free space when the sum of the children's `flex_grow`
+/// factors is at least `1.0`. When the sum lands a float epsilon below `1.0`, taffy takes the
+/// "partial fill" branch, subtracts the row gaps a second time and leaves a gap-sized hole at the
+/// end of the row. Two independent springs converge to `0.5 + 0.5`, which is repeatedly
+/// `0.99999994` in `f32`, so the render must never hand raw spring positions to the layout.
+///
+/// Scaling the factors to a fixed total keeps the on-screen ratio identical while guaranteeing
+/// the layout fills the container. The value is deliberately far from `1.0` so no accumulation
+/// order can dip below the threshold.
+const SPLIT_GROW_TOTAL: f32 = 2.0;
+
+#[allow(clippy::cast_precision_loss)]
+fn split_grow_factors(weights: &[f32]) -> Vec<f32> {
+    if weights.is_empty() {
+        return Vec::new();
+    }
+    let total: f32 = weights
+        .iter()
+        .copied()
+        .filter(|weight| weight.is_finite() && *weight > 0.0)
+        .sum();
+    if total <= 0.0 || !total.is_finite() {
+        return vec![SPLIT_GROW_TOTAL / weights.len() as f32; weights.len()];
+    }
+    let scale = SPLIT_GROW_TOTAL / total;
+    weights
+        .iter()
+        .map(|weight| {
+            if weight.is_finite() && *weight > 0.0 {
+                weight * scale
+            } else {
+                0.0
+            }
+        })
+        .collect()
+}
+
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(feature = "mascot")]
@@ -15785,7 +15834,7 @@ mod tests {
         displayed_ssh_host_platform, ellipsize_end, ellipsize_middle, focused_pane_tab_title,
         format_bytes, human_bytes, inferred_ssh_host_platform, parse_ssh_tags, remote_path_display,
         resolve_user_home, resolved_ssh_host_platform, settings_section_matches,
-        side_panel_visible_for_terminal_surface, ssh_host_matches_query,
+        side_panel_visible_for_terminal_surface, split_grow_factors, ssh_host_matches_query,
         ssh_host_platform_from_remote, ssh_presence_status, tail_tab_title,
     };
     use nexus_domain::AiProviderProfile;
@@ -15796,6 +15845,51 @@ mod tests {
         SshHostPlatform,
     };
     use time::OffsetDateTime;
+
+    #[test]
+    fn split_grow_factors_keep_the_layout_above_the_partial_fill_threshold() {
+        let cases: &[&[f32]] = &[
+            &[0.5, 0.5],
+            &[0.499_999_97, 0.5],
+            &[0.499_999_94, 0.500_000_06],
+            &[0.01, 0.99],
+            &[0.483_1, 0.516_9],
+            &[0.333_3, 0.333_3, 0.333_4],
+        ];
+        for weights in cases {
+            let grows = split_grow_factors(weights);
+            let total: f32 = grows.iter().sum();
+            assert!(
+                total >= 1.0 && total.is_finite(),
+                "layout would take taffy's partial-fill branch for {weights:?}: sum {total}"
+            );
+        }
+    }
+
+    #[test]
+    fn split_grow_factors_preserve_the_visible_ratio() {
+        let weights = [0.2_f32, 0.3, 0.5];
+        let grows = split_grow_factors(&weights);
+        for (weight, grow) in weights.iter().zip(&grows) {
+            let expected = weight / weights.iter().sum::<f32>();
+            let actual = grow / grows.iter().sum::<f32>();
+            assert!(
+                (expected - actual).abs() < 1e-5,
+                "ratio drifted: {weights:?} -> {grows:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn split_grow_factors_handle_degenerate_weights() {
+        let grows = split_grow_factors(&[0.0, 0.0]);
+        assert_eq!(grows.len(), 2);
+        assert!(grows.iter().all(|grow| *grow > 0.0));
+        let grows = split_grow_factors(&[f32::NAN, 0.5, f32::INFINITY]);
+        assert_eq!(grows.len(), 3);
+        assert!(grows.iter().sum::<f32>() >= 1.0);
+        assert!(split_grow_factors(&[]).is_empty());
+    }
 
     fn ssh_host_for_manager_test() -> SshHost {
         SshHost {

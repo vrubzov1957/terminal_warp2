@@ -38,9 +38,16 @@ gesture. Those gaps are listed under “Not done and limitations”.
 9. **Tab add/close animation — done.** Presence springs drive `flex_grow`; `ClosingTabGhost` shrinks
    in the removed slot; ghosts step chrome-wide. Evidence: `/tmp/nexus-visual-151-tabs/t26.png`
    (neighbour width transition before the new pill) and `t5.png` (settled two-pill strip).
-10. **Split completion jerk — done.** Deferred geometry flushes when all springs are within 0.4 % of
-    target (`SpringValue::near_target`), not only at exact settle. Evidence: `motion.rs`,
-    `render_split_node`; the harness capture interval (500 ms) cannot resolve a 200 ms spring.
+10. **Split completion jerk — done, in two stages.** Deferred geometry flushes when all springs are
+    within 0.4 % of target (`SpringValue::near_target`), not only at exact settle. That removed the
+    late reflow but the maintainer still saw a 12 px strip flicker at the scrollbar edge. Frame
+    capture plus temporary layout instrumentation proved the real cause: taffy only fills the row
+    when `sum(flex_grow) >= 1.0`, and the two child springs can sum to `0.99999994`, which makes it
+    subtract the gaps twice and leave a gap-sized hole. `split_grow_factors` now normalizes the
+    factors to `SPLIT_GROW_TOTAL = 2.0` for both axes. Evidence: `motion.rs`,
+    `workspace.rs::split_grow_factors` and its three unit tests, `/tmp/nexus-split-clean` (40
+    captured split frames, zero short rows) and `/tmp/nexus-split-v` (vertical split, bottom edge
+    fixed through the animation).
 11. **cwd opens the system file manager — done.** Clickable cwd chip calls
     `reveal_in_file_manager`; handler is not attached for tabs with `ssh_host_id`.
 12. **`Esc` closes `Cmd+P` — done.** Root `capture_key_down` closes the palette and restores terminal
@@ -70,6 +77,7 @@ gesture. Those gaps are listed under “Not done and limitations”.
 | `crates/nexus-ui/src/pane.rs` | modified | `chrome_overlay_owns_focus`, `open_git_review_at`, `git_repository_root`, Cactus gate, smaller diff typography |
 | `crates/nexus-ui/src/theme.rs` | modified | `apply_component_theme` for gpui-component colors/tokens |
 | `crates/nexus-ui/src/motion.rs` | modified | `SpringValue::near_target` for the early split flush |
+| `crates/nexus-ui/src/workspace.rs` | modified | Follow-up: `split_grow_factors`/`SPLIT_GROW_TOTAL` keep the split layout above taffy's partial-fill threshold; the empty SSH overlay placeholder is absolute |
 | `crates/nexus-ui/src/actions.rs` | modified | Palette command renamed to `Toggle Classic / Blocks` |
 | `crates/nexus-ui/src/lib.rs` | modified | Re-export `apply_component_theme` |
 | `crates/nexus-ui/Cargo.toml` | modified | `cactus` feature |
@@ -158,11 +166,23 @@ NEXUS_VISUAL_TEST_SKIP_BUILD=1 scripts/visual-test.sh --out /tmp/nexus-visual-15
 |---|---|---|
 | Pointer-driven flows (cwd, Git pill, icon buttons) automated | Harness dispatches actions, not clicks | `scripts/visual_test.py` |
 | Palette typing/`Esc` end-to-end | No key injection in the harness | `render()` capture + `chrome_overlay_owns_focus` |
-| Split jerk frame-by-frame proof | Captures are 500 ms apart; the spring is ~200 ms | `motion.rs`, `render_split_node` |
+| Split end-flicker regression as an automated layout assertion | The harness cannot inject a 120 Hz layout sequence; the threshold is unit-tested and frame-captured instead | `split_grow_factors` tests, `/tmp/nexus-split-clean` |
+| Vertical split mid-animation frame-by-frame proof | Self-capture tops out at ~10 fps in the debug build | `/tmp/nexus-split-v` (bottom edge fixed at y=1178 in every captured frame) |
 | Tab colour strip screenshot | No scripted tab-colour assignment | `TabColor::strip` unit test |
 | Vertical row add/close width animation | Rail renders rows directly; ghosts settle but rows snap | ADR 0044 consequences |
 | Fullscreen inset exercised | Harness runs a windowed window | `traffic_light_inset` reads `window.is_fullscreen()` |
 | Cactus code fully removed from the default binary | State machine stays compiled but inert | `CACTUS_RECOMMENDATIONS` |
+
+## Follow-up after commit 1641653
+
+The maintainer reported that the split still "could not decide on its position" at the end: two or
+three jumps and a 12–24 px empty strip to the right of the right pane. Temporary instrumentation of
+the pane bounds, split slots, divider and container showed the split container declaring 940 px while
+the two slots only claimed 913 px. The gap equals the row gaps, which is taffy's partial-fill branch:
+`sum(flex_grow) = 0.99999994` makes taffy multiply the initial free space by the sum and subtract the
+gaps again. The fix normalizes every split axis' grow factors to a fixed total, so the layout always
+takes the full-fill branch while the animated ratio is unchanged. The empty SSH overlay placeholder
+was also made absolute so a non-visible overlay can never participate in the row.
 
 ## Notes for the next iteration
 

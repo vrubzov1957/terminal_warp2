@@ -148,6 +148,8 @@ class Session:
     actions: list[str] = field(default_factory=list)
     resize_spec: str | None = None
     chunks: list[bytes] = field(default_factory=list)
+    capture_interval_ms: int = 500
+    capture_limit: int = 240
     master: int | None = None
     pid: int = -1
     done: threading.Event = field(default_factory=threading.Event)
@@ -179,8 +181,8 @@ class Session:
             XDG_CACHE_HOME=str(self.home / ".cache"),
             NEXUS_VISUAL_TEST="1",
             NEXUS_VISUAL_TEST_CAPTURE_DIR=str(self.capture_dir),
-            NEXUS_VISUAL_TEST_CAPTURE_INTERVAL_MS="500",
-            NEXUS_VISUAL_TEST_CAPTURE_LIMIT="240",
+            NEXUS_VISUAL_TEST_CAPTURE_INTERVAL_MS=str(self.capture_interval_ms),
+            NEXUS_VISUAL_TEST_CAPTURE_LIMIT=str(self.capture_limit),
             NEXUS_VISUAL_TEST_COMMANDS="\n".join(self.commands),
             NEXUS_VISUAL_TEST_COMMAND_STARTUP_MS="2500",
             NEXUS_VISUAL_TEST_COMMAND_DELAY_MS="1500",
@@ -300,6 +302,18 @@ def main() -> int:
         help="seconds after launch when --resize is applied",
     )
     parser.add_argument("--keep-home", action="store_true", help="keep the isolated HOME tree")
+    parser.add_argument(
+        "--capture-interval-ms",
+        type=int,
+        default=500,
+        help="self-capture cadence in milliseconds (lower for motion frame analysis)",
+    )
+    parser.add_argument(
+        "--capture-limit",
+        type=int,
+        default=240,
+        help="maximum number of self-captured frames",
+    )
     args = parser.parse_args()
 
     binary = Path(args.binary).expanduser().resolve()
@@ -345,6 +359,8 @@ def main() -> int:
         commands=list(args.command),
         actions=list(args.action),
         resize_spec=resize_spec,
+        capture_interval_ms=max(1, args.capture_interval_ms),
+        capture_limit=max(1, args.capture_limit),
     )
     print(f"[visual-test] launching {binary} with HOME={home}")
     started_wall = time.time()

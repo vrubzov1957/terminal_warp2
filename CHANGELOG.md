@@ -1,3 +1,10 @@
+# Iteration 151 follow-up — split completion no longer flickers
+
+- **The last split jump is fixed at the layout level.** The 12 px empty strip that appeared to the right of the right pane (and, for a frame, at the bottom of a vertical split) came from taffy's partial-fill branch: it only distributes all free space when `sum(flex_grow) >= 1.0`, and two child springs that converge to `0.5 + 0.5` repeatedly sum to `0.99999994` in `f32`. taffy then subtracts the row gaps twice and leaves a gap-sized hole. Split children now receive normalized factors (`split_grow_factors`, total `2.0`) for both axes, so the row always fills while the animated ratio is unchanged.
+- **Scrollbars remain pane-owned overlays.** No ancestor of the pane tree reserves a scrollbar gutter; the empty SSH overlay placeholder is now absolutely positioned so it cannot participate in the split row either.
+- **Regression coverage.** Three unit tests assert the grow threshold (`0.49999994 + 0.50000006`), ratio preservation and degenerate weights; 40 captured horizontal frames and the vertical-split capture show the pane border on the container edge throughout the animation.
+- Gates: fmt, workspace clippy, `cactus`/`skills`/`mascot` clippy, workspace tests, static validation (`split_grow_factors`/`SPLIT_GROW_TOTAL` contract).
+
 # Iteration 151 — Rex-style chrome, palette focus and the polish list
 
 - **The tab strip is real chrome now.** The root no longer pads the title area: a full-bleed 40 px strip hosts one rounded tab group with 28–30 px pills. The active pill is a neutral raised surface, custom tab colours are a 2 px strip at the bottom instead of the tab background, and the macOS traffic-light inset collapses in fullscreen.

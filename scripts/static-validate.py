@@ -256,6 +256,8 @@ def iteration_151_contracts() -> None:
         "fn strip",
         "action_icon",
         "apply_component_theme(cx)",
+        "split_grow_factors",
+        "SPLIT_GROW_TOTAL",
     ):
         if marker not in workspace:
             fail(f"iteration-151 contract: chrome marker lost ({marker!r})")
