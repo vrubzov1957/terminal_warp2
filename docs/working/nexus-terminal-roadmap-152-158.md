@@ -1,0 +1,147 @@
+# Roadmap: iterations 152–158 (after 151 + follow-up)
+
+> **Document status: ACTIVE — 152 is closed (`7c86022`); 153 is next.**
+> Written 2026-12-07 after `f8f5d26` (151 + split follow-up); revalidated after 152. Each iteration
+> gets its own working document (152–156 exist) and its own report/ADR. Dates are expressed as order
+> and effort, not calendar promises; a gate that fails moves the iteration, it does not get skipped.
+
+## 1. Where we are
+
+Iteration 151 is closed. Iteration 152 is also closed (`7c86022`): kind-aware local/SSH/project
+splits with homogeneous tabs, schema-3 restore, the relaunch harness, compact composer-attached
+search, the full-width Hosts page, content-sized tab slots with a 1/2/6/12 test, four-pane equal
+splits, click-focus ownership, the opt-in (`side-panel` feature) right panel, and the 200k-line
+latency pass. The default product build has no side panel; SSH goes through the full-screen Hosts
+page.
+
+Items from 151 and earlier that still have a home:
+
+| Item | Origin | Where it lands |
+|---|---|---|
+| Harness pointer/key injection (cwd click, Git pill, palette typing/`Esc`) | 151 report | 152 (harness mode) |
+| Vertical rail row add/close width animation | 151 report | 152B (tab/tab-slot rewrite) |
+| Tab group overflow with many tabs (content-sized group clips) | 151 report | 152B (content-sized strip + overflow affordance) |
+| Fullscreen traffic-light inset exercised by the harness | 151 report | 157 (needs a fullscreen harness mode) |
+| Split end-flicker frame assertion in CI | 151 follow-up | 153 CI job (layout unit tests already exist) |
+| Cross-OS Ghostty corpus | 150 report | 153 Stage 1 |
+| Ghostty `GridBudget`, selection parity, B2 bulk snapshot, shrink anchor, archive tail | 150 report | 153 Stage 2 |
+| Logical-line store / A2 canvas decision | 149/ADR 0042 | 157, only if 153 measurements demand it |
+| CI beyond the manual macOS workflow | ADR 0039/0043 | 153 Stage 1 (blocks the Ghostty flip) |
+
+## 2. Order and dependencies
+
+```text
+152 splits/restore/harness ──► 153 Ghostty measurements + default flip
+        │                              │
+        └──────────────► 154 sessions ◄┘
+                              │
+                              ▼
+                        155 local daemon
+                              │
+                              ▼
+                        156 remote daemon over SSH
+                              │
+                              ▼
+                        157 post-flip cleanup / perf / CI polish
+```
+
+Rules:
+
+- **152 before 153:** 153 measures two- and four-pane layouts; 152 finalises the multi-leaf model.
+- **153 before 154:** sessions and the daemon should carry a decided engine default, not a moving
+  one. If 153 returns a no-go, 154 still proceeds, but the daemon work stays on alacritty.
+- **154 before 155:** the daemon needs the `SessionRecord` owner and the tab/session persistence.
+- **Schema numbering is sequential:** 152 may bump the topology to 4 for leaf metadata; 154 then
+  bumps to 5 for session ownership. 154 Stage 0 reads the committed constant and does not assume 4.
+- **155 before 156:** the remote daemon is the same protocol over a different transport.
+- **157 is not a feature iteration:** it is the cleanup/perf pass that the previous reports schedule.
+
+## 3. Iterations
+
+### 152 — SSH/project splits, restore proof, harness + chrome/hosts/search/latency
+
+- Working doc: `nexus-terminal-iteration-152-working.md` (scope extended 2026-12-07).
+- Goal: every pane kind can split (homogeneous tabs: Local / SSH host / Project); restore survives a
+  real relaunch; Hosts becomes a full-width even list; history/file search is a compact
+  single-line panel pinned above the composer; tabs use one content-sized width model with icons, split cascade and
+  width-aware `…` truncation; vertical tab switching/toggling stops stalling 1–2 s.
+  Split input ownership is fixed: clicking a pane routes keys there for both a TUI and the
+  composer, and a TUI in another pane cannot steal focus back; the split action starts within one
+  frame instead of waiting on the shell/reflow.
+  A third split re-balances the axis to equal shares (Rex), not a nested 50/50 inside one half.
+- Exit gate: the acceptance checklist in the working doc, including the measured vertical latency
+  budget (click-to-first-frame p95 < 100 ms; the release floor is documented, 153 owns the
+  frame-build follow-up) and 1/2/6/12-tab width tests.
+- Effort: 1–2 iterations. If it exceeds the budget, split into 152A (leaf splits/restore/harness) and
+  152B (Hosts/style/search/tabs/latency) without changing the decisions.
+- Key revalidation: `PaneView` already carries `pane_kind`/`workspace_context`; do not add a new leaf
+  enum; decide schema 3 vs 4 before writing a migration.
+
+### 153 — Ghostty default promotion with measurements and compile-time fallback
+
+- Working doc: `nexus-terminal-iteration-153-working.md`.
+- Goal: flip the default only when the measurement table passes; keep alacritty compiled and
+  shippable on any target.
+- Exit gate: §3.3 thresholds on macOS (gate) and recorded on Linux/Windows; CI corpus; fallback
+  build smoke; ADR 0046.
+- Effort: 1–2 iterations (CI + B2/GridBudget/selection if measurements demand them).
+- Key decision: per-target feature matrix; never remove the alacritty path.
+
+### 154 — Sessions as first-class workspaces (in-process)
+
+- Working doc: `nexus-terminal-iteration-154-working.md`.
+- Goal: session record, pill, `Cmd+K` switcher, per-session tabs, project-workspace mapping,
+  schema 4.
+- Exit gate: two sessions with independent tabs/closed-tab history; restart restores ownership;
+  v3 migration; no regression in 151/152.
+- Effort: 1 iteration.
+
+### 155 — Local daemon (`nexus-daemon`)
+
+- Working doc: `nexus-terminal-iteration-155-working.md`.
+- Goal: PTYs, engine, sessions and archive live in a background process; GUI reattaches.
+- Exit gate: Stage 1 `SessionClient` seam with no behaviour change; kill GUI → processes survive;
+  `Cmd+Q` detaches; idle shutdown; budgets in the doc; in-process fallback.
+- Effort: 2–3 iterations (the seam alone is one).
+- Key risk: the `pane.rs` frame source refactor; land it separately and behaviour-preserving.
+
+### 156 — Remote sessions over SSH
+
+- Working doc: `nexus-terminal-iteration-156-working.md`.
+- Goal: remote daemon via `ssh ... nexus-daemon stdio-bridge`; install/update over SFTP; reconnect;
+  traffic policy.
+- Exit gate: forced drop → reattach with the same screen; linger warning; classic SSH fallback;
+  budgets over a 50 ms RTT link.
+- Effort: 2–3 iterations.
+
+### 157 — Post-flip cleanup and performance
+
+- Candidate scope (pull only what reports demand):
+  - A2: visible-row canvas if `ListState` cost is still above budget after 153;
+  - logical-line store + reflow-on-read if resize p95 misses;
+  - GridBudget retirement/accounting trait;
+  - selection parity and copy semantics;
+  - fullscreen and pointer/keys in the visual harness;
+  - tab overflow (horizontal scroller or min-width floor) and vertical-row motion;
+  - CI coverage for the app build on macOS/Windows/Linux.
+- Exit gate: the specific budgets/regressions named in the 153–156 reports are closed.
+
+## 4. What "done" means for this arc
+
+1. Any pane kind can split and restore; no local-only guard remains.
+2. Ghostty is the default where measurable, alacritty is a first-class fallback, and a per-OS corpus
+   prevents drift.
+3. Sessions group tabs and survive restart; the daemon keeps them hot; remote sessions survive
+   disconnects.
+4. Every iteration leaves: working doc, report, ADR (if a decision), CHANGELOG entry, gates, and
+   visual evidence. Commits stay separate; no amends.
+
+## 5. Commit and documentation discipline
+
+- One commit per iteration (or one per iteration + one follow-up fix, as in 151); never amend.
+- Reports use `SUCCESS` only when every item is done; otherwise `PARTIAL` with the remaining work
+  and the reason, or `BLOCKED` with the decision/data needed.
+- Static validation gains one `iteration_<N>_contracts()` per iteration, guarding the invariants
+  that are cheap to check and expensive to lose.
+- ADR numbering continues from 0044; 152 → 0045, 153 → 0046, 154 → 0047, 155 → 0048, 156 → 0049
+  (confirm at write time).
