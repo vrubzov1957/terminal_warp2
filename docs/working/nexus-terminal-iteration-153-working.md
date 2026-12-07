@@ -325,6 +325,9 @@ release ships `ghostty-vt.dll` + `ghostty-vt.lib`; that import library is plain 
 - `scripts/package-windows.sh` stages the import library + DLL, builds with `vt-ghostty` and copies
   `ghostty-vt.dll` next to `nexus-terminal.exe`; the portable README documents the file.
 - Both bundles still compile the alacritty path and honour `NEXUS_VT_ENGINE=alacritty`.
+- Verified 2026-12-08: macOS `dist/Nexus-Terminal-macos-unsigned.zip` starts with an isolated
+  `HOME` and logs `libghostty-vt terminal surface selected`; Windows `dist/Nexus-Terminal-windows-portable.zip`
+  stages `ghostty-vt.dll` next to `nexus-terminal.exe` (release build 5m46s).
 
 ## Line-based rendering status
 

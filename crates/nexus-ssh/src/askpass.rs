@@ -174,7 +174,13 @@ impl AskpassBroker {
         }
         #[cfg(not(unix))]
         {
-            let _ = (host_id, password_reference, event_tx, prompt_router);
+            let _ = (
+                host_id,
+                connection_id,
+                password_reference,
+                event_tx,
+                prompt_router,
+            );
             anyhow::bail!("native askpass broker is not implemented on this platform")
         }
     }

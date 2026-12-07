@@ -122,7 +122,9 @@ gone.
 - Windows MSVC bench (`scripts/windows-check.sh`): 5 unit + 2 conformance tests pass in 6 s warm;
   `nexus-app` with `vt-ghostty` builds in 7m21s and `nexus-terminal.exe` imports `ghostty-vt.dll`.
 - Release packaging: `package-macos.sh` builds `--features vt-ghostty` with the staged xcframework;
-  `package-windows.sh` copies `ghostty-vt.dll` next to `nexus-terminal.exe` (verified on the bench).
+  the packaged binary logs `libghostty-vt terminal surface selected` with an isolated `HOME`.
+  `package-windows.sh` copies `ghostty-vt.dll` next to `nexus-terminal.exe` (release build 5m46s)
+  and produces the portable zip.
 - Linux link check in Docker: `pkg-config` resolves fontconfig, freetype2, wayland-client,
   wayland-cursor, xkbcommon and xkbcommon-x11; `-lxcb` and `-lxkbcommon-x11` symlinks exist.
 
