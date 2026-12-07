@@ -5,8 +5,9 @@ set -euo pipefail
 #
 # Platform strategy:
 #   macOS   — download the signed universal xcframework and copy the static archive + headers.
-#   Windows — download the signed windows-gnu zip for the host architecture and copy
-#             `ghostty-vt-static.lib` + headers.
+#   Windows — download the signed windows-gnu zip for the host architecture and stage the
+#             `ghostty-vt.dll` import library + the DLL. The static archive in that zip is
+#             windows-gnu and the MSVC linker rejects its compiler_rt object (LNK1143).
 #   Linux   — the release publishes no prebuilt; build from the signed source + dependency
 #             tarballs with Zig 0.17.x when it is installed.
 # Any platform may instead point `GHOSTTY_VT_LIB_DIR` at a directory that already contains the
@@ -64,11 +65,17 @@ fetch() {
 finish() {
   local library="$1"
   local include="$2"
+  local runtime="${3:-}"
   rm -rf "$DEST"
   mkdir -p "$DEST/lib" "$DEST/include"
   cp "$library" "$DEST/lib/"
+  if [[ -n "$runtime" ]]; then
+    mkdir -p "$DEST/bin"
+    cp "$runtime" "$DEST/bin/"
+  fi
   cp -R "$include/." "$DEST/include/"
-  printf '%s\n' "${VERSION}|$(basename "$library")" > "$DEST/.nexus-libghostty-vt-source"
+  printf '%s\n' "${VERSION}|$(basename "$library")${runtime:+|$(basename "$runtime")}" \
+    > "$DEST/.nexus-libghostty-vt-source"
   printf '%s\n' "$DEST"
 }
 
@@ -111,7 +118,7 @@ STAMP="$DEST/.nexus-libghostty-vt-source"
 if [[ -f "$STAMP" ]]; then
   LIBRARY_READY=0
   if [[ "$PLATFORM" == "windows" ]]; then
-    [[ -f "$DEST/lib/ghostty-vt-static.lib" ]] || LIBRARY_READY=1
+    [[ -f "$DEST/lib/ghostty-vt.lib" && -f "$DEST/bin/ghostty-vt.dll" ]] || LIBRARY_READY=1
   else
     [[ -f "$DEST/lib/libghostty-vt.a" ]] || LIBRARY_READY=1
   fi
@@ -149,13 +156,14 @@ case "$PLATFORM" in
     fetch "$ARCHIVE"
     verify_archive "$ARCHIVE"
     unzip -q "$TMP/$ARCHIVE" -d "$TMP/unpacked"
-    LIBRARY="$(find "$TMP/unpacked" -name 'ghostty-vt-static.lib' -print -quit)"
+    LIBRARY="$(find "$TMP/unpacked" -name 'ghostty-vt.lib' -print -quit)"
+    RUNTIME="$(find "$TMP/unpacked" -name 'ghostty-vt.dll' -print -quit)"
     INCLUDE="$(find "$TMP/unpacked" -type d -path '*/include/ghostty' -print -quit)"
-    if [[ -z "$LIBRARY" || -z "$INCLUDE" ]]; then
+    if [[ -z "$LIBRARY" || -z "$RUNTIME" || -z "$INCLUDE" ]]; then
       echo "[libghostty-vt] Windows archive layout is unsupported" >&2
       exit 2
     fi
-    finish "$LIBRARY" "$(dirname "$INCLUDE")"
+    finish "$LIBRARY" "$(dirname "$INCLUDE")" "$RUNTIME"
     ;;
   linux)
     if ! command -v zig >/dev/null 2>&1; then

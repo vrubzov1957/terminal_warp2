@@ -69,6 +69,13 @@ if [[ "${NEXUS_LIBGHOSTTY_VT:-0}" == "1" ]]; then
     export GHOSTTY_VT_LIB_DIR="$GHOSTTY_VT_DIR/lib"
   fi
 fi
+# Windows links the DLL: its bin directory has to be on PATH for test binaries to start.
+if [[ "$IS_WINDOWS" -eq 1 && -n "${GHOSTTY_VT_LIB_DIR:-}" ]]; then
+  GHOSTTY_RUNTIME_DIR="$(cd "$GHOSTTY_VT_LIB_DIR/.." 2>/dev/null && pwd)/bin"
+  if [[ -d "$GHOSTTY_RUNTIME_DIR" ]]; then
+    export PATH="$GHOSTTY_RUNTIME_DIR:$PATH"
+  fi
+fi
 
 if [[ ! -f "$PATCH_LOCKFILE" ]]; then
   echo "[nexus-semantic-input] prepared Cargo lockfile is missing: $PATCH_LOCKFILE" >&2

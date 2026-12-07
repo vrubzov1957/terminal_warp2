@@ -8,11 +8,13 @@ fn main() {
          NEXUS_LIBGHOSTTY_VT=1 so the prebuilt library is staged first",
     );
     println!("cargo:rustc-link-search=native={directory}");
-    // The Windows release ships an import library named `ghostty-vt.lib` and a static archive
-    // named `ghostty-vt-static.lib`; every other target publishes `libghostty-vt.a`.
+    // The Windows release ships an import library (`ghostty-vt.lib`) for `ghostty-vt.dll` plus a
+    // static archive. The static archive is windows-gnu and the MSVC linker rejects its
+    // compiler_rt object (LNK1143), so Windows links the DLL; every other target publishes
+    // `libghostty-vt.a`.
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os == "windows" {
-        println!("cargo:rustc-link-lib=static=ghostty-vt-static");
+        println!("cargo:rustc-link-lib=dylib=ghostty-vt");
     } else {
         println!("cargo:rustc-link-lib=static=ghostty-vt");
     }
