@@ -1,7 +1,7 @@
 # Working document: iteration 153 — Ghostty default promotion, measurements and compile-time fallback
 
-> **Document status: IMPLEMENTED AND VERIFIED (2026-12-08).** CI run `47929532684` is green for the
-> Rust workspace and the macOS/Ubuntu/Windows `vt-ghostty` matrix. Revalidated against the tree after
+> **Document status: IMPLEMENTED AND VERIFIED (2026-12-08).** CI run `47939012897` is green for the
+> Rust workspace and the macOS/Ubuntu/Windows `vt-ghostty` matrix on the first attempt. Revalidated against the tree after
 > iteration 152 (`7c86022`, 2026-12-07), then implemented as iteration 153. The plan below is kept
 > as the record of intent; §2A, §3.4 and §5 record what shipped and the measured result.
 >

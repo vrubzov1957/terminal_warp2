@@ -9,8 +9,9 @@
 **SUCCESS.** The engine default, the config migration and clamp, the bulk snapshot paths, the Ghostty
 grid budget, the benchmark tool/wrapper, the CI jobs and the Settings/About rows are implemented.
 Local macOS gates pass, the full benchmark table is recorded, and the manual GitHub Actions run
-`47929532684` is green for the Rust workspace and for the `vt-ghostty` matrix on macOS, Ubuntu and
-Windows. Windows links the published DLL through its import library; Linux installs the fontconfig,
+`47939012897` is green for the Rust workspace and for the `vt-ghostty` matrix on macOS, Ubuntu and
+Windows on the first attempt (run `47929532684` needed a macOS rerun after a runner-capacity
+failure). Windows links the published DLL through its import library; Linux installs the fontconfig,
 freetype, wayland, xkbcommon and XCB development packages; the silent alacritty fallback job is
 gone.
 
@@ -117,8 +118,8 @@ gone.
 - Kill switch (`/tmp/nexus-153-alacritty`): `NEXUS_VT_ENGINE=alacritty` logs no Ghostty selection and
   runs the same command.
 - Binary delta: Ghostty release 69 284 640 bytes vs fallback 68 771 056 bytes, +513 584 bytes (0.75 %).
-- Manual GitHub Actions matrix: run `47929532684` — Rust workspace, Ghostty macOS (rerun after a
-  GitHub macOS runner-capacity failure), Ghostty Ubuntu and Ghostty Windows all green.
+- Manual GitHub Actions matrix: run `47939012897` — Rust workspace, Ghostty macOS, Ghostty Ubuntu and
+  Ghostty Windows all green on the first attempt; run `47929532684` was green after a macOS rerun.
 - Windows MSVC bench (`scripts/windows-check.sh`): 5 unit + 2 conformance tests pass in 6 s warm;
   `nexus-app` with `vt-ghostty` builds in 7m21s and `nexus-terminal.exe` imports `ghostty-vt.dll`.
 - Release packaging: `package-macos.sh` builds `--features vt-ghostty` with the staged xcframework;
