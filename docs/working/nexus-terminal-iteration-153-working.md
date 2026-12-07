@@ -311,8 +311,9 @@ release ships `ghostty-vt.dll` + `ghostty-vt.lib`; that import library is plain 
   and `nexus-terminal.exe` imports `ghostty-vt.dll`. Packaging must copy that DLL next to the
   executable; there is no Windows packaging script yet.
 - CI `vt-ghostty` matrix is macOS/Ubuntu/Windows; the silent `windows-fallback` job is removed.
-  Linux additionally installs `pkg-config libfontconfig1-dev libfreetype6-dev libwayland-dev
-  libxkbcommon-dev` (verified in Docker: all four `.pc` files resolve).
+  Linux additionally installs `pkg-config libfontconfig-dev libfreetype-dev libwayland-dev
+  libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev` (verified in Docker: every `.pc` resolves and
+  `-lxcb` / `-lxkbcommon-x11` have their development symlinks).
 
 ## 5. Acceptance checklist
 
