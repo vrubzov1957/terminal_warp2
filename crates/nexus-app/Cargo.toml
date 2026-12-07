@@ -15,6 +15,8 @@ path = "src/main.rs"
 visual-test-capture = ["gpui/test-support", "gpui-platform/test-support"]
 # Opt-in decoration. The default product build has no mascot dependency or UI.
 mascot = ["nexus-ui/mascot"]
+# Opt-in Lua/skills runtime. Off by default so the shipped binary has no `mlua`.
+skills = ["nexus-ui/skills"]
 
 [dependencies]
 anyhow.workspace = true

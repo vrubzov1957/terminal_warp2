@@ -10,6 +10,7 @@ pub mod style;
 pub mod terminal_glyph;
 mod terminal_glyph_ranges;
 pub mod text;
+pub mod theme;
 
 pub use block::*;
 pub use command::*;

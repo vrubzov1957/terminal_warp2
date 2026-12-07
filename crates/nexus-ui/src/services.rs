@@ -12,6 +12,7 @@ use nexus_intelligence::{
 use nexus_local_intent::IntentTipService;
 use nexus_mcp::{McpRuntimeHandle, start_local_server};
 use nexus_project_workspace::ProjectWorkspaceService;
+#[cfg(feature = "skills")]
 use nexus_skills::{SkillService, SkillServiceConfig};
 use nexus_ssh::SshService;
 use nexus_workspace_search::WorkspaceSearchService;
@@ -31,6 +32,7 @@ pub struct AppServices {
     pub intent_tips: IntentTipService,
     pub ssh: SshService,
     pub project_workspaces: ProjectWorkspaceService,
+    #[cfg(feature = "skills")]
     pub skills: SkillService,
     pub mcp_runtime: Option<McpRuntimeHandle>,
     pub session_topology: SessionTopologyStore,
@@ -53,6 +55,7 @@ impl AppServices {
         let intent_tips = IntentTipService::global();
         let ssh = SshService::open(config.ssh.clone());
         let project_workspaces = ProjectWorkspaceService::open_default();
+        #[cfg(feature = "skills")]
         let skills = SkillService::open(SkillServiceConfig {
             enabled: config.skills.enabled,
             catalog_url: (!config.skills.catalog_url.trim().is_empty())
@@ -83,6 +86,7 @@ impl AppServices {
             intent_tips,
             ssh,
             project_workspaces,
+            #[cfg(feature = "skills")]
             skills,
             mcp_runtime,
             session_topology,

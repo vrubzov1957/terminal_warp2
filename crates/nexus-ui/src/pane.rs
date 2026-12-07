@@ -25,10 +25,10 @@ use crate::{
 use alacritty_terminal::index::Point as AlacPoint;
 use alacritty_terminal::term::TermMode;
 use gpui::{
-    AnyElement, App, Bounds, ClipboardItem, ContentMask, Context, Entity, EntityInputHandler,
-    ExternalPaths, FocusHandle, FontId, FontWeight, GlyphId, HighlightStyle, Hsla, IntoElement,
-    KeyDownEvent, Keystroke, ListAlignment, ListOffset, ListState, Modifiers, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle,
+    AnyElement, App, Bounds, ClipboardItem, ContentMask, Context, DragMoveEvent, Entity,
+    EntityInputHandler, ExternalPaths, FocusHandle, FontId, FontWeight, GlyphId, HighlightStyle,
+    Hsla, IntoElement, KeyDownEvent, Keystroke, ListAlignment, ListOffset, ListState, Modifiers,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle,
     ScrollWheelEvent, SharedString, Subscription, Task, TextRun, UniformListScrollHandle, Window,
     bounds, canvas, deferred, div, fill, font, list, point, prelude::*, px, size, uniform_list,
 };
@@ -94,6 +94,7 @@ use nexus_session::{
     ShellProfile, TerminalSurfaceFrame, TerminalSurfaceHandle, TerminalWakeup,
     TerminalWakeupReason,
 };
+#[cfg(feature = "skills")]
 use nexus_skills::{
     FileAccessKind, MiniAppRunResult, MiniAppRuntimeEvent, PackageKind, PermissionPrompt,
     PermissionRequestKind, PreparedSkillAction, SkillArgumentType, SkillCommandNotice,
@@ -135,6 +136,7 @@ enum OverlayPayload {
     DirectoryNavigation(PathBuf),
     WorkspaceSearch(WorkspaceSearchOverlayMatch),
     InternalCommand(InternalCommandSummary),
+    #[cfg(feature = "skills")]
     Skill(SkillSummary),
 }
 
@@ -152,11 +154,14 @@ struct InternalCommandSummary {
     insertion: &'static str,
 }
 
+#[cfg(feature = "skills")]
 const INTERNAL_COMMANDS: [InternalCommandSummary; 1] = [InternalCommandSummary {
     name: "/skill",
     description: "Run, inspect, or manage a trusted-local skill or mini-app",
     insertion: "/skill ",
 }];
+#[cfg(not(feature = "skills"))]
+const INTERNAL_COMMANDS: [InternalCommandSummary; 0] = [];
 
 #[derive(Clone, Debug, Default)]
 enum OnlineCactusState {
@@ -218,8 +223,9 @@ impl PickerItem for OverlayItem {
             OverlayPayload::History(_)
             | OverlayPayload::ShellHistory(_)
             | OverlayPayload::Completion(_)
-            | OverlayPayload::InternalCommand(_)
-            | OverlayPayload::Skill(_) => Some(normalized_command_key(&self.primary)),
+            | OverlayPayload::InternalCommand(_) => Some(normalized_command_key(&self.primary)),
+            #[cfg(feature = "skills")]
+            OverlayPayload::Skill(_) => Some(normalized_command_key(&self.primary)),
             OverlayPayload::File { .. }
             | OverlayPayload::DirectoryNavigation(_)
             | OverlayPayload::WorkspaceSearch(_) => None,
@@ -261,6 +267,7 @@ struct TabCompletionIntent {
 const MAX_TAB_COMPLETION_DESCEND_DEPTH: u8 = 8;
 /// Upper bound on blocks a restored archive may put back into a pane (Warp persists 100/session).
 const MAX_RESTORED_BLOCKS_PER_PANE: usize = 100;
+#[cfg(feature = "skills")]
 #[derive(Clone, Debug)]
 struct MiniAppLaunchState {
     summary: SkillSummary,
@@ -269,6 +276,7 @@ struct MiniAppLaunchState {
     argument_editor_open: bool,
 }
 
+#[cfg(feature = "skills")]
 #[derive(Clone, Debug)]
 #[allow(clippy::large_enum_variant)]
 // UI state machine cloned rarely; boxing variants adds allocation churn.
@@ -4928,7 +4936,9 @@ pub struct PaneView {
     workspace_search_draft: String,
     workspace_search_cancellation: Option<CancellationToken>,
     workspace_search_matches: Vec<WorkspaceSearchMatch>,
+    #[cfg(feature = "skills")]
     mini_app_panel: Option<MiniAppPanelState>,
+    #[cfg(feature = "skills")]
     mini_app_launch_args: Entity<InputState>,
     mini_app_blocks: Vec<BlockRecord>,
     target_open_generation: u64,
@@ -5345,6 +5355,7 @@ impl PaneView {
         let foreground_input_focus = cx.focus_handle();
         let overlay_query = cx.new(|cx| InputState::new(window, cx).placeholder("Filter results"));
         let block_search = cx.new(|cx| InputState::new(window, cx).placeholder("Filter output"));
+        #[cfg(feature = "skills")]
         let mini_app_launch_args = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Additional arguments (quotes supported)")
@@ -5447,7 +5458,9 @@ impl PaneView {
             workspace_search_draft: String::new(),
             workspace_search_cancellation: None,
             workspace_search_matches: Vec::new(),
+            #[cfg(feature = "skills")]
             mini_app_panel: None,
+            #[cfg(feature = "skills")]
             mini_app_launch_args: mini_app_launch_args.clone(),
             mini_app_blocks: Vec::new(),
             target_open_generation: 0,
@@ -5801,14 +5814,24 @@ impl PaneView {
                         Some(OverlayKind::Commands) => {
                             if internal_command_query(&new_text).is_some() {
                                 this.refresh_internal_commands(&new_text, cx);
-                            } else if new_text.starts_with("/skill ") {
-                                this.overlay.take();
-                                this.open_skills_from_composer(window, cx);
                             } else {
+                                #[cfg(feature = "skills")]
+                                if new_text.starts_with("/skill ") {
+                                    this.overlay.take();
+                                    this.open_skills_from_composer(window, cx);
+                                    this.schedule_intent_tip(
+                                        IntentTipInvocation::Automatic,
+                                        window,
+                                        cx,
+                                    );
+                                    cx.notify();
+                                    return;
+                                }
                                 this.close_overlay(false, window, cx);
                             }
                         }
                         Some(OverlayKind::Skills) => {
+                            #[cfg(feature = "skills")]
                             if new_text == "/skill" {
                                 this.close_overlay(false, window, cx);
                             } else if new_text.starts_with("/skill ") {
@@ -5816,13 +5839,22 @@ impl PaneView {
                             } else {
                                 this.close_overlay(false, window, cx);
                             }
+                            #[cfg(not(feature = "skills"))]
+                            this.close_overlay(false, window, cx);
                         }
                         _ => {
+                            #[cfg(feature = "skills")]
                             if new_text.starts_with("/skill ")
                                 && !previous_text.starts_with("/skill ")
                             {
                                 this.open_skills_from_composer(window, cx);
                             } else if internal_command_query(&new_text).is_some()
+                                && internal_command_query(&previous_text).is_none()
+                            {
+                                this.open_internal_commands(window, cx);
+                            }
+                            #[cfg(not(feature = "skills"))]
+                            if internal_command_query(&new_text).is_some()
                                 && internal_command_query(&previous_text).is_none()
                             {
                                 this.open_internal_commands(window, cx);
@@ -7565,6 +7597,72 @@ impl PaneView {
         )
     }
 
+    pub fn toggle_private_mode(&mut self, cx: &mut Context<Self>) {
+        self.history_incognito = !self.history_incognito;
+        self.reset_prompt_history_navigation();
+        self.invalidate_intent_tip(IntentTipSuppressReason::Private);
+        if self.history_incognito {
+            self.controller
+                .suppress_next_command(NextCommandSuppressReason::PrivateMode);
+        } else {
+            self.controller
+                .invalidate_next_command(NextCommandSuppressReason::Stale);
+        }
+        self.status_message = Some(if self.history_incognito {
+            "Private mode enabled; commands remain visible in this tab but are excluded from Nexus and shell history.".to_owned()
+        } else {
+            "Private mode disabled for this tab.".to_owned()
+        });
+        cx.notify();
+    }
+
+    pub fn toggle_classic_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_force_classic(!self.force_classic, window, cx);
+    }
+
+    /// Compact Git summary for the pane header: changed files, additions, deletions.
+    #[must_use]
+    pub fn git_changes_summary(&self) -> Option<(u32, u32, u32)> {
+        let git = &self.controller.git_context;
+        git.branch.as_deref()?;
+        Some((git.changed_files, git.added_lines, git.deleted_lines))
+    }
+
+    #[must_use]
+    pub fn force_classic_mode(&self) -> bool {
+        self.force_classic
+    }
+
+    pub fn interrupt_running(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.interrupt_running_command(&InterruptRunningCommand, window, cx);
+    }
+
+    pub fn open_git_review_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_git_review(window, cx);
+    }
+
+    #[must_use]
+    pub fn composer_height(&self) -> Option<f32> {
+        self.config.appearance.composer_height
+    }
+
+    pub fn reset_composer_height(&mut self, cx: &mut Context<Self>) {
+        self.config.appearance.composer_height = None;
+        self.persist_composer_height();
+        cx.notify();
+    }
+
+    fn persist_composer_height(&self) {
+        let height = self.config.appearance.composer_height;
+        let Ok(mut config) = AppConfig::load_or_default() else {
+            return;
+        };
+        config.appearance.composer_height = height;
+        if let Err(error) = config.save() {
+            tracing::warn!(%error, "failed to persist composer height");
+        }
+    }
+
     fn set_force_classic(
         &mut self,
         force_classic: bool,
@@ -7643,24 +7741,6 @@ impl PaneView {
         // stream and stays the cursor-visibility authority.
         modes.cursor_visible = self.snapshot.modes.cursor_visible;
         modes
-    }
-
-    fn prompt_mode_label(&self) -> String {
-        match &self.snapshot.pane_kind {
-            PaneKind::Ssh {
-                remote_mode: RemoteInteractionMode::Enhanced,
-                ..
-            } if self.snapshot.shell_integration.detected => self
-                .snapshot
-                .shell_integration
-                .remote_platform
-                .as_deref()
-                .map_or_else(
-                    || "Remote prompt".to_owned(),
-                    |platform| format!("{} remote prompt", remote_platform_label(platform)),
-                ),
-            _ => mode_label(self.effective_mode()).to_owned(),
-        }
     }
 
     fn startup_card_title(&self) -> String {
@@ -8024,7 +8104,7 @@ impl PaneView {
             overlay_active: !self.composer_focused
                 || self.overlay.is_some()
                 || self.active_search_block.is_some()
-                || self.mini_app_panel.is_some()
+                || self.mini_app_panel_active()
                 || self.git_review_open
                 || self.workspace_search_review.is_some(),
             ghost_available: !invocation.is_explicit() && self.resolved_suggestion().is_some(),
@@ -10184,97 +10264,6 @@ impl PaneView {
         cx.notify();
     }
 
-    fn open_cwd_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_open_prompt_overlay() || !self.config.ergonomics.file_picker.enabled {
-            return;
-        }
-        let root = self.effective_cwd().to_path_buf();
-        if !root.is_dir() {
-            self.status_message = Some(format!(
-                "Current directory is unavailable: {}",
-                root.display()
-            ));
-            cx.notify();
-            return;
-        }
-        let draft = self.composer.read(cx).value().to_string();
-        let cursor = input_cursor_byte(self.composer.read(cx));
-        let request_generation = self.controller.overlay_generation.saturating_add(1);
-        let mut picker = PickerState::new(OverlayKind::Files, draft, cursor);
-        if let Some(parent) = root.parent() {
-            picker.append_items([directory_navigation_item(
-                parent.to_path_buf(),
-                "..",
-                "parent",
-            )]);
-        }
-        self.overlay = Some(OverlayModel {
-            picker,
-            request_generation,
-            cwd_filter: false,
-            repository_filter: false,
-            workspace_search_mode: None,
-            workspace_search_root: None,
-            directory_navigation_root: Some(root.clone()),
-            opening_target: false,
-            tab_completion: None,
-        });
-        self.controller.transition(ErgonomicsMode::FilePickerOpen);
-        self.overlay_query.update(cx, |input, cx| {
-            set_input_value(input, "", window, cx);
-            input.focus(window, cx);
-        });
-        let cancellation = CancellationToken::new();
-        self.controller
-            .register_cancellation("cwd-browser", cancellation.clone());
-        let request = FileScanRequest {
-            request_id: RequestId::new(),
-            session_id: self.session_id,
-            generation: request_generation,
-            root,
-            replacement: ByteRange::new(cursor, cursor),
-            typed_prefix: String::new(),
-            remote_context: false,
-            options: FileScanOptions {
-                respect_gitignore: false,
-                show_hidden: self.config.ergonomics.file_picker.show_hidden,
-                follow_symlinks: false,
-                max_candidates: 512,
-                max_depth: 1,
-                deadline: Duration::from_millis(750),
-                ..FileScanOptions::default()
-            },
-            cancellation,
-        };
-        match self.services.filesystem.request(request) {
-            Ok(receiver) => {
-                if let Some(overlay) = self.overlay.as_mut() {
-                    overlay.picker.loading = true;
-                }
-                let task = cx.spawn_in(window, async move |this, cx| {
-                    while let Ok(batch) = receiver.recv_async().await {
-                        let finished = batch.complete;
-                        if this
-                            .update_in(cx, |this, _, cx| {
-                                this.apply_file_batch(batch, ByteRange::new(cursor, cursor), "");
-                                cx.notify();
-                            })
-                            .is_err()
-                        {
-                            break;
-                        }
-                        if finished {
-                            break;
-                        }
-                    }
-                });
-                self.tasks.push(task);
-            }
-            Err(error) => self.status_message = Some(error.to_string()),
-        }
-        cx.notify();
-    }
-
     fn open_internal_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.can_open_prompt_overlay() {
             return;
@@ -10320,6 +10309,7 @@ impl PaneView {
         }
     }
 
+    #[cfg(feature = "skills")]
     fn open_skills_from_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.can_open_prompt_overlay() || self.overlay.is_some() {
             return;
@@ -10359,6 +10349,7 @@ impl PaneView {
         cx.notify();
     }
 
+    #[cfg(feature = "skills")]
     fn refresh_skills(&mut self, draft: &str, cx: &mut Context<Self>) {
         if let Some(overlay) = self.overlay.as_mut()
             && overlay.picker.kind == OverlayKind::Skills
@@ -10368,6 +10359,7 @@ impl PaneView {
         }
     }
 
+    #[cfg(feature = "skills")]
     fn dispatch_skill_command(
         &mut self,
         command: nexus_skills::SkillCliCommand,
@@ -10442,6 +10434,7 @@ impl PaneView {
         cx.notify();
     }
 
+    #[cfg(feature = "skills")]
     fn show_skill_notice(&mut self, notice: SkillCommandNotice) {
         self.status_message = Some(brief_status(&notice.message));
         self.mini_app_panel = Some(MiniAppPanelState::Notice {
@@ -10451,6 +10444,7 @@ impl PaneView {
         });
     }
 
+    #[cfg(feature = "skills")]
     fn open_skill_gui(
         &mut self,
         summary: SkillSummary,
@@ -10471,6 +10465,7 @@ impl PaneView {
         cx.notify();
     }
 
+    #[cfg(feature = "skills")]
     fn run_skill_gui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(MiniAppPanelState::Launch(launch)) = self.mini_app_panel.take() else {
             return;
@@ -10497,6 +10492,7 @@ impl PaneView {
         self.prepare_skill_with_arguments(launch.summary, arguments, window, cx);
     }
 
+    #[cfg(feature = "skills")]
     fn toggle_skill_gui_argument_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(MiniAppPanelState::Launch(launch)) = self.mini_app_panel.as_mut() else {
             return;
@@ -10513,6 +10509,7 @@ impl PaneView {
         cx.notify();
     }
 
+    #[cfg(feature = "skills")]
     fn add_skill_gui_argument(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let value = self.mini_app_launch_args.read(cx).value().trim().to_owned();
         if value.is_empty() {
@@ -10550,6 +10547,7 @@ impl PaneView {
         cx.notify();
     }
 
+    #[cfg(feature = "skills")]
     fn remove_skill_gui_argument(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(MiniAppPanelState::Launch(launch)) = self.mini_app_panel.as_mut() else {
             return;
@@ -10560,6 +10558,7 @@ impl PaneView {
         }
     }
 
+    #[cfg(feature = "skills")]
     fn add_paths_to_skill_gui(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
         let mut rejected = 0usize;
         {
@@ -10597,6 +10596,7 @@ impl PaneView {
         cx.notify();
     }
 
+    #[cfg(feature = "skills")]
     fn pick_skill_gui_paths(
         &mut self,
         directories: bool,
@@ -10631,6 +10631,7 @@ impl PaneView {
         self.tasks.push(task);
     }
 
+    #[cfg(feature = "skills")]
     fn remove_skill_gui_path(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(MiniAppPanelState::Launch(launch)) = self.mini_app_panel.as_mut() else {
             return;
@@ -10642,6 +10643,7 @@ impl PaneView {
     }
 
     #[allow(clippy::needless_pass_by_value)]
+    #[cfg(feature = "skills")]
     fn prepare_skill_with_arguments(
         &mut self,
         summary: SkillSummary,
@@ -10703,6 +10705,7 @@ impl PaneView {
         cx.notify();
     }
 
+    #[cfg(feature = "skills")]
     fn approve_pending_skill(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         let Some(MiniAppPanelState::Permission { name, prompt }) = self.mini_app_panel.take()
         else {
@@ -10721,6 +10724,7 @@ impl PaneView {
         cx.notify();
     }
 
+    #[cfg(feature = "skills")]
     fn deny_pending_skill(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         let Some(MiniAppPanelState::Permission { name, prompt }) = self.mini_app_panel.take()
         else {
@@ -10737,6 +10741,7 @@ impl PaneView {
     }
 
     #[allow(clippy::needless_pass_by_value)]
+    #[cfg(feature = "skills")]
     fn run_prepared_skill(
         &mut self,
         prepared: Arc<PreparedSkillAction>,
@@ -10808,6 +10813,7 @@ impl PaneView {
         cx.notify();
     }
 
+    #[cfg(feature = "skills")]
     fn append_mini_app_result_block(&mut self, result: &MiniAppRunResult) {
         let mut command = format!("/skill {}", result.package_id);
         if !result.arguments.is_empty() {
@@ -10873,12 +10879,93 @@ impl PaneView {
         self.pending_scroll_to_tail = true;
     }
 
+    #[cfg(feature = "skills")]
     fn dismiss_mini_app_panel(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(MiniAppPanelState::Permission { prompt, .. }) = self.mini_app_panel.as_ref() {
             let _ = prompt.deny();
         }
         self.mini_app_panel = None;
         cx.notify();
+    }
+
+    /// True when the opt-in skill/mini-app panel owns a transient surface. Always false in a
+    /// build without the `skills` feature.
+    #[cfg_attr(not(feature = "skills"), allow(clippy::unused_self))]
+    fn mini_app_panel_active(&self) -> bool {
+        #[cfg(feature = "skills")]
+        {
+            self.mini_app_panel.is_some()
+        }
+        #[cfg(not(feature = "skills"))]
+        {
+            false
+        }
+    }
+
+    /// Renders the skill/mini-app panel when the feature is compiled in.
+    #[cfg_attr(not(feature = "skills"), allow(clippy::unused_self))]
+    fn mini_app_panel_element(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        #[cfg(feature = "skills")]
+        {
+            self.mini_app_panel
+                .as_ref()
+                .map(|_| self.render_mini_app_panel(window, cx).into_any_element())
+        }
+        #[cfg(not(feature = "skills"))]
+        {
+            let _ = (window, cx);
+            None
+        }
+    }
+
+    #[cfg(feature = "skills")]
+    #[allow(clippy::unused_self)]
+    fn overlay_skill_gui_button(
+        &self,
+        payload: &OverlayPayload,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let OverlayPayload::Skill(summary) = payload else {
+            return None;
+        };
+        if summary.kind != PackageKind::MiniApp {
+            return None;
+        }
+        let summary = summary.clone();
+        Some(
+            div()
+                .id(("skill-gui", index))
+                .cursor_pointer()
+                .rounded_md()
+                .border_1()
+                .border_color(Palette::accent())
+                .px_2()
+                .py_1()
+                .text_size(px(9.5))
+                .text_color(Palette::accent())
+                .child("GUI")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.open_skill_gui(summary.clone(), window, cx);
+                }))
+                .into_any_element(),
+        )
+    }
+
+    #[cfg(not(feature = "skills"))]
+    #[allow(clippy::unused_self)]
+    fn overlay_skill_gui_button(
+        &self,
+        _: &OverlayPayload,
+        _: usize,
+        _: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        None
     }
 
     fn open_workspace_search(
@@ -11738,7 +11825,10 @@ impl PaneView {
             OverlayKind::History => self.refresh_history(query, window, cx),
             OverlayKind::WorkspaceSearch => self.refresh_workspace_search(query, window, cx),
             OverlayKind::Commands => self.refresh_internal_commands(&query, cx),
-            OverlayKind::Skills => self.refresh_skills(&query, cx),
+            OverlayKind::Skills => {
+                #[cfg(feature = "skills")]
+                self.refresh_skills(&query, cx);
+            }
             OverlayKind::Completion | OverlayKind::Files => {
                 if let Some(overlay) = self.overlay.as_mut() {
                     overlay.picker.set_query(query);
@@ -11929,7 +12019,8 @@ impl PaneView {
             cx.notify();
             return;
         }
-        if self.mini_app_panel.is_some() {
+        if self.mini_app_panel_active() {
+            #[cfg(feature = "skills")]
             self.dismiss_mini_app_panel(window, cx);
             return;
         }
@@ -11978,6 +12069,7 @@ impl PaneView {
             return;
         }
         let command = self.composer.read(cx).value().to_string();
+        #[cfg(feature = "skills")]
         match parse_skill_cli(&command) {
             Ok(Some(skill_command)) => {
                 self.dispatch_skill_command(skill_command, window, cx);
@@ -12417,12 +12509,16 @@ impl PaneView {
             command.insertion.clone_into(&mut self.last_editor_text);
             self.reset_prompt_history_navigation();
             self.update_editor_snapshot(window, cx);
+            #[cfg(feature = "skills")]
             if command.name == "/skill" {
                 self.open_skills_from_composer(window, cx);
             } else {
                 self.composer
                     .update(cx, |input, cx| input.focus(window, cx));
             }
+            #[cfg(not(feature = "skills"))]
+            self.composer
+                .update(cx, |input, cx| input.focus(window, cx));
             self.status_message = Some(format!("Selected internal command {}", command.name));
             cx.notify();
             return;
@@ -12442,6 +12538,7 @@ impl PaneView {
             return;
         }
 
+        #[cfg(feature = "skills")]
         if let OverlayPayload::Skill(summary) = item.payload.clone() {
             let value = if summary.maximum_argument_count == Some(0) {
                 format!("/skill {}", summary.trigger)
@@ -12496,8 +12593,9 @@ impl PaneView {
             }
             OverlayPayload::WorkspaceSearch(_)
             | OverlayPayload::InternalCommand(_)
-            | OverlayPayload::Skill(_)
             | OverlayPayload::DirectoryNavigation(_) => None,
+            #[cfg(feature = "skills")]
+            OverlayPayload::Skill(_) => None,
         };
         let Some(value) = replacement else {
             self.overlay = Some(overlay);
@@ -12622,7 +12720,7 @@ impl PaneView {
         if !matches!(self.effective_mode(), InteractionMode::NativePrompt)
             || self.overlay.is_some()
             || self.active_search_block.is_some()
-            || self.mini_app_panel.is_some()
+            || self.mini_app_panel_active()
         {
             return;
         }
@@ -15873,8 +15971,8 @@ impl PaneView {
             .when_some(self.overlay.as_ref(), |this, _| {
                 this.child(self.render_overlay(window, cx))
             })
-            .when_some(self.mini_app_panel.as_ref(), |this, _| {
-                this.child(self.render_mini_app_panel(window, cx))
+            .when_some(self.mini_app_panel_element(window, cx), |this, panel| {
+                this.child(panel)
             })
             .into_any_element()
     }
@@ -16179,8 +16277,8 @@ impl PaneView {
             .when_some(self.overlay.as_ref(), |this, _| {
                 this.child(self.render_overlay(window, cx))
             })
-            .when_some(self.mini_app_panel.as_ref(), |this, _| {
-                this.child(self.render_mini_app_panel(window, cx))
+            .when_some(self.mini_app_panel_element(window, cx), |this, panel| {
+                this.child(panel)
             })
     }
 
@@ -17192,10 +17290,6 @@ impl PaneView {
         self.composer.read(cx).nexus_visual_rows().max(1)
     }
 
-    fn composer_wrapped_visual_rows(&self, cx: &Context<Self>) -> usize {
-        self.composer.read(cx).nexus_wrapped_visual_rows().max(1)
-    }
-
     fn sync_composer_auto_grow_limit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let max_rows = composer_auto_grow_max_rows(
             self.config.effective_terminal_font_size(),
@@ -17900,22 +17994,17 @@ impl PaneView {
     #[allow(clippy::needless_pass_by_value)]
     fn render_composer(
         &self,
-        cwd: String,
+        _cwd: String,
         interactive: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let force_classic = self.force_classic;
-        let cwd_label = ellipsize_middle_text(&cwd, 52);
         let font_family: SharedString = self
             .config
             .terminal
             .resolved_font_family()
             .to_owned()
             .into();
-        let git = &self.controller.git_context;
-        let git_review_available =
-            git.branch.is_some() && git.is_repository() && self.config.git_review.enabled;
         let editor_text = if interactive {
             self.composer.read(cx).value().to_string()
         } else {
@@ -17927,18 +18016,12 @@ impl PaneView {
         } else {
             1
         };
-        let wrapped_visual_rows = if interactive {
-            self.composer_wrapped_visual_rows(cx)
-        } else {
-            1
-        };
         let metrics = composer_visible_metrics(
             self.config.effective_terminal_font_size(),
             self.config.terminal.line_height,
             visual_rows,
             f32::from(window.viewport_size().height),
         );
-        let composer_scrolls = wrapped_visual_rows > visual_rows;
         // Semantic custom ranges own classified token colors. Keep a neutral base foreground
         // so ordinary/unclassified text stays at the terminal foreground.
         let input_color = Palette::terminal_foreground();
@@ -18009,13 +18092,6 @@ impl PaneView {
             && inline_ghost.is_none()
             && cactus_tip.is_none()
             && !workspace_search_active;
-        let show_cactus_shortcut_hint = self.config.ergonomics.autosuggestions.intent_tip.enabled
-            && self
-                .config
-                .ergonomics
-                .autosuggestions
-                .intent_tip
-                .show_shortcut_hint;
         let overlay_at_exit_boundary = self.overlay_exit_boundary(cx);
         let prompt_context = if !interactive {
             "NexusBusyPrompt"
@@ -18041,68 +18117,21 @@ impl PaneView {
             && !classic_fallback_ready
             && !terminal_failed
             && !interactive;
-        let persistent_running = command_running
-            && matches!(
-                self.config.terminal.running_command_presentation,
-                RunningCommandPresentation::PersistentComposer
-            );
         let warp_running = command_running
             && matches!(
                 self.config.terminal.running_command_presentation,
                 RunningCommandPresentation::WarpLike
             );
-        let startup_label = self.session_bootstrap_phase.label();
-        // Advisory hint after the bootstrap watchdog fires, modelled on Warp's slow-shell
-        // banner. It deliberately offers no automatic retry or kill: the correct response
-        // to a slow shell is to say so, not to make a destructive decision for the user.
-        let slow_bootstrap_hint = self.slow_bootstrap_notice.map(|_| {
-            format!(
-                "still starting after {:.0}s · the shell may be slow to initialise or stuck",
-                self.session_bootstrap_started_at.elapsed().as_secs_f32()
-            )
-        });
-        let footer_hint = if dormant {
-            "Restored history · starting a fresh local session when this tab becomes active"
-                .to_owned()
-        } else if session_starting {
-            "Draft editing is live · shell startup continues · Enter is enabled when the prompt is ready"
-                .to_owned()
-        } else if classic_fallback_ready {
-            // Settled classic, not a warm-up: Windows shells (and POSIX shells whose
-            // integration never arrived) live here permanently, so the copy must describe
-            // the working state the user actually has.
-            "Classic terminal ready · shell integration unavailable · Enter runs commands"
-                .to_owned()
-        } else if terminal_failed {
-            "The terminal session is unavailable".to_owned()
-        } else if !interactive {
-            "Input is owned by the running command; Ctrl+C requests interruption".to_owned()
-        } else if composer_scrolls {
-            format!(
-                "{wrapped_visual_rows} visual rows · composer capped at 50% of window · scroll inside editor · Enter runs"
-            )
-        } else if editor_line_count > 1 {
-            format!("{editor_line_count} lines · Enter runs · Shift+Enter newline")
-        } else if workspace_search_active {
-            "Live workspace search · Enter opens · Esc or empty Backspace returns to Shell"
-                .to_owned()
-        } else if cactus_tip.is_some() {
-            if show_cactus_shortcut_hint {
-                "Tab use Cactus command tip · Esc dismiss · ⌃Y ask Cactus · → accept history hint · ⌃R history".to_owned()
-            } else {
-                "Tab use Cactus command tip · Esc dismiss · → accept history hint · ⌃R history"
-                    .to_owned()
-            }
-        } else if show_cactus_shortcut_hint {
-            "Tab complete · → accept hint · ⌃Y ask Cactus · ⌃R history · ⌃T path".to_owned()
-        } else {
-            "Tab complete · → accept hint · ⌃R history · ⌃T path".to_owned()
-        };
 
+        let manual_composer_height = self
+            .config
+            .appearance
+            .composer_height
+            .filter(|height| height.is_finite());
         let composer_height = if warp_running {
             COMPOSER_CHROME_HEIGHT
         } else {
-            metrics.total_height
+            manual_composer_height.unwrap_or(metrics.total_height)
         };
         let root = div()
             .key_context(prompt_context)
@@ -18163,120 +18192,58 @@ impl PaneView {
             // removes the footer completely.
             root
         };
-
-        let right_controls: AnyElement = if interactive && !session_starting {
-            div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .child(private_action_button(
-                    "history-incognito",
-                    self.history_incognito,
-                    cx.listener(|this, _, _, cx| {
-                        this.history_incognito = !this.history_incognito;
-                        this.reset_prompt_history_navigation();
-                        this.invalidate_intent_tip(IntentTipSuppressReason::Private);
-                        if this.history_incognito {
-                            this.controller
-                                .suppress_next_command(NextCommandSuppressReason::PrivateMode);
-                        } else {
-                            this.controller
-                                .invalidate_next_command(NextCommandSuppressReason::Stale);
-                        }
-                        this.status_message = Some(if this.history_incognito {
-                            "Private mode enabled; commands remain visible in this tab but are excluded from Nexus and shell history.".to_owned()
-                        } else {
-                            "Private mode disabled for this tab.".to_owned()
-                        });
-                        cx.notify();
+        // A 5 px top-edge handle resizes the per-pane composer. The drag payload only
+        // identifies the gesture; the height is derived from the live element bounds so the
+        // panel follows the pointer without any global drag registry.
+        let root = root
+            .on_drag_move::<ComposerResizePayload>(cx.listener(
+                |this, event: &DragMoveEvent<ComposerResizePayload>, window, cx| {
+                    let bounds = event.bounds;
+                    let pointer = event.event.position;
+                    let raw_height =
+                        f32::from(bounds.origin.y + bounds.size.height) - f32::from(pointer.y);
+                    let limit = composer_height_limit(f32::from(window.viewport_size().height))
+                        .max(COMPOSER_MIN_MANUAL_HEIGHT);
+                    let height = raw_height.clamp(COMPOSER_MIN_MANUAL_HEIGHT, limit);
+                    this.config.appearance.composer_height = Some(height);
+                    cx.notify();
+                },
+            ))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.persist_composer_height();
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.persist_composer_height();
+                }),
+            )
+            .child(
+                div()
+                    .id("composer-resize-handle")
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(0.0))
+                    .right(px(0.0))
+                    .h(px(5.0))
+                    .cursor_row_resize()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                            if event.click_count >= 2 {
+                                this.config.appearance.composer_height = None;
+                                this.persist_composer_height();
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .on_drag(ComposerResizePayload, |_, _, _, cx| {
+                        cx.new(|_| ComposerResizePreview)
                     }),
-                ))
-                .child(action_button(
-                    "classic-mode",
-                    if force_classic { "Blocks" } else { "Terminal" },
-                    cx.listener(|this, _, window, cx| {
-                        this.set_force_classic(!this.force_classic, window, cx);
-                    }),
-                ))
-                .into_any_element()
-        } else if session_starting {
-            div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .text_size(px(10.0))
-                .text_color(Palette::muted())
-                .child(Spinner::new())
-                .child(startup_label)
-                .children(slow_bootstrap_hint.clone().map(|hint| {
-                    div()
-                        .ml_2()
-                        .text_size(px(9.5))
-                        .text_color(Palette::warning())
-                        .child(hint)
-                }))
-                .into_any_element()
-        } else if classic_fallback_ready {
-            div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .child(
-                    div()
-                        .mr_1()
-                        .text_size(px(10.0))
-                        .text_color(Palette::muted())
-                        .child("Classic terminal"),
-                )
-                .children(slow_bootstrap_hint.map(|hint| {
-                    div()
-                        .mr_2()
-                        .text_size(px(9.5))
-                        .text_color(Palette::warning())
-                        .child(hint)
-                }))
-                .child(action_button(
-                    "open-classic-terminal",
-                    "Open terminal",
-                    cx.listener(|this, _, window, cx| {
-                        this.set_force_classic(true, window, cx);
-                    }),
-                ))
-                .into_any_element()
-        } else if command_running {
-            div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .mr_1()
-                        .text_size(px(10.0))
-                        .text_color(Palette::muted())
-                        .child(
-                            div()
-                                .id("running-status-dot")
-                                .w(px(6.0))
-                                .h(px(6.0))
-                                .rounded_full()
-                                .bg(Palette::success()),
-                        )
-                        .child("Running"),
-                )
-                .child(interrupt_action_button(
-                    "interrupt-running-command",
-                    "Interrupt",
-                    cx.listener(|this, _, window, cx| {
-                        this.interrupt_running_command(&InterruptRunningCommand, window, cx);
-                    }),
-                ))
-                .into_any_element()
-        } else {
-            div().into_any_element()
-        };
+            );
 
         let editor_surface: Option<AnyElement> = if interactive {
             Some(
@@ -18370,7 +18337,7 @@ impl PaneView {
                                         .when(session_starting, |this| {
                                             this.child("Type while shell starts")
                                         })
-                                        .when(!session_starting, |this| this.child("Run command")),
+                                        .when(!session_starting, |_| div()),
                                 )
                             })
                             .when_some(inline_ghost.clone(), |this, suffix| {
@@ -18468,45 +18435,7 @@ impl PaneView {
             )
         };
 
-        root.child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .gap_2()
-                        .child(cwd_chip(
-                            cwd_label,
-                            cx.listener(|this, _, window, cx| {
-                                this.open_cwd_browser(window, cx);
-                            }),
-                        ))
-                        .when_some(git.branch.clone(), |this, branch| {
-                            this.child(tinted_chip("⑂", branch, Palette::success()))
-                        })
-                        .when_some(git_changes_badge(git), |this, badge| {
-                            this.child(git_changes_chip(
-                                "open-git-review",
-                                badge,
-                                git_review_available,
-                                cx.listener(|this, _, window, cx| {
-                                    this.open_git_review(window, cx);
-                                }),
-                            ))
-                        })
-                        .when(interactive && editor_line_count > 1, |this| {
-                            this.child(chip("↵", format!("{editor_line_count} lines")))
-                        }),
-                )
-                .child(right_controls),
-        )
-        .when_some(editor_surface, |this, editor_surface| {
+        root.when_some(editor_surface, |this, editor_surface| {
             this.child(
                 div()
                     .relative()
@@ -18562,46 +18491,9 @@ impl PaneView {
                     .child(editor_surface),
             )
         })
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .min_h(px(16.0))
-                .justify_between()
-                .text_size(px(9.5))
-                .text_color(Palette::faint())
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .child(footer_hint),
-                )
-                .child(
-                    div()
-                        .ml_3()
-                        .max_w(px(360.0))
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .child(if interactive {
-                            self.status_message
-                                .clone()
-                                .unwrap_or_else(|| self.prompt_mode_label())
-                        } else if persistent_running {
-                            "PTY input active".to_owned()
-                        } else if warp_running {
-                            "Running block · PTY input active".to_owned()
-                        } else {
-                            self.session_bootstrap_phase.label().to_owned()
-                        }),
-                ),
-        )
     }
 
+    #[cfg(feature = "skills")]
     fn render_mini_app_panel(
         &self,
         window: &mut Window,
@@ -19620,14 +19512,6 @@ impl PaneView {
                             }
                             _ => None,
                         };
-                        let skill_summary = match &row.item.payload {
-                            OverlayPayload::Skill(summary)
-                                if summary.kind == PackageKind::MiniApp =>
-                            {
-                                Some(summary.clone())
-                            }
-                            _ => None,
-                        };
                         let (badge_background, badge_foreground) =
                             overlay_badge_colors(row.item.badge_tone);
                         div()
@@ -19742,25 +19626,14 @@ impl PaneView {
                                             .text_color(badge_foreground)
                                             .child(row.item.badge.clone()),
                                     )
-                                    .when_some(skill_summary, |this, summary| {
-                                        this.child(
-                                            div()
-                                                .id(("skill-gui", index))
-                                                .cursor_pointer()
-                                                .rounded_md()
-                                                .border_1()
-                                                .border_color(Palette::accent())
-                                                .px_2()
-                                                .py_1()
-                                                .text_size(px(9.5))
-                                                .text_color(Palette::accent())
-                                                .child("GUI")
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    cx.stop_propagation();
-                                                    this.open_skill_gui(summary.clone(), window, cx);
-                                                })),
-                                        )
-                                    }),
+                                    .when_some(
+                                        self.overlay_skill_gui_button(
+                                            &row.item.payload,
+                                            index,
+                                            cx,
+                                        ),
+                                        gpui::ParentElement::child,
+                                    ),
                             )
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
@@ -24876,6 +24749,7 @@ fn file_item(candidate: FileCandidate, replacement: ByteRange, token_raw: &str) 
     }
 }
 
+#[cfg(feature = "skills")]
 fn choose_local_skill_paths(directories: bool) -> Result<Vec<PathBuf>, String> {
     #[cfg(target_os = "macos")]
     {
@@ -25455,6 +25329,7 @@ fn shell_diagnostics_enabled(overlay_kind: Option<OverlayKind>, text: &str) -> b
         )
 }
 
+#[cfg(feature = "skills")]
 fn skill_gui_arguments(
     summary: &SkillSummary,
     paths: &[PathBuf],
@@ -25569,6 +25444,7 @@ fn skill_gui_arguments(
     Ok(arguments)
 }
 
+#[cfg(feature = "skills")]
 fn validate_gui_path_argument(
     summary: &SkillSummary,
     declaration: &nexus_skills::SkillArgument,
@@ -25814,6 +25690,7 @@ fn workspace_search_preview_status(preview: &WorkspaceSearchPreview) -> String {
     }
 }
 
+#[cfg_attr(not(feature = "skills"), allow(dead_code))]
 fn brief_status(message: &str) -> String {
     let first_line = message.lines().next().unwrap_or_default().trim();
     if first_line.chars().count() <= 96 {
@@ -25851,6 +25728,7 @@ fn is_internal_command_draft(draft: &str) -> bool {
             .all(|character| character.is_ascii_alphanumeric() || character == '-')
 }
 
+#[cfg_attr(not(feature = "skills"), allow(dead_code))]
 fn known_internal_command(draft: &str) -> bool {
     let token = draft.split_whitespace().next().unwrap_or_default();
     INTERNAL_COMMANDS
@@ -25862,6 +25740,7 @@ fn known_internal_command(draft: &str) -> bool {
         )
 }
 
+#[cfg(feature = "skills")]
 fn skill_item(summary: SkillSummary) -> OverlayItem {
     let badge = match (
         summary.minimum_argument_count,
@@ -25906,6 +25785,7 @@ fn skill_item(summary: SkillSummary) -> OverlayItem {
     }
 }
 
+#[cfg(feature = "skills")]
 fn skill_query(draft: &str) -> String {
     draft
         .strip_prefix("/skill")
@@ -27235,36 +27115,6 @@ fn funnel_icon(color: gpui::Rgba) -> impl IntoElement {
         )
 }
 
-fn private_action_button(
-    id: impl Into<gpui::ElementId>,
-    active: bool,
-    listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .cursor_pointer()
-        .rounded_md()
-        .px_2()
-        .py_1()
-        .text_size(px(10.0))
-        .text_color(if active {
-            Palette::foreground()
-        } else {
-            Palette::muted()
-        })
-        .when(active, |this| this.bg(Palette::private_surface()))
-        .hover(|this| {
-            this.bg(if active {
-                Palette::private_surface()
-            } else {
-                Palette::surface_raised()
-            })
-            .text_color(Palette::foreground())
-        })
-        .child(if active { "Private on" } else { "Private" })
-        .on_click(listener)
-}
-
 fn block_menu_action(
     id: impl Into<gpui::ElementId>,
     label: &'static str,
@@ -27284,23 +27134,7 @@ fn block_menu_action(
         .on_click(listener)
 }
 
-fn chip(icon: &'static str, value: impl Into<String>) -> impl IntoElement {
-    div()
-        .flex()
-        .items_center()
-        .gap_1()
-        .rounded_md()
-        .border_1()
-        .border_color(rgba_opacity_local(Palette::border(), 0.20))
-        .bg(rgba_opacity_local(Palette::surface_muted(), 0.55))
-        .px_2()
-        .py_1()
-        .text_size(px(10.0))
-        .text_color(Palette::muted())
-        .child(icon)
-        .child(value.into())
-}
-
+#[cfg(test)]
 fn ellipsize_middle_text(value: &str, max_chars: usize) -> String {
     let characters = value.chars().collect::<Vec<_>>();
     if characters.len() <= max_chars || max_chars < 5 {
@@ -27316,60 +27150,7 @@ fn ellipsize_middle_text(value: &str, max_chars: usize) -> String {
     format!("{prefix}…{suffix}")
 }
 
-fn cwd_chip(
-    value: String,
-    listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id("cwd-browser-chip")
-        .flex()
-        .items_center()
-        .min_w_0()
-        .max_w(px(340.0))
-        .overflow_hidden()
-        .gap_1()
-        .rounded_md()
-        .border_1()
-        .border_color(rgba_opacity_local(Palette::pastel_teal(), 0.18))
-        .bg(rgba_opacity_local(Palette::surface_muted(), 0.45))
-        .px_2()
-        .py_1()
-        .cursor_pointer()
-        .text_size(px(10.0))
-        .text_color(rgba_opacity_local(Palette::pastel_teal(), 0.72))
-        .hover(|this| this.bg(Palette::surface_raised()))
-        .child(div().flex_shrink_0().child("▣"))
-        .child(
-            div()
-                .min_w_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .child(value),
-        )
-        .on_click(listener)
-}
-
-fn tinted_chip(
-    icon: &'static str,
-    value: impl Into<String>,
-    color: gpui::Rgba,
-) -> impl IntoElement {
-    div()
-        .flex()
-        .items_center()
-        .gap_1()
-        .rounded_md()
-        .border_1()
-        .border_color(rgba_opacity_local(color, 0.18))
-        .bg(rgba_opacity_local(Palette::surface_muted(), 0.45))
-        .px_2()
-        .py_1()
-        .text_size(px(10.0))
-        .text_color(rgba_opacity_local(color, 0.72))
-        .child(icon)
-        .child(value.into())
-}
-
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum GitChangesBadge {
     Clean,
@@ -27380,6 +27161,7 @@ enum GitChangesBadge {
     },
 }
 
+#[cfg(test)]
 fn git_changes_badge(git: &GitContext) -> Option<GitChangesBadge> {
     git.branch.as_deref()?;
     if git.is_clean() {
@@ -27390,75 +27172,6 @@ fn git_changes_badge(git: &GitContext) -> Option<GitChangesBadge> {
             additions: git.added_lines,
             deletions: git.deleted_lines,
         })
-    }
-}
-
-fn git_changes_chip(
-    id: impl Into<gpui::ElementId>,
-    badge: GitChangesBadge,
-    enabled: bool,
-    listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> AnyElement {
-    let chip = div()
-        .id(id)
-        .flex()
-        .items_center()
-        .gap_1()
-        .rounded_md()
-        .border_1()
-        .border_color(if enabled {
-            rgba_opacity_local(Palette::accent(), 0.24)
-        } else {
-            rgba_opacity_local(Palette::border(), 0.18)
-        })
-        .bg(rgba_opacity_local(Palette::surface_muted(), 0.45))
-        .px_2()
-        .py_1()
-        .text_size(px(10.0))
-        .child(
-            div()
-                .text_color(rgba_opacity_local(Palette::muted(), 0.62))
-                .child("▱"),
-        );
-    let chip = match badge {
-        GitChangesBadge::Clean => chip.child(
-            div()
-                .text_color(rgba_opacity_local(Palette::muted(), 0.62))
-                .child("±0"),
-        ),
-        GitChangesBadge::Dirty {
-            files,
-            additions,
-            deletions,
-        } => chip
-            .child(
-                div()
-                    .text_color(rgba_opacity_local(Palette::muted(), 0.62))
-                    .child(files.to_string()),
-            )
-            .child(
-                div()
-                    .text_color(rgba_opacity_local(Palette::muted(), 0.52))
-                    .child("•"),
-            )
-            .child(
-                div()
-                    .text_color(Palette::success())
-                    .child(format!("+{additions}")),
-            )
-            .child(
-                div()
-                    .text_color(Palette::danger())
-                    .child(format!("-{deletions}")),
-            ),
-    };
-    if enabled {
-        chip.cursor_pointer()
-            .hover(|this| this.bg(Palette::surface_raised()))
-            .on_click(listener)
-            .into_any_element()
-    } else {
-        chip.into_any_element()
     }
 }
 
@@ -27775,9 +27488,27 @@ fn transcript_line_selection_range(
     (local_start < local_end).then_some(local_start..local_end)
 }
 
-const COMPOSER_CHROME_HEIGHT: f32 = 56.0;
-const COMPOSER_MIN_EDITOR_HEIGHT: f32 = 36.0;
-const COMPOSER_EDITOR_VERTICAL_PADDING: f32 = 16.0;
+/// Smallest manual composer height. Auto-grow may still shrink the editor below this when
+/// the draft is a single row; a deliberate drag keeps at least this much surface.
+const COMPOSER_MIN_MANUAL_HEIGHT: f32 = 72.0;
+
+#[derive(Clone, Copy)]
+struct ComposerResizePayload;
+
+struct ComposerResizePreview;
+
+impl Render for ComposerResizePreview {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().w(px(1.0)).h(px(1.0))
+    }
+}
+
+// The composer no longer carries a breadcrumb row: 34 px covers the editor's top/bottom
+// padding and the single status/diff strip. Keeping the old 56 px reserved space for a row
+// that no longer exists and made the panel look inflated.
+const COMPOSER_CHROME_HEIGHT: f32 = 8.0;
+const COMPOSER_MIN_EDITOR_HEIGHT: f32 = 28.0;
+const COMPOSER_EDITOR_VERTICAL_PADDING: f32 = 6.0;
 const COMPOSER_PROMPT_COLUMN_WIDTH: f32 = 16.0;
 const PATH_VALIDATION_CACHE_TTL: Duration = Duration::from_secs(2);
 // Legacy cards still use an 80 px minimum plus mt_3. The virtual Warp-like path has no
@@ -28626,15 +28357,6 @@ fn directory_change_command(shell: ShellFamily, current: &Path, target: &Path) -
     }
 }
 
-fn mode_label(mode: InteractionMode) -> &'static str {
-    match mode {
-        InteractionMode::NativePrompt => "native prompt",
-        InteractionMode::InlinePassthrough => "interactive capture · keys go to foreground process",
-        InteractionMode::AlternateScreenCapture => "alternate screen · enhanced shortcuts disabled",
-        InteractionMode::ClassicTerminalFallback => "classic terminal fallback",
-    }
-}
-
 fn on_off(value: bool) -> &'static str {
     if value { "on" } else { "off" }
 }
@@ -28650,6 +28372,10 @@ mod tests {
         clippy::single_range_in_vec_init
     )]
 
+    #[cfg(feature = "skills")]
+    use super::known_internal_command;
+    #[cfg(feature = "skills")]
+    use super::skill_gui_arguments;
     use super::{
         BLOCK_FILTER_CONTROL_HEIGHT, BLOCK_FILTER_POPOVER_WIDTH, BLOCK_FILTER_TEXT_SIZE,
         BlockFilterMatcher, BlockSyntaxMode, COMPOSER_CHROME_HEIGHT, COMPOSER_MIN_EDITOR_HEIGHT,
@@ -28684,14 +28410,14 @@ mod tests {
         history_draft_command, incremental_merge_range, inline_capture_visible_for,
         inline_suggestion_is_safe, internal_command_query, is_backspace_key, is_down_key,
         is_enter_key, is_escape_key, is_internal_command_draft, is_left_key,
-        is_overlay_enter_artifact, is_right_key, is_tab_key, is_up_key, known_internal_command,
-        logical_output_chunks, move_picker_selection_by_wheel, normalize_foreground_paste,
-        output_replacement_damage, pane_owned_reflow_candidates,
-        pane_owned_reflow_geometry_settled, picker_is_composer_inverted, prompt_history_matches,
-        pty_resize_is_material, reflow_output_chunk_rows, reflow_visible_pane_owned_records,
-        remap_timeline_chunk_index, remove_inserted_newline_before_cursor, replace_restored_blocks,
+        is_overlay_enter_artifact, is_right_key, is_tab_key, is_up_key, logical_output_chunks,
+        move_picker_selection_by_wheel, normalize_foreground_paste, output_replacement_damage,
+        pane_owned_reflow_candidates, pane_owned_reflow_geometry_settled,
+        picker_is_composer_inverted, prompt_history_matches, pty_resize_is_material,
+        reflow_output_chunk_rows, reflow_visible_pane_owned_records, remap_timeline_chunk_index,
+        remove_inserted_newline_before_cursor, replace_restored_blocks,
         restore_timeline_scroll_anchor, running_command_status, selected_timeline_block_ids_for,
-        shell_diagnostics_enabled, skill_gui_arguments, snapped_terminal_cell_width_px,
+        shell_diagnostics_enabled, snapped_terminal_cell_width_px,
         snapshot_has_meaningful_activity, snapshot_repaint_required, snapshot_semantic_refreshes,
         stabilized_bootstrap_phase, stabilized_terminal_columns, styled_line_display_width,
         styled_line_fits_terminal_row, styled_line_hard_wrap_ranges, styled_line_slice,
@@ -28727,6 +28453,7 @@ mod tests {
         parse_shell_history_bytes,
     };
     use nexus_picker::{OverlayKind, PickerItem, PickerState};
+    #[cfg(feature = "skills")]
     use nexus_skills::{MiniAppUi, PackageKind, SkillArgument, SkillArgumentType, SkillSummary};
     use nexus_workspace_search::{SearchResultSource, WorkspaceSearchMatch};
     use std::collections::HashSet;
@@ -29055,6 +28782,7 @@ mod tests {
         assert_eq!(timeline_overdraw_pixels(40.0, 1.0), px(256.0));
     }
 
+    #[cfg(feature = "skills")]
     fn test_skill_summary(arguments: Vec<SkillArgument>) -> SkillSummary {
         let minimum_argument_count = arguments
             .iter()
@@ -30338,6 +30066,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "skills")]
     fn skill_gui_preserves_manifest_argument_order() {
         let summary = test_skill_summary(vec![
             SkillArgument {
@@ -30359,6 +30088,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "skills")]
     fn generic_skill_gui_passes_paths_before_freeform_arguments() {
         let summary = test_skill_summary(Vec::new());
         let arguments = skill_gui_arguments(
@@ -30963,9 +30693,11 @@ mod tests {
 
     #[test]
     fn warp_running_block_replaces_the_single_row_composer_budget() {
-        assert_eq!(
-            WARP_RUNNING_BLOCK_MIN_HEIGHT + 12.0,
-            COMPOSER_CHROME_HEIGHT + COMPOSER_MIN_EDITOR_HEIGHT
+        // Iteration 148 made the native input a single compact row. The Warp running block
+        // still owns a taller row because it carries the command and its live footer.
+        assert!(
+            WARP_RUNNING_BLOCK_MIN_HEIGHT + 12.0
+                > COMPOSER_CHROME_HEIGHT + COMPOSER_MIN_EDITOR_HEIGHT
         );
     }
 
@@ -31861,6 +31593,7 @@ mod tests {
         assert_eq!(internal_command_query("/ski"), Some("ski".to_owned()));
         assert_eq!(internal_command_query("/skill "), None);
         assert!(is_internal_command_draft("/skill example"));
+        #[cfg(feature = "skills")]
         assert!(known_internal_command("/skill example"));
         assert!(!is_internal_command_draft("/usr/bin/env"));
     }

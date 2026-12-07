@@ -5,8 +5,10 @@ use crate::{
         FocusPaneLeft, FocusPaneRight, FocusPaneUp, IncreaseTextSize, MoveTabLeft, MoveTabRight,
         NewTab, NextBlock, NextTab, OpenAiPanel, OpenCommandPalette, OpenKeyboardShortcuts,
         OpenSessionLauncher, OpenSettings, PreviousBlock, PreviousTab, ReopenClosedTab,
-        ResetTextSize, ShowTerminal, SplitDown, SplitRight, ToggleFullScreen, ToggleMaximizePane,
-        TogglePinTab, ToggleSidePanel,
+        ResetComposerHeight, ResetTextSize, SetThemeHorizon, SetThemeHorizonBright, SetThemeLegacy,
+        ShowTerminal, SplitDown, SplitRight, ToggleClassicTerminal, ToggleFullScreen,
+        ToggleMaximizePane, ToggleNotifications, TogglePinTab, TogglePrivateMode, ToggleSidePanel,
+        ToggleVerticalTabs,
     },
     font_family_available,
     motion::{SpringValue, focus_config, overlay_config, split_config},
@@ -347,11 +349,13 @@ const SETTINGS_SEARCH_ENTRIES: &[SettingsSearchEntry] = &[
         title: "Workspace Search",
         keywords: "quick open ripgrep files content",
     },
+    #[cfg(feature = "skills")]
     SettingsSearchEntry {
         section: SettingsSection::General,
         title: "Skills and mini-apps",
         keywords: "luau packages slash command",
     },
+    #[cfg(feature = "skills")]
     SettingsSearchEntry {
         section: SettingsSection::General,
         title: "Mini-app completion blocks",
@@ -472,6 +476,16 @@ const SETTINGS_SEARCH_ENTRIES: &[SettingsSearchEntry] = &[
         section: SettingsSection::Appearance,
         title: "Sync with OS",
         keywords: "system appearance theme dark light",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Appearance,
+        title: "Theme",
+        keywords: "horizon legacy colors appearance palette",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Appearance,
+        title: "Vertical tabs",
+        keywords: "sidebar rail layout tabs left",
     },
     SettingsSearchEntry {
         section: SettingsSection::Appearance,
@@ -787,6 +801,11 @@ struct SplitDragPayload {
 
 struct SplitDragPreview;
 
+#[derive(Clone, Copy)]
+struct VerticalTabsDragPayload;
+
+struct VerticalTabsDragPreview;
+
 #[derive(Clone, Copy, Debug)]
 enum PaneHeaderAction {
     SplitRight,
@@ -806,6 +825,12 @@ fn split_node_contains(node: &SplitNode, pane_id: PaneId) -> bool {
 }
 
 impl Render for SplitDragPreview {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size(px(0.0))
+    }
+}
+
+impl Render for VerticalTabsDragPreview {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div().size(px(0.0))
     }
@@ -1047,6 +1072,10 @@ pub struct WorkspaceView {
     palette_opacity: SpringValue,
     tab_opacity: HashMap<TabId, SpringValue>,
     split_motion: HashMap<(SplitId, usize), SpringValue>,
+    /// True from the split/close gesture until every split spring settles. The renderer
+    /// clears it at the first settled frame so the PTY geometry flush lands with the end of
+    /// the motion instead of a delayed second jump.
+    split_layout_animating: bool,
     pane_opacity: HashMap<PaneId, SpringValue>,
     pane_bounds: Rc<RefCell<HashMap<PaneId, gpui::Bounds<Pixels>>>>,
     tab_area_bounds: Rc<Cell<Option<gpui::Bounds<Pixels>>>>,
@@ -1511,6 +1540,7 @@ impl WorkspaceView {
             palette_opacity: SpringValue::new(0.0, overlay_config()),
             tab_opacity: HashMap::new(),
             split_motion: HashMap::new(),
+            split_layout_animating: false,
             pane_opacity: HashMap::new(),
             pane_bounds: Rc::new(RefCell::new(HashMap::new())),
             tab_area_bounds: Rc::new(Cell::new(None)),
@@ -3684,6 +3714,106 @@ impl WorkspaceView {
         }
     }
 
+    fn set_theme_horizon_action(
+        &mut self,
+        _: &SetThemeHorizon,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_product_theme(nexus_domain::theme::ThemeId::Horizon, window, cx);
+    }
+
+    fn set_theme_horizon_bright_action(
+        &mut self,
+        _: &SetThemeHorizonBright,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_product_theme(nexus_domain::theme::ThemeId::HorizonBright, window, cx);
+    }
+
+    fn set_theme_legacy_action(
+        &mut self,
+        _: &SetThemeLegacy,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_product_theme(nexus_domain::theme::ThemeId::Legacy, window, cx);
+    }
+
+    fn apply_product_theme(
+        &mut self,
+        theme: nexus_domain::theme::ThemeId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        nexus_domain::theme::set_active_theme(theme);
+        theme
+            .config_name()
+            .clone_into(&mut self.config.appearance.theme);
+        self.save_config(window, cx);
+        cx.notify();
+    }
+
+    fn toggle_vertical_tabs_action(
+        &mut self,
+        _: &ToggleVerticalTabs,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.config.appearance.vertical_tabs = !self.config.appearance.vertical_tabs;
+        self.screen = WorkspaceScreen::Terminal;
+        self.command_palette_open = false;
+        self.save_config(window, cx);
+    }
+
+    fn toggle_notifications_action(
+        &mut self,
+        _: &ToggleNotifications,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.notifications_open = !self.notifications_open;
+        if self.notifications_open {
+            for item in &mut self.notifications {
+                item.unread = false;
+            }
+        }
+        self.command_palette_open = false;
+        self.tab_menu = None;
+        cx.notify();
+    }
+
+    fn toggle_private_mode_action(
+        &mut self,
+        _: &TogglePrivateMode,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pane = self.tabs[self.active_tab].active_pane().clone();
+        pane.update(cx, PaneView::toggle_private_mode);
+    }
+
+    fn toggle_classic_terminal_action(
+        &mut self,
+        _: &ToggleClassicTerminal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pane = self.tabs[self.active_tab].active_pane().clone();
+        pane.update(cx, |pane, cx| pane.toggle_classic_terminal(window, cx));
+    }
+
+    fn reset_composer_height_action(
+        &mut self,
+        _: &ResetComposerHeight,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pane = self.tabs[self.active_tab].active_pane().clone();
+        pane.update(cx, PaneView::reset_composer_height);
+    }
+
     fn toggle_side_panel_action(
         &mut self,
         _: &ToggleSidePanel,
@@ -5136,8 +5266,9 @@ impl WorkspaceView {
     /// Defer PTY/grid geometry for the tab while a split spring is moving the bounds.
     ///
     /// The visual rectangle animates every frame, but reflowing the shell inside it every frame
-    /// makes the prompt visibly twitch. One exact geometry is applied 260 ms later, when the
-    /// spring has settled. Window drags still use the ordinary 40 ms coalescing path.
+    /// makes the prompt visibly twitch. The flush is driven by the settled spring in
+    /// `render_split_node`, so the one reflow happens on the frame the divider stops moving.
+    /// A slow fallback timer only exists so a hidden window cannot leave the flag stuck.
     fn begin_pane_layout_animation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let panes: Vec<Entity<PaneView>> = self
             .tabs
@@ -5147,18 +5278,32 @@ impl WorkspaceView {
         if panes.is_empty() {
             return;
         }
+        self.split_layout_animating = true;
         for pane in &panes {
             pane.update(cx, |pane, cx| pane.set_layout_animating(true, cx));
         }
-        cx.spawn_in(window, async move |_this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(260))
+                .timer(Duration::from_millis(1200))
                 .await;
-            for pane in panes {
-                pane.update(cx, |pane, cx| pane.set_layout_animating(false, cx));
-            }
+            let _ = this.update(cx, WorkspaceView::finish_pane_layout_animation);
         })
         .detach();
+    }
+
+    fn finish_pane_layout_animation(&mut self, cx: &mut Context<Self>) {
+        if !self.split_layout_animating {
+            return;
+        }
+        self.split_layout_animating = false;
+        let panes: Vec<Entity<PaneView>> = self
+            .tabs
+            .get(self.active_tab)
+            .map(|tab| tab.panes().into_iter().map(|(_, pane)| pane).collect())
+            .unwrap_or_default();
+        for pane in panes {
+            pane.update(cx, |pane, cx| pane.set_layout_animating(false, cx));
+        }
     }
 
     fn close_pane_action(&mut self, _: &ClosePane, window: &mut Window, cx: &mut Context<Self>) {
@@ -5767,6 +5912,10 @@ impl WorkspaceView {
     }
 
     fn save_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get(self.active_tab) {
+            let composer_height = tab.active_pane().read(cx).composer_height();
+            self.config.appearance.composer_height = composer_height;
+        }
         self.settings_notice = Some(match self.config.clone().validated() {
             Ok(value) => match value.save() {
                 Ok(path) => {
@@ -7863,10 +8012,12 @@ impl WorkspaceView {
     }
 
     #[allow(clippy::cast_precision_loss)]
-    fn render_top_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_top_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let active_tab = self.active_tab;
-        let fullscreen = window.is_fullscreen();
         let zoom = self.config.appearance.zoom;
+        if self.config.appearance.vertical_tabs {
+            return self.render_compact_top_bar(zoom, cx);
+        }
         let reduce_motion = self.config.appearance.reduced_motion;
         let tab_ids: Vec<TabId> = self.tabs.iter().map(|tab| tab.id).collect();
         let mut tab_motion = false;
@@ -7894,15 +8045,10 @@ impl WorkspaceView {
         // GPUI scrollbar adapter caused every child to share the same origin on the
         // current pinned GPUI revision.  Reserve fixed controls, the new-tab button,
         // and a small double-clickable gap, then shrink tabs deterministically.
-        let fullscreen_width = if fullscreen {
-            118.0 * zoom
-        } else {
-            42.0 * zoom
-        };
-        let hosts_manager_width = 76.0 * zoom;
-        let fixed_width = (92.0 + 42.0 + 42.0 + 42.0 + 42.0 + 24.0) * zoom
-            + hosts_manager_width
-            + fullscreen_width
+        let side_button_width = 42.0 * zoom;
+        // 92 drag area + new tab + strip gap + SSH + palette. Fullscreen, notifications
+        // and the side panel are palette-only now, so they reserve no width.
+        let fixed_width = (92.0 + 42.0 + 24.0 + 42.0 + 42.0) * zoom
             + mascot_width
             + windows_caption_buttons_width(zoom);
         let available_width = pixels_max(window.viewport_size().width - px(fixed_width), px(0.0));
@@ -7922,7 +8068,7 @@ impl WorkspaceView {
             .relative()
             .flex()
             .items_center()
-            .h(px(42.0 * zoom))
+            .h(px(28.0 * zoom))
             .bg(Palette::surface_muted())
             .border_b_1()
             .border_color(Palette::border())
@@ -8094,20 +8240,22 @@ impl WorkspaceView {
                         let pane = tab.active_pane().read(cx);
                         let running_command = pane.active_command_name();
                         let command_running = running_command.is_some();
-                        let title_source = if let Some(host_id) = tab.ssh_host_id {
-                            running_command
-                                .filter(|command| command != "ssh")
-                                .or_else(|| tab.ssh_title.clone())
-                                .or_else(|| {
+                        // The label always names the tab after its focused pane: a split moves
+                        // focus between panes without changing the tab, so a cached title would
+                        // keep naming the pane that happened to be active when the tab opened.
+                        let title_source = focused_pane_tab_title(
+                            running_command,
+                            tab.ssh_host_id.is_some(),
+                            tab.ssh_host_id.and_then(|host_id| {
+                                tab.ssh_title.clone().or_else(|| {
                                     self.ssh_hosts
                                         .iter()
                                         .find(|host| host.id == host_id)
                                         .map(ssh_host_tab_title)
                                 })
-                                .unwrap_or_else(|| "SSH session".to_owned())
-                        } else {
-                            running_command.unwrap_or_else(|| pane.tab_directory_name())
-                        };
+                            }),
+                            pane.tab_directory_name(),
+                        );
                         let (title, _) = tail_tab_title(&title_source, 32);
                         // The strip itself can only show a 32-character tail of the title, so the
                         // tooltip is the only place the full working directory and the complete
@@ -8427,7 +8575,7 @@ impl WorkspaceView {
                                         .id("close-settings-tab")
                                         .absolute()
                                         .right(px(6.0 * zoom))
-                                        .top(px(10.0 * zoom))
+                                        .top(px(3.0 * zoom))
                                         .flex()
                                         .items_center()
                                         .justify_center()
@@ -8523,142 +8671,27 @@ impl WorkspaceView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .gap_1()
-                    .w(px(hosts_manager_width))
+                    .w(px(side_button_width))
                     .h_full()
                     .flex_shrink_0()
                     .cursor_pointer()
-                    .text_size(px(10.0 * zoom))
-                    .text_color(if self.screen == WorkspaceScreen::Hosts {
-                        Palette::accent()
-                    } else {
-                        Palette::muted()
-                    })
                     .bg(if self.screen == WorkspaceScreen::Hosts {
                         Palette::surface()
                     } else {
                         Palette::background()
                     })
-                    .hover(|this| {
-                        this.bg(Palette::surface_raised())
-                            .text_color(Palette::foreground())
+                    .hover(|this| this.bg(Palette::surface_raised()))
+                    .tooltip(|window, cx| {
+                        gpui_component::tooltip::Tooltip::element(|_, _| "Hosts / SSH")
+                            .build(window, cx)
                     })
-                    .child("▣")
-                    .child("Hosts")
+                    .child(ssh_icon(self.screen == WorkspaceScreen::Hosts))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.open_hosts_manager(window, cx);
                     })),
             )
-            .child(
-                div()
-                    .id("toggle-fullscreen-button")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .gap_1()
-                    .w(px(if fullscreen { 118.0 * zoom } else { 42.0 * zoom }))
-                    .h_full()
-                    .flex_shrink_0()
-                    .cursor_pointer()
-                    .text_size(px(10.5 * zoom))
-                    .text_color(if fullscreen {
-                        Palette::foreground()
-                    } else {
-                        Palette::muted()
-                    })
-                    .bg(if fullscreen {
-                        Palette::surface()
-                    } else {
-                        Palette::background()
-                    })
-                    .hover(|this| {
-                        this.bg(Palette::surface_raised())
-                            .text_color(Palette::foreground())
-                    })
-                    .child(if fullscreen { "↙" } else { "↗" })
-                    .when(fullscreen, |this| this.child("Exit fullscreen"))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_full_screen(&ToggleFullScreen, window, cx);
-                    })),
-            )
             .when(cfg!(feature = "mascot") && self.config.mascot.enabled, |this| {
                 this.child(self.render_mascot(cx))
-            })
-            .child(
-                div()
-                    .id("side-panel-toggle")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(42.0 * zoom))
-                    .h_full()
-                    .flex_shrink_0()
-                    .cursor_pointer()
-                    .text_size(px(15.0 * zoom))
-                    .text_color(if self.side_panel_open {
-                        Palette::accent()
-                    } else {
-                        Palette::muted()
-                    })
-                    .hover(|this| this.bg(Palette::surface_raised()))
-                    .child(side_panel_toggle_icon(self.side_panel_open))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.side_panel_open = !this.side_panel_open;
-                        this.screen = WorkspaceScreen::Terminal;
-                        this.command_palette_open = false;
-                        this.tab_menu = None;
-                        if this.side_panel_open
-                            && this.side_panel_section == SidePanelSection::Workspaces
-                        {
-                            this.refresh_project_workspaces(window, cx);
-                        }
-                        cx.notify();
-                    })),
-            )
-            .child({
-                let unread = self.notifications.iter().filter(|item| item.unread).count();
-                div()
-                    .id("notification-bell")
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(42.0 * zoom))
-                    .h_full()
-                    .flex_shrink_0()
-                    .cursor_pointer()
-                    .text_size(px(15.0 * zoom))
-                    .text_color(if self.notifications_open {
-                        Palette::accent()
-                    } else {
-                        Palette::muted()
-                    })
-                    .hover(|this| this.bg(Palette::surface_raised()))
-                    .child(notification_bell_icon(self.notifications_open))
-                    .when(unread > 0, |this| {
-                        this.child(
-                            div()
-                                .absolute()
-                                .top(px(9.0 * zoom))
-                                .right(px(8.0 * zoom))
-                                .size(px(6.0 * zoom))
-                                .rounded_full()
-                                .border_1()
-                                .border_color(Palette::background())
-                                .bg(Palette::accent()),
-                        )
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.notifications_open = !this.notifications_open;
-                        if this.notifications_open {
-                            for item in &mut this.notifications {
-                                item.unread = false;
-                            }
-                        }
-                        this.command_palette_open = false;
-                        this.tab_menu = None;
-                        cx.notify();
-                    }))
             })
             .child(
                 div()
@@ -8688,6 +8721,346 @@ impl WorkspaceView {
             // Windows has no native caption to host system buttons: the app draws them itself,
             // hard right. macOS never renders them (AppKit owns the traffic lights on the left).
             .children(windows_caption_buttons(zoom))
+            .into_any_element()
+    }
+
+    /// Vertical-tab mode keeps the same 28 px title strip but omits the horizontal tab list:
+    /// window drag, SSH and the palette stay reachable.
+    fn render_compact_top_bar(&mut self, zoom: f32, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id("workspace-compact-bar")
+            .flex()
+            .items_center()
+            .h(px(28.0 * zoom))
+            .bg(Palette::surface_muted())
+            .border_b_1()
+            .border_color(Palette::border())
+            .child(
+                div()
+                    .id("window-drag-area")
+                    .w(px(92.0 * zoom))
+                    .h_full()
+                    .flex_shrink_0()
+                    .window_control_area(WindowControlArea::Drag),
+            )
+            .child(
+                div()
+                    .id("workspace-compact-gap")
+                    .flex_1()
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
+            )
+            .child(
+                div()
+                    .id("open-hosts-manager-compact")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(42.0 * zoom))
+                    .h_full()
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .bg(if self.screen == WorkspaceScreen::Hosts {
+                        Palette::surface()
+                    } else {
+                        Palette::background()
+                    })
+                    .hover(|this| this.bg(Palette::surface_raised()))
+                    .tooltip(|window, cx| {
+                        gpui_component::tooltip::Tooltip::element(|_, _| "Hosts / SSH")
+                            .build(window, cx)
+                    })
+                    .child(ssh_icon(self.screen == WorkspaceScreen::Hosts))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_hosts_manager(window, cx);
+                    })),
+            )
+            .child(
+                div()
+                    .id("open-command-palette-compact")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(42.0 * zoom))
+                    .h_full()
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .text_size(px(14.0 * zoom))
+                    .text_color(if self.command_palette_open {
+                        Palette::accent()
+                    } else {
+                        Palette::muted()
+                    })
+                    .hover(|this| {
+                        this.bg(Palette::surface_raised())
+                            .text_color(Palette::foreground())
+                    })
+                    .child("⌘")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_command_palette_action(window, cx);
+                    })),
+            )
+            .children(windows_caption_buttons(zoom))
+            .into_any_element()
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn render_vertical_tabs(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let zoom = self.config.appearance.zoom;
+        let width = self
+            .config
+            .appearance
+            .vertical_tabs_width
+            .clamp(140.0, 360.0);
+        let rows = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(index, tab)| {
+                let pane = tab.active_pane().read(cx);
+                let running_command = pane.active_command_name();
+                // Same contract as the horizontal strip: the rail row names the focused pane.
+                let title_source = focused_pane_tab_title(
+                    running_command,
+                    tab.ssh_host_id.is_some(),
+                    tab.ssh_host_id.and_then(|host_id| {
+                        tab.ssh_title.clone().or_else(|| {
+                            self.ssh_hosts
+                                .iter()
+                                .find(|host| host.id == host_id)
+                                .map(ssh_host_tab_title)
+                        })
+                    }),
+                    pane.tab_directory_name(),
+                );
+                let (title, _) = tail_tab_title(&title_source, 32);
+                (
+                    index,
+                    tab.id,
+                    title,
+                    tab.color,
+                    tab.pinned,
+                    tab.ssh_host_id.is_some(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut list = div()
+            .id("vertical-tab-list")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .gap_1()
+            .p_2()
+            .overflow_y_scrollbar();
+        for (index, tab_id, title, color, pinned, remote) in rows {
+            let selected = index == self.active_tab && self.screen == WorkspaceScreen::Terminal;
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("vertical-tab-{tab_id}")))
+                    .group(format!("vertical-tab-group-{index}"))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .h(px(28.0 * zoom))
+                    .px_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .overflow_hidden()
+                    .text_size(px(11.0 * zoom))
+                    .text_color(if selected {
+                        Palette::foreground()
+                    } else {
+                        Palette::muted()
+                    })
+                    .bg(if selected {
+                        color.background(true)
+                    } else {
+                        Palette::surface_muted()
+                    })
+                    .hover(|this| this.bg(color.background(true)))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(9.5 * zoom))
+                            .text_color(if remote {
+                                Palette::accent()
+                            } else {
+                                Palette::faint()
+                            })
+                            .child(if remote { "↗" } else { ">_" }),
+                    )
+                    .when(pinned, |this| this.child("⌖"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .id(("vertical-close-tab", index))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(18.0 * zoom))
+                            .rounded_sm()
+                            .text_size(px(13.0 * zoom))
+                            .text_color(Palette::faint())
+                            .opacity(if selected { 0.72 } else { 0.0 })
+                            .group_hover(format!("vertical-tab-group-{index}"), |this| {
+                                this.opacity(1.0).text_color(Palette::foreground())
+                            })
+                            .hover(|this| this.bg(Palette::surface_raised()))
+                            .child("×")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|_, _, _, cx| {
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.request_close_tab(tab_id, cx);
+                            })),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.active_tab = index;
+                        this.screen = WorkspaceScreen::Terminal;
+                        this.command_palette_open = false;
+                        this.tab_menu = None;
+                        this.activate_persisted_tab(index, window, cx);
+                        this.focus_active(window, cx);
+                        cx.notify();
+                    })),
+            );
+        }
+        if self.settings_tab_open {
+            let selected = self.screen == WorkspaceScreen::Settings;
+            list = list.child(
+                div()
+                    .id("vertical-settings-tab")
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .h(px(28.0 * zoom))
+                    .px_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_size(px(11.0 * zoom))
+                    .text_color(if selected {
+                        Palette::foreground()
+                    } else {
+                        Palette::muted()
+                    })
+                    .bg(if selected {
+                        Palette::surface_raised()
+                    } else {
+                        Palette::surface_muted()
+                    })
+                    .hover(|this| this.bg(Palette::surface_raised()))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(Palette::faint())
+                            .child("⚙"),
+                    )
+                    .child("Settings")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_settings(cx);
+                    })),
+            );
+        }
+        let divider = div()
+            .id("vertical-tabs-resizer")
+            .w(px(4.0))
+            .h_full()
+            .flex_shrink_0()
+            .cursor_col_resize()
+            .bg(Palette::border())
+            .hover(|this| this.bg(Palette::accent()))
+            .on_drag(VerticalTabsDragPayload, |_, _, _, cx| {
+                cx.new(|_| VerticalTabsDragPreview)
+            });
+        div()
+            .id("vertical-tabs-rail")
+            .flex()
+            .flex_row()
+            .h_full()
+            .w(px(width * zoom))
+            .flex_shrink_0()
+            .bg(Palette::surface_muted())
+            .on_drag_move::<VerticalTabsDragPayload>(cx.listener(
+                |this, event: &DragMoveEvent<VerticalTabsDragPayload>, _, cx| {
+                    let raw = f32::from(event.event.position.x - event.bounds.origin.x) + 2.0;
+                    this.config.appearance.vertical_tabs_width = raw.clamp(140.0, 360.0);
+                    cx.notify();
+                },
+            ))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.save_config(window, cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.save_config(window, cx);
+                }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .h(px(30.0 * zoom))
+                            .px_2()
+                            .border_b_1()
+                            .border_color(Palette::border())
+                            .text_size(px(9.5 * zoom))
+                            .text_color(Palette::faint())
+                            .child("TABS")
+                            .child(
+                                div()
+                                    .id("vertical-new-tab")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(20.0 * zoom))
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .text_size(px(15.0 * zoom))
+                                    .text_color(Palette::muted())
+                                    .hover(|this| {
+                                        this.bg(Palette::surface_raised())
+                                            .text_color(Palette::foreground())
+                                    })
+                                    .child("+")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.create_tab(
+                                            this.active_tab.saturating_add(1),
+                                            false,
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    )
+                    .child(list),
+            )
+            .child(divider)
+            .into_any_element()
     }
 
     fn render_tab_group(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -8700,7 +9073,7 @@ impl WorkspaceView {
                 tab.group.root().clone(),
                 tab.group.focused(),
                 tab.maximized,
-                !tab.group.is_single(),
+                true,
             )
         };
         let body = self.render_split_node(&root, focused, maximized, chrome, window, cx);
@@ -8808,6 +9181,13 @@ impl WorkspaceView {
                     .collect();
                 if moving {
                     window.request_animation_frame();
+                } else if self.split_layout_animating
+                    && self.split_motion.values().all(SpringValue::settled)
+                {
+                    // Flush PTY geometry on the settled frame. This removes the visible
+                    // second jump that a fixed 260 ms timer produced after the divider
+                    // had already stopped moving.
+                    self.finish_pane_layout_animation(cx);
                 }
                 let mut container = div()
                     .flex()
@@ -8963,7 +9343,7 @@ impl WorkspaceView {
                 .rounded_lg()
                 .border_1()
                 .border_color(if active {
-                    rgba_opacity(Palette::accent(), 0.45)
+                    Palette::active_border()
                 } else {
                     Palette::border()
                 })
@@ -9005,12 +9385,15 @@ impl WorkspaceView {
         zoom: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (title, cwd) = {
+        let (title, cwd, git_changes, running, force_classic) = {
             let pane = pane.read(cx);
             (
                 pane.active_command_name()
                     .unwrap_or_else(|| pane.tab_directory_name()),
                 pane.current_cwd().display().to_string(),
+                pane.git_changes_summary(),
+                pane.has_running_job(),
+                pane.force_classic_mode(),
             )
         };
         let (title, _) = tail_tab_title(&title, 28);
@@ -9112,8 +9495,114 @@ impl WorkspaceView {
                     .items_center()
                     .gap_1()
                     .flex_shrink_0()
-                    .w(px(116.0 * zoom))
                     .justify_end()
+                    .when_some(git_changes, |this, (files, additions, deletions)| {
+                        let pane = pane.clone();
+                        this.child(
+                            div()
+                                .id((
+                                    "pane-git-changes",
+                                    usize::try_from(pane_id.0).unwrap_or(usize::MAX),
+                                ))
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .rounded_sm()
+                                .px_1()
+                                .text_size(px(9.5 * zoom))
+                                .cursor_pointer()
+                                .hover(|this| this.bg(Palette::surface_raised()))
+                                .child(div().text_color(Palette::muted()).child(files.to_string()))
+                                .child(div().text_color(Palette::faint()).child("•"))
+                                .child(
+                                    div()
+                                        .text_color(Palette::success())
+                                        .child(format!("+{additions}")),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(Palette::danger())
+                                        .child(format!("-{deletions}")),
+                                )
+                                .on_click(cx.listener(move |_, _, window, cx| {
+                                    cx.stop_propagation();
+                                    pane.update(cx, |pane, cx| {
+                                        pane.open_git_review_action(window, cx);
+                                    });
+                                })),
+                        )
+                    })
+                    .when(running, |this| {
+                        let pane = pane.clone();
+                        this.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(Palette::border())
+                                .bg(Palette::surface_raised())
+                                .px_2()
+                                .py(px(1.0))
+                                .text_size(px(9.5 * zoom))
+                                .text_color(Palette::muted())
+                                .child(
+                                    div()
+                                        .size(px(6.0 * zoom))
+                                        .rounded_full()
+                                        .bg(Palette::success()),
+                                )
+                                .child("Running")
+                                .child(
+                                    div()
+                                        .id((
+                                            "pane-interrupt",
+                                            usize::try_from(pane_id.0).unwrap_or(usize::MAX),
+                                        ))
+                                        .cursor_pointer()
+                                        .rounded_sm()
+                                        .px_1()
+                                        .text_color(Palette::danger())
+                                        .hover(|this| this.bg(Palette::danger_soft()))
+                                        .child("Interrupt")
+                                        .on_click(cx.listener(move |_, _, window, cx| {
+                                            cx.stop_propagation();
+                                            pane.update(cx, |pane, cx| {
+                                                pane.interrupt_running(window, cx);
+                                            });
+                                        })),
+                                ),
+                        )
+                    })
+                    .child({
+                        let pane = pane.clone();
+                        div()
+                            .id((
+                                "pane-mode-toggle",
+                                usize::try_from(pane_id.0).unwrap_or(usize::MAX),
+                            ))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .h(px(20.0 * zoom))
+                            .px_2()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .text_size(px(9.5 * zoom))
+                            .text_color(Palette::muted())
+                            .hover(|this| {
+                                this.bg(Palette::surface_raised())
+                                    .text_color(Palette::foreground())
+                            })
+                            .child(if force_classic { "Blocks" } else { "Terminal" })
+                            .on_click(cx.listener(move |_, _, window, cx| {
+                                cx.stop_propagation();
+                                pane.update(cx, |pane, cx| {
+                                    pane.toggle_classic_terminal(window, cx);
+                                });
+                            }))
+                    })
                     .child(icon(
                         "⬌",
                         (
@@ -9366,7 +9855,7 @@ impl WorkspaceView {
                         div()
                             .text_size(px(10.0))
                             .text_color(Palette::faint())
-                            .child("⌘T"),
+                            .child("⌘N"),
                     )
                     .on_mouse_down(
                         MouseButton::Left,
@@ -10892,35 +11381,37 @@ impl WorkspaceView {
                         this.save_config(window, cx);
                     }),
                 ))
-                .child(toggle_row(
-                    "Skills and mini-apps",
-                    "Enable trusted-local Luau packages and the /skill launcher.",
-                    self.config.skills.enabled,
-                    "general-skills-toggle",
-                    cx.listener(|this, _, window, cx| {
-                        this.config.skills.enabled = !this.config.skills.enabled;
-                        this.settings_notice = Some(
-                            "Skills setting saved; new and reopened terminal tabs use the updated runtime state."
-                                .to_owned(),
-                        );
-                        this.save_config(window, cx);
-                    }),
-                ))
-                .child(toggle_row(
-                    "Mini-app completion blocks",
-                    "After /skill finishes, keep its panel and also append stdout, logs, warnings, and headings as a completed block in the active terminal timeline.",
-                    self.config.skills.emit_completion_block,
-                    "general-skill-result-block-toggle",
-                    cx.listener(|this, _, window, cx| {
-                        this.config.skills.emit_completion_block =
-                            !this.config.skills.emit_completion_block;
-                        this.settings_notice = Some(
-                            "Mini-app completion block preference saved and applied to open terminal tabs."
-                                .to_owned(),
-                        );
-                        this.save_config(window, cx);
-                    }),
-                ))
+                .when(cfg!(feature = "skills"), |this| {
+                    this.child(toggle_row(
+                        "Skills and mini-apps",
+                        "Enable trusted-local Luau packages and the /skill launcher.",
+                        self.config.skills.enabled,
+                        "general-skills-toggle",
+                        cx.listener(|this, _, window, cx| {
+                            this.config.skills.enabled = !this.config.skills.enabled;
+                            this.settings_notice = Some(
+                                "Skills setting saved; new and reopened terminal tabs use the updated runtime state."
+                                    .to_owned(),
+                            );
+                            this.save_config(window, cx);
+                        }),
+                    ))
+                    .child(toggle_row(
+                        "Mini-app completion blocks",
+                        "After /skill finishes, keep its panel and also append stdout, logs, warnings, and headings as a completed block in the active terminal timeline.",
+                        self.config.skills.emit_completion_block,
+                        "general-skill-result-block-toggle",
+                        cx.listener(|this, _, window, cx| {
+                            this.config.skills.emit_completion_block =
+                                !this.config.skills.emit_completion_block;
+                            this.settings_notice = Some(
+                                "Mini-app completion block preference saved and applied to open terminal tabs."
+                                    .to_owned(),
+                            );
+                            this.save_config(window, cx);
+                        }),
+                    ))
+                })
                 .child(toggle_row(
                     "Reopen closed sessions",
                     "Keep bounded session metadata for Cmd+Shift+T; processes are always recreated.",
@@ -11285,12 +11776,45 @@ impl WorkspaceView {
                                 .child(theme_preview())
                                 .child(
                                     div()
-                                        .text_size(px(12.5))
-                                        .text_color(Palette::foreground())
-                                        .child("Nexus Eva Dim"),
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .text_color(Palette::foreground())
+                                                .child(nexus_domain::theme::active_theme().name),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(9.5))
+                                                .text_color(Palette::muted())
+                                                .child(
+                                                    "Horizon is the default for new installs; Legacy keeps the pre-148 Eva Dim palette.",
+                                                ),
+                                        ),
                                 ),
                         ),
                 )
+                .child(setting_choice_row(
+                    "Theme",
+                    nexus_domain::theme::active_theme().name.to_owned(),
+                    "appearance-theme-cycle",
+                    cx.listener(|this, _, window, cx| {
+                        let next = match nexus_domain::theme::active_theme_id() {
+                            nexus_domain::theme::ThemeId::Horizon => {
+                                nexus_domain::theme::ThemeId::HorizonBright
+                            }
+                            nexus_domain::theme::ThemeId::HorizonBright => {
+                                nexus_domain::theme::ThemeId::Legacy
+                            }
+                            nexus_domain::theme::ThemeId::Legacy => {
+                                nexus_domain::theme::ThemeId::Horizon
+                            }
+                        };
+                        this.apply_product_theme(next, window, cx);
+                    }),
+                ))
                 .child(setting_choice_row(
                     "Interface font",
                     self.config.appearance.resolved_ui_font_family().to_owned(),
@@ -11357,6 +11881,17 @@ impl WorkspaceView {
                     cx.listener(|this, _, window, cx| {
                         this.config.appearance.sync_with_os =
                             !this.config.appearance.sync_with_os;
+                        this.save_config(window, cx);
+                    }),
+                ))
+                .child(toggle_row(
+                    "Vertical tabs",
+                    "Use a resizable left tab rail. The terminal and composers shrink to make room.",
+                    self.config.appearance.vertical_tabs,
+                    "vertical-tabs-toggle",
+                    cx.listener(|this, _, window, cx| {
+                        this.config.appearance.vertical_tabs =
+                            !this.config.appearance.vertical_tabs;
                         this.save_config(window, cx);
                     }),
                 ))
@@ -11764,7 +12299,7 @@ impl WorkspaceView {
             SettingsSection::HistoryPrivacy => header
                 .child(toggle_row(
                     "Local command history",
-                    "Persist command metadata locally for Ctrl+R and suggestions.",
+                    "Persist command metadata locally for history search and suggestions.",
                     self.config.ergonomics.history.enabled,
                     "history-toggle",
                     cx.listener(|this, _, window, cx| {
@@ -11925,16 +12460,15 @@ impl WorkspaceView {
                 ),
             SettingsSection::KeyboardShortcuts => header
                 .child(shortcut_row("Command palette", "⌘P"))
-                .child(shortcut_row("Quick open", "⌘O"))
-                .child(shortcut_row("New tab", "⌘T"))
+                .child(shortcut_row("Quick open (files/folders)", "⌘T"))
+                .child(shortcut_row("New tab", "⌘N"))
                 .child(shortcut_row("Close pane / tab", "⌘W"))
                 .child(shortcut_row("Split right", "⌘D"))
                 .child(shortcut_row("Split down", "⇧⌘D"))
                 .child(shortcut_row("Maximize pane", "⇧⌘↩"))
                 .child(shortcut_row("Reopen closed tab", "⇧⌘T"))
                 .child(shortcut_row("Switch tab", "Ctrl+Tab"))
-                .child(shortcut_row("History search", "Ctrl+R"))
-                .child(shortcut_row("File search", "Ctrl+T"))
+                .child(shortcut_row("History search", "⌘R"))
                 .child(shortcut_row("Accept suggestion", "Tab / →")),
             SettingsSection::About => header
                 .child(setting_value_row("Application", "Nexus Terminal".to_owned()))
@@ -13016,6 +13550,14 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::previous_block))
             .on_action(cx.listener(Self::next_block))
             .on_action(cx.listener(Self::toggle_side_panel_action))
+            .on_action(cx.listener(Self::toggle_notifications_action))
+            .on_action(cx.listener(Self::toggle_vertical_tabs_action))
+            .on_action(cx.listener(Self::set_theme_horizon_action))
+            .on_action(cx.listener(Self::set_theme_horizon_bright_action))
+            .on_action(cx.listener(Self::set_theme_legacy_action))
+            .on_action(cx.listener(Self::toggle_private_mode_action))
+            .on_action(cx.listener(Self::toggle_classic_terminal_action))
+            .on_action(cx.listener(Self::reset_composer_height_action))
             .on_action(cx.listener(Self::open_session_launcher_action))
             .on_action(cx.listener(Self::open_ai_panel_action))
             .on_action(cx.listener(Self::toggle_full_screen))
@@ -13028,6 +13570,7 @@ impl Render for WorkspaceView {
             .flex()
             .flex_col()
             .size_full()
+            .p(px(10.0 * self.config.appearance.zoom))
             .bg(Palette::background())
             .font_family(self.config.appearance.resolved_ui_font_family().to_owned())
             .text_size(px(self.config.effective_ui_font_size()))
@@ -13042,6 +13585,9 @@ impl Render for WorkspaceView {
                         .w_full()
                         .h_full()
                         .min_h_0()
+                        .when(self.config.appearance.vertical_tabs, |this| {
+                            this.child(self.render_vertical_tabs(window, cx))
+                        })
                         .child(self.render_tab_group(window, cx))
                         .child(ssh_connection_overlay)
                         .when(
@@ -13279,6 +13825,28 @@ fn windows_caption_button(
 fn rgba_opacity(mut color: gpui::Rgba, factor: f32) -> gpui::Rgba {
     color.a *= factor.clamp(0.0, 1.0);
     color
+}
+
+/// Resolve a tab label from the tab's **focused** pane.
+///
+/// Splitting a tab adds panes without changing the tab, and focus can move between them at any
+/// time. The label therefore has to be recomputed from the live focused pane on every render;
+/// caching the pane that was active when the tab opened would leave the strip naming the wrong
+/// directory and running command after a split.
+fn focused_pane_tab_title(
+    running_command: Option<String>,
+    remote: bool,
+    remote_label: Option<String>,
+    directory_name: String,
+) -> String {
+    if remote {
+        running_command
+            .filter(|command| command != "ssh")
+            .or(remote_label)
+            .unwrap_or_else(|| "SSH session".to_owned())
+    } else {
+        running_command.unwrap_or(directory_name)
+    }
 }
 
 fn ssh_host_tab_title(host: &SshHost) -> String {
@@ -14040,71 +14608,24 @@ fn remote_nav_button(
         })
 }
 
-fn notification_bell_icon(active: bool) -> impl IntoElement {
-    let color = if active {
-        Palette::accent()
-    } else {
-        Palette::muted()
-    };
-    div()
-        .relative()
-        .w(px(15.0))
-        .h(px(16.0))
-        .child(
-            div()
-                .absolute()
-                .top(px(2.0))
-                .left(px(3.0))
-                .w(px(9.0))
-                .h(px(10.0))
-                .rounded_lg()
-                .border_1()
-                .border_color(color),
-        )
-        .child(
-            div()
-                .absolute()
-                .top(px(11.0))
-                .left(px(1.0))
-                .w(px(13.0))
-                .h(px(2.0))
-                .rounded_sm()
-                .bg(color),
-        )
-        .child(
-            div()
-                .absolute()
-                .bottom(px(0.0))
-                .left(px(6.0))
-                .size(px(3.0))
-                .rounded_full()
-                .bg(color),
-        )
-}
-
-fn side_panel_toggle_icon(active: bool) -> impl IntoElement {
-    let color = if active {
-        Palette::accent()
-    } else {
-        Palette::muted()
-    };
+fn ssh_icon(active: bool) -> impl IntoElement {
     div()
         .flex()
-        .w(px(16.0))
-        .h(px(13.0))
-        .rounded_md()
-        .border_1()
-        .border_color(color)
+        .items_center()
+        .justify_center()
+        .opacity(if active { 1.0 } else { 0.86 })
         .child(
-            div()
-                .w(px(5.0))
-                .h_full()
-                .border_r_1()
-                .border_color(color)
-                .bg(rgba_opacity(color, if active { 0.24 } else { 0.12 })),
+            gpui::svg()
+                .data(include_bytes!("../assets/icons/ssh.svg"))
+                .w(px(16.0))
+                .h(px(16.0))
+                .text_color(if active {
+                    Palette::accent()
+                } else {
+                    Palette::muted()
+                }),
         )
 }
-
 fn side_panel_workspace_icon(active: bool) -> impl IntoElement {
     let color = if active {
         Palette::foreground()
@@ -14956,9 +15477,10 @@ mod tests {
     };
     use super::{
         SettingsSection, SshTabPresence, ai_provider_selection_label, displayed_ssh_host_platform,
-        ellipsize_middle, format_bytes, human_bytes, inferred_ssh_host_platform, parse_ssh_tags,
-        remote_path_display, resolve_user_home, resolved_ssh_host_platform,
-        settings_section_matches, side_panel_visible_for_terminal_surface, ssh_host_matches_query,
+        ellipsize_middle, focused_pane_tab_title, format_bytes, human_bytes,
+        inferred_ssh_host_platform, parse_ssh_tags, remote_path_display, resolve_user_home,
+        resolved_ssh_host_platform, settings_section_matches,
+        side_panel_visible_for_terminal_surface, ssh_host_matches_query,
         ssh_host_platform_from_remote, ssh_presence_status, tail_tab_title,
     };
     use nexus_domain::AiProviderProfile;
@@ -15126,6 +15648,44 @@ mod tests {
     }
 
     #[test]
+    fn tab_title_source_prefers_the_running_command_then_the_focused_directory() {
+        assert_eq!(
+            focused_pane_tab_title(Some("cargo".to_owned()), false, None, "terminal".to_owned()),
+            "cargo"
+        );
+        assert_eq!(
+            focused_pane_tab_title(None, false, None, "terminal_warp2".to_owned()),
+            "terminal_warp2"
+        );
+    }
+
+    #[test]
+    fn remote_tab_title_source_skips_the_ssh_wrapper_and_falls_back_to_the_host() {
+        assert_eq!(
+            focused_pane_tab_title(
+                Some("cargo".to_owned()),
+                true,
+                Some("build-box".to_owned()),
+                "ignored".to_owned()
+            ),
+            "cargo"
+        );
+        assert_eq!(
+            focused_pane_tab_title(
+                Some("ssh".to_owned()),
+                true,
+                Some("build-box".to_owned()),
+                "ignored".to_owned()
+            ),
+            "build-box"
+        );
+        assert_eq!(
+            focused_pane_tab_title(None, true, None, "ignored".to_owned()),
+            "SSH session"
+        );
+    }
+
+    #[test]
     fn tab_title_keeps_the_directory_tail_with_a_hard_safety_limit() {
         assert_eq!(
             tail_tab_title("terminal_warp2", 32),
@@ -15239,6 +15799,7 @@ mod tests {
 
     #[test]
     fn settings_search_matches_right_hand_setting_rows() {
+        #[cfg(feature = "skills")]
         assert!(settings_section_matches(
             SettingsSection::General,
             "General",

@@ -433,6 +433,9 @@ fn open_main_window(
         tracing::warn!(%error, "using default configuration");
         AppConfig::default()
     });
+    // Install the product theme before the first frame: chrome and terminal ANSI both read
+    // the domain registry while rendering.
+    nexus_domain::theme::set_active_theme_by_name(&config.appearance.theme);
     configure_theme(&config, cx);
 
     let bounds = WindowBounds::centered(size(px(960.0), px(600.0)), cx);

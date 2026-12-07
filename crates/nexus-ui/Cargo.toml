@@ -9,6 +9,9 @@ license.workspace = true
 # The mascot is an opt-in decoration. It is compiled out of the default build so the product
 # binary carries neither the animation runtime nor its assets, and the UI has no mascot slot.
 mascot = ["dep:nexus-mascot"]
+# Trusted-local Luau skills and mini-apps are opt-in. The default product build omits the
+# runtime, the `mlua` dependency and every skill/mini-app surface.
+skills = ["dep:nexus-skills"]
 
 [dependencies]
 nexus-domain = { path = "../nexus-domain" }
@@ -31,7 +34,7 @@ nexus-mcp = { path = "../nexus-mcp" }
 nexus-workspace-search = { path = "../nexus-workspace-search" }
 nexus-policy = { path = "../nexus-policy" }
 nexus-activity = { path = "../nexus-activity" }
-nexus-skills = { path = "../nexus-skills" }
+nexus-skills = { path = "../nexus-skills", optional = true }
 nexus-update = { path = "../nexus-update" }
 nexus-logging = { path = "../nexus-logging" }
 anyhow.workspace = true

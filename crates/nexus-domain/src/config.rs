@@ -253,7 +253,9 @@ pub enum CursorStyle {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct AppearanceConfig {
+    /// `"horizon"` for new installs; `"nexus-eva-dim"` maps to the Legacy palette.
     pub theme: String,
     pub sync_with_os: bool,
     pub window_opacity: f32,
@@ -266,12 +268,19 @@ pub struct AppearanceConfig {
     pub typography_customized: bool,
     pub zoom: f32,
     pub reduced_motion: bool,
+    /// Manual height of the per-pane smart composer in logical pixels. `None` keeps the
+    /// auto-grown height; double-clicking the composer's top edge restores it.
+    pub composer_height: Option<f32>,
+    /// Opt-in Warp-style left tab rail. Off by default; the horizontal strip is used otherwise.
+    pub vertical_tabs: bool,
+    /// Width of the vertical tab rail in logical pixels, clamped to 140..360.
+    pub vertical_tabs_width: f32,
 }
 
 impl Default for AppearanceConfig {
     fn default() -> Self {
         Self {
-            theme: "nexus-eva-dim".to_owned(),
+            theme: "horizon".to_owned(),
             sync_with_os: false,
             window_opacity: 1.0,
             window_blur_radius: 1.0,
@@ -280,6 +289,9 @@ impl Default for AppearanceConfig {
             typography_customized: false,
             zoom: 1.0,
             reduced_motion: false,
+            composer_height: None,
+            vertical_tabs: false,
+            vertical_tabs_width: 200.0,
         }
     }
 }
@@ -1069,9 +1081,11 @@ impl Default for SessionArchiveConfig {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SkillsConfig {
+    /// Off by default even in a `--features skills` build: the runtime is compiled in but the
+    /// product surface stays opt-in.
     pub enabled: bool,
     /// Primary catalog source. Network synchronization is intentionally deferred;
     /// file:// URLs and local paths are usable by the MVP mirror updater.
@@ -1083,18 +1097,6 @@ pub struct SkillsConfig {
     /// When enabled, completed mini-app output is also materialized as a synthetic
     /// timeline block. The mini-app panel remains the immediate interaction surface.
     pub emit_completion_block: bool,
-}
-
-impl Default for SkillsConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            catalog_url: String::new(),
-            catalog_cache_dir: None,
-            additional_roots: Vec::new(),
-            emit_completion_block: false,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1796,5 +1798,33 @@ keep_command_bar_for_short_commands = false
         assert_eq!(config.blocks.max_live_lines, 5_000);
         assert_eq!(config.blocks.max_retained_blocks, 500);
         assert_eq!(config.blocks.max_total_output_bytes, 128 * 1024 * 1024);
+    }
+
+    #[test]
+    fn iteration_148_appearance_defaults_to_horizon_and_keeps_legacy_names() {
+        let config = AppConfig::default();
+        assert_eq!(config.appearance.theme, "horizon");
+        assert!(!config.appearance.vertical_tabs);
+        assert!((config.appearance.vertical_tabs_width - 200.0).abs() < f32::EPSILON);
+        assert!(!config.skills.enabled);
+        assert_eq!(
+            crate::theme::ThemeId::from_name(&config.appearance.theme),
+            crate::theme::ThemeId::Horizon
+        );
+        assert_eq!(
+            crate::theme::ThemeId::from_name("nexus-eva-dim"),
+            crate::theme::ThemeId::Legacy
+        );
+    }
+
+    #[test]
+    fn iteration_148_existing_theme_value_deserializes_as_legacy() {
+        let config: AppearanceConfig =
+            serde_json::from_str(r#"{"theme":"nexus-eva-dim"}"#).expect("legacy config");
+        assert_eq!(config.theme, "nexus-eva-dim");
+        assert_eq!(
+            crate::theme::ThemeId::from_name(&config.theme),
+            crate::theme::ThemeId::Legacy
+        );
     }
 }

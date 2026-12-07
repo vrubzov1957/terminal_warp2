@@ -76,6 +76,14 @@ actions!(
         FocusPaneDown,
         OpenKeyboardShortcuts,
         ShowTerminal,
+        TogglePrivateMode,
+        ToggleClassicTerminal,
+        ResetComposerHeight,
+        ToggleNotifications,
+        ToggleVerticalTabs,
+        SetThemeHorizon,
+        SetThemeHorizonBright,
+        SetThemeLegacy,
     ]
 );
 
@@ -137,6 +145,72 @@ pub const COMMANDS: &[CommandSpec] = &[
         "Toggle Maximize Pane",
         ["pane", "zoom", "full"],
         ToggleMaximizePane
+    ),
+    command!(
+        "open-history",
+        "Search History",
+        ["history", "commands", "recall"],
+        OpenHistory
+    ),
+    command!(
+        "open-quick-open",
+        "Quick Open File or Folder",
+        ["files", "folders", "navigation"],
+        OpenQuickOpen
+    ),
+    command!(
+        "toggle-private-mode",
+        "Toggle Private Mode",
+        ["history", "incognito", "privacy"],
+        TogglePrivateMode
+    ),
+    command!(
+        "toggle-classic-terminal",
+        "Toggle Terminal / Blocks",
+        ["mode", "classic", "blocks"],
+        ToggleClassicTerminal
+    ),
+    command!(
+        "set-theme-horizon",
+        "Theme: Horizon",
+        ["appearance", "colors", "theme"],
+        SetThemeHorizon
+    ),
+    command!(
+        "set-theme-horizon-bright",
+        "Theme: Horizon Bright",
+        ["appearance", "colors", "theme", "light"],
+        SetThemeHorizonBright
+    ),
+    command!(
+        "set-theme-legacy",
+        "Theme: Legacy",
+        ["appearance", "colors", "theme", "eva"],
+        SetThemeLegacy
+    ),
+    command!(
+        "toggle-vertical-tabs",
+        "Toggle Vertical Tabs",
+        ["layout", "sidebar", "rail"],
+        ToggleVerticalTabs
+    ),
+    command!(
+        "toggle-full-screen",
+        "Toggle Full Screen",
+        ["window", "display"],
+        ToggleFullScreen
+    ),
+    command!(
+        "toggle-notifications",
+        "Show Notifications",
+        ["alerts", "messages"],
+        ToggleNotifications
+    ),
+    command!(
+        "reset-composer-height",
+        "Reset Composer Height",
+        ["panel", "resize", "layout"],
+        ResetComposerHeight
     ),
     command!("new-tab", "New Tab", ["session", "shell"], NewTab),
     command!("close-tab", "Close Tab", ["session"], CloseTab),
@@ -261,11 +335,18 @@ pub fn dispatch_named_action(name: &str, window: &mut Window, cx: &mut App) -> b
 // gpui::App::bind_keys takes the binding table as a fixed array.
 pub fn init(cx: &mut App) {
     cx.bind_keys([
+        // Iteration 148 keeps exactly two pickers on the primary modifier: history and
+        // file/folder navigation. Content search and the legacy files picker stay
+        // palette-only.
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-r", OpenHistory, Some("NexusPrompt")),
+        #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-r", OpenHistory, Some("NexusPrompt")),
         KeyBinding::new("ctrl-r", OpenHistory, Some("NexusOverlay")),
-        KeyBinding::new("ctrl-t", OpenFiles, Some("NexusPrompt")),
-        KeyBinding::new("cmd-shift-f", OpenWorkspaceSearch, Some("NexusPrompt")),
-        KeyBinding::new("cmd-o", OpenQuickOpen, Some("NexusPrompt")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-t", OpenQuickOpen, Some("NexusPrompt")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-t", OpenQuickOpen, Some("NexusPrompt")),
         KeyBinding::new("ctrl-space", OpenCompletion, Some("NexusPrompt")),
         KeyBinding::new("up", PreviousCommand, Some("NexusPrompt")),
         KeyBinding::new("down", NextCommand, Some("NexusPrompt")),
@@ -366,7 +447,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("shift-delete", DeleteHistoryEntry, Some("NexusOverlay")),
         KeyBinding::new("ctrl-f", ToggleCwdFilter, Some("NexusOverlay")),
         KeyBinding::new("ctrl-g", ToggleRepositoryFilter, Some("NexusOverlay")),
-        KeyBinding::new("cmd-t", NewTab, Some("NexusWorkspace")),
+        KeyBinding::new("cmd-n", NewTab, Some("NexusWorkspace")),
         KeyBinding::new("cmd-w", CloseTab, Some("NexusWorkspace")),
         KeyBinding::new("cmd-shift-t", ReopenClosedTab, Some("NexusWorkspace")),
         KeyBinding::new("ctrl-tab", NextTab, Some("NexusWorkspace")),
@@ -494,4 +575,55 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-z", ClearPromptInput, Some("NexusOverlay && Input")),
         KeyBinding::new("cmd-c", ClearPromptInput, Some("NexusOverlay && Input")),
     ]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn palette_command_ids_are_unique() {
+        let mut ids = COMMANDS
+            .iter()
+            .map(|command| command.id)
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        let count = ids.len();
+        ids.dedup();
+        assert_eq!(ids.len(), count, "duplicate palette command id");
+    }
+
+    #[test]
+    fn iteration_148_palette_keeps_one_history_and_one_file_picker() {
+        assert!(COMMANDS.iter().any(|command| command.id == "open-history"));
+        assert!(
+            COMMANDS
+                .iter()
+                .any(|command| command.id == "open-quick-open")
+        );
+        assert!(COMMANDS.iter().any(|command| command.id == "new-tab"));
+        assert!(
+            COMMANDS
+                .iter()
+                .any(|command| command.id == "toggle-private-mode")
+        );
+        assert!(
+            COMMANDS
+                .iter()
+                .any(|command| command.id == "toggle-classic-terminal")
+        );
+    }
+
+    #[test]
+    fn iteration_148_has_theme_and_vertical_tab_commands() {
+        for id in [
+            "toggle-vertical-tabs",
+            "set-theme-horizon",
+            "set-theme-legacy",
+            "reset-composer-height",
+            "toggle-notifications",
+        ] {
+            assert!(COMMANDS.iter().any(|command| command.id == id), "{id}");
+        }
+    }
 }

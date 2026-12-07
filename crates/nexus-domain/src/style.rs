@@ -37,32 +37,24 @@ impl RgbColor {
 pub struct TerminalPalette;
 
 impl TerminalPalette {
-    pub const BACKGROUND: RgbColor = RgbColor::from_hex(0x002a_3b4d);
-    pub const FOREGROUND: RgbColor = RgbColor::from_hex(0x009f_a3a7);
-    pub const CURSOR: RgbColor = RgbColor::from_hex(0x0017_e1dc);
+    #[must_use]
+    pub fn background() -> RgbColor {
+        crate::theme::active_theme().terminal_background
+    }
 
-    pub const ANSI: [RgbColor; 16] = [
-        RgbColor::from_hex(0x001d_2b3a),
-        RgbColor::from_hex(0x00d9_7d8b),
-        RgbColor::from_hex(0x005e_e561),
-        RgbColor::from_hex(0x00c8_c858),
-        RgbColor::from_hex(0x0017_e1dc),
-        RgbColor::from_hex(0x00b6_9ad8),
-        RgbColor::from_hex(0x007b_ad9b),
-        RgbColor::from_hex(0x009f_a3a7),
-        RgbColor::from_hex(0x0070_8393),
-        RgbColor::from_hex(0x00ff_899d),
-        RgbColor::from_hex(0x005e_e561),
-        RgbColor::from_hex(0x00e7_d36f),
-        RgbColor::from_hex(0x008f_b8c9),
-        RgbColor::from_hex(0x00cb_a6f7),
-        RgbColor::from_hex(0x0017_e1dc),
-        RgbColor::from_hex(0x00d7_dde4),
-    ];
+    #[must_use]
+    pub fn foreground() -> RgbColor {
+        crate::theme::active_theme().terminal_foreground
+    }
+
+    #[must_use]
+    pub fn cursor() -> RgbColor {
+        crate::theme::active_theme().terminal_cursor
+    }
 
     #[must_use]
     pub fn ansi(index: u8) -> RgbColor {
-        Self::ANSI[usize::from(index.min(15))]
+        crate::theme::active_theme().ansi[usize::from(index.min(15))]
     }
 }
 
@@ -165,8 +157,9 @@ mod tests {
 
     #[test]
     fn terminal_palette_has_stable_product_defaults() {
-        assert_eq!(TerminalPalette::BACKGROUND.to_hex(), 0x002a_3b4d);
-        assert_eq!(TerminalPalette::FOREGROUND.to_hex(), 0x009f_a3a7);
+        crate::theme::set_active_theme(crate::theme::ThemeId::Legacy);
+        assert_eq!(TerminalPalette::background().to_hex(), 0x002a_3b4d);
+        assert_eq!(TerminalPalette::foreground().to_hex(), 0x009f_a3a7);
         assert_eq!(TerminalPalette::ansi(4).to_hex(), 0x0017_e1dc);
         assert_eq!(TerminalPalette::ansi(14).to_hex(), 0x0017_e1dc);
     }

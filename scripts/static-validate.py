@@ -152,6 +152,64 @@ def local_package_lock_dependencies() -> None:
                 f"Cargo.lock local package {package_name}: missing dependency entries {', '.join(missing)}"
             )
 
+def iteration_148_contracts() -> None:
+    """Guard the 148 product contract: minimal chrome, theme registry, vertical tabs, skills flag."""
+    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(encoding="utf-8", errors="replace")
+    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(encoding="utf-8", errors="replace")
+    ui_theme = (ROOT / "crates/nexus-ui/src/theme.rs").read_text(encoding="utf-8", errors="replace")
+    style = (ROOT / "crates/nexus-domain/src/style.rs").read_text(encoding="utf-8", errors="replace")
+    theme = (ROOT / "crates/nexus-domain/src/theme.rs").read_text(encoding="utf-8", errors="replace")
+    config = (ROOT / "crates/nexus-domain/src/config.rs").read_text(encoding="utf-8", errors="replace")
+    ui_manifest = (ROOT / "crates/nexus-ui/Cargo.toml").read_text(encoding="utf-8", errors="replace")
+    app_manifest = (ROOT / "crates/nexus-app/Cargo.toml").read_text(encoding="utf-8", errors="replace")
+
+    # The theme registry is the only owner of both UI and terminal colors; the accessors must
+    # keep delegating so a new theme stays a data change.
+    for marker in ("pub enum ThemeId", "HorizonBright", "pub fn active_theme", "active_border"):
+        if marker not in theme:
+            fail(f"iteration-148 contract: theme registry lost marker {marker!r}")
+    if "0x00ec_697a" not in theme:
+        fail("iteration-148 contract: Horizon accent #EC697A is missing from the registry")
+    for marker in ("active_theme().ui",):
+        if marker not in ui_theme:
+            fail(f"iteration-148 contract: nexus-ui Palette no longer delegates to the registry ({marker!r})")
+    for marker in ("active_theme",):
+        if marker not in style:
+            fail("iteration-148 contract: TerminalPalette no longer reads the active theme")
+    for marker in ("theme: String", "vertical_tabs: bool", "vertical_tabs_width: f32", "composer_height: Option<f32>"):
+        if marker not in config:
+            fail(f"iteration-148 contract: appearance config lost marker {marker!r}")
+
+    # Skills are compile-time opt-in. The default binary must not link the runtime.
+    for marker in ("skills = [\"dep:nexus-skills\"]", "optional = true"):
+        if marker not in ui_manifest:
+            fail(f"iteration-148 contract: skills feature lost manifest marker {marker!r}")
+    if "skills = [\"nexus-ui/skills\"]" not in app_manifest:
+        fail("iteration-148 contract: nexus-app no longer forwards the skills feature")
+    if '#[cfg(feature = "skills")]' not in pane:
+        fail("iteration-148 contract: the skill runtime is no longer gated in the pane")
+
+    # The composer is one compact row again: no hint row, no branch/cwd chips.
+    for marker in ("COMPOSER_CHROME_HEIGHT", "COMPOSER_MIN_EDITOR_HEIGHT"):
+        if marker not in pane:
+            fail(f"iteration-148 contract: compact composer lost marker {marker!r}")
+    for forbidden in ("Tab complete", "ask Cactus", "^R history", "Input is owned by the running command"):
+        if forbidden in pane:
+            fail(f"iteration-148 contract: composer shortcut/metadata hint returned {forbidden!r}")
+
+    # The pane header owns the metadata and the running affordance; the top bar is 28 px and the
+    # vertical rail reuses tab items in the normal flex flow.
+    for marker in ("render_pane_header", '"Running"', '"Interrupt"', "render_vertical_tabs", "vertical_tabs_width"):
+        if marker not in workspace:
+            fail(f"iteration-148 contract: workspace chrome lost marker {marker!r}")
+    if ".h(px(28.0 * zoom))" not in workspace:
+        fail("iteration-148 contract: the compact 28 px top bar is missing")
+
+    # A tab is named after its focused pane on every surface: definition plus two call sites.
+    if workspace.count("focused_pane_tab_title(") < 3:
+        fail("iteration-148 contract: tab titles no longer resolve from the focused pane")
+
+
 def rust_source_sanity() -> None:
     unfinished = re.compile(r"\b(?:todo|unimplemented)!\s*\(|panic!\s*\(\s*\"not implemented", re.I)
     rust_paths = [
@@ -394,12 +452,16 @@ def iteration_18_contracts() -> None:
         "render_project_workspace_panel",
         "side-panel-workspaces",
         "side-panel-ssh",
-        "side-panel-toggle",
         "Open configuration file",
         "Delete workspace",
     ):
         if marker not in workspace:
             fail(f"iteration-18 contract: unified side panel lost marker {marker!r}")
+    # Iteration 148 moved the side panel's header toggle to the palette; the panel itself and
+    # the toggle command must both stay reachable.
+    actions = (ROOT / "crates/nexus-ui/src/actions.rs").read_text(encoding="utf-8", errors="replace")
+    if '"toggle-side-panel"' not in actions or "ToggleSidePanel" not in workspace:
+        fail("iteration-18/148 contract: side panel toggle is no longer reachable from the palette")
 
     if "session_launcher_open" in workspace or "render_session_launcher" in workspace:
         fail("iteration-18 contract: project workspaces regressed to the modal launcher")
@@ -643,15 +705,16 @@ def iteration_22_contracts() -> None:
     theme = (ROOT / "crates/nexus-ui/src/theme.rs").read_text(encoding="utf-8", errors="replace")
     transcript = (ROOT / "crates/nexus-terminal/src/transcript.rs").read_text(encoding="utf-8", errors="replace")
     domain_style = (ROOT / "crates/nexus-domain/src/style.rs").read_text(encoding="utf-8", errors="replace")
+    domain_theme = (ROOT / "crates/nexus-domain/src/theme.rs").read_text(encoding="utf-8", errors="replace")
     app = (ROOT / "crates/nexus-app/src/main.rs").read_text(encoding="utf-8", errors="replace")
     mascot = (ROOT / "crates/nexus-mascot/src/lib.rs").read_text(encoding="utf-8", errors="replace")
     mascot_asset_path = ROOT / "assets/mascot/nexus-mascot.toml"
 
     for marker in (
-        '.child("Run command")',
+        "show_run_command_placeholder",
+        '"Type while shell starts"',
         "GitChangesBadge",
         "open_git_review",
-        "Palette::pastel_teal()",
         "Palette::success()",
     ):
         if marker not in pane:
@@ -673,10 +736,14 @@ def iteration_22_contracts() -> None:
 
     # Iteration 119 keeps ANSI 0-15 in one domain-level palette so the authoritative
     # alacritty surface, completed transcript and GPUI renderer cannot drift independently.
-    if "PASTEL_TEAL_HEX" not in theme:
+    # Iteration 148 renamed the literal token into a registry field; the UI accessor delegates.
+    if "pub fn pastel_teal" not in theme or "pastel_teal" not in domain_theme:
         fail("iteration-22/47 contract: pastel teal UI token is missing")
+    # Iteration 148 moved the literal token values into the domain theme registry; the shared
+    # palette now delegates to `active_theme()`. Follow the values across both files so the
+    # no-drift guarantee still covers the registry seam.
     for marker in ("pub struct TerminalPalette", "0x007b_ad9b", "0x0017_e1dc"):
-        if marker not in domain_style:
+        if marker not in domain_style and marker not in domain_theme:
             fail(f"iteration-22/47/119 contract: shared terminal palette lost marker {marker!r}")
     if "TerminalPalette::ansi" not in transcript:
         fail("iteration-119 contract: completed transcript no longer consumes the shared ANSI palette")
@@ -738,11 +805,15 @@ def iteration_23_contracts() -> None:
         "GIT_DIFF_ROW_HEIGHT",
         "Command is running…",
         "NexusBusyPrompt",
-        "Input is owned by the running command; Ctrl+C requests interruption",
         "Git Review is a full-pane surface",
     ):
         if marker not in pane:
             fail(f"iteration-23 contract: pane lost marker {marker!r}")
+    # Iteration 148 removed the composer footer that said this in prose; the pane header now
+    # communicates the same contract with a `Running` chip and an `Interrupt` button.
+    for marker in ('"Running"', '"Interrupt"', "interrupt_running"):
+        if marker not in workspace:
+            fail(f"iteration-23/148 contract: running pane header lost marker {marker!r}")
     for forbidden in (
         "fn render_git_file_diff",
         "MAX_RENDERED_LINES: usize = 5_000",
@@ -830,13 +901,16 @@ def iteration_25_contracts() -> None:
         "keystroke_to_bytes",
         "TermMode::APP_CURSOR",
         "running_command_status",
-        "running-status-dot",
-        "warp_running",
-        "persistent_running",
-        "PTY input active",
+        "warp_running_layout_active",
+        "WARP_RUNNING_BLOCK_MIN_HEIGHT",
     ):
         if marker not in pane:
             fail(f"iteration-25 contract: PTY/layout flow lost marker {marker!r}")
+    # Iteration 148 folded the running status dot and the persistent/PTY status strings into
+    # the pane header; the header chip is the only remaining running affordance.
+    for marker in ('"Running"', "Palette::success()"):
+        if marker not in workspace:
+            fail(f"iteration-25/148 contract: running pane status affordance lost marker {marker!r}")
     if "running_elapsed_seconds" in pane or "running_status_task" in pane:
         fail("iteration-25 contract: long-lived running surface must remain event-driven")
 
@@ -963,6 +1037,7 @@ def main() -> int:
     iteration_24_contracts()
     iteration_25_contracts()
     iteration_26_contracts()
+    iteration_148_contracts()
     rust_source_sanity()
     required_assets()
     shell_syntax()
