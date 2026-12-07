@@ -26,4 +26,5 @@ pub use font_support::{
 pub use launch::LaunchRequest;
 pub use pane::{PaneView, RestoredSessionContext};
 pub use services::AppServices;
+pub use theme::apply_component_theme;
 pub use workspace::WorkspaceView;

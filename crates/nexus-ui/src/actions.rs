@@ -166,7 +166,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     ),
     command!(
         "toggle-classic-terminal",
-        "Toggle Terminal / Blocks",
+        "Toggle Classic / Blocks",
         ["mode", "classic", "blocks"],
         ToggleClassicTerminal
     ),

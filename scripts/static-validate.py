@@ -240,6 +240,58 @@ def iteration_149_contracts() -> None:
             fail(f"iteration-149 contract: a height-changing placeholder row returned ({forbidden!r})")
 
 
+def iteration_151_contracts() -> None:
+    """Guard the Rex-style chrome, palette focus ownership and the opt-in Cactus surface."""
+    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(encoding="utf-8", errors="replace")
+    theme = (ROOT / "crates/nexus-ui/src/theme.rs").read_text(encoding="utf-8", errors="replace")
+
+    for marker in (
+        "traffic_light_inset",
+        "ellipsize_end",
+        "open_git_review_split",
+        "closing_tab_slot",
+        "fn strip",
+        "action_icon",
+        "apply_component_theme(cx)",
+    ):
+        if marker not in workspace:
+            fail(f"iteration-151 contract: chrome marker lost ({marker!r})")
+    for forbidden in ("fn render_compact_top_bar", "Toggle Terminal / Blocks"):
+        if forbidden in workspace:
+            fail(f"iteration-151 contract: the old title strip/name returned ({forbidden!r})")
+    for marker in (
+        "chrome_overlay_owns_focus",
+        "set_chrome_overlay_focus",
+        "open_git_review_at",
+        "git_repository_root",
+        "CACTUS_RECOMMENDATIONS",
+    ):
+        if marker not in pane:
+            fail(f"iteration-151 contract: pane marker lost ({marker!r})")
+    if "apply_component_theme" not in theme:
+        fail("iteration-151 contract: the palette theme sync disappeared")
+    ui_manifest = (ROOT / "crates/nexus-ui/Cargo.toml").read_text(encoding="utf-8")
+    app_manifest = (ROOT / "crates/nexus-app/Cargo.toml").read_text(encoding="utf-8")
+    if "cactus = []" not in ui_manifest:
+        fail("iteration-151 contract: the nexus-ui cactus feature is missing")
+    if 'cactus = ["nexus-ui/cactus"]' not in app_manifest:
+        fail("iteration-151 contract: the app no longer forwards the cactus feature")
+    for asset in (
+        "split-right.svg",
+        "split-down.svg",
+        "duplicate.svg",
+        "maximize.svg",
+        "close.svg",
+        "palette.svg",
+        "session.svg",
+    ):
+        if not (ROOT / "crates/nexus-ui/assets/icons" / asset).is_file():
+            fail(f"iteration-151 contract: missing chrome icon {asset!r}")
+
+
 def rust_source_sanity() -> None:
     unfinished = re.compile(r"\b(?:todo|unimplemented)!\s*\(|panic!\s*\(\s*\"not implemented", re.I)
     rust_paths = [
@@ -1069,6 +1121,7 @@ def main() -> int:
     iteration_26_contracts()
     iteration_148_contracts()
     iteration_149_contracts()
+    iteration_151_contracts()
     rust_source_sanity()
     required_assets()
     shell_syntax()

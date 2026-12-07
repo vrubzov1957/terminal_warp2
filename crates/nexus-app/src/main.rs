@@ -732,6 +732,9 @@ fn configure_theme(config: &AppConfig, cx: &mut App) {
     // changing command parsing or execution semantics.
     theme.highlight_theme = nexus_shell_highlight_theme();
     theme.muted_foreground = gpui::rgb(0x009a_a9b6).into();
+    // Widgets that read `cx.theme()` (the command palette in particular) must follow the same
+    // product palette as the chrome.
+    nexus_ui::apply_component_theme(cx);
 }
 
 fn nexus_shell_highlight_theme() -> Arc<HighlightTheme> {

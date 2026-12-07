@@ -1,3 +1,17 @@
+# Iteration 151 — Rex-style chrome, palette focus and the polish list
+
+- **The tab strip is real chrome now.** The root no longer pads the title area: a full-bleed 40 px strip hosts one rounded tab group with 28–30 px pills. The active pill is a neutral raised surface, custom tab colours are a 2 px strip at the bottom instead of the tab background, and the macOS traffic-light inset collapses in fullscreen.
+- **Tabs animate on add and close.** A new tab grows from zero presence while neighbours shrink continuously; a removed tab leaves a shrinking `ClosingTabGhost` in its slot. Titles truncate at the end with `…` instead of showing the tail of the path.
+- **Vertical tabs own the full window height on every screen.** The compact top strip is gone; the rail's first row carries the session launcher, Hosts/SSH, command palette and new-tab actions. Settings and Hosts render inside the rail, so enabling vertical tabs no longer hides navigation or traps the user. macOS windowed mode reserves a top inset for the traffic lights; fullscreen does not.
+- **The command palette follows the product theme.** `apply_component_theme` maps the active `Palette` into gpui-component's colors and tokens at startup and on every theme switch; the palette element also receives the product background, foreground and border directly. Horizon and Horizon Bright both render correctly, including the keybinding badges.
+- **The palette owns the keyboard.** `PaneView::chrome_overlay_owns_focus` stops a foreground TUI from re-asserting focus while the palette is open, and a root-level capture closes the palette on `Esc` before the program sees it.
+- **Pane header actions are project icons.** Split Right, Split Down, Duplicate, Maximize and Close are SVG assets in fixed 22 px hit boxes; the mode toggle now reads `Classic`/`Blocks`, and the palette command is `Toggle Classic / Blocks`.
+- **cwd opens the file manager.** Clicking the path chip in the pane header reveals that folder in Finder/Explorer/xdg-open. SSH tabs do not attach the handler.
+- **Git Review is a split.** Clicking the Git summary splits horizontally and opens the review in the new right pane with smaller diff typography (19 px rows, 9.5 px text).
+- **Split completion flushes early.** The deferred PTY/grid resize now runs when springs are within 0.4 % of target instead of only at full settle, removing the 148 completion jerk while the divider still moves.
+- **Cactus recommendations are opt-in.** New `cactus` feature on `nexus-ui`/`nexus-app`, off by default; the default build never schedules local or online command tips.
+- Gates: fmt, workspace clippy, `cactus`/`skills`/`mascot` clippy, `nexus-ui` 236 tests, workspace tests, static validation with `iteration_151_contracts()`. Visual evidence: default chrome, vertical tabs, vertical Settings, split, new tab, palette on Horizon and Horizon Bright, classic mode.
+
 # Iteration 150 — libghostty-vt behind the conformance seam, runtime engine selection
 
 - **The neutral engine contract now carries a structured screen snapshot.** `nexus-vt-engine::VtEngine` gains `snapshot()` with styled runs, grapheme widths, resolved/default colors, cursor, modes, dirty state and scrollback/total rows. The differential corpus grew from 8 to 14 cases (colors/attributes, 256/truecolor, combining marks and wide glyphs, hyperlinks, alternate screen, input/mouse modes, growing resize) and compares cells instead of strings.

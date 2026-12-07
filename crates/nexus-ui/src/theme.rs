@@ -125,6 +125,60 @@ impl Palette {
     }
 }
 
+/// Push the active product palette into gpui-component's global theme.
+///
+/// Widgets such as the command palette paint their popover, dividers and selection rows from
+/// `cx.theme()`, not from [`Palette`]. Without this sync the palette stayed the library's default
+/// near-black even on Horizon Bright and ignored the product accent. Call after every product
+/// theme switch, before the next frame.
+pub fn apply_component_theme(cx: &mut gpui::App) {
+    let surface = Palette::surface();
+    let foreground = Palette::foreground();
+    let accent = Palette::accent();
+    let background = Palette::background();
+    let muted = Palette::surface_muted();
+    let theme = gpui_component::Theme::global_mut(cx);
+    let colors = &mut theme.colors;
+    colors.background = background.into();
+    colors.foreground = foreground.into();
+    colors.border = Palette::border().into();
+    colors.popover = surface.into();
+    colors.popover_foreground = foreground.into();
+    colors.accent = accent.into();
+    colors.accent_foreground = background.into();
+    colors.primary = accent.into();
+    colors.primary_foreground = background.into();
+    colors.secondary = Palette::surface_raised().into();
+    colors.secondary_foreground = foreground.into();
+    colors.muted = muted.into();
+    colors.muted_foreground = Palette::muted().into();
+    colors.input = surface.into();
+    colors.selection = Palette::accent_soft().into();
+    colors.caret = accent.into();
+    colors.list = surface.into();
+    colors.list_hover = Palette::surface_raised().into();
+    colors.list_active = Palette::accent_soft().into();
+    colors.list_active_border = accent.into();
+    colors.ring = accent.into();
+    colors.danger = Palette::danger().into();
+    colors.success = Palette::success().into();
+    colors.warning = Palette::warning().into();
+    colors.scrollbar = muted.into();
+    colors.scrollbar_thumb = Palette::border().into();
+    colors.scrollbar_thumb_hover = Palette::muted().into();
+    colors.title_bar = muted.into();
+    colors.title_bar_border = Palette::border().into();
+    colors.tab_bar = muted.into();
+    colors.tab = muted.into();
+    colors.tab_active = surface.into();
+    colors.tab_foreground = Palette::muted().into();
+    colors.tab_active_foreground = foreground.into();
+    // `ThemeTokens` is the legacy parallel surface (Kbd badges, gradients). Keep it in step with
+    // `colors` so every component reads the same product palette.
+    theme.tokens = (*colors).into();
+    theme.muted_foreground = Palette::muted().into();
+}
+
 #[must_use]
 pub fn domain_color(value: RgbColor) -> Rgba {
     rgb((u32::from(value.r) << 16) | (u32::from(value.g) << 8) | u32::from(value.b))

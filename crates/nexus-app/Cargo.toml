@@ -19,6 +19,8 @@ mascot = ["nexus-ui/mascot"]
 skills = ["nexus-ui/skills"]
 # Runtime-selectable libghostty-vt backend; see nexus-session/Cargo.toml.
 vt-ghostty = ["nexus-ui/vt-ghostty"]
+# Opt-in Cactus/Needle composer recommendations; the default build schedules none.
+cactus = ["nexus-ui/cactus"]
 
 [dependencies]
 anyhow.workspace = true

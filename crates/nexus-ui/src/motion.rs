@@ -81,6 +81,15 @@ impl SpringValue {
     pub fn settled(&self) -> bool {
         (self.state.position - self.target).abs() < 1e-3 && self.state.velocity.abs() < 1e-3
     }
+
+    /// True when the value is close enough to its target that the remaining travel is invisible.
+    ///
+    /// Used to apply a deferred terminal reflow while the divider is still sliding instead of on
+    /// the frame it stops, which is the split-completion jump recorded in iteration 148.
+    #[must_use]
+    pub fn near_target(&self, epsilon: f32) -> bool {
+        (self.state.position - self.target).abs() <= epsilon
+    }
 }
 
 /// Standard split-pane motion.

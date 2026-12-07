@@ -761,12 +761,14 @@ impl TabColor {
         }
     }
 
-    fn background(self, selected: bool) -> gpui::Rgba {
-        match (self, selected) {
-            (Self::Standard, true) => Palette::surface(),
-            (Self::Standard, false) => Palette::background(),
-            (custom, true) => custom.swatch(),
-            (custom, false) => rgba_opacity(custom.swatch(), 0.72),
+    /// Colour accent painted as a thin strip under the pill.
+    ///
+    /// The tab background stays neutral in both states; only this strip carries the user's
+    /// colour, matching the Rex-style chrome where the whole tab is never filled with an accent.
+    fn strip(self) -> Option<gpui::Rgba> {
+        match self {
+            Self::Standard => None,
+            custom => Some(custom.swatch()),
         }
     }
 }
@@ -851,11 +853,24 @@ impl Render for TabDragPreview {
             .h(px(42.0))
             .flex_shrink_0()
             .overflow_hidden()
-            .bg(self.color.background(true))
-            .border_r_1()
-            .border_color(Palette::border())
+            .rounded_md()
+            .bg(Palette::surface())
+            .border_1()
+            .border_color(rgba_opacity(Palette::foreground(), 0.10))
             .text_size(px(11.0))
             .text_color(Palette::foreground())
+            .when_some(self.color.strip(), |this, strip| {
+                this.child(
+                    div()
+                        .absolute()
+                        .left(px(7.0))
+                        .right(px(7.0))
+                        .bottom(px(2.0))
+                        .h(px(2.0))
+                        .rounded_full()
+                        .bg(strip),
+                )
+            })
             .child(
                 div()
                     .absolute()
@@ -975,6 +990,13 @@ struct ClosingPaneOverlay {
     opacity: SpringValue,
 }
 
+/// One removed tab's pill, shrinking in place while the remaining tabs expand.
+struct ClosingTabGhost {
+    index: usize,
+    color: TabColor,
+    presence: SpringValue,
+}
+
 #[derive(Clone, Debug)]
 #[allow(clippy::large_enum_variant)]
 // Outcome built once per open request; boxing adds churn without a hot path.
@@ -1071,6 +1093,9 @@ pub struct WorkspaceView {
     command_palette: Option<Entity<CommandState>>,
     palette_opacity: SpringValue,
     tab_opacity: HashMap<TabId, SpringValue>,
+    /// Opening pills grow from 0; removed pills shrink in `closing_tabs` before they are dropped.
+    tab_presence: HashMap<TabId, SpringValue>,
+    closing_tabs: Vec<ClosingTabGhost>,
     split_motion: HashMap<(SplitId, usize), SpringValue>,
     /// True from the split/close gesture until every split spring settles. The renderer
     /// clears it at the first settled frame so the PTY geometry flush lands with the end of
@@ -1539,6 +1564,8 @@ impl WorkspaceView {
             command_palette: None,
             palette_opacity: SpringValue::new(0.0, overlay_config()),
             tab_opacity: HashMap::new(),
+            tab_presence: HashMap::new(),
+            closing_tabs: Vec::new(),
             split_motion: HashMap::new(),
             split_layout_animating: false,
             pane_opacity: HashMap::new(),
@@ -2491,6 +2518,8 @@ impl WorkspaceView {
         self.active_tab = index;
         let tab_id = self.tabs[index].id;
         self.tab_opacity
+            .insert(tab_id, SpringValue::new(0.0, focus_config()));
+        self.tab_presence
             .insert(tab_id, SpringValue::new(0.0, focus_config()));
         self.tab_scroll.scroll_to_item(index);
         self.screen = WorkspaceScreen::Terminal;
@@ -3748,6 +3777,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         nexus_domain::theme::set_active_theme(theme);
+        crate::theme::apply_component_theme(cx);
         theme
             .config_name()
             .clone_into(&mut self.config.appearance.theme);
@@ -4985,6 +5015,11 @@ impl WorkspaceView {
             return;
         }
         let tab = self.tabs.remove(index);
+        self.closing_tabs.push(ClosingTabGhost {
+            index,
+            color: tab.color,
+            presence: SpringValue::new(1.0, focus_config()),
+        });
         let (title, cwd, lineage, command_count, workspace_root) = {
             let pane = tab.active_pane().read(cx);
             let context = pane.context_snapshot();
@@ -5213,10 +5248,13 @@ impl WorkspaceView {
         self.split_focused_pane(SplitAxis::Vertical, window, cx);
     }
 
-    fn split_focused_pane(&mut self, axis: SplitAxis, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(index) = self.tabs.get(self.active_tab).map(|_| self.active_tab) else {
-            return;
-        };
+    fn split_focused_pane(
+        &mut self,
+        axis: SplitAxis,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(PaneId, Entity<PaneView>)> {
+        let index = self.tabs.get(self.active_tab).map(|_| self.active_tab)?;
         let unsupported = {
             let tab = &self.tabs[index];
             if tab.ssh_host_id.is_some() || tab.project_workspace_id.is_some() {
@@ -5230,7 +5268,7 @@ impl WorkspaceView {
         if let Some(message) = unsupported {
             self.settings_notice = Some(message.to_owned());
             cx.notify();
-            return;
+            return None;
         }
         let cwd = self.tabs[index].active_pane().read(cx).current_cwd();
         let pane = cx.new(|cx| {
@@ -5242,13 +5280,10 @@ impl WorkspaceView {
                 cwd,
             )
         });
-        let Some((pane_id, split_id)) =
+        let (pane_id, split_id) =
             self.tabs[index]
                 .group
-                .split_focused(axis, pane.clone(), [1.0, 1.0])
-        else {
-            return;
-        };
+                .split_focused(axis, pane.clone(), [1.0, 1.0])?;
         self.tabs[index].maximized = None;
         self.pane_opacity
             .insert(pane_id, SpringValue::new(0.0, focus_config()));
@@ -5261,6 +5296,37 @@ impl WorkspaceView {
         self.sync_tab_activity(cx);
         self.focus_active(window, cx);
         cx.notify();
+        Some((pane_id, pane))
+    }
+
+    /// Split horizontally and open Git Review in the new right-hand pane.
+    ///
+    /// Git Review used to replace the focused pane's surface, which looked like a full-window
+    /// takeover on a maximized pane. The review is now a normal split: the source terminal keeps
+    /// its live session on the left and the diff gets its own pane, with smaller typography.
+    fn open_git_review_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        if tab.ssh_host_id.is_some() {
+            self.settings_notice = Some("Git Review is available for local tabs only.".to_owned());
+            cx.notify();
+            return;
+        }
+        let root = tab.active_pane().read(cx).git_repository_root();
+        let Some(root) = root else {
+            self.settings_notice = Some("No Git repository is detected for this tab".to_owned());
+            cx.notify();
+            return;
+        };
+        let Some((pane_id, pane)) = self.split_focused_pane(SplitAxis::Horizontal, window, cx)
+        else {
+            return;
+        };
+        pane.update(cx, |pane, cx| {
+            pane.open_git_review_at(root, window, cx);
+        });
+        self.focus_pane_in_tab(self.active_tab, pane_id, window, cx);
     }
 
     /// Defer PTY/grid geometry for the tab while a split spring is moving the bounds.
@@ -8015,14 +8081,12 @@ impl WorkspaceView {
     fn render_top_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let active_tab = self.active_tab;
         let zoom = self.config.appearance.zoom;
-        if self.config.appearance.vertical_tabs {
-            return self.render_compact_top_bar(zoom, cx);
-        }
         let reduce_motion = self.config.appearance.reduced_motion;
         let tab_ids: Vec<TabId> = self.tabs.iter().map(|tab| tab.id).collect();
         let mut tab_motion = false;
         let tab_opacities: HashMap<TabId, f32> = tab_ids
-            .into_iter()
+            .iter()
+            .copied()
             .map(|tab_id| {
                 let spring = self
                     .tab_opacity
@@ -8033,6 +8097,25 @@ impl WorkspaceView {
                 (tab_id, spring.position().clamp(0.0, 1.0))
             })
             .collect();
+        // Opening pills grow from 0 %, which pushes the whole strip through a real width
+        // transition. Flex growth is proportional to this value, so no per-frame width is
+        // recomputed for the neighbours.
+        let tab_presences: HashMap<TabId, f32> = tab_ids
+            .iter()
+            .copied()
+            .map(|tab_id| {
+                let spring = self
+                    .tab_presence
+                    .entry(tab_id)
+                    .or_insert_with(|| SpringValue::new(1.0, focus_config()));
+                spring.set_target(1.0, reduce_motion);
+                tab_motion |= spring.step(reduce_motion);
+                (tab_id, spring.position().clamp(0.0, 1.0))
+            })
+            .collect();
+        // Keep only living presences so a long-lived window does not accumulate springs.
+        self.tab_presence
+            .retain(|tab_id, _| self.tabs.iter().any(|tab| tab.id == *tab_id));
         if tab_motion {
             window.request_animation_frame();
         }
@@ -8041,14 +8124,10 @@ impl WorkspaceView {
         } else {
             0.0
         };
-        // Keep the tab row as one ordinary flex sequence.  Wrapping it in the
-        // GPUI scrollbar adapter caused every child to share the same origin on the
-        // current pinned GPUI revision.  Reserve fixed controls, the new-tab button,
-        // and a small double-clickable gap, then shrink tabs deterministically.
-        let side_button_width = 42.0 * zoom;
-        // 92 drag area + new tab + strip gap + SSH + palette. Fullscreen, notifications
-        // and the side panel are palette-only now, so they reserve no width.
-        let fixed_width = (92.0 + 42.0 + 24.0 + 42.0 + 42.0) * zoom
+        let traffic_inset = traffic_light_inset(window, zoom);
+        let side_button_width = 38.0 * zoom;
+        let fixed_width = traffic_inset
+            + (38.0 + 38.0 + 34.0 + 34.0) * zoom
             + mascot_width
             + windows_caption_buttons_width(zoom);
         let available_width = pixels_max(window.viewport_size().width - px(fixed_width), px(0.0));
@@ -8068,10 +8147,8 @@ impl WorkspaceView {
             .relative()
             .flex()
             .items_center()
-            .h(px(28.0 * zoom))
-            .bg(Palette::surface_muted())
-            .border_b_1()
-            .border_color(Palette::border())
+            .h(px(40.0 * zoom))
+            .bg(Palette::background())
             .capture_any_mouse_down(cx.listener(|_, event: &MouseDownEvent, _, _| {
                 if event.button == MouseButton::Left {
                     // The top bar is inside the transparent native titlebar on macOS.
@@ -8110,7 +8187,7 @@ impl WorkspaceView {
             .child(
                 div()
                     .id("window-drag-area")
-                    .w(px(92.0 * zoom))
+                    .w(px(traffic_inset))
                     .h_full()
                     .flex_shrink_0()
                     .when(!tab_drag_active, |this| {
@@ -8131,9 +8208,17 @@ impl WorkspaceView {
                 div()
                     .id("workspace-tab-scroll")
                     .flex()
+                    .items_center()
                     .flex_1()
                     .min_w_0()
-                    .h_full()
+                    .h(px(30.0 * zoom))
+                    .my(px(5.0 * zoom))
+                    .p(px(2.0 * zoom))
+                    .gap(px(2.0 * zoom))
+                    .rounded_lg()
+                    .bg(Palette::surface_muted())
+                    .border_1()
+                    .border_color(Palette::border())
                     .overflow_hidden()
                     .on_drag_move::<TabDragPayload>(cx.listener(
                         move |this, event: &DragMoveEvent<TabDragPayload>, _, cx| {
@@ -8234,7 +8319,17 @@ impl WorkspaceView {
                             cx.notify();
                         },
                     ))
-                    .children(self.tabs.iter().enumerate().map(|(index, tab)| {
+                    .children({
+                        let mut tab_slots: Vec<AnyElement> = Vec::new();
+                        for (index, tab) in self.tabs.iter().enumerate() {
+                            for ghost in self
+                                .closing_tabs
+                                .iter()
+                                .filter(|ghost| ghost.index == index)
+                            {
+                                tab_slots.push(closing_tab_slot(ghost, zoom));
+                            }
+                            tab_slots.push({
                         let selected =
                             self.screen == WorkspaceScreen::Terminal && index == active_tab;
                         let pane = tab.active_pane().read(cx);
@@ -8256,8 +8351,8 @@ impl WorkspaceView {
                             }),
                             pane.tab_directory_name(),
                         );
-                        let (title, _) = tail_tab_title(&title_source, 32);
-                        // The strip itself can only show a 32-character tail of the title, so the
+                        let title = ellipsize_end(&title_source, 32);
+                        // The strip itself can only show a 32-character title, so the
                         // tooltip is the only place the full working directory and the complete
                         // running command line are available.
                         let tooltip_cwd = pane.current_cwd().display().to_string();
@@ -8296,12 +8391,15 @@ impl WorkspaceView {
                             .relative()
                             .flex()
                             .items_center()
-                            .w(tab_width)
-                            .min_w(tab_width)
-                            .max_w(tab_width)
+                            .flex_grow(tab_presences.get(&tab.id).copied().unwrap_or(1.0))
+                            .flex_basis(px(0.0))
+                            .min_w(px(24.0 * zoom))
+                            .max_w(px(244.0 * zoom))
                             .h_full()
-                            .flex_shrink_0()
+                            .min_h(px(0.0))
+                            .flex_shrink_1()
                             .overflow_hidden()
+                            .rounded_md()
                             .cursor_pointer()
                             .text_size(px(11.0 * zoom))
                             .text_color(if selected {
@@ -8309,12 +8407,14 @@ impl WorkspaceView {
                             } else {
                                 Palette::muted()
                             })
-                            .bg(tab_color.background(selected))
+                            .when(selected, |this| {
+                                this.bg(Palette::surface())
+                                    .border_1()
+                                    .border_color(rgba_opacity(Palette::foreground(), 0.10))
+                            })
                             .opacity(*tab_opacities.get(&tab.id).unwrap_or(&1.0))
-                            .border_r_1()
-                            .border_color(Palette::border())
                             .when(dragging_source, |this| this.opacity(0.0))
-                            .hover(|this| this.bg(tab_color.background(true)))
+                            .hover(|this| this.bg(rgba_opacity(Palette::foreground(), 0.06)))
                             .on_hover(cx.listener(|_, hovered: &bool, _, _| {
                                 if *hovered {
                                     // Pre-arm UI ownership before AppKit sees mouseDown.
@@ -8521,7 +8621,31 @@ impl WorkspaceView {
                                             })),
                                     ),
                             )
-                    }))
+                            .when_some(tab_color.strip(), |this, strip| {
+                                // Custom colour is a bottom accent, never the pill background.
+                                this.child(
+                                    div()
+                                        .absolute()
+                                        .left(px(7.0 * zoom))
+                                        .right(px(7.0 * zoom))
+                                        .bottom(px(2.0 * zoom))
+                                        .h(px(2.0 * zoom))
+                                        .rounded_full()
+                                        .bg(strip),
+                                )
+                            })
+                            }
+                            .into_any_element());
+                        }
+                        for ghost in self
+                            .closing_tabs
+                            .iter()
+                            .filter(|ghost| ghost.index >= self.tabs.len())
+                        {
+                            tab_slots.push(closing_tab_slot(ghost, zoom));
+                        }
+                        tab_slots
+                    })
                     .when(self.settings_tab_open, |this| {
                         let selected = self.screen == WorkspaceScreen::Settings;
                         this.child(
@@ -8531,21 +8655,22 @@ impl WorkspaceView {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .w(tab_width)
-                                .min_w(tab_width)
-                                .max_w(tab_width)
+                                .flex_grow(1.0)
+                                .flex_basis(px(0.0))
+                                .min_w(px(24.0 * zoom))
+                                .max_w(px(244.0 * zoom))
                                 .h_full()
-                                .flex_shrink_0()
+                                .min_h(px(0.0))
+                                .flex_shrink_1()
                                 .overflow_hidden()
+                                .rounded_md()
                                 .cursor_pointer()
                                 .pl_3()
                                 .pr(px(36.0 * zoom))
-                                .border_r_1()
-                                .border_color(Palette::border())
-                                .bg(if selected {
-                                    Palette::background()
-                                } else {
-                                    Palette::surface_muted()
+                                .when(selected, |this| {
+                                    this.bg(Palette::surface())
+                                        .border_1()
+                                        .border_color(rgba_opacity(Palette::foreground(), 0.10))
                                 })
                                 .text_size(px(11.0 * zoom))
                                 .text_color(if selected {
@@ -8553,7 +8678,7 @@ impl WorkspaceView {
                                 } else {
                                     Palette::muted()
                                 })
-                                .hover(|this| this.bg(Palette::background()))
+                                .hover(|this| this.bg(rgba_opacity(Palette::foreground(), 0.06)))
                                 .child(
                                     div()
                                         .flex_1()
@@ -8602,11 +8727,13 @@ impl WorkspaceView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .w(px(42.0 * zoom))
-                            .h_full()
+                            .w(px(30.0 * zoom))
+                            .h(px(26.0 * zoom))
+                            .mx(px(4.0 * zoom))
                             .flex_shrink_0()
+                            .rounded_md()
                             .cursor_pointer()
-                            .text_size(px(19.0 * zoom))
+                            .text_size(px(17.0 * zoom))
                             .text_color(Palette::muted())
                             .hover(|this| {
                                 this.bg(Palette::surface_raised())
@@ -8724,89 +8851,16 @@ impl WorkspaceView {
             .into_any_element()
     }
 
-    /// Vertical-tab mode keeps the same 28 px title strip but omits the horizontal tab list:
-    /// window drag, SSH and the palette stay reachable.
-    fn render_compact_top_bar(&mut self, zoom: f32, cx: &mut Context<Self>) -> AnyElement {
-        div()
-            .id("workspace-compact-bar")
-            .flex()
-            .items_center()
-            .h(px(28.0 * zoom))
-            .bg(Palette::surface_muted())
-            .border_b_1()
-            .border_color(Palette::border())
-            .child(
-                div()
-                    .id("window-drag-area")
-                    .w(px(92.0 * zoom))
-                    .h_full()
-                    .flex_shrink_0()
-                    .window_control_area(WindowControlArea::Drag),
-            )
-            .child(
-                div()
-                    .id("workspace-compact-gap")
-                    .flex_1()
-                    .h_full()
-                    .window_control_area(WindowControlArea::Drag),
-            )
-            .child(
-                div()
-                    .id("open-hosts-manager-compact")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(42.0 * zoom))
-                    .h_full()
-                    .flex_shrink_0()
-                    .cursor_pointer()
-                    .bg(if self.screen == WorkspaceScreen::Hosts {
-                        Palette::surface()
-                    } else {
-                        Palette::background()
-                    })
-                    .hover(|this| this.bg(Palette::surface_raised()))
-                    .tooltip(|window, cx| {
-                        gpui_component::tooltip::Tooltip::element(|_, _| "Hosts / SSH")
-                            .build(window, cx)
-                    })
-                    .child(ssh_icon(self.screen == WorkspaceScreen::Hosts))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_hosts_manager(window, cx);
-                    })),
-            )
-            .child(
-                div()
-                    .id("open-command-palette-compact")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(42.0 * zoom))
-                    .h_full()
-                    .flex_shrink_0()
-                    .cursor_pointer()
-                    .text_size(px(14.0 * zoom))
-                    .text_color(if self.command_palette_open {
-                        Palette::accent()
-                    } else {
-                        Palette::muted()
-                    })
-                    .hover(|this| {
-                        this.bg(Palette::surface_raised())
-                            .text_color(Palette::foreground())
-                    })
-                    .child("⌘")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_command_palette_action(window, cx);
-                    })),
-            )
-            .children(windows_caption_buttons(zoom))
-            .into_any_element()
-    }
-
     #[allow(clippy::cast_precision_loss)]
-    fn render_vertical_tabs(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_vertical_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let zoom = self.config.appearance.zoom;
+        // AppKit draws the traffic lights over the window; in vertical mode the only place they
+        // can live is above the rail, so reserve a top band only while the window is windowed.
+        let rail_top_inset = if cfg!(target_os = "macos") && !window.is_fullscreen() {
+            28.0 * zoom
+        } else {
+            6.0 * zoom
+        };
         let width = self
             .config
             .appearance
@@ -8833,7 +8887,7 @@ impl WorkspaceView {
                     }),
                     pane.tab_directory_name(),
                 );
-                let (title, _) = tail_tab_title(&title_source, 32);
+                let title = ellipsize_end(&title_source, 32);
                 (
                     index,
                     tab.id,
@@ -8859,6 +8913,7 @@ impl WorkspaceView {
                 div()
                     .id(SharedString::from(format!("vertical-tab-{tab_id}")))
                     .group(format!("vertical-tab-group-{index}"))
+                    .relative()
                     .flex()
                     .items_center()
                     .gap_2()
@@ -8873,12 +8928,24 @@ impl WorkspaceView {
                     } else {
                         Palette::muted()
                     })
-                    .bg(if selected {
-                        color.background(true)
-                    } else {
-                        Palette::surface_muted()
+                    .when(selected, |this| {
+                        this.bg(Palette::surface())
+                            .border_1()
+                            .border_color(rgba_opacity(Palette::foreground(), 0.10))
                     })
-                    .hover(|this| this.bg(color.background(true)))
+                    .hover(|this| this.bg(rgba_opacity(Palette::foreground(), 0.06)))
+                    .when_some(color.strip(), |this, strip| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .left(px(1.0 * zoom))
+                                .top(px(5.0 * zoom))
+                                .bottom(px(5.0 * zoom))
+                                .w(px(2.0 * zoom))
+                                .rounded_full()
+                                .bg(strip),
+                        )
+                    })
                     .child(
                         div()
                             .flex_shrink_0()
@@ -8990,6 +9057,7 @@ impl WorkspaceView {
             .flex()
             .flex_row()
             .h_full()
+            .pt(px(rail_top_inset))
             .w(px(width * zoom))
             .flex_shrink_0()
             .bg(Palette::surface_muted())
@@ -9020,27 +9088,100 @@ impl WorkspaceView {
                     .min_w_0()
                     .h_full()
                     .child(
+                        // The rail header is the first tab row: session launcher, hosts,
+                        // action palette and new tab, with no separate title strip above.
                         div()
                             .flex()
                             .items_center()
-                            .justify_between()
-                            .h(px(30.0 * zoom))
-                            .px_2()
+                            .gap(px(1.0 * zoom))
+                            .h(px(34.0 * zoom))
+                            .px(px(5.0 * zoom))
                             .border_b_1()
                             .border_color(Palette::border())
-                            .text_size(px(9.5 * zoom))
-                            .text_color(Palette::faint())
-                            .child("TABS")
+                            .child(
+                                div()
+                                    .id("vertical-session-launcher")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(24.0 * zoom))
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .hover(|this| this.bg(Palette::surface_raised()))
+                                    .tooltip(|window, cx| {
+                                        gpui_component::tooltip::Tooltip::element(
+                                            |_, _| "Session launcher",
+                                        )
+                                        .build(window, cx)
+                                    })
+                                    .child(action_icon(
+                                        include_bytes!("../assets/icons/session.svg"),
+                                        14.0 * zoom,
+                                    ))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_session_launcher_action(
+                                            &OpenSessionLauncher,
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("vertical-hosts-manager")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(24.0 * zoom))
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .hover(|this| this.bg(Palette::surface_raised()))
+                                    .tooltip(|window, cx| {
+                                        gpui_component::tooltip::Tooltip::element(
+                                            |_, _| "Hosts / SSH",
+                                        )
+                                        .build(window, cx)
+                                    })
+                                    .child(ssh_icon(self.screen == WorkspaceScreen::Hosts))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_hosts_manager(window, cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("vertical-command-palette")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(24.0 * zoom))
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .hover(|this| this.bg(Palette::surface_raised()))
+                                    .tooltip(|window, cx| {
+                                        gpui_component::tooltip::Tooltip::element(
+                                            |_, _| "Command palette (⌘P)",
+                                        )
+                                        .build(window, cx)
+                                    })
+                                    .child(action_icon(
+                                        include_bytes!("../assets/icons/palette.svg"),
+                                        14.0 * zoom,
+                                    ))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_command_palette_action(window, cx);
+                                    })),
+                            )
+                            .child(div().flex_1())
                             .child(
                                 div()
                                     .id("vertical-new-tab")
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .size(px(20.0 * zoom))
-                                    .rounded_sm()
+                                    .size(px(24.0 * zoom))
+                                    .rounded_md()
                                     .cursor_pointer()
-                                    .text_size(px(15.0 * zoom))
+                                    .text_size(px(16.0 * zoom))
                                     .text_color(Palette::muted())
                                     .hover(|this| {
                                         this.bg(Palette::surface_raised())
@@ -9181,12 +9322,16 @@ impl WorkspaceView {
                     .collect();
                 if moving {
                     window.request_animation_frame();
-                } else if self.split_layout_animating
-                    && self.split_motion.values().all(SpringValue::settled)
+                }
+                if self.split_layout_animating
+                    && self
+                        .split_motion
+                        .values()
+                        .all(|spring| spring.near_target(0.004))
                 {
-                    // Flush PTY geometry on the settled frame. This removes the visible
-                    // second jump that a fixed 260 ms timer produced after the divider
-                    // had already stopped moving.
+                    // Flush PTY geometry while the divider still has a few pixels to travel.
+                    // Flushing exactly on the settled frame made the deferred reflow land after
+                    // the motion stopped, which is the visible completion jerk from 148.
                     self.finish_pane_layout_animation(cx);
                 }
                 let mut container = div()
@@ -9318,6 +9463,12 @@ impl WorkspaceView {
             window.request_animation_frame();
         }
         let content_opacity = opacity.position().clamp(0.0, 1.0);
+        // The command palette lives outside this pane, so a running TUI must be told to stop
+        // re-asserting focus while the palette owns the keyboard.
+        let chrome_overlay_open = self.command_palette_open;
+        pane.update(cx, |pane, cx| {
+            pane.set_chrome_overlay_focus(chrome_overlay_open, cx);
+        });
         let zoom = self.config.appearance.zoom;
         let index = self.active_tab;
         let bounds_map = Rc::clone(&self.pane_bounds);
@@ -9385,12 +9536,17 @@ impl WorkspaceView {
         zoom: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (title, cwd, git_changes, running, force_classic) = {
+        let remote = self
+            .tabs
+            .get(self.active_tab)
+            .is_some_and(|tab| tab.ssh_host_id.is_some());
+        let (title, cwd, cwd_path, git_changes, running, force_classic) = {
             let pane = pane.read(cx);
             (
                 pane.active_command_name()
                     .unwrap_or_else(|| pane.tab_directory_name()),
                 pane.current_cwd().display().to_string(),
+                pane.current_cwd(),
                 pane.git_changes_summary(),
                 pane.has_running_job(),
                 pane.force_classic_mode(),
@@ -9400,7 +9556,7 @@ impl WorkspaceView {
         let (cwd, _) = tail_tab_title(&cwd, 40);
         let index = self.active_tab;
         let button_opacity = if active { 0.78 } else { 0.18 };
-        let icon = |label: &'static str,
+        let icon = |data: &'static [u8],
                     id: (&'static str, usize),
                     action: PaneHeaderAction,
                     cx: &mut Context<Self>| {
@@ -9409,18 +9565,12 @@ impl WorkspaceView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(20.0 * zoom))
+                .size(px(22.0 * zoom))
                 .rounded_md()
                 .cursor_pointer()
-                .text_size(px(12.0 * zoom))
-                .text_color(Palette::muted())
                 .opacity(button_opacity)
-                .hover(|this| {
-                    this.bg(Palette::surface_raised())
-                        .text_color(Palette::foreground())
-                        .opacity(1.0)
-                })
-                .child(label);
+                .hover(|this| this.bg(Palette::surface_raised()).opacity(1.0))
+                .child(action_icon(data, 13.0 * zoom));
             button = button.on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
                 match action {
@@ -9481,10 +9631,35 @@ impl WorkspaceView {
                     .child(div().flex_shrink_0().child(title))
                     .child(
                         div()
+                            .id(("pane-cwd", usize::try_from(pane_id.0).unwrap_or(usize::MAX)))
                             .min_w_0()
                             .overflow_hidden()
                             .text_ellipsis()
                             .text_color(Palette::faint())
+                            .when(!remote, |this| {
+                                this.cursor_pointer()
+                                    .rounded_sm()
+                                    .hover(|this| {
+                                        this.text_color(Palette::foreground())
+                                            .bg(rgba_opacity(Palette::foreground(), 0.06))
+                                    })
+                                    .tooltip(|window, cx| {
+                                        gpui_component::tooltip::Tooltip::element(
+                                            |_, _| "Open this folder in the system file manager",
+                                        )
+                                        .build(window, cx)
+                                    })
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if let Err(error) = reveal_in_file_manager(&cwd_path) {
+                                            tracing::warn!(
+                                                %error,
+                                                path = %cwd_path.display(),
+                                                "could not open the pane folder in the file manager"
+                                            );
+                                        }
+                                    }))
+                            })
                             .child(cwd),
                     ),
             )
@@ -9497,7 +9672,6 @@ impl WorkspaceView {
                     .flex_shrink_0()
                     .justify_end()
                     .when_some(git_changes, |this, (files, additions, deletions)| {
-                        let pane = pane.clone();
                         this.child(
                             div()
                                 .id((
@@ -9524,11 +9698,9 @@ impl WorkspaceView {
                                         .text_color(Palette::danger())
                                         .child(format!("-{deletions}")),
                                 )
-                                .on_click(cx.listener(move |_, _, window, cx| {
+                                .on_click(cx.listener(move |this, _, window, cx| {
                                     cx.stop_propagation();
-                                    pane.update(cx, |pane, cx| {
-                                        pane.open_git_review_action(window, cx);
-                                    });
+                                    this.open_git_review_split(window, cx);
                                 })),
                         )
                     })
@@ -9595,7 +9767,7 @@ impl WorkspaceView {
                                 this.bg(Palette::surface_raised())
                                     .text_color(Palette::foreground())
                             })
-                            .child(if force_classic { "Blocks" } else { "Terminal" })
+                            .child(if force_classic { "Blocks" } else { "Classic" })
                             .on_click(cx.listener(move |_, _, window, cx| {
                                 cx.stop_propagation();
                                 pane.update(cx, |pane, cx| {
@@ -9604,7 +9776,7 @@ impl WorkspaceView {
                             }))
                     })
                     .child(icon(
-                        "⬌",
+                        include_bytes!("../assets/icons/split-right.svg"),
                         (
                             "pane-split-right",
                             usize::try_from(pane_id.0).unwrap_or(usize::MAX),
@@ -9613,7 +9785,7 @@ impl WorkspaceView {
                         cx,
                     ))
                     .child(icon(
-                        "⬍",
+                        include_bytes!("../assets/icons/split-down.svg"),
                         (
                             "pane-split-down",
                             usize::try_from(pane_id.0).unwrap_or(usize::MAX),
@@ -9622,7 +9794,7 @@ impl WorkspaceView {
                         cx,
                     ))
                     .child(icon(
-                        "❐",
+                        include_bytes!("../assets/icons/duplicate.svg"),
                         (
                             "pane-duplicate",
                             usize::try_from(pane_id.0).unwrap_or(usize::MAX),
@@ -9631,7 +9803,7 @@ impl WorkspaceView {
                         cx,
                     ))
                     .child(icon(
-                        "⤢",
+                        include_bytes!("../assets/icons/maximize.svg"),
                         (
                             "pane-maximize",
                             usize::try_from(pane_id.0).unwrap_or(usize::MAX),
@@ -9640,7 +9812,7 @@ impl WorkspaceView {
                         cx,
                     ))
                     .child(icon(
-                        "×",
+                        include_bytes!("../assets/icons/close.svg"),
                         (
                             "pane-close",
                             usize::try_from(pane_id.0).unwrap_or(usize::MAX),
@@ -9731,7 +9903,10 @@ impl WorkspaceView {
         let workspace = cx.entity();
         let mut command = Command::new(&palette)
             .placeholder("Search commands, tabs and settings…")
-            .max_h(px(380.0));
+            .max_h(px(380.0))
+            .bg(Palette::surface())
+            .text_color(Palette::foreground())
+            .border_color(Palette::border());
         for spec in crate::actions::COMMANDS {
             command = command.item(
                 CommandItem::new()
@@ -13514,6 +13689,23 @@ impl Render for WorkspaceView {
             .as_ref()
             .is_some_and(|pane| pane.read(cx).alternate_screen_capture_active());
         let ssh_connection_overlay = self.render_ssh_connection_overlay(cx).into_any_element();
+        // Closing tab ghosts are chrome-wide: step them even when the horizontal strip is not
+        // rendered (vertical rail), otherwise a removed pill would stay in the list forever.
+        {
+            let reduce_motion = self.config.appearance.reduced_motion;
+            let mut moving = false;
+            let mut ghosts = std::mem::take(&mut self.closing_tabs);
+            ghosts.retain_mut(|ghost| {
+                ghost.presence.set_target(0.0, reduce_motion);
+                let stepping = ghost.presence.step(reduce_motion);
+                moving |= stepping;
+                stepping
+            });
+            self.closing_tabs = ghosts;
+            if moving {
+                window.request_animation_frame();
+            }
+        }
         div()
             .relative()
             .key_context("NexusWorkspace")
@@ -13564,30 +13756,38 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::increase_text_size))
             .on_action(cx.listener(Self::decrease_text_size))
             .on_action(cx.listener(Self::reset_text_size))
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                // Escape must always close the palette, even when a foreground program had
+                // managed to keep focus. Capture runs root-first so the TUI never sees it.
+                if this.command_palette_open && event.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    this.command_palette_open = false;
+                    if this.screen == WorkspaceScreen::Terminal {
+                        this.focus_active(window, cx);
+                    }
+                    cx.notify();
+                }
+            }))
             .on_key_down(cx.listener(|this, _, window, cx| {
                 this.reconnect_active_ssh_if_needed(window, cx);
             }))
             .flex()
             .flex_col()
             .size_full()
-            .p(px(10.0 * self.config.appearance.zoom))
             .bg(Palette::background())
             .font_family(self.config.appearance.resolved_ui_font_family().to_owned())
             .text_size(px(self.config.effective_ui_font_size()))
             .text_color(Palette::foreground())
-            .child(self.render_top_bar(window, cx))
-            .when(self.screen == WorkspaceScreen::Terminal, |this| {
-                this.child(
-                    div()
+            .child({
+                let zoom = self.config.appearance.zoom;
+                let content: AnyElement = match self.screen {
+                    WorkspaceScreen::Terminal => div()
                         .relative()
                         .flex()
                         .flex_1()
                         .w_full()
                         .h_full()
                         .min_h_0()
-                        .when(self.config.appearance.vertical_tabs, |this| {
-                            this.child(self.render_vertical_tabs(window, cx))
-                        })
                         .child(self.render_tab_group(window, cx))
                         .child(ssh_connection_overlay)
                         .when(
@@ -13612,14 +13812,52 @@ impl Render for WorkspaceView {
                                         .child(self.render_side_panel(cx)),
                                 )
                             },
-                        ),
-                )
-            })
-            .when(self.screen == WorkspaceScreen::Hosts, |this| {
-                this.child(self.render_hosts_manager(cx))
-            })
-            .when(self.screen == WorkspaceScreen::Settings, |this| {
-                this.child(self.render_settings(cx))
+                        )
+                        .into_any_element(),
+                    WorkspaceScreen::Hosts => self.render_hosts_manager(cx).into_any_element(),
+                    WorkspaceScreen::Settings => self.render_settings(cx).into_any_element(),
+                };
+                // Vertical tabs own the full window height. The old compact top strip is gone,
+                // so the rail stays visible on Settings and Hosts instead of trapping the user.
+                if self.config.appearance.vertical_tabs {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_1()
+                        .w_full()
+                        .min_h_0()
+                        .child(self.render_vertical_tabs(window, cx))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .min_h_0()
+                                .p(px(10.0 * zoom))
+                                .child(content),
+                        )
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .w_full()
+                        .min_h_0()
+                        .child(self.render_top_bar(window, cx))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .min_h_0()
+                                .p(px(10.0 * zoom))
+                                .child(content),
+                        )
+                        .into_any_element()
+                }
             })
             .when(
                 self.screen == WorkspaceScreen::Settings && self.terminal_font_picker_open,
@@ -13914,6 +14152,73 @@ fn resolve_user_home(home: Option<std::ffi::OsString>) -> Option<PathBuf> {
         return None;
     }
     home.is_dir().then_some(home)
+}
+
+/// Space reserved on the left of the titlebar for `AppKit`'s traffic lights.
+///
+/// Fullscreen draws its own title bar above the window, so the reserve must disappear; otherwise
+/// the empty left band is exactly the artefact the polish list reports.
+fn traffic_light_inset(window: &Window, zoom: f32) -> f32 {
+    if cfg!(target_os = "macos") && !window.is_fullscreen() {
+        78.0 * zoom
+    } else {
+        8.0 * zoom
+    }
+}
+
+/// Tintable line icon for the chrome.
+fn action_icon(data: &'static [u8], size: f32) -> impl IntoElement {
+    gpui::svg()
+        .data(data)
+        .w(px(size))
+        .h(px(size))
+        .text_color(Palette::muted())
+}
+
+/// A removed tab pill during its close animation.
+fn closing_tab_slot(ghost: &ClosingTabGhost, zoom: f32) -> AnyElement {
+    let presence = ghost.presence.position().clamp(0.0, 1.0);
+    div()
+        .flex_grow(presence.max(0.001))
+        .flex_basis(px(0.0))
+        .min_w(px(24.0 * zoom))
+        .h_full()
+        .min_h(px(0.0))
+        .flex_shrink_1()
+        .rounded_md()
+        .bg(Palette::surface())
+        .opacity(presence)
+        .when_some(ghost.color.strip(), |this, strip| {
+            this.child(
+                div()
+                    .absolute()
+                    .left(px(7.0 * zoom))
+                    .right(px(7.0 * zoom))
+                    .bottom(px(2.0 * zoom))
+                    .h(px(2.0 * zoom))
+                    .rounded_full()
+                    .bg(strip),
+            )
+        })
+        .into_any_element()
+}
+
+/// Trim a long tab name at the end with an ellipsis.
+///
+/// Tabs are read left-to-right: showing the head plus `…` keeps the beginning of the project or
+/// command recognisable, while the previous tail-only slicing showed the least distinctive part.
+fn ellipsize_end(value: &str, max_chars: usize) -> String {
+    let normalized = value.trim();
+    let count = normalized.chars().count();
+    if count <= max_chars || max_chars < 2 {
+        return normalized.to_owned();
+    }
+    let mut trimmed = normalized
+        .chars()
+        .take(max_chars.saturating_sub(1))
+        .collect::<String>();
+    trimmed.push('…');
+    trimmed
 }
 
 fn tail_tab_title(value: &str, max_chars: usize) -> (String, bool) {
@@ -15476,10 +15781,10 @@ mod tests {
         WORKSPACE_TOPOLOGY_POLL_INTERVAL, mascot_frame_delay, mascot_state_needs_animation,
     };
     use super::{
-        SettingsSection, SshTabPresence, ai_provider_selection_label, displayed_ssh_host_platform,
-        ellipsize_middle, focused_pane_tab_title, format_bytes, human_bytes,
-        inferred_ssh_host_platform, parse_ssh_tags, remote_path_display, resolve_user_home,
-        resolved_ssh_host_platform, settings_section_matches,
+        SettingsSection, SshTabPresence, TabColor, ai_provider_selection_label,
+        displayed_ssh_host_platform, ellipsize_end, ellipsize_middle, focused_pane_tab_title,
+        format_bytes, human_bytes, inferred_ssh_host_platform, parse_ssh_tags, remote_path_display,
+        resolve_user_home, resolved_ssh_host_platform, settings_section_matches,
         side_panel_visible_for_terminal_surface, ssh_host_matches_query,
         ssh_host_platform_from_remote, ssh_presence_status, tail_tab_title,
     };
@@ -15683,6 +15988,29 @@ mod tests {
             focused_pane_tab_title(None, true, None, "ignored".to_owned()),
             "SSH session"
         );
+    }
+
+    #[test]
+    fn custom_tab_colours_become_a_strip_not_a_background() {
+        assert!(TabColor::Standard.strip().is_none());
+        for color in TabColor::ALL
+            .into_iter()
+            .filter(|c| *c != TabColor::Standard)
+        {
+            assert!(color.strip().is_some(), "{color:?} lost its strip accent");
+        }
+    }
+
+    #[test]
+    fn tab_titles_end_with_an_ellipsis_instead_of_the_tail() {
+        assert_eq!(ellipsize_end("terminal_warp2", 32), "terminal_warp2");
+        let title = ellipsize_end(
+            "a-very-long-project-directory-name-that-must-fit-in-a-tab",
+            32,
+        );
+        assert_eq!(title.chars().count(), 32);
+        assert!(title.ends_with('…'));
+        assert!(title.starts_with("a-very-long-project"));
     }
 
     #[test]

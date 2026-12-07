@@ -163,6 +163,15 @@ const INTERNAL_COMMANDS: [InternalCommandSummary; 1] = [InternalCommandSummary {
 #[cfg(not(feature = "skills"))]
 const INTERNAL_COMMANDS: [InternalCommandSummary; 0] = [];
 
+/// Compile-time switch for the composer's Cactus/Needle recommendation surface.
+///
+/// With the feature off the pane still owns inert state so the rest of the composer code does not
+/// need a second shape, but nothing is ever scheduled, requested or painted.
+#[cfg(feature = "cactus")]
+const CACTUS_RECOMMENDATIONS: bool = true;
+#[cfg(not(feature = "cactus"))]
+const CACTUS_RECOMMENDATIONS: bool = false;
+
 #[derive(Clone, Debug, Default)]
 enum OnlineCactusState {
     #[default]
@@ -308,7 +317,7 @@ enum MiniAppPanelState {
 }
 
 const MAX_VIRTUALIZED_GIT_DIFF_ROWS: usize = 100_000;
-const GIT_DIFF_ROW_HEIGHT: f32 = 22.0;
+const GIT_DIFF_ROW_HEIGHT: f32 = 19.0;
 const WORKSPACE_SEARCH_FULL_FILE_ROW_HEIGHT: f32 = 18.0;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -4838,6 +4847,10 @@ pub struct PaneView {
     composer_enhanced: bool,
     composer_focused: bool,
     foreground_input_focus: FocusHandle,
+    /// Set by the workspace while a chrome overlay (the command palette) owns the keyboard.
+    /// A running TUI re-asserts `foreground_input_focus` every frame; without this guard that
+    /// re-assertion steals the palette's focus and every keystroke lands in the program.
+    chrome_overlay_owns_focus: bool,
     overlay_query: Entity<InputState>,
     block_search: Entity<InputState>,
     controller: ErgonomicsController,
@@ -5367,6 +5380,7 @@ impl PaneView {
             composer_enhanced: false,
             composer_focused: true,
             foreground_input_focus,
+            chrome_overlay_owns_focus: false,
             overlay_query: overlay_query.clone(),
             block_search: block_search.clone(),
             controller: ErgonomicsController::new(initial_session),
@@ -7565,6 +7579,19 @@ impl PaneView {
         self.set_force_classic(!self.force_classic, window, cx);
     }
 
+    /// Tell the pane that a workspace chrome overlay owns the keyboard.
+    ///
+    /// The foreground-program focus guard exists so a TUI keeps receiving keys. The palette is
+    /// rendered outside this pane, so without an explicit signal the guard would pull focus back
+    /// to the terminal on the next frame and swallow palette input.
+    pub fn set_chrome_overlay_focus(&mut self, owns_focus: bool, cx: &mut Context<Self>) {
+        if self.chrome_overlay_owns_focus == owns_focus {
+            return;
+        }
+        self.chrome_overlay_owns_focus = owns_focus;
+        cx.notify();
+    }
+
     /// Compact Git summary for the pane header: changed files, additions, deletions.
     #[must_use]
     pub fn git_changes_summary(&self) -> Option<(u32, u32, u32)> {
@@ -7584,6 +7611,39 @@ impl PaneView {
 
     pub fn open_git_review_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_git_review(window, cx);
+    }
+
+    /// Repository root detected for this pane, used when Git Review opens in a fresh split.
+    #[must_use]
+    pub fn git_repository_root(&self) -> Option<PathBuf> {
+        self.controller.git_context.repository_root.clone()
+    }
+
+    /// Open Git Review for an explicit repository root.
+    ///
+    /// A freshly split pane has not run its first Git probe yet, so waiting for its own
+    /// `git_context` would reject the review. The source pane already knows the root.
+    pub fn open_git_review_at(
+        &mut self,
+        root: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.config.git_review.enabled {
+            self.status_message = Some("Git Review is disabled in settings".to_owned());
+            cx.notify();
+            return;
+        }
+        if self.snapshot.cwd_is_remote {
+            self.status_message =
+                Some("Git Review currently supports local repositories only".to_owned());
+            cx.notify();
+            return;
+        }
+        self.git_review_open = true;
+        self.git_review_error = None;
+        self.status_message = Some("Opening Git Review…".to_owned());
+        self.request_git_review(root, self.git_review_mode, window, cx);
     }
 
     #[must_use]
@@ -7996,6 +8056,10 @@ impl PaneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !CACTUS_RECOMMENDATIONS {
+            self.intent_tip_state = IntentTipState::Suppressed(IntentTipSuppressReason::Dismissed);
+            return;
+        }
         if let Some(cancellation) = self.intent_tip_cancellation.take() {
             cancellation.cancel();
         }
@@ -17982,7 +18046,8 @@ impl PaneView {
         } else {
             None
         };
-        let online_cactus_tip = if interactive
+        let online_cactus_tip = if CACTUS_RECOMMENDATIONS
+            && interactive
             && prompt_ready
             && inline_ghost.is_none()
             && self.online_cactus_visible()
@@ -20587,6 +20652,7 @@ impl Render for PaneView {
         // focus and are excluded here.
         if !review_surface_open
             && self.overlay.is_none()
+            && !self.chrome_overlay_owns_focus
             && self.foreground_input_active()
             && window.focused(cx).as_ref() != Some(&self.foreground_input_focus)
         {
@@ -23882,7 +23948,7 @@ fn render_git_diff_line_wrapped(
         .py_1()
         .bg(background)
         .font_family(font_family)
-        .text_size(px(10.5))
+        .text_size(px(9.5))
         .child(
             div()
                 .flex()
@@ -24039,7 +24105,7 @@ fn render_git_split_line(
         .min_h(px(GIT_DIFF_ROW_HEIGHT))
         .max_h(px(GIT_DIFF_ROW_HEIGHT))
         .font_family(font_family.clone())
-        .text_size(px(10.5))
+        .text_size(px(9.5))
         .child(render_git_split_cell(left, true, font_family.clone()))
         .child(render_git_split_cell(right, false, font_family))
 }
