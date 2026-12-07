@@ -338,6 +338,33 @@ gpui `ListState` timeline, so scrolling is a pixel offset with native momentum, 
 scrolling. The roadmap keeps the A2 visible-row canvas at iteration 157, conditional on the 153
 measurements; 153 is inside every budget, so the canvas is not currently demanded.
 
+## Rex line-scrolling evaluation (2026-12-08)
+
+Rex (Superlogical, also built on the libghostty core) defaults to **whole-line** scrolling and
+offers *Settings → Terminal → Scrolling → Smooth scrolling* to move by pixels instead. Its binary
+carries `momentumPhase`, `swallowsMomentum`, `smoothScrollSettleTick` and `lastSmoothScrollPosition`,
+so the default keeps the trackpad's momentum but settles on row detents; programs that handle
+scrolling themselves, and Find while it is open, stay line-based.
+
+Decision: treat it as an opt-in feature first, not a renderer rewrite.
+
+- Value: predictable detents, crisp text at rest, native momentum; a small expected CPU/GPU win
+  during scrolling (fewer distinct offsets, steadier glyph reuse) and no memory change. The
+  subjective feel is the main variable.
+- Stack: gpui exposes pixel/line deltas and Started/Moved/Ended/Cancelled, but not macOS
+  `momentumPhase`; `ListState::scroll_by` and `logical_scroll_top` are public, so the terminal can
+  take over the wheel without a gpui patch. Momentum arrives as ordinary `Moved` events, so a
+  velocity model can integrate and snap without distinguishing it; a gpui-macos patch is only
+  needed to swallow momentum precisely.
+- Plan: a 0.5–1 day spike (offset control, momentum behaviour, chunk-boundary snapping), then either
+  a short **154A "Rex feel"** iteration behind `terminal.scrolling.mode = line|smooth`, or the same
+  work at **157** together with the A2 visible-row canvas. Do not renumber 155–157 until the spike
+  result is known.
+- Measurements: frame p50/p95/max, dropped frames, glyph rasterisations, CPU/GPU, RSS; 60 and
+  120 Hz; 10k/100k/200k history; streaming output; A/B on a trackpad and a Magic Mouse.
+- Acceptance for the flag: line mode never shows a sub-row offset at rest, preserves momentum,
+  respects Reduce Motion, and does not change selection, Find, mouse-reporting or follow-tail.
+
 ## 5. Acceptance checklist
 
 - [x] `scripts/bench-vt-engines.sh` runs both layers and emits JSON + Markdown.

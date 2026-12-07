@@ -31,6 +31,7 @@ Items from 151 and earlier that still have a home:
 | Cross-OS Ghostty corpus | 150 report | 153 Stage 1 |
 | Ghostty `GridBudget`, selection parity, B2 bulk snapshot, shrink anchor, archive tail | 150 report | 153 Stage 2 |
 | Logical-line store / A2 canvas decision | 149/ADR 0042 | 157, only if 153 measurements demand it |
+| Rex line-scrolling feature flag (`line` default, `smooth` opt-in) | Rex evaluation 2026-12-08 | 154A if the spike is clean, else 157 with A2 |
 | CI beyond the manual macOS workflow | ADR 0039/0043 | 153 Stage 1 (blocks the Ghostty flip) |
 
 ## 2. Order and dependencies

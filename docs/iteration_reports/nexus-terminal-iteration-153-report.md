@@ -165,6 +165,9 @@ python3 scripts/static-validate.py
 
 ## Notes for the next iteration
 
+- Rex-style line scrolling (whole rows, native momentum, optional `smooth` pixel mode) was evaluated
+  against the shipped Rex app; a 0.5–1 day spike decides whether it lands as a short 154A or with
+  the 157 A2 canvas. It is a scroll-model flag, not part of the 153 renderer.
 - Accepted limits: a history range deeper than 65 535 rows keeps the per-row Ghostty path; pointer
   drags and a true mixed-kind tab are still not product shapes (iterations 152 and ADR 0045); the
   Linux/Windows app-layer benchmark is not executed, only the corpus and the app build.
