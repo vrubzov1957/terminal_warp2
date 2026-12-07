@@ -335,7 +335,7 @@ The 148 track's milestone A (one line-based `TerminalCanvas`) is **not shipped**
 rows are shaped as logical lines (`shape_line`) and the scene painter batches background,
 decoration and glyph spans per row instead of one quad per character. The grid still lives in the
 gpui `ListState` timeline, so scrolling is a pixel offset with native momentum, not line-snapped
-scrolling. The roadmap keeps the A2 visible-row canvas at iteration 157, conditional on the 153
+scrolling. The roadmap keeps the A2 visible-row canvas at iteration 158, conditional on the 153
 measurements; 153 is inside every budget, so the canvas is not currently demanded.
 
 ## Rex line-scrolling evaluation (2026-12-08)
@@ -356,10 +356,10 @@ Decision: treat it as an opt-in feature first, not a renderer rewrite.
   take over the wheel without a gpui patch. Momentum arrives as ordinary `Moved` events, so a
   velocity model can integrate and snap without distinguishing it; a gpui-macos patch is only
   needed to swallow momentum precisely.
-- Plan: a 0.5–1 day spike (offset control, momentum behaviour, chunk-boundary snapping), then either
-  a short **154A "Rex feel"** iteration behind `terminal.scrolling.mode = line|smooth`, or the same
-  work at **157** together with the A2 visible-row canvas. Do not renumber 155–157 until the spike
-  result is known.
+- Plan: the work lands as **iteration 154 "Rex feel"** behind
+  `terminal.scrolling.mode = line|smooth`, together with the settings rebuild and the Rex theme
+  port. Iterations 154–157 were renumbered to 155–158 to make room; the A2 visible-row canvas stays
+  conditional at 158.
 - Measurements: frame p50/p95/max, dropped frames, glyph rasterisations, CPU/GPU, RSS; 60 and
   120 Hz; 10k/100k/200k history; streaming output; A/B on a trackpad and a Magic Mouse.
 - Acceptance for the flag: line mode never shows a sub-row offset at rest, preserves momentum,

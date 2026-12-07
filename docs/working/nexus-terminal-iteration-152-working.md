@@ -912,5 +912,6 @@ Manual checks for the extension:
 - ADR 0045 (`docs/adr/0045-kind-aware-splits-and-restore.md`): kind-aware splits, schema 3 restore,
   harness and the compact picker; iteration report at
   `docs/iteration_reports/nexus-terminal-iteration-152-report.md`.
-- After 152: iteration 153 (Ghostty promotion and measurements), 154 (sessions), 155 (local daemon),
-  156 (remote daemon). See `docs/working/nexus-terminal-roadmap-152-158.md`.
+- After 152: iteration 153 (Ghostty promotion and measurements), 154 (Rex feel: line scrolling,
+  settings, themes), 155 (sessions), 156 (local daemon), 157 (remote daemon). See
+  `docs/working/nexus-terminal-roadmap-152-158.md`.

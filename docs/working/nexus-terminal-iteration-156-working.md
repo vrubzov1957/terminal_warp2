@@ -1,171 +1,235 @@
-# Working document: iteration 156 — Remote sessions: `nexus-daemon` over the user's SSH tunnel
+# Working document: iteration 156 — Local daemon: hot sessions behind a Unix socket / named pipe
 
 > **Document status: DRAFT.**
-> Started 2026-12-07. Implements `tmp/rec145-5.md` Step 3 on top of 155's IPC contract.
-> Depends on 154 (session model), 155 (local daemon, `SessionClient`, wire contract) and 152
-> (per-leaf SSH connections). Revalidate the SSH host model and installer before starting.
+> Started 2026-12-07. Implements `tmp/rec145-4.md` (the two-process split and lifetime rules) and
+> `tmp/rec145-5.md` Step 2. Depends on 153 (engine default decided) and 155 (SessionRecord).
+> Revalidate the session IO surface and the archive write path before starting.
 
 ## 1. Objective
 
-Let a Nexus session run on a remote machine through a background `nexus-daemon`, reached over the
-user's existing SSH configuration, so disconnects, sleep and Wi-Fi changes never kill remote work.
-Classic SSH tabs stay available for hosts where installing a binary is not possible.
+Move PTY ownership, the VT engine, session/tab/split state and the durable archive writer into a
+local background process (`nexus-daemon`) so closing, killing or restarting the GUI leaves every
+shell and TUI running. The GUI becomes a client that attaches to the panes it shows.
 
 User-visible contract:
 
-1. A host card offers two actions: **Connect (SSH tab)** — the existing `nexus-ssh` behaviour — and
-   **Remote Session (Nexus Server)**.
-2. If the remote daemon is missing or incompatible, the UI offers a one-click install/update over
-   SFTP, plus a copyable manual command and a “open as classic SSH tab instead” link.
-3. Remote sessions survive transport loss; the client reattaches with a fresh screen snapshot and
-   the remote processes keep running.
-4. Inactive remote sessions receive metadata only; bytes and scrollback pages are fetched only for
-   attached visible panes.
-5. No new listening ports, no stored SSH secrets, no daemon on hosts the user did not opt in.
+1. Close the window or kill `nexus-app`; the processes and their screens survive.
+2. Reopen the app; panes reattach to the live sessions and show the current screen immediately.
+3. `Cmd+Q`/window close detaches; an explicit `Quit & Kill Background Sessions` command stops the
+   daemon and every PTY.
+4. No daemon process is left behind after the last client and the last live tab (idle timeout).
+5. The in-process backend remains available as a fallback.
 
-## 2. Transport
+## 2. Why now / why not earlier
 
-- Same framed protocol as 155 (`nexus-ipc`, `postcard`, versioned `Hello`).
-- Transport is the user's system `ssh`:
+- 150/151/152/153 have stabilised the engine, frame contract and layout. Moving the engine behind
+  IPC before this would have serialised a changing frame format.
+- 155 defines the session record that the daemon owns; without it the daemon would invent a second
+  tab model.
+- The daemon is the prerequisite for 157 (remote sessions over SSH), not a replacement for the
+  engine work.
 
-  ```text
-  ssh -T -o ServerAliveInterval=15 -o ServerAliveCountMax=3 user@host \
-      '~/.local/bin/nexus-daemon stdio-bridge'
-  ```
+## 3. Current process model (baseline)
 
-  `stdio-bridge` connects stdin/stdout to the remote Unix socket, starting the daemon if needed.
-- The user's `~/.ssh/config`, agent, `ProxyJump` and keys are used unchanged; Nexus never parses or
-  stores credentials.
-- No TCP listener on the remote host; the socket is `0600`, same uid.
+- `nexus-app` links `nexus-ui` → `nexus-session`; `SessionManager::spawn`/`spawn_command` creates the
+  PTY, workers and `SessionIo`.
+- `SessionIo` exposes the live `TerminalSurfaceHandle`, `terminal_wakeups`, `snapshots` (ordered
+  `ProjectionSnapshot`), `events`, `SessionHandle` and `ResizeHandle`; `nexus-ui` reads the surface
+  directly for frames.
+- `nexus-process` owns process groups (Unix) and the Job Object (Windows, `KILL_ON_JOB_CLOSE`).
+- `nexus-output-store` (SQLite) is written from the session completion path; `nexus-ui` reads it for
+  paging.
+- Restore today is cold (`open-sessions.json` + SQLite): new shells are spawned on relaunch.
 
-## 3. Install / update / trust
+## 4. Architecture
 
-| Step | Behaviour |
+### 4.1 Processes
+
+```text
+nexus-app (GUI client)                 nexus-daemon (no GPUI)
+  nexus-ui                               nexus-domain (SessionRecord, IDs)
+  SessionClient trait                    nexus-session + nexus-process
+    ├─ InProcSessionClient                 ├─ PTYs, workers, VT engine
+    └─ IpcSessionClient  ── UDS/pipe ──►   ├─ tab/split state (source of truth)
+  GPUI paint from frames                 ├─ nexus-output-store writer
+                                         └─ background block archive
+```
+
+- The daemon contains no `gpui`/AppKit; it can build on servers and in CI.
+- The GUI keeps a local UI cache of the last frame per attached pane; it never owns a PTY.
+
+### 4.2 Wire contract (`nexus-ipc`)
+
+Framing: `u32` little-endian length + `postcard` payload, hard cap per frame (e.g. 8 MiB), protocol
+version in `Hello`. All IDs are the domain IDs already in `nexus-domain`.
+
+| Direction | Message | Notes |
+|---|---|---|
+| C→D | `Hello { protocol, product_version, client_id }` | Version mismatch → structured refusal |
+| D→C | `Welcome { protocol, daemon_version, sessions }` | Metadata only |
+| C→D | `CreateSession / RenameSession / CloseSession` | Mirrors 155's commands |
+| C→D | `CreateTab / CloseTab / SplitPane / ClosePane / MoveTab / FocusPane` | Daemon is the source of truth |
+| C→D | `AttachPane { pane_id, cols, rows, pixel_*, palette_digest }` | Full snapshot on attach |
+| D→C | `PaneSnapshot { pane_id, revision, frame }` | `frame` is the engine-neutral `VtSnapshot`/StyledLine rows |
+| D→C | `PaneDelta { pane_id, base_revision, revision, damaged_rows }` | Only for attached panes |
+| C→D | `PaneInput { pane_id, bytes }` | Ordered, no coalescing |
+| C→D | `PaneResize { pane_id, cols, rows, pixel_* }` | Latest wins; echoed in the next revision |
+| C→D | `DetachPane { pane_id }` | Stops byte/frame streaming, keeps the process |
+| D→C | `SessionEvent { session_id, tab_id, agent_status / exit / title }` | Lightweight; for inactive sessions too |
+| C→D | `FetchScrollbackPage { pane_id, block_id, page }` | Lazy, only when the user scrolls up |
+| C→D | `Shutdown { mode: Detach \| KillAll }` | `Cmd+Q` vs explicit quit |
+
+- The wire frame reuses the engine-neutral snapshot types from `nexus-vt-engine`; both engines can
+  produce them (the alacritty adapter already exists). Add a versioned `FrameFormat` tag so the
+  contract can evolve.
+- Before the full snapshot contract is wired, `PaneSnapshot` may carry the existing
+  `TerminalSurfaceFrame` rows; do not create a third frame type.
+- Coalescing: output is latest-wins per pane while the client is behind; input is never coalesced.
+  A revision number lets the client drop stale deltas.
+
+### 4.3 Session client seam in `nexus-ui`
+
+Add a `SessionClient` trait that the pane uses instead of `SessionIo`:
+
+```rust
+trait SessionClient {
+    fn attach(&self, pane_id, geometry) -> Snapshot;
+    fn input(&self, pane_id, bytes);
+    fn resize(&self, pane_id, geometry);
+    fn detach(&self, pane_id);
+    fn subscribe(&self) -> Receiver<ClientEvent>;
+}
+```
+
+- `InProcSessionClient` wraps today's `SessionIo` (no behaviour change).
+- `IpcSessionClient` speaks `nexus-ipc`.
+- The pane's frame source becomes `ClientEvent::Frame`, not `TerminalSurfaceHandle`. This is the
+  largest refactor and must land before the daemon is enabled by default.
+- Keep the server-side surface behind the daemon; the client renders `StyledLine`/`VtSnapshot` rows
+  exactly as it does today.
+
+### 4.4 Transports and security
+
+| OS | Transport | Permission |
+|---|---|---|
+| macOS/Linux | Unix domain socket under the user runtime dir | `0600`, same-uid peer credentials |
+| Windows | Named pipe `\\.\pipe\nexus-daemon-<sid>` | owner-only ACL; verify client pid/uid |
+
+- No TCP in 156. No secrets in messages or logs.
+- The daemon writes a small `daemon.json` (pid, socket, protocol, started_at) for the client to find
+  it; a stale file is ignored and replaced after a liveness check.
+
+### 4.5 Lifecycle rules
+
+| Event | Behaviour |
 |---|---|
-| Detect | `nexus-daemon --version` over SSH; compare `protocol`/`product` |
-| Install | Upload the signed static binary for `uname -m`/OS over the existing SFTP service; `chmod +x`; atomic replace |
-| Service | Linux: `systemd --user` unit + `loginctl enable-linger` check; macOS remote: `launchd` agent (optional, source build) |
-| Linger | If `Linger=no`, try `loginctl enable-linger $USER`; on failure show a yellow warning with the exact command |
-| Update | Version handshake; a daemon with live sessions is not killed silently; offer “keep old daemon, start new sessions with new binary” |
-| Uninstall | Palette/host action; refuses while sessions are live unless confirmed |
-| Verify | SHA256 of the uploaded artifact, version output, socket round-trip |
+| App launch | Connect to `daemon.json`; if absent/dead, spawn the daemon detached (`setsid`/`DETACHED_PROCESS`) and wait for the socket |
+| App window close / `Cmd+Q` | Send `Detach`; daemon keeps sessions and all PTYs |
+| `Quit & Kill Background Sessions` | Send `KillAll`; daemon exits after reaping |
+| Last client disconnects, no live tabs | 15 s idle timer, then a clean shutdown (no orphan PTYs) |
+| Last client disconnects, live tabs | Daemon stays; PTYs keep running |
+| Daemon crash | Client reports it and offers a cold restore from topology (existing path); no silent data loss |
+| App update | Version handshake; a mismatched daemon is kept alive if it has live sessions, with a notice; no forced kill |
+| Two windows (future) | Winsize owner is the focused window; the daemon records the owner and ignores stale resizes |
 
-- Static Linux builds: `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`, one file, no
-  runtime dependencies (same policy as 146's Ghostty staging: checksum first).
-- The remote architecture/OS is read from `uname -sm`; unsupported targets get the classic SSH tab.
+## 5. Archive ownership
 
-## 4. Reconnect and traffic policy
-
-### 4.1 Reconnect
-
-- The SSH process is only the transport. On loss:
-  1. mark the remote endpoint `Reconnecting` (non-blocking banner in the pane header);
-  2. retry with backoff `1 s → 2 s → 5 s → 10 s`, capped, while the user keeps the session open;
-  3. on success, `Hello` → `AttachPane` for visible panes; the daemon returns a fresh snapshot;
-  4. sessions, tabs and scrollback on the daemon are untouched.
-- Local input while disconnected is refused with a visible state, not queued indefinitely; the user
-  can keep typing into the local composer draft, which is sent after reattach.
-
-### 4.2 Traffic
-
-| State | Data received |
-|---|---|
-| Active tab, visible pane | Frame deltas (damaged rows) at display cadence |
-| Active tab, hidden pane (maximized sibling) | Metadata + occasional revision notice only |
-| Inactive tab/session | `SessionEvent` metadata only (title, cwd, agent status, exit) |
-| Scrolling into history | `FetchScrollbackPage`, lazy, one page at a time |
-| Attach | One full `PaneSnapshot` |
-
-- The client never downloads raw PTY bytes for inactive sessions; the daemon parses and keeps state.
-- Compression is optional later; do not add it before measuring.
-
-## 5. Hosts UI
-
-- Host card actions become explicit:
-  1. **Connect (SSH tab)** — existing `nexus-ssh` path, always works, nothing installed remotely.
-  2. **Remote Session (Nexus Server)** — primary when the daemon is present/installed; otherwise the
-     install dialog.
-- A host badge shows endpoint version/state: `Remote daemon 0.3.0`, `Classic only`, `Update
-  available`, `Reconnecting`.
-- The session pill (154) shows a server icon and the host label for remote sessions.
-- Removing a host warns if its sessions are live.
+- The daemon owns `nexus-output-store` writes because it owns block completion. The GUI reads pages
+  through `FetchScrollbackPage` (preferred) or a read-only SQLite connection (transition).
+- Exactly one writer per database; enforce with a lock file and a clear error.
+- On kill, the daemon flushes the current block as truncated; completed blocks are already durable.
 
 ## 6. Staged plan
 
 ### Stage 0 — Revalidate
 
-- Confirm 155's protocol and `SessionClient`; confirm 152's per-leaf SSH connection ids.
-- Inspect `nexus-ssh` (ControlMaster, SFTP, remote edit) so the installer reuses the same transport
-  rather than a second SSH stack.
+- Confirm `SessionIo`/`TerminalSurfaceHandle` consumers (`pane.rs`), the archive write path and the
+  process containment semantics on Windows.
+- Freeze a frame snapshot of the current in-process latency as the baseline.
 
-### Stage 1 — `stdio-bridge` and remote attach (no installer)
+### Stage 1 — `SessionClient` seam (no IPC)
 
-- Add `nexus-daemon stdio-bridge`; connect a local test client over `ssh localhost`.
-- Prove attach, input, resize, reconnect and detach against a manually installed daemon.
-- No UI changes; opt-in via an environment/host flag.
+- Introduce the trait and `InProcSessionClient`; route pane attach/input/resize/frame through it.
+- Gates and visual suites must be identical; no user-visible change.
+- This stage is independently revertible and is the bulk of the risk.
 
-### Stage 2 — Host UI and install flow
+### Stage 2 — `nexus-ipc` + daemon binary
 
-- Two host actions; version check; install/update dialog; SFTP upload; service/linger handling.
-- “Open as classic SSH tab instead” always available.
-- Progress and errors are actionable (`loginctl` hint, unsupported arch, checksum).
+- New crate `nexus-ipc` (framing, versioning, message types, tests with an in-memory duplex).
+- New binary crate `nexus-daemon` owning `SessionManager`, SessionRecord state and the archive.
+- A single-client `IpcSessionClient`; enable with `NEXUS_SESSION_BACKEND=daemon`.
 
-### Stage 3 — Reconnect, traffic policy and sessions
+### Stage 3 — Autostart, detach and reattach
 
-- Backoff/reconnect banner; snapshot on reattach; metadata-only inactive sessions.
-- Remote sessions appear in the 154 switcher with endpoint icons; project workspaces can target a
-  remote root (later, read-only first).
-- Per-leaf SSH status from 152 is reused for remote endpoints.
+- `daemon.json`, spawn/attach, `Detach` on quit, reattach on launch, idle timer, `KillAll`.
+- Restore proof: kill the GUI, relaunch, assert the same screen and processes.
 
-### Stage 4 — Packaging and verification
+### Stage 4 — Performance and defaults
 
-- Publish static daemon binaries per arch; checksum manifest; version compatibility table.
-- ADR 0049: remote transport, install/trust, linger, update policy, traffic budget.
-- Cross-OS matrix: macOS client → Linux x86_64/aarch64 server; Windows client → Linux server.
+- Measure input echo RTT, frame delivery, CPU/RSS overhead, and reattach time.
+- Flip the default only if the budgets below hold; keep `inproc` as the fallback.
 
-## 7. Acceptance checklist
+### Stage 5 — Docs and packaging
 
-- [ ] A remote session survives a forced SSH drop and reattaches with the same screen.
-- [ ] Install/update over SFTP works with checksum verification; unsupported hosts fall back cleanly.
-- [ ] `loginctl enable-linger` is verified and warned about; no silent loss after logout.
-- [ ] Inactive remote sessions receive metadata only; scrollback pages load lazily.
-- [ ] Classic SSH tabs remain untouched and available.
-- [ ] Version mismatch never kills a daemon with live sessions.
-- [ ] No TCP listener, no stored secrets; socket is owner-only.
-- [ ] Budgets from 155 hold over a 50 ms RTT link (input echo p95 ≤ 80 ms, frame p95 ≤ 50 ms).
-- [ ] Docs, ADR and release notes updated.
+- ADR 0048: process split, IPC contract, lifecycle, ownership.
+- Packaging: ship the daemon binary next to the app; update the macOS bundle/Windows installer and
+  sign both; document the socket path and diagnostics.
 
-## 8. Risks
+## 7. Budgets (go/no-go for the default flip)
+
+| Metric | Budget |
+|---|---|
+| Input echo RTT (local, idle) | p95 ≤ 8 ms, p99 ≤ 16 ms |
+| Frame delivery at 60 Hz, one pane | p95 ≤ 4 ms, no accumulation over 60 s |
+| Attach/reattach first full frame | ≤ 50 ms for a 200k-line pane |
+| Daemon idle CPU | ~0 %, no timer wakeups beyond the idle check |
+| RSS overhead | daemon + one client ≤ 25 MB above the in-process build at the same pane count |
+| Detach/attach correctness | screen digest identical; no duplicate keystrokes; no lost input |
+| Orphans | zero PTYs after `KillAll`; zero daemon after idle timeout |
+
+## 8. Acceptance checklist
+
+- [ ] `SessionClient` seam lands with no behaviour change; all gates green.
+- [ ] Daemon owns PTYs, sessions, splits and the archive; GUI holds no PTY.
+- [ ] Kill the GUI → processes survive; relaunch → attach shows the live screen.
+- [ ] `Cmd+Q` detaches; `Quit & Kill` reaps everything; idle timeout leaves no daemon.
+- [ ] Version mismatch has a safe, user-visible path.
+- [ ] Budgets in §7 met; `inproc` fallback still builds and passes.
+- [ ] Unix socket is 0600/same-uid; Windows pipe is owner-only; no TCP.
+- [ ] Docs, ADR, packaging and CHANGELOG updated.
+
+## 9. Risks
 
 | Risk | Why it matters | Handling |
 |---|---|---|
-| Remote install fails (no glibc/musl/arch) | Blocks the feature | Static musl builds; classic SSH fallback |
-| `systemd`/`linger` unavailable | Sessions die at logout | Detect and warn with the exact command |
-| Reconnect storm on flaky links | Battery/CPU burn | Backoff, single in-flight connect, visible state |
-| Version skew during update | Lost sessions | Keep the old daemon alive while it has sessions |
-| Traffic over slow links | Unusable remote | Metadata-only inactive, deltas, lazy pages, measure |
-| User trust | Uploading a binary is sensitive | Explicit action, checksum, version output, uninstall |
-| Scope | A full remote IDE is tempting | Terminal sessions only; SFTP/editor stay on the existing path |
+| Frame contract over IPC becomes a bottleneck | Visible input lag | Delta rows, latest-wins, benchmark before flip |
+| Two writers to SQLite | Corruption | Single daemon writer; client paging |
+| Orphan PTYs | User processes leak | Explicit lifecycle matrix + tests |
+| Daemon crash | User loses live sessions | Keep topology; cold restore; report the crash |
+| Windows containment | Job Object must stay in the daemon | Move `nexus-process` with the session, not the UI |
+| Big refactor in `pane.rs` | Regressions in focus/timeline | Stage 1 is behaviour-preserving and gated |
+| Multi-window winsize fights | Resize storms | Focused-window owner; stale resizes ignored |
 
-## 9. Verification plan
+## 10. Verification plan
 
 ```bash
-# remote daemon staging (Linux server)
-cargo build --release -p nexus-daemon --target aarch64-unknown-linux-musl
-scp target/.../nexus-daemon host:~/.local/bin/nexus-daemon
+export PATH="$(dirname "$(rustup which cargo)"):$PATH"
 
-# end-to-end over ssh (local test host)
-NEXUS_SESSION_BACKEND=daemon NEXUS_REMOTE_ENDPOINT=ssh://localhost \
-  NEXUS_VISUAL_TEST_SKIP_BUILD=1 scripts/visual-test.sh \
-  --out /tmp/nexus-visual-156-remote --command 'sleep 60' --screenshot attached=6 --wait 4
+scripts/cargo-nexus.sh fmt --all --check
+scripts/cargo-nexus.sh clippy --workspace --all-targets -- -D warnings
+scripts/cargo-nexus.sh test --workspace
+python3 scripts/static-validate.py
 
-# drop the transport, reattach
-# (harness step to be added in 152/155: kill the ssh child, assert the banner and the snapshot)
+# attach/detach
+NEXUS_SESSION_BACKEND=daemon NEXUS_VISUAL_TEST_SKIP_BUILD=1 scripts/visual-test.sh \
+  --out /tmp/nexus-visual-156-attach --command 'sleep 30' --screenshot attached=5 --wait 4
+# relaunch with the same HOME, assert the screen and process survive (harness mode from 152)
 ```
 
-## 10. Open questions
+## 11. Open questions
 
-- Question: should the client reuse one `ssh` ControlMaster for the tunnel and SFTP? → yes for install
-  speed, but the tunnel process must stay independent from SFTP transfers.
-- Question: remote project workspaces in 156? → no; terminal sessions first, workspace files later.
-- Question: Windows server support? → local daemon first (155); remote Windows is a later target.
+- Question: client reads SQLite directly or pages through the daemon? → cautious option: page through
+  the daemon when large; keep a read-only fallback during transition.
+- Question: one daemon per user or per session group? → one per user in 156; per-endpoint in 157.
+- Question: should the daemon own SSH ControlMaster? → yes for SSH leaves, but only after 152's
+  per-leaf connection ids; not part of 156.

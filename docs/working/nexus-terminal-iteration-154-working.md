@@ -1,208 +1,266 @@
-# Working document: iteration 154 — Sessions as first-class workspaces (in-process)
+# Working document: iteration 154 — Rex feel: line scrolling, Rex settings and themes
 
-> **Document status: DRAFT.**
-> Started 2026-12-07 after 151. This iteration implements the **grouping model** from
-> `tmp/rec145-5.md` (Step 1) without moving PTYs out of the app: sessions own tabs, tabs own split
-> trees, leaves own sessions. The daemon (155) and remote daemon (156) build on this model.
-> Revalidate against the tree after 152 (leaf kinds) and 153 (engine default).
+> **Document status: PLANNED.** Started 2026-12-08 after 153 was closed.
+> Input: the shipped Rex app (Superlogical, libghostty core), its docs, the local settings
+> screenshots in `tmp/rex_settings/`, the color reference `tmp/rex-color-themes.md` +
+> `tmp/rex-color-themes.json`, and the current tree (`WorkspaceScreen::Settings`,
+> `nexus_domain::theme`, the gpui `ListState` timeline).
+>
+> This iteration is inserted before sessions. The old 154–157 are now **155–158**; their working
+> documents were renamed and their internal references shifted. Do not reuse the old numbers.
 
 ## 1. Objective
 
-Introduce a `Session` entity so one window can hold several independent work contexts, each with
-its own tabs, split trees, history and activity, while keeping the current process model.
+Bring the product's interaction and visual baseline to the Rex bar on our own stack:
 
-User-visible contract:
+1. **Line-based terminal scrolling** with native momentum — the default — and an optional
+   pixel-smooth mode behind a setting.
+2. A **settings screen rebuilt in the Rex visual language**: colored memoized icons, grouped cards,
+   popover selectors instead of click-to-cycle, animated toggles, unified tab chrome, rounded and
+   "buttery" transitions.
+3. **All Rex themes** (41: 27 dark, 14 light) with separate Dark and Light selection plus a System
+   mode, defaulting to **Merino**.
 
-1. A session pill sits at the left of the tab strip (after the macOS traffic lights): icon, label,
-   and a small activity dot when another session has an agent waiting or done.
-2. `Cmd+K` opens a session switcher. Switching replaces the tab bar with that session's tabs.
-3. `New Session`, `Rename Session`, `Close Session`, `Next/Previous Session` are palette commands;
-   closing a session with live processes asks for confirmation and names the running panes.
-4. Every local tab belongs to exactly one session. Project Workspace activation opens or focuses a
-   session named after the workspace.
-5. Sessions and their tabs survive an app restart (the existing topology file plus ownership); no
-   PTY is resurrected in this iteration.
+This is a feel/quality iteration, not an architecture rewrite. The engine default from 153 stays;
+the alacritty fallback stays; sessions/daemon keep their own iterations.
 
-## 2. Why before the daemon
+## 2. What Rex actually does (evidence)
 
-- The daemon (155) needs an owner for “which tabs exist when no window is open”. Defining the
-  session record now means the IPC contract carries a stable domain object instead of UI state.
-- It is independently shippable: no IPC, no process split, no reconnect semantics.
-- It forces the tab-strip and palette to stop assuming a single flat tab list, which is the same
-  refactor the daemon will need.
+- Settings live in a **separate window**: left sidebar with colored gradient icons, search, a
+  back/forward header, grouped cards, popover selectors (`Stable`, font style, line height) and
+  toggles (`tmp/rex_settings/1.png`, `5.png`).
+- Scrolling is **line-based by default**. Settings → Terminal → Scrolling has one row, *Smooth
+  scrolling*: "Move through terminal history by pixels instead of whole lines" (off by default).
+  The binary carries `momentumPhase`, `swallowsMomentum`, `smoothScrollSettleTick`,
+  `lastSmoothScrollPosition`; programs with mouse reporting and Find stay line-based.
+- Animations are Snappy / Natural / Off, and Off under Reduce Motion.
+- Themes: 41 IDs in `themes.json`, each `dark` or `light`; the user picks one of each and Rex
+  switches with the system appearance. Defaults are `merino-dark` / `merino-light`.
+- Theme data: `source` (background, foreground, cursor, cursorText, selection pair, ANSI 0–15,
+  Display P3 variants), 73 semantic UI tokens, and a 256-color palette.
 
-## 3. Code map and current state
+## 3. Scope A — line scrolling (default) and smooth mode (opt-in)
 
-| Area | Today | Change |
-|---|---|---|
-| Tab storage | `WorkspaceView.tabs: Vec<Tab>`, `active_tab: usize` | Add `sessions: Vec<SessionRecord>` + `active_session`; keep one flat `tabs` vector with `tab.session_id`, or store tabs per session (decide by measurement) |
-| Persistence | `nexus_activity::PersistedWorkspaceState { schema_version: 3, active_index, tabs }` | Schema 4: add `sessions` and `session_id` per tab; reader accepts ≤4 and assigns all v3 tabs to “Main” |
-| Tab strip | `render_top_bar` renders one flat list | Session pill + tabs of the active session |
-| Palette | `actions.rs` commands operate on the active tab | Add session commands; filter tab commands to the active session |
-| Project Workspaces | `nexus-project-workspace` has `SessionTemplateConfig`, `WorkspacePaneContext`, `WorkspaceSessionPlan` | Map a workspace to a session; open/focus the session instead of adding a tab to the current one |
-| Activity | `nexus-activity` aggregates agent state per tab | Aggregate per session; the pill dot reads the cross-session summary |
-| Closed tabs | `reopen_closed_tab` | Per-session closed-tab stack |
-| Title | Tab title from the focused pane | Session label in the window title prefix (`session — app`) |
+### Model
 
-## 4. Domain model
+- Config: `terminal.scroll_mode = "line" | "smooth"` (default `line`); env override
+  `NEXUS_SCROLL_MODE` for the harness/support. `smooth` is off by default, matching Rex.
+- In `line` mode the visible terminal offset is always a whole number of visual rows; the
+  trackpad's momentum is preserved and settled with a short spring/ease.
+- In `smooth` mode the offset follows pixels (today's behaviour), with no row snapping.
+- Exceptions that always behave line-wise: foreground programs with mouse reporting, and Find while
+  it is open (the PTY wheel path already rounds to lines via `pixels_to_scroll_lines`).
 
-```rust
-pub struct SessionId(Uuid);
+### Stack facts
 
-pub struct SessionRecord {
-    pub id: SessionId,
-    pub label: String,
-    pub root_cwd: Option<PathBuf>,
-    pub project_workspace_id: Option<ProjectWorkspaceId>,
-    pub tabs: Vec<TabId>,
-    pub active_tab: Option<TabId>,
-    pub created_at_ms: i64,
-    pub updated_at_ms: i64,
-}
-```
+- `gpui::ScrollWheelEvent` gives `position`, `delta` (`ScrollDelta::Pixels|Lines`), `modifiers`,
+  `touch_phase` (`Started|Moved|Ended|Cancelled`). The macOS backend maps only `NSEventPhase`;
+  `momentumPhase` is **not exposed**, so momentum arrives as ordinary `Moved` events.
+- `ListState::scroll_by(Pixels)` and `logical_scroll_top()` are public; `scroll_by` stops
+  follow-tail on negative distance. `set_scroll_handler` allows observation.
+- The terminal timeline is a variable-height `list` of scene chunks; each chunk paints rows at
+  `line_height * row` (`visual_row_count`). Chrome between chunks has its own height, so snapping
+  is meaningful **within a terminal chunk**; crossing a block boundary may move by its chrome.
 
-- `EndpointId { Local, RemoteDaemon(RemoteHostId) }` is introduced now but only `Local` is produced;
-  the field is what 155/156 will populate. Do not add remote transport yet.
-- `SessionRecord` lives in `nexus-domain` (or a new `nexus-session-model` module) so the daemon can
-  reuse it without `nexus-ui`.
-- The app always has at least one local session. A fresh profile gets `Main` with the existing tab.
-- Tab ids stay globally unique; `tab.session_id` is the ownership edge. Split trees remain per tab.
+### Behaviour to implement
 
-## 5. Persistence and migration
+1. Intercept the wheel in the terminal view, stop propagation when not forwarding to a foreground
+   program, accumulate pixel/line deltas into a target, and drive `ListState::scroll_by`.
+2. Keep the rendered offset row-aligned in `line` mode: snap the delta to `line_height`, carry the
+   remainder, and re-align on resize/font change.
+3. Velocity model: integrate deltas, cap per event, and on `Ended` (or ~80 ms of quiet) settle to
+   the nearest row with a 120–180 ms spring. Respect `AppearanceConfig.reduced_motion` (no spring,
+   immediate row step).
+4. Classic wheel (`ScrollDelta::Lines`): one notch = the configured `mouse-scroll-multiplier`-like
+   step (3 rows), not one row per event.
+5. Follow-tail: scrolling up stops following; returning to the bottom resumes it. New output while
+   scrolled up must not move the viewport.
+6. Selection, copy, Find, mouse reporting and alt-screen keep their current semantics.
+7. Instrument `scroll_events`, `scroll_rows`, `settle_frames`, `scroll_frame_ns` in the existing
+   `pane performance sample` so the measurement run is reproducible.
 
-- Extend `PersistedWorkspaceState` to the next free schema (4 if 152 kept 3; 5 if 152 already bumped
-  it for leaf metadata — confirm in Stage 0):
-  - `sessions: Vec<PersistedSessionState> { id, label, root_cwd, project_workspace_id, tabs, active_tab }`;
-  - `PersistedTabState` gains `session_id`.
-- Reader rules: any earlier schema → one session “Main” containing every tab; missing `session_id` →
-  “Main”; duplicate tab references → deduplicate in favour of the session that lists it first; an
-  empty session list → one “Main” session.
-- Writer normalises to 4 and keeps the bounded save behaviour from `SessionTopologyStore` (one
-  pending state, no thread-per-change; see `nexus-activity` memory note).
-- Size guard: sessions add little; the file is dominated by tab snapshots. Keep the 128 MiB hard cap
-  and the existing compaction path.
-- Tests: v3 → v4 migration, label/active-tab round-trip, session deletion removing only its tabs,
-  corrupt owner id falling back to “Main”.
+### Spike before implementation (0.5–1 day)
 
-## 6. UI and interaction
+- Prove that a view-driven wheel handler can own the offset without a gpui patch, how momentum
+  events look in practice, and whether chunk-boundary snapping is visually stable.
+- If momentum must be distinguished from active dragging, decide whether to add a small
+  `gpui-pre-macos` patch (last resort) or accept the velocity model above.
 
-### 6.1 Session pill
+### Acceptance
 
-- Placed immediately after the traffic-light inset, before the tab group; compact height (28 px)
-  inside the 40 px strip.
-- Shows an endpoint icon (laptop for Local, server when 156 lands), the label (ellipsized), and the
-  activity dot (waiting = accent, done = muted accent, failed = error).
-- Click opens the session switcher; it is not a tab and never participates in tab overflow.
+- Line mode is the default; `smooth` is a single off-by-default setting.
+- Momentum is preserved; no sub-row offset at rest in line mode; no jump at `Cmd+Home/End`.
+- No regression in selection, Find, mouse reporting, alt-screen or follow-tail.
+- Frame p95 and CPU during a 2-second scroll stay within the 153 app budgets, recorded in the report.
 
-### 6.2 Session switcher (`Cmd+K`)
+## 4. Scope B — Rex-like settings
 
-- Overlay modelled on the command palette (same focus ownership, same `Esc` handling, same theme
-  tokens).
-- Rows: active session, other local sessions, then a “New Session” row. Each row shows label, tab
-  count, root/cwd and activity summary.
-- Inactive sessions render from metadata only (no pane attach, no frame work).
-- Typing filters by label/root/tab titles; `Enter` switches; `Cmd+Enter` is reserved for “open in new
-  window” in a later iteration (no multi-window in 154).
+### Current state (code)
 
-### 6.3 Commands and shortcuts
+- `WorkspaceScreen::{Terminal, Hosts, Settings}`; `settings_tab_open` and `open_settings()` in
+  `crates/nexus-ui/src/workspace.rs` (~3039, ~6199).
+- Settings is rendered as a **custom tab** (horizontal ~9525–9570, vertical ~9985) with its own
+  close button; it does not use the shared `tab_slot`, which is why the × sits lower than other
+  tabs.
+- `SettingsSection` has 11 text-only entries; `render_settings()` (~12076) is a 274 px sidebar with
+  a search box and flat rows; there are no icons, cards or popovers.
+- `toggle_row()` (~15763) is a static 42×22 knob: the thumb jumps, there is no animation.
+- Available primitives: `gpui-component 0.7.3` ships `setting::{page, group, item}`, `Select`,
+  `Popover`, `DropdownMenu`; gpui ships `with_animation`/`Animation` and `linear_gradient`.
 
-| Command | Behaviour |
-|---|---|
-| `New Session` (`Cmd+Shift+S`) | New local session with one local tab at the current cwd |
-| `Rename Session` | Inline input in the pill, or palette row action |
-| `Close Session` | Confirm if any leaf requires it; terminate that session's panes only |
-| `Next / Previous Session` | Cycle deterministically; palette + optional `Cmd+Alt+]`/`[` |
-| `Open Project Workspace` | Find a session bound to the workspace or create one, then switch |
+### Decision: separate window, with a fallback gate
 
-- `Cmd+K` is chosen because `Cmd+P` already owns the command palette; document the conflict with
-  any future “go to line”.
-- Session switching must not steal focus from a running TUI in the new session: reuse the existing
-  `focus_active` path and the palette focus guard.
+Rex's settings window is the target: it keeps the terminal layout intact, removes the broken
+settings-tab chrome, and matches macOS conventions. The first stage extracts the settings view into
+its own entity and opens it with `cx.open_window`, sharing a `WeakEntity<Workspace>` for applying
+changes. If multi-window state sharing or harness capture proves more than a week of work, the gate
+falls back to a **full-window screen inside the main window** (no tab, no ×) and the OS window is
+deferred to 158. Either way, the settings entries must stop being a regular tab: the × misalignment
+disappears.
 
-### 6.4 Title and chrome
+### Visual target
 
-- Window title becomes `<session label> — Nexus` (or the product title format).
-- The tab strip shows only the active session's tabs; the strip stays content-sized and keeps the
-  151 group/pill geometry.
-- The session pill does not animate width on switch in 154; a cross-fade of the tab group is enough.
+- Sidebar 240–260 px: search field, sections with **colored gradient icons** (28×28, radius 8),
+  selected pill, generous vertical rhythm.
+- Content column max ~720 px: section title + subtitle, grouped cards (radius 12–14, 1 px
+  `strokeSubtle`), rows with title/description on the left and a control on the right.
+- Choice rows open a **popover/select** (with a caret and the current value); no click-to-cycle.
+- Toggles animate the thumb (160 ms spring/ease). Hover, press, focus ring and scroll fade are
+  consistent. Reduce Motion disables the spring.
+- Typography and spacing come from the theme tokens, not ad-hoc constants.
 
-## 7. Staged plan
+### Icons without per-frame cost
 
-### Stage 0 — Revalidate
+- Draw each section icon as a rounded gradient tile + a white glyph. Compute the tile/gradient once
+  per `(theme, size)` at startup or first use and cache it in a `OnceLock<HashMap<...>>`; a frame
+  only paints the cached texture/element. No gradient recomputation in `render`.
+- Glyphs stay SVG (`include_bytes!`) tinted by the theme; tiles use the theme's accent/status hues.
 
-- Confirm 152's leaf model and 153's engine default; read `nexus-activity` schema and
-  `nexus-project-workspace` plan types.
-- Inventory every `active_tab`/`tabs` read that must become session-scoped (grep `self.tabs`).
+### Migration of the existing controls
 
-### Stage 1 — Model and persistence
+All 11 sections move into the new shell; `SETTINGS_SEARCH_ENTRIES` gains the new rows (scroll mode,
+appearance mode, dark/light theme). Keyboard focus and the existing `Cmd+,` binding stay.
 
-- Add `SessionRecord`/`SessionId` and schema 4 with migration.
-- Keep one flat tab vector during the transition with a `session_id` on each tab; split it into
-  per-session vectors only if measurements show a win.
-- Unit tests for migration, ownership and deletion.
+## 5. Scope C — Rex themes
 
-### Stage 2 — Tab strip and switcher
+### Current state (code)
 
-- Session pill + active-session filtering in `render_top_bar`.
-- `Cmd+K` switcher overlay with metadata rows and filtering.
-- Per-session closed-tab stack and active tab.
+- `crates/nexus-domain/src/theme.rs`: a 3-value `ThemeId` enum (Legacy, Horizon, HorizonBright),
+  static `Theme`/`UiPalette` tables, `active_theme()` as an atomic index, `set_active_theme_by_name`.
+- `AppearanceConfig` (`crates/nexus-domain/src/config.rs`): `theme: String` (default `"horizon"`),
+  `sync_with_os` (present but not consumed), opacity/blur/fonts/zoom/reduced-motion/tabs fields.
+- `crates/nexus-app/src/main.rs` applies the theme once at startup; no OS appearance listener.
+- ANSI reaches both engines through `active_theme().ansi` (`nexus-vt-ghostty/src/lib.rs`,
+  `style.rs`), so a registry change recolors the terminal and the chrome together.
+- `assets/themes/nexus-eva-dim.toml` is a legacy artifact; no runtime loader reads it.
 
-### Stage 3 — Commands and project workspaces
+### Target model
 
-- Add palette commands and shortcuts; route actions through helpers that resolve the active session.
-- Map project workspace activation to a session; reuse `WorkspaceSessionPlan` for the initial tabs.
-- Activity aggregation per session; pill dot.
+- Runtime registry: `OnceLock<Vec<Theme>>` (or a generated `&'static [Theme]`), keyed by a stable
+  `ThemeKey`/`&'static str`; the active key is an atomic. `ThemeId` remains only as a compatibility
+  alias for the three old names.
+- `Theme` gains `appearance: Dark | Light` and the Rex core tokens:
+  terminal background/foreground/cursor/cursor-text/selection pair + 16 ANSI, plus UI canvas,
+  surface, surface-subtle, surface-raised, stroke, stroke-subtle, content, content-secondary,
+  content-tertiary, accent (+ solid/on-solid/container), selection, and the danger/success/warning/
+  info families actually used by the chrome. Unused tokens from the 73-token reference are not
+  stored.
+- Config:
+  - `appearance.mode: "system" | "light" | "dark"` (default `system`; `sync_with_os` migrates to it),
+  - `appearance.dark_theme` / `appearance.light_theme` (defaults `merino-dark` / `merino-light`),
+  - migration from the old `theme` string: a known id selects the matching slot (or both), an
+    unknown/empty value keeps the legacy palette.
+- OS integration: `Window::appearance()` + `observe_window_appearance`; when `mode = system`, the
+  active theme follows the OS and the window appearance is set accordingly.
+- Port script: `scripts/port-rex-themes.py` reads `tmp/rex-color-themes.json` and emits a checked-in
+  `crates/nexus-domain/src/theme_rex.rs` (id, name, appearance, source hex, 16 ANSI, core UI tokens).
+  It is deterministic; the JSON and the 3 MB palette stay out of the runtime.
+- Extended 256-color palette and Display P3 are **out of scope** for 154: use the sRGB `source` hex
+  and the standard xterm cube. Note them for a later pass.
+- Contrast helpers (`Improve text contrast`, `Force theme palette`) are recorded as candidates for
+  158; 154 ships the tokens and the theme picker, not the perceptual rewrite.
 
-### Stage 4 — Verification and docs
+### Theme picker
 
-- Visual runs: two sessions with different tab counts; switch; rename; close guard; restart restore.
-- Manifest assertions for session label and tab counts (extend 152's harness mode).
-- ADR 0047: session record, schema 4, project-workspace mapping.
-- Gates and static validation; `iteration_154_contracts()`.
+- Appearance: System / Light / Dark; Dark theme and Light theme each open a searchable popover with
+  a live preview swatch (background, foreground, accent, 4 ANSI dots) and the theme name.
+- Default: Merino pair. The first run on a fresh config selects `merino-dark`/`merino-light`.
 
-## 8. Acceptance checklist
+## 6. Code map (what changes)
 
-- [ ] A window holds ≥2 local sessions; each keeps its own tabs, focus and closed-tab history.
-- [ ] The pill shows the active session and cross-session activity; the tab strip follows.
-- [ ] `Cmd+K` switches sessions; inactive sessions do no pane/frame work.
-- [ ] New/rename/close session work; close confirms and names live panes.
-- [ ] Project Workspace opens or focuses its session.
-- [ ] Restart restores sessions, tab ownership, active tab and drafts; v3 files migrate to “Main”.
-- [ ] No regression in 151 chrome, split motion, palette focus or 152 leaf kinds.
-- [ ] Gates, static validation and visual evidence updated.
+- `crates/nexus-ui/src/pane.rs` — wheel ownership, line snapping, settle animation, scroll counters.
+- `crates/nexus-domain/src/config.rs` — `scroll_mode`, `appearance.mode`, `dark_theme`,
+  `light_theme`, migrations and validation.
+- `crates/nexus-domain/src/theme.rs` — registry, `Theme`/`UiPalette` expansion, compatibility aliases.
+- `crates/nexus-domain/src/theme_rex.rs` — generated data (new).
+- `scripts/port-rex-themes.py` — generator (new).
+- `crates/nexus-app/src/main.rs` — registry init, OS appearance subscription.
+- `crates/nexus-ui/src/workspace.rs` — settings view extraction (or window), section/sidebar/icon
+  rendering, popovers, animated toggles, search entries, settings tab removal.
+- `crates/nexus-ui/src/theme.rs` — Palette accessors for the new tokens.
+- `scripts/static-validate.py` — `iteration_154_contracts()` (scroll config, theme count, settings
+  markers).
+- Tests: config migration, theme registry/count/contrast, scroll snapping/settle, settings search.
+
+## 7. Stage plan
+
+1. **Stage 0 — recon and spike (1–2 days).** Confirm the wheel ownership and momentum behaviour on
+   the current engine; capture one baseline scroll trace and one Rex comparison recording. Decide
+   whether the settings window is a real OS window or the fallback screen.
+2. **Stage 1 — theme registry (3–4 days).** Generator, 41 themes, dark/light/system selection,
+   migration, startup/OS appearance, tests. Settings picker can land before the full redesign.
+3. **Stage 2 — settings shell (4–5 days).** Extract the view, Rex layout, icons (memoized),
+   popovers, animated toggles, unified chrome; remove the settings tab/×.
+4. **Stage 3 — line scrolling (4–5 days).** Implement the wheel model and settle, add the setting,
+   wire counters, verify exceptions (mouse reporting, Find, selection, follow-tail).
+5. **Stage 4 — polish and evidence (2 days).** Visual harness screenshots (light/dark/Merino,
+   settings + terminal), scroll measurements, docs, report, ADR.
+
+If the iteration exceeds the budget, split: **154A** = themes + scrolling, **154B** = settings
+shell + animation.
+
+## 8. Decisions
+
+- Default scroll mode is `line`; `smooth` is opt-in and off by default, matching Rex.
+- Default theme pair is Merino; System mode is the default appearance mode.
+- Settings leave the tab strip. Target is a separate window; the fallback is a full-window screen.
+- Themes are loaded once into a static registry; no JSON or per-frame gradient work.
+- No renderer rewrite: the A2 visible-row canvas stays a conditional 158 item.
 
 ## 9. Risks
 
-| Risk | Why it matters | Handling |
-|---|---|---|
-| Flat `tabs` vs per-session storage | A missed index uses the wrong session | One accessor (`active_session_mut`) and `session_id` checks; compile-driven migration |
-| `Cmd+K` conflicts | Users lose a shortcut they expect | Document; allow rebinding later |
-| Focus theft on switch | Keys land in another session's TUI | Reuse `focus_active` and the overlay focus guard |
-| Schema 4 migration | Lost tabs | Reader for ≤4, dedupe, tests; never write a half-migrated file |
-| Scope creep into the daemon | 154 stalls on IPC | No transport, no reconnect, no process split in 154 |
-| Memory (more sessions) | Topology file is heavy | Existing bounded writer; measure after Stage 1 |
+| Risk | Mitigation |
+|---|---|
+| gpui does not expose momentum phase | Velocity/settle model on top of `Moved` events; a gpui patch only if the spike proves it necessary |
+| Chunk boundaries make row snapping ambiguous | Snap within terminal chunks; move chrome by its own height; verify with a block-heavy history |
+| Settings window sharing state | `WeakEntity<Workspace>` seam; fallback gate to the in-window screen |
+| Theme migration recolors existing users | Known ids map to the same slot; unknown/empty keeps Legacy; migration test |
+| 41 themes bloat the binary | Data-only static table; measure the binary delta in the report |
+| Icon gradients cost frames | Procedural tiles cached by `(theme, size)`; no per-frame allocation |
+| Toggle animation hurts perceived latency | 120–180 ms spring, Reduce Motion honoured, no layout shift |
 
-## 10. Verification plan
+## 10. Verification
 
-```bash
-export PATH="$(dirname "$(rustup which cargo)"):$PATH"
+- `cargo fmt --check`, workspace clippy `-D warnings`, full test suite, static validation.
+- Theme tests: 41 entries, unique ids, 16 ANSI, required UI tokens, Merino default, migration from
+  `horizon`/`nexus-eva-dim`, system mode switches on appearance change.
+- Scroll tests: line quantization, remainder carry, wheel lines vs pixels, settle undershoot,
+  follow-tail stop/resume, Reduce Motion path.
+- Visual harness: settings in light/dark, theme picker open, toggle mid-animation, line vs smooth
+  terminal scroll frames.
+- Measurements: 2-second scroll on 10k/100k/200k history at 60/120 Hz; frame p50/p95/max, dropped
+  frames, CPU/GPU, RSS; compare with the 153 app budgets.
 
-scripts/cargo-nexus.sh fmt --all --check
-scripts/cargo-nexus.sh clippy --workspace --all-targets -- -D warnings
-scripts/cargo-nexus.sh test --workspace
-python3 scripts/static-validate.py
+## 11. Report / ADR needs
 
-# two sessions, switch, restart
-NEXUS_VISUAL_TEST_SKIP_BUILD=1 scripts/visual-test.sh --out /tmp/nexus-visual-154-sessions \
-  --action new-session --action new-tab --action next-session \
-  --screenshot switched=8 --wait 5
-```
+- **ADR 0047** (Rex feel): line-scroll model, default vs smooth, settings location decision, theme
+  registry and migration, memoized icon policy.
+- Report: status + the measurement table + the screenshot list + the migration matrix.
+- CHANGELOG: default line scrolling, `smooth` setting, Rex themes with Merino default, settings
+  redesign, animated toggles, unified chrome.
 
-## 11. Open questions
+## 12. Numbering note
 
-- Question: is `Cmd+K` acceptable given the current shortcut map? → cautious option: ship it in the
-  palette first, add the chord behind the rebinding layer.
-- Question: should each session keep its own window later? → yes, but multi-window is out of scope
-  until 155; `SessionRecord` already has an id for it.
-- Question: does a session need its own shell environment/profile? → start with the tab defaults;
-  project workspaces already carry environment on panes.
+Old 154 (sessions) → 155, old 155 (local daemon) → 156, old 156 (remote daemon) → 157, old 157
+(cleanup/perf) → 158. The roadmap and the earlier working docs were updated; `iteration_154` now
+refers to this document only.

@@ -1,9 +1,9 @@
 # Roadmap: iterations 152–158 (after 151 + follow-up)
 
 > **Document status: ACTIVE — 152 (`7c86022`) and 153 (`f5758ee`, CI follow-ups `1864961`/`87d8c46`)
-> are closed; 154 is next.**
+> are closed; 154 (Rex feel) is next, then the sessions/daemon arc.**
 > Written 2026-12-07 after `f8f5d26` (151 + split follow-up); revalidated after 152. Each iteration
-> gets its own working document (152–156 exist) and its own report/ADR. Dates are expressed as order
+> gets its own working document (152–157 exist) and its own report/ADR. Dates are expressed as order
 > and effort, not calendar promises; a gate that fails moves the iteration, it does not get skipped.
 
 ## 1. Where we are
@@ -26,12 +26,12 @@ Items from 151 and earlier that still have a home:
 | Harness pointer/key injection (cwd click, Git pill, palette typing/`Esc`) | 151 report | 152 (harness mode) |
 | Vertical rail row add/close width animation | 151 report | 152B (tab/tab-slot rewrite) |
 | Tab group overflow with many tabs (content-sized group clips) | 151 report | 152B (content-sized strip + overflow affordance) |
-| Fullscreen traffic-light inset exercised by the harness | 151 report | 157 (needs a fullscreen harness mode) |
+| Fullscreen traffic-light inset exercised by the harness | 151 report | 158 (needs a fullscreen harness mode) |
 | Split end-flicker frame assertion in CI | 151 follow-up | 153 CI job (layout unit tests already exist) |
 | Cross-OS Ghostty corpus | 150 report | 153 Stage 1 |
 | Ghostty `GridBudget`, selection parity, B2 bulk snapshot, shrink anchor, archive tail | 150 report | 153 Stage 2 |
-| Logical-line store / A2 canvas decision | 149/ADR 0042 | 157, only if 153 measurements demand it |
-| Rex line-scrolling feature flag (`line` default, `smooth` opt-in) | Rex evaluation 2026-12-08 | 154A if the spike is clean, else 157 with A2 |
+| Logical-line store / A2 canvas decision | 149/ADR 0042 | 158, only if 153 measurements demand it |
+| Rex line-scrolling feature flag (`line` default, `smooth` opt-in) | Rex evaluation 2026-12-08 | 154 (Rex feel) |
 | CI beyond the manual macOS workflow | ADR 0039/0043 | 153 Stage 1 (blocks the Ghostty flip) |
 
 ## 2. Order and dependencies
@@ -39,28 +39,34 @@ Items from 151 and earlier that still have a home:
 ```text
 152 splits/restore/harness ──► 153 Ghostty measurements + default flip
         │                              │
-        └──────────────► 154 sessions ◄┘
+        └──────────────► 154 Rex feel ◄┘
                               │
                               ▼
-                        155 local daemon
+                        155 sessions
                               │
                               ▼
-                        156 remote daemon over SSH
+                        156 local daemon
                               │
                               ▼
-                        157 post-flip cleanup / perf / CI polish
+                        157 remote daemon over SSH
+                              │
+                              ▼
+                        158 post-flip cleanup / perf / CI polish
 ```
 
 Rules:
 
 - **152 before 153:** 153 measures two- and four-pane layouts; 152 finalises the multi-leaf model.
-- **153 before 154:** sessions and the daemon should carry a decided engine default, not a moving
-  one. If 153 returns a no-go, 154 still proceeds, but the daemon work stays on alacritty.
-- **154 before 155:** the daemon needs the `SessionRecord` owner and the tab/session persistence.
-- **Schema numbering is sequential:** 152 may bump the topology to 4 for leaf metadata; 154 then
-  bumps to 5 for session ownership. 154 Stage 0 reads the committed constant and does not assume 4.
-- **155 before 156:** the remote daemon is the same protocol over a different transport.
-- **157 is not a feature iteration:** it is the cleanup/perf pass that the previous reports schedule.
+- **153 before 154:** the Rex-feel pass measures the decided engine and the shipped theme/scroll
+  layers; it must not start on a moving default.
+- **154 before 155:** sessions and the daemon reuse the settings shell, theme registry and scroll
+  model; landing them first avoids a second UI rewrite.
+- **155 before 156:** the daemon needs the `SessionRecord` owner and the tab/session persistence.
+- **Schema numbering is sequential:** 152 may bump the topology to 4 for leaf metadata; 155 then
+  bumps to 5 for session ownership. 155 Stage 0 reads the committed constant and does not assume 4.
+  154 does not touch the topology schema; it migrates `AppearanceConfig` only.
+- **156 before 157:** the remote daemon is the same protocol over a different transport.
+- **158 is not a feature iteration:** it is the cleanup/perf pass that the previous reports schedule.
 
 ## 3. Iterations
 
@@ -93,34 +99,49 @@ Rules:
 - Effort: 1–2 iterations (CI + B2/GridBudget/selection if measurements demand them).
 - Key decision: per-target feature matrix; never remove the alacritty path.
 
-### 154 — Sessions as first-class workspaces (in-process)
+### 154 — Rex feel: line scrolling, Rex settings and themes
 
 - Working doc: `nexus-terminal-iteration-154-working.md`.
+- Goal: the Rex interaction and visual baseline on our own stack:
+  line-based terminal scrolling with native momentum and an optional pixel-smooth mode; a settings
+  screen rebuilt in the Rex visual language (colored memoized icons, cards, popover selectors,
+  animated toggles, unified tab chrome); and the full Rex theme set with separate dark/light
+  selection plus a system mode, defaulting to Merino.
+- Exit gate: line scrolling is the default and `smooth` is an off-by-default setting; the settings
+  screen matches the reference screenshots in light/dark; all 41 Rex themes load and Merino is the
+  default; config migration preserves existing choices; visual harness screenshots and scroll
+  measurements are recorded.
+- Effort: 2–3 iterations. If it exceeds the budget, split into 154A (scroll + themes) and 154B
+  (settings shell + animation) without changing the decisions.
+
+### 155 — Sessions as first-class workspaces (in-process)
+
+- Working doc: `nexus-terminal-iteration-155-working.md`.
 - Goal: session record, pill, `Cmd+K` switcher, per-session tabs, project-workspace mapping,
   schema 4.
 - Exit gate: two sessions with independent tabs/closed-tab history; restart restores ownership;
   v3 migration; no regression in 151/152.
 - Effort: 1 iteration.
 
-### 155 — Local daemon (`nexus-daemon`)
+### 156 — Local daemon (`nexus-daemon`)
 
-- Working doc: `nexus-terminal-iteration-155-working.md`.
+- Working doc: `nexus-terminal-iteration-156-working.md`.
 - Goal: PTYs, engine, sessions and archive live in a background process; GUI reattaches.
 - Exit gate: Stage 1 `SessionClient` seam with no behaviour change; kill GUI → processes survive;
   `Cmd+Q` detaches; idle shutdown; budgets in the doc; in-process fallback.
 - Effort: 2–3 iterations (the seam alone is one).
 - Key risk: the `pane.rs` frame source refactor; land it separately and behaviour-preserving.
 
-### 156 — Remote sessions over SSH
+### 157 — Remote sessions over SSH
 
-- Working doc: `nexus-terminal-iteration-156-working.md`.
+- Working doc: `nexus-terminal-iteration-157-working.md`.
 - Goal: remote daemon via `ssh ... nexus-daemon stdio-bridge`; install/update over SFTP; reconnect;
   traffic policy.
 - Exit gate: forced drop → reattach with the same screen; linger warning; classic SSH fallback;
   budgets over a 50 ms RTT link.
 - Effort: 2–3 iterations.
 
-### 157 — Post-flip cleanup and performance
+### 158 — Post-flip cleanup and performance
 
 - Candidate scope (pull only what reports demand):
   - A2: visible-row canvas if `ListState` cost is still above budget after 153;
@@ -130,16 +151,18 @@ Rules:
   - fullscreen and pointer/keys in the visual harness;
   - tab overflow (horizontal scroller or min-width floor) and vertical-row motion;
   - CI coverage for the app build on macOS/Windows/Linux.
-- Exit gate: the specific budgets/regressions named in the 153–156 reports are closed.
+- Exit gate: the specific budgets/regressions named in the 153–158 reports are closed.
 
 ## 4. What "done" means for this arc
 
 1. Any pane kind can split and restore; no local-only guard remains.
 2. Ghostty is the default where measurable, alacritty is a first-class fallback, and a per-OS corpus
    prevents drift.
-3. Sessions group tabs and survive restart; the daemon keeps them hot; remote sessions survive
+3. The terminal feels like Rex: line scrolling with momentum, themed chrome and a polished settings
+   screen, with a feature flag for the pixel-smooth variant.
+4. Sessions group tabs and survive restart; the daemon keeps them hot; remote sessions survive
    disconnects.
-4. Every iteration leaves: working doc, report, ADR (if a decision), CHANGELOG entry, gates, and
+5. Every iteration leaves: working doc, report, ADR (if a decision), CHANGELOG entry, gates, and
    visual evidence. Commits stay separate; no amends.
 
 ## 5. Commit and documentation discipline
@@ -149,5 +172,5 @@ Rules:
   and the reason, or `BLOCKED` with the decision/data needed.
 - Static validation gains one `iteration_<N>_contracts()` per iteration, guarding the invariants
   that are cheap to check and expensive to lose.
-- ADR numbering continues from 0044; 152 → 0045, 153 → 0046, 154 → 0047, 155 → 0048, 156 → 0049
-  (confirm at write time).
+- ADR numbering continues from 0044; 152 → 0045, 153 → 0046, 154 → 0047, 155 → 0048, 156 → 0049,
+  157 → 0050, 158 → 0051 (confirm at write time).
