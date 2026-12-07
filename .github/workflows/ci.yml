@@ -41,6 +41,8 @@ jobs:
         run: |
           export PATH="$(dirname "$(rustup which cargo)"):$PATH"
           scripts/cargo-nexus.sh clippy --workspace --all-targets -- -D warnings
+      - name: Static validation
+        run: python3 scripts/static-validate.py
       - name: Shell syntax
         run: |
           bash -n assets/shell-integration/nexus-bash-integration.bash
