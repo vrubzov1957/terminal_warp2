@@ -363,6 +363,95 @@ def iteration_152_contracts() -> None:
         fail("iteration-152 contract: missing project tab icon")
 
 
+def iteration_153_contracts() -> None:
+    """Guard the Ghostty default flip, the differential corpus and the benchmark harness."""
+    config = (ROOT / "crates/nexus-domain/src/config.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in (
+        "VT_GHOSTTY_COMPILED",
+        "default_vt_engine",
+        "pub const fn effective",
+        "vt_engine_explicit",
+        "libghostty-vt",
+    ):
+        if marker not in config:
+            fail(f"iteration-153 contract: config marker lost ({marker!r})")
+
+    domain_manifest = (ROOT / "crates/nexus-domain/Cargo.toml").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    session_manifest = (ROOT / "crates/nexus-session/Cargo.toml").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    ui_manifest = (ROOT / "crates/nexus-ui/Cargo.toml").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    if "vt-ghostty = []" not in domain_manifest:
+        fail("iteration-153 contract: nexus-domain lost its vt-ghostty feature")
+    if "nexus-domain/vt-ghostty" not in session_manifest:
+        fail("iteration-153 contract: nexus-session does not forward vt-ghostty to the domain")
+    if "nexus-session/vt-ghostty" not in ui_manifest:
+        fail("iteration-153 contract: nexus-ui does not forward vt-ghostty")
+
+    corpus = ROOT / "crates/nexus-vt-ghostty/tests/conformance.rs"
+    if not corpus.is_file():
+        fail("iteration-153 contract: missing differential conformance test")
+    else:
+        text = corpus.read_text(encoding="utf-8", errors="replace")
+        for marker in ("#![cfg(feature = \"libghostty-vt\")]", "cases()", "difference("):
+            if marker not in text:
+                fail(f"iteration-153 contract: conformance test marker lost ({marker!r})")
+
+    ghostty = (ROOT / "crates/nexus-vt-ghostty/src/lib.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in ("rows_in_screen_range", "render_state_row_iterator_new", "viewport_rows"):
+        if marker not in ghostty:
+            fail(f"iteration-153 contract: Ghostty bulk snapshot marker lost ({marker!r})")
+    surface = (ROOT / "crates/nexus-session/src/ghostty_surface.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in ("rebalance_grid_budget", "enter_grid_surface", "reserved_grid_cells"):
+        if marker not in surface:
+            fail(f"iteration-153 contract: Ghostty grid budget marker lost ({marker!r})")
+
+    bench = (ROOT / "tools/nexus-vt-bench/src/main.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in (
+        "parse-mixed",
+        "snapshot-warm",
+        "snapshot-nonblocking",
+        "completed-1m",
+        "resize-storm",
+        "memory-8x100k",
+        "trim",
+    ):
+        if marker not in bench:
+            fail(f"iteration-153 contract: benchmark scenario lost ({marker!r})")
+    wrapper = (ROOT / "scripts/bench-vt-engines.sh").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in ("nexus-vt-bench", "pane performance sample", "summary.md"):
+        if marker not in wrapper:
+            fail(f"iteration-153 contract: benchmark wrapper marker lost ({marker!r})")
+
+    ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8", errors="replace")
+    for marker in ("vt-ghostty", "libghostty-vt", "NEXUS_LIBGHOSTTY_VT=1"):
+        if marker not in ci:
+            fail(f"iteration-153 contract: CI marker lost ({marker!r})")
+    if "TODO(iteration 146" in ci:
+        fail("iteration-153 contract: the stale iteration-146 CI TODO is back")
+
+    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in ("terminal-vt-engine-toggle", "VtEngineKind", "libghostty-vt engine"):
+        if marker not in workspace:
+            fail(f"iteration-153 contract: Settings engine marker lost ({marker!r})")
+
+
 def rust_source_sanity() -> None:
     unfinished = re.compile(r"\b(?:todo|unimplemented)!\s*\(|panic!\s*\(\s*\"not implemented", re.I)
     rust_paths = [
@@ -1194,6 +1283,7 @@ def main() -> int:
     iteration_149_contracts()
     iteration_151_contracts()
     iteration_152_contracts()
+    iteration_153_contracts()
     rust_source_sanity()
     required_assets()
     shell_syntax()

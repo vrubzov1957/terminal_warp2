@@ -1,0 +1,19 @@
+[package]
+name = "nexus-vt-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+# Build with `--features vt-ghostty` and `NEXUS_LIBGHOSTTY_VT=1` to measure both engines.
+vt-ghostty = ["nexus-session/vt-ghostty"]
+
+[dependencies]
+nexus-domain = { path = "../../crates/nexus-domain" }
+nexus-session = { path = "../../crates/nexus-session" }
+flume.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

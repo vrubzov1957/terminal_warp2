@@ -13,7 +13,7 @@ mascot = ["dep:nexus-mascot"]
 # runtime, the `mlua` dependency and every skill/mini-app surface.
 skills = ["dep:nexus-skills"]
 # Select the libghostty-vt terminal backend at runtime (`NEXUS_VT_ENGINE=ghostty`).
-vt-ghostty = ["nexus-session/vt-ghostty"]
+vt-ghostty = ["nexus-session/vt-ghostty", "nexus-domain/vt-ghostty"]
 # Cactus/Needle command recommendations in the composer. Off by default: the product build
 # offers no proactive command tips and never schedules the local model or its online fallback.
 cactus = []

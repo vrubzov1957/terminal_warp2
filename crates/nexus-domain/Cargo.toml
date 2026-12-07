@@ -5,6 +5,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+# Mirrors `nexus-session/vt-ghostty`. The domain owns the config default and the availability
+# clamp; it does not link the C library itself.
+vt-ghostty = []
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true

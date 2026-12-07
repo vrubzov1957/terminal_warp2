@@ -21,8 +21,8 @@ fn main() {
     // build would need `c++` on macOS / `stdc++` on Linux.
 }
 
-// CI note (iteration 146, ADR 0039): the repository has no GitHub Actions beyond the manual
-// macOS job yet. When CI is introduced, add one job per OS that stages the library through
-// `scripts/prepare-libghostty-vt.sh` (or sets `GHOSTTY_VT_LIB_DIR`) and runs
-// `cargo test -p nexus-vt-ghostty --features libghostty-vt`. That test executes the shared
-// `nexus-vt-engine` conformance corpus against both engines; it is the anti-drift gate.
+// CI note (iteration 153, ADR 0046): the `vt-ghostty` matrix job in `.github/workflows/ci.yml`
+// stages the library through `scripts/prepare-libghostty-vt.sh` (or `GHOSTTY_VT_LIB_DIR`) on macOS,
+// Ubuntu and Windows, then runs `cargo test -p nexus-vt-ghostty --features libghostty-vt` and
+// builds the app. That test executes the shared `nexus-vt-engine` conformance corpus against both
+// engines; it is the anti-drift gate.

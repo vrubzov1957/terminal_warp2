@@ -143,6 +143,48 @@ fn grid_budget_epoch() -> usize {
     GRID_BUDGET_EPOCH.load(Ordering::Relaxed)
 }
 
+/// Register a live surface with the process-wide grid budget.
+///
+/// Both backends call this so the fair share counts every pane, not only the alacritty ones.
+#[cfg(feature = "vt-ghostty")]
+pub(crate) fn enter_grid_surface() -> usize {
+    GLOBAL_GRID_ACTIVE_SURFACES.fetch_add(1, Ordering::AcqRel);
+    GRID_BUDGET_EPOCH.fetch_add(1, Ordering::AcqRel);
+    grid_budget_epoch()
+}
+
+/// Unregister a surface and let every other pane grow on its next rebalance.
+#[cfg(feature = "vt-ghostty")]
+pub(crate) fn leave_grid_surface() -> usize {
+    GLOBAL_GRID_ACTIVE_SURFACES.fetch_sub(1, Ordering::AcqRel);
+    GRID_BUDGET_EPOCH.fetch_add(1, Ordering::AcqRel);
+    grid_budget_epoch()
+}
+
+/// Current budget epoch; unchanged epochs skip a rebalance.
+#[cfg(feature = "vt-ghostty")]
+pub(crate) fn grid_budget_epoch_now() -> usize {
+    grid_budget_epoch()
+}
+
+/// Cells a single live surface may currently claim.
+#[cfg(feature = "vt-ghostty")]
+pub(crate) fn grid_budget_share(limit: usize) -> usize {
+    limit.saturating_div(active_grid_surfaces())
+}
+
+/// Cell count for a retained-row model, shared by both backends.
+#[cfg(feature = "vt-ghostty")]
+pub(crate) fn reserved_grid_cells(
+    history: usize,
+    screen_rows: usize,
+    row_capacity: usize,
+) -> usize {
+    history
+        .saturating_add(screen_rows)
+        .saturating_mul(row_capacity)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct GridBudget {
     limit: usize,
@@ -172,7 +214,14 @@ impl GridBudget {
         self.limit
     }
 
-    fn try_reserve(self, cells: usize) -> bool {
+    /// Whether this budget participates in the process-wide fair share.
+    #[cfg(feature = "vt-ghostty")]
+    #[must_use]
+    pub(crate) const fn is_global(self) -> bool {
+        self.global
+    }
+
+    pub(crate) fn try_reserve(self, cells: usize) -> bool {
         if !self.global {
             return true;
         }
@@ -194,7 +243,7 @@ impl GridBudget {
         }
     }
 
-    fn release(self, cells: usize) {
+    pub(crate) fn release(self, cells: usize) {
         if self.global && cells > 0 {
             GLOBAL_GRID_CELLS_IN_USE.fetch_sub(cells, Ordering::AcqRel);
         }
@@ -2533,6 +2582,44 @@ mod tests {
         assert!(lines.iter().any(|line| line == "hello"), "{lines:?}");
     }
 
+    #[cfg(feature = "vt-ghostty")]
+    #[test]
+    fn ghostty_surface_reserves_from_the_global_grid_budget() {
+        let (writer, _reader) = flume::bounded(8);
+        let surface = TerminalSurfaceHandle::new_budgeted_with_writer_for_engine(
+            TerminalDimensions {
+                cols: 80,
+                rows: 24,
+                pixel_width: 0,
+                pixel_height: 0,
+            },
+            10_000,
+            usize::MAX,
+            GridBudget::global(),
+            writer,
+            VtEngineKind::Ghostty,
+        );
+        assert_eq!(surface.engine(), VtEngineKind::Ghostty);
+        let stats = surface.grid_stats();
+        assert!(
+            stats.budget_share_cells <= GridBudget::global().limit_cells(),
+            "share {} exceeded the ceiling",
+            stats.budget_share_cells
+        );
+        assert!(stats.reserved_cells > 0, "ghostty reserved no cells");
+        assert!(
+            stats.reserved_cells <= stats.budget_share_cells,
+            "reserved {} exceeds share {}",
+            stats.reserved_cells,
+            stats.budget_share_cells
+        );
+        assert!(
+            stats.history_rows <= 10_000,
+            "history {} ignored the requested line ceiling",
+            stats.history_rows
+        );
+    }
+
     fn osc(value: &str) -> Vec<u8> {
         format!("\x1b]{value}\x1b\\").into_bytes()
     }
@@ -3028,6 +3115,61 @@ mod tests {
             mid_text.contains("three"),
             "the mid frame must reflect the grid after the third line: {mid_text:?}"
         );
+    }
+
+    fn bounded_tail_keeps_the_truncation_flag(engine: VtEngineKind) {
+        let (writer, _reader) = flume::bounded(8);
+        let surface = TerminalSurfaceHandle::new_budgeted_with_writer_for_engine(
+            TerminalDimensions {
+                cols: 40,
+                rows: 8,
+                pixel_width: 0,
+                pixel_height: 0,
+            },
+            100_000,
+            usize::MAX,
+            GridBudget::unlimited(),
+            writer,
+            engine,
+        );
+        let block = BlockId::new();
+        let _ = surface.begin_block(block);
+        surface.reanchor_block_at_cursor(block);
+        // Retention is bounded by max_live_lines, not by the process budget. A long stream must
+        // keep the newest tail and set the flag instead of silently returning a shifted prefix.
+        for line in 0..10_000 {
+            surface.advance(format!("line {line}\r\n").as_bytes());
+        }
+        let frame = surface.frame_for_completed_block(64, None, false);
+        assert!(
+            frame.truncated_before,
+            "{engine:?} lost the truncation flag"
+        );
+        assert!(
+            frame.lines.len() <= 64,
+            "{engine:?} returned {} rows for a 64-row budget",
+            frame.lines.len()
+        );
+        let last = frame
+            .lines
+            .last()
+            .map(|line| line.plain_text().trim_end().to_owned())
+            .unwrap_or_default();
+        assert!(
+            last.contains("line 9999"),
+            "{engine:?} tail ended at {last:?}"
+        );
+    }
+
+    #[test]
+    fn long_stream_keeps_the_bounded_local_tail() {
+        bounded_tail_keeps_the_truncation_flag(VtEngineKind::Alacritty);
+    }
+
+    #[cfg(feature = "vt-ghostty")]
+    #[test]
+    fn long_stream_keeps_the_bounded_ghostty_tail() {
+        bounded_tail_keeps_the_truncation_flag(VtEngineKind::Ghostty);
     }
 
     #[test]

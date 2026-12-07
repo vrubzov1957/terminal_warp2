@@ -41,14 +41,18 @@ const GHOSTTY_FORMATTER_OPT_EMIT: i32 = 1;
 const GHOSTTY_FORMATTER_OPT_TRIM: i32 = 3;
 const GHOSTTY_FORMATTER_FORMAT_PLAIN: i32 = 0;
 const GHOSTTY_RENDER_STATE_DATA_DIRTY: i32 = 3;
+const GHOSTTY_RENDER_STATE_OPT_OVERSCAN: i32 = 2;
 const GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR: i32 = 4;
 const GHOSTTY_RENDER_STATE_DATA_CURSOR: i32 = 18;
 const GHOSTTY_RENDER_STATE_ROW_DATA_DIRTY: i32 = 1;
+const GHOSTTY_RENDER_STATE_ROW_DATA_RAW: i32 = 2;
 const GHOSTTY_RENDER_STATE_ROW_DATA_CELLS: i32 = 3;
 const GHOSTTY_RENDER_STATE_ROW_DATA_VIEWPORT_Y: i32 = 6;
 const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW: i32 = 1;
+const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE: i32 = 2;
 const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8: i32 = 9;
 const GHOSTTY_CELL_DATA_WIDE: i32 = 3;
+const GHOSTTY_CELL_DATA_HAS_HYPERLINK: i32 = 7;
 const GHOSTTY_CELL_WIDE_WIDE: i32 = 1;
 const GHOSTTY_CELL_WIDE_SPACER_TAIL: i32 = 2;
 const GHOSTTY_CELL_WIDE_SPACER_HEAD: i32 = 3;
@@ -138,6 +142,13 @@ struct GhosttyRenderStateCursor {
     blinking: bool,
     password_input: bool,
     visual_style: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct GhosttyRenderStateOverscan {
+    above: u16,
+    below: u16,
 }
 
 #[repr(C)]
@@ -271,6 +282,11 @@ unsafe extern "C" {
         state: GhosttyRenderState,
         data: i32,
         out: *mut c_void,
+    ) -> GhosttyResult;
+    fn ghostty_render_state_set(
+        state: GhosttyRenderState,
+        option: i32,
+        value: *const c_void,
     ) -> GhosttyResult;
     fn ghostty_render_state_row_iterator_new(
         allocator: *const c_void,
@@ -750,14 +766,341 @@ impl GhosttyVt {
     }
 
     /// Structured snapshot of the visible viewport.
+    ///
+    /// This reads the render state in one pass (row iterator + cell iterator) instead of building
+    /// one grid reference per cell. The per-cell path in [`Self::screen_row`] is still used for
+    /// scrollback history, but the every-frame viewport path must not pay one FFI round-trip per
+    /// column: the 153 benchmark showed ~19 ms per 200-column viewport before this change.
     pub fn viewport_rows(&self) -> Result<Vec<GhosttyRowSnapshot>, GhosttyError> {
-        let scrollback = self.scrollback_rows();
-        let total = self.total_rows();
-        let mut rows = Vec::with_capacity(usize::from(self.rows));
-        for y in scrollback..total {
-            rows.push(self.screen_row(y)?);
+        let mut state: GhosttyRenderState = std::ptr::null_mut();
+        // SAFETY: out-pointer is valid; the null allocator selects the default.
+        let status =
+            unsafe { ghostty_render_state_new(std::ptr::null(), std::ptr::from_mut(&mut state)) };
+        if status != GHOSTTY_SUCCESS {
+            return Err(GhosttyError::Status(status));
         }
-        Ok(rows)
+        // SAFETY: the render state and terminal are live.
+        let status = unsafe { ghostty_render_state_update(state, self.raw) };
+        if status != GHOSTTY_SUCCESS {
+            // SAFETY: `state` was created above.
+            unsafe { ghostty_render_state_free(state) };
+            return Err(GhosttyError::Status(status));
+        }
+        let result = self
+            .read_structured_rows(state)
+            .map(|rows| rows.into_iter().map(|(_, row)| row).collect());
+        // SAFETY: `state` was created above and is not used afterwards.
+        unsafe { ghostty_render_state_free(state) };
+        result
+    }
+
+    /// Structured rows for a screen-coordinate range, using render-state overscan.
+    ///
+    /// The render state only paints the viewport by default. Requesting overscan above the
+    /// viewport makes it capture up to 65 535 rows of scrollback in one update, which is the
+    /// difference between a 9-second archive freeze and a bounded snapshot for a large block.
+    pub fn rows_in_screen_range(
+        &self,
+        start: usize,
+        end: usize,
+    ) -> Result<Vec<(usize, GhosttyRowSnapshot)>, GhosttyError> {
+        if end < start {
+            return Ok(Vec::new());
+        }
+        let scrollback = self.scrollback_rows();
+        let above = scrollback.saturating_sub(start).min(usize::from(u16::MAX));
+        let mut state: GhosttyRenderState = std::ptr::null_mut();
+        // SAFETY: out-pointer is valid; the null allocator selects the default.
+        let status =
+            unsafe { ghostty_render_state_new(std::ptr::null(), std::ptr::from_mut(&mut state)) };
+        if status != GHOSTTY_SUCCESS {
+            return Err(GhosttyError::Status(status));
+        }
+        let overscan = GhosttyRenderStateOverscan {
+            above: u16::try_from(above).unwrap_or(u16::MAX),
+            below: 0,
+        };
+        // SAFETY: `state` is live and `overscan` matches the documented option type.
+        let status = unsafe {
+            ghostty_render_state_set(
+                state,
+                GHOSTTY_RENDER_STATE_OPT_OVERSCAN,
+                std::ptr::from_ref(&overscan).cast(),
+            )
+        };
+        if status != GHOSTTY_SUCCESS {
+            // SAFETY: `state` was created above.
+            unsafe { ghostty_render_state_free(state) };
+            return Err(GhosttyError::Status(status));
+        }
+        // SAFETY: the render state and terminal are live.
+        let status = unsafe { ghostty_render_state_update(state, self.raw) };
+        if status != GHOSTTY_SUCCESS {
+            // SAFETY: `state` was created above.
+            unsafe { ghostty_render_state_free(state) };
+            return Err(GhosttyError::Status(status));
+        }
+        let result = self.read_structured_rows(state).map(|rows| {
+            rows.into_iter()
+                .filter_map(|(screen_y, row)| {
+                    let screen_y = usize::try_from(screen_y).ok()?;
+                    (screen_y >= start && screen_y <= end).then_some((screen_y, row))
+                })
+                .collect()
+        });
+        // SAFETY: `state` was created above and is not used afterwards.
+        unsafe { ghostty_render_state_free(state) };
+        result
+    }
+
+    fn read_structured_rows(
+        &self,
+        state: GhosttyRenderState,
+    ) -> Result<Vec<(i64, GhosttyRowSnapshot)>, GhosttyError> {
+        let mut rows: GhosttyRenderStateRowIterator = std::ptr::null_mut();
+        // SAFETY: out-pointer is valid.
+        let status = unsafe {
+            ghostty_render_state_row_iterator_new(std::ptr::null(), std::ptr::from_mut(&mut rows))
+        };
+        if status != GHOSTTY_SUCCESS {
+            return Err(GhosttyError::Status(status));
+        }
+        // SAFETY: `rows` is live; the render state owns the iterator value.
+        let status = unsafe {
+            ghostty_render_state_get(
+                state,
+                GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR,
+                std::ptr::addr_of_mut!(rows).cast(),
+            )
+        };
+        if status != GHOSTTY_SUCCESS {
+            // SAFETY: the iterator exists and is not used after this point.
+            unsafe { ghostty_render_state_row_iterator_free(rows) };
+            return Err(GhosttyError::Status(status));
+        }
+        let result = self.read_structured_rows_inner(rows);
+        // SAFETY: `rows` was created above and is no longer used.
+        unsafe { ghostty_render_state_row_iterator_free(rows) };
+        result
+    }
+
+    fn read_structured_rows_inner(
+        &self,
+        rows: GhosttyRenderStateRowIterator,
+    ) -> Result<Vec<(i64, GhosttyRowSnapshot)>, GhosttyError> {
+        let mut cells: GhosttyRenderStateRowCells = std::ptr::null_mut();
+        // SAFETY: out-pointer is valid.
+        let status = unsafe {
+            ghostty_render_state_row_cells_new(std::ptr::null(), std::ptr::from_mut(&mut cells))
+        };
+        if status != GHOSTTY_SUCCESS {
+            return Err(GhosttyError::Status(status));
+        }
+        let scrollback = self.scrollback_rows();
+        let mut output = Vec::with_capacity(usize::from(self.rows));
+        // SAFETY: the iterator is positioned by the library before each read.
+        while unsafe { ghostty_render_state_row_iterator_next(rows) } {
+            let mut viewport_y = 0i32;
+            // SAFETY: a valid row is current; query its viewport position.
+            let status = unsafe {
+                ghostty_render_state_row_get(
+                    rows,
+                    GHOSTTY_RENDER_STATE_ROW_DATA_VIEWPORT_Y,
+                    std::ptr::addr_of_mut!(viewport_y).cast(),
+                )
+            };
+            if status != GHOSTTY_SUCCESS {
+                // SAFETY: `cells` was created above.
+                unsafe { ghostty_render_state_row_cells_free(cells) };
+                return Err(GhosttyError::Status(status));
+            }
+            let mut raw_row = 0u64;
+            // SAFETY: a valid row is current; `raw_row` receives the row handle.
+            let mut wrapped = false;
+            if unsafe {
+                ghostty_render_state_row_get(
+                    rows,
+                    GHOSTTY_RENDER_STATE_ROW_DATA_RAW,
+                    std::ptr::addr_of_mut!(raw_row).cast(),
+                )
+            } == GHOSTTY_SUCCESS
+            {
+                // SAFETY: `raw_row` is a valid row handle and `wrapped` is a bool.
+                if unsafe { ghostty_row_get(raw_row, 1, std::ptr::addr_of_mut!(wrapped).cast()) }
+                    != GHOSTTY_SUCCESS
+                {
+                    wrapped = false;
+                }
+            }
+            // SAFETY: `rows` is live; `cells` is a valid out-pointer for the current row.
+            let status = unsafe {
+                ghostty_render_state_row_get(
+                    rows,
+                    GHOSTTY_RENDER_STATE_ROW_DATA_CELLS,
+                    std::ptr::addr_of_mut!(cells).cast(),
+                )
+            };
+            if status != GHOSTTY_SUCCESS {
+                // SAFETY: `cells` was created above.
+                unsafe { ghostty_render_state_row_cells_free(cells) };
+                return Err(GhosttyError::Status(status));
+            }
+
+            let mut runs: Vec<GhosttyRun> = Vec::new();
+            let mut visible_end = 0usize;
+            let mut cells_out = Vec::with_capacity(usize::from(self.cols));
+            let mut column = 0u16;
+            // SAFETY: the cells iterator is positioned by the library.
+            while unsafe { ghostty_render_state_row_cells_next(cells) } {
+                let mut raw: u64 = 0;
+                // SAFETY: `cells` is live and `raw` is a valid out-pointer.
+                let raw_status = unsafe {
+                    ghostty_render_state_row_cells_get(
+                        cells,
+                        GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW,
+                        std::ptr::addr_of_mut!(raw).cast(),
+                    )
+                };
+                let mut wide = 0i32;
+                if raw_status == GHOSTTY_SUCCESS {
+                    // SAFETY: `raw` is a valid packed cell.
+                    let status = unsafe {
+                        ghostty_cell_get(
+                            raw,
+                            GHOSTTY_CELL_DATA_WIDE,
+                            std::ptr::addr_of_mut!(wide).cast(),
+                        )
+                    };
+                    if status != GHOSTTY_SUCCESS {
+                        wide = 0;
+                    }
+                }
+                let x = column;
+                column = column.saturating_add(1);
+                if wide == GHOSTTY_CELL_WIDE_SPACER_TAIL || wide == GHOSTTY_CELL_WIDE_SPACER_HEAD {
+                    continue;
+                }
+                let mut style = GhosttyStyle::default();
+                // SAFETY: `cells` is live and `style` is a valid out-pointer for the cell style.
+                let status = unsafe {
+                    ghostty_render_state_row_cells_get(
+                        cells,
+                        GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE,
+                        std::ptr::addr_of_mut!(style).cast(),
+                    )
+                };
+                let cell_style = if status == GHOSTTY_SUCCESS {
+                    self.style_from_ghostty(style)
+                } else {
+                    VtStyle::default()
+                };
+                let mut text = String::new();
+                let mut buffer = [0u8; 64];
+                let mut value = GhosttyBuffer {
+                    ptr: buffer.as_mut_ptr(),
+                    cap: buffer.len(),
+                    len: 0,
+                };
+                // SAFETY: `cells` is live and `value` describes a valid byte buffer.
+                let status = unsafe {
+                    ghostty_render_state_row_cells_get(
+                        cells,
+                        GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8,
+                        std::ptr::addr_of_mut!(value).cast(),
+                    )
+                };
+                if status == GHOSTTY_SUCCESS && value.len > 0 {
+                    let len = value.len.min(buffer.len());
+                    text.push_str(&String::from_utf8_lossy(&buffer[..len]));
+                } else {
+                    text.push(' ');
+                }
+                let mut has_hyperlink = false;
+                if raw_status == GHOSTTY_SUCCESS {
+                    // SAFETY: `raw` is a valid packed cell.
+                    let status = unsafe {
+                        ghostty_cell_get(
+                            raw,
+                            GHOSTTY_CELL_DATA_HAS_HYPERLINK,
+                            std::ptr::addr_of_mut!(has_hyperlink).cast(),
+                        )
+                    };
+                    if status != GHOSTTY_SUCCESS {
+                        has_hyperlink = false;
+                    }
+                }
+                let hyperlink = if has_hyperlink && viewport_y >= 0 {
+                    self.hyperlink_at(
+                        x,
+                        scrollback.saturating_add(usize::try_from(viewport_y).unwrap_or(0)),
+                    )?
+                } else {
+                    None
+                };
+                let carries_paint =
+                    text.trim() != "" || cell_style != VtStyle::default() || hyperlink.is_some();
+                if carries_paint {
+                    visible_end = cells_out.len() + 1;
+                }
+                cells_out.push((
+                    text,
+                    if wide == GHOSTTY_CELL_WIDE_WIDE { 2 } else { 1 },
+                    cell_style,
+                    hyperlink,
+                ));
+            }
+
+            for (text, width, style, hyperlink) in cells_out.into_iter().take(visible_end) {
+                if let Some(last) = runs.last_mut()
+                    && last.style == style
+                    && last.hyperlink == hyperlink
+                {
+                    last.text.push_str(&text);
+                    last.widths.push(width);
+                } else {
+                    runs.push(GhosttyRun {
+                        text,
+                        widths: vec![width],
+                        style,
+                        hyperlink,
+                    });
+                }
+            }
+            output.push((
+                i64::try_from(scrollback)
+                    .unwrap_or(i64::MAX)
+                    .saturating_add(i64::from(viewport_y)),
+                GhosttyRowSnapshot { runs, wrapped },
+            ));
+        }
+        // SAFETY: `cells` was created above and is no longer used.
+        unsafe { ghostty_render_state_row_cells_free(cells) };
+        Ok(output)
+    }
+
+    fn hyperlink_at(&self, x: u16, y: usize) -> Result<Option<String>, GhosttyError> {
+        let point = GhosttyPoint {
+            tag: GHOSTTY_POINT_TAG_SCREEN,
+            value: GhosttyPointValue {
+                coordinate: GhosttyPointCoordinate {
+                    x,
+                    y: u32::try_from(y).unwrap_or(u32::MAX),
+                },
+                _padding: [0; 2],
+            },
+        };
+        let mut ref_ = GhosttyGridRef {
+            node: std::ptr::null_mut(),
+            x: 0,
+            y: 0,
+        };
+        // SAFETY: `raw` is live and `ref_` is a valid out-pointer.
+        let status =
+            unsafe { ghostty_terminal_grid_ref(self.raw, point, std::ptr::from_mut(&mut ref_)) };
+        if status != GHOSTTY_SUCCESS {
+            return Ok(None);
+        }
+        Self::hyperlink(&ref_)
     }
 
     /// One row in full-screen coordinates (`0` is the oldest retained scrollback row).

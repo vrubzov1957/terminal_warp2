@@ -23,6 +23,10 @@ use nexus_vt_engine::{VtColor, VtDirty, VtModes, VtStyle};
 use nexus_vt_ghostty::{GhosttyPalette, GhosttyRgb, GhosttyTrackedRef, GhosttyVt};
 use parking_lot::Mutex;
 
+use crate::terminal_surface::{
+    enter_grid_surface, grid_budget_epoch_now, grid_budget_share, leave_grid_surface,
+    reserved_grid_cells,
+};
 use crate::{
     GridBudget, TerminalCursorPosition, TerminalDamageRow, TerminalDamageSnapshot,
     TerminalGridStats, TerminalSurfaceFrame,
@@ -99,11 +103,17 @@ struct ReflowCarryover {
 
 struct GhosttySurfaceState {
     vt: GhosttyVt,
-    /// Requested line ceiling (diagnostics and `trim_history`).
+    /// Requested line ceiling before the global fair share is applied.
     line_limit: usize,
     /// Byte ceiling applied at construction.
     byte_budget: usize,
     budget: GridBudget,
+    /// Cells this surface currently owns in the process-wide [`GridBudget`].
+    budget_cells: usize,
+    /// Last budget epoch applied; a matching epoch skips the rebalance.
+    budget_epoch_seen: usize,
+    /// History ceiling currently pushed into the engine.
+    applied_history_limit: usize,
     /// Rows dropped from the front of scrollback by explicit trims, resize resets or the engine.
     trimmed_total: i64,
     revision: u64,
@@ -114,6 +124,87 @@ struct GhosttySurfaceState {
     damage: TerminalDamageSnapshot,
     /// Palette the memoized rows were materialized with; a theme switch clears the memo.
     palette: GhosttyPalette,
+}
+
+impl Drop for GhosttySurfaceState {
+    fn drop(&mut self) {
+        self.budget.release(self.budget_cells);
+        if self.budget.is_global() {
+            leave_grid_surface();
+        }
+    }
+}
+
+impl GhosttySurfaceState {
+    /// Recompute the fair-share line ceiling after a pane was created or destroyed.
+    ///
+    /// Only the delta is reserved or released, mirroring the alacritty path. The engine owns the
+    /// retained rows, so the accounting is based on the modelled cell count reported by
+    /// [`GhosttySurface::grid_stats`]; the scrollback limit is what actually enforces it.
+    fn rebalance_grid_budget(&mut self) {
+        if !self.budget.is_global() {
+            return;
+        }
+        let columns = usize::from(self.vt.columns()).max(1);
+        let screen_rows = usize::from(self.vt.rows()).max(1);
+        let share = grid_budget_share(self.budget.limit_cells());
+        let fair_history = share
+            .saturating_sub(screen_rows.saturating_mul(columns))
+            .saturating_div(columns);
+        let target = fair_history.min(self.line_limit).max(1);
+        let target_cells = reserved_grid_cells(target, screen_rows, columns);
+        let over = self.budget_cells > target_cells;
+        let under = self.budget_cells < target_cells;
+        let epoch = grid_budget_epoch_now();
+        // A matching epoch is a cheap no-op only when this pane already sits at its fair share.
+        // An under-allocated pane keeps trying on every advance, which is what lets panes created
+        // while the budget was full grow as soon as an older pane releases cells.
+        if self.budget_epoch_seen == epoch && !over && !under {
+            return;
+        }
+        self.budget_epoch_seen = epoch;
+
+        let mut applied = target;
+        if over {
+            self.budget
+                .release(self.budget_cells.saturating_sub(target_cells));
+            self.budget_cells = target_cells;
+        } else if under {
+            let available = self
+                .budget
+                .limit_cells()
+                .saturating_sub(self.budget.used_cells());
+            let affordable = available
+                .saturating_div(columns)
+                .saturating_sub(screen_rows)
+                .max(1);
+            let grow = target.min(affordable).max(1);
+            let grow_cells = reserved_grid_cells(grow, screen_rows, columns);
+            let delta = grow_cells.saturating_sub(self.budget_cells);
+            if delta == 0 || self.budget.try_reserve(delta) {
+                self.budget_cells = grow_cells;
+                applied = grow;
+            } else {
+                // The process budget is full: clamp hard instead of leaving the requested
+                // history unbudgeted. The next advance retries growth.
+                applied = 1;
+                self.budget_cells = 0;
+            }
+        }
+        if applied != self.applied_history_limit {
+            self.vt
+                .set_scrollback_limits(applied, self.engine_byte_limit());
+            self.applied_history_limit = applied;
+        }
+    }
+
+    fn engine_byte_limit(&self) -> usize {
+        if self.byte_budget == usize::MAX {
+            usize::MAX / 2
+        } else {
+            self.byte_budget.max(1)
+        }
+    }
 }
 
 impl GhosttySurface {
@@ -153,6 +244,9 @@ impl GhosttySurface {
                 line_limit,
                 byte_budget,
                 budget: GridBudget::unlimited(),
+                budget_cells: 0,
+                budget_epoch_seen: 0,
+                applied_history_limit: lines,
                 trimmed_total: 0,
                 revision: 1,
                 active_block: None,
@@ -166,7 +260,17 @@ impl GhosttySurface {
     }
 
     pub(crate) fn with_budget(self, budget: GridBudget) -> Self {
-        self.inner.lock().budget = budget;
+        {
+            let mut state = self.inner.lock();
+            state.budget = budget;
+            if budget.is_global() && state.budget_epoch_seen == 0 {
+                let _epoch = enter_grid_surface();
+                // Force the first rebalance: `enter_grid_surface` already bumped the epoch, so a
+                // freshly stored epoch would make `rebalance_grid_budget` a no-op.
+                state.budget_epoch_seen = 0;
+            }
+            state.rebalance_grid_budget();
+        }
         self
     }
 
@@ -174,6 +278,7 @@ impl GhosttySurface {
         let revision = {
             let mut state = self.inner.lock();
             state.refresh_palette();
+            state.rebalance_grid_budget();
             let alt_before = state.vt.alternate_screen();
             let cursor_before = state.cursor_screen_y();
             state.write_tracked(bytes);
@@ -298,6 +403,7 @@ impl GhosttySurface {
         {
             state.reanchor(block_id, false);
         }
+        state.rebalance_grid_budget();
         state.revision = state.revision.wrapping_add(1).max(1);
         state.revision
     }
@@ -329,7 +435,7 @@ impl GhosttySurface {
             columns,
             history_rows: history,
             history_limit: state.line_limit,
-            budget_share_cells: state.budget.limit_cells(),
+            budget_share_cells: grid_budget_share(state.budget.limit_cells()),
             row_capacity: columns,
             reserved_cells: history
                 .saturating_add(usize::from(state.vt.rows()))
@@ -352,7 +458,7 @@ impl GhosttySurface {
         if keep >= before {
             return before;
         }
-        let byte_budget = state.byte_budget;
+        let byte_budget = state.engine_byte_limit();
         state.vt.set_scrollback_limits(keep, byte_budget);
         let after = state.vt.scrollback_rows();
         let dropped = before.saturating_sub(after);
@@ -686,30 +792,65 @@ impl GhosttySurfaceState {
         let truncated = truncated_start || bounded_start > requested_start;
         let screen_start = usize::try_from(bounded_start - retained_start).unwrap_or(usize::MAX);
         let screen_end = usize::try_from(end - retained_start).unwrap_or(usize::MAX);
+        let scrollback = self.vt.scrollback_rows();
         let mut lines = Vec::with_capacity(screen_end.saturating_sub(screen_start) + 1);
-        for screen_y in screen_start..=screen_end {
-            let absolute =
-                retained_start.saturating_add(i64::try_from(screen_y).unwrap_or(i64::MAX));
-            if let Some(cached) = self.row_memo.get(&absolute) {
-                lines.push((**cached).clone());
-                continue;
+        // The render state captures the viewport plus up to 65 535 overscan rows above it in one
+        // pass. Use that bulk path whenever the requested window is reachable; the per-row grid
+        // reference path remains for ranges deeper than the overscan cap.
+        let bulk_reachable = screen_end < scrollback.saturating_add(usize::from(self.vt.rows()))
+            && screen_start.saturating_add(usize::from(u16::MAX)) >= scrollback;
+        let mut used_bulk = false;
+        if bulk_reachable
+            && let Ok(rows) = self.vt.rows_in_screen_range(screen_start, screen_end)
+            && !rows.is_empty()
+        {
+            used_bulk = true;
+            for (screen_y, row) in rows {
+                let absolute =
+                    retained_start.saturating_add(i64::try_from(screen_y).unwrap_or(i64::MAX));
+                let line = if let Some(cached) = self.row_memo.get(&absolute) {
+                    (**cached).clone()
+                } else {
+                    let line = styled_line(&row);
+                    if self.row_memo.len() >= GHOSTTY_ROW_MEMO_LIMIT {
+                        self.row_memo.clear();
+                    }
+                    // Only rows in immutable history are safe to cache; the visible viewport is
+                    // invalidated by damage above.
+                    if screen_y < scrollback {
+                        self.row_memo.insert(absolute, Arc::new(line.clone()));
+                    }
+                    line
+                };
+                lines.push(line);
             }
-            let Ok(row) = self.vt.screen_row(screen_y) else {
-                continue;
-            };
-            let line = styled_line(&row);
-            if self.row_memo.len() >= GHOSTTY_ROW_MEMO_LIMIT {
-                self.row_memo.clear();
+        }
+        if !used_bulk {
+            for screen_y in screen_start..=screen_end {
+                let absolute =
+                    retained_start.saturating_add(i64::try_from(screen_y).unwrap_or(i64::MAX));
+                if let Some(cached) = self.row_memo.get(&absolute) {
+                    lines.push((**cached).clone());
+                    continue;
+                }
+                let Ok(row) = self.vt.screen_row(screen_y) else {
+                    continue;
+                };
+                let line = styled_line(&row);
+                if self.row_memo.len() >= GHOSTTY_ROW_MEMO_LIMIT {
+                    self.row_memo.clear();
+                }
+                // Only rows in immutable history are safe to cache; the visible viewport is
+                // invalidated by damage above.
+                if absolute
+                    < retained_start.saturating_add(
+                        i64::try_from(self.vt.scrollback_rows()).unwrap_or(i64::MAX),
+                    )
+                {
+                    self.row_memo.insert(absolute, Arc::new(line.clone()));
+                }
+                lines.push(line);
             }
-            // Only rows in immutable history are safe to cache; the visible viewport is
-            // invalidated by damage above.
-            if absolute
-                < retained_start
-                    .saturating_add(i64::try_from(self.vt.scrollback_rows()).unwrap_or(i64::MAX))
-            {
-                self.row_memo.insert(absolute, Arc::new(line.clone()));
-            }
-            lines.push(line);
         }
         if trim_trailing_blank_rows {
             while lines

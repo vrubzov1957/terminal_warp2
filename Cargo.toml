@@ -31,6 +31,7 @@ members = [
   "crates/nexus-logging",
   "crates/nexus-platform-memory",
   "tools/nexus-mcp-stdio",
+  "tools/nexus-vt-bench",
 ]
 resolver = "2"
 

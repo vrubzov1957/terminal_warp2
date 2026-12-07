@@ -154,17 +154,36 @@ pub const TERMINAL_SCROLLBACK_MAX_ESTIMATED_MIB_MAX: usize = 256;
 
 /// Terminal VT engine selected for new sessions.
 ///
-/// `Alacritty` is the shipping default. `Ghostty` needs the `vt-ghostty` build feature
-/// (see `scripts/cargo-nexus.sh`); when it is unavailable the session logs a warning and
-/// falls back to alacritty instead of failing to start.
+/// `Ghostty` is the product default in builds that compile the `vt-ghostty` feature;
+/// other builds default to `Alacritty`. When Ghostty is unavailable, [`VtEngineKind::effective`]
+/// clamps the config before a session is created, and the surface constructor falls back as the
+/// last line of defence instead of failing to start.
+///
+/// [`VtEngineKind::effective`]: VtEngineKind::effective
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VtEngineKind {
-    /// The `alacritty_terminal` backend (default).
+    /// The `alacritty_terminal` backend (runtime fallback).
     #[default]
     Alacritty,
     /// The `libghostty-vt` backend behind the `vt-ghostty` feature.
     Ghostty,
+}
+
+/// Whether this build linked `libghostty-vt`.
+///
+/// The feature is mirrored from `nexus-session` through `nexus-ui`/`nexus-app`; the domain crate
+/// only needs the flag to choose the default and to clamp an explicit Ghostty choice.
+pub const VT_GHOSTTY_COMPILED: bool = cfg!(feature = "vt-ghostty");
+
+/// Engine used for new panes when the config has no explicit user choice.
+#[must_use]
+pub const fn default_vt_engine() -> VtEngineKind {
+    if VT_GHOSTTY_COMPILED {
+        VtEngineKind::Ghostty
+    } else {
+        VtEngineKind::Alacritty
+    }
 }
 
 impl VtEngineKind {
@@ -178,6 +197,28 @@ impl VtEngineKind {
             Some("ghostty") => Self::Ghostty,
             Some("alacritty") => Self::Alacritty,
             _ => self,
+        }
+    }
+
+    /// Clamp Ghostty to alacritty when this build did not compile the C backend.
+    ///
+    /// This is the config-time guard. The surface constructor still falls back on an
+    /// initialisation failure, but a stored engine must never claim a backend the binary does not
+    /// contain.
+    #[must_use]
+    pub const fn effective(self, ghostty_available: bool) -> Self {
+        match self {
+            Self::Ghostty if !ghostty_available => Self::Alacritty,
+            _ => self,
+        }
+    }
+
+    /// Stable label used by Settings and diagnostics.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Alacritty => "alacritty",
+            Self::Ghostty => "libghostty-vt",
         }
     }
 }
@@ -204,8 +245,12 @@ pub struct TerminalConfig {
     #[serde(skip_serializing)]
     pub keep_command_bar_for_short_commands: Option<bool>,
     pub term: String,
-    /// VT engine for new panes. Defaults to the shipping alacritty backend.
+    /// VT engine for new panes.
     pub vt_engine: VtEngineKind,
+    /// True after the user explicitly chooses an engine in Settings. Older configs do not
+    /// serialize this field, which is what lets the one-time default flip reach them while an
+    /// explicit choice is preserved.
+    pub vt_engine_explicit: bool,
 }
 
 impl Default for TerminalConfig {
@@ -222,7 +267,8 @@ impl Default for TerminalConfig {
             running_command_presentation: RunningCommandPresentation::PersistentComposer,
             keep_command_bar_for_short_commands: None,
             term: "xterm-256color".to_owned(),
-            vt_engine: VtEngineKind::Alacritty,
+            vt_engine: default_vt_engine(),
+            vt_engine_explicit: false,
         }
     }
 }
@@ -1297,6 +1343,13 @@ impl AppConfig {
     }
 
     pub fn validated(mut self) -> Result<Self, ConfigError> {
+        // Iteration 153 one-time default flip. A config written before the flip has no
+        // `vt_engine_explicit` key, so it parses `false` and follows the build default. A user
+        // choice made in Settings (or by hand, with this flag) is never overridden.
+        if !self.terminal.vt_engine_explicit {
+            self.terminal.vt_engine = default_vt_engine();
+        }
+        self.terminal.vt_engine = self.terminal.vt_engine.effective(VT_GHOSTTY_COMPILED);
         if let Some(legacy_keep_bar) = self.terminal.keep_command_bar_for_short_commands.take() {
             self.terminal.running_command_presentation = if legacy_keep_bar {
                 RunningCommandPresentation::PersistentComposer
@@ -1548,6 +1601,65 @@ impl AppConfig {
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn config_engine_default_and_explicit_choice() {
+        let default = AppConfig::default();
+        assert_eq!(default.terminal.vt_engine, default_vt_engine());
+        assert_eq!(
+            default_vt_engine(),
+            if VT_GHOSTTY_COMPILED {
+                VtEngineKind::Ghostty
+            } else {
+                VtEngineKind::Alacritty
+            }
+        );
+
+        let mut explicit = AppConfig::default();
+        explicit.terminal.vt_engine = VtEngineKind::Alacritty;
+        explicit.terminal.vt_engine_explicit = true;
+        assert_eq!(
+            explicit.validated().expect("valid").terminal.vt_engine,
+            VtEngineKind::Alacritty
+        );
+
+        let mut ghostty = AppConfig::default();
+        ghostty.terminal.vt_engine = VtEngineKind::Ghostty;
+        ghostty.terminal.vt_engine_explicit = true;
+        assert_eq!(
+            ghostty.validated().expect("valid").terminal.vt_engine,
+            if VT_GHOSTTY_COMPILED {
+                VtEngineKind::Ghostty
+            } else {
+                VtEngineKind::Alacritty
+            }
+        );
+    }
+
+    #[test]
+    fn a_pre_flip_config_without_the_explicit_flag_follows_the_build_default() {
+        let decoded: AppConfig =
+            toml::from_str("[terminal]\nvt_engine = \"alacritty\"\n").expect("parse");
+        assert!(!decoded.terminal.vt_engine_explicit);
+        assert_eq!(
+            decoded.validated().expect("valid").terminal.vt_engine,
+            default_vt_engine()
+        );
+    }
+
+    #[test]
+    fn unavailable_ghostty_is_clamped_at_the_config_boundary() {
+        assert_eq!(
+            VtEngineKind::Ghostty.effective(false),
+            VtEngineKind::Alacritty
+        );
+        assert_eq!(VtEngineKind::Ghostty.effective(true), VtEngineKind::Ghostty);
+        assert_eq!(
+            VtEngineKind::Alacritty.effective(false),
+            VtEngineKind::Alacritty
+        );
+        assert_eq!(VtEngineKind::Ghostty.label(), "libghostty-vt");
+    }
 
     #[test]
     fn round_trip_default_config() {

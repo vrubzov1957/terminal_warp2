@@ -40,7 +40,7 @@ use nexus_ai::AiActivityState;
 use nexus_ai::{AiEvent, AiMessage, AiMessageRole, AiMode, AiTurnControl, AiTurnRequest};
 use nexus_domain::{
     AiProviderProfile, AiProviderProfileKind, AppConfig, PaneKind, RunningCommandPresentation,
-    SessionStatus, TERMINAL_LINE_HEIGHT_DEFAULT, TabId, TabLineageId, UpdatePolicy,
+    SessionStatus, TERMINAL_LINE_HEIGHT_DEFAULT, TabId, TabLineageId, UpdatePolicy, VtEngineKind,
     parse_terminal_line_height, step_terminal_line_height,
 };
 use nexus_history::HistoryClearScope;
@@ -451,6 +451,11 @@ const SETTINGS_SEARCH_ENTRIES: &[SettingsSearchEntry] = &[
         section: SettingsSection::Terminal,
         title: "TERM",
         keywords: "environment terminal type",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Terminal,
+        title: "VT engine",
+        keywords: "libghostty alacritty backend fallback NEXUS_VT_ENGINE",
     },
     SettingsSearchEntry {
         section: SettingsSection::Terminal,
@@ -12563,6 +12568,30 @@ impl WorkspaceView {
                     "TERM",
                     self.config.terminal.term.clone(),
                 ))
+                .child(toggle_row(
+                    "libghostty-vt engine",
+                    "Use the libghostty-vt backend for new panes. This build reports whether the C library was linked; NEXUS_VT_ENGINE=alacritty is the support kill switch. Existing panes keep their engine.",
+                    self.config.terminal.vt_engine == VtEngineKind::Ghostty,
+                    "terminal-vt-engine-toggle",
+                    cx.listener(|this, _, window, cx| {
+                        if !cfg!(feature = "vt-ghostty") {
+                            this.settings_notice = Some(
+                                "This build did not link libghostty-vt; rebuild with the vt-ghostty feature."
+                                    .to_owned(),
+                            );
+                            cx.notify();
+                            return;
+                        }
+                        this.config.terminal.vt_engine =
+                            if this.config.terminal.vt_engine == VtEngineKind::Ghostty {
+                                VtEngineKind::Alacritty
+                            } else {
+                                VtEngineKind::Ghostty
+                            };
+                        this.config.terminal.vt_engine_explicit = true;
+                        this.save_config(window, cx);
+                    }),
+                ))
                 .child(setting_value_row(
                     "Scrollback",
                     format!(
@@ -13488,6 +13517,18 @@ impl WorkspaceView {
                 .child(setting_value_row("Application", "Nexus Terminal".to_owned()))
                 .child(setting_value_row("Version", env!("CARGO_PKG_VERSION").to_owned()))
                 .child(setting_value_row("UI runtime", "Rust + GPUI".to_owned()))
+                .child(setting_value_row(
+                    "VT engine",
+                    format!(
+                        "{} · libghostty-vt {}",
+                        self.config.terminal.vt_engine.label(),
+                        if cfg!(feature = "vt-ghostty") {
+                            "linked"
+                        } else {
+                            "not in this build"
+                        }
+                    ),
+                ))
                 .child(
                     div()
                         .mt_5()

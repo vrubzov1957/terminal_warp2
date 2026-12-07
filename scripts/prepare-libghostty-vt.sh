@@ -13,9 +13,8 @@ set -euo pipefail
 # static archive; the wrapper then skips this script entirely. `NEXUS_LIBGHOSTTY_VT_TARGET`
 # (e.g. `aarch64-linux-gnu`) is forwarded to `zig build -Dtarget` for the Linux source build.
 #
-# CI note (iteration 146, ADR 0039): this repository does not have GitHub Actions yet beyond the
-# manual macOS workflow. When CI is introduced, add a per-OS matrix job that runs this script (or
-# provides `GHOSTTY_VT_LIB_DIR`) and then
+# CI note (iteration 153, ADR 0046): the manual workflow runs this script (or provides
+# `GHOSTTY_VT_LIB_DIR`) in a per-OS `vt-ghostty` matrix job on macOS, Ubuntu and Windows, then runs
 # `cargo test -p nexus-vt-ghostty --features libghostty-vt`. The shared conformance corpus in
 # `nexus-vt-engine` is the gate that keeps the alacritty and Ghostty backends from drifting.
 

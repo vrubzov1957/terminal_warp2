@@ -6,11 +6,10 @@ on:
 permissions:
   contents: read
 
-# TODO(iteration 146, ADR 0039): once CI is introduced for the app itself, add a `vt-ghostty`
-# matrix job for macOS, Ubuntu and Windows. It must stage libghostty-vt via
-# scripts/prepare-libghostty-vt.sh (or GHOSTTY_VT_LIB_DIR) and run
-# `cargo test -p nexus-vt-ghostty --features libghostty-vt`. The shared corpus in
-# crates/nexus-vt-engine is the anti-drift gate between the alacritty and Ghostty backends.
+# The shared corpus in crates/nexus-vt-engine is the anti-drift gate between the alacritty and
+# Ghostty backends. The `vt-ghostty` job stages the C library on every shipping target and runs the
+# same differential test plus an app build; a target that cannot stage the library still ships the
+# alacritty-only build (see ADR 0046).
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -43,3 +42,35 @@ jobs:
           bash -n scripts/bootstrap-macos.sh
           bash -n scripts/package-macos.sh
 
+
+  vt-ghostty:
+    name: libghostty-vt (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.99.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Zig for the Linux source build
+        if: runner.os == 'Linux'
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Differential conformance corpus
+        shell: bash
+        run: |
+          export PATH="$(dirname "$(rustup which cargo)"):$PATH"
+          NEXUS_LIBGHOSTTY_VT=1 scripts/cargo-nexus.sh test \
+            -p nexus-vt-ghostty --features libghostty-vt
+      - name: Build the app with the Ghostty backend
+        shell: bash
+        run: |
+          export PATH="$(dirname "$(rustup which cargo)"):$PATH"
+          NEXUS_LIBGHOSTTY_VT=1 scripts/cargo-nexus.sh build -p nexus-app \
+            --features visual-test-capture,vt-ghostty

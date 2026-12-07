@@ -9,7 +9,7 @@ license.workspace = true
 # The libghostty-vt backend. Off by default: the normal workspace build never needs the C
 # library. Build through `NEXUS_LIBGHOSTTY_VT=1 scripts/cargo-nexus.sh ...` with this feature to
 # stage and link it. Runtime selection still defaults to alacritty.
-vt-ghostty = ["dep:nexus-vt-ghostty", "nexus-vt-ghostty/libghostty-vt"]
+vt-ghostty = ["dep:nexus-vt-ghostty", "nexus-vt-ghostty/libghostty-vt", "nexus-domain/vt-ghostty"]
 
 [dependencies]
 nexus-domain = { path = "../nexus-domain" }

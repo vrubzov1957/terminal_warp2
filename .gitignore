@@ -33,3 +33,4 @@ _agent
 .workbuddy-ai/
 
 tmp/
+.agent-memory/
