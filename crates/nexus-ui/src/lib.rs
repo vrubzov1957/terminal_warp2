@@ -14,6 +14,11 @@ mod terminal_batch;
 mod terminal_keys;
 mod terminal_mouse;
 mod theme;
+// With the `side-panel` feature off the product build has no side panel surface. A large amount
+// of SSH/project-workspace UI state remains in this module because the same data drives the Hosts
+// page, restore and the SSH auth sheet; allow the now-unreachable side-panel-only items so the
+// default build stays warning-clean.
+#[cfg_attr(not(feature = "side-panel"), allow(dead_code, unused_imports))]
 mod workspace;
 
 pub use actions::{COMMANDS, CommandSpec, command_for, dispatch_named_action, init};

@@ -4991,6 +4991,9 @@ pub struct PaneView {
     first_snapshot_received_at: Option<Instant>,
     user_command_submitted: bool,
     workspace_context: Option<WorkspacePaneContext>,
+    /// The command this pane was spawned with. Kept so a split/duplicate can clone the same kind
+    /// (local cwd, project workspace template or SSH invocation) without re-resolving the host.
+    session_command: Option<SessionCommand>,
     workspace_bootstrap: Option<WorkspaceBootstrapRuntime>,
     subscriptions: Vec<Subscription>,
     tasks: Vec<Task<()>>,
@@ -5013,15 +5016,23 @@ impl std::fmt::Debug for PaneView {
     }
 }
 
+/// Process-wide snapshot of installed font families.
+///
+/// `Window::text_system().all_font_names()` walks every installed face and cost ~120 ms on macOS,
+/// which made every new tab/split appear to take ~120 ms. The set only changes when the user
+/// installs a font, which can wait for a restart.
+static INSTALLED_FONT_FAMILIES: OnceLock<Vec<String>> = OnceLock::new();
+
 fn apply_runtime_terminal_font_fallback(
     config: &mut AppConfig,
     window: &mut Window,
 ) -> TerminalFallbackFontFamilies {
-    let installed_families = normalized_font_family_names(window.text_system().all_font_names());
-    let fallback_fonts = resolve_terminal_fallback_font_families(&installed_families);
+    let installed_families = INSTALLED_FONT_FAMILIES
+        .get_or_init(|| normalized_font_family_names(window.text_system().all_font_names()));
+    let fallback_fonts = resolve_terminal_fallback_font_families(installed_families.as_slice());
     let requested_family = config.terminal.resolved_font_family().to_owned();
     let runtime_family =
-        resolve_runtime_terminal_font_family(&requested_family, &installed_families);
+        resolve_runtime_terminal_font_family(&requested_family, installed_families.as_slice());
     if !runtime_family.eq_ignore_ascii_case(&requested_family) {
         tracing::debug!(
             requested_family,
@@ -5146,6 +5157,32 @@ impl PaneView {
             services,
             Some(plan.command),
             Some(plan.context),
+            None,
+            None,
+            None,
+            true,
+        )
+    }
+
+    /// Clone an existing project-workspace leaf from its already-resolved command and context.
+    ///
+    /// Used by Split/Duplicate: the new leaf runs the same workspace template and startup steps
+    /// without re-opening or re-trusting the workspace definition.
+    pub fn new_workspace_from_command(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        config: AppConfig,
+        services: Arc<AppServices>,
+        command: SessionCommand,
+        context: WorkspacePaneContext,
+    ) -> Self {
+        Self::new_with_command(
+            window,
+            cx,
+            config,
+            services,
+            Some(command),
+            Some(context),
             None,
             None,
             None,
@@ -5506,6 +5543,7 @@ impl PaneView {
             first_snapshot_received_at: None,
             user_command_submitted: false,
             workspace_context,
+            session_command: session_command.clone(),
             workspace_bootstrap,
             subscriptions: Vec::new(),
             tasks: Vec::new(),
@@ -6324,7 +6362,10 @@ impl PaneView {
                                 this.logged_foreground_key_stream = false;
                             }
                         }
-                        if mode_changed || foreground_owner_changed {
+                        // A background pane keeps parsing, but it must never claim the keyboard
+                        // when its own mode changes: the focused sibling owns input, and routing
+                        // focus here would pull keystrokes back to an unfocused split.
+                        if (mode_changed || foreground_owner_changed) && this.tab_active {
                             this.route_focus(new_mode, window, cx);
                         }
                         let new_last_block_state = this
@@ -6674,6 +6715,40 @@ impl PaneView {
     #[must_use]
     pub fn pane_kind(&self) -> PaneKind {
         self.snapshot.pane_kind.clone()
+    }
+
+    /// Project-workspace context for a leaf, if this pane belongs to one.
+    #[must_use]
+    pub fn workspace_context(&self) -> Option<&WorkspacePaneContext> {
+        self.workspace_context.as_ref()
+    }
+
+    /// True when a picker overlay is open on this pane.
+    #[must_use]
+    pub fn has_overlay(&self) -> bool {
+        self.overlay.is_some()
+    }
+
+    /// Open the history picker from a workspace-level shortcut/dispatch.
+    pub fn open_history_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_history(&OpenHistory, window, cx);
+    }
+
+    /// Open the file/folder picker from a workspace-level shortcut/dispatch.
+    pub fn open_quick_open_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_quick_open(&OpenQuickOpen, window, cx);
+    }
+
+    /// The command this pane was spawned with, for kind-aware split/duplicate.
+    #[must_use]
+    pub fn session_command(&self) -> Option<&SessionCommand> {
+        self.session_command.as_ref()
+    }
+
+    /// True when this leaf runs inside a project workspace.
+    #[must_use]
+    pub fn is_project_workspace(&self) -> bool {
+        self.workspace_context.is_some()
     }
 
     #[must_use]
@@ -10143,6 +10218,7 @@ impl PaneView {
     }
 
     fn open_history(&mut self, _: &OpenHistory, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
         if self
             .overlay
             .as_ref()
@@ -10987,6 +11063,7 @@ impl PaneView {
     }
 
     fn open_quick_open(&mut self, _: &OpenQuickOpen, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
         self.open_workspace_search_mode(WorkspaceSearchMode::Path, window, cx);
     }
 
@@ -12726,7 +12803,11 @@ impl PaneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !matches!(self.effective_mode(), InteractionMode::NativePrompt)
+        // A background split pane keeps rendering and can still receive synthetic capture-phase
+        // mouse-up events. It must never pull the keyboard away from the focused sibling: only the
+        // active pane of the active tab is allowed to restore its own prompt focus.
+        if !self.tab_active
+            || !matches!(self.effective_mode(), InteractionMode::NativePrompt)
             || self.overlay.is_some()
             || self.active_search_block.is_some()
             || self.mini_app_panel_active()
@@ -14765,10 +14846,15 @@ impl PaneView {
             self.effective_mode(),
             InteractionMode::AlternateScreenCapture | InteractionMode::ClassicTerminalFallback
         );
+        // Never wait on the surface mutex: the PTY resize worker holds it for the whole
+        // reflow. On contention keep the cached frame and ask for another frame.
         let frame = if surface.active_block().is_some() && !capture_viewport {
-            surface.frame_for_active_block(max_live_lines)
+            surface.try_frame_for_active_block(max_live_lines)
         } else {
-            surface.frame_for_viewport()
+            surface.try_frame_for_viewport()
+        };
+        let Some(frame) = frame else {
+            return true;
         };
         if self
             .terminal_surface_frame
@@ -14783,12 +14869,8 @@ impl PaneView {
         self.performance_metrics
             .record_terminal_paint_revision(paint_revision, model_revision_after_snapshot);
         self.pending_terminal_wakeup = None;
-        let changed = self
-            .terminal_surface_frame
-            .as_ref()
-            .is_none_or(|current| current.revision != paint_revision);
         self.terminal_surface_frame = Some(frame);
-        changed
+        false
     }
 
     fn live_surface_output(&self, block: &BlockRecord) -> Option<LiveSurfaceOutput> {
@@ -19286,17 +19368,27 @@ impl PaneView {
             .resolved_font_family()
             .to_owned()
             .into();
+        // History and workspace search are composer-attached surfaces: compact single-line rows
+        // that grow upward from the input. When nothing matches, painting an empty card above
+        // the prompt is noise, so the panel collapses to a zero-height key catcher until there is
+        // something to show. It must stay mounted: `Esc`, arrows and `Enter` are bound here.
+        let minimal = picker_is_composer_inverted(overlay.picker.kind);
+        let empty_minimal = minimal && overlay.picker.ranked.is_empty();
         // Rows have kind-specific heights. The materialized window and the rendered viewport
         // must use the same geometry; a second, smaller max-height clips the tail while keyboard
         // navigation still advances into it.
         let configured_row_limit = self.config.ergonomics.completion.max_visible_rows;
-        let (visible_row_limit, row_height) = match overlay.picker.kind {
-            OverlayKind::History => (configured_row_limit.clamp(1, 4), 52.0),
-            OverlayKind::WorkspaceSearch | OverlayKind::Commands | OverlayKind::Skills => {
-                (configured_row_limit.clamp(1, 6), 48.0)
-            }
-            OverlayKind::Completion | OverlayKind::Files => {
-                (configured_row_limit.clamp(1, 5), 42.0)
+        let (visible_row_limit, row_height) = if minimal {
+            (configured_row_limit.clamp(1, 8), 28.0)
+        } else {
+            match overlay.picker.kind {
+                OverlayKind::History => (configured_row_limit.clamp(1, 4), 52.0),
+                OverlayKind::WorkspaceSearch | OverlayKind::Commands | OverlayKind::Skills => {
+                    (configured_row_limit.clamp(1, 6), 48.0)
+                }
+                OverlayKind::Completion | OverlayKind::Files => {
+                    (configured_row_limit.clamp(1, 5), 42.0)
+                }
             }
         };
         let (visible_start, visible_rows) = overlay.picker.visible_window(visible_row_limit);
@@ -19368,10 +19460,12 @@ impl PaneView {
         div()
             .id("native-picker-overlay")
             .absolute()
-            .left(px(12.0))
-            .right(px(12.0))
+            .when(minimal, |this| this.left(px(0.0)).right(px(0.0)))
+            .when(!minimal, |this| this.left(px(12.0)).right(px(12.0)))
             .bottom(px(self.composer_overlay_bottom(window, cx)))
-            .max_h(px(360.0))
+            .when(minimal && !empty_minimal, gpui::Styled::shadow_md)
+            .when(!minimal, |this| this.max_h(px(360.0)))
+            .when(empty_minimal, |this| this.h(px(0.0)).overflow_hidden())
             .key_context(if overlay.picker.kind == OverlayKind::WorkspaceSearch {
                 "NexusWorkspaceSearchOverlay NexusOverlay"
             } else {
@@ -19404,51 +19498,60 @@ impl PaneView {
                 }
             }))
             .rounded_lg()
-            .border_1()
-            .border_color(Palette::border())
-            .bg(Palette::surface_raised())
-            .p_2()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px_2()
-                    .py_1()
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(Palette::foreground())
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.0))
-                            .text_color(Palette::faint())
-                            .child(match overlay.picker.kind {
-                                OverlayKind::History => format!(
-                                    "Composer filters · CWD {} · Repo {}",
-                                    on_off(overlay.cwd_filter),
-                                    on_off(overlay.repository_filter)
-                                ),
-                                OverlayKind::WorkspaceSearch => {
-                                    "Live local search · Tab cycles matches in a file · Enter opens review · Esc restores shell draft".to_owned()
-                                }
-                                OverlayKind::Commands => {
-                                    "Internal commands never go to the shell · Enter inserts the selected command".to_owned()
-                                }
-                                OverlayKind::Skills => {
-                                    "Type after /skill to filter · Esc closes · GUI accepts files and folders".to_owned()
-                                }
-                                OverlayKind::Files if overlay.directory_navigation_root.is_some() => {
-                                    "Folders only · .. moves up · selection submits a visible cd command".to_owned()
-                                }
-                                OverlayKind::Completion | OverlayKind::Files => {
-                                    "Tab/↑↓ cycle · Enter inserts · Esc restores draft".to_owned()
-                                }
-                            }),
-                    ),
-            )
+            .when(!empty_minimal, |this| {
+                this.border_1()
+                    .border_color(Palette::border())
+                    .bg(if minimal {
+                        Palette::background()
+                    } else {
+                        Palette::surface_raised()
+                    })
+                    .when(minimal, gpui::Styled::p_1)
+                    .when(!minimal, gpui::Styled::p_2)
+            })
+            .when(!minimal, |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px_2()
+                        .py_1()
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(Palette::foreground())
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(Palette::faint())
+                                .child(match overlay.picker.kind {
+                                    OverlayKind::History => format!(
+                                        "Composer filters · CWD {} · Repo {}",
+                                        on_off(overlay.cwd_filter),
+                                        on_off(overlay.repository_filter)
+                                    ),
+                                    OverlayKind::WorkspaceSearch => {
+                                        "Live local search · Tab cycles matches in a file · Enter opens review · Esc restores shell draft".to_owned()
+                                    }
+                                    OverlayKind::Commands => {
+                                        "Internal commands never go to the shell · Enter inserts the selected command".to_owned()
+                                    }
+                                    OverlayKind::Skills => {
+                                        "Type after /skill to filter · Esc closes · GUI accepts files and folders".to_owned()
+                                    }
+                                    OverlayKind::Files if overlay.directory_navigation_root.is_some() => {
+                                        "Folders only · .. moves up · selection submits a visible cd command".to_owned()
+                                    }
+                                    OverlayKind::Completion | OverlayKind::Files => {
+                                        "Tab/↑↓ cycle · Enter inserts · Esc restores draft".to_owned()
+                                    }
+                                }),
+                        ),
+                )
+            })
             .when(
                 !matches!(
                     overlay.picker.kind,
@@ -19516,10 +19619,12 @@ impl PaneView {
                             .flex_shrink_0()
                             .overflow_hidden()
                             .rounded_md()
-                            .px_3()
-                            .py_1()
+                            .when(minimal, |this| this.px_2().py_0())
+                            .when(!minimal, |this| this.px_3().py_1())
                             .bg(if is_selected {
                                 Palette::accent_soft()
+                            } else if minimal {
+                                Palette::background()
                             } else {
                                 Palette::surface_raised()
                             })
@@ -19560,7 +19665,7 @@ impl PaneView {
                                             ),
                                     )
                                     .when_some(
-                                        workspace_search_presentation.clone(),
+                                        workspace_search_presentation.clone().filter(|_| !minimal),
                                         |this, presentation| {
                                             this.child(render_overlay_match_text(
                                                 presentation.secondary,
@@ -19572,7 +19677,8 @@ impl PaneView {
                                         },
                                     )
                                     .when(
-                                        workspace_search_presentation.is_none()
+                                        !minimal
+                                            && workspace_search_presentation.is_none()
                                             && !row.item.secondary.is_empty(),
                                         |this| {
                                             this.child(
@@ -19590,43 +19696,91 @@ impl PaneView {
                                     .flex()
                                     .items_center()
                                     .gap_1()
-                                    .when_some(workspace_search_variant_label, |this, label| {
-                                        this.child(
-                                            div()
-                                                .rounded_md()
-                                                .bg(Palette::accent_soft())
-                                                .px_2()
-                                                .py_1()
-                                                .text_size(px(8.5))
-                                                .text_color(Palette::accent())
-                                                .child("TAB"),
+                                    .when(minimal, |this| {
+                                        this.when_some(
+                                            workspace_search_variant_label.clone(),
+                                            |this, label| {
+                                                this.child(
+                                                    div()
+                                                        .rounded_md()
+                                                        .bg(Palette::accent_soft())
+                                                        .px_2()
+                                                        .text_size(px(8.5))
+                                                        .text_color(Palette::accent())
+                                                        .child("TAB"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .px_1()
+                                                        .text_size(px(9.5))
+                                                        .text_color(Palette::muted())
+                                                        .child(label),
+                                                )
+                                            },
                                         )
-                                        .child(
-                                            div()
-                                                .px_1()
-                                                .text_size(px(9.5))
-                                                .text_color(Palette::muted())
-                                                .child(label),
+                                        .when_some(
+                                            workspace_search_presentation
+                                                .as_ref()
+                                                .map(|presentation| presentation.secondary.clone()),
+                                            |this, secondary| {
+                                                this.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .overflow_hidden()
+                                                        .text_size(px(9.5))
+                                                        .text_color(Palette::muted())
+                                                        .child(secondary),
+                                                )
+                                            },
+                                        )
+                                        .when_some(
+                                            self.overlay_skill_gui_button(
+                                                &row.item.payload,
+                                                index,
+                                                cx,
+                                            ),
+                                            gpui::ParentElement::child,
                                         )
                                     })
-                                    .child(
-                                        div()
-                                            .rounded_md()
-                                            .bg(badge_background)
-                                            .px_2()
-                                            .py_1()
-                                            .text_size(px(9.5))
-                                            .text_color(badge_foreground)
-                                            .child(row.item.badge.clone()),
-                                    )
-                                    .when_some(
-                                        self.overlay_skill_gui_button(
-                                            &row.item.payload,
-                                            index,
-                                            cx,
-                                        ),
-                                        gpui::ParentElement::child,
-                                    ),
+                                    .when(!minimal, |this| {
+                                        this.when_some(workspace_search_variant_label, |this, label| {
+                                            this.child(
+                                                div()
+                                                    .rounded_md()
+                                                    .bg(Palette::accent_soft())
+                                                    .px_2()
+                                                    .py_1()
+                                                    .text_size(px(8.5))
+                                                    .text_color(Palette::accent())
+                                                    .child("TAB"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px_1()
+                                                    .text_size(px(9.5))
+                                                    .text_color(Palette::muted())
+                                                    .child(label),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .rounded_md()
+                                                .bg(badge_background)
+                                                .px_2()
+                                                .py_1()
+                                                .text_size(px(9.5))
+                                                .text_color(badge_foreground)
+                                                .child(row.item.badge.clone()),
+                                        )
+                                        .when_some(
+                                            self.overlay_skill_gui_button(
+                                                &row.item.payload,
+                                                index,
+                                                cx,
+                                            ),
+                                            gpui::ParentElement::child,
+                                        )
+                                    }),
                             )
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
@@ -19637,14 +19791,16 @@ impl PaneView {
                             }))
                     })),
             )
-            .child(
-                div()
-                    .px_2()
-                    .pt_2()
-                    .text_size(px(9.5))
-                    .text_color(Palette::faint())
-                    .child(footer),
-            )
+            .when(!minimal, |this| {
+                this.child(
+                    div()
+                        .px_2()
+                        .pt_2()
+                        .text_size(px(9.5))
+                        .text_color(Palette::faint())
+                        .child(footer),
+                )
+            })
     }
 
     fn render_workspace_search_review(
@@ -20637,7 +20793,10 @@ impl Render for PaneView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let render_started = Instant::now();
         self.sync_pty_dimensions(window, cx);
-        self.refresh_terminal_surface_frame_for_render();
+        if self.refresh_terminal_surface_frame_for_render() {
+            // The surface was busy with a resize/reflow; paint the cached frame and retry.
+            window.request_animation_frame();
+        }
         let mode = self.effective_mode();
         let inline_capture_visible = inline_capture_visible_for(
             mode,
@@ -20653,6 +20812,7 @@ impl Render for PaneView {
         if !review_surface_open
             && self.overlay.is_none()
             && !self.chrome_overlay_owns_focus
+            && self.tab_active
             && self.foreground_input_active()
             && window.focused(cx).as_ref() != Some(&self.foreground_input_focus)
         {
@@ -24881,6 +25041,7 @@ fn workspace_search_row_presentation(
             .filter(|parent| !parent.as_os_str().is_empty())
             .map_or_else(|| ".".to_owned(), |parent| parent.display().to_string());
         let primary_match_ranges = contiguous_query_ranges(&primary, query);
+        let secondary_match_ranges = contiguous_query_ranges(&secondary, query);
         let (primary, primary_match_ranges) = excerpt_around_matches(
             &primary,
             &primary_match_ranges,
@@ -24890,7 +25051,7 @@ fn workspace_search_row_presentation(
             primary,
             secondary,
             primary_match_ranges,
-            secondary_match_ranges: Vec::new(),
+            secondary_match_ranges,
         };
     }
 
@@ -30191,6 +30352,24 @@ mod tests {
             .and_then(|range| presentation.primary.get(range.start..range.end));
         assert_eq!(highlighted, Some("function"));
         assert!(presentation.secondary_match_ranges.is_empty());
+
+        let directory_hit = WorkspaceSearchMatch {
+            relative_path: PathBuf::from("crates/nexus-workspace-search/src/lib.rs"),
+            preview: "crates/nexus-workspace-search/src/lib.rs".to_owned(),
+            ..found
+        };
+        let presentation = workspace_search_row_presentation(&directory_hit, "workspace");
+        assert_eq!(presentation.primary, "lib.rs");
+        assert_eq!(presentation.secondary, "crates/nexus-workspace-search/src");
+        let highlighted = presentation
+            .secondary_match_ranges
+            .first()
+            .and_then(|range| presentation.secondary.get(range.start..range.end));
+        assert_eq!(
+            highlighted,
+            Some("workspace"),
+            "a parent-directory hit must be highlighted as well"
+        );
     }
 
     #[test]

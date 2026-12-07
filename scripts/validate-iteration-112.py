@@ -20,17 +20,19 @@ search = text("crates/nexus-workspace-search/src/lib.rs")
 check_sh = text("scripts/check.sh")
 project = json.loads(text(".llm/project.json"))
 
-# Path results are name matches, never accidental fuzzy matches across parent directories.
+# Path results match the full relative path like mainstream quick-open pickers, reject scattered
+# subsequences, and rank file-name hits above parent-directory hits.
 for token in [
-    "relative_path.file_name().and_then(|value| value.to_str())",
-    "path_matches(&normalized_query, &leaf_name.to_lowercase())",
-    "fn path_matching_is_scoped_to_the_leaf_name()",
-    'assert!(!path_matches("func", "service.py"));',
+    "fn path_match_score(query: &str, relative_path: &Path)",
+    "path_match_score(&normalized_query, relative_path)",
+    "relative_path.to_string_lossy().to_lowercase()",
+    "fn path_matching_uses_the_full_relative_path_and_ranks_leaf_hits_first()",
+    'assert!(path_match_score("func", Path::new("service.py")).is_none());',
 ]:
-    require(token in search, f"leaf-name path search contract missing: {token}")
+    require(token in search, f"full-path search contract missing: {token}")
 require(
-    "path_matches(&normalized_query, &display.to_lowercase())" not in search,
-    "path search regressed to matching the full relative path",
+    "fn path_matching_is_scoped_to_the_leaf_name()" not in search,
+    "path search regressed to leaf-name-only matching",
 )
 
 # One visual row represents one path while retaining every content location for Tab cycling.
@@ -76,7 +78,7 @@ path_presentation = pane[
 for token in [
     ".file_name()",
     ".parent()",
-    "secondary_match_ranges: Vec::new()",
+    "let secondary_match_ranges = contiguous_query_ranges(&secondary, query);",
 ]:
     require(token in path_presentation, f"path row presentation missing: {token}")
 
@@ -120,7 +122,7 @@ require("cx.notify()" not in preview_render,
 
 require(project.get("iteration", 0) >= 112, "project metadata predates iteration 112")
 require("validate-iteration-112.py" in check_sh, "check pipeline does not include iteration 112")
-require((ROOT / "docs/ITERATION_112_SEARCH_VARIANTS_AND_COMPACT_REVIEW_2026-08-12.md").is_file(),
+require((ROOT / "docs/iteration_reports/legacy_reports/ITERATION_112_SEARCH_VARIANTS_AND_COMPACT_REVIEW_2026-08-12.md").is_file(),
         "iteration-112 architecture note is missing")
 
 print("Iteration 112 static validation passed")

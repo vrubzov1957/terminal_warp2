@@ -368,37 +368,15 @@ impl GhosttySurface {
 
     pub(crate) fn frame_for_active_block(&self, max_live_lines: usize) -> TerminalSurfaceFrame {
         let mut state = self.inner.lock();
-        state.refresh_palette();
-        let damage = std::mem::take(&mut state.damage);
-        let revision = state.revision;
-        let block_id = state.active_block;
-        let alt_active = state.vt.alternate_screen();
-        if alt_active || block_id.is_none() {
-            let lines = state.viewport_lines();
-            return state.frame_from_lines(lines, 0, false, revision, block_id, damage);
-        }
-        let block_id = block_id.expect("checked above");
-        let anchor = state.anchors.get(&block_id).copied();
-        let Some(anchor) = anchor else {
-            let lines = state.viewport_lines();
-            return state.frame_from_lines(lines, 0, false, revision, Some(block_id), damage);
-        };
-        let end = anchor
-            .max_absolute_line
-            .max(state.trimmed_total.saturating_add(state.cursor_screen_y()));
-        let start = anchor.min_absolute_line;
-        let (lines, first_absolute, truncated) =
-            state.snapshot_range(start, end, max_live_lines, false);
-        let output_start_line =
-            usize::try_from((first_absolute - anchor.absolute_line).max(0)).unwrap_or(usize::MAX);
-        state.frame_from_lines(
-            lines,
-            output_start_line,
-            truncated,
-            revision,
-            Some(block_id),
-            damage,
-        )
+        active_block_frame_locked(&mut state, max_live_lines)
+    }
+
+    pub(crate) fn try_frame_for_active_block(
+        &self,
+        max_live_lines: usize,
+    ) -> Option<TerminalSurfaceFrame> {
+        let mut state = self.inner.try_lock()?;
+        Some(active_block_frame_locked(&mut state, max_live_lines))
     }
 
     pub(crate) fn frame_for_completed_block(
@@ -458,13 +436,59 @@ impl GhosttySurface {
 
     pub(crate) fn frame_for_viewport(&self) -> TerminalSurfaceFrame {
         let mut state = self.inner.lock();
-        state.refresh_palette();
-        let damage = std::mem::take(&mut state.damage);
-        let lines = state.viewport_lines();
-        let revision = state.revision;
-        let block_id = state.active_block;
-        state.frame_from_lines(lines, 0, false, revision, block_id, damage)
+        viewport_frame_locked(&mut state)
     }
+
+    pub(crate) fn try_frame_for_viewport(&self) -> Option<TerminalSurfaceFrame> {
+        let mut state = self.inner.try_lock()?;
+        Some(viewport_frame_locked(&mut state))
+    }
+}
+
+fn viewport_frame_locked(state: &mut GhosttySurfaceState) -> TerminalSurfaceFrame {
+    state.refresh_palette();
+    let damage = std::mem::take(&mut state.damage);
+    let lines = state.viewport_lines();
+    let revision = state.revision;
+    let block_id = state.active_block;
+    state.frame_from_lines(lines, 0, false, revision, block_id, damage)
+}
+
+fn active_block_frame_locked(
+    state: &mut GhosttySurfaceState,
+    max_live_lines: usize,
+) -> TerminalSurfaceFrame {
+    state.refresh_palette();
+    let damage = std::mem::take(&mut state.damage);
+    let revision = state.revision;
+    let block_id = state.active_block;
+    let alt_active = state.vt.alternate_screen();
+    if alt_active || block_id.is_none() {
+        let lines = state.viewport_lines();
+        return state.frame_from_lines(lines, 0, false, revision, block_id, damage);
+    }
+    let block_id = block_id.expect("checked above");
+    let anchor = state.anchors.get(&block_id).copied();
+    let Some(anchor) = anchor else {
+        let lines = state.viewport_lines();
+        return state.frame_from_lines(lines, 0, false, revision, Some(block_id), damage);
+    };
+    let end = anchor
+        .max_absolute_line
+        .max(state.trimmed_total.saturating_add(state.cursor_screen_y()));
+    let start = anchor.min_absolute_line;
+    let (lines, first_absolute, truncated) =
+        state.snapshot_range(start, end, max_live_lines, false);
+    let output_start_line =
+        usize::try_from((first_absolute - anchor.absolute_line).max(0)).unwrap_or(usize::MAX);
+    state.frame_from_lines(
+        lines,
+        output_start_line,
+        truncated,
+        revision,
+        Some(block_id),
+        damage,
+    )
 }
 
 impl GhosttySurfaceState {

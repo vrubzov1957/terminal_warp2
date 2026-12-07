@@ -45,15 +45,15 @@ project = json.loads(read(".llm/project.json"))
 # Search path semantics + in-file cycling affordance.
 check(
     "path matcher is case-insensitive contiguous token matching",
-    "candidate.contains(&token.to_lowercase())" in search
-    and ".all(|token|" in search
+    "let token = token.to_lowercase();" in search
+    and "display.contains(&token)" in search
     and "query_chars" not in search,
 )
 check(
-    "path provider remains leaf-name-only and rejects scattered drea fixture",
-    "relative_path.file_name().and_then(|value| value.to_str())" in search
+    "path provider matches the full relative path and rejects scattered drea fixture",
+    "fn path_match_score(query: &str, relative_path: &Path)" in search
     and '"dc4858629ab8_recreate_youtubeaudio_table_if_missing.py"' in search
-    and 'assert!(!path_matches("func", "service.py"));' in search,
+    and 'path_match_score("func", Path::new("service.py")).is_none()' in search,
 )
 check(
     "multi-match rows expose TAB affordance immediately before n/N",

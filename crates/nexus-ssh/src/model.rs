@@ -325,6 +325,8 @@ impl AuthPromptKind {
 pub struct AuthPrompt {
     pub id: PromptId,
     pub host_id: SshHostId,
+    /// Connection that raised the prompt, so the UI can name the owning pane.
+    pub connection_id: Option<ConnectionId>,
     pub kind: AuthPromptKind,
     pub message: String,
     pub deadline: std::time::Instant,

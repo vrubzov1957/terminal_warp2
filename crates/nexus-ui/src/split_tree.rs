@@ -56,6 +56,26 @@ impl SplitNode {
         }
     }
 
+    /// Swap the entity behind an existing leaf without moving it in the tree.
+    ///
+    /// Reconnect uses this so a failed SSH leaf can be replaced in place; ids, focus and flexes
+    /// stay stable.
+    pub fn replace_pane(&mut self, pane_id: PaneId, pane: Entity<PaneView>) -> bool {
+        match self {
+            Self::Leaf {
+                pane_id: id,
+                pane: current,
+            } if *id == pane_id => {
+                *current = pane;
+                true
+            }
+            Self::Leaf { .. } => false,
+            Self::Axis { children, .. } => children
+                .iter_mut()
+                .any(|child| child.replace_pane(pane_id, pane.clone())),
+        }
+    }
+
     pub fn visit_leaves(&self, visit: &mut impl FnMut(PaneId, &Entity<PaneView>)) {
         match self {
             Self::Leaf { pane_id, pane } => visit(*pane_id, pane),
@@ -92,6 +112,18 @@ impl SplitNode {
             Self::Axis { children, .. } => children.iter().map(Self::pane_count).sum(),
         }
     }
+}
+
+/// Result of a split mutation, consumed by the motion layer.
+///
+/// `previous_flexes` is already padded to the post-split child count: inserting the new leaf also
+/// inserts a `0.0` slot at its position, so callers can seed every spring by index without knowing
+/// where the leaf landed.
+#[derive(Clone, Debug)]
+pub struct SplitOutcome {
+    pub pane_id: PaneId,
+    pub split_id: SplitId,
+    pub previous_flexes: Vec<f32>,
 }
 
 #[derive(Clone, Debug)]
@@ -176,6 +208,11 @@ impl SplitTree {
         panes
     }
 
+    /// Replace the pane entity at `pane_id`, keeping ids, focus and flexes.
+    pub fn replace_pane(&mut self, pane_id: PaneId, pane: Entity<PaneView>) -> bool {
+        self.root.replace_pane(pane_id, pane)
+    }
+
     #[must_use]
     pub fn set_focused(&mut self, pane_id: PaneId) -> bool {
         if self.root.leaf(pane_id).is_some() {
@@ -186,19 +223,40 @@ impl SplitTree {
         }
     }
 
-    /// Replace the focused leaf with a two-child axis and focus the new pane.
-    pub fn split_focused(
+    /// Split a specific leaf and focus the new pane.
+    ///
+    /// When the leaf already lives in an axis with the same orientation, the new leaf is inserted
+    /// next to it and the axis is re-balanced to equal shares. That is the Rex behaviour: splitting
+    /// one of two panes produces three equal panes, not `25 / 25 / 50`. A leaf whose parent has a
+    /// different orientation (or the root leaf) is wrapped in a new binary axis.
+    ///
+    /// The explicit target matters for SSH: the connection resolves asynchronously and must land
+    /// next to the leaf that was focused when the user clicked, not whatever is focused later.
+    pub fn split_at(
         &mut self,
+        target: PaneId,
         axis: SplitAxis,
         new_pane: Entity<PaneView>,
         flexes: [f32; 2],
-    ) -> Option<(PaneId, SplitId)> {
-        let target = self.focused;
-        let split_id = SplitId(self.next_split_id);
+    ) -> Option<SplitOutcome> {
         let pane_id = PaneId(self.next_pane_id);
-        self.next_split_id = self.next_split_id.saturating_add(1);
         self.next_pane_id = self.next_pane_id.saturating_add(1);
         let mut new_pane = Some(new_pane);
+
+        if let Some((split_id, previous_flexes)) =
+            insert_sibling_leaf(&mut self.root, target, axis, pane_id, &mut new_pane)
+        {
+            self.focused = pane_id;
+            return Some(SplitOutcome {
+                pane_id,
+                split_id,
+                previous_flexes,
+            });
+        }
+
+        let split_id = SplitId(self.next_split_id);
+        self.next_split_id = self.next_split_id.saturating_add(1);
+        let normalized = normalize_flexes(flexes);
         let inserted = replace_leaf(&mut self.root, target, &mut |old| SplitNode::Axis {
             id: split_id,
             axis,
@@ -209,11 +267,16 @@ impl SplitTree {
                     pane: new_pane.take().expect("new pane inserted once"),
                 },
             ],
-            flexes: normalize_flexes(flexes),
+            flexes: normalized.clone(),
         });
         if inserted {
             self.focused = pane_id;
-            Some((pane_id, split_id))
+            Some(SplitOutcome {
+                pane_id,
+                split_id,
+                // The old child owned the whole axis; the new child grows from zero.
+                previous_flexes: vec![1.0, 0.0],
+            })
         } else {
             None
         }
@@ -278,6 +341,68 @@ impl SplitTree {
 fn normalize_flexes(flexes: [f32; 2]) -> Vec<f32> {
     let total = flexes.iter().sum::<f32>().max(f32::EPSILON);
     flexes.iter().map(|flex| flex / total).collect()
+}
+
+/// Compute the flex vectors for inserting a sibling after `index`.
+///
+/// `previous` keeps the old ratios, with a zero slot where the new leaf will appear, so the motion
+/// layer can animate every child from its current size. `next` is the equal-share target.
+fn sibling_flex_plan(index: usize, flexes: &[f32]) -> (Vec<f32>, Vec<f32>, usize) {
+    let new_index = index + 1;
+    let mut previous = flexes.to_vec();
+    previous.insert(new_index, 0.0);
+    let count = previous.len();
+    #[allow(clippy::cast_precision_loss)]
+    let equal = 1.0 / count as f32;
+    (previous, vec![equal; count], new_index)
+}
+
+/// Insert `pane_id` as a sibling of `target` when `target` sits directly inside an axis with the
+/// same orientation, then re-balance that axis to equal shares.
+///
+/// Returns `(axis id, previous flexes with the new slot padded in)`. A different-orientation
+/// parent is left untouched so the caller can wrap the leaf instead.
+fn insert_sibling_leaf(
+    node: &mut SplitNode,
+    target: PaneId,
+    axis: SplitAxis,
+    pane_id: PaneId,
+    new_pane: &mut Option<Entity<PaneView>>,
+) -> Option<(SplitId, Vec<f32>)> {
+    let SplitNode::Axis {
+        id,
+        axis: node_axis,
+        children,
+        flexes,
+    } = node
+    else {
+        return None;
+    };
+    if let Some(index) = children.iter().position(|child| {
+        matches!(
+            child,
+            SplitNode::Leaf {
+                pane_id: child_id,
+                ..
+            } if *child_id == target
+        )
+    }) {
+        if *node_axis != axis {
+            return None;
+        }
+        let split_id = *id;
+        let (previous_flexes, next_flexes, new_index) = sibling_flex_plan(index, flexes);
+        let pane = new_pane.take().expect("new pane inserted once");
+        children.insert(new_index, SplitNode::Leaf { pane_id, pane });
+        *flexes = next_flexes;
+        return Some((split_id, previous_flexes));
+    }
+    for child in children.iter_mut() {
+        if let Some(result) = insert_sibling_leaf(child, target, axis, pane_id, new_pane) {
+            return Some(result);
+        }
+    }
+    None
 }
 
 fn collect_max_ids(node: &SplitNode, max_pane: &mut u64, max_split: &mut u64) {
@@ -404,5 +529,35 @@ mod tests {
         let flexes = normalize_flexes([1.0, 3.0]);
         assert!((flexes.iter().sum::<f32>() - 1.0).abs() < 1e-5);
         assert!(flexes[1] > flexes[0]);
+    }
+
+    #[test]
+    fn splitting_the_first_of_two_rebalances_to_three_equal_shares() {
+        let (previous, next, new_index) = sibling_flex_plan(0, &[0.5, 0.5]);
+        assert_eq!(new_index, 1);
+        assert_eq!(previous, vec![0.5, 0.0, 0.5]);
+        assert_eq!(next.len(), 3);
+        for flex in &next {
+            assert!((flex - 1.0 / 3.0).abs() < 1e-6);
+        }
+        assert!((next.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn splitting_the_last_of_two_rebalances_to_three_equal_shares() {
+        let (previous, next, new_index) = sibling_flex_plan(1, &[0.5, 0.5]);
+        assert_eq!(new_index, 2);
+        assert_eq!(previous, vec![0.5, 0.5, 0.0]);
+        assert_eq!(next, vec![1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]);
+    }
+
+    #[test]
+    fn splitting_a_dragged_axis_re_equalizes_without_keeping_manual_ratios() {
+        let (previous, next, new_index) = sibling_flex_plan(1, &[0.3, 0.7]);
+        assert_eq!(new_index, 2);
+        assert_eq!(previous, vec![0.3, 0.7, 0.0]);
+        for flex in &next {
+            assert!((flex - 1.0 / 3.0).abs() < 1e-6);
+        }
     }
 }

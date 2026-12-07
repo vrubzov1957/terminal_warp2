@@ -9,6 +9,8 @@ use nexus_domain::RequestId;
 use nexus_intelligence::CancellationToken;
 use serde::Deserialize;
 use std::{
+    cmp::{Ordering, Reverse},
+    collections::BinaryHeap,
     fs::File,
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
@@ -292,7 +294,11 @@ fn scan_paths(
     truncated: &mut bool,
 ) -> SearchCompletionState {
     let normalized_query = query.to_lowercase();
-    let mut batch = Vec::with_capacity(DEFAULT_BATCH_SIZE);
+    // Quick Open ranks the whole tree, so keep only the best `max_results` candidates in a
+    // bounded heap instead of buffering every path in a large checkout.
+    let capacity = request.max_results.max(1);
+    let mut ranked = BinaryHeap::<Reverse<ScoredPath>>::with_capacity(capacity);
+    let mut dropped = false;
     let mut builder = WalkBuilder::new(&request.root);
     builder
         .hidden(!request.include_hidden)
@@ -310,11 +316,7 @@ fn scan_paths(
         let Ok(entry) = entry else {
             continue;
         };
-        if entry.path() == request.root
-            || !entry
-                .file_type()
-                .is_some_and(|kind| kind.is_file() || kind.is_dir())
-        {
+        if entry.path() == request.root || !entry.file_type().is_some_and(|kind| kind.is_file()) {
             continue;
         }
         let Ok(relative_path) = entry.path().strip_prefix(&request.root) else {
@@ -323,23 +325,56 @@ fn scan_paths(
         if is_sensitive_relative_path(relative_path) {
             continue;
         }
-        let Some(leaf_name) = relative_path.file_name().and_then(|value| value.to_str()) else {
+        let Some(score) = path_match_score(&normalized_query, relative_path) else {
             continue;
         };
-        if !path_matches(&normalized_query, &leaf_name.to_lowercase()) {
-            continue;
+        let display = relative_path.to_string_lossy().into_owned();
+        let candidate = ScoredPath {
+            score,
+            depth: relative_path.components().count(),
+            length: display.len(),
+            lowercase: display.to_lowercase(),
+            relative_path: relative_path.to_path_buf(),
+            display,
+        };
+        if ranked.len() < capacity {
+            ranked.push(Reverse(candidate));
+        } else if ranked.peek().is_some_and(|worst| candidate > worst.0) {
+            ranked.pop();
+            ranked.push(Reverse(candidate));
+            dropped = true;
+        } else {
+            dropped = true;
         }
-        let display = relative_path.to_string_lossy();
-        let preview = display.to_string();
-        if !accept_match(request, preview.len(), sent, preview_bytes, truncated) {
+    }
+    if dropped {
+        *truncated = true;
+    }
+
+    let mut ordered = ranked
+        .into_iter()
+        .map(|Reverse(candidate)| candidate)
+        .collect::<Vec<_>>();
+    // Best match first: exact/prefix leaf hits, then directory segments, then path substrings.
+    ordered.sort_unstable_by(|left, right| right.cmp(left));
+    let mut batch = Vec::with_capacity(DEFAULT_BATCH_SIZE);
+    for candidate in ordered {
+        if !accept_match(
+            request,
+            candidate.display.len(),
+            sent,
+            preview_bytes,
+            truncated,
+        ) {
             return SearchCompletionState::Completed;
         }
+        let display = candidate.display;
         batch.push(WorkspaceSearchMatch {
             id: Uuid::new_v5(&Uuid::NAMESPACE_URL, display.as_bytes()),
-            relative_path: relative_path.to_path_buf(),
+            relative_path: candidate.relative_path,
             line: None,
             column: None,
-            preview,
+            preview: display,
             match_start: None,
             match_end: None,
             source: SearchResultSource::PathWalk,
@@ -368,13 +403,93 @@ fn scan_paths(
     SearchCompletionState::Completed
 }
 
-fn path_matches(query: &str, candidate: &str) -> bool {
-    let candidate = candidate.to_lowercase();
-    query
-        .split_whitespace()
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-        .all(|token| candidate.contains(&token.to_lowercase()))
+struct ScoredPath {
+    score: i64,
+    depth: usize,
+    length: usize,
+    lowercase: String,
+    relative_path: PathBuf,
+    display: String,
+}
+
+impl Ord for ScoredPath {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.score
+            .cmp(&other.score)
+            .then_with(|| other.depth.cmp(&self.depth))
+            .then_with(|| other.length.cmp(&self.length))
+            .then_with(|| other.lowercase.cmp(&self.lowercase))
+    }
+}
+
+impl PartialOrd for ScoredPath {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Eq for ScoredPath {}
+
+impl PartialEq for ScoredPath {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+/// Score a workspace path against the query, or reject it.
+///
+/// Like the quick-open pickers in mainstream terminals, the whole relative path participates:
+/// typing `workspace` finds `crates/nexus-workspace-search/src/lib.rs` even though the file name
+/// does not contain the token. Hits on the file name outrank hits on parent directories so the
+/// obvious result stays on top. Every whitespace-separated token must match; scattered
+/// subsequences ("drea" inside a long unrelated name) do not.
+fn path_match_score(query: &str, relative_path: &Path) -> Option<i64> {
+    let display = relative_path.to_string_lossy().to_lowercase();
+    let leaf = relative_path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .map(str::to_lowercase)
+        .unwrap_or_default();
+    let stem = relative_path
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .map_or_else(|| leaf.clone(), str::to_lowercase);
+    let segments = relative_path
+        .iter()
+        .filter_map(|segment| segment.to_str())
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>();
+    let mut score = 0_i64;
+    let mut tokens = 0_usize;
+    for token in query.split_whitespace() {
+        let token = token.to_lowercase();
+        if token.is_empty() {
+            continue;
+        }
+        tokens += 1;
+        let token_score = if leaf == token || stem == token {
+            1_600
+        } else if leaf.starts_with(&token) {
+            1_200
+        } else if leaf.contains(&token) {
+            900
+        } else if segments.iter().any(|segment| segment == &token) {
+            650
+        } else if segments.iter().any(|segment| segment.starts_with(&token)) {
+            450
+        } else if segments.iter().any(|segment| segment.contains(&token)) {
+            300
+        } else if display.contains(&token) {
+            150
+        } else {
+            return None;
+        };
+        score += token_score;
+    }
+    if tokens == 0 {
+        return None;
+    }
+    Some(score)
 }
 
 fn spawn_ripgrep(request: &WorkspaceSearchRequest, query: &str) -> std::io::Result<Child> {
@@ -870,15 +985,39 @@ mod tests {
     }
 
     #[test]
-    fn path_matching_is_scoped_to_the_leaf_name() {
-        assert!(path_matches("func", "function_helpers.rs"));
-        assert!(path_matches("FUNC", "function_helpers.rs"));
-        assert!(path_matches("foo bar", "foo_bar_worker.py"));
-        assert!(!path_matches(
-            "drea",
-            "dc4858629ab8_recreate_youtubeaudio_table_if_missing.py"
-        ));
-        assert!(!path_matches("func", "service.py"));
+    fn path_matching_uses_the_full_relative_path_and_ranks_leaf_hits_first() {
+        assert!(path_match_score("func", Path::new("function_helpers.rs")).is_some());
+        assert!(path_match_score("FUNC", Path::new("function_helpers.rs")).is_some());
+        assert!(path_match_score("foo bar", Path::new("foo_bar_worker.py")).is_some());
+        assert!(
+            path_match_score(
+                "workspace",
+                Path::new("crates/nexus-workspace-search/src/lib.rs")
+            )
+            .is_some(),
+            "a parent directory token must match like mainstream quick-open pickers"
+        );
+        assert!(
+            path_match_score(
+                "drea",
+                Path::new("dc4858629ab8_recreate_youtubeaudio_table_if_missing.py")
+            )
+            .is_none(),
+            "scattered subsequences must not match"
+        );
+        assert!(path_match_score("func", Path::new("service.py")).is_none());
+
+        let leaf = path_match_score("workspace", Path::new("crates/nexus-ui/src/workspace.rs"))
+            .expect("leaf token");
+        let directory = path_match_score(
+            "workspace",
+            Path::new("crates/nexus-workspace-search/src/lib.rs"),
+        )
+        .expect("directory token");
+        assert!(
+            leaf > directory,
+            "file-name hits must rank above parent-directory hits: {leaf} vs {directory}"
+        );
 
         let root = tempdir().expect("tempdir");
         fs::create_dir_all(root.path().join("app/features/summarization")).expect("mkdir");
@@ -887,9 +1026,16 @@ mod tests {
             "print('no path-name match')\n",
         )
         .expect("write");
-        fs::write(root.path().join("function_helpers.rs"), "// helper\n").expect("write");
+        fs::create_dir_all(root.path().join("docs/workspace_notes")).expect("mkdir");
+        fs::write(
+            root.path().join("docs/workspace_notes/readme.md"),
+            "notes\n",
+        )
+        .expect("write");
+        fs::write(root.path().join("workspace.rs"), "// helper\n").expect("write");
 
-        let mut request = WorkspaceSearchRequest::interactive(root.path().to_path_buf(), "func");
+        let mut request =
+            WorkspaceSearchRequest::interactive(root.path().to_path_buf(), "workspace");
         request.mode = WorkspaceSearchMode::Path;
         let (tx, rx) = flume::bounded(8);
         let mut sent = 0;
@@ -897,7 +1043,7 @@ mod tests {
         let mut truncated = false;
         let state = scan_paths(
             &request,
-            "func",
+            "workspace",
             Instant::now() + Duration::from_secs(1),
             &tx,
             &mut sent,
@@ -905,16 +1051,20 @@ mod tests {
             &mut truncated,
         );
         drop(tx);
-        let matches = rx
+        let paths = rx
             .into_iter()
             .flat_map(|batch| batch.matches)
+            .map(|found| found.relative_path)
             .collect::<Vec<_>>();
 
         assert_eq!(state, SearchCompletionState::Completed);
-        assert_eq!(matches.len(), 1);
         assert_eq!(
-            matches[0].relative_path,
-            PathBuf::from("function_helpers.rs")
+            paths,
+            vec![
+                PathBuf::from("workspace.rs"),
+                PathBuf::from("docs/workspace_notes/readme.md"),
+            ],
+            "full-path matches are ranked and only files are offered"
         );
     }
 

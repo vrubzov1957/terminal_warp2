@@ -1390,26 +1390,59 @@ impl AlacrittySurface {
     pub fn frame_for_viewport(&self) -> TerminalSurfaceFrame {
         let mut state = self.inner.lock();
         rebalance_grid_budget(&mut state);
-        let lines = Arc::new(snapshot_viewport_rows(&state.term));
-        let modes = terminal_modes(*state.term.mode());
-        let cursor = terminal_cursor_position(&state.term);
-        let damage = take_damage(&mut state.term);
-        TerminalSurfaceFrame {
-            revision: state.revision,
-            block_id: state.active_block,
-            output_start_line: 0,
-            output_total_lines: lines.len(),
-            lines,
-            columns: u16::try_from(state.term.columns()).unwrap_or(u16::MAX),
-            modes,
-            cursor,
-            damage,
-            truncated_before: false,
-            // Capture-mode snapshots have their own single-entry revision cache upstream.
-            changed_rows: None,
-            parent_revision: 0,
-            previous_line_count: 0,
-        }
+        viewport_frame_locked(&mut state)
+    }
+
+    /// Non-blocking variant of [`Self::frame_for_active_block`].
+    ///
+    /// The PTY resize worker holds the same mutex while it reflows history. A UI paint must never
+    /// wait behind that work: returning `None` lets the pane keep its cached frame and retry on
+    /// the next presented animation frame.
+    #[must_use]
+    pub fn try_frame_for_active_block(
+        &self,
+        max_live_lines: usize,
+    ) -> Option<TerminalSurfaceFrame> {
+        let mut state = self.inner.try_lock()?;
+        rebalance_grid_budget(&mut state);
+        Some(frame_for_block_locked(
+            &mut state,
+            max_live_lines,
+            false,
+            None,
+            false,
+        ))
+    }
+
+    /// Non-blocking variant of [`Self::frame_for_viewport`].
+    #[must_use]
+    pub fn try_frame_for_viewport(&self) -> Option<TerminalSurfaceFrame> {
+        let mut state = self.inner.try_lock()?;
+        rebalance_grid_budget(&mut state);
+        Some(viewport_frame_locked(&mut state))
+    }
+}
+
+fn viewport_frame_locked(state: &mut TerminalSurfaceState) -> TerminalSurfaceFrame {
+    let lines = Arc::new(snapshot_viewport_rows(&state.term));
+    let modes = terminal_modes(*state.term.mode());
+    let cursor = terminal_cursor_position(&state.term);
+    let damage = take_damage(&mut state.term);
+    TerminalSurfaceFrame {
+        revision: state.revision,
+        block_id: state.active_block,
+        output_start_line: 0,
+        output_total_lines: lines.len(),
+        lines,
+        columns: u16::try_from(state.term.columns()).unwrap_or(u16::MAX),
+        modes,
+        cursor,
+        damage,
+        truncated_before: false,
+        // Capture-mode snapshots have their own single-entry revision cache upstream.
+        changed_rows: None,
+        parent_revision: 0,
+        previous_line_count: 0,
     }
 }
 
@@ -2432,6 +2465,34 @@ impl TerminalSurfaceHandle {
             SurfaceHandleInner::Alacritty(surface) => surface.frame_for_viewport(),
             #[cfg(feature = "vt-ghostty")]
             SurfaceHandleInner::Ghostty(surface) => surface.frame_for_viewport(),
+        }
+    }
+
+    /// Non-blocking active-block frame. `None` means the surface is busy (typically a PTY
+    /// resize/reflow held by the resize worker); the caller should keep its cached frame.
+    #[must_use]
+    pub fn try_frame_for_active_block(
+        &self,
+        max_live_lines: usize,
+    ) -> Option<TerminalSurfaceFrame> {
+        match &self.inner {
+            SurfaceHandleInner::Alacritty(surface) => {
+                surface.try_frame_for_active_block(max_live_lines)
+            }
+            #[cfg(feature = "vt-ghostty")]
+            SurfaceHandleInner::Ghostty(surface) => {
+                surface.try_frame_for_active_block(max_live_lines)
+            }
+        }
+    }
+
+    /// Non-blocking viewport frame; see [`Self::try_frame_for_active_block`].
+    #[must_use]
+    pub fn try_frame_for_viewport(&self) -> Option<TerminalSurfaceFrame> {
+        match &self.inner {
+            SurfaceHandleInner::Alacritty(surface) => surface.try_frame_for_viewport(),
+            #[cfg(feature = "vt-ghostty")]
+            SurfaceHandleInner::Ghostty(surface) => surface.try_frame_for_viewport(),
         }
     }
 }

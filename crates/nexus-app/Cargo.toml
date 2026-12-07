@@ -21,6 +21,8 @@ skills = ["nexus-ui/skills"]
 vt-ghostty = ["nexus-ui/vt-ghostty"]
 # Opt-in Cactus/Needle composer recommendations; the default build schedules none.
 cactus = ["nexus-ui/cactus"]
+# Opt-in right-hand side panel (live hosts, project workspaces, AI chat). Off by default.
+side-panel = ["nexus-ui/side-panel"]
 
 [dependencies]
 anyhow.workspace = true

@@ -5,7 +5,9 @@
 #![cfg_attr(not(unix), allow(dead_code, unused_imports))]
 
 use crate::{
-    model::{AuthPrompt, AuthPromptKind, PasswordReference, PromptId, SshEvent, SshHostId},
+    model::{
+        AuthPrompt, AuthPromptKind, ConnectionId, PasswordReference, PromptId, SshEvent, SshHostId,
+    },
     runtime::{private_tempdir, validate_unix_socket_path},
 };
 use flume::Sender;
@@ -66,6 +68,7 @@ impl PromptRouter {
 impl AskpassBroker {
     pub fn start(
         host_id: SshHostId,
+        connection_id: Option<ConnectionId>,
         password_reference: &PasswordReference,
         event_tx: Sender<SshEvent>,
         prompt_router: &Arc<PromptRouter>,
@@ -115,6 +118,7 @@ impl AskpassBroker {
                             let _ = event_tx.try_send(SshEvent::AuthenticationPrompt(AuthPrompt {
                                 id: PromptId::new(),
                                 host_id,
+                                connection_id,
                                 kind,
                                 message: prompt_text,
                                 deadline: Instant::now() + ASKPASS_TIMEOUT,
@@ -132,6 +136,7 @@ impl AskpassBroker {
                         let event = SshEvent::AuthenticationPrompt(AuthPrompt {
                             id: prompt_id,
                             host_id,
+                            connection_id,
                             kind,
                             message: prompt_text,
                             deadline: Instant::now() + ASKPASS_TIMEOUT,
@@ -316,6 +321,7 @@ mod tests {
         };
         let broker = AskpassBroker::start(
             SshHostId::new(),
+            None,
             &password_reference,
             event_tx,
             &prompt_router,

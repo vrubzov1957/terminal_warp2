@@ -138,6 +138,200 @@ def list_app_captures(directory: Path) -> list[dict]:
     return captures
 
 
+def seed_ssh_keys(home: Path, source: Path) -> None:
+    """Copy the minimal SSH client state so a real remote host can be reached."""
+    target = home / ".ssh"
+    target.mkdir(parents=True, exist_ok=True)
+    for name in ("config", "known_hosts"):
+        candidate = source / name
+        if candidate.is_file():
+            shutil.copy2(candidate, target / name)
+    for candidate in source.glob("id_*"):
+        if candidate.is_file():
+            destination = target / candidate.name
+            shutil.copy2(candidate, destination)
+            destination.chmod(0o600)
+
+
+def seed_ssh_host(home: Path, spec: str) -> None:
+    """Write one managed file-backed host into the isolated app data directory.
+
+    `spec` is `label=user@host[:port]`. The on-disk shape matches
+    `crates/nexus-ssh/src/store.rs` (`HostFile` + `HostFile.workspace` manifest).
+    """
+    import datetime
+    import uuid
+
+    label, _, address = spec.partition("=")
+    if not label or not address:
+        raise SystemExit(f"invalid --seed-ssh-host {spec!r}; expected label=user@host[:port]")
+    user, _, host_port = address.rpartition("@")
+    hostname, _, port_text = host_port.partition(":")
+    port = int(port_text) if port_text else 22
+    if not user or not hostname:
+        raise SystemExit(f"invalid --seed-ssh-host {spec!r}; expected label=user@host[:port]")
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    stamp = [
+        now.year,
+        now.timetuple().tm_yday,
+        now.hour,
+        now.minute,
+        now.second,
+        now.microsecond * 1000,
+        0,
+        0,
+        0,
+    ]
+    stamp_text = ",\n    ".join(str(part) for part in stamp)
+    data = (
+        home
+        / "Library"
+        / "Application Support"
+        / "dev.nexus.NexusTerminal"
+        / "infrastructure"
+        / "default"
+    )
+    hosts = data / "hosts"
+    hosts.mkdir(parents=True, exist_ok=True)
+    (data / "nexus.workspace.toml").write_text(
+        "schema_version = 1\n"
+        f'workspace_id = "{uuid.uuid4()}"\n'
+        'name = "Nexus SSH Hosts"\n\n'
+        "[paths]\n"
+        'hosts = "hosts"\n',
+        encoding="utf-8",
+    )
+    host_id = uuid.uuid4()
+    slug = "".join(character if character.isalnum() else "-" for character in label.lower())
+    (hosts / f"{slug}.{host_id.hex[:8]}.host.toml").write_text(
+        "schema_version = 1\n"
+        f'id = "{host_id}"\n'
+        f'label = "{label}"\n'
+        f'hostname = "{hostname}"\n'
+        f"port = {port}\n"
+        f'username = "{user}"\n'
+        "tags = []\n"
+        "favorite = false\n"
+        'auth_mode = "auto"\n'
+        'remote_mode = "enhanced"\n'
+        'host_key_policy = "ask"\n'
+        f"created_at = [\n    {stamp_text},\n]\n"
+        f"updated_at = [\n    {stamp_text},\n]\n",
+        encoding="utf-8",
+    )
+
+
+def math_seconds(milliseconds: int) -> float:
+    return max(0, milliseconds) / 1000.0
+
+
+def app_data_dir(home: Path) -> Path:
+    """Return the app data directory the isolated process will use.
+
+    macOS uses `~/Library/Application Support/dev.nexus.NexusTerminal`; the harness also sets
+    `XDG_DATA_HOME`, which is where `directories` looks on Linux. Both are derived from the
+    isolated HOME, so every path stays inside the test tree.
+    """
+    if sys.platform == "darwin":
+        return home / "Library" / "Application Support" / "dev.nexus.NexusTerminal"
+    return home / ".local" / "share" / "dev.nexus.NexusTerminal"
+
+
+def seed_project_workspace(home: Path, spec: str) -> Path:
+    """Create `<root>/.nexus/workspace.toml` and register it in the isolated registry.
+
+    `spec` is `PATH` or `NAME=PATH` (the name defaults to the directory name). The on-disk
+    definition and the SQLite row mirror `crates/nexus-project-workspace`: the Workspaces side
+    panel lists the seeded workspace on first launch, and opening it re-validates the config and
+    re-registers it. The definition is deliberately execution-free (no env, no startup steps,
+    default local session), so it does not require a trust prompt.
+    """
+    import sqlite3
+    import uuid
+
+    name, separator, raw_path = spec.partition("=")
+    if not separator:
+        name, raw_path = "", spec
+    if not raw_path.strip():
+        raise SystemExit(f"invalid --seed-project-workspace {spec!r}; expected [NAME=]PATH")
+
+    root = Path(raw_path).expanduser().resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    config_dir = root / ".nexus"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    config_path = config_dir / "workspace.toml"
+
+    workspace_id = None
+    if config_path.is_file():
+        for line in config_path.read_text(encoding="utf-8").splitlines():
+            key, _, value = line.partition("=")
+            if key.strip() == "workspace_id":
+                workspace_id = value.strip().strip('"')
+                break
+    label = (name or root.name or "Project Workspace").strip()
+    if not workspace_id:
+        workspace_id = str(uuid.uuid4())
+        config_path.write_text(
+            "schema_version = 1\n"
+            f'workspace_id = "{workspace_id}"\n'
+            f'name = "{label}"\n'
+            'description = "Seeded by the visual harness"\n',
+            encoding="utf-8",
+        )
+
+    database = app_data_dir(home) / "project-workspaces.sqlite3"
+    database.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(database)
+    try:
+        connection.executescript(
+            "CREATE TABLE IF NOT EXISTS project_workspace_registry ("
+            " workspace_id TEXT PRIMARY KEY NOT NULL,"
+            " root_path TEXT NOT NULL,"
+            " config_path TEXT NOT NULL,"
+            " name_cache TEXT NOT NULL,"
+            " icon_cache TEXT,"
+            " trust_state TEXT NOT NULL,"
+            " execution_digest TEXT,"
+            " pinned INTEGER NOT NULL DEFAULT 0,"
+            " last_opened_at_ms INTEGER,"
+            " last_seen_at_ms INTEGER,"
+            " invalid INTEGER NOT NULL DEFAULT 0"
+            ");"
+            "CREATE UNIQUE INDEX IF NOT EXISTS project_workspace_registry_root_idx"
+            " ON project_workspace_registry(root_path);"
+        )
+        now_ms = int(time.time() * 1000)
+        connection.execute(
+            "INSERT INTO project_workspace_registry("
+            "workspace_id, root_path, config_path, name_cache, icon_cache, trust_state,"
+            " execution_digest, pinned, last_opened_at_ms, last_seen_at_ms, invalid"
+            ") VALUES(?,?,?,?,?,?,?,?,?,?,?)"
+            " ON CONFLICT(workspace_id) DO UPDATE SET"
+            " root_path=excluded.root_path, config_path=excluded.config_path,"
+            " name_cache=excluded.name_cache, trust_state='trusted',"
+            " last_opened_at_ms=excluded.last_opened_at_ms,"
+            " last_seen_at_ms=excluded.last_seen_at_ms, invalid=0",
+            (
+                workspace_id,
+                str(root),
+                str(config_path),
+                label,
+                None,
+                "trusted",
+                None,
+                0,
+                now_ms,
+                now_ms,
+                0,
+            ),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    return root
+
+
 @dataclass
 class Session:
     binary: Path
@@ -146,7 +340,14 @@ class Session:
     capture_dir: Path
     commands: list[str] = field(default_factory=list)
     actions: list[str] = field(default_factory=list)
+    inputs: list[str] = field(default_factory=list)
     resize_spec: str | None = None
+    input_delay_ms: int = 700
+    command_startup_ms: int = 2500
+    command_delay_ms: int = 1500
+    action_startup_ms: int = 2500
+    action_delay_ms: int = 1500
+    topology_path: Path | None = None
     chunks: list[bytes] = field(default_factory=list)
     capture_interval_ms: int = 500
     capture_limit: int = 240
@@ -184,12 +385,20 @@ class Session:
             NEXUS_VISUAL_TEST_CAPTURE_INTERVAL_MS=str(self.capture_interval_ms),
             NEXUS_VISUAL_TEST_CAPTURE_LIMIT=str(self.capture_limit),
             NEXUS_VISUAL_TEST_COMMANDS="\n".join(self.commands),
-            NEXUS_VISUAL_TEST_COMMAND_STARTUP_MS="2500",
-            NEXUS_VISUAL_TEST_COMMAND_DELAY_MS="1500",
+            NEXUS_VISUAL_TEST_COMMAND_STARTUP_MS=str(self.command_startup_ms),
+            NEXUS_VISUAL_TEST_COMMAND_DELAY_MS=str(self.command_delay_ms),
             NEXUS_VISUAL_TEST_ACTIONS="\n".join(self.actions),
-            NEXUS_VISUAL_TEST_ACTION_STARTUP_MS="2500",
-            NEXUS_VISUAL_TEST_ACTION_DELAY_MS="1500",
+            NEXUS_VISUAL_TEST_ACTION_STARTUP_MS=str(self.action_startup_ms),
+            NEXUS_VISUAL_TEST_ACTION_DELAY_MS=str(self.action_delay_ms),
+            NEXUS_VISUAL_TEST_INPUT="\n".join(self.inputs),
+            NEXUS_VISUAL_TEST_INPUT_STARTUP_MS="2500",
+            NEXUS_VISUAL_TEST_INPUT_DELAY_MS=str(self.input_delay_ms),
             **({"NEXUS_VISUAL_TEST_RESIZE": self.resize_spec} if self.resize_spec else {}),
+            **(
+                {"NEXUS_VISUAL_TEST_TOPOLOGY_PATH": str(self.topology_path)}
+                if self.topology_path
+                else {}
+            ),
             RUST_LOG="nexus_session=debug,nexus_terminal=debug,nexus_ui=info,nexus_app=info",
         )
         pid, master = pty.fork()
@@ -271,6 +480,54 @@ def log_tail(path: Path) -> str:
         return handle.read().decode(errors="replace")
 
 
+def read_topology(path: Path) -> dict | None:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def topology_summary(topology: dict | None) -> dict | None:
+    """Compare only what survives a restart deterministically.
+
+    Non-active tabs stay dormant after restore until the user opens them, so their leaf list is
+    not materialized yet. The active tab is the meaningful round-trip: count, kinds, focus and
+    title.
+    """
+    if not topology:
+        return None
+    tabs = topology.get("tabs", [])
+    active_index = topology.get("active_tab", 0)
+    active = next((tab for tab in tabs if tab.get("index") == active_index), None)
+    panes = active.get("panes", []) if active else []
+    return {
+        "tab_count": len(tabs),
+        "active_tab": active_index,
+        "active_title": active.get("title") if active else None,
+        "active_pinned": active.get("pinned") if active else None,
+        "pane_count": len(panes),
+        "kinds": [pane.get("kind") for pane in panes],
+        "projects": [pane.get("project") for pane in panes],
+        "drafts": [pane.get("draft") for pane in panes],
+        "focused_pane": active.get("focused_pane") if active else None,
+    }
+
+
+def compare_restored(before: dict | None, after: dict | None) -> tuple[bool, list[str]]:
+    first = topology_summary(before)
+    second = topology_summary(after)
+    if first is None:
+        return False, ["run 1 never wrote a topology manifest"]
+    if second is None:
+        return False, ["run 2 never wrote a topology manifest"]
+    differences = [
+        f"{key}: {first.get(key)!r} -> {second.get(key)!r}"
+        for key in first
+        if first.get(key) != second.get(key)
+    ]
+    return not differences, differences
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", default="/tmp/nexus-visual", help="output directory")
@@ -287,6 +544,82 @@ def main() -> int:
         default=[],
         help="workspace action dispatched by name (repeatable, sent 1.5 s apart)",
     )
+    parser.add_argument(
+        "--input",
+        action="append",
+        default=[],
+        help=(
+            "synthetic input item, repeatable: key:ctrl-t, type:query, click:X,Y, move:X,Y "
+            "(coordinates are GPUI window points, screenshot pixels / 2 on Retina)"
+        ),
+    )
+    parser.add_argument(
+        "--input-delay-ms",
+        type=int,
+        default=700,
+        help="delay between synthetic input items",
+    )
+    parser.add_argument(
+        "--seed-ssh",
+        nargs="?",
+        const="~/.ssh",
+        help="copy SSH config/known_hosts/private keys from this directory into the isolated HOME",
+    )
+    parser.add_argument(
+        "--seed-ssh-host",
+        action="append",
+        default=[],
+        metavar="LABEL=USER@HOST[:PORT]",
+        help="write one managed SSH host into the isolated HOME (repeatable)",
+    )
+    parser.add_argument(
+        "--side-panel",
+        action="store_true",
+        help=(
+            "the binary was built with the opt-in `side-panel` feature; allow "
+            "toggle-side-panel/open-ai-panel/open-session-launcher actions"
+        ),
+    )
+    parser.add_argument(
+        "--seed-project-workspace",
+        action="append",
+        default=[],
+        metavar="[NAME=]PATH",
+        help=(
+            "create PATH/.nexus/workspace.toml and register it in the isolated "
+            "project-workspace SQLite registry (repeatable)"
+        ),
+    )
+    parser.add_argument(
+        "--seed-history",
+        action="append",
+        default=[],
+        help="command written to the isolated shell history before launch (repeatable)",
+    )
+    parser.add_argument(
+        "--command-startup-ms",
+        type=int,
+        default=2500,
+        help="delay before the first --command is submitted",
+    )
+    parser.add_argument(
+        "--command-delay-ms",
+        type=int,
+        default=1500,
+        help="delay between --command submissions",
+    )
+    parser.add_argument(
+        "--action-startup-ms",
+        type=int,
+        default=2500,
+        help="delay before the first --action is dispatched",
+    )
+    parser.add_argument(
+        "--action-delay-ms",
+        type=int,
+        default=1500,
+        help="delay between --action dispatches",
+    )
     parser.add_argument("--wait", type=float, default=8.0, help="seconds before the first screenshot")
     parser.add_argument(
         "--screenshot",
@@ -300,6 +633,17 @@ def main() -> int:
         type=float,
         default=7.0,
         help="seconds after launch when --resize is applied",
+    )
+    parser.add_argument(
+        "--relaunch",
+        action="store_true",
+        help="start a second run on the same isolated HOME and assert the restored topology",
+    )
+    parser.add_argument(
+        "--relaunch-wait",
+        type=float,
+        default=8.0,
+        help="seconds before the restored-run screenshot",
     )
     parser.add_argument("--keep-home", action="store_true", help="keep the isolated HOME tree")
     parser.add_argument(
@@ -316,6 +660,26 @@ def main() -> int:
     )
     args = parser.parse_args()
 
+    if not args.side_panel:
+        skipped = [
+            action
+            for action in args.action
+            if action in {"toggle-side-panel", "open-ai-panel", "open-session-launcher"}
+        ]
+        if skipped:
+            args.action = [action for action in args.action if action not in skipped]
+            print(
+                "[visual-test] skipping side-panel actions for the default build "
+                f"(no side-panel feature): {', '.join(skipped)}",
+                file=sys.stderr,
+            )
+        if args.seed_project_workspace:
+            print(
+                "[visual-test] note: project workspaces are only reachable when the binary is "
+                "built with the side-panel feature (--side-panel)",
+                file=sys.stderr,
+            )
+
     binary = Path(args.binary).expanduser().resolve()
     if not binary.is_file():
         print(f"[visual-test] missing binary: {binary}", file=sys.stderr)
@@ -326,6 +690,21 @@ def main() -> int:
     if home.exists():
         shutil.rmtree(home)
     home.mkdir(parents=True)
+    if args.seed_history:
+        # The picker merges Nexus history with the shell's own history files. Seeding them here
+        # keeps the visual run independent of the developer's real `~/.zsh_history`.
+        seed = "\n".join(args.seed_history) + "\n"
+        (home / ".zsh_history").write_text(seed, encoding="utf-8")
+        (home / ".bash_history").write_text(seed, encoding="utf-8")
+    if args.seed_ssh:
+        seed_ssh_keys(home, Path(args.seed_ssh).expanduser())
+    for spec in args.seed_ssh_host:
+        seed_ssh_host(home, spec)
+    seeded_project_workspaces = [
+        str(seed_project_workspace(home, spec)) for spec in args.seed_project_workspace
+    ]
+    for workspace_root in seeded_project_workspaces:
+        print(f"[visual-test] seeded project workspace {workspace_root}")
     log_path = out / "application.log"
 
     shots = [("initial", args.wait)]
@@ -358,7 +737,14 @@ def main() -> int:
         capture_dir=capture_dir,
         commands=list(args.command),
         actions=list(args.action),
+        inputs=list(args.input),
         resize_spec=resize_spec,
+        input_delay_ms=max(50, args.input_delay_ms),
+        command_startup_ms=max(0, args.command_startup_ms),
+        command_delay_ms=max(50, args.command_delay_ms),
+        action_startup_ms=max(0, args.action_startup_ms),
+        action_delay_ms=max(50, args.action_delay_ms),
+        topology_path=out / "topology-run1.json",
         capture_interval_ms=max(1, args.capture_interval_ms),
         capture_limit=max(1, args.capture_limit),
     )
@@ -373,7 +759,11 @@ def main() -> int:
     sent = [
         {
             "command": command,
-            "scheduled_at": round(2.5 + index * 1.5, 2),
+            "scheduled_at": round(
+                math_seconds(args.command_startup_ms)
+                + index * math_seconds(args.command_delay_ms),
+                2,
+            ),
         }
         for index, command in enumerate(args.command)
     ]
@@ -417,6 +807,83 @@ def main() -> int:
         "final_rss_bytes": (session.rss_samples[-1] if session.rss_samples else None),
     }
     captures = list_app_captures(capture_dir)
+    restored: dict | None = None
+    if args.relaunch:
+        before = read_topology(out / "topology-run1.json")
+        restored_capture_dir = out / "app-captures-restored"
+        if restored_capture_dir.exists():
+            shutil.rmtree(restored_capture_dir)
+        restored_capture_dir.mkdir(parents=True)
+        restored_log = out / "application-restored.log"
+        restored_session = Session(
+            binary=binary,
+            home=home,
+            log_path=restored_log,
+            capture_dir=restored_capture_dir,
+            resize_spec=resize_spec,
+            input_delay_ms=max(50, args.input_delay_ms),
+            command_startup_ms=max(0, args.command_startup_ms),
+            command_delay_ms=max(50, args.command_delay_ms),
+            action_startup_ms=max(0, args.action_startup_ms),
+            action_delay_ms=max(50, args.action_delay_ms),
+            topology_path=out / "topology-run2.json",
+            capture_interval_ms=max(1, args.capture_interval_ms),
+            capture_limit=max(1, args.capture_limit),
+        )
+        print(f"[visual-test] relaunching {binary} on the same HOME={home}")
+        restored_started_wall = time.time()
+        started_ok = restored_session.start()
+        restored_window = None
+        restored_screenshot: dict = {"name": "restored", "ok": False}
+        if started_ok:
+            restored_started = time.monotonic()
+            deadline = time.monotonic() + 20.0
+            while time.monotonic() < deadline:
+                restored_window = window_for_pid(restored_session.pid)
+                if restored_window:
+                    break
+                time.sleep(0.5)
+            target = max(0.0, restored_started + args.relaunch_wait - time.monotonic())
+            if target:
+                time.sleep(target)
+            source = app_capture_at(
+                restored_capture_dir,
+                restored_started_wall,
+                time.monotonic() - restored_started,
+            )
+            if source is not None:
+                path = out / "restored.png"
+                shutil.copyfile(source, path)
+                restored_screenshot = {
+                    "name": "restored",
+                    "path": str(path),
+                    "source": str(source),
+                    "ok": True,
+                    "at": round(time.monotonic() - restored_started, 2),
+                }
+            else:
+                print("[visual-test] no self-capture from the restored run", file=sys.stderr)
+        restored_exit = restored_session.stop()
+        after = read_topology(out / "topology-run2.json")
+        matches, differences = compare_restored(before, after)
+        restored = {
+            "screenshot": restored_screenshot,
+            "window": restored_window,
+            "topology_path": str(out / "topology-run2.json"),
+            "topology": after,
+            "before": topology_summary(before),
+            "after": topology_summary(after),
+            "matches_run1": matches,
+            "differences": differences,
+            "captures": len(list_app_captures(restored_capture_dir)),
+            "exit_status": restored_exit,
+            "log_tail": log_tail(restored_log),
+        }
+        if not matches:
+            print(
+                "[visual-test] restored topology differs: " + "; ".join(differences),
+                file=sys.stderr,
+            )
     manifest = {
         "format": "nexus-terminal.visual-test/1",
         "binary": str(binary),
@@ -427,14 +894,33 @@ def main() -> int:
         "window": window,
         "commands": sent,
         "actions": [
-            {"action": action, "scheduled_at": round(2.5 + index * 1.5, 2)}
+            {
+                "action": action,
+                "scheduled_at": round(
+                    math_seconds(args.action_startup_ms)
+                    + index * math_seconds(args.action_delay_ms),
+                    2,
+                ),
+            }
             for index, action in enumerate(args.action)
         ],
+        "inputs": [
+            {
+                "input": item,
+                "scheduled_at": round(
+                    2.5 + index * (max(50, args.input_delay_ms) / 1000), 2
+                ),
+            }
+            for index, item in enumerate(args.input)
+        ],
+        "seeded_project_workspaces": seeded_project_workspaces,
+        "side_panel_feature": args.side_panel,
         "app_captures": captures,
         "screenshots": screenshots,
         "memory": memory,
         "exit_status": exit_status,
         "log_tail": log_tail(log_path),
+        "restored": restored,
         "home_retained": args.keep_home,
     }
     manifest_path = out / "manifest.json"
@@ -444,9 +930,15 @@ def main() -> int:
         print(f"[visual-test] app captures: {len(captures)} frame(s) in {capture_dir}")
     if any(s["ok"] for s in screenshots):
         print("[visual-test] screenshots: " + ", ".join(s["path"] for s in screenshots if s["ok"]))
+    if restored and restored["screenshot"]["ok"]:
+        print(f"[visual-test] restored screenshot: {restored['screenshot']['path']}")
 
     if window is None or not captures:
         status = 3
+    elif args.relaunch and not (
+        restored and restored["screenshot"]["ok"] and restored["matches_run1"]
+    ):
+        status = 4
     else:
         status = 0
     if not args.keep_home:

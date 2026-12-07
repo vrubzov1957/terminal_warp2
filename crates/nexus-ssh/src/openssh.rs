@@ -484,6 +484,7 @@ impl ConnectionBroker {
         let _ = fs::remove_file(&socket_path);
         let askpass = AskpassBroker::start(
             host.id,
+            Some(connection_id),
             &PasswordReference::for_host(host),
             self.event_tx.clone(),
             &self.prompt_router,

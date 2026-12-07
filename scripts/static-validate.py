@@ -294,6 +294,75 @@ def iteration_151_contracts() -> None:
             fail(f"iteration-151 contract: missing chrome icon {asset!r}")
 
 
+def iteration_152_contracts() -> None:
+    """Guard kind-aware splits, restore, the Hosts page, harness and compact search."""
+    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(encoding="utf-8", errors="replace")
+    actions = (ROOT / "crates/nexus-ui/src/actions.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    split_tree = (ROOT / "crates/nexus-ui/src/split_tree.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    visual_test = (ROOT / "scripts/visual_test.py").read_text(encoding="utf-8", errors="replace")
+
+    for marker in (
+        "restore_ssh_split_tab",
+        "restore_project_split_tab",
+        "install_restored_split",
+        "write_visual_test_topology",
+        "open_history_action",
+        "open_quick_open_action",
+        "begin_async_ssh_split",
+        "new_pane_like",
+        "ssh_connection_status",
+        "ssh_pane_label_for_connection",
+        "reconnect_ssh_pane",
+        "replace_pane_entity",
+        "save_config_async",
+    ):
+        if marker not in workspace:
+            fail(f"iteration-152 contract: workspace marker lost ({marker!r})")
+    for marker in (
+        "picker_is_composer_inverted",
+        "open_history_overlay",
+        "open_quick_open_overlay",
+        "session_command",
+        "native-picker-overlay",
+        "INSTALLED_FONT_FAMILIES",
+    ):
+        if marker not in pane:
+            fail(f"iteration-152 contract: pane marker lost ({marker!r})")
+    if "picker-centered-scrim" in pane:
+        fail("iteration-152 contract: the centered search scrim returned; search is composer-attached")
+    for marker in ("OpenHostsManager", '"open-hosts"'):
+        if marker not in actions:
+            fail(f"iteration-152 contract: action marker lost ({marker!r})")
+    ssh_model = (ROOT / "crates/nexus-ssh/src/model.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    if "pub connection_id: Option<ConnectionId>" not in ssh_model:
+        fail("iteration-152 contract: AuthPrompt lost its connection id")
+    for marker in ("split_at", "sibling_flex_plan", "SplitOutcome", "replace_pane"):
+        if marker not in split_tree:
+            fail(f"iteration-152 contract: split marker lost ({marker!r})")
+    for surface in (
+        "crates/nexus-session/src/terminal_surface.rs",
+        "crates/nexus-session/src/ghostty_surface.rs",
+    ):
+        text = (ROOT / surface).read_text(encoding="utf-8", errors="replace")
+        for marker in ("try_frame_for_active_block", "try_frame_for_viewport"):
+            if marker not in text:
+                fail(f"iteration-152 contract: non-blocking frame read lost in {surface!r}")
+    for marker in ("--relaunch", "--seed-history", "topology-run2.json"):
+        if marker not in visual_test:
+            fail(f"iteration-152 contract: harness marker lost ({marker!r})")
+    if not (ROOT / "crates/nexus-ui/assets/icons/tab-project.svg").is_file():
+        fail("iteration-152 contract: missing project tab icon")
+
+
 def rust_source_sanity() -> None:
     unfinished = re.compile(r"\b(?:todo|unimplemented)!\s*\(|panic!\s*\(\s*\"not implemented", re.I)
     rust_paths = [
@@ -1124,6 +1193,7 @@ def main() -> int:
     iteration_148_contracts()
     iteration_149_contracts()
     iteration_151_contracts()
+    iteration_152_contracts()
     rust_source_sanity()
     required_assets()
     shell_syntax()

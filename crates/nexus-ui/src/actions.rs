@@ -1,5 +1,30 @@
 use gpui::{App, KeyBinding, Window, actions};
 use gpui_component::input::{Enter, SelectAll as InputSelectAll};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
+
+/// Pending action→first-render probe for the visual harness.
+///
+/// Self-capture itself costs ~100 ms per frame, so frame mtimes cannot measure interaction
+/// latency. The harness sets `NEXUS_VISUAL_TEST_LATENCY=1`; `dispatch_named_action` records the
+/// dispatch instant and `WorkspaceView::render` logs the elapsed time on the next frame.
+static VISUAL_ACTION_PROBE: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+static VISUAL_LATENCY_ENABLED: OnceLock<bool> = OnceLock::new();
+
+fn visual_latency_enabled() -> bool {
+    *VISUAL_LATENCY_ENABLED.get_or_init(|| std::env::var_os("NEXUS_VISUAL_TEST_LATENCY").is_some())
+}
+
+/// Consume the pending probe and return `(action, milliseconds)`.
+#[must_use]
+pub fn take_visual_action_probe() -> Option<(String, f64)> {
+    if !visual_latency_enabled() {
+        return None;
+    }
+    let mut probe = VISUAL_ACTION_PROBE.lock().ok()?;
+    let (name, at) = probe.take()?;
+    Some((name, at.elapsed().as_secs_f64() * 1_000.0))
+}
 
 actions!(
     nexus_prompt,
@@ -61,6 +86,7 @@ actions!(
         ToggleSidePanel,
         OpenAiPanel,
         OpenSessionLauncher,
+        OpenHostsManager,
         ToggleFullScreen,
         IncreaseTextSize,
         DecreaseTextSize,
@@ -253,6 +279,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         ["workspace", "home"],
         ShowTerminal
     ),
+    #[cfg(feature = "side-panel")]
     command!(
         "open-session-launcher",
         "Toggle Hosts / SSH",
@@ -260,11 +287,19 @@ pub const COMMANDS: &[CommandSpec] = &[
         OpenSessionLauncher
     ),
     command!(
+        "open-hosts",
+        "Open Hosts",
+        ["hosts", "ssh", "inventory"],
+        OpenHostsManager
+    ),
+    #[cfg(feature = "side-panel")]
+    command!(
         "toggle-side-panel",
         "Toggle Side Panel",
         ["workspaces", "ai", "ssh"],
         ToggleSidePanel
     ),
+    #[cfg(feature = "side-panel")]
     command!(
         "open-ai-panel",
         "Open AI Panel",
@@ -314,6 +349,11 @@ pub fn command_for(id: &str) -> Option<&'static CommandSpec> {
 /// same action handlers as a menu item or a key binding without synthesising pointer coordinates.
 /// Returns `false` for an unknown name so the harness can fail loudly.
 pub fn dispatch_named_action(name: &str, window: &mut Window, cx: &mut App) -> bool {
+    if visual_latency_enabled()
+        && let Ok(mut probe) = VISUAL_ACTION_PROBE.lock()
+    {
+        *probe = Some((name.to_owned(), Instant::now()));
+    }
     if let Some(command) = command_for(name) {
         window.dispatch_action(command.action(), cx);
         return true;
@@ -340,11 +380,15 @@ pub fn init(cx: &mut App) {
         // palette-only.
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-r", OpenHistory, Some("NexusPrompt")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("ctrl-r", OpenHistory, Some("NexusPrompt")),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-r", OpenHistory, Some("NexusPrompt")),
         KeyBinding::new("ctrl-r", OpenHistory, Some("NexusOverlay")),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-t", OpenQuickOpen, Some("NexusPrompt")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("ctrl-t", OpenQuickOpen, Some("NexusPrompt")),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-t", OpenQuickOpen, Some("NexusPrompt")),
         KeyBinding::new("ctrl-space", OpenCompletion, Some("NexusPrompt")),
@@ -472,8 +516,11 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-k", ClearVisualHistory, Some("NexusWorkspace")),
         KeyBinding::new("cmd-up", PreviousBlock, Some("NexusWorkspace")),
         KeyBinding::new("cmd-down", NextBlock, Some("NexusWorkspace")),
+        #[cfg(feature = "side-panel")]
         KeyBinding::new("cmd-shift-s", ToggleSidePanel, Some("NexusWorkspace")),
+        #[cfg(feature = "side-panel")]
         KeyBinding::new("cmd-shift-a", OpenAiPanel, Some("NexusWorkspace")),
+        #[cfg(feature = "side-panel")]
         KeyBinding::new("cmd-shift-n", OpenSessionLauncher, Some("NexusWorkspace")),
         KeyBinding::new("ctrl-=", IncreaseTextSize, Some("NexusWorkspace")),
         KeyBinding::new("ctrl--", DecreaseTextSize, Some("NexusWorkspace")),
@@ -530,12 +577,15 @@ pub fn init(cx: &mut App) {
         // therefore more specific than the normal prompt bindings and route list
         // navigation/acceptance to the open picker without a second text field.
         KeyBinding::new("ctrl-r", OpenHistory, Some("NexusOverlay && Input")),
+        KeyBinding::new("cmd-r", OpenHistory, Some("NexusOverlay && Input")),
         KeyBinding::new(
             "cmd-shift-f",
             OpenWorkspaceSearch,
             Some("NexusOverlay && Input"),
         ),
         KeyBinding::new("cmd-o", OpenQuickOpen, Some("NexusOverlay && Input")),
+        KeyBinding::new("ctrl-t", OpenQuickOpen, Some("NexusOverlay && Input")),
+        KeyBinding::new("cmd-t", OpenQuickOpen, Some("NexusOverlay && Input")),
         KeyBinding::new("up", PickerPrevious, Some("NexusOverlay && Input")),
         KeyBinding::new("down", PickerNext, Some("NexusOverlay && Input")),
         KeyBinding::new("enter", PickerAccept, Some("NexusOverlay && Input")),
@@ -624,6 +674,33 @@ mod tests {
             "toggle-notifications",
         ] {
             assert!(COMMANDS.iter().any(|command| command.id == id), "{id}");
+        }
+    }
+
+    #[cfg(not(feature = "side-panel"))]
+    #[test]
+    fn side_panel_commands_are_absent_from_the_default_build() {
+        for id in [
+            "toggle-side-panel",
+            "open-ai-panel",
+            "open-session-launcher",
+        ] {
+            assert!(
+                command_for(id).is_none(),
+                "{id} must not be a palette command when the side-panel feature is off"
+            );
+        }
+    }
+
+    #[cfg(feature = "side-panel")]
+    #[test]
+    fn side_panel_commands_exist_when_the_feature_is_enabled() {
+        for id in [
+            "toggle-side-panel",
+            "open-ai-panel",
+            "open-session-launcher",
+        ] {
+            assert!(command_for(id).is_some(), "{id}");
         }
     }
 }

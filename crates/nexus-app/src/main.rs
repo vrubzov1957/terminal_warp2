@@ -489,6 +489,8 @@ fn open_main_window(
     install_visual_test_resize(handle, cx);
     #[cfg(feature = "visual-test-capture")]
     install_visual_test_actions(handle, cx);
+    #[cfg(feature = "visual-test-capture")]
+    install_visual_test_input(handle, cx);
     Ok(handle)
 }
 
@@ -651,6 +653,133 @@ fn install_visual_test_actions(handle: WindowHandle<Root>, cx: &mut App) {
         }
     })
     .detach();
+}
+
+/// Synthesise pointer and keyboard input for the visual harness.
+///
+/// `NEXUS_VISUAL_TEST_INPUT` is newline-separated and supports:
+/// `key:ctrl-t`, `type:src/workspace`, `click:720,350`, `move:720,350`.
+/// Coordinates are GPUI window points (the self-capture image is 2x on Retina). This exercises
+/// the real hit-testing/focus/keybinding paths instead of calling action handlers directly.
+///
+/// Input is dispatched from `Window::defer` rather than inside `WindowHandle::update`: the latter
+/// keeps the root view borrowed, and key/mouse handlers that notify the root panic with
+/// "cannot update Root while it is already being updated".
+#[cfg(feature = "visual-test-capture")]
+fn install_visual_test_input(handle: WindowHandle<Root>, cx: &mut App) {
+    use std::time::Duration;
+
+    let Ok(script) = std::env::var("NEXUS_VISUAL_TEST_INPUT") else {
+        return;
+    };
+    let startup_ms = std::env::var("NEXUS_VISUAL_TEST_INPUT_STARTUP_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(2_500);
+    let delay_ms = std::env::var("NEXUS_VISUAL_TEST_INPUT_DELAY_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(700)
+        .max(50);
+    let items = script
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(ToOwned::to_owned)
+        .collect::<Vec<_>>();
+    if items.is_empty() {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        cx.background_executor()
+            .timer(Duration::from_millis(startup_ms))
+            .await;
+        for item in items {
+            let Some((kind, payload)) = item.split_once(':') else {
+                tracing::warn!(%item, "visual-test input has no kind prefix");
+                continue;
+            };
+            let kind = kind.to_owned();
+            let payload = payload.to_owned();
+            let result = handle.update(cx, move |_, window, cx| {
+                window.defer(cx, move |window, cx| {
+                    dispatch_visual_input(&kind, &payload, window, cx);
+                });
+            });
+            if let Err(error) = result {
+                tracing::debug!(%error, "visual-test window closed; stopping input");
+                break;
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(delay_ms))
+                .await;
+        }
+    })
+    .detach();
+}
+
+#[cfg(feature = "visual-test-capture")]
+fn dispatch_visual_input(kind: &str, payload: &str, window: &mut gpui::Window, cx: &mut gpui::App) {
+    use gpui::{Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
+
+    match kind {
+        "key" => match Keystroke::parse(payload) {
+            Ok(keystroke) => {
+                window.dispatch_keystroke(keystroke, cx);
+            }
+            Err(error) => tracing::warn!(%payload, %error, "invalid keystroke"),
+        },
+        "type" => {
+            for character in payload.chars() {
+                window.dispatch_keystroke(
+                    Keystroke {
+                        modifiers: Modifiers::none(),
+                        key: character.to_string(),
+                        key_char: Some(character.to_string()),
+                    },
+                    cx,
+                );
+            }
+        }
+        "move" | "click" => {
+            let mut parts = payload.split(',');
+            let x = parts
+                .next()
+                .and_then(|value| value.trim().parse::<f32>().ok());
+            let y = parts
+                .next()
+                .and_then(|value| value.trim().parse::<f32>().ok());
+            let (Some(x), Some(y)) = (x, y) else {
+                tracing::warn!(%payload, "invalid pointer coordinates");
+                return;
+            };
+            let position = gpui::point(gpui::px(x), gpui::px(y));
+            window.simulate_mouse_move(position, cx);
+            if kind == "click" {
+                let modifiers = Modifiers::none();
+                window.dispatch_event(
+                    PlatformInput::MouseDown(MouseDownEvent {
+                        button: MouseButton::Left,
+                        position,
+                        modifiers,
+                        click_count: 1,
+                        first_mouse: false,
+                    }),
+                    cx,
+                );
+                window.dispatch_event(
+                    PlatformInput::MouseUp(MouseUpEvent {
+                        button: MouseButton::Left,
+                        position,
+                        modifiers,
+                        click_count: 1,
+                    }),
+                    cx,
+                );
+            }
+        }
+        other => tracing::warn!(%other, "unknown visual-test input kind"),
+    }
 }
 
 /// Drive the shell from the visual test harness.

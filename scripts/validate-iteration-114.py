@@ -39,12 +39,12 @@ check('public shell-history parser is explicitly must_use',
       '#[must_use]\npub fn parse_shell_history_bytes' in intel)
 
 # Re-audit of research plan / Warp-inspired boundaries.
-check('path provider remains contiguous leaf-name-only',
-      'fn path_matches' in search
-      and 'file_name()' in search
+check('path provider matches contiguous full-path tokens and ranks leaf hits',
+      'fn path_match_score' in search
+      and 'relative_path.to_string_lossy().to_lowercase()' in search
       and 'drea' in search
-      and 'path_matches("func", "function_helpers.rs")' in search
-      and 'let Some(leaf_name) = relative_path.file_name()' in search)
+      and 'path_match_score("func", Path::new("function_helpers.rs"))' in search
+      and 'let mut ranked = BinaryHeap' in search)
 check('path row highlighting also uses contiguous ranges rather than fuzzy subsequences',
       'let primary_match_ranges = contiguous_query_ranges(&primary, query);' in pane
       and 'workspace_search_path_highlights_only_contiguous_leaf_tokens' in pane)
