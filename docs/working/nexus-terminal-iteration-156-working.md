@@ -394,6 +394,7 @@ is in §12.6 and in `docs/iteration_reports/nexus-terminal-iteration-156-report.
 | visual proof `/tmp/nexus-visual-156-final2` | exit 0; daemon PID `61567` reused; `matches_run1: true`; `differences: []` |
 | app-quit proof `/tmp/nexus-visual-156-final3` | exit 0; Dock-style quit (`NEXUS_VISUAL_TEST_QUIT_AFTER_MS`); same daemon PID; live ping block |
 | helper-app proof `/tmp/nexus-visual-156-helper2` | exit 0; plist `ProgramArguments` points at `Nexus Server.app/Contents/MacOS/nexus-daemon`; app log `queued daemon bootstrap app`; same daemon PID `11005` after AppKit quit; `matches_run1: true`; `differences: []`; `ping` reached `icmp_seq=19` in `restored.png` |
+| installed release `/Applications/Nexus Terminal.app` | package/codesign pass; daemon `13974` launched from nested `Nexus Server.app`; quit left daemon+job alive; relaunch kept `13974` and attached client id 2 to session `664d98a2-…` |
 
 The visual proof's run 1 and run 2 both show the live `Running` block for
 `printf 'ATTACH-156-LIVE\n'; sleep 60`. Run 2 renders the daemon's record rather than the archive's

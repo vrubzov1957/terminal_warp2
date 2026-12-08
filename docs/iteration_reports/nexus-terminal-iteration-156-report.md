@@ -201,6 +201,15 @@ Two harness runs share the same isolated `HOME` and `NEXUS_SESSION_BACKEND=daemo
 - `/tmp/nexus-visual-156-final3` is the earlier quit proof (same behavior, daemon PID `81561`); it
   used the disclaimed direct spawn and is retained as the regression baseline.
 
+The packaged build was then installed and checked end to end: `scripts/package-macos.sh` produced
+`/Applications/Nexus Terminal.app` with the nested `Nexus Server.app` and
+`codesign --verify --deep --strict` passed. Launching it started daemon PID `13974` from
+`…/Nexus Server.app/Contents/MacOS/nexus-daemon` under job
+`dev.nexus.NexusTerminal.daemon.2bc2d21ca4f4075e`; `osascript … quit` left that daemon and the job
+alive with only `client disconnected` in its log. Relaunching created a second GUI process
+(`14134`) while the daemon stayed `13974`; the log shows `client connected` id 2 for the same
+session `664d98a2-…`, i.e. the relaunched GUI reattached to the live pane.
+
 ## Not done and limitations
 
 - **`nexus` CLI** is not implemented here; its contract and MVP commands live in
