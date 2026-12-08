@@ -62,9 +62,18 @@ evidence.
     the scene's own row grid (`ceil`/`floor`). A row that does not fit entirely is dropped and the
     sub-row stays a blank inset until a whole row fits. Line mode only; smooth mode keeps pixel
     rows.
-11. **Contracts — done.** `iteration_154_contracts()` guards the scroll mode, the theme file (41 Rex
+11. **Configured line height is normalized to the painted grid — done.** `font_size ×
+    line_height` is often fractional (the real config uses 12 × 1.22 = 14.64), while GPUI snaps
+    every laid-out length to a whole device pixel (14.5 at 2x). The raw product was used for the
+    list viewport, chrome, scene rows and the overlay clip, so a full 14.5-high output row was
+    considered "not one whole row" and was dropped: the command showed, the output stayed blank.
+    `normalize_terminal_row_height` applies the same half-toward-zero rule as `Window::pixel_snap`,
+    and `TimelineVirtualRenderState::row_height` carries that single value into the list viewport,
+    block chrome, output rows, direct-scene overlay, PTY cell height and hit testing. Any in-range
+    line-height now renders; the composer and Settings preview keep their own text metrics.
+12. **Contracts — done.** `iteration_154_contracts()` guards the scroll mode, the theme file (41 Rex
     entries, 16 ANSI colors, UI tokens), the rails/mode cards/typography markers, the current-mode
-    label, the 12 icons and the row-grid/chrome/overlay-clip markers.
+    label, the 12 icons and the row-grid/chrome/overlay-clip/row-normalization markers.
 
 ## Verification
 
@@ -72,7 +81,7 @@ evidence.
 |---|---|
 | `cargo fmt --all -- --check` (1.99.1) | passed |
 | `cargo check --workspace --all-targets` | passed |
-| `cargo test --workspace` | 794 passed, 0 failed |
+| `cargo test --workspace` | 795 passed, 0 failed |
 | `cargo clippy --workspace --all-targets -- -D warnings` | passed |
 | `python3 scripts/static-validate.py` | passed, including `iteration_154_contracts()` |
 | Unit: `iteration_154_line_scroll_quantizes_and_carries_remainder` | passed; sign, remainder, notched ×3 and item-phase snap |
@@ -88,9 +97,13 @@ evidence.
 | Visual: wrapped command header (5 rows) | `/tmp/nexus-visual-154aw/wrap.png` |
 | Measured prepaint item heights (row 12) | only 0, 12 and 36 px; no non-row multiple |
 | Pixel rhythm (2x BMP, `scripts/measure-timeline-bands.py`) | command/output bands 36 px apart (1.5 rows), output rows exactly 24 px apart |
-| Unit: chrome bands round up to whole rows | passed (251 nexus-ui tests) |
+| Unit: chrome bands round up to whole rows | passed (252 nexus-ui tests) |
 | Unit: status/gap/diagnostics are exact row spans | passed at 8–20 px rows |
 | Unit: partial rows are clipped from the scene overlay | passed; aligned rows unchanged, cut top/bottom rows dropped, slack never painted |
+| Unit: row height normalizes to the device-pixel grid | passed; 12×1.22 → 14.5 at 2x / 15.0 at 1x, 12×1.20 → 14.5 / 14.0, floor and invalid scales handled |
+| Visual: real `line_height = 1.22` before | `/tmp/nexus-visual-154bi/short.png`; command visible, output blank (`h=14.500`, `row=14.640`) |
+| Visual: real `line_height = 1.22` after | `/tmp/nexus-visual-154bj/short.png`; `alpha/beta/gamma` visible (`h=14.500`, `row=14.500`, clip 14.5) |
+| Visual: partial row with the real 14.5 px row | `/tmp/nexus-visual-154bk/shot.png`; bands 29 device px apart, last full band `1048..1067`, divider `1106`, blank inset |
 | Visual: scrollbar click reproduction | before `/tmp/nexus-visual-154bb/shot.png` (`302` cut); after `/tmp/nexus-visual-154bc/shot.png` (`301` whole, blank inset) |
 | Visual: tail and wheel regression | `/tmp/nexus-visual-154bd/tail.png`, `/tmp/nexus-visual-154be/wheel.png`; last band ≈15 device px above the divider, rows 24 px apart |
 | Pixel measurement after the fix | last output band `1073..1088`, divider `1104`; no band crosses the edge; top row `264` whole |
@@ -117,7 +130,9 @@ every event and moved whole rows. No dropped frames or stalls were recorded.
 - The classic/capture surface keeps its own alignment and scrolling; the row grid is a Blocks
   (timeline) property.
 - A plain completed block has a zero-height footer row; a block with details keeps one row and a
-  running block keeps the rounded reserve. Output rows always stay one full row.
+  running block keeps the rounded reserve. Output rows always stay one full row. The effective
+  row is normalized to the device-pixel grid, so any in-range `line_height` is safe; the raw
+  `font_size × line_height` is no longer used for timeline geometry.
 - A short session is bottom-pinned: the empty space sits above the content, not below. The
   classic surface was not re-aligned in this pass; only the timeline viewport is quantized.
 

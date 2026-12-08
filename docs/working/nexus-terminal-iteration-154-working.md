@@ -351,6 +351,7 @@ shell + animation.
 | Service band is one row | done | the block status band (`cwd · duration · exit`) is exactly **one** terminal row (`TIMELINE_BLOCK_HEADER_STATUS_ROWS`). The muted service text is nudged to the lower part of its row (`15%` of the row, ≈2 px at the default 12 px row) so a couple of pixels of air sit above the divider; the status dot, compact funnel, syntax control and `⋮` menu stay centred in the same one-row band. The band height and the grid are unchanged |
 | Command breathing room is a whole row | done | the command container gets half a row of padding above and below (`row / 2 + row / 2 == row`), so the visible gap is half a row instead of the too-tight zero or the too-airy full row. The header item grows by exactly one whole row and stays on the grid. `TIMELINE_BLOCK_COMMAND_GAP_ROWS` remains `0` as an explicit no-op knob. The diagnostics pill is one row with a one-row bottom margin. This follows how modern terminals expose cell-height/leading with vertically centred glyphs (Ghostty `adjust-cell-height`, kitty `modify_font cell_height`) but keeps the row unit fixed and predictable for scrolling |
 | Footer/running reserve stay on the grid | done | a plain completed block has no footer content and its footer row collapses to **0**; a block with details keeps one row and a running block keeps the rounded reserve. `timeline_chrome_height` keeps those bands on whole rows, so neither the collapsed footer nor the running placeholder can shift the next block |
+| Configured line height is normalized to the painted grid | done | `normalize_terminal_row_height` snaps `font_size × line_height` to the device-pixel grid GPUI lays out on (half-toward-zero, the same rule as `Window::pixel_snap`) and `TimelineVirtualRenderState::row_height` carries that one value into the list viewport, block chrome, output rows, direct-scene overlay, PTY cell height and hit testing. Reproduced with the real config `font_size = 12`, `line_height = 1.22`: the raw product is 14.64 while the painted row is 14.5, so the row clip rejected every 14.5-high output scene and `ls` text vanished although its space was reserved. At 2x the normalized row is 14.5; at 1x it is 15.0. Any in-range line-height now renders without a sub-pixel mismatch. The composer and Settings preview keep their own text metrics |
 | Partial edge rows are never painted | done | `terminal_scene_row_clip` clips the pane-level direct terminal scene to the row-quantized list height and to the scene's own row grid (`ceil` at the top, `floor` at the bottom). A row that does not fit entirely is dropped and the sub-row stays a blank inset. This covers scrollbar drags and keyboard paging, which still leave `offset_in_item` off the grid: the list's own clip does not apply to the sibling overlay, so without this the last item painted its glyph row into the slack above the composer and the composer cut it in half. Line mode only; smooth mode keeps pixel rows |
 | Static contract | done | `iteration_154_contracts` guards config, the theme JSON (41 Rex + 3 compatibility), the rails, the mode cards, the current-mode label, the 12 icons, and the line-scroll/row-grid/overlay-clip markers |
 
@@ -361,8 +362,8 @@ shell + animation.
 | `cargo fmt --all -- --check` | passed | pinned 1.99.1 toolchain |
 | `cargo check --workspace --all-targets` | passed | all members |
 | `cargo test -p nexus-domain` | passed | 77 tests |
-| `cargo test -p nexus-ui` | passed | 251 tests, including the sign/snap/chrome-row/partial-row cases |
-| `cargo test --workspace` | passed | 794 passed, 0 failed |
+| `cargo test -p nexus-ui` | passed | 252 tests, including the sign/snap/chrome-row/partial-row/row-normalization cases |
+| `cargo test --workspace` | passed | 795 passed, 0 failed |
 | `cargo clippy --workspace --all-targets -- -D warnings` | passed | one pre-existing `map_unwrap_or` in `nexus-session` fixed mechanically |
 | `python3 scripts/static-validate.py` | passed | iteration-154 contract included |
 | visual harness, `seq 1 20000` | passed | `/tmp/nexus-visual-154z/tail.png`: first visible row `19963` is fully visible, last row `20000` is fully visible, no clipped row at either edge |
@@ -380,6 +381,10 @@ shell + animation.
 | visual harness, scrollbar click (reproduction) | passed | `/tmp/nexus-visual-154bb/shot.png` before the fix: the last item crossed the list edge and `302` was painted with its bottom cut by the composer. `/tmp/nexus-visual-154bc/shot.png` after: `301` is the last full row, the partial row is gone and the sub-row above the divider is a blank inset |
 | pixel measurement, partial-row inset | passed | `scripts/measure-timeline-bands.py` on `154bc`: output bands stay 24 device px apart, the last band is `1073..1088`, the divider is at `1104`; no band crosses it. The top row `264` is whole with a blank sub-row above it |
 | visual harness, tail and wheel regression | passed | `/tmp/nexus-visual-154bd/tail.png` and `/tmp/nexus-visual-154be/wheel.png`: the last output band ends `≈15` device px above the divider, every output row is 24 device px apart, no clipped edge row |
+| unit, `iteration_154_row_height_normalizes_to_the_device_pixel_grid` | passed | 12×1.22 → 14.5 at 2x / 15.0 at 1x; 12×1.20 → 14.5 / 14.0; 12×1.15 → 14.0 at 2x; exact 15 stays 15; the 8 px floor and invalid scales are handled |
+| visual harness, real config `line_height = 1.22` before | passed (reproduction) | `/tmp/nexus-visual-154bi/short.png`: the command is visible but `alpha/beta/gamma` are missing. The debug scene log showed `h=14.500` while `row=14.640`, so every scene was rejected as "not one whole row" |
+| visual harness, real config after normalization | passed | `/tmp/nexus-visual-154bj/short.png`: `alpha`, `beta`, `gamma` render; the scene log now reports `h=14.500 row=14.500 clip=Some(14.5)` |
+| visual harness, partial row with the real row | passed | `/tmp/nexus-visual-154bk/shot.png`, scrollbar click after `seq 1 600`: output bands are 29 device px apart, the last band is `1048..1067`, the divider is at `1106`, no band crosses it; the top row is whole with a sub-row inset |
 
 ### 13.6 Visual evidence (final set)
 
@@ -392,6 +397,9 @@ shell + animation.
 - `/tmp/nexus-visual-154bb/shot.png` — reproduction before the overlay clip: `302` is cut by the composer.
 - `/tmp/nexus-visual-154bc/shot.png` — after the overlay clip: `301` is whole, the partial row is a blank inset.
 - `/tmp/nexus-visual-154bd/tail.png`, `/tmp/nexus-visual-154be/wheel.png` — tail and wheel views keep whole first/last rows.
+- `/tmp/nexus-visual-154bi/short.png` — real `line_height = 1.22` before normalization: command visible, output missing.
+- `/tmp/nexus-visual-154bj/short.png` — after normalization: output visible with the 14.5 px painted row.
+- `/tmp/nexus-visual-154bk/shot.png` — 14.5 px row with a scrollbar click: last full row then a blank sub-row inset.
 - `/tmp/nexus-visual-154m/theme-switch.png` — Alpine Milk selected in the light slot; the saved notice.
 - `/tmp/nexus-visual-154n/theme-abyssal.png` — Abyssal Trench selected; chrome accent changes live.
 - `/tmp/nexus-visual-154o/pane-hover.png` — active header plus the hovered inactive header, empty slot otherwise.

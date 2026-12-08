@@ -78,6 +78,22 @@ wrapped three-row command), and 2x pixel measurements show command/output bands 
 slack, the snapped position would look "scrolled up" to the new-output follower and auto-follow
 would stop after the first gesture.
 
+### 3-normalized. One row height, normalized to the layout grid
+
+The user-facing line-height is a ratio (`font_size × line_height`), but GPUI snaps every
+laid-out length to a whole device pixel. The real config `font_size = 12`, `line_height = 1.22`
+therefore paints 14.5 CSS px per row at 2x while the raw product is 14.64. Using the raw product
+for the list viewport, chrome or row clipping made the geometry disagree with the painted items:
+a full 14.5 px output row failed the "one whole row" test and was dropped, so a command showed
+while its output was blank.
+
+`normalize_terminal_row_height` applies GPUI's half-toward-zero device-pixel rule to the product
+and the pane stores it once per render. `TimelineVirtualRenderState::row_height` carries that
+value to the virtual list viewport, block chrome, output rows, direct-scene overlay, PTY cell
+height and hit testing. The composer and Settings preview keep their own text metrics. At 2x the
+1.22 config normalizes to 14.5; at 1x to 15.0. Any in-range line-height therefore renders without
+a sub-pixel mismatch.
+
 ### 3a. The direct scene overlay clips to whole rows at the list edge
 
 Quantizing the list is not enough on its own. Terminal glyphs are painted by a pane-level canvas
@@ -163,6 +179,9 @@ Visual evidence: `/tmp/nexus-visual-154z/tail.png` shows `19963` fully visible a
   while a scrollbar drag or keyboard page is in progress. A row that does not fit entirely is
   dropped and the sub-row is a blank inset. The only content allowed in the bottom inset is a
   short block footer, which is chrome rather than output.
+- The configured line-height is a suggestion, not a layout unit: the effective terminal row is
+  normalized to the device-pixel grid and used consistently, so a value such as 1.22 cannot make
+  the row quantizer and the painted items disagree.
 - Resizing changes the row count only when the viewport crosses a row boundary.
 - Smooth mode still exists, but inside the row-quantized viewport; switching back to line mode
   snaps on the next wheel event.

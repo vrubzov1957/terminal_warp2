@@ -1180,6 +1180,25 @@ fn timeline_chrome_height(base: f32, row: Pixels) -> Pixels {
     px((base / row).ceil().max(1.0) * row)
 }
 
+/// Normalize the configured terminal row to the device-pixel grid GPUI lays out on.
+///
+/// `font_size * line_height` is often fractional (12 × 1.22 = 14.64), while GPUI snaps every
+/// laid-out length to a whole device pixel (14.5 at 2x). Using the raw product for the list
+/// viewport, chrome or row clipping makes the geometry disagree with the painted items by a
+/// fraction of a pixel per row; across a viewport that is enough to reject a whole row. The
+/// timeline must use this normalized row everywhere instead of multiplying the two config values.
+fn normalize_terminal_row_height(font_size: f32, line_height: f32, scale: f32) -> Pixels {
+    let raw = (font_size * line_height).max(8.0);
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    // Match GPUI's `round_half_toward_zero(raw * scale) / scale`.
+    let snapped = ((raw * scale) - 0.5).ceil();
+    px((snapped / scale).max(1.0))
+}
+
 /// Zero or more whole terminal rows as pixels. Chrome that is *by design* a number of rows
 /// (the block status band, the command/output gap, the diagnostics pill) must use this instead
 /// of a raw `pt_/pb_/py_` value: a few stray pixels above each body would shift every following
@@ -3839,7 +3858,8 @@ struct TimelineVirtualRenderState {
     emoji_font_family: Option<SharedString>,
     nerd_font_family: Option<SharedString>,
     font_size: f32,
-    line_height: f32,
+    /// Device-pixel-normalized terminal row height; all timeline row geometry uses this.
+    row_height: Pixels,
     ui_zoom: f32,
     terminal_cell_width: Pixels,
     glyph_typography_signature: u64,
@@ -5003,6 +5023,9 @@ pub struct PaneView {
     timeline_list: ListState,
     /// Sub-row pixels carried between wheel events in `line` scroll mode.
     line_scroll_remainder: f32,
+    /// Config-derived terminal row height normalized to the device-pixel layout grid. Set on
+    /// every render from the window scale factor; all timeline geometry uses this one value.
+    terminal_row_height: Pixels,
     /// Available timeline height rounded down to whole visual rows. The list is shorter than
     /// the card by less than one row, so a bottom-pinned tail always starts on a row boundary
     /// and the remainder becomes the Rex-style bottom inset instead of a clipped line.
@@ -5576,6 +5599,7 @@ impl PaneView {
                 ),
             ),
             line_scroll_remainder: 0.0,
+            terminal_row_height: px(0.0),
             timeline_row_viewport: None,
             row_snap_passes: 0,
             timeline_virtual_model: Rc::new(RefCell::new(TimelineVirtualModel::default())),
@@ -6074,10 +6098,13 @@ impl PaneView {
             self.config.effective_terminal_font_size(),
         );
         self.terminal_cell_width_px = cell_width_px;
-        let cell_height_px = (self.config.effective_terminal_font_size()
-            * self.config.terminal.line_height)
-            .max(8.0);
-        let cell_height = px(cell_height_px);
+        self.terminal_row_height = normalize_terminal_row_height(
+            self.config.effective_terminal_font_size(),
+            self.config.terminal.line_height,
+            window.scale_factor(),
+        );
+        let cell_height = self.timeline_row_height();
+        let cell_height_px = f32::from(cell_height);
         let cols = stabilized_terminal_columns(
             self.last_pty_dimensions.map(|dimensions| dimensions.cols),
             f32::from(usable_width),
@@ -6158,9 +6185,7 @@ impl PaneView {
         let cell_width_px = self
             .terminal_cell_width_px
             .max(self.config.effective_terminal_font_size() * 0.60);
-        let cell_height_px = (self.config.effective_terminal_font_size()
-            * self.config.terminal.line_height)
-            .max(8.0);
+        let cell_height_px = f32::from(self.timeline_row_height());
         let changed = self.last_pty_dimensions.is_none_or(|previous| {
             pty_resize_is_material(previous, dimensions, cell_width_px, cell_height_px)
         });
@@ -13325,10 +13350,16 @@ impl PaneView {
     }
 
     fn timeline_row_height(&self) -> Pixels {
-        px(
-            (self.config.effective_terminal_font_size() * self.config.terminal.line_height)
-                .max(8.0),
-        )
+        if self.terminal_row_height > px(0.0) {
+            self.terminal_row_height
+        } else {
+            // Before the first render (or in a headless unit test) fall back to the raw row;
+            // the next render normalizes it to the window's device-pixel grid.
+            px(
+                (self.config.effective_terminal_font_size() * self.config.terminal.line_height)
+                    .max(8.0),
+            )
+        }
     }
 
     fn finish_timeline_selection(&mut self) -> bool {
@@ -13701,16 +13732,12 @@ impl PaneView {
                 if command_lines.is_empty() {
                     return Some(transcript_block.start);
                 }
-                let line_height = px((self.config.effective_terminal_font_size()
-                    * self.config.terminal.line_height)
-                    .max(1.0));
+                let line_height = self.timeline_row_height().max(px(1.0));
                 // The command text starts one status row plus half a row of command padding
                 // below the header top; hit-testing and rendering share these offsets. The old
                 // 56 px fudge landed ~16 px below the real first command row and broke
                 // command-line selection anchors (iteration 134).
-                let chrome_row = px((self.config.effective_terminal_font_size()
-                    * self.config.terminal.line_height)
-                    .max(8.0));
+                let chrome_row = self.timeline_row_height().max(px(8.0));
                 let command_top = bounds.origin.y
                     + timeline_row_span(TIMELINE_BLOCK_HEADER_STATUS_ROWS, chrome_row)
                     + chrome_row * 0.5;
@@ -13752,9 +13779,7 @@ impl PaneView {
             TimelineVirtualItem::BlockOutputRow { block, line_offset } => {
                 let line_count = 1usize;
                 let transcript_block = transcript.block(block.record.id)?;
-                let line_height = px((self.config.effective_terminal_font_size()
-                    * self.config.terminal.line_height)
-                    .max(1.0));
+                let line_height = self.timeline_row_height().max(px(1.0));
                 let relative_y = (position.y - bounds.origin.y).max(px(0.0));
                 let mut row_cursor = 0usize;
                 let mut selected_line = None;
@@ -14095,7 +14120,7 @@ impl PaneView {
         // receives input). The gate mirrors render_timeline exactly.
         let foreground_input_active = self.foreground_input_active();
         let font_size = self.config.effective_terminal_font_size();
-        let line_height = px(font_size * self.config.terminal.line_height);
+        let line_height = self.timeline_row_height();
         let (inset_x, inset_y) = capture_surface_insets(self.config.appearance.zoom);
         let scene = self.prepare_capture_scene(window, cx);
 
@@ -14129,7 +14154,7 @@ impl PaneView {
                 |_, _, _| (),
                 move |bounds, (), window, _cx| {
                     let started = Instant::now();
-                    let line_height = px(state.font_size * state.line_height);
+                    let line_height = state.row_height;
                     let content_bounds = window.content_mask().bounds;
                     let paint_stats = paint_terminal_scene_chunk_at_bounds(
                         &scene.chunk,
@@ -14347,7 +14372,7 @@ impl PaneView {
                 .clone()
                 .map(SharedString::from),
             font_size: self.config.effective_terminal_font_size(),
-            line_height: self.config.terminal.line_height,
+            row_height: self.timeline_row_height(),
             ui_zoom: self.config.appearance.zoom,
             terminal_cell_width: px(self.terminal_cell_width_px.max(1.0)),
             glyph_typography_signature: self.terminal_glyph_typography_signature(),
@@ -15488,9 +15513,7 @@ impl PaneView {
         };
         let line_count = 1usize;
 
-        let line_height = px((self.config.effective_terminal_font_size()
-            * self.config.terminal.line_height)
-            .max(1.0));
+        let line_height = self.timeline_row_height().max(px(1.0));
         let relative_y = (position.y - bounds.origin.y).max(px(0.0));
         let wrap_columns = direct_output_wrap_columns(
             block.record.is_running(),
@@ -15863,7 +15886,7 @@ impl PaneView {
                 .clone()
                 .map(SharedString::from),
             font_size: self.config.effective_terminal_font_size(),
-            line_height: self.config.terminal.line_height,
+            row_height: self.timeline_row_height(),
             ui_zoom: self.config.appearance.zoom,
             terminal_cell_width: px(self.terminal_cell_width_px.max(1.0)),
             glyph_typography_signature: self.terminal_glyph_typography_signature(),
@@ -15896,9 +15919,7 @@ impl PaneView {
         let list_render_state = Arc::clone(&render_state);
         let list_state = self.timeline_list.clone();
         #[allow(clippy::cast_precision_loss)]
-        let fallback_item_height = px((self.config.effective_terminal_font_size()
-            * self.config.terminal.line_height)
-            .max(1.0));
+        let fallback_item_height = self.timeline_row_height().max(px(1.0));
         let timeline_scrollbar_handle = TimelineScrollbarHandle::new(
             &self.timeline_list,
             self.timeline_viewport_pipeline
@@ -16185,9 +16206,7 @@ impl PaneView {
                             } else {
                                 fallback_cell_width
                             },
-                            (self.config.effective_terminal_font_size()
-                                * self.config.terminal.line_height)
-                                .max(8.0),
+                            f32::from(self.timeline_row_height()),
                             self.config.appearance.zoom,
                         ))
                     })
@@ -16777,9 +16796,7 @@ impl PaneView {
             .mx_3()
             .mt_3()
             .when(warp_running_block, |this| {
-                let row = px((self.config.effective_terminal_font_size()
-                    * self.config.terminal.line_height)
-                    .max(8.0));
+                let row = self.timeline_row_height().max(px(8.0));
                 this.min_h(timeline_chrome_height(WARP_RUNNING_BLOCK_MIN_HEIGHT, row))
             })
             .rounded_lg()
@@ -18071,10 +18088,7 @@ impl PaneView {
     /// Terminal cell height for the current typography. Shared by the capture-surface mouse
     /// mapping and the wheel-to-lines conversion so both agree with the painted grid.
     fn terminal_cell_height(&self) -> Pixels {
-        px(
-            (self.config.effective_terminal_font_size() * self.config.terminal.line_height)
-                .max(1.0),
-        )
+        self.timeline_row_height().max(px(1.0))
     }
 
     /// Grid cell under a window position on the capture surface, or `None` when the pointer is
@@ -21078,6 +21092,11 @@ impl PaneView {
 impl Render for PaneView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let render_started = Instant::now();
+        self.terminal_row_height = normalize_terminal_row_height(
+            self.config.effective_terminal_font_size(),
+            self.config.terminal.line_height,
+            window.scale_factor(),
+        );
         self.sync_pty_dimensions(window, cx);
         if self.refresh_terminal_surface_frame_for_render() {
             // The surface was busy with a resize/reflow; paint the cached frame and retry.
@@ -21367,7 +21386,7 @@ fn render_timeline_virtual_block_header(
 ) -> AnyElement {
     let record = block.record.as_ref();
     let id = record.id;
-    let chrome_row = px((state.font_size * state.line_height).max(8.0));
+    let chrome_row = state.row_height.max(px(8.0));
     let status_height = timeline_row_span(TIMELINE_BLOCK_HEADER_STATUS_ROWS, chrome_row);
     let command_gap = timeline_row_span(TIMELINE_BLOCK_COMMAND_GAP_ROWS, chrome_row);
     // Half a row above and below the command block reads as a small gap, but the two halves
@@ -22071,7 +22090,7 @@ fn render_timeline_virtual_loading_line(
         )))
         .w_full()
         .min_w_0()
-        .h(px(state.font_size * state.line_height))
+        .h(state.row_height)
         .into_any_element()
 }
 
@@ -22157,7 +22176,7 @@ fn render_timeline_virtual_display_line(
                 .items_start()
                 .w_full()
                 .min_w_0()
-                .min_h(px(state.font_size * state.line_height))
+                .min_h(state.row_height)
                 .children(row.runs.into_iter().flat_map(|run| {
                     let foreground = if run.style.inverse {
                         run.style
@@ -22212,7 +22231,7 @@ fn render_timeline_virtual_display_line(
         .min_w_0()
         .font_family(state.font_family.clone())
         .text_size(px(state.font_size))
-        .line_height(px(state.font_size * state.line_height))
+        .line_height(state.row_height)
         .children(rows)
         .into_any_element();
     (element, run_count)
@@ -22835,7 +22854,7 @@ fn render_timeline_virtual_terminal_scene_chunk(
     state: &TimelineVirtualRenderState,
     id: SharedString,
 ) -> AnyElement {
-    let line_height = px(state.font_size * state.line_height);
+    let line_height = state.row_height;
     let chunk_height = line_height * f32::from(group.visual_row_count);
     // Direct terminal chunks now contribute layout only. One pane-level canvas paints every
     // visible prepared chunk in a single scene, avoiding one GPUI canvas/paint dispatch per
@@ -23231,7 +23250,7 @@ fn render_terminal_viewport_scene_overlay(
             }
             let started = Instant::now();
             let mut paint_stats = TerminalViewportPaintStats::default();
-            let line_height = px(state.font_size * state.line_height);
+            let line_height = state.row_height;
             let font_size = px(state.font_size);
             let horizontal_inset = px(timeline_output_horizontal_padding_px(state.ui_zoom));
             let content_bounds = window.content_mask().bounds;
@@ -23338,7 +23357,7 @@ fn render_timeline_virtual_block_footer(
     let has_details = !details.is_empty();
     let warp_running_block =
         record.is_running() && state.warp_running && state.active_block == Some(id);
-    let chrome_row = px((state.font_size * state.line_height).max(8.0));
+    let chrome_row = state.row_height.max(px(8.0));
     let height = if warp_running_block {
         timeline_chrome_height(WARP_RUNNING_FOOTER_RESERVE, chrome_row)
     } else if has_details {
@@ -23731,10 +23750,10 @@ fn render_timeline_virtual_transcript_row(
         .items_start()
         .w_full()
         .min_w_0()
-        .min_h(px(state.font_size * state.line_height))
+        .min_h(state.row_height)
         .font_family(state.font_family.clone())
         .text_size(px(state.font_size))
-        .line_height(px(state.font_size * state.line_height))
+        .line_height(state.row_height)
         .when(matched, |this| this.bg(Palette::accent_soft()))
         .children(children)
         .into_any_element()
@@ -26670,14 +26689,10 @@ impl PaneView {
             .items_start()
             .w_full()
             .min_w_0()
-            .min_h(px(
-                self.config.effective_terminal_font_size() * self.config.terminal.line_height
-            ))
+            .min_h(self.timeline_row_height())
             .font_family(font_family)
             .text_size(px(self.config.effective_terminal_font_size()))
-            .line_height(px(
-                self.config.effective_terminal_font_size() * self.config.terminal.line_height
-            ))
+            .line_height(self.timeline_row_height())
             .when(matched, |this| this.bg(Palette::accent_soft()))
             .children(children)
             .into_any_element()
@@ -33565,6 +33580,34 @@ mod tests {
         assert_eq!(super::timeline_chrome_height(40.0, px(16.0)), px(48.0));
         assert_eq!(super::timeline_chrome_height(40.0, px(20.0)), px(40.0));
         assert_eq!(super::timeline_chrome_height(80.0, px(12.0)), px(84.0));
+    }
+
+    #[test]
+    fn iteration_154_row_height_normalizes_to_the_device_pixel_grid() {
+        let row = |font_size: f32, line_height: f32, scale: f32| {
+            f32::from(super::normalize_terminal_row_height(
+                font_size,
+                line_height,
+                scale,
+            ))
+        };
+        // 12 × 1.22 is 14.64 logical; GPUI paints it on 29 physical pixels at 2x, so the
+        // timeline must use 14.5 rather than 14.64 or a whole 14.5-high row looks partial.
+        assert!((row(12.0, 1.22, 2.0) - 14.5).abs() < 1e-4);
+        assert!((row(12.0, 1.22, 1.0) - 15.0).abs() < 1e-4);
+        // 12 × 1.20 is 14.4: 29 physical pixels at 2x, 14 logical at 1x.
+        assert!((row(12.0, 1.20, 2.0) - 14.5).abs() < 1e-4);
+        assert!((row(12.0, 1.20, 1.0) - 14.0).abs() < 1e-4);
+        // Already exact rows are unchanged at either scale.
+        assert!((row(12.0, 1.25, 2.0) - 15.0).abs() < 1e-4);
+        assert!((row(12.0, 1.25, 1.0) - 15.0).abs() < 1e-4);
+        // 12 × 1.15 = 13.8 → 28 physical pixels at 2x.
+        assert!((row(12.0, 1.15, 2.0) - 14.0).abs() < 1e-4);
+        // The row never falls below the layout floor, and an invalid scale falls back to 1x.
+        assert!((row(6.0, 0.90, 2.0) - 8.0).abs() < 1e-4);
+        assert!((row(12.0, 1.22, f32::NAN) - 15.0).abs() < 1e-4);
+        assert!((row(12.0, 1.22, 0.0) - 15.0).abs() < 1e-4);
+        assert!((row(12.0, 1.22, -2.0) - 15.0).abs() < 1e-4);
     }
 
     #[test]
