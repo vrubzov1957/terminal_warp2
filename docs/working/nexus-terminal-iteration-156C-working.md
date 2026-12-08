@@ -279,3 +279,12 @@ Protocol 3 is a hard break. The daemon rejects a protocol-2 peer with a clear me
 helpers installed during 157 (protocol 2) must be rebuilt with
 `scripts/build-linux-helper.sh` and reinstalled with `nexus server install` before a protocol-3
 client can use them. Do this only after the GUI/CLI migration is ready to ship.
+
+### Out of scope: terminal color ownership
+
+156C does not change how cell colors travel. The daemon still resolves ANSI/256 colors to RGB in
+`TextStyle`, so a remote daemon's theme decides the GUI's terminal colors. That is a distinct
+frame/archive contract change and is planned as **156D**
+(`docs/working/nexus-terminal-iteration-156D-working.md`). Do not mix it into the layout adapter;
+156D replaces `Option<RgbColor>` with a client-resolved `TerminalColor` and bumps the protocol when
+it ships.
