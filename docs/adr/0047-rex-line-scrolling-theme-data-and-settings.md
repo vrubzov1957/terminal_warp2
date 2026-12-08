@@ -78,6 +78,24 @@ wrapped three-row command), and 2x pixel measurements show command/output bands 
 slack, the snapped position would look "scrolled up" to the new-output follower and auto-follow
 would stop after the first gesture.
 
+### 3a. The direct scene overlay clips to whole rows at the list edge
+
+Quantizing the list is not enough on its own. Terminal glyphs are painted by a pane-level canvas
+(`render_terminal_viewport_scene_overlay`) that is a sibling of the virtual list, so the list's own
+content mask does not apply to it. GPUI lays out an item as soon as its top enters the list
+viewport; when a scrollbar drag or keyboard page leaves `offset_in_item` off the row grid, the last
+item crosses the list edge, the list clips only its background, and the overlay paints the whole
+glyph row into the sub-row slack above the composer. The composer then cuts the row in half.
+
+`terminal_scene_row_clip` intersects each scene with `floor(available / row) * row` and rounds the
+clip to the scene's own row grid: `ceil` for the top edge and `floor` for the bottom edge, with a
+small epsilon so exact `f32` row boundaries stay exact. A row that does not fit entirely is
+dropped, and the untouched surface remains as the inset. This is enabled only in line mode; smooth
+mode deliberately keeps partially visible pixel rows.
+
+Consequences: even a mid-drag viewport (which still does not snap) never paints a cut glyph row at
+either edge, and the blank sub-row is the accepted placeholder until the next whole row fits.
+
 ### 4. Themes are data, with a dark/light pair and a system mode
 
 `assets/themes/nexus-themes.json` (`nexus-terminal-themes/1`) is the only runtime source: the three
@@ -141,13 +159,16 @@ Visual evidence: `/tmp/nexus-visual-154z/tail.png` shows `19963` fully visible a
 
 - Trackpads and notched wheels now scroll in the same direction as every other gpui list and as
   conventional terminals.
-- Line mode never rests with a clipped row at the top or bottom of the viewport. The only content
-  allowed in the bottom inset is a short block footer, which is chrome rather than output.
+- Line mode never paints a clipped glyph row at the top or bottom of the viewport, including
+  while a scrollbar drag or keyboard page is in progress. A row that does not fit entirely is
+  dropped and the sub-row is a blank inset. The only content allowed in the bottom inset is a
+  short block footer, which is chrome rather than output.
 - Resizing changes the row count only when the viewport crosses a row boundary.
 - Smooth mode still exists, but inside the row-quantized viewport; switching back to line mode
   snaps on the next wheel event.
-- Drag scrolling and keyboard paging remain pixel-based; they do not snap at rest. This is a known
-  limitation, not a regression.
+- Drag scrolling and keyboard paging remain pixel-based and do not snap the scroll offset at
+  rest. That is a known limitation, not a regression, but it can no longer show a partial row:
+  the overlay row clip enforces whole-row painting at both edges.
 - The classic/capture surface keeps its own alignment and scrolling; the row grid is a timeline
   (Blocks) property.
 - A separate Settings window remains deferred to **158-A**. Iteration 154 ships the full-window

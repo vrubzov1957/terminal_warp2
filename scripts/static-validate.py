@@ -521,6 +521,7 @@ def iteration_154_contracts() -> None:
         "schedule_row_snap",
         "timeline_chrome_height",
         "timeline_row_span",
+        "terminal_scene_row_clip",
         "TIMELINE_BLOCK_HEADER_STATUS_ROWS",
         "TIMELINE_BLOCK_COMMAND_GAP_ROWS",
     ):

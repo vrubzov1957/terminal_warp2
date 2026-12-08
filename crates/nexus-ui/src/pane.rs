@@ -15996,6 +15996,7 @@ impl PaneView {
         let terminal_viewport_scene = render_terminal_viewport_scene_overlay(
             Rc::clone(&self.timeline_viewport_pipeline),
             Arc::clone(&render_state),
+            self.config.terminal.scroll_mode == nexus_domain::config::ScrollMode::Line,
         );
         if self
             .hovered_scroll_to_bottom_block
@@ -23167,9 +23168,58 @@ fn paint_terminal_scene_chunk_at_bounds(
     }
 }
 
+/// Keep a direct terminal scene inside the whole rows that fit in the list viewport.
+///
+/// The virtual list is sized to an exact multiple of the terminal row, but the direct scene
+/// overlay is a sibling of the list and only sees the outer timeline mask. The list lays out an
+/// item as soon as its top enters the viewport, so the last item can extend past the list edge
+/// and its whole glyph row is painted into the sub-row slack above the composer. This clips the
+/// scene to its own row grid and to the quantized list height: a row that does not fit entirely
+/// is dropped, and the untouched surface becomes the intentional inset. Returns `None` when not
+/// even one full row is visible.
+fn terminal_scene_row_clip(
+    content_bounds: gpui::Bounds<Pixels>,
+    scene_bounds: gpui::Bounds<Pixels>,
+    row: Pixels,
+) -> Option<gpui::Bounds<Pixels>> {
+    let row_px = f32::from(row);
+    if row_px <= 0.0 {
+        return None;
+    }
+    let viewport_rows = (f32::from(content_bounds.size.height) / row_px)
+        .floor()
+        .max(0.0);
+    let viewport_bottom = content_bounds.origin.y + px(viewport_rows * row_px);
+    let visible_top = content_bounds.origin.y.max(scene_bounds.origin.y);
+    let visible_bottom = viewport_bottom.min(scene_bounds.bottom());
+    if visible_bottom <= visible_top {
+        return None;
+    }
+    let grid_top = f32::from(scene_bounds.origin.y);
+    // The epsilon keeps a row boundary that is mathematically exact from being pushed into the
+    // neighbouring row by f32 division (for example 43.2 / 14.4 = 2.9999998).
+    let first_row = (((f32::from(visible_top) - grid_top) / row_px) - 1e-3)
+        .ceil()
+        .max(0.0);
+    let last_row = (((f32::from(visible_bottom) - grid_top) / row_px) + 1e-3)
+        .floor()
+        .max(0.0);
+    if last_row <= first_row {
+        return None;
+    }
+    Some(bounds(
+        point(content_bounds.origin.x, px(grid_top + first_row * row_px)),
+        size(
+            content_bounds.size.width,
+            px((last_row - first_row) * row_px),
+        ),
+    ))
+}
+
 fn render_terminal_viewport_scene_overlay(
     pipeline: Rc<RefCell<TimelineViewportPipeline>>,
     state: Arc<TimelineVirtualRenderState>,
+    snap_rows: bool,
 ) -> AnyElement {
     let telemetry = Arc::clone(&state.render_phase_telemetry);
     canvas(
@@ -23186,6 +23236,21 @@ fn render_terminal_viewport_scene_overlay(
             let horizontal_inset = px(timeline_output_horizontal_padding_px(state.ui_zoom));
             let content_bounds = window.content_mask().bounds;
             for scene in scenes {
+                // The direct scene overlay is a sibling of the list, so the list's own clip
+                // does not apply here. In line mode the list can lay out one item whose top is
+                // just inside the viewport; its whole glyph row would otherwise paint past the
+                // list edge and the composer would cut it in half. Snap the overlay clip to the
+                // whole rows that actually fit, leaving a plain inset instead of a partial row.
+                let scene_clip = if snap_rows {
+                    let Some(clip) =
+                        terminal_scene_row_clip(content_bounds, scene.bounds, line_height)
+                    else {
+                        continue;
+                    };
+                    clip
+                } else {
+                    content_bounds
+                };
                 let mut visual_row_base = 0u16;
                 for segment in scene.group.segments.iter() {
                     let segment_rows = segment.source.visual_row_count;
@@ -23208,7 +23273,7 @@ fn render_terminal_viewport_scene_overlay(
                         line_height,
                         font_size,
                         horizontal_inset,
-                        content_bounds,
+                        scene_clip,
                         &state,
                         window,
                     ));
@@ -33500,6 +33565,56 @@ mod tests {
         assert_eq!(super::timeline_chrome_height(40.0, px(16.0)), px(48.0));
         assert_eq!(super::timeline_chrome_height(40.0, px(20.0)), px(40.0));
         assert_eq!(super::timeline_chrome_height(80.0, px(12.0)), px(84.0));
+    }
+
+    #[test]
+    fn iteration_154_partial_rows_are_clipped_from_the_scene_overlay() {
+        let row = px(12.0);
+        let clip = |content_top: f32, content_height: f32, scene_top: f32, scene_height: f32| {
+            super::terminal_scene_row_clip(
+                gpui::bounds(
+                    gpui::point(px(0.0), px(content_top)),
+                    gpui::size(px(100.0), px(content_height)),
+                ),
+                gpui::bounds(
+                    gpui::point(px(0.0), px(scene_top)),
+                    gpui::size(px(100.0), px(scene_height)),
+                ),
+                row,
+            )
+        };
+        let rect = |top: f32, height: f32| {
+            Some(gpui::bounds(
+                gpui::point(px(0.0), px(top)),
+                gpui::size(px(100.0), px(height)),
+            ))
+        };
+
+        // An aligned, fully visible row is unchanged.
+        assert_eq!(clip(100.0, 48.0, 112.0, 12.0), rect(112.0, 12.0));
+        // A single row that only partly fits at the bottom is dropped entirely.
+        assert_eq!(clip(100.0, 50.0, 140.0, 12.0), None);
+        // A two-row scene whose last row is cut keeps the first whole row only.
+        assert_eq!(clip(100.0, 50.0, 136.0, 24.0), rect(136.0, 12.0));
+        // A row cut at the top is dropped; the next whole row starts at the grid boundary.
+        assert_eq!(clip(100.0, 50.0, 96.0, 24.0), rect(108.0, 12.0));
+        // The list height is quantized down, so the scene may not paint into the sub-row slack.
+        assert_eq!(clip(100.0, 47.0, 136.0, 12.0), None);
+        // A zero row is a defensive no-op.
+        assert_eq!(
+            super::terminal_scene_row_clip(
+                gpui::bounds(
+                    gpui::point(px(0.0), px(0.0)),
+                    gpui::size(px(10.0), px(10.0))
+                ),
+                gpui::bounds(
+                    gpui::point(px(0.0), px(0.0)),
+                    gpui::size(px(10.0), px(10.0))
+                ),
+                px(0.0),
+            ),
+            None
+        );
     }
 
     #[test]

@@ -52,9 +52,19 @@ evidence.
    heights are 0, 12 and 36, and a three-row wrapped command measures 60 — no virtual item is off
    the grid. This mirrors modern terminal cell-height/leading controls while keeping the row unit
    fixed for predictable scrolling.
-10. **Contracts — done.** `iteration_154_contracts()` guards the scroll mode, the theme file (41 Rex
-   entries, 16 ANSI colors, UI tokens), the rails/mode cards/typography markers, the current-mode
-   label, the 12 icons and the row-grid/chrome markers.
+10. **Partial edge rows are never painted — done.** The terminal glyphs are painted by a
+    pane-level direct-scene overlay that is a sibling of the virtual list and only sees the outer
+    timeline mask. The list lays out an item as soon as its top enters the viewport, so a scrollbar
+    drag or keyboard page (both remain pixel-based) could leave the last item crossing the list
+    edge: the list clipped its background, but the overlay painted the whole glyph row into the
+    sub-row slack above the composer and the composer cut it in half. `terminal_scene_row_clip`
+    now intersects each scene with the row-quantized list height and rounds its top/bottom clip to
+    the scene's own row grid (`ceil`/`floor`). A row that does not fit entirely is dropped and the
+    sub-row stays a blank inset until a whole row fits. Line mode only; smooth mode keeps pixel
+    rows.
+11. **Contracts — done.** `iteration_154_contracts()` guards the scroll mode, the theme file (41 Rex
+    entries, 16 ANSI colors, UI tokens), the rails/mode cards/typography markers, the current-mode
+    label, the 12 icons and the row-grid/chrome/overlay-clip markers.
 
 ## Verification
 
@@ -62,7 +72,7 @@ evidence.
 |---|---|
 | `cargo fmt --all -- --check` (1.99.1) | passed |
 | `cargo check --workspace --all-targets` | passed |
-| `cargo test --workspace` | 793 passed, 0 failed |
+| `cargo test --workspace` | 794 passed, 0 failed |
 | `cargo clippy --workspace --all-targets -- -D warnings` | passed |
 | `python3 scripts/static-validate.py` | passed, including `iteration_154_contracts()` |
 | Unit: `iteration_154_line_scroll_quantizes_and_carries_remainder` | passed; sign, remainder, notched ×3 and item-phase snap |
@@ -78,8 +88,12 @@ evidence.
 | Visual: wrapped command header (5 rows) | `/tmp/nexus-visual-154aw/wrap.png` |
 | Measured prepaint item heights (row 12) | only 0, 12 and 36 px; no non-row multiple |
 | Pixel rhythm (2x BMP, `scripts/measure-timeline-bands.py`) | command/output bands 36 px apart (1.5 rows), output rows exactly 24 px apart |
-| Unit: chrome bands round up to whole rows | passed (250 nexus-ui tests) |
+| Unit: chrome bands round up to whole rows | passed (251 nexus-ui tests) |
 | Unit: status/gap/diagnostics are exact row spans | passed at 8–20 px rows |
+| Unit: partial rows are clipped from the scene overlay | passed; aligned rows unchanged, cut top/bottom rows dropped, slack never painted |
+| Visual: scrollbar click reproduction | before `/tmp/nexus-visual-154bb/shot.png` (`302` cut); after `/tmp/nexus-visual-154bc/shot.png` (`301` whole, blank inset) |
+| Visual: tail and wheel regression | `/tmp/nexus-visual-154bd/tail.png`, `/tmp/nexus-visual-154be/wheel.png`; last band ≈15 device px above the divider, rows 24 px apart |
+| Pixel measurement after the fix | last output band `1073..1088`, divider `1104`; no band crosses the edge; top row `264` whole |
 | Visual: auto-follow after the tail snap | `/tmp/nexus-visual-154ac/follow.png` (`TAIL-MARKER` visible) |
 | In-app synthetic wheel (`scroll:` input) | one 120 px event moved exactly 10 rows from item `19963`; an 8-event run moved 80 rows |
 | In-app synthetic wheel frame cost | 0.05–1.0 ms average depending on the sample window; max 8–12 ms during startup, sub-0.15 ms in the steady sample |
@@ -97,7 +111,9 @@ every event and moved whole rows. No dropped frames or stalls were recorded.
   phases, acceptance criteria and risks are in
   `docs/working/nexus-terminal-iteration-158-working.md`.
 - Drag scrolling and keyboard paging remain pixel-based and do not snap at rest. Only wheel
-  gestures snap; this is deliberate for this iteration.
+  gestures snap; this is deliberate for this iteration. They can no longer show a cut glyph row:
+  the direct-scene overlay drops any row that does not fit entirely and leaves the sub-row as a
+  blank inset, so the visible guarantee holds even mid-drag.
 - The classic/capture surface keeps its own alignment and scrolling; the row grid is a Blocks
   (timeline) property.
 - A plain completed block has a zero-height footer row; a block with details keeps one row and a
