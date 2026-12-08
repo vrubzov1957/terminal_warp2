@@ -102,13 +102,17 @@ daemon was a `setsid` child, but macOS `loginwindow` sent it `SIGTERM` about a s
 last client disconnected, so the PTY died and the next launch fell back to the archived
 `Interrupted` block. The audit found and fixed every component's lifetime:
 
-1. **macOS daemon launch is a transient launchd job.** `nexus-client` submits
-   `/bin/launchctl submit -l dev.nexus.NexusTerminal.daemon.<hash> -- /usr/bin/env HOME=… <daemon>
-   run --data-dir … --log-file … --idle-timeout 15`. The job is outside the GUI's loginwindow
-   cleanup, forwards the caller's `HOME`/`TMPDIR`/XDG variables for isolated runs, and has no
-   `KeepAlive`; a clean idle exit stays stopped, an abnormal exit is restarted with the same
-   paths. `Stop`, `Restart` and `Quit & Kill` remove the job. Linux and Windows keep the direct
-   `setsid`/`DETACHED_PROCESS` spawn; only the macOS launcher differs.
+1. **macOS background work belongs to a separate server app.** MacOS 26/27 background-task
+   permission is keyed by the submitting app. The Nexus GUI had been denied background activity
+   (the translucent Dock dot consent), and launchd killed its daemon job with `SIGTERM` (sender pid
+   1) on quit. `setsid`, disclaimed responsibility, `launchctl submit` and a direct `launchctl
+   bootstrap` all failed; the same build under a fresh bundle identifier survived. Packaged builds
+   now ship `Nexus Server.app` (`LSUIElement`, `dev.nexus.NexusTerminal.Server`) inside
+   `Contents/Resources`. The GUI opens it with `open -n -a … --args bootstrap-job …`; it runs
+   `launchctl bootstrap` and exits. The job is owned by Nexus Server, not by the GUI, so window
+   close, `Cmd+Q` and Dock Quit leave the daemon and PTYs alive — the same model as Rex's
+   `Rex Server.app`. `Stop`, `Restart` and `Quit & Kill` boot the job out. Linux and Windows keep
+   their `setsid`/`DETACHED_PROCESS` direct spawn.
 2. **The daemon is the only cold-restore path.** On a missing live `pane_key`, the daemon reads the
    session topology from its `--data-dir`, marks the old running block `Interrupted` and merges
    that history into the first snapshot it broadcasts. The GUI no longer seeds archived blocks in
@@ -154,7 +158,7 @@ last client disconnected, so the PTY died and the next launch fell back to the a
 | Command | Result |
 |---|---|
 | `scripts/cargo-nexus.sh fmt --all -- --check` | pass |
-| `scripts/cargo-nexus.sh test --workspace` | 825 passed / 0 failed (73 suites) |
+| `scripts/cargo-nexus.sh test --workspace` | 828 passed / 0 failed (73 suites) |
 | `scripts/cargo-nexus.sh clippy --workspace --all-targets -- -D warnings` | pass |
 | `python3 scripts/static-validate.py` | pass (`iteration_156_contracts()`) |
 | `cargo test -p nexus-daemon --test daemon_client` | 2 passed (reattach + idle exit) |
@@ -181,15 +185,21 @@ Two harness runs share the same isolated `HOME` and `NEXUS_SESSION_BACKEND=daemo
   `daemon_pid_reused: true`) and shows the same block still `Running` with `Interrupt`, never the
   archived "application closed" copy. `matches_run1: true`, `differences: []`; both topology files
   report one `Main` session, one `terminal_warp2` tab and one live local pane.
-- `/tmp/nexus-visual-156-final3` proves a **real application quit**, not a harness `SIGTERM`:
-  `--quit-after-ms 14000` asks the GUI to leave through AppKit's terminate path (the same path as
-  Dock → Quit), while `ping -i 1 127.0.0.1` runs. The daemon log shows `client disconnected`,
-  then `client connected` for the relaunch, with no termination signal in between; the harness
-  cleanup signal is 15 s later. Run 2 attaches to the same daemon PID `81561`
-  (`daemon_pid_reused: true`, `matches_run1: true`, `differences: []`) and `restored.png` shows
-  the ping block still `Running` with more `icmp_seq` lines than `attached.png`, i.e. the PTY kept
-  producing output while the GUI was gone. No launchctl job or daemon process remains after
-  cleanup.
+- `/tmp/nexus-visual-156-helper2` is the final proof and exercises the shipped path. The debug
+  bundle contains `Contents/Resources/Nexus Server.app`; the app log records
+  `queued daemon bootstrap app … server_app=…/Nexus Server.app`, and the written plist has
+  `<string>…/Nexus Server.app/Contents/MacOS/nexus-daemon</string>` as `ProgramArguments[0]` with
+  the isolated `HOME`. `--quit-after-ms 14000` leaves through AppKit's terminate path (Dock → Quit)
+  while `ping -i 1 127.0.0.1` runs. The daemon log shows `client connected` id 1,
+  `client disconnected` at quit, `client connected` id 2 for the relaunch, and no termination
+  signal until the harness's deliberate `launchctl bootout` after run 2 (`signo=15 sender=1`).
+  Run 2 attaches to the same daemon PID `11005` (`daemon_pid_reused: true`,
+  `matches_run1: true`, `differences: []`); `restored.png` shows the same `Running` block with
+  `icmp_seq` up to 19 versus 4 in `initial.png`, so the PTY kept producing output while the GUI was
+  gone. The yellow "application closed" sentence is absent; only the service band's `interrupted`
+  hint remains. Exit 0.
+- `/tmp/nexus-visual-156-final3` is the earlier quit proof (same behavior, daemon PID `81561`); it
+  used the disclaimed direct spawn and is retained as the regression baseline.
 
 ## Not done and limitations
 

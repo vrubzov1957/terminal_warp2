@@ -87,30 +87,54 @@ same screen" work without a separate reconnect protocol.
 | Close a tab/pane/session (daemon-backed) | detach that pane; the PTY and scrollback stay in the daemon |
 | Reopen a closed daemon tab | reattach by the captured `pane_key` |
 | Close a tab/pane/session (in-process) | keep the destructive confirmation, then terminate the PTY |
-| **Quit & Kill Background Sessions** | `Shutdown { KillAll }`, wait for the reply, remove the launchd job, then quit |
+| **Quit & Kill Background Sessions** | `Shutdown { KillAll }`, wait for the reply, boot out the daemon job, then quit |
 | Last client disconnects, no live panes | 15 s idle timer, then a clean daemon exit |
 | Last client disconnects, live panes | daemon stays alive |
 | Daemon unavailable / protocol mismatch | log, keep the old daemon untouched, fall back to inproc |
 | Two clients attach | last attach owns resize; stale resizes are ignored |
 
-Autostart is deliberately **"start when the application opens"**, not a login item, launch agent
-or always-on service. `nexus-app` calls `initialize_global()` once before the first window, which
-connects to an existing socket or starts a detached daemon. If no pane is ever attached, the idle
-timer removes it again.
+Autostart is deliberately **"start when the application opens"**, not a login item or always-on
+service. `nexus-app` calls `initialize_global()` once before the first window, which connects to an
+existing socket or starts the daemon (on macOS through the transient job described below). The job
+plist lives in the data directory, is bootstrapped on demand and is booted out on `Stop`/`Restart`/
+`Quit & Kill`; it is never installed under `~/Library/LaunchAgents`, so it does not start at login.
+If no pane is ever attached, the idle timer removes the daemon again.
 
 ### 4.1 macOS: escape the app's process lifetime
 
-A plain `setsid` child is not enough on macOS. When a GUI app quits (including Dock → Quit),
-`loginwindow` sends `SIGTERM` to the app's process tree; the daemon received that signal about a
-second after the last client disconnected and stopped, which is why every background PTY died with
-the GUI. `spawn_daemon` therefore submits the daemon as a **transient launchd job** on macOS:
-`/bin/launchctl submit -l dev.nexus.NexusTerminal.daemon.<hash> -- /usr/bin/env HOME=… <daemon> run
---data-dir … --log-file … --idle-timeout 15`. The job is owned by launchd, not by the GUI's
-loginwindow session, so the app can quit without reaping it. `HOME`, `TMPDIR` and the XDG variables
-are forwarded explicitly because launchd otherwise resets them to the login session; that keeps
-isolated visual-test HOMEs and `--data-dir` runs independent. The job has no `KeepAlive`; a clean
-idle exit stays stopped, while an abnormal exit is restarted by launchd with the same data directory
-and socket. `Stop`/`Restart`/`Quit & Kill` remove the job after the daemon replies.
+MacOS 26/27 background-task policy is keyed by the **app that submits the work**. A `setsid` child,
+a disclaimed process (`responsibility_spawnattrs_setdisclaim`), a `launchctl submit` helper and a
+`launchctl bootstrap` request all failed in the same way: the GUI's background activity was denied
+once (the translucent Dock dot / “Allow in the Background” consent), and launchd tore down the
+daemon job when the GUI quit with `SIGTERM` from `launchd` (sender pid 1). The same code with a
+fresh bundle identifier survived, which proved the policy is per app identity, not a spawn bug.
+
+Packaged builds therefore ship a second, separate app: `Nexus Server.app` inside
+`Nexus Terminal.app/Contents/Resources`. It is an `LSUIElement` bundle with its own identifier
+(`dev.nexus.NexusTerminal.Server`). `nexus-client` writes the LaunchAgent plist, then opens the
+helper with
+
+```
+open -n -a "<app>/Contents/Resources/Nexus Server.app" --args bootstrap-job \
+  --domain gui/<uid> --label dev.nexus.NexusTerminal.daemon.<hash> --plist <plist>
+```
+
+The helper (the same daemon binary in a `bootstrap-job` mode) calls `launchctl bootstrap` and
+exits. The job belongs to **Nexus Server**, not to the GUI, so quitting Nexus Terminal — window
+close, `Cmd+Q`, Dock Quit with the icon disappearing — leaves the daemon and its PTYs running.
+This is the same architecture as Rex's `Rex Server.app`; the tray is unrelated to the lifetime.
+The job has `RunAtLoad`, `KeepAlive/SuccessfulExit=false` (crashes restart, clean idle exit does
+not), `ProcessType Interactive`, `AbandonProcessGroup`, and forwards `HOME`/`TMPDIR`/XDG in
+`EnvironmentVariables` for isolated runs. The plist is not in `~/Library/LaunchAgents`, so it is
+not a login item and does not survive a reboot.
+
+If macOS asks whether **Nexus Server** may run in the background, allow it. Denying it is the one
+user choice that prevents sessions from outliving the GUI. Development builds without the embedded
+helper fall back to `nexus_process::spawn_detached_disclaimed` (a disclaimed `setsid` child), which
+is sufficient when the developer app has not been denied background activity.
+
+`Stop`/`Restart`/`Quit & Kill` boot the job out (`launchctl bootout`) and delete the plist, so the
+daemon and its PTYs end intentionally.
 
 On Linux the `setsid` direct spawn is already outside the GUI's lifetime; on Windows the existing
 `DETACHED_PROCESS` flag does the same. Both platforms share the same `spawn_direct` path and the

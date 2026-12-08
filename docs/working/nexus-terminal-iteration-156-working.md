@@ -357,9 +357,14 @@ The first installed build still lost panes on Dock → Quit. Root cause: `loginw
 `SIGTERM` to the daemon (a `setsid` child of the GUI) about a second after the last client
 disconnected. The fix is architectural, not a signal ignore:
 
-- macOS: `nexus-client` submits the daemon as a transient launchd job with a stable per-endpoint
-  label, forwards `HOME`/`TMPDIR`/XDG variables, and removes the job on Stop/Restart/Quit & Kill.
-  No `KeepAlive`: idle exit stays stopped, crashes restart with the same data dir.
+- macOS: background permission is keyed by the submitting app. The GUI had been denied background
+  activity, so launchd killed every job it bootstrapped (`setsid`, disclaim, `launchctl submit` and
+  direct bootstrap all failed; a fresh bundle id survived). Packaged builds ship a separate
+  `Nexus Server.app` (`LSUIElement`, own bundle id) inside `Contents/Resources`; the GUI opens it
+  with `bootstrap-job`, it runs `launchctl bootstrap`, and the daemon job is owned by Nexus Server.
+  This survives window close, `Cmd+Q`, Dock Quit and icon disappearance, exactly like Rex's
+  `Rex Server.app`. User must allow Nexus Server in the background if macOS asks. Dev builds fall
+  back to a disclaimed direct child. Stop/Restart/Quit & Kill boot the job out.
 - Linux/other Unix: the existing `setsid` direct spawn already outlives the GUI.
 - Windows: `DETACHED_PROCESS` direct spawn; the named-pipe transport remains compile-gated.
 - The daemon, not the GUI, restores cold history: it reads the topology under `--data-dir`, marks
@@ -382,12 +387,13 @@ is in §12.6 and in `docs/iteration_reports/nexus-terminal-iteration-156-report.
 |---|---|
 | `cargo fmt --all -- --check` | pass |
 | workspace clippy `-D warnings` | pass |
-| `cargo test --workspace` | 825 passed / 0 failed (73 suites) |
+| `cargo test --workspace` | 828 passed / 0 failed (73 suites) |
 | `nexus-daemon --test daemon_client` | 2 passed (reattach + idle exit) |
 | `nexus-ipc` | 5 passed (round-trip, truncation, version, theme frame, `sockaddr_un` length) |
 | `static-validate.py` | pass (`iteration_156_contracts()`) |
 | visual proof `/tmp/nexus-visual-156-final2` | exit 0; daemon PID `61567` reused; `matches_run1: true`; `differences: []` |
 | app-quit proof `/tmp/nexus-visual-156-final3` | exit 0; Dock-style quit (`NEXUS_VISUAL_TEST_QUIT_AFTER_MS`); same daemon PID; live ping block |
+| helper-app proof `/tmp/nexus-visual-156-helper2` | exit 0; plist `ProgramArguments` points at `Nexus Server.app/Contents/MacOS/nexus-daemon`; app log `queued daemon bootstrap app`; same daemon PID `11005` after AppKit quit; `matches_run1: true`; `differences: []`; `ping` reached `icmp_seq=19` in `restored.png` |
 
 The visual proof's run 1 and run 2 both show the live `Running` block for
 `printf 'ATTACH-156-LIVE\n'; sleep 60`. Run 2 renders the daemon's record rather than the archive's

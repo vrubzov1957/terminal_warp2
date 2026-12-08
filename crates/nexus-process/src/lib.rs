@@ -144,6 +144,113 @@ pub fn redirect_stderr_to(_path: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Spawn a daemon with macOS **disclaimed process responsibility**, in a new session, with its
+/// standard streams redirected to `log`.
+///
+/// `loginwindow` terminates every process for which a quitting GUI app is responsible, even when
+/// that process called `setsid`. A disclaimed child is not attributed to the GUI, so it survives
+/// the app. The API is private but has been present since 10.10 and is resolved dynamically; if it
+/// is ever missing the daemon is merely spawned with normal responsibility.
+///
+/// Returns the child pid; the caller must not wait for a daemon.
+#[cfg(target_os = "macos")]
+pub fn spawn_detached_disclaimed(
+    program: &std::path::Path,
+    args: &[std::ffi::OsString],
+    log: &impl std::os::unix::io::AsRawFd,
+) -> std::io::Result<u32> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    fn c_string(value: &std::ffi::OsStr) -> std::io::Result<CString> {
+        CString::new(value.as_bytes())
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))
+    }
+
+    let program = c_string(program.as_os_str())?;
+    let mut owned = Vec::with_capacity(args.len() + 1);
+    owned.push(program.clone());
+    for argument in args {
+        owned.push(c_string(argument)?);
+    }
+    let mut argv = owned
+        .iter()
+        .map(|argument| argument.as_ptr() as *mut libc::c_char)
+        .collect::<Vec<_>>();
+    argv.push(std::ptr::null_mut());
+    let log_fd = log.as_raw_fd();
+    let mut close_after_dup = Vec::new();
+    if log_fd > 2 {
+        close_after_dup.push(log_fd);
+    }
+
+    // SAFETY: every pointer below points at a live allocation for the duration of the call, the
+    // file actions and attributes are initialized before use and destroyed on every exit path,
+    // and `environ` is the process environment the child should inherit.
+    unsafe {
+        let mut attributes: libc::posix_spawnattr_t = std::mem::zeroed();
+        let mut actions: libc::posix_spawn_file_actions_t = std::mem::zeroed();
+        let mut result = libc::posix_spawnattr_init(&mut attributes);
+        if result != 0 {
+            return Err(std::io::Error::from_raw_os_error(result));
+        }
+        // `POSIX_SPAWN_SETSID` exists in the macOS SDK but not in this libc release.
+        const POSIX_SPAWN_SETSID: libc::c_short = 0x0400;
+        result = libc::posix_spawnattr_setflags(&mut attributes, POSIX_SPAWN_SETSID);
+        let disclaim = libc::dlsym(
+            libc::RTLD_DEFAULT,
+            c"responsibility_spawnattrs_setdisclaim".as_ptr().cast(),
+        );
+        if !disclaim.is_null() {
+            type Disclaim =
+                unsafe extern "C" fn(*mut libc::posix_spawnattr_t, libc::c_int) -> libc::c_int;
+            let disclaim: Disclaim = std::mem::transmute(disclaim);
+            let disclaim_result = disclaim(&mut attributes, 1);
+            eprintln!("[nexus-process] disclaim rc={disclaim_result}");
+        }
+        if result == 0 {
+            result = libc::posix_spawn_file_actions_init(&mut actions);
+        }
+        if result == 0 {
+            result = libc::posix_spawn_file_actions_addopen(
+                &mut actions,
+                0,
+                c"/dev/null".as_ptr(),
+                libc::O_RDONLY,
+                0,
+            );
+        }
+        if result == 0 {
+            result = libc::posix_spawn_file_actions_adddup2(&mut actions, log_fd, 1);
+        }
+        if result == 0 {
+            result = libc::posix_spawn_file_actions_adddup2(&mut actions, log_fd, 2);
+        }
+        for fd in close_after_dup {
+            if result == 0 {
+                result = libc::posix_spawn_file_actions_addclose(&mut actions, fd);
+            }
+        }
+        let mut pid: libc::pid_t = 0;
+        if result == 0 {
+            result = libc::posix_spawn(
+                &mut pid,
+                program.as_ptr(),
+                &actions,
+                &attributes,
+                argv.as_ptr().cast(),
+                *libc::_NSGetEnviron(),
+            );
+        }
+        libc::posix_spawn_file_actions_destroy(&mut actions);
+        libc::posix_spawnattr_destroy(&mut attributes);
+        if result != 0 {
+            return Err(std::io::Error::from_raw_os_error(result));
+        }
+        Ok(pid.cast_unsigned())
+    }
+}
+
 /// Restore kernel-default dispositions for the given termination signals.
 ///
 /// A launcher may start this process with `SIG_IGN` inherited (async job control does
@@ -777,6 +884,30 @@ fn read_registry_string(subkey: &str, value: &str) -> Option<String> {
 #[cfg(windows)]
 fn to_wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    use super::*;
+
+    #[test]
+    fn disclaimed_daemon_spawn_starts_the_program() {
+        let path =
+            std::env::temp_dir().join(format!("nexus-disclaimed-spawn-{}.log", std::process::id()));
+        let log = std::fs::File::create(&path).expect("create the redirect target");
+        let pid = spawn_detached_disclaimed(
+            std::path::Path::new("/usr/bin/true"),
+            &[std::ffi::OsString::from("true")],
+            &log,
+        )
+        .expect("posix_spawn a disclaimed child");
+        let mut status = 0;
+        // SAFETY: `pid` is our direct child and `waitpid` writes one status word.
+        let waited = unsafe { libc::waitpid(pid.cast_signed(), &mut status, 0) };
+        assert_eq!(waited, pid.cast_signed());
+        assert_eq!(libc::WEXITSTATUS(status), 0);
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 #[cfg(all(test, windows))]

@@ -268,8 +268,9 @@ def stop_daemon(home: Path) -> None:
     except (OSError, ValueError, KeyError, TypeError):
         return
     if sys.platform == "darwin":
+        service = f"gui/{os.getuid()}/{daemon_job_label(endpoint)}"
         subprocess.run(
-            ["/bin/launchctl", "remove", daemon_job_label(endpoint)],
+            ["/bin/launchctl", "bootout", service],
             capture_output=True,
             check=False,
         )

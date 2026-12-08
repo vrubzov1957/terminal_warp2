@@ -313,8 +313,66 @@ impl DaemonState {
     }
 }
 
+/// Bootstrap the daemon's launchd job from a **separate app bundle** (`Nexus Server.app`).
+///
+/// macOS background-task policy is keyed by the app that submits a launchd job. A job submitted
+/// by the GUI is torn down when the GUI quits (and a denied background item is torn down even
+/// when it used disclaimed responsibility). The helper app has its own bundle identity, so the
+/// same job survives the GUI exactly like Rex's `Rex Server.app`.
+fn bootstrap_job(args: &[String]) -> i32 {
+    let mut domain = None;
+    let mut label = None;
+    let mut plist = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--domain" => {
+                index += 1;
+                domain = args.get(index).cloned();
+            }
+            "--label" => {
+                index += 1;
+                label = args.get(index).cloned();
+            }
+            "--plist" => {
+                index += 1;
+                plist = args.get(index).cloned();
+            }
+            other => {
+                eprintln!("nexus-daemon bootstrap-job: unknown argument {other}");
+                return 2;
+            }
+        }
+        index += 1;
+    }
+    let (Some(domain), Some(_label), Some(plist)) = (domain, label, plist) else {
+        eprintln!("nexus-daemon bootstrap-job: --domain, --label and --plist are required");
+        return 2;
+    };
+    let status = std::process::Command::new("/bin/launchctl")
+        .args(["bootstrap", &domain, &plist])
+        .status();
+    match status {
+        Ok(status) if status.success() => {}
+        Ok(status) => {
+            eprintln!("nexus-daemon bootstrap-job: launchctl bootstrap exited {status}");
+            return 1;
+        }
+        Err(error) => {
+            eprintln!("nexus-daemon bootstrap-job: cannot run launchctl bootstrap: {error}");
+            return 1;
+        }
+    }
+    // `RunAtLoad` starts the server; do not kickstart it here. `kickstart -k` would kill the
+    // instance bootstrap just started, leaving the job in a SIGTERM loop.
+    0
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "bootstrap-job") {
+        std::process::exit(bootstrap_job(&args[1..]));
+    }
     if args.iter().any(|arg| arg == "--version" || arg == "-V") {
         println!("nexus-daemon {}", product_version());
         return;
@@ -423,13 +481,17 @@ fn run(paths: &DaemonPaths, idle_timeout: Duration) -> Result<(), Box<dyn std::e
     #[cfg(unix)]
     {
         use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
-        let mut signals = signal_hook::iterator::Signals::new([SIGHUP, SIGINT, SIGTERM])?;
+        use signal_hook::iterator::SignalsInfo;
+        use signal_hook::iterator::exfiltrator::WithOrigin;
+        let mut signals = SignalsInfo::<WithOrigin>::new([SIGHUP, SIGINT, SIGTERM])?;
         let shutdown = Arc::clone(&shutdown);
         std::thread::Builder::new()
             .name("nexus-daemon-signals".to_owned())
             .spawn(move || {
-                if let Some(signo) = signals.forever().next() {
-                    warn!(signo, "nexus-daemon received a termination signal");
+                if let Some(origin) = signals.forever().next() {
+                    let signo = origin.signal;
+                    let sender = origin.process.map(|process| process.pid);
+                    warn!(signo, ?sender, "nexus-daemon received a termination signal");
                     shutdown.store(true, Ordering::Release);
                 }
             })?;

@@ -906,27 +906,88 @@ fn daemon_job_label(paths: &DaemonPaths) -> String {
     format!("dev.nexus.NexusTerminal.daemon.{hash:016x}")
 }
 
-/// macOS terminates the children of a GUI app when the app quits, even when they called `setsid`.
-/// `loginwindow` sends the `SIGTERM` that used to kill every background PTY. Submitting the daemon
-/// as a transient launchd job reparents it outside that app-lifetime cleanup; the job is one-shot
-/// (`launchctl submit` has no `KeepAlive`), so the daemon still exits on its own idle timer.
+/// macOS background-task policy is keyed by the app that submits a launchd job. A job submitted
+/// by the GUI is torn down when the GUI quits (and a denied background item is torn down even when
+/// the child disclaimed responsibility). Packaged builds therefore ask the embedded
+/// `Nexus Server.app` helper to bootstrap the job. The helper has its own bundle identity, so the
+/// daemon survives the GUI exactly like Rex's `Rex Server.app`.
 #[cfg(target_os = "macos")]
 fn launch_daemon(paths: &DaemonPaths, binary: &Path) -> Result<(), DaemonError> {
+    remove_daemon_job(paths);
     let label = daemon_job_label(paths);
-    let _ = std::process::Command::new("/bin/launchctl")
-        .args(["remove", &label])
+    let plist_path = daemon_job_plist_path(paths);
+    let Some(server_app) = server_app_bundle(binary) else {
+        // A development build has no `Nexus Server.app`; a direct disclaimed child is the best
+        // available fallback. Packaged builds always use the separate helper app below.
+        return spawn_direct(paths, binary);
+    };
+    let server_binary = server_app.join("Contents/MacOS/nexus-daemon");
+    std::fs::write(&plist_path, daemon_job_plist(paths, &server_binary, &label)).map_err(
+        |error| {
+            DaemonError::Unavailable(format!(
+                "cannot write the daemon launch agent {}: {error}",
+                plist_path.display()
+            ))
+        },
+    )?;
+    let Some(uid) = nexus_process::current_uid() else {
+        let _ = std::fs::remove_file(&plist_path);
+        return spawn_direct(paths, binary);
+    };
+    let domain = format!("gui/{uid}");
+    // Ask the separate app to bootstrap the job. macOS attributes launchd jobs to the submitting
+    // app; a denied background app (the GUI) has its jobs torn down on quit even when the daemon
+    // is disclaimed, while `Nexus Server.app` has its own identity and permission.
+    let status = std::process::Command::new("/usr/bin/open")
+        .args(["-n", "-a"])
+        .arg(&server_app)
+        .args([
+            "--args",
+            "bootstrap-job",
+            "--domain",
+            &domain,
+            "--label",
+            &label,
+            "--plist",
+            &plist_path.display().to_string(),
+        ])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status();
-    let mut command = std::process::Command::new("/bin/launchctl");
-    command
-        .arg("submit")
-        .arg("-l")
-        .arg(&label)
-        .arg("--")
-        .arg("/usr/bin/env");
-    // launchd resets HOME/TMPDIR to the login session. Isolated runs and `--data-dir` isolation
-    // still need the caller's values, so pass them explicitly to the daemon process.
+        .status()
+        .map_err(|error| {
+            DaemonError::Unavailable(format!("cannot launch the daemon bootstrap app: {error}"))
+        })?;
+    if !status.success() {
+        let _ = std::fs::remove_file(&plist_path);
+        warn!(%label, %status, "bootstrap app refused to start; falling back to a direct child");
+        return spawn_direct(paths, binary);
+    }
+    info!(%label, server_app = %server_app.display(), plist = %plist_path.display(), "queued daemon bootstrap app");
+    Ok(())
+}
+
+/// Locate the `Nexus Server.app` helper embedded next to the daemon:
+/// `Contents/MacOS/nexus-daemon` → `Contents/Resources/Nexus Server.app`.
+#[cfg(target_os = "macos")]
+#[must_use]
+fn server_app_bundle(binary: &Path) -> Option<PathBuf> {
+    let contents = binary.parent()?.parent()?;
+    let app = contents.join("Resources").join("Nexus Server.app");
+    app.is_dir().then_some(app)
+}
+
+/// Render the transient `LaunchAgent` plist.
+#[cfg(target_os = "macos")]
+fn daemon_job_plist(paths: &DaemonPaths, binary: &Path, label: &str) -> String {
+    let mut arguments = vec![binary.display().to_string()];
+    arguments.extend(daemon_arguments(paths));
+    let arguments = arguments.iter().fold(String::new(), |mut xml, argument| {
+        xml.push_str("    <string>");
+        xml.push_str(&xml_escape(argument));
+        xml.push_str("</string>\n");
+        xml
+    });
+    let mut environment = String::new();
     for key in [
         "HOME",
         "TMPDIR",
@@ -936,65 +997,102 @@ fn launch_daemon(paths: &DaemonPaths, binary: &Path) -> Result<(), DaemonError> 
         "RUST_LOG",
     ] {
         if let Some(value) = env::var_os(key) {
-            let mut pair = std::ffi::OsString::from(key);
-            pair.push("=");
-            pair.push(value);
-            command.arg(pair);
+            environment.push_str("    <key>");
+            environment.push_str(&xml_escape(key));
+            environment.push_str("</key><string>");
+            environment.push_str(&xml_escape(&value.to_string_lossy()));
+            environment.push_str("</string>\n");
         }
     }
-    command
-        .arg(binary)
-        .args(daemon_arguments(paths))
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    let status = command.status().map_err(|error| {
-        DaemonError::Unavailable(format!("cannot run launchctl submit: {error}"))
-    })?;
-    if status.success() {
-        info!(%label, binary = %binary.display(), "submitted detached daemon job");
-        Ok(())
-    } else {
-        // A developer run outside a GUI login session may have no launchd domain. The daemon
-        // still works for this app lifetime, but a graceful quit will reap it; say so.
-        warn!(%label, %status, "launchctl submit failed; falling back to a direct child");
-        spawn_direct(paths, binary)
-    }
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\">\n<dict>\n\
+         <key>Label</key><string>{}</string>\n\
+         <key>ProgramArguments</key>\n<array>\n{}\
+         </array>\n\
+         <key>EnvironmentVariables</key>\n<dict>\n{}    </dict>\n\
+         <key>StandardOutPath</key><string>{}</string>\n\
+         <key>StandardErrorPath</key><string>{}</string>\n\
+         <key>RunAtLoad</key><true/>\n\
+         <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n\
+         <key>ThrottleInterval</key><integer>10</integer>\n\
+         <key>ProcessType</key><string>Interactive</string>\n\
+         <key>AbandonProcessGroup</key><true/>\n\
+         </dict>\n</plist>\n",
+        xml_escape(label),
+        arguments,
+        environment,
+        xml_escape(&paths.log.display().to_string()),
+        xml_escape(&paths.log.display().to_string())
+    )
 }
 
-#[cfg(not(target_os = "macos"))]
-fn launch_daemon(paths: &DaemonPaths, binary: &Path) -> Result<(), DaemonError> {
-    // Linux and the other Unixes do not reap a `setsid` child when the GUI exits, so the plain
-    // detached spawn is the correct lifetime. Windows uses `DETACHED_PROCESS` in
-    // `nexus_process::detach_daemon_command`; its named-pipe transport is still compile-gated.
-    spawn_direct(paths, binary)
+#[cfg(target_os = "macos")]
+fn xml_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
 }
 
 fn spawn_direct(paths: &DaemonPaths, binary: &Path) -> Result<(), DaemonError> {
     let log = open_daemon_log(&paths.log)?;
-    let stderr = log.try_clone()?;
-    let stdout = log.try_clone()?;
-    let mut command = std::process::Command::new(binary);
-    command
-        .args(daemon_arguments(paths))
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::from(stdout))
-        .stderr(std::process::Stdio::from(stderr));
-    nexus_process::detach_daemon_command(&mut command)?;
-    let child = command.spawn()?;
-    info!(pid = child.id(), binary = %binary.display(), "spawned nexus-daemon");
-    // Keep no child handle: the daemon is deliberately detached and owns its own lifetime.
-    drop(child);
-    Ok(())
+    #[cfg(target_os = "macos")]
+    {
+        // The daemon gets its own session and disclaimed responsibility, so neither the GUI's
+        // process group nor its loginwindow cleanup can signal it. Standard streams go to the
+        // product log; the daemon also re-opens the same file through `--log-file`.
+        let arguments = daemon_arguments(paths)
+            .into_iter()
+            .map(std::ffi::OsString::from)
+            .collect::<Vec<_>>();
+        let pid = nexus_process::spawn_detached_disclaimed(binary, &arguments, &log).map_err(
+            |error| DaemonError::Unavailable(format!("cannot spawn nexus-daemon: {error}")),
+        )?;
+        info!(pid, binary = %binary.display(), "spawned detached disclaimed daemon");
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let stderr = log.try_clone()?;
+        let stdout = log.try_clone()?;
+        let mut command = std::process::Command::new(binary);
+        command
+            .args(daemon_arguments(paths))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::from(stdout))
+            .stderr(std::process::Stdio::from(stderr));
+        nexus_process::detach_daemon_command(&mut command)?;
+        let child = command.spawn()?;
+        info!(pid = child.id(), binary = %binary.display(), "spawned nexus-daemon");
+        // Keep no child handle: the daemon is deliberately detached and owns its own lifetime.
+        drop(child);
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn daemon_job_plist_path(paths: &DaemonPaths) -> PathBuf {
+    paths
+        .directory
+        .join(format!("{}.plist", daemon_job_label(paths)))
 }
 
 #[cfg(target_os = "macos")]
 fn remove_daemon_job(paths: &DaemonPaths) {
     let label = daemon_job_label(paths);
-    let _ = std::process::Command::new("/bin/launchctl")
-        .args(["remove", &label])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    if let Some(uid) = nexus_process::current_uid() {
+        let _ = std::process::Command::new("/bin/launchctl")
+            .args(["bootout", &format!("gui/{uid}/{label}")])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    // The job is gone; do not leave a plist that would be picked up by a later bootstrap.
+    let _ = std::fs::remove_file(daemon_job_plist_path(paths));
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1084,6 +1182,32 @@ mod tests {
         assert_eq!(daemon_job_label(&first), daemon_job_label(&first));
         assert_ne!(daemon_job_label(&first), daemon_job_label(&second));
         assert!(daemon_job_label(&first).starts_with("dev.nexus.NexusTerminal.daemon."));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn legacy_daemon_job_cleanup_targets_the_stable_label() {
+        let paths = DaemonPaths::under("/tmp/nexus-client-test-data");
+        let label = daemon_job_label(&paths);
+        assert!(daemon_job_plist_path(&paths).ends_with(format!("{label}.plist")));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn server_app_bundle_is_the_embedded_resources_app() {
+        let root = std::env::temp_dir().join(format!(
+            "nexus-server-app-lookup-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos())
+        ));
+        let contents = root.join("Contents");
+        let server_app = contents.join("Resources").join("Nexus Server.app");
+        std::fs::create_dir_all(&server_app).expect("create helper app");
+        let daemon = contents.join("MacOS").join("nexus-daemon");
+        assert_eq!(server_app_bundle(&daemon), Some(server_app));
+        std::fs::remove_dir_all(root).expect("remove helper app");
     }
 
     #[test]
