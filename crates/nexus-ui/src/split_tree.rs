@@ -126,6 +126,17 @@ pub struct SplitOutcome {
     pub previous_flexes: Vec<f32>,
 }
 
+/// Result of starting an animated pane close.
+///
+/// The leaf stays in the tree while the closing flex animates to zero; the caller then calls
+/// [`SplitTree::remove`]. The axis tells the renderer which dimension to freeze inside the
+/// shrinking, clipped card so the terminal never reflows mid-close.
+#[derive(Clone, Copy, Debug)]
+pub struct PaneCloseOutcome {
+    pub split_id: SplitId,
+    pub axis: SplitAxis,
+}
+
 #[derive(Clone, Debug)]
 pub struct SplitTree {
     root: SplitNode,
@@ -282,6 +293,37 @@ impl SplitTree {
         }
     }
 
+    /// Start an animated close: keep the leaf, give its slot a zero flex target and re-divide
+    /// the surviving siblings equally. The caller animates the split springs, then calls
+    /// [`Self::remove`] to collapse the leaf and the axis.
+    ///
+    /// Returns `None` when the leaf has no parent axis (the caller should close the tab) or the
+    /// axis cannot animate (fewer than two children).
+    pub fn begin_close(&mut self, pane_id: PaneId) -> Option<PaneCloseOutcome> {
+        let outcome = prepare_closing_leaf(&mut self.root, pane_id)?;
+        let order = self.order();
+        if let Some(position) = order.iter().position(|id| *id == pane_id) {
+            let remaining = order
+                .into_iter()
+                .filter(|id| *id != pane_id)
+                .collect::<Vec<_>>();
+            self.focused = remaining
+                .get(position.min(remaining.len().saturating_sub(1)))
+                .copied()
+                .or_else(|| remaining.first().copied())
+                .unwrap_or_else(|| self.root.first_leaf_id());
+        }
+        Some(outcome)
+    }
+
+    /// Live axes and their child counts, used to drop stale split springs after a close.
+    #[must_use]
+    pub fn axis_child_counts(&self) -> Vec<(SplitId, usize)> {
+        let mut counts = Vec::new();
+        collect_axis_child_counts(&self.root, &mut counts);
+        counts
+    }
+
     /// Remove a leaf. Returns `true` when something was removed; the caller closes the tab when
     /// the removed leaf was the last one.
     pub fn remove(&mut self, pane_id: PaneId) -> bool {
@@ -341,6 +383,29 @@ impl SplitTree {
 fn normalize_flexes(flexes: [f32; 2]) -> Vec<f32> {
     let total = flexes.iter().sum::<f32>().max(f32::EPSILON);
     flexes.iter().map(|flex| flex / total).collect()
+}
+
+/// Flex target for an axis that lost one child.
+///
+/// The remaining panes share the axis equally, matching the split rule. Donating the removed
+/// share to a neighbour would leave a 2/3 + 1/3 layout after closing one of three equal panes,
+/// so one pane would stay visibly wider than the other. The caller keeps the children vector and
+/// this flex vector in the same order.
+fn flexes_after_removal(index: usize, flexes: &[f32]) -> Vec<f32> {
+    let remaining = flexes.len().saturating_sub(1);
+    if remaining == 0 {
+        return Vec::new();
+    }
+    let mut next = flexes
+        .iter()
+        .enumerate()
+        .filter(|(current, _)| *current != index)
+        .map(|(_, flex)| *flex)
+        .collect::<Vec<_>>();
+    #[allow(clippy::cast_precision_loss)]
+    let equal = 1.0 / remaining as f32;
+    next.fill(equal);
+    next
 }
 
 /// Compute the flex vectors for inserting a sibling after `index`.
@@ -405,6 +470,61 @@ fn insert_sibling_leaf(
     None
 }
 
+/// Flex targets for an animated close: the closing child gets zero and every survivor gets an
+/// equal share. The caller keeps the tree's child order, so the renderer can animate in place.
+fn closing_flex_targets(index: usize, count: usize) -> Vec<f32> {
+    let remaining = count.saturating_sub(1);
+    if remaining == 0 {
+        return Vec::new();
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let equal = 1.0 / remaining as f32;
+    (0..count)
+        .map(|current| if current == index { 0.0 } else { equal })
+        .collect()
+}
+
+fn prepare_closing_leaf(node: &mut SplitNode, target: PaneId) -> Option<PaneCloseOutcome> {
+    let SplitNode::Axis {
+        id,
+        axis,
+        children,
+        flexes,
+    } = node
+    else {
+        return None;
+    };
+    if let Some(index) = children
+        .iter()
+        .position(|child| matches!(child, SplitNode::Leaf { pane_id, .. } if *pane_id == target))
+    {
+        let targets = closing_flex_targets(index, children.len());
+        if targets.is_empty() {
+            return None;
+        }
+        *flexes = targets;
+        return Some(PaneCloseOutcome {
+            split_id: *id,
+            axis: *axis,
+        });
+    }
+    for child in children {
+        if let Some(outcome) = prepare_closing_leaf(child, target) {
+            return Some(outcome);
+        }
+    }
+    None
+}
+
+fn collect_axis_child_counts(node: &SplitNode, out: &mut Vec<(SplitId, usize)>) {
+    if let SplitNode::Axis { id, children, .. } = node {
+        out.push((*id, children.len()));
+        for child in children {
+            collect_axis_child_counts(child, out);
+        }
+    }
+}
+
 fn collect_max_ids(node: &SplitNode, max_pane: &mut u64, max_split: &mut u64) {
     match node {
         SplitNode::Leaf { pane_id, .. } => *max_pane = (*max_pane).max(pane_id.0),
@@ -465,7 +585,7 @@ fn remove_leaf(node: &mut SplitNode, target: PaneId) -> (bool, bool) {
                     // parent keeps this child exactly where it was.
                     return (true, false);
                 }
-                let removed_flex = flexes.remove(index);
+                let next_flexes = flexes_after_removal(index, flexes);
                 children.remove(index);
                 if children.len() == 1 {
                     // Collapse an axis that lost a child: keep the surviving subtree in place.
@@ -474,11 +594,9 @@ fn remove_leaf(node: &mut SplitNode, target: PaneId) -> (bool, bool) {
                     *node = surviving;
                     return (true, false);
                 }
-                if let Some(flex) = flexes.get_mut(index) {
-                    *flex += removed_flex;
-                } else if let Some(last) = flexes.last_mut() {
-                    *last += removed_flex;
-                }
+                // The remaining panes re-divide the axis by count instead of keeping a stale
+                // 2/3 + 1/3 split from the old three-pane plan.
+                *flexes = next_flexes;
                 return (true, false);
             }
             (false, false)
@@ -549,6 +667,43 @@ mod tests {
         assert_eq!(new_index, 2);
         assert_eq!(previous, vec![0.5, 0.5, 0.0]);
         assert_eq!(next, vec![1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]);
+    }
+
+    #[test]
+    fn closing_flex_targets_zero_the_slot_and_equalize_the_survivors() {
+        assert_eq!(closing_flex_targets(0, 2), vec![0.0, 1.0]);
+        assert_eq!(closing_flex_targets(1, 2), vec![1.0, 0.0]);
+        let three = closing_flex_targets(1, 3);
+        assert_eq!(three, vec![0.5, 0.0, 0.5]);
+        let four = closing_flex_targets(2, 4);
+        assert_eq!(four.len(), 4);
+        assert!((four.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+        assert_eq!(closing_flex_targets(0, 1), Vec::<f32>::new());
+    }
+
+    #[test]
+    fn closing_one_of_three_equal_panes_leaves_two_equal_shares() {
+        let next = flexes_after_removal(0, &[1.0 / 3.0; 3]);
+        assert_eq!(next.len(), 2);
+        assert!((next[0] - 0.5).abs() < 1e-6);
+        assert!((next[1] - 0.5).abs() < 1e-6);
+        assert!((next.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn closing_the_middle_of_three_dragged_panes_re_equalizes() {
+        let next = flexes_after_removal(1, &[0.2, 0.5, 0.3]);
+        assert_eq!(next, vec![0.5, 0.5]);
+    }
+
+    #[test]
+    fn closing_one_of_four_panes_leaves_three_equal_shares() {
+        let next = flexes_after_removal(2, &[0.1, 0.2, 0.3, 0.4]);
+        assert_eq!(next.len(), 3);
+        for flex in &next {
+            assert!((flex - 1.0 / 3.0).abs() < 1e-6);
+        }
+        assert_eq!(flexes_after_removal(0, &[1.0]), Vec::<f32>::new());
     }
 
     #[test]

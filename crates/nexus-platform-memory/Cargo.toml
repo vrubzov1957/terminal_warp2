@@ -7,5 +7,7 @@ license.workspace = true
 
 [dependencies]
 
-# Intentionally not inheriting `[workspace.lints]`: this is the one crate that must call the
-# macOS allocator C API (`malloc_zone_pressure_relief`), and the workspace forbids `unsafe`.
+# The empty `[lints]` table is deliberate: this crate must call the macOS allocator C API
+# (`malloc_zone_pressure_relief`), and Cargo cannot lower an inherited `unsafe_code = "forbid"`.
+
+[lints]

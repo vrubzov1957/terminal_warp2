@@ -30,3 +30,9 @@ alacritty_terminal = { path = "target/nexus-third-party/alacritty_terminal-0.25.
 
 [resolver]
 lockfile-path = "target/nexus-third-party/Cargo.lock"
+
+# `block 0.1.6` (pulled in by the pinned gpui-pre cocoa/metal backends) still declares a static
+# of an uninhabited type. The crate is not ours to patch, and the report repeats on every build;
+# keep packaging output clean until gpui-pre updates that chain.
+[future-incompat-report]
+frequency = "never"

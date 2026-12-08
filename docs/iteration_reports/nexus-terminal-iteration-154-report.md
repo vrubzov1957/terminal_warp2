@@ -38,9 +38,19 @@ evidence.
    Oklab gradients, grouped cards, animated toggles, three interface-mode cards with miniature
    windows, Light/Dark theme rails with live preview cards (default first, visible scrollbar) and a
    typography block with a live terminal preview.
-8. **Pane chrome and headers — done.** Rounded cards, background gutter, fixed 28 px header slot
-   shown only for the focused/hovered pane, dimmer inactive tones, and a Blocks/Classic label that
-   reports the current mode.
+8. **Pane chrome and headers — done.** Rounded cards, background gutter and a fixed 28 px header
+   slot. The left title/cwd always renders and fades with the inactive content; the right-side
+   controls appear only for the focused pane or the pane under the pointer, so hover never reflows
+   the PTY. An inactive header keeps the normal terminal-background colour instead of a gray strip.
+   A Blocks/Classic label reports the current mode. Closing a pane re-divides the remaining
+   children of its axis equally: 3 → 2 panes is 50/50, not a stale 2/3 + 1/3. The close itself is
+   a spring transition: `begin_close` keeps the leaf with a zero flex target, survivors flow to
+   their equal shares, and the card fades while clipping a frozen pre-close content size until
+   the springs settle. Unmaximizing seeds the same springs from the maximized ratios, so the exit
+   shrinks the wide pane and grows its siblings without cross-fading one over another. Headers
+   degrade by width with a strict cascade (path/git 460, Blocks 390, Duplicate 270, Maximize 240,
+   splits 170): the left block shrinks and ellipsizes, the right block never shrinks, and the
+   close button is pinned last at every width.
 9. **Every block row is on the terminal grid — done.** The service band (`cwd · duration · exit`)
    is exactly **one** terminal row; its muted text is nudged to the lower part of that row (15% of
    the row, ≈2 px) so a couple of pixels of air sit above the divider. The command container gets
@@ -91,6 +101,13 @@ evidence.
 | Visual: light-slot switch | `/tmp/nexus-visual-154m/theme-switch.png` |
 | Visual: Abyssal Trench live switch | `/tmp/nexus-visual-154n/theme-abyssal.png` |
 | Visual: active + hovered pane headers | `/tmp/nexus-visual-154o/pane-hover.png` |
+| Visual: inactive split header | `/tmp/nexus-visual-154bm/split.png`; dimmed title/cwd, no right-side controls, same header colour `(13, 17, 23)` |
+| Visual: 3 panes → close one | `/tmp/nexus-visual-154bn/after.png`; two equal cards after the close, inactive title visible |
+| Visual: four/six narrow panes | `/tmp/nexus-visual-154bo/four.png`, `/tmp/nexus-visual-154bq/six.png`; active header degrades to the split icons (four) or title + × only (six), × stays pinned |
+| Visual: close springs | `/tmp/nexus-visual-154br/app-captures/`; three equal panes → close → two equal cards, no overlay |
+| Visual: unmaximize springs | `/tmp/nexus-visual-154bs/app-captures/app-0080.png`, `restored.png`; siblings grow from the maximized pane with no ghost |
+| Unit: 3 → 2 and 4 → 3 close shares | passed; remaining panes are equal (50/50, 1/3 each) |
+| Unit: header width cascade | passed; `pane_header_fit` hides path/git → Blocks → Duplicate → Maximize → splits in order, close always rendered |
 | Visual: row-aligned 20 000-line tail | `/tmp/nexus-visual-154z/tail.png` |
 | Visual: seven short outputs, low service text | `/tmp/nexus-visual-154av/short.png` |
 | Visual: mid-output scroll, no clipped edge row | `/tmp/nexus-visual-154au/scroll.png` |

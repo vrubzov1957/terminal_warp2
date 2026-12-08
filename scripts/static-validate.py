@@ -204,7 +204,15 @@ def iteration_148_contracts() -> None:
 
     # The pane header owns the metadata and the running affordance; the top bar is 28 px and the
     # vertical rail reuses tab items in the normal flex flow.
-    for marker in ("render_pane_header", '"Running"', '"Interrupt"', "render_vertical_tabs", "vertical_tabs_width"):
+    for marker in (
+        "render_pane_header",
+        '"Running"',
+        '"Interrupt"',
+        "render_vertical_tabs",
+        "vertical_tabs_width",
+        "show_controls",
+        "active || hovered",
+    ):
         if marker not in workspace:
             fail(f"iteration-148 contract: workspace chrome lost marker {marker!r}")
     if ".h(px(28.0 * zoom))" not in workspace:
@@ -259,6 +267,9 @@ def iteration_151_contracts() -> None:
         "apply_component_theme(cx)",
         "split_grow_factors",
         "SPLIT_GROW_TOTAL",
+        "pane_header_fit",
+        "finalize_pending_pane_closes",
+        "seed_restore_springs",
     ):
         if marker not in workspace:
             fail(f"iteration-151 contract: chrome marker lost ({marker!r})")
@@ -346,7 +357,15 @@ def iteration_152_contracts() -> None:
     )
     if "pub connection_id: Option<ConnectionId>" not in ssh_model:
         fail("iteration-152 contract: AuthPrompt lost its connection id")
-    for marker in ("split_at", "sibling_flex_plan", "SplitOutcome", "replace_pane"):
+    for marker in (
+        "split_at",
+        "begin_close",
+        "closing_flex_targets",
+        "sibling_flex_plan",
+        "flexes_after_removal",
+        "SplitOutcome",
+        "replace_pane",
+    ):
         if marker not in split_tree:
             fail(f"iteration-152 contract: split marker lost ({marker!r})")
     for surface in (

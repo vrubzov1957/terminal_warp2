@@ -145,9 +145,18 @@ The Terminal section has a Rex typography block: a searchable font chooser, Font
 Weight / Line height columns and a live terminal preview in the configured face and active theme.
 
 Pane chrome is rounded to 10 px with a background gutter and an invisible divider. The pane header
-is a fixed 28 px slot: controls render only for the focused pane or the pane under the pointer, and
-inactive non-hovered panes keep an empty strip so hovering never reflows the PTY. The Blocks/Classic
-label shows the **current** mode.
+is a fixed 28 px slot. The left title/cwd always renders and fades with the inactive content; the
+right-side controls render only for the focused pane or the pane under the pointer, so hovering
+never reflows the PTY. Both states keep the normal terminal-background header colour; an inactive
+pane no longer swaps in a gray surface strip. Closing a pane re-balances the remaining children of
+its axis to equal shares, so closing one of three equal panes leaves a 50/50 split rather than
+2/3 + 1/3. The close is animated in place: the leaf keeps a zero flex target while the split
+springs move the survivors, and its card fades and clips a frozen pre-close content size until it
+is removed, so no overlay can paint over a neighbour. Unmaximizing seeds the same springs from the
+maximized ratios to animate the shrink back to the tree. The header uses a width cascade: the left
+block shrinks and ellipsizes, while path/git, Blocks, Duplicate, Maximize and the split icons drop
+out in that order; the right block never shrinks and the close button is pinned last. The
+Blocks/Classic label shows the **current** mode.
 
 ## Measurements
 

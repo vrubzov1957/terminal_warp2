@@ -24,8 +24,9 @@ Bring the product's interaction and visual baseline to the Rex bar on our own st
 3. **All Rex themes** (41: 27 dark, 14 light) with separate Dark and Light selection plus a System
    mode, defaulting to **Merino**.
 4. **Rex chrome pass** (added by the user during Stage 0):
-   - the pane header (split/duplicate/state controls) is visible only on the focused pane and on
-     the pane under the pointer; the hovered inactive pane uses the dimmer inactive text tones;
+   - the pane header keeps its left title/cwd on every pane; the split/duplicate/state controls
+     are visible only on the focused pane and on the pane under the pointer, and the header
+     colour does not change between active and inactive;
    - the Blocks/Classic switch in the pane header must name the **current** mode, not the mode it
      would switch to (today `force_classic ? "Blocks" : "Classic"` is inverted);
    - panes become rounded cards with a gutter, the tab strip becomes Rex pills, and the settings
@@ -303,9 +304,14 @@ shell + animation.
 | Settings shell | done (fallback gate) | Settings tab removed; full-window screen with a slim settings titlebar (back + Done + drag), Rex sidebar with 24 px gradient tiles, grouped card rows, animated toggles, content max width 720 |
 | Themes page | done | `SettingsSection::Themes` with Light Mode / Dark Mode horizontal rails, live preview cards (Aa, terminal thumbnail, 10 ANSI dots), default first, legacy last, accent ring and visible horizontal scrollbar |
 | Terminal typography | done | `render_terminal_typography`: font chooser, Font style / Font size / Weight / Line height columns, live terminal preview in the configured face and active theme, reset line height |
-| Pane header visibility | done | header controls render only for the focused pane or the pane under the pointer; inactive non-hovered panes reserve the same 28 px slot with an empty card-coloured strip (no PTY reflow) |
+| Pane header visibility | done | the left title/cwd always render and fade with the inactive content; the right-side controls render only for the focused pane or the pane under the pointer. The header keeps the normal terminal-background colour in both states (no gray empty strip) and the same 28 px slot, so hovering never reflows the PTY |
+| Adaptive pane header | done | the left block is `flex_1 + min_w_0 + overflow_hidden`; the right block never shrinks and the close button is pinned last. Path/git hide below 460 px, Blocks/Running below 390, Duplicate below 270, Maximize below 240, the split icons below 170; the title ellipsizes and the prompt icon hides below 110. The same width cascade runs for active, hovered and inactive headers, and every icon has a tooltip |
 | Blocks/Classic label | done | label now shows the current mode: `force_classic ? "Classic" : "Blocks"` |
 | Pane chrome | done | 10 px rounded cards, background gutter with an invisible drag divider, terminal-background header without a bottom border, dimmer inactive text/actions |
+| Split close re-divides by count | done | removing a leaf from a multi-child axis re-balances the remaining panes to equal shares. Closing one of three equal panes now leaves 50/50 instead of keeping a stale 2/3 + 1/3 split; the same rule gives 1/3 each after closing one of four. `flexes_after_removal` and three unit tests cover 3→2 and 4→3 |
+| Split close animation | done | `SplitTree::begin_close` keeps the leaf with a zero flex target and equalizes the survivors; the split springs animate 33%→50% (≈180 ms), the card fades its opacity to 0 and clips a frozen pre-close content size, then `finish_pane_layout_animation` removes the leaf. No absolute overlay is painted over the neighbours, so a close cannot leave a ghost |
+| Maximize restore animation | done | unmaximizing seeds every split spring from the maximized ratios (1.0 on the focused branch, ~0 elsewhere) and clears `maximized`; the tree then springs back to the real flexes while each card clips its own content. Entering maximize stays instant; the exit no longer cross-fades live panes over each other |
+| Build warning cleanup | done | removed the unused `strip-ansi-escapes` workspace dependency and the unused `authors`/`repository` workspace fields; the three deliberately non-inheriting FFI crates now declare an empty `[lints]` table so `cargo::missing_lints_inheritance` stays quiet without changing their `unsafe` policy |
 | Line scrolling | done (manual confirmation pending) | capture-phase window listener on the virtual timeline owns the wheel in `line` mode; `line_scroll_step` quantises to rows and carries the remainder; classic wheel = 3 rows; tail sentinel converted before an upward step; smooth mode leaves the native list untouched |
 | Scroll counters | done | `scroll_events` / `scroll_rows` added to `pane performance sample` |
 | Vivid settings icons | done | 12 white SVG icons in `crates/nexus-ui/assets/icons/settings-*.svg`, drawn on saturated gradients interpolated in Oklab (`ColorSpace::Oklab`) |
@@ -322,7 +328,13 @@ shell + animation.
 | `python3 scripts/static-validate.py` | passed | 92 255 files |
 | `scripts/visual-test.sh --action open-settings ...` | passed | settings first frame |
 | click Appearance / Themes / Terminal | passed | screenshots in `/tmp/nexus-visual-154d`, `-154h`, `-154i` |
-| terminal with `seq 1 40` + `split-right` | passed | `/tmp/nexus-visual-154g/terminal.png`; active header, empty inactive header, rounded cards |
+| terminal with `seq 1 40` + `split-right` | passed | `/tmp/nexus-visual-154g/terminal.png`; active header, inactive header, rounded cards |
+| split inactive header | passed | `/tmp/nexus-visual-154bm/split.png`: left pane active with controls; right pane inactive shows the dimmed title and cwd with no right-side controls. Both header backgrounds sample the same terminal colour `(13, 17, 23)`; the old gray `surface` strip is gone |
+| split close, 3 → 2 panes | passed | `/tmp/nexus-visual-154bn/after.png`: two `cmd-d` splits create three equal panes; `close-pane` then leaves two equal cards (divider at the center) and the inactive title stays visible. Before the fix the survivors kept 1/3 and 2/3 |
+| four narrow panes | passed | `/tmp/nexus-visual-154bo/four.png`: four `cmd-d` panes at 960 pt; only the active header shows the split icons and the pinned ×, path/git/Blocks are hidden, and the inactive headers show the dimmed title |
+| six narrower panes, clicked first | passed | `/tmp/nexus-visual-154bq/six.png`: six panes at 960 pt (≈150 pt each); the clicked first pane shows `>_`, the ellipsized title and the pinned × only. No control leaves the card and no × is pushed offscreen |
+| close spring frames | passed | `/tmp/nexus-visual-154br/app-captures/app-0058…0062.png`: three equal panes, close, then two equal cards; the close leaves no overlay and the survivors re-divide 50/50 |
+| maximize restore frames | passed | `/tmp/nexus-visual-154bs/app-captures/app-0080.png`: the maximized pane is still wide while the two siblings grow from a sliver; `restored.png` shows three equal panes with no ghost text from the exit |
 | line scrolling on real hardware | verified | the harness now supports `scroll:X,Y,DX,DY[,lines]` and dispatches a real `ScrollWheelEvent` inside the app; one 120 px event at the tail moved exactly 10 rows from item `19963`, and a live trackpad stream continued to `18852` with rows aligned at both edges |
 
 ### 13.3 Visual evidence collected
@@ -400,6 +412,12 @@ shell + animation.
 - `/tmp/nexus-visual-154bi/short.png` — real `line_height = 1.22` before normalization: command visible, output missing.
 - `/tmp/nexus-visual-154bj/short.png` — after normalization: output visible with the 14.5 px painted row.
 - `/tmp/nexus-visual-154bk/shot.png` — 14.5 px row with a scrollbar click: last full row then a blank sub-row inset.
+- `/tmp/nexus-visual-154bm/split.png` — split: active pane header with controls; inactive pane keeps the dimmed title/cwd, no right-side controls, and the normal header colour.
+- `/tmp/nexus-visual-154bn/after.png` — 3 panes → close one → two equal panes (50/50), inactive header still titled.
+- `/tmp/nexus-visual-154bo/four.png` — four narrow panes; active header degrades to split icons + ×.
+- `/tmp/nexus-visual-154bq/six.png` — six 150 pt panes; active header keeps only the title and pinned ×.
+- `/tmp/nexus-visual-154br/app-captures/` — close frames from three equal panes to two equal cards.
+- `/tmp/nexus-visual-154bs/app-captures/` — unmaximize frames; siblings spring out from the maximized pane without a ghost.
 - `/tmp/nexus-visual-154m/theme-switch.png` — Alpine Milk selected in the light slot; the saved notice.
 - `/tmp/nexus-visual-154n/theme-abyssal.png` — Abyssal Trench selected; chrome accent changes live.
 - `/tmp/nexus-visual-154o/pane-hover.png` — active header plus the hovered inactive header, empty slot otherwise.

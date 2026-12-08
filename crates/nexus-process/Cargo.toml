@@ -8,12 +8,13 @@ license.workspace = true
 [dependencies]
 libc.workspace = true
 
-# Windows has no POSIX process groups/signals; the crate reconstructs the group-kill
-# semantic and installs the console termination handler through these native APIs.
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
 
-# This crate is the audited native-FFI boundary for POSIX process-lifecycle calls
-# (signal dispositions, process-group signalling, immediate exit). It deliberately
-# does not inherit the workspace `unsafe_code = "forbid"` lint; all other Nexus
-# crates remain safe Rust and manage process lifecycle only through these wrappers.
+# Windows has no POSIX process groups/signals; the crate reconstructs the group-kill semantic and
+# installs the console termination handler through these native APIs.
+
+# The empty `[lints]` table is deliberate: this crate is the audited POSIX process-lifecycle FFI
+# boundary and cannot lower an inherited `unsafe_code = "forbid"`.
+
+[lints]

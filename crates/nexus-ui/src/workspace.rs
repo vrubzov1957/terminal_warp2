@@ -24,7 +24,7 @@ use gpui::{
     AnimationExt, AnyElement, ClipboardItem, Context, DragMoveEvent, Entity, ExternalPaths,
     FocusHandle, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, Pixels,
     Point, Render, ScrollHandle, SharedString, Task, TextRun, Window, WindowControlArea, canvas,
-    div, font, point, prelude::*, px,
+    div, font, prelude::*, px,
 };
 use gpui_base::input::{InputBaseState, InputModeKind};
 use gpui_component::command::{Command, CommandItem, CommandState};
@@ -827,6 +827,38 @@ enum PaneHeaderAction {
     Close,
 }
 
+impl PaneHeaderAction {
+    const fn tooltip(self) -> &'static str {
+        match self {
+            Self::SplitRight => "Split Right  ⌘D",
+            Self::SplitDown => "Split Down  ⇧⌘D",
+            Self::Duplicate => "Duplicate Pane",
+            Self::Maximize => "Maximize Pane  ⇧⌘↩",
+            Self::Close => "Close Pane",
+        }
+    }
+}
+
+/// Seed split springs so an unmaximize starts from the maximized ratios and springs back to the
+/// real tree flexes instead of popping straight to the unmaximized layout.
+fn seed_restore_springs(node: &SplitNode, focused: PaneId, seeds: &mut Vec<(SplitId, usize, f32)>) {
+    if let SplitNode::Axis { id, children, .. } = node {
+        for (index, child) in children.iter().enumerate() {
+            // The branch that owned the screen starts at full width; every sibling starts at
+            // essentially zero, so the first animated frame still reads as "maximized".
+            let start = if split_node_contains(child, focused) {
+                1.0
+            } else {
+                0.001
+            };
+            seeds.push((*id, index, start));
+        }
+        for child in children {
+            seed_restore_springs(child, focused, seeds);
+        }
+    }
+}
+
 fn split_node_contains(node: &SplitNode, pane_id: PaneId) -> bool {
     match node {
         SplitNode::Leaf { pane_id: id, .. } => *id == pane_id,
@@ -992,12 +1024,16 @@ struct PendingPersistedActivation {
     state: PersistedTabState,
 }
 
-/// A removed pane that is still fading above the expanded neighbour. The live `PaneView` is kept
-/// only for this short presentation window; its session is already terminating in the background.
-struct ClosingPaneOverlay {
-    pane: Entity<PaneView>,
-    bounds: gpui::Bounds<Pixels>,
-    opacity: SpringValue,
+/// One pane in the spring-driven close transition. The leaf stays in the tree until the split
+/// springs settle, with its flex target at zero; the card keeps its pre-close content size and
+/// is clipped by the shrinking card so the terminal does not reflow mid-animation.
+#[derive(Clone, Copy, Debug)]
+struct PaneCloseTransition {
+    tab_id: TabId,
+    pane_id: PaneId,
+    split_id: SplitId,
+    axis: SplitAxis,
+    content_size: Option<gpui::Size<Pixels>>,
 }
 
 /// One removed tab's pill, shrinking in place while the remaining tabs expand.
@@ -1114,8 +1150,7 @@ pub struct WorkspaceView {
     pane_opacity: HashMap<PaneId, SpringValue>,
     pane_bounds: Rc<RefCell<HashMap<PaneId, gpui::Bounds<Pixels>>>>,
     hovered_pane: Option<PaneId>,
-    tab_area_bounds: Rc<Cell<Option<gpui::Bounds<Pixels>>>>,
-    closing_panes: Vec<ClosingPaneOverlay>,
+    pending_pane_closes: Vec<PaneCloseTransition>,
     settings_search: Entity<InputState>,
     theme_dark_scroll: ScrollHandle,
     theme_light_scroll: ScrollHandle,
@@ -1592,8 +1627,7 @@ impl WorkspaceView {
             pane_opacity: HashMap::new(),
             pane_bounds: Rc::new(RefCell::new(HashMap::new())),
             hovered_pane: None,
-            tab_area_bounds: Rc::new(Cell::new(None)),
-            closing_panes: Vec::new(),
+            pending_pane_closes: Vec::new(),
             settings_search,
             theme_dark_scroll: ScrollHandle::new(),
             theme_light_scroll: ScrollHandle::new(),
@@ -5761,6 +5795,9 @@ impl WorkspaceView {
             cx.notify();
             return None;
         }
+        if !self.pending_pane_closes.is_empty() {
+            self.finalize_pending_pane_closes(cx);
+        }
         let tab_id = self.tabs[index].id;
         let target = self.tabs[index].group.focused();
         let source = self.tabs[index].active_pane().clone();
@@ -6118,6 +6155,7 @@ impl WorkspaceView {
             return;
         }
         self.split_layout_animating = false;
+        self.finalize_pending_pane_closes(cx);
         let panes: Vec<Entity<PaneView>> = self
             .tabs
             .get(self.active_tab)
@@ -6132,56 +6170,147 @@ impl WorkspaceView {
     }
 
     fn close_focused_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get(self.active_tab) else {
+        let Some(pane_count) = self.tabs.get(self.active_tab).map(Tab::pane_count) else {
             return;
         };
-        if tab.pane_count() <= 1 {
+        if pane_count <= 1 {
             self.request_close_active(cx);
             return;
         }
+        // A second close while one is still animating would retarget the same axes and resurrect
+        // the first leaf's flex. Land the previous close first; the user sees at most one spring
+        // per click.
+        if !self.pending_pane_closes.is_empty() {
+            self.finalize_pending_pane_closes(cx);
+        }
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        let tab_id = tab.id;
         let pane_id = tab.group.focused();
         let pane = tab.group.pane(pane_id).cloned();
-        let bounds = self.pane_bounds.borrow().get(&pane_id).copied();
+        let content_size = self
+            .pane_bounds
+            .borrow()
+            .get(&pane_id)
+            .map(|bounds| bounds.size);
         let Some(tab) = self.tabs.get_mut(self.active_tab) else {
             return;
         };
-        tab.group.remove(pane_id);
+        let Some(outcome) = tab.group.begin_close(pane_id) else {
+            // A lone leaf has no parent axis; fall back to the immediate path.
+            tab.group.remove(pane_id);
+            if let Some(pane) = &pane {
+                pane.update(cx, |pane, _| pane.terminate_session());
+            }
+            self.pane_opacity.remove(&pane_id);
+            self.pane_bounds.borrow_mut().remove(&pane_id);
+            self.sync_tab_activity(cx);
+            self.focus_active(window, cx);
+            cx.notify();
+            return;
+        };
         tab.maximized = None;
         if let Some(pane) = &pane {
             pane.update(cx, |pane, _| pane.terminate_session());
         }
-        self.pane_opacity.remove(&pane_id);
-        self.pane_bounds.borrow_mut().remove(&pane_id);
-        if let (Some(pane), Some(bounds)) = (pane, bounds) {
-            self.closing_panes.push(ClosingPaneOverlay {
-                pane,
-                bounds,
-                opacity: SpringValue::new(1.0, overlay_config()),
-            });
-        }
+        // The card stays linked while its flex animates to zero, so its opacity spring and frozen
+        // content size keep working until `finish_pane_layout_animation` removes the leaf.
+        self.pending_pane_closes.push(PaneCloseTransition {
+            tab_id,
+            pane_id,
+            split_id: outcome.split_id,
+            axis: outcome.axis,
+            content_size,
+        });
         self.sync_tab_activity(cx);
         self.focus_active(window, cx);
+        self.begin_pane_layout_animation(window, cx);
         cx.notify();
+    }
+
+    /// Remove leaves whose close spring has settled and drop their per-pane state.
+    ///
+    /// Springs for the closed axis are dropped instead of shifted: after a middle child leaves,
+    /// the surviving children occupy new indices and an inherited spring would start the next
+    /// pane from the removed pane's zero.
+    fn finalize_pending_pane_closes(&mut self, cx: &mut Context<Self>) {
+        if self.pending_pane_closes.is_empty() {
+            return;
+        }
+        let transitions = std::mem::take(&mut self.pending_pane_closes);
+        for transition in &transitions {
+            let Some(index) = self.tabs.iter().position(|tab| tab.id == transition.tab_id) else {
+                continue;
+            };
+            let panes = {
+                let tab = &mut self.tabs[index];
+                let _ = tab.group.remove(transition.pane_id);
+                tab.group
+                    .panes()
+                    .into_iter()
+                    .map(|(_, pane)| pane)
+                    .collect::<Vec<_>>()
+            };
+            // The tab may not be the active one any more; release its survivors' deferred PTY
+            // resize anyway so they do not keep waiting for a later animation.
+            for pane in panes {
+                pane.update(cx, |pane, cx| pane.set_layout_animating(false, cx));
+            }
+            self.pane_opacity.remove(&transition.pane_id);
+            self.pane_bounds.borrow_mut().remove(&transition.pane_id);
+            self.split_motion
+                .retain(|(split_id, _), _| *split_id != transition.split_id);
+        }
+        self.prune_split_motion();
+        cx.notify();
+    }
+
+    /// Drop split springs that no longer map to a live child index.
+    fn prune_split_motion(&mut self) {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            self.split_motion.clear();
+            return;
+        };
+        let counts = tab.group.axis_child_counts();
+        self.split_motion.retain(|(split_id, index), _| {
+            counts
+                .iter()
+                .any(|(live_id, count)| live_id == split_id && *index < *count)
+        });
     }
 
     fn toggle_maximize_pane(
         &mut self,
         _: &ToggleMaximizePane,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
             return;
         };
         if tab.pane_count() <= 1 {
             return;
         }
         let focused = tab.group.focused();
-        tab.maximized = if tab.maximized == Some(focused) {
-            None
-        } else {
-            Some(focused)
+        let restoring = tab.maximized == Some(focused);
+        let root = restoring.then(|| tab.group.root().clone());
+        if let Some(root) = root {
+            let mut seeds = Vec::new();
+            seed_restore_springs(&root, focused, &mut seeds);
+            let config = split_config();
+            for (split_id, index, start) in seeds {
+                self.split_motion
+                    .insert((split_id, index), SpringValue::new(start, config));
+            }
+        }
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+            return;
         };
+        tab.maximized = if restoring { None } else { Some(focused) };
+        if restoring {
+            self.begin_pane_layout_animation(window, cx);
+        }
         cx.notify();
     }
 
@@ -10129,40 +10258,6 @@ impl WorkspaceView {
             )
         };
         let body = self.render_split_node(&root, focused, maximized, chrome, window, cx);
-        let reduce_motion = self.config.appearance.reduced_motion;
-        let mut closing = std::mem::take(&mut self.closing_panes);
-        closing.retain_mut(|overlay| {
-            overlay.opacity.set_target(0.0, reduce_motion);
-            let moving = overlay.opacity.step(reduce_motion);
-            if moving {
-                window.request_animation_frame();
-            }
-            moving
-        });
-        self.closing_panes = closing;
-        let tab_area = self.tab_area_bounds.get();
-        let overlays = self
-            .closing_panes
-            .iter()
-            .map(|overlay| {
-                let bounds = overlay.bounds;
-                let relative = tab_area.map_or(bounds.origin, |area| {
-                    point(
-                        bounds.origin.x - area.origin.x,
-                        bounds.origin.y - area.origin.y,
-                    )
-                });
-                div()
-                    .absolute()
-                    .left(relative.x)
-                    .top(relative.y)
-                    .w(bounds.size.width)
-                    .h(bounds.size.height)
-                    .opacity(overlay.opacity.position().clamp(0.0, 1.0))
-                    .overflow_hidden()
-                    .child(overlay.pane.clone())
-            })
-            .collect::<Vec<_>>();
         div()
             .relative()
             .flex()
@@ -10173,16 +10268,6 @@ impl WorkspaceView {
             .min_h_0()
             .overflow_hidden()
             .child(body)
-            .children(overlays)
-            .child({
-                let tab_area = Rc::clone(&self.tab_area_bounds);
-                canvas(
-                    move |bounds, _, _| tab_area.set(Some(bounds)),
-                    |_, (), _, _| {},
-                )
-                .absolute()
-                .inset_0()
-            })
             .into_any_element()
     }
 
@@ -10243,6 +10328,11 @@ impl WorkspaceView {
                         .split_motion
                         .values()
                         .all(|spring| spring.near_target(0.004))
+                    && self.pending_pane_closes.iter().all(|transition| {
+                        self.pane_opacity
+                            .get(&transition.pane_id)
+                            .is_none_or(|opacity| opacity.near_target(0.01))
+                    })
                 {
                     // Flush PTY geometry while the divider still has a few pixels to travel.
                     // Flushing exactly on the settled frame made the deferred reflow land after
@@ -10368,11 +10458,23 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let reduce_motion = self.config.appearance.reduced_motion;
+        let closing = self
+            .pending_pane_closes
+            .iter()
+            .find(|transition| transition.pane_id == pane_id)
+            .copied();
+        let target_opacity = if closing.is_some() {
+            0.0
+        } else if active {
+            1.0
+        } else {
+            0.58
+        };
         let opacity = self
             .pane_opacity
             .entry(pane_id)
-            .or_insert_with(|| SpringValue::new(if active { 1.0 } else { 0.58 }, focus_config()));
-        opacity.set_target(if active { 1.0 } else { 0.58 }, reduce_motion);
+            .or_insert_with(|| SpringValue::new(target_opacity, focus_config()));
+        opacity.set_target(target_opacity, reduce_motion);
         let moving = opacity.step(reduce_motion);
         if moving {
             window.request_animation_frame();
@@ -10389,19 +10491,25 @@ impl WorkspaceView {
         let bounds_map = Rc::clone(&self.pane_bounds);
         let hovered = self.hovered_pane == Some(pane_id);
         // The header slot always exists, so revealing the controls on hover never reflows the
-        // terminal (a height change here would resize the PTY on every pointer move). Inactive,
-        // non-hovered panes render an empty strip in the card colour instead of the controls.
+        // terminal (a height change here would resize the PTY on every pointer move). The left
+        // title is always present and dimmed with the inactive content; the right-side controls
+        // stay hidden on an inactive, non-hovered pane and while the card is closing.
+        let frozen_size = closing.and_then(|transition| transition.content_size);
+        let frozen_width = closing
+            .filter(|transition| transition.axis.is_horizontal())
+            .and(frozen_size)
+            .map(|size| size.width);
         let header = if chrome {
-            Some(if active || hovered {
-                self.render_pane_header(pane_id, &pane, active, zoom, cx)
-            } else {
-                div()
-                    .w_full()
-                    .h(px(28.0 * zoom))
-                    .flex_shrink_0()
-                    .bg(Palette::surface())
-                    .into_any_element()
-            })
+            Some(self.render_pane_header(
+                pane_id,
+                &pane,
+                active,
+                (active || hovered) && closing.is_none(),
+                content_opacity,
+                frozen_width,
+                zoom,
+                cx,
+            ))
         } else {
             None
         };
@@ -10452,36 +10560,44 @@ impl WorkspaceView {
         if let Some(header) = header {
             card = card.child(header);
         }
+        // Freeze the terminal at its pre-close size while the card shrinks. The card clips the
+        // overflow, so the terminal neither reflows mid-animation nor paints over a neighbour.
+        let mut content = div()
+            .relative()
+            .flex()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .opacity(content_opacity);
+        if let Some(size) = frozen_size {
+            content = content.flex_none().w(size.width).h(size.height);
+        } else {
+            content = content.flex_1().w_full();
+        }
         card.child(
-            div()
-                .relative()
-                .flex()
-                .flex_1()
-                .w_full()
-                .min_w_0()
-                .min_h_0()
-                .overflow_hidden()
-                .opacity(content_opacity)
-                .child(pane)
-                .child(
-                    canvas(
-                        move |bounds, _, _| {
-                            bounds_map.borrow_mut().insert(pane_id, bounds);
-                        },
-                        |_, (), _, _| {},
-                    )
-                    .absolute()
-                    .inset_0(),
-                ),
+            content.child(pane).child(
+                canvas(
+                    move |bounds, _, _| {
+                        bounds_map.borrow_mut().insert(pane_id, bounds);
+                    },
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            ),
         )
         .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_pane_header(
         &mut self,
         pane_id: PaneId,
         pane: &Entity<PaneView>,
         active: bool,
+        show_controls: bool,
+        content_opacity: f32,
+        frozen_width: Option<Pixels>,
         zoom: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -10512,6 +10628,28 @@ impl WorkspaceView {
         let (cwd, _) = tail_tab_title(&cwd, 40);
         let index = self.active_tab;
         let tab_id = self.tabs.get(index).map(|tab| tab.id);
+        // Width cascade. The same thresholds drive active, hovered and inactive headers, so a
+        // narrow pane never gains a chip or button on hover and never loses the close button off
+        // the right edge. Values are scaled with the interface zoom.
+        let pane_width = frozen_width
+            .or_else(|| {
+                self.pane_bounds
+                    .borrow()
+                    .get(&pane_id)
+                    .map(|bounds| bounds.size.width)
+            })
+            .map_or(0.0, f32::from);
+        let fit = pane_header_fit(pane_width, zoom);
+        let show_prompt = fit.prompt;
+        let show_path = fit.path;
+        let show_git = fit.git;
+        let show_status = fit.status;
+        let show_blocks = fit.blocks;
+        let show_duplicate = fit.duplicate;
+        let show_maximize = fit.maximize;
+        let show_splits = fit.splits;
+        let git_changes = if show_git { git_changes } else { None };
+        let running = running && show_status;
         let button_opacity = if active { 0.82 } else { 0.52 };
         let icon = |data: &'static [u8],
                     id: (&'static str, usize),
@@ -10527,7 +10665,11 @@ impl WorkspaceView {
                 .cursor_pointer()
                 .opacity(button_opacity)
                 .hover(|this| this.bg(Palette::surface_raised()).opacity(1.0))
-                .child(action_icon(data, 13.0 * zoom));
+                .child(action_icon(data, 13.0 * zoom))
+                .tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::element(move |_, _| action.tooltip())
+                        .build(window, cx)
+                });
             button = button.on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
                 match action {
@@ -10556,9 +10698,12 @@ impl WorkspaceView {
             .flex()
             .flex_row()
             .items_center()
-            .w_full()
+            .when(frozen_width.is_none(), gpui::Styled::w_full)
+            .when_some(frozen_width, gpui::Styled::w)
             .h(px(28.0 * zoom))
             .flex_shrink_0()
+            .overflow_hidden()
+            .gap_2()
             .bg(Palette::terminal_background())
             .pl_2()
             .pr_1()
@@ -10577,14 +10722,18 @@ impl WorkspaceView {
                     } else {
                         Palette::muted()
                     })
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_color(Palette::accent())
-                            .child(">_"),
-                    )
+                    .opacity(if active { 1.0 } else { content_opacity })
+                    .when(show_prompt, |this| {
+                        this.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(Palette::accent())
+                                .child(">_"),
+                        )
+                    })
                     .when_some(
-                        leaf_status.filter(|status| *status != ConnectionStatus::Connected),
+                        leaf_status
+                            .filter(|status| show_prompt && *status != ConnectionStatus::Connected),
                         |this, status| {
                             let label = connection_status_label(status).to_owned();
                             this.child(
@@ -10615,199 +10764,218 @@ impl WorkspaceView {
                             )
                         },
                     )
-                    .child(div().flex_shrink_0().child(title))
                     .child(
                         div()
-                            .id(("pane-cwd", usize::try_from(pane_id.0).unwrap_or(usize::MAX)))
+                            .flex_shrink(1.0)
                             .min_w_0()
                             .overflow_hidden()
                             .text_ellipsis()
-                            .text_color(Palette::faint())
-                            .when(!remote, |this| {
-                                this.cursor_pointer()
-                                    .rounded_sm()
-                                    .hover(|this| {
-                                        this.text_color(Palette::foreground())
-                                            .bg(rgba_opacity(Palette::foreground(), 0.06))
-                                    })
-                                    .tooltip(|window, cx| {
-                                        gpui_component::tooltip::Tooltip::element(
-                                            |_, _| "Open this folder in the system file manager",
-                                        )
-                                        .build(window, cx)
-                                    })
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.stop_propagation();
-                                        if let Err(error) = reveal_in_file_manager(&cwd_path) {
-                                            tracing::warn!(
-                                                %error,
-                                                path = %cwd_path.display(),
-                                                "could not open the pane folder in the file manager"
-                                            );
-                                        }
-                                    }))
-                            })
-                            .child(cwd),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .flex_shrink_0()
-                    .justify_end()
-                    .when_some(git_changes, |this, (files, additions, deletions)| {
+                            .whitespace_nowrap()
+                            .child(title),
+                    )
+                    .when(show_path, |this| {
                         this.child(
                             div()
+                                .id(("pane-cwd", usize::try_from(pane_id.0).unwrap_or(usize::MAX)))
+                                .flex_shrink(1.0)
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .text_color(Palette::faint())
+                                .when(!remote, |this| {
+                                    this.cursor_pointer()
+                                        .rounded_sm()
+                                        .hover(|this| {
+                                            this.text_color(Palette::foreground())
+                                                .bg(rgba_opacity(Palette::foreground(), 0.06))
+                                        })
+                                        .tooltip(|window, cx| {
+                                            gpui_component::tooltip::Tooltip::element(
+                                                |_, _| {
+                                                    "Open this folder in the system file manager"
+                                                },
+                                            )
+                                            .build(window, cx)
+                                        })
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if let Err(error) = reveal_in_file_manager(&cwd_path) {
+                                                tracing::warn!(
+                                                    %error,
+                                                    path = %cwd_path.display(),
+                                                    "could not open the pane folder in the file manager"
+                                                );
+                                            }
+                                        }))
+                                })
+                                .child(cwd),
+                        )
+                    }),
+            )
+            .when(show_controls, |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .flex_shrink_0()
+                        .justify_end()
+                        .when_some(git_changes, |this, (files, additions, deletions)| {
+                            this.child(
+                                div()
+                                    .id((
+                                        "pane-git-changes",
+                                        usize::try_from(pane_id.0).unwrap_or(usize::MAX),
+                                    ))
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .rounded_sm()
+                                    .px_1()
+                                    .text_size(px(9.5 * zoom))
+                                    .cursor_pointer()
+                                    .hover(|this| this.bg(Palette::surface_raised()))
+                                    .child(
+                                        div().text_color(Palette::muted()).child(files.to_string()),
+                                    )
+                                    .child(div().text_color(Palette::faint()).child("•"))
+                                    .child(
+                                        div()
+                                            .text_color(Palette::success())
+                                            .child(format!("+{additions}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(Palette::danger())
+                                            .child(format!("-{deletions}")),
+                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.open_git_review_split(window, cx);
+                                    })),
+                            )
+                        })
+                        .when(running, |this| {
+                            let pane = pane.clone();
+                            this.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(Palette::border())
+                                    .bg(Palette::surface_raised())
+                                    .px_2()
+                                    .py(px(1.0))
+                                    .text_size(px(9.5 * zoom))
+                                    .text_color(Palette::muted())
+                                    .child(
+                                        div()
+                                            .size(px(6.0 * zoom))
+                                            .rounded_full()
+                                            .bg(Palette::success()),
+                                    )
+                                    .child("Running")
+                                    .child(
+                                        div()
+                                            .id((
+                                                "pane-interrupt",
+                                                usize::try_from(pane_id.0).unwrap_or(usize::MAX),
+                                            ))
+                                            .cursor_pointer()
+                                            .rounded_sm()
+                                            .px_1()
+                                            .text_color(Palette::danger())
+                                            .hover(|this| this.bg(Palette::danger_soft()))
+                                            .child("Interrupt")
+                                            .on_click(cx.listener(move |_, _, window, cx| {
+                                                cx.stop_propagation();
+                                                pane.update(cx, |pane, cx| {
+                                                    pane.interrupt_running(window, cx);
+                                                });
+                                            })),
+                                    ),
+                            )
+                        })
+                        .when(show_blocks, |this| this.child({
+                            let pane = pane.clone();
+                            div()
                                 .id((
-                                    "pane-git-changes",
+                                    "pane-mode-toggle",
                                     usize::try_from(pane_id.0).unwrap_or(usize::MAX),
                                 ))
                                 .flex()
                                 .items_center()
-                                .gap_1()
-                                .rounded_sm()
-                                .px_1()
-                                .text_size(px(9.5 * zoom))
-                                .cursor_pointer()
-                                .hover(|this| this.bg(Palette::surface_raised()))
-                                .child(div().text_color(Palette::muted()).child(files.to_string()))
-                                .child(div().text_color(Palette::faint()).child("•"))
-                                .child(
-                                    div()
-                                        .text_color(Palette::success())
-                                        .child(format!("+{additions}")),
-                                )
-                                .child(
-                                    div()
-                                        .text_color(Palette::danger())
-                                        .child(format!("-{deletions}")),
-                                )
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.open_git_review_split(window, cx);
-                                })),
-                        )
-                    })
-                    .when(running, |this| {
-                        let pane = pane.clone();
-                        this.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(Palette::border())
-                                .bg(Palette::surface_raised())
+                                .justify_center()
+                                .h(px(20.0 * zoom))
                                 .px_2()
-                                .py(px(1.0))
+                                .rounded_md()
+                                .cursor_pointer()
                                 .text_size(px(9.5 * zoom))
                                 .text_color(Palette::muted())
-                                .child(
-                                    div()
-                                        .size(px(6.0 * zoom))
-                                        .rounded_full()
-                                        .bg(Palette::success()),
-                                )
-                                .child("Running")
-                                .child(
-                                    div()
-                                        .id((
-                                            "pane-interrupt",
-                                            usize::try_from(pane_id.0).unwrap_or(usize::MAX),
-                                        ))
-                                        .cursor_pointer()
-                                        .rounded_sm()
-                                        .px_1()
-                                        .text_color(Palette::danger())
-                                        .hover(|this| this.bg(Palette::danger_soft()))
-                                        .child("Interrupt")
-                                        .on_click(cx.listener(move |_, _, window, cx| {
-                                            cx.stop_propagation();
-                                            pane.update(cx, |pane, cx| {
-                                                pane.interrupt_running(window, cx);
-                                            });
-                                        })),
-                                ),
-                        )
-                    })
-                    .child({
-                        let pane = pane.clone();
-                        div()
-                            .id((
-                                "pane-mode-toggle",
+                                .hover(|this| {
+                                    this.bg(Palette::surface_raised())
+                                        .text_color(Palette::foreground())
+                                })
+                                .child(if force_classic { "Classic" } else { "Blocks" })
+                                .on_click(cx.listener(move |_, _, window, cx| {
+                                    cx.stop_propagation();
+                                    pane.update(cx, |pane, cx| {
+                                        pane.toggle_classic_terminal(window, cx);
+                                    });
+                                }))
+                        }))
+                        .when(show_splits, |this| this.child(icon(
+                            include_bytes!("../assets/icons/split-right.svg"),
+                            (
+                                "pane-split-right",
                                 usize::try_from(pane_id.0).unwrap_or(usize::MAX),
-                            ))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .h(px(20.0 * zoom))
-                            .px_2()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .text_size(px(9.5 * zoom))
-                            .text_color(Palette::muted())
-                            .hover(|this| {
-                                this.bg(Palette::surface_raised())
-                                    .text_color(Palette::foreground())
-                            })
-                            .child(if force_classic { "Classic" } else { "Blocks" })
-                            .on_click(cx.listener(move |_, _, window, cx| {
-                                cx.stop_propagation();
-                                pane.update(cx, |pane, cx| {
-                                    pane.toggle_classic_terminal(window, cx);
-                                });
-                            }))
-                    })
-                    .child(icon(
-                        include_bytes!("../assets/icons/split-right.svg"),
-                        (
-                            "pane-split-right",
-                            usize::try_from(pane_id.0).unwrap_or(usize::MAX),
-                        ),
-                        PaneHeaderAction::SplitRight,
-                        cx,
-                    ))
-                    .child(icon(
-                        include_bytes!("../assets/icons/split-down.svg"),
-                        (
-                            "pane-split-down",
-                            usize::try_from(pane_id.0).unwrap_or(usize::MAX),
-                        ),
-                        PaneHeaderAction::SplitDown,
-                        cx,
-                    ))
-                    .child(icon(
-                        include_bytes!("../assets/icons/duplicate.svg"),
-                        (
-                            "pane-duplicate",
-                            usize::try_from(pane_id.0).unwrap_or(usize::MAX),
-                        ),
-                        PaneHeaderAction::Duplicate,
-                        cx,
-                    ))
-                    .child(icon(
-                        include_bytes!("../assets/icons/maximize.svg"),
-                        (
-                            "pane-maximize",
-                            usize::try_from(pane_id.0).unwrap_or(usize::MAX),
-                        ),
-                        PaneHeaderAction::Maximize,
-                        cx,
-                    ))
-                    .child(icon(
-                        include_bytes!("../assets/icons/close.svg"),
-                        (
-                            "pane-close",
-                            usize::try_from(pane_id.0).unwrap_or(usize::MAX),
-                        ),
-                        PaneHeaderAction::Close,
-                        cx,
-                    )),
-            )
+                            ),
+                            PaneHeaderAction::SplitRight,
+                            cx,
+                        )))
+                        .when(show_splits, |this| this.child(icon(
+                            include_bytes!("../assets/icons/split-down.svg"),
+                            (
+                                "pane-split-down",
+                                usize::try_from(pane_id.0).unwrap_or(usize::MAX),
+                            ),
+                            PaneHeaderAction::SplitDown,
+                            cx,
+                        )))
+                        .when(show_duplicate, |this| this.child(icon(
+                            include_bytes!("../assets/icons/duplicate.svg"),
+                            (
+                                "pane-duplicate",
+                                usize::try_from(pane_id.0).unwrap_or(usize::MAX),
+                            ),
+                            PaneHeaderAction::Duplicate,
+                            cx,
+                        )))
+                        .when(show_maximize, |this| this.child(icon(
+                            include_bytes!("../assets/icons/maximize.svg"),
+                            (
+                                "pane-maximize",
+                                usize::try_from(pane_id.0).unwrap_or(usize::MAX),
+                            ),
+                            PaneHeaderAction::Maximize,
+                            cx,
+                        )))
+                        // The close button is pinned last and never shrinks, so it stays visible
+                        // at every width while the left block and the other icons degrade.
+                        .child(icon(
+                            include_bytes!("../assets/icons/close.svg"),
+                            (
+                                "pane-close",
+                                usize::try_from(pane_id.0).unwrap_or(usize::MAX),
+                            ),
+                            PaneHeaderAction::Close,
+                            cx,
+                        )),
+                )
+            })
             .into_any_element()
     }
 
@@ -10818,6 +10986,13 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .pending_pane_closes
+            .iter()
+            .any(|transition| transition.pane_id == pane_id)
+        {
+            return;
+        }
         let Some(tab) = self.tabs.get_mut(tab_index) else {
             return;
         };
@@ -14953,6 +15128,40 @@ fn side_panel_visible_for_terminal_surface(
 
 /// Total flex-grow handed to the layout for one split axis.
 ///
+/// Elements a pane header can afford at a given content width.
+///
+/// The close button is deliberately not part of the cascade: it is always rendered last and
+/// never shrinks, so it stays on screen even when the header is narrower than 170 px. Path and
+/// git disappear first, then the Blocks switch, then Duplicate, Maximize and finally the split
+/// buttons. The same thresholds drive active, hovered and inactive headers.
+// Independent visibility switches for independent elements, not a state machine.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PaneHeaderFit {
+    prompt: bool,
+    path: bool,
+    git: bool,
+    status: bool,
+    blocks: bool,
+    duplicate: bool,
+    maximize: bool,
+    splits: bool,
+}
+
+fn pane_header_fit(width: f32, zoom: f32) -> PaneHeaderFit {
+    let at = |threshold: f32| width >= threshold * zoom;
+    PaneHeaderFit {
+        prompt: at(110.0),
+        path: at(460.0),
+        git: at(460.0),
+        status: at(390.0),
+        blocks: at(390.0),
+        duplicate: at(270.0),
+        maximize: at(240.0),
+        splits: at(170.0),
+    }
+}
+
 /// taffy only distributes the *whole* free space when the sum of the children's `flex_grow`
 /// factors is at least `1.0`. When the sum lands a float epsilon below `1.0`, taffy takes the
 /// "partial fill" branch, subtracts the row gaps a second time and leaves a gap-sized hole at the
@@ -17639,8 +17848,8 @@ mod tests {
         SettingsSection, SshTabPresence, TabColor, ai_provider_selection_label,
         displayed_ssh_host_platform, ellipsize_end, ellipsize_middle, ellipsize_tab_title,
         focused_pane_tab_title, format_bytes, human_bytes, inferred_ssh_host_platform,
-        parse_ssh_tags, persisted_split_kind_conflict, px, remote_path_display, resolve_user_home,
-        resolved_ssh_host_platform, settings_section_matches,
+        pane_header_fit, parse_ssh_tags, persisted_split_kind_conflict, px, remote_path_display,
+        resolve_user_home, resolved_ssh_host_platform, settings_section_matches,
         side_panel_visible_for_terminal_surface, split_grow_factors, ssh_host_matches_query,
         ssh_host_platform_from_remote, ssh_presence_status, tab_slot_width, tail_tab_title,
         vertical_tab_drop_index,
@@ -17700,6 +17909,54 @@ mod tests {
         assert_eq!(grows.len(), 3);
         assert!(grows.iter().sum::<f32>() >= 1.0);
         assert!(split_grow_factors(&[]).is_empty());
+    }
+
+    #[test]
+    fn pane_header_fit_degrades_by_width_and_keeps_the_close_button() {
+        let wide = pane_header_fit(600.0, 1.0);
+        assert!(
+            wide.prompt
+                && wide.path
+                && wide.git
+                && wide.status
+                && wide.blocks
+                && wide.duplicate
+                && wide.maximize
+                && wide.splits
+        );
+        let medium = pane_header_fit(420.0, 1.0);
+        assert!(
+            !medium.path
+                && !medium.git
+                && medium.blocks
+                && medium.duplicate
+                && medium.maximize
+                && medium.splits
+        );
+        let narrow = pane_header_fit(300.0, 1.0);
+        assert!(
+            !narrow.blocks
+                && !narrow.status
+                && narrow.duplicate
+                && narrow.maximize
+                && narrow.splits
+        );
+        let very_narrow = pane_header_fit(230.0, 1.0);
+        assert!(
+            !very_narrow.duplicate
+                && !very_narrow.maximize
+                && very_narrow.splits
+                && very_narrow.prompt
+        );
+        let maximize_only = pane_header_fit(250.0, 1.0);
+        assert!(!maximize_only.duplicate && maximize_only.maximize && maximize_only.splits);
+        let tiny = pane_header_fit(150.0, 1.0);
+        assert!(tiny.prompt && !tiny.splits && !tiny.maximize);
+        let extreme = pane_header_fit(80.0, 1.0);
+        assert!(!extreme.prompt && !extreme.splits);
+        // Zoom scales the thresholds, not the pane width.
+        let zoomed = pane_header_fit(420.0, 1.25);
+        assert!(!zoomed.blocks && zoomed.splits && zoomed.duplicate);
     }
 
     #[test]
