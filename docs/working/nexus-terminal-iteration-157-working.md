@@ -2,8 +2,15 @@
 
 > **Document status: DRAFT.**
 > Started 2026-12-07. Implements `tmp/rec145-5.md` Step 3 on top of 156's IPC contract.
-> Depends on 155 (session model), 156 (local daemon, `SessionClient`, wire contract) and 152
-> (per-leaf SSH connections). Revalidate the SSH host model and installer before starting.
+> Depends on 155 (session model), 156 (local daemon, `SessionClient`, wire contract), 156A (CLI,
+> done) and 152 (per-leaf SSH connections). Revalidate the SSH host model and installer before
+> starting.
+>
+> **Sequencing note (2026-12-09):** 156C moves local layout ownership into the daemon. 156C should
+> land before Stage 3 (sessions/traffic policy) so remote sessions and restore use the same model;
+> if 157 starts first, reconcile remote session/restore assumptions with 156C before accepting its
+> layout protocol. 156B (tray) is independent. Do not renumber 157; 156C is the local layout
+> sub-iteration.
 
 ## 1. Objective
 

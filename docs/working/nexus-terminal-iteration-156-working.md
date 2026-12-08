@@ -32,7 +32,7 @@ Out of scope, with an owner:
 | Remote daemon over SSH, installer, reconnect | 157 |
 | Menu-bar/tray icon while the daemon is alive | 156B (deferred; the user allowed deferring it) |
 | Frame deltas, compression and the §7 budgets as hard gates | 158 (156 measures and records a baseline) |
-| Server-owned layout mutation from the CLI (`nexus split` without a GUI) | 157/158, after 156A |
+| Server-owned layout mutation from the CLI (`nexus split` without a GUI) | 156C (`nexus-terminal-iteration-156C-working.md`), after 156A; not 157/158 |
 
 ## 2. What Rex does (verified locally and in the docs)
 

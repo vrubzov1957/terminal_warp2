@@ -67,7 +67,7 @@ file at that path is never overwritten. Debug and unpacked bundles do not touch 
   daemon transport are separate follow-ups.
 - Deferred: layout mutation (`new`/`run`/`split`), rename/kill, remote servers, and `api` remain
   out of 156A because the daemon still keeps layout in the GUI. The layout-ownership migration is
-  specified in ADR-0050; it is not a thin command addition.
+  specified in ADR-0050 and owned by 156C; it is not a thin command addition.
 - The GUI mirrors its existing workspace session into `PaneMeta` on the topology clock, so `ls`,
   `whoami` and `-s` report the real session while the GUI keeps layout authority. Legacy panes
   without that metadata fall back to tab grouping, never to one group per process session.

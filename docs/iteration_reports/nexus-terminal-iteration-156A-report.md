@@ -166,7 +166,7 @@ Known follow-ups and boundaries:
 
 | Item | Why it is outside 156A | Evidence |
 |---|---|---|
-| Layout mutation (`new`, `run`, `split`, kill/rename) | The GUI owns `SplitTree`/`SessionTopologyStore`; daemon-owned layout, persistence and GUI adoption are a separate migration. | ADR-0050, working doc §3. |
+| Layout mutation (`new`, `run`, `split`, kill/rename) | The GUI owns `SplitTree`/`SessionTopologyStore`; daemon-owned layout, persistence and GUI adoption are a separate migration in **156C**. | ADR-0050, `nexus-terminal-iteration-156C-working.md`. |
 | `nexus api` / `nexus skill` | Untyped RPC and agent integration need their own schema/versioning decision. | Working doc §9. |
 | Windows named-pipe daemon transport | Compile-gated `Unsupported`; CLI source and unit tests build on Windows. | `crates/nexus-ipc/src/platform.rs`, CI `cli-portable`. |
 | Linux/Windows installers and PATH publication | Only the macOS `.app` publishes `~/.local/bin/nexus` in 156A. | `crates/nexus-app/src/cli_path.rs`. |
@@ -177,8 +177,8 @@ Recommendations:
 - Keep the `PaneMeta` session mirror fresh on every topology change (session rename and tab
   adoption are covered by the signature test) and add session-scoped targeting tests as the CLI
   grows.
-- Move layout authority to the daemon per ADR-0050 before adding `nexus new|run|split`; do not let
-  the CLI create panes the GUI cannot adopt or persist.
+- Move layout authority to the daemon per ADR-0050/156C before adding `nexus new|run|split`; do not
+  let the CLI create panes the GUI cannot adopt or persist.
 - Keep `nexus-cli` free of GPUI/UI/PTY dependencies; the new `cli-portable` CI job is the guard.
 - The Windows named-pipe transport is the main blocker for real Windows operation; the CLI contract
   itself is already platform-neutral.

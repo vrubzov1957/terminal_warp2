@@ -6,7 +6,7 @@
 - **Context and PATH.** Daemon-owned shells export `NEXUS_PANE_KEY`, `NEXUS_TAB_ID`, `NEXUS_SERVER` and `NEXUS_BIN_DIR`, and prepend the binary directory to `PATH`. The installed macOS app publishes `~/.local/bin/nexus` on a background thread (without overwriting a real file); debug bundles leave the user's PATH alone.
 - **Portable first.** `nexus-cli` contains no GPUI, no UI and no PTY code; CI checks and unit-tests it natively on Linux and Windows. The macOS package is the first verified host; the Windows named-pipe transport and non-macOS installers remain follow-ups.
 - **Accurate session identity.** The GUI mirrors its existing workspace session id and label into `PaneMeta` on the topology clock, so `nexus ls`, `whoami` and `-s` report the real session and its panes instead of one pseudo-session per process. Panes from older clients fall back to tab grouping.
-- **Deferred:** layout mutation (`new`/`run`/`split`), rename/kill, remote/Tailscale targets, `api` and skills. The GUI still owns the layout tree and its persistence; moving that authority to the daemon is specified in ADR-0050 and is not a thin command addition.
+- **Deferred:** layout mutation (`new`/`run`/`split`), rename/kill, remote/Tailscale targets, `api` and skills. The GUI still owns the layout tree and its persistence; moving that authority to the daemon is **156C** (ADR-0050) and is not a thin command addition. The tray stays **156B**; 157/158 are not renumbered.
 
 # Iteration 156 — Background daemon, hot sessions and reattach
 

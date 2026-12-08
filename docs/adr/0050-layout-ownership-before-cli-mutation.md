@@ -2,7 +2,8 @@
 
 **Status:** accepted
 **Date:** 2026-12-09
-**Iteration:** 156A
+**Iteration:** 156A decision, implementation owned by **156C**
+**Working document:** `docs/working/nexus-terminal-iteration-156C-working.md`
 
 ## Context
 
@@ -26,9 +27,10 @@ They require an answer to "who owns layout?" before any command shape is designe
 
 ## Decision
 
-Layout mutation is deferred out of 156A. The daemon remains the PTY/VT owner; the GUI remains the
-layout owner for now. 156A only exposes existing layout through read-only discovery, input, capture
-and wait, plus the `PaneMeta` session mirror.
+Layout mutation is deferred out of 156A and assigned to **156C** (not 157/158). The daemon remains
+the PTY/VT owner; the GUI remains the layout owner for now. 156A only exposes existing layout
+through read-only discovery, input, capture and wait, plus the `PaneMeta` session mirror. 156B is
+the independent tray iteration. Remote transport stays 157; cleanup stays 158.
 
 The next layout iteration must move layout authority to the daemon rather than bolt commands onto a
 GUI-owned tree:

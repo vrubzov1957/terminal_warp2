@@ -86,8 +86,9 @@ nexus hosts / -S ssh:// / nexus cp / nexus forward
 Reason: `new`/`run`/`split` mutate layout, and 156 keeps layout in the GUI. 156A can create a
 daemon-owned pane only if the GUI is prepared to adopt it; that adoption is safer after the CLI
 contract exists. 156A lists, targets, types and captures what the GUI or daemon already owns.
-Moving layout authority is a separate migration, specified in ADR-0050; a CLI-to-GUI action bridge
-was rejected because it would fail with the GUI closed and lose persistence.
+Moving layout authority is a separate migration, specified in ADR-0050 and owned by
+`nexus-terminal-iteration-156C-working.md`; a CLI-to-GUI action bridge was rejected because it
+would fail with the GUI closed and lose persistence.
 
 ## 4. Architecture
 
@@ -240,7 +241,8 @@ Full IDs are never shortened in JSON. Human tables may shorten them.
 - **Layout mutation (`new`, `run`, `split`, kill/rename) is deferred.** The GUI still owns
   `SplitTree` and `SessionTopologyStore`, so a daemon-created pane would need a second layout owner
   or GUI adoption/persistence rules. Moving that authority is a separate migration, planned in
-  ADR-0050; a connected-GUI action bridge would break the "CLI works with the GUI closed" contract.
+  ADR-0050 and 156C (`nexus-terminal-iteration-156C-working.md`); a connected-GUI action bridge
+  would break the "CLI works with the GUI closed" contract.
 - **`-s` only falls back for legacy panes.** Current GUI panes publish `workspace_session_id` and
   `workspace_session_label`, so `-s`/`ls` select the real session. Panes attached by an older
   client group by tab id until they are recreated or their metadata is updated.

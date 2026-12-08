@@ -1,11 +1,13 @@
 # Roadmap: iterations 152–158 (after 151 + follow-up)
 
-> **Document status: ACTIVE — 152 (`7c86022`) and 153 (`f5758ee`, CI follow-ups `1864961`/`87d8c46`)
-> are closed; 154 (Rex feel, `05c98c5`) is closed. The sessions/daemon arc (155–157) follows; 158
-> carries the cleanup plus the one explicitly deferred Settings window.**
-> Written 2026-12-07 after `f8f5d26` (151 + split follow-up); revalidated after 152. Each iteration
-> gets its own working document (152–157 exist) and its own report/ADR. Dates are expressed as order
-> and effort, not calendar promises; a gate that fails moves the iteration, it does not get skipped.
+> **Document status: ACTIVE — 152 (`7c86022`), 153 (`f5758ee`, CI follow-ups `1864961`/`87d8c46`),
+> 154 (Rex feel, `05c98c5`), 155 and 156 are closed; 156A (CLI, `eded8d6` + `0ea7afe`) is closed.
+> 156B (tray) and 156C (daemon-owned layout + CLI mutation) are planned; 157 (remote) and 158
+> (cleanup) remain planned.**
+> Written 2026-12-07 after `f8f5d26` (151 + split follow-up); revalidated after 152 and 156A. Each
+> iteration gets its own working document (152–158 exist, plus the 156A/B/C companions) and its own
+> report/ADR. Dates are expressed as order and effort, not calendar promises; a gate that fails
+> moves the iteration, it does not get skipped.
 
 ## 1. Where we are
 
@@ -54,11 +56,19 @@ Items from 151 and earlier that still have a home:
                               ▼
                         156 local daemon
                               │
-                              ▼
-                        157 remote daemon over SSH
-                              │
-                              ▼
-                        158 cleanup / perf / CI polish + 158-A Settings window
+              ┌───────────────┴───────────────┐
+              ▼                               ▼
+        156A CLI (done)                 156B tray (planned,
+              │                         independent, small)
+              ▼
+        156C daemon-owned layout
+        + CLI new/run/split (planned)
+              │
+              ▼
+        157 remote daemon over SSH
+              │
+              ▼
+        158 cleanup / perf / CI polish + 158-A Settings window
 ```
 
 Rules:
@@ -72,10 +82,18 @@ Rules:
 - **Schema numbering is sequential:** 152 may bump the topology to 4 for leaf metadata; 155 then
   bumps to 5 for session ownership. 155 Stage 0 reads the committed constant and does not assume 4.
   154 does not touch the topology schema; it migrates `AppearanceConfig` only.
-- **156 before 157:** the remote daemon is the same protocol over a different transport.
+- **156A is closed:** the thin CLI, protocol 2, session mirror, PATH publish and packaging are in
+  `nexus-terminal-iteration-156A-working.md`.
+- **156B stays the tray:** deferred from 156 with user approval; it is independent of 156C and can
+  land before or after it (`nexus-terminal-iteration-156B-working.md`).
+- **156C is the local layout migration, not 157:** it moves `SplitTree`/topology ownership into the
+  daemon and adds `nexus new|run|split` (`nexus-terminal-iteration-156C-working.md`, ADR-0050).
+  Recommended before 157 so remote restore does not need a second layout migration.
+- **Do not renumber 157/158:** 157 remains remote transport; 158 remains cleanup/perf. If 156C
+  needs a split, use 156C-1/156C-2 internally.
 - **158 is primarily a cleanup/perf iteration:** it closes the budgets and regressions named by the
   153/154 reports. Its single carried-over feature is the separate Settings window (158-A); it is
-  called out explicitly so it cannot disappear into “cleanup”.
+  called out explicitly so it cannot disappear into “cleanup”. It must not absorb 156C.
 
 ## 3. Iterations
 
@@ -140,6 +158,35 @@ Rules:
   `Cmd+Q` detaches; idle shutdown; budgets in the doc; in-process fallback.
 - Effort: 2–3 iterations (the seam alone is one).
 - Key risk: the `pane.rs` frame source refactor; land it separately and behaviour-preserving.
+
+### 156A — `nexus` CLI (closed)
+
+- Working doc: `nexus-terminal-iteration-156A-working.md`; report: `nexus-terminal-iteration-156A-report.md`.
+- Goal: thin daemon client with `status`/`ls`/`whoami`/`inspect`/`send`/`send-key`/`capture`/`wait`/
+  `events`/`server`/`completion`; protocol 2; stable JSON, exit codes and target resolution; GUI
+  workspace-session mirror; `~/.local/bin/nexus` from the installed app.
+- Exit gate met: workspace tests 845/75, live protocol-2 GUI check, signed package and PATH link.
+- Deferred: layout mutation (`nexus new|run|split`), `api`/`skill`, Windows pipe, non-macOS
+  installers. Layout mutation owns 156C; the rest stay in the ledger.
+
+### 156B — Menu-bar/tray control (planned, independent)
+
+- Working doc: `nexus-terminal-iteration-156B-working.md`.
+- Goal: a native macOS `NSStatusItem` while the local daemon is alive: status, Start, Reconnect,
+  Restart, Stop, Open Nexus, Quit; thin calls into `nexus-client`.
+- Exit gate: icon works with all windows closed; status matches `nexus status`; destructive actions
+  keep the palette confirmations; no session/layout ownership and no new protocol.
+- Effort: 3–5 focused days including the AppKit/GPUI spike. Linux/Windows tray is deferred.
+
+### 156C — Daemon-owned layout and CLI layout mutation (planned)
+
+- Working doc: `nexus-terminal-iteration-156C-working.md`; ADR-0050.
+- Goal: move sessions/tabs/split tree/focus and topology persistence into the daemon; GUI becomes a
+  renderer/intent sender; add `nexus new|run|split` (then rename/move/kill/focus) that works with
+  the GUI closed and is adopted by an open GUI.
+- Exit gate: CLI-created layout survives GUI close/daemon restart; one layout writer; schema-4
+  migration; protocol bump; no orphan/duplicate panes; 152 split feel and 155/156 restore tests pass.
+- Effort: 1–2 focused weeks. Recommended before 157. Do not fold into 158.
 
 ### 157 — Remote sessions over SSH
 

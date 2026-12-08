@@ -2,7 +2,9 @@
 
 **Project:** Nexus Terminal · **Date:** 2026-12-08 · **Working document:** `docs/working/nexus-terminal-iteration-156-working.md`
 **ADR:** `docs/adr/0048-local-daemon-owns-ptys.md`
-**Deferred companion:** `docs/working/nexus-terminal-iteration-156A-working.md` (CLI)
+**Companions:** 156A CLI (done, `nexus-terminal-iteration-156A-working.md`), 156B tray (planned,
+`nexus-terminal-iteration-156B-working.md`), 156C daemon-owned layout/CLI mutation (planned,
+`nexus-terminal-iteration-156C-working.md`).
 
 ## Status
 
@@ -146,7 +148,7 @@ last client disconnected, so the PTY died and the next launch fell back to the a
 - **`pane_key` is the attach identity, persisted additively.** Schema 4 stays; old archives spawn a
   fresh PTY, live keys reattach.
 - **Tabs/splits stay client-owned in 156.** The daemon keeps `PaneMeta` for listing only. Moving
-  layout mutation to the server needs the CLI and belongs to 157/158.
+  layout mutation to the server needs the CLI and belongs to 156C (`nexus-terminal-iteration-156C-working.md`).
 - **Quit is detach; Quit & Kill is explicit.** Dropping a remote `PaneView` never terminates a
   session. Without a tray, the palette owns management, and destructive controls are confirmed
   twice.
@@ -233,9 +235,10 @@ session `664d98a2-…`, i.e. the relaunched GUI reattached to the live pane.
   Windows. A Windows host must implement and test the pipe before the platform claims background
   sessions.
 - **Server-owned layout** is not available: a CLI cannot split or close a pane without a GUI until
-  157/158.
-- **`PaneMeta` is minimal.** The GUI fills tab/pane labels but leaves the workspace session id
-  empty, so daemon `ListSessions` groups by process session. CLI grouping is a 156A refinement.
+  156C (ADR-0050).
+- **`PaneMeta` was minimal at 156 close.** The GUI filled tab/pane labels but left the workspace
+  session id empty, so daemon `ListSessions` grouped by process session. 156A now mirrors the
+  workspace session and `ls` groups by it; this line records the 156 state.
 - **Frame cost is a full viewport per coalesced wakeup.** 156 records delivery; 158 adds deltas and
   compression against the budgets.
 - **The GUI opens a writable store connection** for paging/migration; see the ADR decision above.
@@ -249,4 +252,4 @@ session `664d98a2-…`, i.e. the relaunched GUI reattached to the live pane.
 | Pane key collision/duplication | UUID per pane; unknown key spawns with a warning |
 | Full-frame latency on large panes | coalesced wakeups and bounded frames; measure, then 158 |
 | Windows transport untested | compile-gated fallback; explicit platform follow-up |
-| Layout still client-owned | documented boundary; 156A reads/sends, 157/158 mutate |
+| Layout still client-owned | documented boundary; 156A reads/sends, 156C mutates |

@@ -4,7 +4,12 @@
 - **Date:** 2026-12-08
 - **Supersedes:** none
 - **Related:** ADR 0045 (kind-aware splits and restore), ADR 0046 (Ghostty default),
-  iteration 156 working document and report, iteration 156A (CLI, deferred)
+  iteration 156 working document and report, iteration 156A (CLI, done), ADR 0049, ADR 0050
+
+> **Update 2026-12-09:** 156A shipped the CLI and mirrors workspace sessions. The menu-bar/tray
+> control is 156B; the layout-ownership migration and `nexus new|run|split` are **156C** per
+> ADR-0050. References to 157/158 below for layout are historical; 157 remains remote transport and
+> 158 remains cleanup.
 
 ## Context
 
@@ -248,7 +253,7 @@ client.
   `nexus-domain` and would spread across every snapshot type. Rejected for 156; 158 can add a
   compact delta encoding above the current contract.
 - **Server-owned layout immediately.** Correct long-term, but it would require the whole tab/split
-  mutation API and the CLI in one iteration. Deferred to 157/158.
+  mutation API and the CLI in one iteration. Deferred to 156C (ADR-0050).
 - **TCP on localhost.** Needs authentication and port management with no benefit over a
   filesystem-permission socket. Rejected.
 

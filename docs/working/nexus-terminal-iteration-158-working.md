@@ -182,7 +182,8 @@ This closes the 151 report item that has been waiting for a harness mode.
 - No new theme format, no second theme registry, no P3/256 palette in this iteration.
 - No new scroll model and no theme-data change (154 is the source of truth). 158-D would only add
   snapping at drag-release/page boundaries if it is selected.
-- No sessions/daemon work (155–157).
+- No sessions/daemon work (155–157, 156A–C); 156C owns the layout migration and must land first
+  if its output is a prerequisite.
 - No visual redesign of Settings beyond hosting it in a window; the 154 Rex layout is the design.
 
 ## 8. Gates and evidence

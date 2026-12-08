@@ -789,6 +789,13 @@ def iteration_156a_contracts() -> None:
         if not (ROOT / adr).is_file():
             fail(f"iteration-156A contract: missing decision record {adr}")
 
+    for worklog in (
+        "docs/working/nexus-terminal-iteration-156B-working.md",
+        "docs/working/nexus-terminal-iteration-156C-working.md",
+    ):
+        if not (ROOT / worklog).is_file():
+            fail(f"iteration-156A contract: missing follow-up worklog {worklog}")
+
     cli_path = (ROOT / "crates/nexus-app/src/cli_path.rs").read_text(
         encoding="utf-8", errors="replace"
     )
