@@ -31,6 +31,35 @@ use tracing::debug;
 const TUNNEL_READY_TIMEOUT: Duration = Duration::from_secs(12);
 const TUNNEL_POLL: Duration = Duration::from_millis(40);
 
+/// How a dropped remote link is retried before the UI asks the user.
+///
+/// Rex's client shows `Reconnecting (attempt N)` and retries in the background; the exact
+/// schedule is not documented. Three attempts keeps a flaky link recoverable without an
+/// unbounded ssh loop, and matches the behaviour observed in the Rex app before it shows its
+/// manual retry cover. The first attempt is immediate because the drop itself is the trigger.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReconnectPolicy {
+    pub attempts: u32,
+}
+
+impl Default for ReconnectPolicy {
+    fn default() -> Self {
+        Self { attempts: 3 }
+    }
+}
+
+impl ReconnectPolicy {
+    /// Wait before `attempt` (1-based). Attempt 1 is immediate; later attempts back off.
+    #[must_use]
+    pub fn delay_before(self, attempt: u32) -> Duration {
+        match attempt {
+            0 | 1 => Duration::ZERO,
+            2 => Duration::from_secs(1),
+            _ => Duration::from_secs(3),
+        }
+    }
+}
+
 /// One entry in the host inventory.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RemoteHost {
@@ -589,6 +618,15 @@ fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconnect_policy_retries_three_times_with_a_short_backoff() {
+        let policy = ReconnectPolicy::default();
+        assert_eq!(policy.attempts, 3);
+        assert_eq!(policy.delay_before(1), Duration::ZERO);
+        assert_eq!(policy.delay_before(2), Duration::from_secs(1));
+        assert_eq!(policy.delay_before(3), Duration::from_secs(3));
+    }
 
     #[test]
     fn ssh_endpoint_parses_user_and_port() {

@@ -156,7 +156,7 @@ Nexus needs an equivalent in-app toast surface for 157 errors and retry; the exi
 |---|---|---|
 | 1 | `nexus-daemon --print-endpoint`; `--idle-timeout 0`; remote `ssh -L` connector in `nexus-client`; `nexus -S` label/endpoint resolution; `nexus hosts add|list|remove|check`; remote CLI e2e (`ls`, `capture`, `send`). | **done** |
 | 2 | Static Linux helper build + app-bundle resource; `nexus server install|uninstall` copying the helper and writing a systemd user unit; linger detection/warning; version handshake. No package repository. | **done (x86_64)**, aarch64 build script ready |
-| 3 | Reconnect/backoff, remote endpoint in the host UI and session switcher, remote sessions in the 155/156 model, toasts with Retry, metadata-only inactive sessions. | **partially done**: host UI/add dialog, switcher, remote tab, restore, failure toast + Retry; auto-backoff not done |
+| 3 | Reconnect/backoff, remote endpoint in the host UI and session switcher, remote sessions in the 155/156 model, toasts with Retry, metadata-only inactive sessions. | **partially done**: host UI/add dialog, switcher, remote tab, restore, three-attempt reconnect with neutral/danger toasts and pane-scoped Retry; metadata-only inactive sessions not done |
 | 4 | aarch64 helper, packaging docs, checksums, cross-OS matrix. | **partially done**: build script + SHA256SUMS, aarch64 target not built/tested |
 
 ## 1. Objective
@@ -220,13 +220,15 @@ User-visible contract:
 
 ### 4.1 Reconnect
 
-- The SSH process is only the transport. On loss:
-  1. mark the remote endpoint `Reconnecting` (non-blocking banner in the pane header);
-  2. retry with backoff `1 s → 2 s → 5 s → 10 s`, capped, while the user keeps the session open;
-  3. on success, `Hello` → `AttachPane` for visible panes; the daemon returns a fresh snapshot;
-  4. sessions, tabs and scrollback on the daemon are untouched.
-- Local input while disconnected is refused with a visible state, not queued indefinitely; the user
-  can keep typing into the local composer draft, which is sent after reattach.
+- The SSH process is only the transport. On loss (ADR-0052):
+  1. show one neutral bottom-right toast, `Reconnecting to <host>` with the attempt count;
+  2. retry three times: immediately, then after 1 s, then after 3 s;
+  3. on success, reuse the cached `pane_key` and attach the same remote PTY; the daemon returns a
+     fresh snapshot and the toast disappears;
+  4. after the third failure the toast turns danger-tinted and offers `Retry`; sessions, tabs and
+     scrollback on the daemon remain untouched.
+- A transport drop is not a shell exit: `ChildExited` never retries. Local input while disconnected
+  is refused with a visible state, not queued indefinitely; the composer draft still survives.
 
 ### 4.2 Traffic
 
@@ -275,7 +277,9 @@ User-visible contract:
 
 ### Stage 3 — Reconnect, traffic policy and sessions
 
-- Backoff/reconnect banner; snapshot on reattach; metadata-only inactive sessions.
+- [x] Three-attempt reconnect (immediate, 1 s, 3 s), snapshot on reattach, neutral in-flight toast
+  and danger Retry toast; see ADR-0052.
+- [ ] Metadata-only inactive sessions.
 - Remote sessions appear in the 155 switcher with endpoint icons; project workspaces can target a
   remote root (later, read-only first).
 - Per-leaf SSH status from 152 is reused for remote endpoints.
@@ -370,13 +374,14 @@ scripts/visual-test.sh --out /tmp/nexus-visual-157 \
 | Remote e2e test | `crates/nexus-client/tests/remote_ssh.rs` | Opt-in `NEXUS_REMOTE_TEST_ENDPOINT`; detach, reconnect, `reused`, capture. |
 | Socket discovery | `crates/nexus-daemon/src/main.rs` | `--print-endpoint` (with `--print-endpoint-file`/marker), `--idle-timeout 0` = never; empty remote cwd = daemon home. |
 | CLI host + install | `crates/nexus-cli/src/commands/{hosts,server}.rs`, `context.rs`, `main.rs` | `nexus hosts add|list|remove|check`; `nexus server install|uninstall ssh://...`; `-S/--server` label; ELF arch check before upload. |
-| GUI backend | `crates/nexus-ui/src/services.rs` | `SessionBackend::Remote`, shared host store, cached tunnel per host, `invalidate_remote`. |
-| GUI pane | `crates/nexus-ui/src/pane.rs` | Per-pane backend snapshot, `new_remote_at_cwd`, `new_restored_remote`, remote failure never falls back to a local shell, splits inherit the backend. |
-| GUI sessions/UI | `crates/nexus-ui/src/workspace.rs` | Remote switcher rows, inline add dialog, remote session/tab creation, dormant remote restore, bottom-right toast with Retry. |
+| GUI backend | `crates/nexus-ui/src/services.rs` | `SessionBackend::Remote { host_id, client }`, shared host store, cached tunnel per host, one connect lock per host, `invalidate_remote`, and the `AppToast` channel to the workspace. |
+| GUI pane | `crates/nexus-ui/src/pane.rs` | Per-pane backend snapshot, `new_remote_at_cwd`, `new_restored_remote`, remote failure never falls back to a local shell, splits inherit the backend, three-attempt reconnect worker, `session_epoch` guards against stale readers. |
+| GUI sessions/UI | `crates/nexus-ui/src/workspace.rs` | Remote switcher rows, inline add dialog, remote session/tab creation, dormant remote restore, keyed bottom-right toasts: neutral `Reconnecting`, danger `Couldn't reconnect` with pane-scoped Retry. |
 | Test hook | `crates/nexus-ui/src/actions.rs` | `open-session-switcher` is dispatchable by the visual harness. |
 | Helper build/packaging | `scripts/build-linux-helper.sh`, `scripts/package-macos.sh`, `Makefile`, `Justfile` | static musl helper, SHA256SUMS, bundle `Resources/linux/<arch>`. |
 | Visual seed | `scripts/visual_test.py` | `--seed-remote-host LABEL=ENDPOINT` writes `hosts.json`. |
 | Decision | `docs/adr/0051-remote-daemon-ssh-socket-forward.md` | transport, install, scope, alternatives. |
+| Reconnect decision | `docs/adr/0052-remote-reconnect-and-toast-surface.md` | three attempts, epoch/reattach, single-flight per host, workspace-owned alert. |
 
 ### Live evidence (test host `root@95.182.114.99`, Ubuntu 24.04 x86_64)
 
@@ -391,6 +396,13 @@ scripts/visual-test.sh --out /tmp/nexus-visual-157 \
 - GUI visual runs: switcher shows `Remote / nexus157`; add form renders; clicking the host creates
   session `nexus157` and a remote tab with cwd `/root`; relaunch restores the tab; an unreachable
   host shows the danger toast with Retry.
+- Reconnect success (`/tmp/nexus-visual-157n`, `-157p`): killed the forward after the second
+  attach; frames show the neutral bottom-right `Reconnecting to nexus157 · Attempt 1 of 3` card,
+  the log records a fresh tunnel and a third attach with the same remote session id, and the card
+  disappears on success.
+- Reconnect failure (`/tmp/nexus-visual-157o`, `-157q`): killing every forward for the whole
+  window exhausts the three attempts; the same card becomes danger-tinted
+  `Couldn't reconnect to nexus157` with the ssh error, `Retry` and close.
 - Visual observations: the remote tab is in the native composer mode and its output area is empty
   until a command runs (same as a local native tab); the remote daemon pane title updates to
   `root@usknz-4-min: ~`.
@@ -400,8 +412,9 @@ scripts/visual-test.sh --out /tmp/nexus-visual-157 \
 
 ### Known gaps / follow-ups
 
-- Automatic reconnect/backoff is not implemented; Retry is explicit. The tunnel guard closes cleanly,
-  and a dead cached client is replaced on the next attempt.
+- Reconnect is bounded at three attempts; after that `Retry` is explicit. There is no jitter or
+  indefinite supervisor, and each attempt re-runs `nexus-daemon --print-endpoint` (~2 s). Caching
+  the remote socket path is the next latency win.
 - `install` is non-interactive (`BatchMode=yes`); a host that needs an interactive password/PIN
   must have an agent/key configured first. A manual test/install command can be printed instead.
 - `aarch64` helper is supported by the build script but was not built/tested here.

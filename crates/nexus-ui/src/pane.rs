@@ -17,7 +17,7 @@ use crate::{
     normalized_font_family_names, resolve_runtime_terminal_font_family,
     resolve_terminal_fallback_font_families,
     semantic_output::ipv4_ranges,
-    services::{AppServices, SessionBackend},
+    services::{AppServices, AppToast, SessionBackend},
     terminal_batch::TerminalPaintBatchCounter,
     terminal_glyph_presentation, terminal_text_presentation_candidate,
     theme::{Palette, domain_color},
@@ -4890,6 +4890,29 @@ impl PathValidationCache {
     }
 }
 
+/// Transient banner state for an automatically retried remote link. It lives on the pane rather
+/// than the workspace so two panes on one host can report their own attempt and still share the
+/// single tunnel opened by `AppServices::remote_client`.
+#[derive(Clone, Debug)]
+struct RemoteReconnectNotice {
+    host_label: String,
+    attempts: u32,
+    failure: Option<String>,
+}
+
+enum RemoteReconnectEvent {
+    Attempt {
+        attempt: u32,
+    },
+    Connected {
+        backend: SessionBackend,
+        io: SessionIo,
+    },
+    Failed {
+        detail: String,
+    },
+}
+
 #[allow(clippy::struct_excessive_bools)]
 // Terminal/pane state mirrors many independent UI toggles by design.
 pub struct PaneView {
@@ -4901,6 +4924,11 @@ pub struct PaneView {
     /// Stable identity shared with the daemon and persisted in the topology, so a relaunch
     /// reattaches the same live PTY instead of spawning a new one.
     pane_key: String,
+    /// Incremented on every attach. Async readers from a replaced session compare it and stop,
+    /// so a queued `ReaderClosed`/snapshot from a dead tunnel cannot overwrite a fresh reattach.
+    session_epoch: u64,
+    /// Set while a remote pane is retrying its dropped tunnel, or after all retries failed.
+    remote_reconnect: Option<RemoteReconnectNotice>,
     snapshot: ProjectionSnapshot,
     session_id: SessionId,
     tab_lineage_id: TabLineageId,
@@ -5761,6 +5789,8 @@ impl PaneView {
             services,
             backend,
             pane_key,
+            session_epoch: 0,
+            remote_reconnect: None,
             session: None,
             resolved_shell_family: None,
             terminal_surface: None,
@@ -6504,6 +6534,17 @@ impl PaneView {
     }
 
     fn attach_session_io(&mut self, io: SessionIo, window: &mut Window, cx: &mut Context<Self>) {
+        // Any task still holding the previous session's receivers becomes stale. Bumping the
+        // epoch also covers reattach after a dropped remote tunnel, where an old `ReaderClosed`
+        // or snapshot may already be queued.
+        self.session_epoch = self.session_epoch.wrapping_add(1);
+        self.remote_reconnect = None;
+        // A remote reattach should not blank the terminal while the daemon's authoritative
+        // snapshot is in flight. The next snapshot replaces these blocks; until then the last
+        // drawn state is still the best thing to show.
+        let preserved_remote_blocks = (self.backend.is_remote()
+            && !self.snapshot.blocks.is_empty())
+        .then(|| std::mem::take(&mut self.snapshot.blocks));
         let SessionIo {
             session_id,
             pane_id,
@@ -6523,6 +6564,15 @@ impl PaneView {
         self.controller = ErgonomicsController::new(session_id);
         self.snapshot = ProjectionSnapshot::empty(pane_id);
         self.snapshot.interaction_mode = InteractionMode::NativePrompt;
+        if let Some(blocks) = preserved_remote_blocks {
+            self.snapshot.blocks = blocks;
+            if self.session_start_cwd.as_os_str().is_empty() {
+                self.snapshot.cwd = None;
+            } else {
+                self.snapshot.cwd = Some(self.session_start_cwd.clone());
+                self.snapshot.cwd_is_remote = true;
+            }
+        }
         if !self.restored_blocks.is_empty() {
             self.snapshot.blocks.clone_from(&self.restored_blocks);
             self.snapshot.cwd = Some(self.session_start_cwd.clone());
@@ -6597,305 +6647,316 @@ impl PaneView {
         });
         self.tasks.push(terminal_task);
 
+        let snapshot_epoch = self.session_epoch;
         let snapshot_task = cx.spawn_in(window, async move |this, cx| {
             while let Ok(snapshot) = snapshots.recv_async().await {
-                if this
-                    .update_in(cx, |this, window, cx| {
-                        let old_mode = this.effective_mode();
-                        let old_foreground_input_active =
-                            this.foreground_input_active_for_mode(old_mode);
-                        let old_session_status = this.snapshot.status;
-                        let old_active_block = this.snapshot.active_block;
-                        let old_block_count = this.snapshot.blocks.len();
-                        let old_last_block_state = this
-                            .snapshot
-                            .blocks
-                            .last()
-                            .map(|block| (block.id, block.status, block.exit_code));
-                        let old_catalog_generation =
-                            this.snapshot.shell_integration.catalog_generation;
-                        let old_clipboard_request_id =
-                            this.snapshot.clipboard_request.as_ref().map(|request| request.id);
-                        let old_cwd = this.snapshot.cwd.clone();
-                        let old_cwd_is_remote = this.snapshot.cwd_is_remote;
-                        let was_near_tail = this.pending_scroll_to_tail || this.timeline_at_tail();
-                        let old_tail = this.snapshot.blocks.last().map(|block| {
-                            (block.id, block.effective_output_total_lines())
-                        });
-                        let mut snapshot = snapshot;
-                        if snapshot.visual_epoch != this.snapshot.visual_epoch {
-                            for block in &mut this.restored_blocks {
-                                block.flags.removed_from_timeline = true;
-                            }
-                            for block in &mut this.mini_app_blocks {
-                                block.flags.removed_from_timeline = true;
-                            }
+                let keep = this.update_in(cx, |this, window, cx| {
+                    if this.session_epoch != snapshot_epoch {
+                        return false;
+                    }
+                    let old_mode = this.effective_mode();
+                    let old_foreground_input_active =
+                        this.foreground_input_active_for_mode(old_mode);
+                    let old_session_status = this.snapshot.status;
+                    let old_active_block = this.snapshot.active_block;
+                    let old_block_count = this.snapshot.blocks.len();
+                    let old_last_block_state = this
+                        .snapshot
+                        .blocks
+                        .last()
+                        .map(|block| (block.id, block.status, block.exit_code));
+                    let old_catalog_generation = this.snapshot.shell_integration.catalog_generation;
+                    let old_clipboard_request_id = this
+                        .snapshot
+                        .clipboard_request
+                        .as_ref()
+                        .map(|request| request.id);
+                    let old_cwd = this.snapshot.cwd.clone();
+                    let old_cwd_is_remote = this.snapshot.cwd_is_remote;
+                    let was_near_tail = this.pending_scroll_to_tail || this.timeline_at_tail();
+                    let old_tail = this
+                        .snapshot
+                        .blocks
+                        .last()
+                        .map(|block| (block.id, block.effective_output_total_lines()));
+                    let mut snapshot = snapshot;
+                    if snapshot.visual_epoch != this.snapshot.visual_epoch {
+                        for block in &mut this.restored_blocks {
+                            block.flags.removed_from_timeline = true;
                         }
-                        if !this.restored_blocks.is_empty() || !this.mini_app_blocks.is_empty() {
-                            snapshot.blocks = merge_live_and_restored_blocks(
-                                std::mem::take(&mut snapshot.blocks),
-                                &this.restored_blocks,
-                                &this.mini_app_blocks,
-                            );
+                        for block in &mut this.mini_app_blocks {
+                            block.flags.removed_from_timeline = true;
                         }
-                        this.snapshot = snapshot;
-                        // Running-output snapshots are ordered deltas. Merge every publication
-                        // into the persistent virtual model before deciding whether GPUI needs a
-                        // frame. This is the same lossless/coalesced split used by mature terminal
-                        // renderers: transport updates are never dropped, but an erase/partial
-                        // redraw that iteration 68 deliberately quarantines must not repaint an
-                        // unchanged presentation.
-                        let presentation_changed = this.sync_timeline_virtual_model(cx);
-                        if this.first_snapshot_received_at.is_none() {
-                            this.first_snapshot_received_at = Some(Instant::now());
-                            tracing::info!(
-                                %this.session_id,
-                                elapsed_ms = this.session_bootstrap_started_at.elapsed().as_millis(),
-                                attached_ms = this
-                                    .session_runtime_attached_at
-                                    .map_or(0, |attached| attached.elapsed().as_millis()),
-                                "received first terminal snapshot"
-                            );
-                        }
-                        let next_bootstrap_phase = bootstrap_phase_for_snapshot(
-                            &this.snapshot.pane_kind,
-                            this.snapshot.status,
-                            this.snapshot.interaction_mode,
+                    }
+                    if !this.restored_blocks.is_empty() || !this.mini_app_blocks.is_empty() {
+                        snapshot.blocks = merge_live_and_restored_blocks(
+                            std::mem::take(&mut snapshot.blocks),
+                            &this.restored_blocks,
+                            &this.mini_app_blocks,
                         );
-                        let previous_bootstrap_phase = this.session_bootstrap_phase;
-                        let next_stable_phase = stabilized_bootstrap_phase(
-                            previous_bootstrap_phase,
-                            next_bootstrap_phase,
-                            this.user_command_submitted,
+                    }
+                    this.snapshot = snapshot;
+                    // Running-output snapshots are ordered deltas. Merge every publication
+                    // into the persistent virtual model before deciding whether GPUI needs a
+                    // frame. This is the same lossless/coalesced split used by mature terminal
+                    // renderers: transport updates are never dropped, but an erase/partial
+                    // redraw that iteration 68 deliberately quarantines must not repaint an
+                    // unchanged presentation.
+                    let presentation_changed = this.sync_timeline_virtual_model(cx);
+                    if this.first_snapshot_received_at.is_none() {
+                        this.first_snapshot_received_at = Some(Instant::now());
+                        tracing::info!(
+                            %this.session_id,
+                            elapsed_ms = this.session_bootstrap_started_at.elapsed().as_millis(),
+                            attached_ms = this
+                                .session_runtime_attached_at
+                                .map_or(0, |attached| attached.elapsed().as_millis()),
+                            "received first terminal snapshot"
                         );
-                        if next_stable_phase != previous_bootstrap_phase {
-                            // The dwell time of the phase being *left* is what identifies a
-                            // stall. Total elapsed time alone cannot distinguish "the shell
-                            // is slow" from "one transition never arrived".
-                            let dwell = this.session_bootstrap_phase_since.elapsed();
-                            this.session_bootstrap_phase = next_stable_phase;
-                            this.session_bootstrap_phase_since = Instant::now();
-                            tracing::info!(
-                                target: "nexus::bootstrap",
-                                session_id = %this.session_id,
-                                previous = ?previous_bootstrap_phase,
-                                next = ?next_stable_phase,
-                                previous_phase_dwell_ms = dwell.as_millis(),
-                                total_elapsed_ms =
-                                    this.session_bootstrap_started_at.elapsed().as_millis(),
-                                status = ?this.snapshot.status,
-                                interaction_mode = ?this.snapshot.interaction_mode,
-                                attached = this.session_runtime_attached_at.is_some(),
-                                first_snapshot = this.first_snapshot_received_at.is_some(),
-                                blocks = this.snapshot.blocks.len(),
-                                "terminal bootstrap phase changed"
-                            );
-                            if matches!(
-                                next_stable_phase,
-                                SessionBootstrapPhase::Ready
-                                    | SessionBootstrapPhase::Failed
-                                    | SessionBootstrapPhase::Dormant
-                                    | SessionBootstrapPhase::ClassicFallbackReady
-                            ) {
-                                // The session resolved (including a settled classic handshake),
-                                // so a previously armed advisory hint no longer describes
-                                // reality: nothing is starting anymore.
-                                this.slow_bootstrap_notice = None;
-                            }
-                        }
+                    }
+                    let next_bootstrap_phase = bootstrap_phase_for_snapshot(
+                        &this.snapshot.pane_kind,
+                        this.snapshot.status,
+                        this.snapshot.interaction_mode,
+                    );
+                    let previous_bootstrap_phase = this.session_bootstrap_phase;
+                    let next_stable_phase = stabilized_bootstrap_phase(
+                        previous_bootstrap_phase,
+                        next_bootstrap_phase,
+                        this.user_command_submitted,
+                    );
+                    if next_stable_phase != previous_bootstrap_phase {
+                        // The dwell time of the phase being *left* is what identifies a
+                        // stall. Total elapsed time alone cannot distinguish "the shell
+                        // is slow" from "one transition never arrived".
+                        let dwell = this.session_bootstrap_phase_since.elapsed();
+                        this.session_bootstrap_phase = next_stable_phase;
+                        this.session_bootstrap_phase_since = Instant::now();
+                        tracing::info!(
+                            target: "nexus::bootstrap",
+                            session_id = %this.session_id,
+                            previous = ?previous_bootstrap_phase,
+                            next = ?next_stable_phase,
+                            previous_phase_dwell_ms = dwell.as_millis(),
+                            total_elapsed_ms =
+                                this.session_bootstrap_started_at.elapsed().as_millis(),
+                            status = ?this.snapshot.status,
+                            interaction_mode = ?this.snapshot.interaction_mode,
+                            attached = this.session_runtime_attached_at.is_some(),
+                            first_snapshot = this.first_snapshot_received_at.is_some(),
+                            blocks = this.snapshot.blocks.len(),
+                            "terminal bootstrap phase changed"
+                        );
                         if matches!(
-                            this.snapshot.interaction_mode,
-                            InteractionMode::NativePrompt
-                        ) && matches!(this.session_bootstrap_phase, SessionBootstrapPhase::Ready)
-                        {
-                            // The lightweight editor has already been visible throughout startup.
-                            // Add syntax highlighting only after the trusted prompt is ready.
-                            this.enhance_composer(window, cx);
-                        }
-                        let new_tail = this.snapshot.blocks.last().map(|block| {
-                            (block.id, block.effective_output_total_lines())
-                        });
-                        if this.pending_scroll_to_tail || (was_near_tail && old_tail != new_tail) {
-                            // The concrete final-child request is issued from render_timeline,
-                            // after the materialized child list for this snapshot is known.
-                            // Keeping this as state avoids using geometry from the previous frame.
-                            this.pending_scroll_to_tail = true;
-                        }
-                        if matches!(this.snapshot.status, SessionStatus::Ready)
-                            && this.status_message.as_deref().is_some_and(|message| {
-                                message == "Connecting to terminal…"
-                                    || message == "Warming up terminal…"
-                                    || message == "PTY connected · starting shell…"
-                            })
-                        {
-                            this.status_message = None;
-                        }
-                        let new_mode = this.effective_mode();
-                        let new_foreground_input_active =
-                            this.foreground_input_active_for_mode(new_mode);
-                        let mode_changed = old_mode != new_mode;
-                        let foreground_owner_changed =
-                            old_foreground_input_active != new_foreground_input_active;
-                        if mode_changed {
-                            tracing::info!(
-                                %this.session_id,
-                                previous = ?old_mode,
-                                next = ?new_mode,
-                                status = ?this.snapshot.status,
-                                "terminal interaction mode changed"
-                            );
-                        }
-                        if foreground_owner_changed {
-                            tracing::info!(
-                                %this.session_id,
-                                active = new_foreground_input_active,
-                                mode = ?new_mode,
-                                "terminal keyboard ownership changed"
-                            );
-                        }
-                        if mode_changed {
-                            this.close_overlay(false, window, cx);
-                            this.controller.transition(ErgonomicsMode::from_interaction(
-                                new_mode,
-                                !this.composer.read(cx).value().is_empty(),
-                            ));
-                        }
-                        if foreground_owner_changed {
-                            if new_foreground_input_active {
-                                this.prepare_running_command_surface(window, cx);
-                            } else {
-                                this.inline_capture_expanded = false;
-                                this.logged_foreground_key_stream = false;
-                            }
-                        }
-                        // A background pane keeps parsing, but it must never claim the keyboard
-                        // when its own mode changes: the focused sibling owns input, and routing
-                        // focus here would pull keystrokes back to an unfocused split.
-                        if (mode_changed || foreground_owner_changed) && this.tab_active {
-                            this.route_focus(new_mode, window, cx);
-                        }
-                        let new_last_block_state = this
-                            .snapshot
-                            .blocks
-                            .last()
-                            .map(|block| (block.id, block.status, block.exit_code));
-                        if let Some(notification) = desktop_completion_notification(
-                            window.is_window_active(),
-                            old_last_block_state,
-                            new_last_block_state,
-                            &this.snapshot.blocks,
+                            next_stable_phase,
+                            SessionBootstrapPhase::Ready
+                                | SessionBootstrapPhase::Failed
+                                | SessionBootstrapPhase::Dormant
+                                | SessionBootstrapPhase::ClassicFallbackReady
                         ) {
-                            this.services.desktop_notifications.notify(notification);
+                            // The session resolved (including a settled classic handshake),
+                            // so a previously armed advisory hint no longer describes
+                            // reality: nothing is starting anymore.
+                            this.slow_bootstrap_notice = None;
                         }
-                        this.background_completion_attention
-                            .observe(this.tab_active, new_last_block_state);
-                        let block_structure_changed =
-                            old_block_count != this.snapshot.blocks.len();
-                        let last_block_state_changed =
-                            old_last_block_state != new_last_block_state;
-                        if last_block_state_changed || block_structure_changed {
-                            // The block lifecycle alone cannot distinguish "the command
-                            // finished" from "the running surface collapsed to a single
-                            // line", so the shape of the output is recorded with it. This is
-                            // the evidence the collapsed-output defect needs and that a
-                            // memory snapshot cannot express.
-                            if let Some(block) = this.snapshot.blocks.last() {
-                                tracing::debug!(
-                                    target: "nexus::blocks",
-                                    session_id = %this.session_id,
-                                    block_id = ?block.id,
-                                    status = ?block.status,
-                                    exit_code = ?block.exit_code,
-                                    output_lines = block.output.len(),
-                                    effective_output_lines =
-                                        block.effective_output_total_lines(),
-                                    plain_output_cached = block.plain_output_cache.is_some(),
-                                    command_bytes = block.command.len(),
-                                    blocks = this.snapshot.blocks.len(),
-                                    interaction_mode = ?this.snapshot.interaction_mode,
-                                    "terminal block lifecycle changed"
-                                );
-                            }
-                        }
-                        let block_lifecycle_changed =
-                            old_session_status != this.snapshot.status
-                                || old_active_block != this.snapshot.active_block
-                                || block_structure_changed
-                                || last_block_state_changed;
-                        let lifecycle_changed = block_lifecycle_changed
-                            || previous_bootstrap_phase != this.session_bootstrap_phase
-                            || mode_changed
-                            || foreground_owner_changed;
-                        let semantic_refresh = snapshot_semantic_refreshes(
-                            lifecycle_changed,
-                            block_lifecycle_changed,
-                            old_cwd.as_ref() != this.snapshot.cwd.as_ref()
-                                || old_cwd_is_remote != this.snapshot.cwd_is_remote,
-                            old_catalog_generation
-                                != this.snapshot.shell_integration.catalog_generation,
-                            old_clipboard_request_id
-                                != this.snapshot.clipboard_request.as_ref().map(|request| request.id),
+                    }
+                    if matches!(
+                        this.snapshot.interaction_mode,
+                        InteractionMode::NativePrompt
+                    ) && matches!(this.session_bootstrap_phase, SessionBootstrapPhase::Ready)
+                    {
+                        // The lightweight editor has already been visible throughout startup.
+                        // Add syntax highlighting only after the trusted prompt is ready.
+                        this.enhance_composer(window, cx);
+                    }
+                    let new_tail = this
+                        .snapshot
+                        .blocks
+                        .last()
+                        .map(|block| (block.id, block.effective_output_total_lines()));
+                    if this.pending_scroll_to_tail || (was_near_tail && old_tail != new_tail) {
+                        // The concrete final-child request is issued from render_timeline,
+                        // after the materialized child list for this snapshot is known.
+                        // Keeping this as state avoids using geometry from the previous frame.
+                        this.pending_scroll_to_tail = true;
+                    }
+                    if matches!(this.snapshot.status, SessionStatus::Ready)
+                        && this.status_message.as_deref().is_some_and(|message| {
+                            message == "Connecting to terminal…"
+                                || message == "Warming up terminal…"
+                                || message == "PTY connected · starting shell…"
+                        })
+                    {
+                        this.status_message = None;
+                    }
+                    let new_mode = this.effective_mode();
+                    let new_foreground_input_active =
+                        this.foreground_input_active_for_mode(new_mode);
+                    let mode_changed = old_mode != new_mode;
+                    let foreground_owner_changed =
+                        old_foreground_input_active != new_foreground_input_active;
+                    if mode_changed {
+                        tracing::info!(
+                            %this.session_id,
+                            previous = ?old_mode,
+                            next = ?new_mode,
+                            status = ?this.snapshot.status,
+                            "terminal interaction mode changed"
                         );
-                        // Ordinary PTY bytes mutate the authoritative terminal surface and arrive
-                        // here only as low-frequency semantic/lifecycle snapshots. Keep history,
-                        // workspace bootstrap, completion catalogs and Git off the terminal wakeup
-                        // path; each remains driven by metadata that can actually affect it.
-                        if semantic_refresh.clipboard {
-                            this.handle_clipboard_request(cx);
-                        }
-                        if semantic_refresh.history {
-                            this.reconcile_history();
-                            this.maybe_trigger_next_command_prediction(window, cx);
-                        } else if lifecycle_changed {
-                            // PromptUnavailable is transient in the same way as DraftBusy.
-                            // Bootstrap/mode/foreground ownership can settle after the command
-                            // completion snapshot without another editor Change event, so use
-                            // this bounded semantic lifecycle edge as the retry trigger.
-                            this.maybe_trigger_next_command_prediction(window, cx);
-                        }
-                        if semantic_refresh.workspace_bootstrap {
-                            this.reconcile_workspace_bootstrap(cx);
-                        }
-                        if semantic_refresh.shell_catalog {
-                            this.refresh_shell_catalog(window, cx);
-                        }
-                        if semantic_refresh.git {
-                            this.request_git_refresh(window, cx);
-                        }
-                        // Semantic snapshots no longer carry ordinary running cells. When the
-                        // viewport is above the live tail, terminal wakeups are suppressed by the
-                        // dedicated surface task; lifecycle/metadata changes still wake the pane.
-                        let repaint = snapshot_repaint_required(
-                            was_near_tail,
-                            this.pending_scroll_to_tail,
-                            lifecycle_changed,
-                            semantic_refresh.any(),
-                            presentation_changed,
-                            this.timeline_selection.is_some(),
-                            this.active_search_block.is_some(),
+                    }
+                    if foreground_owner_changed {
+                        tracing::info!(
+                            %this.session_id,
+                            active = new_foreground_input_active,
+                            mode = ?new_mode,
+                            "terminal keyboard ownership changed"
                         );
-                        this.performance_metrics.record_snapshot_update(
-                            repaint,
-                            semantic_refresh.any(),
-                            presentation_changed,
-                        );
-                        if repaint {
-                            cx.notify();
+                    }
+                    if mode_changed {
+                        this.close_overlay(false, window, cx);
+                        this.controller.transition(ErgonomicsMode::from_interaction(
+                            new_mode,
+                            !this.composer.read(cx).value().is_empty(),
+                        ));
+                    }
+                    if foreground_owner_changed {
+                        if new_foreground_input_active {
+                            this.prepare_running_command_surface(window, cx);
+                        } else {
+                            this.inline_capture_expanded = false;
+                            this.logged_foreground_key_stream = false;
                         }
-                    })
-                    .is_err()
-                {
+                    }
+                    // A background pane keeps parsing, but it must never claim the keyboard
+                    // when its own mode changes: the focused sibling owns input, and routing
+                    // focus here would pull keystrokes back to an unfocused split.
+                    if (mode_changed || foreground_owner_changed) && this.tab_active {
+                        this.route_focus(new_mode, window, cx);
+                    }
+                    let new_last_block_state = this
+                        .snapshot
+                        .blocks
+                        .last()
+                        .map(|block| (block.id, block.status, block.exit_code));
+                    if let Some(notification) = desktop_completion_notification(
+                        window.is_window_active(),
+                        old_last_block_state,
+                        new_last_block_state,
+                        &this.snapshot.blocks,
+                    ) {
+                        this.services.desktop_notifications.notify(notification);
+                    }
+                    this.background_completion_attention
+                        .observe(this.tab_active, new_last_block_state);
+                    let block_structure_changed = old_block_count != this.snapshot.blocks.len();
+                    let last_block_state_changed = old_last_block_state != new_last_block_state;
+                    if last_block_state_changed || block_structure_changed {
+                        // The block lifecycle alone cannot distinguish "the command
+                        // finished" from "the running surface collapsed to a single
+                        // line", so the shape of the output is recorded with it. This is
+                        // the evidence the collapsed-output defect needs and that a
+                        // memory snapshot cannot express.
+                        if let Some(block) = this.snapshot.blocks.last() {
+                            tracing::debug!(
+                                target: "nexus::blocks",
+                                session_id = %this.session_id,
+                                block_id = ?block.id,
+                                status = ?block.status,
+                                exit_code = ?block.exit_code,
+                                output_lines = block.output.len(),
+                                effective_output_lines =
+                                    block.effective_output_total_lines(),
+                                plain_output_cached = block.plain_output_cache.is_some(),
+                                command_bytes = block.command.len(),
+                                blocks = this.snapshot.blocks.len(),
+                                interaction_mode = ?this.snapshot.interaction_mode,
+                                "terminal block lifecycle changed"
+                            );
+                        }
+                    }
+                    let block_lifecycle_changed = old_session_status != this.snapshot.status
+                        || old_active_block != this.snapshot.active_block
+                        || block_structure_changed
+                        || last_block_state_changed;
+                    let lifecycle_changed = block_lifecycle_changed
+                        || previous_bootstrap_phase != this.session_bootstrap_phase
+                        || mode_changed
+                        || foreground_owner_changed;
+                    let semantic_refresh = snapshot_semantic_refreshes(
+                        lifecycle_changed,
+                        block_lifecycle_changed,
+                        old_cwd.as_ref() != this.snapshot.cwd.as_ref()
+                            || old_cwd_is_remote != this.snapshot.cwd_is_remote,
+                        old_catalog_generation
+                            != this.snapshot.shell_integration.catalog_generation,
+                        old_clipboard_request_id
+                            != this
+                                .snapshot
+                                .clipboard_request
+                                .as_ref()
+                                .map(|request| request.id),
+                    );
+                    // Ordinary PTY bytes mutate the authoritative terminal surface and arrive
+                    // here only as low-frequency semantic/lifecycle snapshots. Keep history,
+                    // workspace bootstrap, completion catalogs and Git off the terminal wakeup
+                    // path; each remains driven by metadata that can actually affect it.
+                    if semantic_refresh.clipboard {
+                        this.handle_clipboard_request(cx);
+                    }
+                    if semantic_refresh.history {
+                        this.reconcile_history();
+                        this.maybe_trigger_next_command_prediction(window, cx);
+                    } else if lifecycle_changed {
+                        // PromptUnavailable is transient in the same way as DraftBusy.
+                        // Bootstrap/mode/foreground ownership can settle after the command
+                        // completion snapshot without another editor Change event, so use
+                        // this bounded semantic lifecycle edge as the retry trigger.
+                        this.maybe_trigger_next_command_prediction(window, cx);
+                    }
+                    if semantic_refresh.workspace_bootstrap {
+                        this.reconcile_workspace_bootstrap(cx);
+                    }
+                    if semantic_refresh.shell_catalog {
+                        this.refresh_shell_catalog(window, cx);
+                    }
+                    if semantic_refresh.git {
+                        this.request_git_refresh(window, cx);
+                    }
+                    // Semantic snapshots no longer carry ordinary running cells. When the
+                    // viewport is above the live tail, terminal wakeups are suppressed by the
+                    // dedicated surface task; lifecycle/metadata changes still wake the pane.
+                    let repaint = snapshot_repaint_required(
+                        was_near_tail,
+                        this.pending_scroll_to_tail,
+                        lifecycle_changed,
+                        semantic_refresh.any(),
+                        presentation_changed,
+                        this.timeline_selection.is_some(),
+                        this.active_search_block.is_some(),
+                    );
+                    this.performance_metrics.record_snapshot_update(
+                        repaint,
+                        semantic_refresh.any(),
+                        presentation_changed,
+                    );
+                    if repaint {
+                        cx.notify();
+                    }
+                    true
+                });
+                if !matches!(keep, Ok(true)) {
                     break;
                 }
             }
         });
         self.tasks.push(snapshot_task);
 
+        let event_epoch = self.session_epoch;
         let event_task = cx.spawn_in(window, async move |this, cx| {
             while let Ok(event) = events.recv_async().await {
                 if this
-                    .update_in(cx, |this, _window, cx| {
-                        this.handle_session_event(event);
+                    .update_in(cx, |this, window, cx| {
+                        this.handle_session_event(event_epoch, event, window, cx);
                         cx.notify();
                     })
                     .is_err()
@@ -10672,7 +10733,16 @@ impl PaneView {
             )
     }
 
-    fn handle_session_event(&mut self, event: SessionEvent) {
+    fn handle_session_event(
+        &mut self,
+        epoch: u64,
+        event: SessionEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if epoch != self.session_epoch {
+            return;
+        }
         match event {
             SessionEvent::ChildExited(code) => {
                 if self.session_bootstrap_phase.is_pending() {
@@ -10686,6 +10756,19 @@ impl PaneView {
                 });
             }
             SessionEvent::ReaderClosed => {
+                if self.backend.is_remote()
+                    && !matches!(
+                        self.snapshot.status,
+                        SessionStatus::Exited | SessionStatus::Failed
+                    )
+                {
+                    // A dropped ssh forward is not a closed shell: keep the contents, retry the
+                    // tunnel, and reattach the same pane_key on the remote daemon.
+                    if self.remote_reconnect.is_none() {
+                        self.begin_remote_reconnect(window, cx);
+                    }
+                    return;
+                }
                 if self.session_bootstrap_phase.is_pending() {
                     self.session_bootstrap_phase = SessionBootstrapPhase::Failed;
                 }
@@ -10709,6 +10792,185 @@ impl PaneView {
                 self.status_message = Some(message);
             }
         }
+    }
+
+    /// Retry a dropped remote tunnel in the background, then reattach the same `pane_key`.
+    ///
+    /// This runs on a worker thread because ssh setup is blocking, and it ends after
+    /// [`nexus_client::ReconnectPolicy`] attempts. The banner stays visible with a manual Retry
+    /// once the budget is spent. A remote shell that really exited never reaches this path.
+    fn begin_remote_reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(host_id) = self.backend.remote_host_id().map(str::to_owned) else {
+            return;
+        };
+        if self.remote_reconnect.is_some() {
+            return;
+        }
+        // Kill the dead forward now; otherwise the pane's client keeps the old ssh child alive
+        // while the retry opens a second tunnel for the same host.
+        if let Some(client) = self.backend.daemon() {
+            client.close();
+        }
+        self.services.invalidate_remote(&host_id);
+        let host_label = self
+            .services
+            .remote_hosts
+            .find(&host_id)
+            .map_or_else(|| host_id.clone(), |host| host.label);
+        let policy = nexus_client::ReconnectPolicy::default();
+        self.remote_reconnect = Some(RemoteReconnectNotice {
+            host_label: host_label.clone(),
+            attempts: policy.attempts,
+            failure: None,
+        });
+        self.status_message = Some(format!("Reconnecting to {host_label}…"));
+        self.services.emit_toast(AppToast::Reconnecting {
+            host_id: host_id.clone(),
+            host_label: host_label.clone(),
+            attempt: 1,
+            attempts: policy.attempts,
+        });
+        cx.notify();
+
+        let services = Arc::clone(&self.services);
+        let config = self.config.clone();
+        let pane_key = self.pane_key.clone();
+        let cwd = self.session_start_cwd.clone();
+        let meta = self.workspace_meta.clone();
+        let (sender, receiver) = flume::bounded(8);
+        let spawn = std::thread::Builder::new()
+            .name("nexus-remote-reconnect".to_owned())
+            .spawn(move || {
+                let mut last_error = String::new();
+                for attempt in 1..=policy.attempts {
+                    let delay = policy.delay_before(attempt);
+                    if !delay.is_zero() {
+                        std::thread::sleep(delay);
+                    }
+                    let _ = sender.send(RemoteReconnectEvent::Attempt { attempt });
+                    let Some(host) = services.remote_hosts.find(&host_id) else {
+                        "the host was removed from the inventory".clone_into(&mut last_error);
+                        break;
+                    };
+                    let outcome = services.remote_client(&host).and_then(|client| {
+                        let backend = SessionBackend::Remote {
+                            host_id: host.id.clone(),
+                            client,
+                        };
+                        match spawn_pane_io(
+                            &backend,
+                            &config,
+                            &pane_key,
+                            cwd.clone(),
+                            None,
+                            meta.clone(),
+                        ) {
+                            Ok(outcome) => Ok((backend, outcome.io)),
+                            Err(detail) => Err(nexus_client::DaemonError::Unavailable(detail)),
+                        }
+                    });
+                    match outcome {
+                        Ok((backend, io)) => {
+                            let _ = sender.send(RemoteReconnectEvent::Connected { backend, io });
+                            return;
+                        }
+                        Err(error) => last_error = error.to_string(),
+                    }
+                }
+                let _ = sender.send(RemoteReconnectEvent::Failed { detail: last_error });
+            });
+        if let Err(error) = spawn {
+            if let Some(notice) = self.remote_reconnect.as_mut() {
+                notice.failure = Some(format!("could not start the reconnect worker: {error}"));
+            }
+            self.snapshot.status = SessionStatus::Disconnected;
+            cx.notify();
+            return;
+        }
+        let task = cx.spawn_in(window, async move |this, cx| {
+            while let Ok(event) = receiver.recv_async().await {
+                let keep = this
+                    .update_in(cx, |this, window, cx| match event {
+                        RemoteReconnectEvent::Attempt { attempt } => {
+                            if let Some(notice) = this.remote_reconnect.as_mut() {
+                                this.services.emit_toast(AppToast::Reconnecting {
+                                    host_id: this
+                                        .backend
+                                        .remote_host_id()
+                                        .unwrap_or_default()
+                                        .to_owned(),
+                                    host_label: notice.host_label.clone(),
+                                    attempt,
+                                    attempts: notice.attempts,
+                                });
+                            }
+                            this.status_message = Some(format!(
+                                "Reconnecting to {} (attempt {attempt} of {})…",
+                                this.remote_reconnect
+                                    .as_ref()
+                                    .map_or("remote host", |notice| notice.host_label.as_str()),
+                                this.remote_reconnect
+                                    .as_ref()
+                                    .map_or(0, |notice| notice.attempts),
+                            ));
+                            cx.notify();
+                            true
+                        }
+                        RemoteReconnectEvent::Connected { backend, io } => {
+                            let host_id = backend.remote_host_id().map(str::to_owned);
+                            this.backend = backend;
+                            if let Some(host_id) = host_id {
+                                this.services.emit_toast(AppToast::Restored { host_id });
+                            }
+                            this.attach_session_io(io, window, cx);
+                            true
+                        }
+                        RemoteReconnectEvent::Failed { detail } => {
+                            if let Some(notice) = this.remote_reconnect.as_mut() {
+                                notice.failure = Some(detail.clone());
+                                this.services.emit_toast(AppToast::GaveUp {
+                                    host_id: this
+                                        .backend
+                                        .remote_host_id()
+                                        .unwrap_or_default()
+                                        .to_owned(),
+                                    host_label: notice.host_label.clone(),
+                                    pane_key: this.pane_key.clone(),
+                                    detail: detail.clone(),
+                                });
+                            }
+                            this.snapshot.status = SessionStatus::Disconnected;
+                            this.status_message = Some(format!(
+                                "Remote connection lost{}",
+                                if detail.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(": {detail}")
+                                }
+                            ));
+                            cx.notify();
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        });
+        self.tasks.push(task);
+    }
+
+    pub(crate) fn retry_remote_reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .remote_reconnect
+            .as_ref()
+            .is_some_and(|notice| notice.failure.is_none())
+        {
+            return;
+        }
+        self.remote_reconnect = None;
+        self.begin_remote_reconnect(window, cx);
     }
 
     fn open_history(&mut self, _: &OpenHistory, window: &mut Window, cx: &mut Context<Self>) {

@@ -7,9 +7,10 @@
 **PARTIAL**
 
 The remote transport, helper install, host inventory, remote CLI and the app's remote
-session/add/restore/toast path are implemented and verified against a real Ubuntu host. Automatic
-reconnect/backoff, a verified `aarch64` helper, remote checksum enforcement, TLS, Windows server
-and the 50 ms RTT budget are not done; they are listed below.
+session/add/restore/toast path are implemented and verified against a real Ubuntu host. A dropped
+tunnel now retries three times and reattaches the same pane. A verified `aarch64` helper, remote
+checksum enforcement, TLS, Windows server and the 50 ms RTT budget are not done; they are listed
+below.
 
 ## What was done
 
@@ -45,9 +46,12 @@ and the 50 ms RTT budget are not done; they are listed below.
 9. **Packaging and visual seed** — **done**. `package-macos.sh` copies
    `Resources/linux/<arch>/nexus-daemon`; `Makefile`/`Justfile` expose `linux-helper`;
    `visual_test.py --seed-remote-host` writes the isolated `hosts.json`.
-10. **Automatic reconnect/backoff** — **not done**. The tunnel guard closes cleanly and Retry
-    invalidates the cached client, but there is no background `1s → 2s → 5s → 10s` loop or
-    reconnecting banner. Working doc Stage 3 remains partially open.
+10. **Automatic reconnect** — **done (bounded)**. A transport drop starts three attempts
+    (immediate, 1 s, 3 s) on a worker thread. Each attempt validates/creates the host tunnel under
+    a per-host connect lock, then reattaches the same `pane_key`; `session_epoch` prevents stale
+    `ReaderClosed`/snapshot events from overwriting the new session. The UI shows one neutral
+    bottom-right toast with `Attempt N of 3`, dismisses it on success and turns it danger-tinted
+    with a pane-scoped `Retry` after the last failure. `ChildExited` never retries. ADR-0052.
 11. **`aarch64` helper / remote checksum / TLS / Windows server** — **not done**. The build script
     accepts the target; the other items are deferred (working doc §3, ADR-0051).
 12. **50 ms RTT budget** — **not measured**. The SSH tunnel adds latency and needs the 152/156
@@ -67,9 +71,9 @@ and the 50 ms RTT budget are not done; they are listed below.
 | `crates/nexus-cli/src/context.rs` | modified | `-S` label/endpoint resolution and remote connect errors. |
 | `crates/nexus-cli/src/main.rs` | modified | `hosts` and `server install|uninstall`; `-S` short flag. |
 | `crates/nexus-cli/src/commands/mod.rs` | modified | Hosts module registration. |
-| `crates/nexus-ui/src/services.rs` | modified | `SessionBackend::Remote`, host store, per-host client cache. |
-| `crates/nexus-ui/src/pane.rs` | modified | Per-pane backend, remote constructors, no local fallback, backend-aware splits. |
-| `crates/nexus-ui/src/workspace.rs` | modified | Remote switcher/add form/connect/restore/reopen and the toast surface. |
+| `crates/nexus-ui/src/services.rs` | modified | `Remote { host_id, client }` backend, host store, per-host client cache/connect lock, `AppToast` channel. |
+| `crates/nexus-ui/src/pane.rs` | modified | Per-pane backend, remote constructors, no local fallback, backend-aware splits, three-attempt reconnect, `session_epoch`. |
+| `crates/nexus-ui/src/workspace.rs` | modified | Remote switcher/add form/connect/restore/reopen, keyed neutral/danger toasts and pane-scoped Retry. |
 | `crates/nexus-ui/src/actions.rs` | modified | `open-session-switcher` dispatchable by the visual harness. |
 | `scripts/build-linux-helper.sh` | new | Static musl helper per arch + SHA256SUMS. |
 | `scripts/package-macos.sh` | modified | Bundles `Resources/linux/<arch>/nexus-daemon`. |
@@ -77,6 +81,7 @@ and the 50 ms RTT budget are not done; they are listed below.
 | `Makefile`, `Justfile` | modified | `linux-helper` target. |
 | `CHANGELOG.md` | modified | 157 entry and deferred items. |
 | `docs/adr/0051-remote-daemon-ssh-socket-forward.md` | new | Transport/install/scope decision. |
+| `docs/adr/0052-remote-reconnect-and-toast-surface.md` | new | Bounded reconnect, epoch/reattach, workspace-owned alert. |
 | `docs/working/nexus-terminal-iteration-157-working.md` | modified | Research findings, revised stages, implementation log, evidence. |
 | `docs/working/nexus-terminal-roadmap-152-158.md` | modified | 157 is partial/in progress. |
 
@@ -111,6 +116,8 @@ and the 50 ms RTT budget are not done; they are listed below.
 | `scripts/static-validate.py` | passed | Static contract checks. |
 | `scripts/visual-test.sh ... --relaunch` | passed | Remote session/tab restored after relaunch; same remote pane reused (pane count grew by one for run 1 only). |
 | `scripts/visual-test.sh ... 'offline=ssh://root@127.0.0.1:1'` | passed (expected failure) | Danger toast with Retry and close. |
+| Kill the forward once after attach (`/tmp/nexus-visual-157p`) | passed | Neutral bottom-right `Reconnecting… Attempt 1 of 3`; fresh tunnel; third attach reuses the same remote session id; toast disappears. |
+| Kill every forward for the retry window (`/tmp/nexus-visual-157q`) | passed (expected failure) | Three attempts exhausted; danger toast `Couldn't reconnect` with error, Retry and close. |
 | 50 ms RTT remote budget | not run | Needs a shaped link and the 152/156 harness. |
 
 **Pre-existing errors:** none found in the tested crates on the base commit.
@@ -162,7 +169,7 @@ scripts/visual-test.sh --out /tmp/nexus-visual-157 \
 
 | Item | Reason | Evidence |
 |---|---|---|
-| Automatic reconnect/backoff | Time; Retry is explicit and the cached client is invalidated | working doc §11, `open_remote_session` |
+| Indefinite reconnect/jitter | Bounded at three attempts; Retry is explicit | ADR-0052, working doc §11 |
 | `aarch64` helper verification | Target not installed/built here | `scripts/build-linux-helper.sh` accepts it; not run |
 | Remote checksum after upload | Not enforced; local ELF/machine check only | `commands/server.rs` `is_linux_elf` |
 | TLS/`https://` | No listener/certificate policy in 157 | ADR-0051, add-dialog error |
@@ -173,9 +180,10 @@ scripts/visual-test.sh --out /tmp/nexus-visual-157 \
 
 ## Notes for the next iteration
 
-- Add a reconnect supervisor around `SshTunnel`: on EOF, re-open the forward with backoff, then
-  reattach visible panes; keep a single in-flight connect per host. The Retry toast already gives
-  the manual path.
+- Cache the remote endpoint path (`nexus-daemon --print-endpoint`) per host so a retry skips the
+  extra ssh probe; reconnect currently spends ~2 s rediscovering a path that rarely changes.
+- Consider jitter if the policy ever becomes longer-lived; today the bounded three attempts keep
+  the risk negligible.
 - Measure remote input/frame latency on a shaped 50 ms link before adding compression or batching.
   The 156 protocol already sends frames only to attached panes.
 - Decide whether the host inventory should move to the 156C daemon-owned state or stay a

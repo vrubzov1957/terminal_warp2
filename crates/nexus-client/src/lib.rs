@@ -7,7 +7,7 @@
 pub mod remote;
 
 pub use remote::{
-    HostCheck, RemoteError, RemoteHost, RemoteHostStore, SshEndpoint, check_hosts,
+    HostCheck, ReconnectPolicy, RemoteError, RemoteHost, RemoteHostStore, SshEndpoint, check_hosts,
     connect_endpoint, connect_remote, host_matches, looks_like_endpoint,
 };
 

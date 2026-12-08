@@ -26,8 +26,12 @@ pub enum SessionBackend {
     /// Background daemon: the GUI attaches by stable `pane_key`.
     Daemon(nexus_client::DaemonClient),
     /// A `nexus-daemon` on a remote host reached through the user's `ssh` tunnel. The protocol is
-    /// identical; only the transport and the host inventory entry differ.
-    Remote(nexus_client::DaemonClient),
+    /// identical; only the transport and the host inventory entry differ. The host id travels
+    /// with the client so a dropped pane can find its host again and reconnect.
+    Remote {
+        host_id: String,
+        client: nexus_client::DaemonClient,
+    },
 }
 
 impl SessionBackend {
@@ -35,7 +39,7 @@ impl SessionBackend {
     pub fn daemon(&self) -> Option<&nexus_client::DaemonClient> {
         match self {
             Self::InProc => None,
-            Self::Daemon(client) | Self::Remote(client) => Some(client),
+            Self::Daemon(client) | Self::Remote { client, .. } => Some(client),
         }
     }
 
@@ -46,8 +50,40 @@ impl SessionBackend {
 
     #[must_use]
     pub fn is_remote(&self) -> bool {
-        matches!(self, Self::Remote(_))
+        matches!(self, Self::Remote { .. })
     }
+
+    #[must_use]
+    pub fn remote_host_id(&self) -> Option<&str> {
+        match self {
+            Self::Remote { host_id, .. } => Some(host_id),
+            Self::InProc | Self::Daemon(_) => None,
+        }
+    }
+}
+
+/// A workspace-owned alert requested by a pane or another service.
+///
+/// The pane owns the reconnect state machine, but the bottom-right toast surface belongs to the
+/// workspace. This small message bus keeps that direction explicit instead of letting a pane
+/// paint a second, competing alert.
+#[derive(Clone, Debug)]
+pub enum AppToast {
+    Reconnecting {
+        host_id: String,
+        host_label: String,
+        attempt: u32,
+        attempts: u32,
+    },
+    GaveUp {
+        host_id: String,
+        host_label: String,
+        pane_key: String,
+        detail: String,
+    },
+    Restored {
+        host_id: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -78,6 +114,15 @@ pub struct AppServices {
     remote_clients: std::sync::Arc<
         parking_lot::Mutex<std::collections::HashMap<String, nexus_client::DaemonClient>>,
     >,
+    /// One blocking connect lock per host. Several panes in the same session see `ReaderClosed`
+    /// at once; without this they would race to start two ssh tunnels for one host.
+    remote_connect_locks: std::sync::Arc<
+        parking_lot::Mutex<
+            std::collections::HashMap<String, std::sync::Arc<parking_lot::Mutex<()>>>,
+        >,
+    >,
+    /// Workspace toast surface. `None` in headless tests or before the first window attaches.
+    toast_tx: std::sync::Arc<parking_lot::Mutex<Option<flume::Sender<AppToast>>>>,
     pub(crate) desktop_notifications: DesktopNotificationService,
 }
 
@@ -146,6 +191,10 @@ impl AppServices {
             remote_clients: std::sync::Arc::new(parking_lot::Mutex::new(
                 std::collections::HashMap::new(),
             )),
+            remote_connect_locks: std::sync::Arc::new(parking_lot::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            toast_tx: std::sync::Arc::new(parking_lot::Mutex::new(None)),
             desktop_notifications,
         }
     }
@@ -156,6 +205,17 @@ impl AppServices {
         &self,
         host: &nexus_client::RemoteHost,
     ) -> Result<nexus_client::DaemonClient, nexus_client::DaemonError> {
+        let connect_lock = {
+            let mut locks = self.remote_connect_locks.lock();
+            std::sync::Arc::clone(
+                locks
+                    .entry(host.id.clone())
+                    .or_insert_with(|| std::sync::Arc::new(parking_lot::Mutex::new(()))),
+            )
+        };
+        // Held across ssh setup so only one tunnel per host can exist. The second caller then
+        // finds the fresh client in `remote_clients` instead of starting another ssh.
+        let _connect_guard = connect_lock.lock();
         if let Some(client) = self.remote_clients.lock().get(&host.id).cloned()
             && client.status().is_ok()
         {
@@ -175,6 +235,19 @@ impl AppServices {
     /// Forget a cached tunnel so the next attempt opens a new one.
     pub fn invalidate_remote(&self, host_id: &str) {
         self.remote_clients.lock().remove(host_id);
+    }
+
+    /// Connect the workspace's bottom-right toast surface to pane notifications.
+    pub fn install_toast_sender(&self, sender: flume::Sender<AppToast>) {
+        *self.toast_tx.lock() = Some(sender);
+    }
+
+    /// Best-effort alert: a pane must never block on the UI surface, and a headless test simply
+    /// has nowhere to show it.
+    pub fn emit_toast(&self, toast: AppToast) {
+        if let Some(sender) = self.toast_tx.lock().as_ref() {
+            let _ = sender.try_send(toast);
+        }
     }
 
     /// Snapshot the backend for a new pane. Existing panes keep their own handles, so switching

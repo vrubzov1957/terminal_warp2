@@ -20,7 +20,7 @@ use crate::{
     native_window, normalized_font_family_names,
     pane::migrate_snapshot_output_to_store,
     resolve_runtime_terminal_font_family,
-    services::AppServices,
+    services::{AppServices, AppToast},
     split_tree::{PaneId, SplitAxis, SplitId, SplitNode, SplitOutcome, SplitTree},
     terminal_font_family_name_is_usable,
     theme::Palette,
@@ -281,6 +281,9 @@ enum NotificationLevel {
     Success,
     Warning,
     Error,
+    /// Neutral, in-flight work such as a remote reconnect. Uses the theme's ordinary foreground
+    /// and border instead of a semantic danger/warning colour.
+    Progress,
 }
 
 #[derive(Clone, Debug)]
@@ -297,6 +300,8 @@ struct AppNotification {
 #[derive(Clone, Debug)]
 struct Toast {
     id: u64,
+    /// Stable identity for alerts that update in place, such as `remote-reconnect:<host>`.
+    key: Option<String>,
     title: String,
     detail: String,
     level: NotificationLevel,
@@ -307,6 +312,8 @@ struct Toast {
 enum ToastAction {
     /// Reconnect to a remote host and open its session.
     RetryRemote { host_id: String },
+    /// Retry the tunnel for one pane, then reattach that same `pane_key`.
+    RetryRemotePane { host_id: String, pane_key: String },
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -2578,6 +2585,24 @@ impl WorkspaceView {
         };
 
         view.rebuild_session_links();
+
+        // Panes own reconnect state; the window owns where an alert appears. A small channel keeps
+        // that direction explicit without reaching from a pane into a workspace entity.
+        let (toast_tx, toast_rx) = flume::bounded(32);
+        services.install_toast_sender(toast_tx);
+        let toast_task = cx.spawn_in(window, async move |this, cx| {
+            while let Ok(toast) = toast_rx.recv_async().await {
+                if this
+                    .update_in(cx, |this, _window, cx| {
+                        this.handle_app_toast(toast, cx);
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        view.tasks.push(toast_task);
 
         // Follow the OS without polling: gpui calls this immediately and again on every
         // appearance change. The shared cell lets the immediate call return without
@@ -5176,7 +5201,10 @@ impl WorkspaceView {
             });
         self.active_session = session_index;
         let session_id = self.sessions[session_index].id;
-        let backend = crate::services::SessionBackend::Remote(client);
+        let backend = crate::services::SessionBackend::Remote {
+            host_id: host.id.clone(),
+            client,
+        };
         let config = self.config.clone();
         let services = Arc::clone(&self.services);
         let pane = cx.new(|cx| {
@@ -5280,7 +5308,10 @@ impl WorkspaceView {
                             previous_cwd: Some(cwd.clone()),
                             command_count: state.snapshot.blocks.len(),
                         };
-                        let backend = crate::services::SessionBackend::Remote(client);
+                        let backend = crate::services::SessionBackend::Remote {
+                            host_id: host.id.clone(),
+                            client,
+                        };
                         let config = this.config.clone();
                         let services = Arc::clone(&this.services);
                         let pane_key = (!state.pane_key.is_empty()).then(|| state.pane_key.clone());
@@ -5413,7 +5444,10 @@ impl WorkspaceView {
                             previous_cwd: Some(cwd.clone()),
                             command_count: closed.command_count,
                         };
-                        let backend = crate::services::SessionBackend::Remote(client);
+                        let backend = crate::services::SessionBackend::Remote {
+                            host_id: host.id.clone(),
+                            client,
+                        };
                         let config = this.config.clone();
                         let services = Arc::clone(&this.services);
                         let pane_key =
@@ -5495,12 +5529,57 @@ impl WorkspaceView {
         self.next_toast_id = self.next_toast_id.wrapping_add(1).max(1);
         self.toasts.push_front(Toast {
             id,
+            key: None,
             title: title.into(),
             detail: detail.into(),
             level,
             action,
         });
         self.toasts.truncate(4);
+    }
+
+    /// Show or update one alert identified by `key`, so reconnect attempts do not stack.
+    fn upsert_toast(
+        &mut self,
+        key: String,
+        title: impl Into<String>,
+        detail: impl Into<String>,
+        level: NotificationLevel,
+        action: Option<ToastAction>,
+    ) {
+        let title = title.into();
+        let detail = detail.into();
+        if let Some(toast) = self
+            .toasts
+            .iter_mut()
+            .find(|toast| toast.key.as_deref() == Some(key.as_str()))
+        {
+            toast.title = title;
+            toast.detail = detail;
+            toast.level = level;
+            toast.action = action;
+            return;
+        }
+        let id = self.next_toast_id;
+        self.next_toast_id = self.next_toast_id.wrapping_add(1).max(1);
+        self.toasts.push_front(Toast {
+            id,
+            key: Some(key),
+            title,
+            detail,
+            level,
+            action,
+        });
+        self.toasts.truncate(4);
+    }
+
+    fn dismiss_toast_key(&mut self, key: &str, cx: &mut Context<Self>) {
+        let before = self.toasts.len();
+        self.toasts
+            .retain(|toast| toast.key.as_deref() != Some(key));
+        if self.toasts.len() != before {
+            cx.notify();
+        }
     }
 
     fn dismiss_toast(&mut self, id: u64, cx: &mut Context<Self>) {
@@ -5519,7 +5598,62 @@ impl WorkspaceView {
                 self.services.invalidate_remote(&host_id);
                 self.open_remote_session(&host_id, window, cx);
             }
+            ToastAction::RetryRemotePane { host_id, pane_key } => {
+                self.services.invalidate_remote(&host_id);
+                let pane = self
+                    .tabs
+                    .iter()
+                    .flat_map(|tab| tab.group.panes())
+                    .find_map(|(_, pane)| (pane.read(cx).pane_key() == pane_key).then_some(pane));
+                if let Some(pane) = pane {
+                    pane.update(cx, |pane, cx| pane.retry_remote_reconnect(window, cx));
+                } else {
+                    // The tab closed while the alert was up; fall back to opening the host.
+                    self.open_remote_session(&host_id, window, cx);
+                }
+            }
         }
+    }
+
+    fn handle_app_toast(&mut self, toast: AppToast, cx: &mut Context<Self>) {
+        match toast {
+            AppToast::Reconnecting {
+                host_id,
+                host_label,
+                attempt,
+                attempts,
+            } => {
+                self.upsert_toast(
+                    format!("remote-reconnect:{host_id}"),
+                    format!("Reconnecting to {host_label}"),
+                    format!(
+                        "Attempt {attempt} of {attempts} · sessions stay open while the SSH \
+                         tunnel reconnects"
+                    ),
+                    NotificationLevel::Progress,
+                    None,
+                );
+            }
+            AppToast::GaveUp {
+                host_id,
+                host_label,
+                pane_key,
+                detail,
+            } => {
+                self.upsert_toast(
+                    format!("remote-reconnect:{host_id}"),
+                    format!("Couldn't reconnect to {host_label}"),
+                    detail,
+                    NotificationLevel::Error,
+                    Some(ToastAction::RetryRemotePane { host_id, pane_key }),
+                );
+            }
+            AppToast::Restored { host_id } => {
+                self.dismiss_toast_key(&format!("remote-reconnect:{host_id}"), cx);
+                return;
+            }
+        }
+        cx.notify();
     }
 
     fn push_notification(
@@ -11043,7 +11177,20 @@ impl WorkspaceView {
                     NotificationLevel::Success => Palette::success(),
                     NotificationLevel::Warning => Palette::warning(),
                     NotificationLevel::Error => Palette::danger(),
+                    NotificationLevel::Progress => Palette::muted(),
                 };
+                let progress = toast.level == NotificationLevel::Progress;
+                let border = if progress {
+                    Palette::border()
+                } else {
+                    rgba_opacity(color, 0.38)
+                };
+                let title_color = if progress {
+                    Palette::foreground()
+                } else {
+                    color
+                };
+                let icon = if progress { "↻" } else { "!" };
                 let id = toast.id;
                 let action = toast.action.clone();
                 div()
@@ -11054,7 +11201,7 @@ impl WorkspaceView {
                     .p_3()
                     .rounded_xl()
                     .border_1()
-                    .border_color(rgba_opacity(color, 0.38))
+                    .border_color(border)
                     .bg(Palette::surface_raised())
                     .shadow_lg()
                     .child(
@@ -11070,7 +11217,7 @@ impl WorkspaceView {
                             .text_color(color)
                             .text_size(px(11.0))
                             .font_weight(gpui::FontWeight::BOLD)
-                            .child("!"),
+                            .child(icon),
                     )
                     .child(
                         div()
@@ -11083,7 +11230,7 @@ impl WorkspaceView {
                                 div()
                                     .text_size(px(12.0))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(color)
+                                    .text_color(title_color)
                                     .child(toast.title.clone()),
                             )
                             .child(
@@ -11227,6 +11374,7 @@ impl WorkspaceView {
                             NotificationLevel::Success => Palette::success(),
                             NotificationLevel::Warning => Palette::warning(),
                             NotificationLevel::Error => Palette::danger(),
+                            NotificationLevel::Progress => Palette::muted(),
                         };
                         div()
                             .id((

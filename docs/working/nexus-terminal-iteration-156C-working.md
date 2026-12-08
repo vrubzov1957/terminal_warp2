@@ -195,9 +195,45 @@ correct response is to re-plan the stage, not to force the old file paths.
 
 ## 12. Status summary
 
-- **156C: planned, not started.** It is the layout-ownership migration + CLI mutation.
+- **156C: planned; C0 revalidated after 157, implementation not started.** It is the
+  layout-ownership migration + CLI mutation.
 - **156B: planned, not started.** It is the tray; independent and smaller.
 - **157/158: unchanged and not shifted.** 157 remains remote transport; 158 remains cleanup.
 - **156A: done.** The session identity mirror already landed; 156C builds on it.
 - **Why not 157:** remote is a different transport, not the local layout transition.
 - **Why not 158:** 158 is cleanup/perf and explicitly should not carry a layout rewrite.
+
+## 13. C0 revalidation after 157 (2026-12-09)
+
+Rechecked the seams in `§4` after remote sessions landed. ADR-0050 still holds; no assumption was
+invalidated, but two shapes changed enough to record before C1.
+
+| Check | Current fact | Consequence for 156C |
+|---|---|---|
+| Protocol | `PROTOCOL_VERSION = 2`; layout requests are still absent (`crates/nexus-ipc/src/lib.rs`). | C3 is still required; bump with a clear old-peer message. |
+| Remote backend | `SessionBackend::Remote { host_id, client }`; remote panes are ordinary daemon panes on another client (`crates/nexus-ui/src/services.rs`). | The layout model must carry `SessionEndpoint`/host id and `pane_key`, not a GUI-only type. |
+| Reconnect | `pane_key` reattach is the identity contract; `session_epoch` discards stale readers (ADR-0052). | Layout mutation and restore must never mint a second pane for the same leaf; preserve `pane_key`. |
+| Topology store | `TOPOLOGY_SCHEMA_VERSION = 4`; `PersistedPaneState` embeds `ProjectionSnapshot` and `draft` (`crates/nexus-activity/src/lib.rs`). | Do **not** use this as the layout wire/store model. C1 needs a lean projection; output and drafts stay in the existing archive. |
+| GUI writer | `persisted_workspace_state`/`persisted_split_node` in `crates/nexus-ui/src/workspace.rs` still serialize the whole UI tree. | C4 remains the risky stage; one-time import, then the GUI must stop writing. |
+| Daemon | Already depends on `nexus-activity` and opens `SessionTopologyStore` for pane archives. | It can host a separate lean layout store without a new crate edge. |
+| CLI | No `new`/`run`/`split`; 157 added `hosts`/`server` only. | C5 can build on target resolution unchanged. |
+| Tray/158 | No tray yet; 158 untouched. | No interaction with this plan. |
+
+### Lean shape proposed for C1/C3
+
+Keep the daemon as the single writer and the wire small:
+
+- `WorkspaceLayout { revision, active_session, sessions }` with sessions → tabs → split leaves.
+- A leaf stores `pane_key`, `title`, `pane_kind` and the owning endpoint (`Local` or
+  `RemoteDaemon { host_id }`); it never stores terminal output, drafts or a `ProjectionSnapshot`.
+- Mutations are explicit commands (`create_session`, `create_tab`, `split`, `close`, `focus`,
+  `move`) with an expected revision and an idempotency key, not a full GUI snapshot.
+- Daemon persists the layout atomically beside the archive; the GUI imports schema-4 once, then
+  renders the daemon revision and sends commands. A stale revision is `conflict`, not a merge.
+- Pane spawning stays the existing `CreateOrAttachPane`; layout creation and pane creation are
+  ordered so a crash cannot leave a leaf without a pane or a hidden pane.
+
+This is the "small team" version: one writer, one revision, explicit commands, no second topology
+file. It still needs the C4 GUI adapter and is not a single-session change; split it into
+**156C-1** (model + daemon store + protocol) and **156C-2** (GUI adoption + CLI) if the budget
+slips.
