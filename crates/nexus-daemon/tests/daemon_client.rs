@@ -5,7 +5,10 @@
 //! quitting) and reattaches the same `pane_key` to prove the PTY outlived it.
 
 use nexus_client::DaemonClient;
-use nexus_domain::{ShellConfig, TerminalDimensions, VtEngineKind};
+use nexus_domain::{
+    LayoutAxis, LayoutCommand, LayoutPane, LayoutPaneKind, SessionEndpoint, ShellConfig,
+    TerminalDimensions, VtEngineKind,
+};
 use nexus_ipc::{PaneMeta, PaneSpawnSpec, TerminalLaunchSettings};
 use std::{
     path::PathBuf,
@@ -221,4 +224,132 @@ fn daemon_exits_after_the_idle_timeout_with_no_panes() {
         daemon.wait_for_exit(Duration::from_secs(10)),
         "a daemon with no clients and no live panes must exit after the idle timeout"
     );
+}
+
+fn layout_pane(key: &str) -> LayoutPane {
+    LayoutPane {
+        pane_key: key.to_owned(),
+        title: key.to_owned(),
+        kind: LayoutPaneKind::Shell,
+        cwd: None,
+    }
+}
+
+#[test]
+fn layout_mutations_persist_and_reload_after_a_daemon_restart() {
+    let home = tempfile::tempdir().expect("isolated HOME");
+    let endpoint = home.path().join("layout.sock").display().to_string();
+    {
+        let mut daemon = start_daemon(&endpoint, home.path(), 30);
+        let client = connect_with_retry(&endpoint);
+        assert_eq!(client.layout().unwrap().revision, 0);
+
+        let created = client
+            .mutate_layout(
+                None,
+                Some("layout-session"),
+                LayoutCommand::CreateSession {
+                    label: "studio".to_owned(),
+                    endpoint: SessionEndpoint::Local,
+                    root_cwd: None,
+                    focus: true,
+                },
+            )
+            .unwrap();
+        let session_id = created.created.session_id.unwrap();
+        assert_eq!(created.revision, 1);
+
+        let created = client
+            .mutate_layout(
+                Some(1),
+                Some("layout-tab"),
+                LayoutCommand::CreateTab {
+                    session_id,
+                    title: "shell".to_owned(),
+                    focus: true,
+                },
+            )
+            .unwrap();
+        let tab_id = created.created.tab_id.unwrap();
+        assert_eq!(created.revision, 2);
+
+        client
+            .mutate_layout(
+                Some(2),
+                None,
+                LayoutCommand::AddPane {
+                    session_id,
+                    tab_id,
+                    pane: layout_pane("layout-pane-1"),
+                    focus: true,
+                },
+            )
+            .unwrap();
+        let split = client
+            .mutate_layout(
+                Some(3),
+                None,
+                LayoutCommand::SplitPane {
+                    target_pane: "layout-pane-1".to_owned(),
+                    axis: LayoutAxis::Vertical,
+                    pane: layout_pane("layout-pane-2"),
+                    ratio: Some(0.25),
+                    focus: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(split.revision, 4);
+        assert_eq!(split.layout.sessions[0].tabs[0].panes.len(), 2);
+        split.layout.validate().unwrap();
+
+        // A stale writer must not overwrite the newer revision.
+        let conflict = client
+            .mutate_layout(
+                Some(0),
+                None,
+                LayoutCommand::RenameSession {
+                    session_id,
+                    label: "stale".to_owned(),
+                },
+            )
+            .unwrap_err();
+        assert!(conflict.to_string().contains("conflict") || conflict.to_string().contains("rev"));
+        assert_eq!(client.layout().unwrap().revision, 4);
+
+        // The same idempotency key returns the first reply instead of adding a second session.
+        let replay = client
+            .mutate_layout(
+                None,
+                Some("layout-session"),
+                LayoutCommand::CreateSession {
+                    label: "studio".to_owned(),
+                    endpoint: SessionEndpoint::Local,
+                    root_cwd: None,
+                    focus: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(replay.revision, 1);
+        assert_eq!(client.layout().unwrap().layout.sessions.len(), 1);
+
+        client.close();
+        drop(client);
+        let _ = daemon.wait_for_exit(Duration::from_secs(2));
+    }
+
+    // Same HOME, new process: the lean layout must reload, not the GUI topology.
+    let mut daemon = start_daemon(&endpoint, home.path(), 30);
+    let client = connect_with_retry(&endpoint);
+    let layout = client.layout().unwrap();
+    assert_eq!(layout.revision, 4);
+    assert_eq!(layout.layout.sessions[0].label, "studio");
+    assert_eq!(layout.layout.sessions[0].tabs[0].panes.len(), 2);
+    assert_eq!(
+        layout.layout.sessions[0].tabs[0].focused_pane.as_deref(),
+        Some("layout-pane-2")
+    );
+    layout.layout.validate().unwrap();
+    client.close();
+    drop(client);
+    daemon.child.kill().ok();
 }

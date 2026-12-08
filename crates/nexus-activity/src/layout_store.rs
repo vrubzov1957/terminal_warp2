@@ -1,0 +1,510 @@
+//! Daemon-owned layout persistence.
+//!
+//! The layout file is deliberately separate from `open-sessions.json`: that archive carries pane
+//! output, drafts and snapshots for the GUI, while this store carries only the lean session/tab/
+//! split model from `nexus-domain::layout`. The first daemon start imports the schema-4 GUI
+//! topology once; afterwards the daemon is the only writer.
+//!
+//! The store is synchronous and atomic. The daemon serialises mutations behind its own mutex, so
+//! there is no second writer to reconcile here.
+
+use crate::{
+    PersistedPaneKind, PersistedSessionEndpoint, PersistedSessionState, PersistedSplitAxis,
+    PersistedSplitNode, PersistedTabState, PersistedWorkspaceState, SessionTopologyStore,
+};
+use nexus_domain::{
+    LAYOUT_SCHEMA_VERSION, LayoutAxis, LayoutError, LayoutPane, LayoutPaneKind, LayoutSession,
+    LayoutSplit, LayoutTab, SessionEndpoint, SessionId, TabId, WorkspaceLayout,
+};
+use std::{
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
+use thiserror::Error;
+use uuid::Uuid;
+
+const MAX_LAYOUT_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
+#[derive(Debug, Error)]
+pub enum LayoutStoreError {
+    #[error("layout I/O failed: {0}")]
+    Io(#[from] io::Error),
+    #[error("layout is invalid JSON: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("layout schema {0} is newer than this daemon supports ({LAYOUT_SCHEMA_VERSION})")]
+    UnsupportedSchema(u32),
+    #[error(transparent)]
+    Invalid(#[from] LayoutError),
+}
+
+#[derive(Clone, Debug)]
+pub struct LayoutStore {
+    path: PathBuf,
+}
+
+impl LayoutStore {
+    #[must_use]
+    pub fn open_default() -> Self {
+        Self {
+            path: directories::ProjectDirs::from("dev", "nexus", "NexusTerminal").map_or_else(
+                || PathBuf::from("layout.json"),
+                |dirs| dirs.data_local_dir().join("layout.json"),
+            ),
+        }
+    }
+
+    /// The daemon gets its data directory from `--data-dir`; using the same explicit path keeps
+    /// isolated test HOMEs and the production directory independent of launchd's `HOME`.
+    #[must_use]
+    pub fn at_data_dir(data_dir: &Path) -> Self {
+        Self {
+            path: data_dir.join("layout.json"),
+        }
+    }
+
+    #[must_use]
+    pub fn at_path(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    #[must_use]
+    pub fn exists(&self) -> bool {
+        self.path.exists()
+    }
+
+    pub fn load(&self) -> Result<WorkspaceLayout, LayoutStoreError> {
+        if !self.path.exists() {
+            return Ok(WorkspaceLayout::default());
+        }
+        if fs::metadata(&self.path)?.len() > MAX_LAYOUT_FILE_BYTES {
+            return Err(LayoutStoreError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "layout exceeds the 8 MiB safety limit",
+            )));
+        }
+        let bytes = fs::read(&self.path)?;
+        let mut layout: WorkspaceLayout = serde_json::from_slice(&bytes)?;
+        if layout.schema_version > LAYOUT_SCHEMA_VERSION {
+            return Err(LayoutStoreError::UnsupportedSchema(layout.schema_version));
+        }
+        layout.normalize();
+        layout.validate()?;
+        Ok(layout)
+    }
+
+    pub fn save(&self, layout: &WorkspaceLayout) -> Result<(), LayoutStoreError> {
+        layout.validate()?;
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let payload = serde_json::to_vec_pretty(layout).map_err(LayoutStoreError::Json)?;
+        let temporary = self.path.with_extension("json.tmp");
+        let mut file = fs::File::create(&temporary)?;
+        file.write_all(&payload)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
+        }
+        fs::rename(temporary, &self.path)?;
+        Ok(())
+    }
+
+    /// Load the daemon layout, or import the GUI topology once when the layout file is absent.
+    ///
+    /// A topology with no tabs produces the empty layout and does not create a file; a fresh
+    /// install should not leave a misleading layout behind.
+    pub fn load_or_import(
+        &self,
+        topology: &SessionTopologyStore,
+    ) -> Result<WorkspaceLayout, LayoutStoreError> {
+        if self.exists() {
+            return self.load();
+        }
+        let persisted = topology.load().map_err(|error| {
+            LayoutStoreError::Io(io::Error::other(format!(
+                "cannot read the GUI topology for the one-time layout import: {error}"
+            )))
+        })?;
+        let layout = layout_from_persisted(&persisted);
+        if !layout.sessions.is_empty() {
+            self.save(&layout)?;
+        }
+        Ok(layout)
+    }
+}
+
+/// One-time import of the schema-4 GUI topology.
+///
+/// Panes without a stored `pane_key` get a fresh key: the old archive predates daemon identity,
+/// so there is no PTY to reattach and a new shell is the only honest result. All other keys
+/// survive verbatim, which is what lets the GUI adopt the daemon layout without duplicating a
+/// live pane.
+#[must_use]
+pub fn layout_from_persisted(state: &PersistedWorkspaceState) -> WorkspaceLayout {
+    if state.tabs.is_empty() && state.sessions.is_empty() {
+        return WorkspaceLayout::default();
+    }
+    let mut layout = WorkspaceLayout {
+        schema_version: LAYOUT_SCHEMA_VERSION,
+        revision: u64::from(!state.tabs.is_empty()),
+        active_session: None,
+        sessions: Vec::new(),
+    };
+    let sessions = if state.sessions.is_empty() {
+        vec![PersistedSessionState::legacy(
+            state.tabs.iter().map(|tab| tab.tab_id).collect(),
+        )]
+    } else {
+        state.sessions.clone()
+    };
+    for session in &sessions {
+        let id = parse_session_id(&session.id);
+        let tabs: Vec<LayoutTab> = state
+            .tabs
+            .iter()
+            .filter(|tab| session_tab_matches(tab, session, id))
+            .map(layout_tab_from_persisted)
+            .collect();
+        let active_tab = session
+            .active_tab
+            .filter(|active| tabs.iter().any(|tab| tab.id == *active))
+            .or_else(|| tabs.first().map(|tab| tab.id));
+        layout.sessions.push(LayoutSession {
+            id,
+            label: session.label.clone(),
+            endpoint: match session.endpoint {
+                PersistedSessionEndpoint::Local => SessionEndpoint::Local,
+                PersistedSessionEndpoint::RemoteDaemon { ref host_id } => {
+                    SessionEndpoint::RemoteDaemon {
+                        host_id: host_id.clone(),
+                    }
+                }
+            },
+            root_cwd: session
+                .root_cwd
+                .as_ref()
+                .map(|path| path.display().to_string()),
+            active_tab,
+            tabs,
+        });
+    }
+    layout.active_session = state
+        .active_session
+        .as_deref()
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .map(SessionId)
+        .filter(|id| layout.sessions.iter().any(|session| session.id == *id))
+        .or_else(|| layout.sessions.first().map(|session| session.id));
+    layout.normalize();
+    layout
+}
+
+fn session_tab_matches(
+    tab: &PersistedTabState,
+    session: &PersistedSessionState,
+    session_id: SessionId,
+) -> bool {
+    match tab.session_id.as_deref() {
+        Some(value) => Uuid::parse_str(value).ok().map(SessionId) == Some(session_id),
+        // Schema ≤3 tabs predate `session_id` and belong to the synthesized Main record.
+        None => session.id == crate::LEGACY_SESSION_ID,
+    }
+}
+
+fn layout_tab_from_persisted(tab: &PersistedTabState) -> LayoutTab {
+    let mut panes: Vec<LayoutPane> = tab
+        .panes
+        .iter()
+        .enumerate()
+        .map(|(index, pane)| LayoutPane {
+            pane_key: if pane.pane_key.trim().is_empty() {
+                Uuid::new_v4().to_string()
+            } else {
+                pane.pane_key.clone()
+            },
+            title: if pane.title.is_empty() {
+                format!("pane {}", index + 1)
+            } else {
+                pane.title.clone()
+            },
+            kind: match &pane.pane_kind {
+                PersistedPaneKind::Local { .. } => LayoutPaneKind::Shell,
+                PersistedPaneKind::Project { .. } => LayoutPaneKind::Project {
+                    workspace_id: String::new(),
+                },
+                PersistedPaneKind::Ssh { host_id } => LayoutPaneKind::Ssh {
+                    host_id: host_id.clone(),
+                },
+            },
+            cwd: match &pane.pane_kind {
+                PersistedPaneKind::Local { cwd } | PersistedPaneKind::Project { root: cwd } => {
+                    Some(cwd.display().to_string())
+                }
+                PersistedPaneKind::Ssh { .. } => None,
+            },
+        })
+        .collect();
+    if panes.is_empty() && !tab.pane_key.is_empty() {
+        panes.push(LayoutPane {
+            pane_key: tab.pane_key.clone(),
+            title: tab.title.clone(),
+            kind: LayoutPaneKind::Shell,
+            cwd: None,
+        });
+    }
+    let split = tab
+        .split
+        .as_ref()
+        .and_then(|node| layout_split_from_persisted(node, &panes));
+    let split = split.or_else(|| build_linear_split(&panes));
+    let focused_pane = panes
+        .get(tab.focused_pane)
+        .map(|pane| pane.pane_key.clone())
+        .or_else(|| split.as_ref().and_then(first_leaf));
+    LayoutTab {
+        id: tab.tab_id,
+        title: tab.title.clone(),
+        pinned: tab.pinned,
+        color: tab.color.clone(),
+        focused_pane,
+        panes,
+        split,
+    }
+}
+
+fn layout_split_from_persisted(
+    node: &PersistedSplitNode,
+    panes: &[LayoutPane],
+) -> Option<LayoutSplit> {
+    match node {
+        PersistedSplitNode::Leaf { pane_index } => {
+            panes.get(*pane_index).map(|pane| LayoutSplit::Leaf {
+                pane_key: pane.pane_key.clone(),
+            })
+        }
+        PersistedSplitNode::Axis {
+            axis,
+            flexes,
+            children,
+        } => {
+            let mut kept = Vec::new();
+            let mut kept_flexes = Vec::new();
+            for (index, child) in children.iter().enumerate() {
+                if let Some(child) = layout_split_from_persisted(child, panes) {
+                    kept.push(child);
+                    kept_flexes.push(flexes.get(index).copied().unwrap_or(1.0));
+                }
+            }
+            match kept.len() {
+                0 => None,
+                1 => kept.pop(),
+                _ => Some(LayoutSplit::Axis {
+                    axis: match axis {
+                        PersistedSplitAxis::Horizontal => LayoutAxis::Horizontal,
+                        PersistedSplitAxis::Vertical => LayoutAxis::Vertical,
+                    },
+                    flexes: kept_flexes,
+                    children: kept,
+                }),
+            }
+        }
+    }
+}
+
+fn build_linear_split(panes: &[LayoutPane]) -> Option<LayoutSplit> {
+    let mut iter = panes.iter();
+    let mut split = LayoutSplit::Leaf {
+        pane_key: iter.next()?.pane_key.clone(),
+    };
+    for pane in iter {
+        split = LayoutSplit::Axis {
+            axis: LayoutAxis::Horizontal,
+            flexes: vec![1.0, 1.0],
+            children: vec![
+                split,
+                LayoutSplit::Leaf {
+                    pane_key: pane.pane_key.clone(),
+                },
+            ],
+        };
+    }
+    Some(split)
+}
+
+fn first_leaf(node: &LayoutSplit) -> Option<String> {
+    match node {
+        LayoutSplit::Leaf { pane_key } => Some(pane_key.clone()),
+        LayoutSplit::Axis { children, .. } => children.iter().find_map(first_leaf),
+    }
+}
+
+fn parse_session_id(value: &str) -> SessionId {
+    Uuid::parse_str(value).map_or_else(|_| SessionId::new(), SessionId)
+}
+
+/// A tab id parser used when a caller only has the string form.
+#[must_use]
+pub fn parse_tab_id(value: &str) -> Option<TabId> {
+    Uuid::parse_str(value).ok().map(TabId)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nexus_domain::{LayoutCommand, LayoutPane};
+
+    fn seed_layout() -> WorkspaceLayout {
+        let mut layout = WorkspaceLayout::new();
+        let session_id = layout
+            .apply(LayoutCommand::CreateSession {
+                label: "main".to_owned(),
+                endpoint: SessionEndpoint::Local,
+                root_cwd: None,
+                focus: true,
+            })
+            .unwrap()
+            .session_id
+            .unwrap();
+        let tab = layout
+            .apply(LayoutCommand::CreateTab {
+                session_id,
+                title: "shell".to_owned(),
+                focus: true,
+            })
+            .unwrap()
+            .tab_id
+            .unwrap();
+        layout
+            .apply(LayoutCommand::AddPane {
+                session_id,
+                tab_id: tab,
+                pane: LayoutPane {
+                    pane_key: "pane-1".to_owned(),
+                    title: "shell".to_owned(),
+                    kind: LayoutPaneKind::Shell,
+                    cwd: Some("/tmp".to_owned()),
+                },
+                focus: true,
+            })
+            .unwrap();
+        layout
+    }
+
+    #[test]
+    fn store_round_trips_and_reports_missing_as_empty() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = LayoutStore::at_data_dir(directory.path());
+        assert_eq!(store.load().unwrap(), WorkspaceLayout::default());
+        let layout = seed_layout();
+        store.save(&layout).unwrap();
+        assert!(store.exists());
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded, layout);
+        loaded.validate().unwrap();
+    }
+
+    #[test]
+    fn newer_schema_is_rejected_without_touching_the_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("layout.json");
+        fs::write(
+            &path,
+            format!(
+                "{{\"schema_version\":{},\"revision\":0,\"sessions\":[]}}",
+                LAYOUT_SCHEMA_VERSION + 1
+            ),
+        )
+        .unwrap();
+        let store = LayoutStore::at_path(&path);
+        assert!(matches!(
+            store.load(),
+            Err(LayoutStoreError::UnsupportedSchema(_))
+        ));
+        assert!(store.exists());
+    }
+
+    #[test]
+    fn imports_persisted_topology_and_generates_missing_pane_keys() {
+        let directory = tempfile::tempdir().unwrap();
+        let topology = SessionTopologyStore::at_data_dir(directory.path());
+        let mut state = PersistedWorkspaceState::default();
+        let session = PersistedSessionState::legacy(Vec::new());
+        let mut tab = PersistedTabState {
+            tab_id: TabId::new(),
+            tab_lineage_id: nexus_domain::TabLineageId::new(),
+            pane_key: String::new(),
+            title: "shell".to_owned(),
+            pinned: false,
+            color: "standard".to_owned(),
+            pane_kind: PersistedPaneKind::Local {
+                cwd: PathBuf::from("/tmp"),
+            },
+            draft: String::new(),
+            snapshot: nexus_domain::ProjectionSnapshot::empty(nexus_domain::PaneId::new()),
+            panes: Vec::new(),
+            split: Some(PersistedSplitNode::Axis {
+                axis: PersistedSplitAxis::Horizontal,
+                flexes: vec![0.5, 0.5],
+                children: vec![
+                    PersistedSplitNode::Leaf { pane_index: 0 },
+                    PersistedSplitNode::Leaf { pane_index: 1 },
+                ],
+            }),
+            focused_pane: 1,
+            session_id: Some(session.id.clone()),
+        };
+        for index in 0..2 {
+            tab.panes.push(crate::PersistedPaneState {
+                pane_kind: PersistedPaneKind::Local {
+                    cwd: PathBuf::from("/tmp"),
+                },
+                pane_key: String::new(),
+                title: format!("pane {index}"),
+                tab_lineage_id: tab.tab_lineage_id,
+                draft: String::new(),
+                snapshot: nexus_domain::ProjectionSnapshot::empty(nexus_domain::PaneId::new()),
+            });
+        }
+        state.tabs.push(tab);
+        state.sessions.push(session);
+        topology.save(&state).unwrap();
+
+        let store = LayoutStore::at_data_dir(directory.path());
+        let layout = store.load_or_import(&topology).unwrap();
+        layout.validate().unwrap();
+        assert!(store.exists(), "a non-empty import is persisted");
+        let tab = &layout.sessions[0].tabs[0];
+        assert_eq!(tab.panes.len(), 2);
+        assert_ne!(tab.panes[0].pane_key, tab.panes[1].pane_key);
+        assert!(tab.panes.iter().all(|pane| !pane.pane_key.is_empty()));
+        assert_eq!(
+            tab.focused_pane.as_deref(),
+            Some(tab.panes[1].pane_key.as_str())
+        );
+        assert!(matches!(tab.split, Some(LayoutSplit::Axis { .. })));
+    }
+
+    #[test]
+    fn second_open_does_not_reimport_a_changed_topology() {
+        let directory = tempfile::tempdir().unwrap();
+        let topology = SessionTopologyStore::at_data_dir(directory.path());
+        let store = LayoutStore::at_data_dir(directory.path());
+        let layout = seed_layout();
+        store.save(&layout).unwrap();
+        // A topology that would map to another layout must be ignored once layout.json exists.
+        let changed = PersistedWorkspaceState::default();
+        topology.save(&changed).unwrap();
+        let loaded = store.load_or_import(&topology).unwrap();
+        assert_eq!(loaded, layout);
+    }
+}

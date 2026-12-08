@@ -471,6 +471,38 @@ impl DaemonClient {
         &self.inner.welcome.product_version
     }
 
+    /// Read the daemon-owned workspace layout. Never attaches, resizes or focuses a pane.
+    pub fn layout(&self) -> Result<nexus_domain::LayoutResult, DaemonError> {
+        match self.request(Request::GetLayout, Duration::from_secs(5))? {
+            Response::Layout(result) => Ok(*result),
+            Response::Error { code, message } => Err(DaemonError::Remote { code, message }),
+            _ => Err(DaemonError::Unexpected),
+        }
+    }
+
+    /// Apply one layout mutation. `expected_revision` guards against overwriting a newer change;
+    /// an idempotency key makes a retried `new`/`split` return the first result instead of
+    /// creating a second object.
+    pub fn mutate_layout(
+        &self,
+        expected_revision: Option<u64>,
+        idempotency_key: Option<&str>,
+        command: nexus_domain::LayoutCommand,
+    ) -> Result<nexus_domain::LayoutResult, DaemonError> {
+        match self.request(
+            Request::MutateLayout {
+                expected_revision,
+                idempotency_key: idempotency_key.map(str::to_owned),
+                command,
+            },
+            Duration::from_secs(5),
+        )? {
+            Response::Layout(result) => Ok(*result),
+            Response::Error { code, message } => Err(DaemonError::Remote { code, message }),
+            _ => Err(DaemonError::Unexpected),
+        }
+    }
+
     pub fn status(&self) -> Result<ServerStatus, DaemonError> {
         match self.request(Request::ServerStatus, Duration::from_secs(3))? {
             Response::ServerStatus(status) => Ok(status),

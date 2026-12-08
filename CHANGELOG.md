@@ -1,3 +1,22 @@
+# Iteration 156C-1 — daemon-owned layout foundation
+
+- **A lean layout model, not the GUI topology.** `nexus_domain::layout::WorkspaceLayout` stores
+  sessions → tabs → a split tree of `pane_key` leaves and the owning `SessionEndpoint`. It carries
+  no output, drafts or snapshots; terminal data stays in the existing archive. Mutations are
+  explicit `LayoutCommand`s (`CreateSession`, `CreateTab`, `AddPane`, `SplitPane`, `MovePane`,
+  `ClosePane`, `FocusPane`, rename) and every success bumps one revision. ADR-0053.
+- **The daemon persists it.** `LayoutStore` writes `layout.json` atomically (0600, 8 MiB cap), and
+  the first daemon start imports schema-4 `open-sessions.json` once, preserving `pane_key`s. An
+  empty topology imports as empty and writes no file. A corrupt file disables mutation instead of
+  being silently replaced.
+- **Protocol 3.** `GetLayout` and `MutateLayout { expected_revision, idempotency_key, command }`
+  are in `nexus-ipc`; a stale revision is `Conflict`, and a reused idempotency key returns the
+  first reply instead of duplicating a session/tab/pane. `DaemonClient::layout()` and
+  `mutate_layout()` expose both.
+- **Still ahead (156C-2):** the GUI does not read or send the layout yet, layout change events are
+  not emitted, and `nexus new|run|split` deliberately stay unregistered until the GUI can adopt a
+  CLI-created pane. Protocol 3 also requires rebuilding/reinstalling remote helpers.
+
 # Iteration 157 — Remote sessions over the user's SSH
 
 - **A remote host is a normal Nexus endpoint.** `nexus-client` opens `ssh -N -T -o ExitOnForwardFailure=yes ... -L <local-sock>:<remote-sock> -- user@host` and speaks the existing `nexus-ipc` protocol over the forwarded socket. The system `ssh` uses the user's `~/.ssh/config`, agent and `ProxyJump`; Nexus stores no credentials and opens no TCP port. ADR-0051 records the transport decision.

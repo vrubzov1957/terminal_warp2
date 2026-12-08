@@ -34,6 +34,8 @@ use std::{
 };
 use tracing::{debug, info, warn};
 
+mod layout;
+
 const PROTOCOL: u32 = nexus_ipc::PROTOCOL_VERSION;
 
 struct PaneHost {
@@ -211,6 +213,7 @@ struct DaemonState {
     clients: RwLock<HashMap<u64, Arc<ClientConn>>>,
     next_client: AtomicU64,
     shutdown: Arc<AtomicBool>,
+    layout: Arc<Mutex<layout::LayoutService>>,
 }
 
 impl DaemonState {
@@ -581,6 +584,7 @@ fn run(paths: &DaemonPaths, idle_timeout: Duration) -> Result<(), Box<dyn std::e
         clients: RwLock::new(HashMap::new()),
         next_client: AtomicU64::new(1),
         shutdown,
+        layout: layout::LayoutService::open(&paths.directory),
     });
     paths.write_record(&DaemonRecord {
         pid: std::process::id(),
@@ -859,6 +863,24 @@ fn handle_request(
         Request::ServerStatus => Response::ServerStatus(state.server_status()),
         Request::ListSessions => Response::Sessions(state.sessions()),
         Request::ListPanes => Response::Panes(state.panes()),
+        Request::GetLayout => match state.layout.lock().snapshot() {
+            Ok(result) => Response::Layout(Box::new(result)),
+            Err((code, message)) => Response::Error { code, message },
+        },
+        Request::MutateLayout {
+            expected_revision,
+            idempotency_key,
+            command,
+        } => {
+            match state
+                .layout
+                .lock()
+                .mutate(expected_revision, idempotency_key.as_deref(), command)
+            {
+                Ok(result) => Response::Layout(Box::new(result)),
+                Err((code, message)) => Response::Error { code, message },
+            }
+        }
         Request::CreateOrAttachPane {
             pane_key,
             spec,

@@ -1,9 +1,10 @@
 # Working document: iteration 156C — daemon-owned layout and CLI layout mutation
 
-> **Document status: PLANNED — not started.**
-> Written 2026-12-09 after 156A (CLI) and before 157 (remote sessions). This document owns the
-> layout-ownership migration and the `nexus new|run|split` contract. The decision is recorded in
-> `docs/adr/0050-layout-ownership-before-cli-mutation.md`.
+> **Document status: IN PROGRESS — 156C-1 foundation landed, GUI/CLI not switched.**
+> Written 2026-12-09 after 156A (CLI) and before 157 (remote sessions); C0 revalidated after 157.
+> 156C-1 added the lean layout model, the daemon-owned store and protocol 3. GUI adoption and
+> `nexus new|run|split` remain 156C-2. The decision is recorded in
+> `docs/adr/0050-layout-ownership-before-cli-mutation.md` and ADR-0053.
 >
 > **Numbering decision.** This stays **156C**, not 157. It is the same local daemon and the same
 > protocol; it completes the state-ownership premise of 156 rather than adding a new external
@@ -28,7 +29,7 @@ create a second layout writer, invisible panes or a command that fails when the 
 
 | Area | Current state | Evidence |
 |---|---|---|
-| Wire protocol | Protocol 2: read capture, subscribe/events, wait, raw input, semantic submit | `crates/nexus-ipc/src/lib.rs` |
+| Wire protocol | Protocol 3: the 156A read/input/capture/wait surface plus `GetLayout`/`MutateLayout` | `crates/nexus-ipc/src/lib.rs` |
 | CLI commands | `version`, `status`, `whoami`, `ls [--panes]`, `inspect`, `send`, `send-key`, `capture`, `wait`, `events`, `server start|status|stop`, `completion` | `crates/nexus-cli/src/main.rs` |
 | Identity | GUI mirrors `workspace_session_id`/label into `PaneMeta`; `ls`/`whoami`/`-s` use the real session; legacy panes group by tab | `crates/nexus-ui/src/pane.rs`, `crates/nexus-ui/src/workspace.rs`, `crates/nexus-daemon/src/main.rs` |
 | Layout mutation | **absent**; GUI is the only layout owner | ADR-0050 |
@@ -63,7 +64,7 @@ These are the real seams a 156C implementation must change. Verify them again af
 | GUI persistence | `crates/nexus-ui/src/workspace.rs`: `persisted_workspace_state`, `persisted_split_node`, topology clock/signature, restore paths (`restored_tabs`, sessions, active tab). |
 | Sessions | `crates/nexus-domain/src/workspace_session.rs`: `SessionRecord`, `SessionEndpoint`, tabs/active tab, schema. |
 | Pane identity/metadata | `crates/nexus-ipc/src/lib.rs`: `PaneMeta`, `PaneInfo`, `PaneAttach...`; `crates/nexus-ui/src/pane.rs`: `workspace_meta`, `set_workspace_session`. |
-| Protocol | `crates/nexus-ipc/src/lib.rs`: `PROTOCOL_VERSION = 2`, `Request`/`Response`, `PaneSpawnSpec`, `SetPaneMeta`; no layout request. |
+| Protocol | `crates/nexus-ipc/src/lib.rs`: `PROTOCOL_VERSION = 3`, `Request`/`Response`, `PaneSpawnSpec`, `SetPaneMeta`, `GetLayout`/`MutateLayout`. |
 | Daemon handlers | `crates/nexus-daemon/src/main.rs`: create/attach, close, input, resize, command, set-meta, list; layout is absent. |
 | CLI surface | `crates/nexus-cli/src/main.rs`: `Command` has no `New`/`Run`/`Split`; `target.rs` resolves sessions/panes but has no tab layout mutation. |
 | App lifecycle | `crates/nexus-app/src/main.rs`: resident macOS window-close/reopen behaviour; 156B will add a tray over it. |
@@ -72,12 +73,12 @@ These are the real seams a 156C implementation must change. Verify them again af
 
 | Stage | Work | Status | Exit gate |
 |---|---|---|---|
-| C0 | Revalidate code and schema: confirm `TOPOLOGY_SCHEMA_VERSION`, `SessionTopologyStore` ownership, `SplitTree`/`PersistedSplitNode` mapping and current protocol. Stop if the code moved in a way that invalidates ADR-0050. | **planned** | A short validation note with exact current symbols/paths; ADR updated if assumptions changed. |
-| C1 | Extract serializable layout state into `nexus-domain`/`nexus-activity`: session → tabs → split tree → focused pane, with stable tab/pane/split ids and pure mutation operations. | **planned** | Unit tests for split/close/focus/move; no GPUI or `Entity` dependency. |
-| C2 | Daemon-owned store: import schema-4 GUI topology once, persist layout atomically, restore at daemon start, and keep pane output/snapshots in the existing archive. | **planned** | Restart daemon with CLI-created layout; exact session/tab/pane ids and flexes survive. |
-| C3 | Protocol: add layout requests/responses/events (create session/tab/pane, split, close, focus, move), bump `PROTOCOL_VERSION`, add idempotency keys and a compatibility message for old peers. | **planned** | Old peer gets a clear protocol error, not a silent fallback; round-trip tests cover every message. |
-| C4 | GUI adapter: render daemon layout, send intents, reconcile when another client (CLI) changes state, and preserve the existing split/close animation, drag/drop and focus feel. | **planned** | Two windows/CLI+GUI do not diverge; no duplicate panes; existing 152/155 restore tests pass. |
-| C5 | CLI commands: `new`, `run`, `split` with `--cwd`, `--env`, `--split`, `--ratio`, `--focus`, `--wait`/`--keep-open` where applicable; then rename/move/kill/focus. Keep JSON ids and exit codes. | **planned** | `nexus new` works with no GUI; GUI open adopts it; `nexus split` adds one pane; no focus steal by default. |
+| C0 | Revalidate code and schema: confirm `TOPOLOGY_SCHEMA_VERSION`, `SessionTopologyStore` ownership, `SplitTree`/`PersistedSplitNode` mapping and current protocol. Stop if the code moved in a way that invalidates ADR-0050. | **done** (§13) | A short validation note with exact current symbols/paths; ADR updated if assumptions changed. |
+| C1 | Extract serializable layout state into `nexus-domain`/`nexus-activity`: session → tabs → split tree → focused pane, with stable tab/pane/split ids and pure mutation operations. | **done** | Unit tests for split/close/focus/move; no GPUI or `Entity` dependency. |
+| C2 | Daemon-owned store: import schema-4 GUI topology once, persist layout atomically, restore at daemon start, and keep pane output/snapshots in the existing archive. | **done (store)** | Restart daemon with CLI-created layout; exact session/tab/pane ids and flexes survive. Pane spawning/CLI is C5. |
+| C3 | Protocol: add layout requests/responses/events (create session/tab/pane, split, close, focus, move), bump `PROTOCOL_VERSION`, add idempotency keys and a compatibility message for old peers. | **done (read/mutate)** | Old peer gets a clear protocol error, not a silent fallback; round-trip tests cover every message. Layout events are deferred until C4 needs them. |
+| C4 | GUI adapter: render daemon layout, send intents, reconcile when another client (CLI) changes state, and preserve the existing split/close animation, drag/drop and focus feel. | **not started** | Two windows/CLI+GUI do not diverge; no duplicate panes; existing 152/155 restore tests pass. |
+| C5 | CLI commands: `new`, `run`, `split` with `--cwd`, `--env`, `--split`, `--ratio`, `--focus`, `--wait`/`--keep-open` where applicable; then rename/move/kill/focus. Keep JSON ids and exit codes. | **not started**; blocked on C4 | `nexus new` works with no GUI; GUI open adopts it; `nexus split` adds one pane; no focus steal by default. |
 | C6 | Migration and recovery: schema upgrade, rollback path, crash between layout write and pane spawn, daemon restart with live/dead panes, stale `pane_key` handling. | **planned** | Corrupt/partial store fails safe; no orphan pane; documented downgrade/backup. |
 | C7 | Tests: headless daemon e2e for every layout command; GUI adoption test; restore/relaunch; protocol compatibility; target/exit-code tests. | **planned** | Suite green on macOS; portable CLI unit tests on Linux/Windows unchanged. |
 | C8 | Docs: ADR update, CHANGELOG, working doc statuses, report, `check_report.py`; update the 157 dependency note. | **planned** | Report checker clean; code map and statuses current. |
@@ -195,8 +196,8 @@ correct response is to re-plan the stage, not to force the old file paths.
 
 ## 12. Status summary
 
-- **156C: planned; C0 revalidated after 157, implementation not started.** It is the
-  layout-ownership migration + CLI mutation.
+- **156C: in progress.** 156C-1 landed the lean model, daemon-owned store and protocol 3; the GUI
+  adapter and CLI (`new/run/split`) are 156C-2 and not started.
 - **156B: planned, not started.** It is the tray; independent and smaller.
 - **157/158: unchanged and not shifted.** 157 remains remote transport; 158 remains cleanup.
 - **156A: done.** The session identity mirror already landed; 156C builds on it.
@@ -210,7 +211,7 @@ invalidated, but two shapes changed enough to record before C1.
 
 | Check | Current fact | Consequence for 156C |
 |---|---|---|
-| Protocol | `PROTOCOL_VERSION = 2`; layout requests are still absent (`crates/nexus-ipc/src/lib.rs`). | C3 is still required; bump with a clear old-peer message. |
+| Protocol | C0 found `PROTOCOL_VERSION = 2` with no layout requests; 156C-1 then added protocol 3. | C3 read/mutate landed; events wait for C4. |
 | Remote backend | `SessionBackend::Remote { host_id, client }`; remote panes are ordinary daemon panes on another client (`crates/nexus-ui/src/services.rs`). | The layout model must carry `SessionEndpoint`/host id and `pane_key`, not a GUI-only type. |
 | Reconnect | `pane_key` reattach is the identity contract; `session_epoch` discards stale readers (ADR-0052). | Layout mutation and restore must never mint a second pane for the same leaf; preserve `pane_key`. |
 | Topology store | `TOPOLOGY_SCHEMA_VERSION = 4`; `PersistedPaneState` embeds `ProjectionSnapshot` and `draft` (`crates/nexus-activity/src/lib.rs`). | Do **not** use this as the layout wire/store model. C1 needs a lean projection; output and drafts stay in the existing archive. |
@@ -237,3 +238,44 @@ This is the "small team" version: one writer, one revision, explicit commands, n
 file. It still needs the C4 GUI adapter and is not a single-session change; split it into
 **156C-1** (model + daemon store + protocol) and **156C-2** (GUI adoption + CLI) if the budget
 slips.
+
+## 14. 156C-1 implementation log (2026-12-09)
+
+### Delivered
+
+| Concern | File | Notes |
+|---|---|---|
+| Lean model + mutations | `crates/nexus-domain/src/layout.rs` | `WorkspaceLayout`, session/tab/pane/split types, `LayoutCommand`, `LayoutResult`, `LayoutCreated`; revision bumps only on success; `normalize` repairs trees, `validate` is strict. 7 unit tests: round-trip, split, close/collapse, move, normalize, duplicate/empty keys, focus=false. |
+| Atomic store + one-time import | `crates/nexus-activity/src/layout_store.rs` | `LayoutStore` writes `layout.json` (temp + fsync + rename, 0600, 8 MiB cap). `layout_from_persisted` maps schema-4 topology, preserves `pane_key`, generates keys only when absent. Empty topology imports as empty and writes no file. 4 unit tests. |
+| Daemon service | `crates/nexus-daemon/src/layout.rs` | `LayoutService` owns the loaded layout behind one mutex; `expected_revision` -> `Conflict`, idempotency cache (64), atomic save before memory swap, corrupt store disables mutations instead of overwriting. 5 unit tests. |
+| Protocol 3 | `crates/nexus-ipc/src/lib.rs` | `PROTOCOL_VERSION = 3`; `GetLayout`, `MutateLayout { expected_revision, idempotency_key, command }`, `Response::Layout`. |
+| Client API | `crates/nexus-client/src/lib.rs` | `DaemonClient::layout()` and `mutate_layout()`. |
+| Daemon handler | `crates/nexus-daemon/src/main.rs` | `DaemonState.layout`, `GetLayout`, `MutateLayout`; status/capture/list untouched. |
+| End-to-end test | `crates/nexus-daemon/tests/daemon_client.rs` | Create session/tab/pane, split, conflict, idempotent replay, daemon restart reloads revision 4 and the same keys. |
+| Decision | `docs/adr/0053-lean-daemon-owned-layout.md` | model/store/protocol shape and rejected alternatives. |
+
+### Not delivered (156C-2)
+
+- The GUI still writes `open-sessions.json`; it does not read `layout.json` or send `LayoutCommand`.
+- `nexus new|run|split` are not registered. Shipping them before C4 would create invisible panes.
+- Layout change events (`layout_changed` with a revision) are not emitted yet; C4 needs them for
+  live adoption by an open GUI.
+- Pane spawning is still a separate `CreateOrAttachPane`; C5 must order layout + spawn idempotently.
+
+### Verification
+
+| Command | Result |
+|---|---|
+| `cargo test -p nexus-domain layout` | 7 passed |
+| `cargo test -p nexus-activity layout_store` | 4 passed |
+| `cargo test -p nexus-daemon layout` | 5 passed |
+| `cargo test -p nexus-daemon --test daemon_client layout_mutations` | 1 passed (restart persisted revision 4) |
+| `cargo clippy -p nexus-domain -p nexus-activity -p nexus-ipc -p nexus-daemon -p nexus-client -p nexus-cli -p nexus-ui -p nexus-app --all-targets -- -D warnings` | clean |
+| `cargo test --workspace` | 867 passed / 76 suites / 0 failed |
+
+### Operational note
+
+Protocol 3 is a hard break. The daemon rejects a protocol-2 peer with a clear message. Remote
+helpers installed during 157 (protocol 2) must be rebuilt with
+`scripts/build-linux-helper.sh` and reinstalled with `nexus server install` before a protocol-3
+client can use them. Do this only after the GUI/CLI migration is ready to ship.

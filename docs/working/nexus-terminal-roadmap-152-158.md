@@ -2,9 +2,9 @@
 
 > **Document status: ACTIVE — 152 (`7c86022`), 153 (`f5758ee`, CI follow-ups `1864961`/`87d8c46`),
 > 154 (Rex feel, `05c98c5`), 155 and 156 are closed; 156A (CLI, `eded8d6` + `0ea7afe`) is closed.
-> 156B (tray) and 156C (daemon-owned layout + CLI mutation) are planned; 157 (remote) is
-> partially delivered (transport, install, CLI/GUI sessions, restore, Retry toast); 158 (cleanup)
-> remains planned.**
+> 156B (tray) is planned; 156C-1 (lean model, daemon store, protocol 3) landed, while GUI adoption
+> and `nexus new|run|split` remain 156C-2; 157 (remote) is partially delivered (transport, install,
+> CLI/GUI sessions, restore, three-attempt reconnect); 158 (cleanup) remains planned.**
 > Written 2026-12-07 after `f8f5d26` (151 + split follow-up); revalidated after 152 and 156A. Each
 > iteration gets its own working document (152–158 exist, plus the 156A/B/C companions) and its own
 > report/ADR. Dates are expressed as order and effort, not calendar promises; a gate that fails
@@ -179,15 +179,21 @@ Rules:
   keep the palette confirmations; no session/layout ownership and no new protocol.
 - Effort: 3–5 focused days including the AppKit/GPUI spike. Linux/Windows tray is deferred.
 
-### 156C — Daemon-owned layout and CLI layout mutation (planned)
+### 156C — Daemon-owned layout and CLI layout mutation (156C-1 PARTIAL)
 
-- Working doc: `nexus-terminal-iteration-156C-working.md`; ADR-0050.
+- Working doc: `nexus-terminal-iteration-156C-working.md`; ADR-0050 and ADR-0053.
 - Goal: move sessions/tabs/split tree/focus and topology persistence into the daemon; GUI becomes a
   renderer/intent sender; add `nexus new|run|split` (then rename/move/kill/focus) that works with
   the GUI closed and is adopted by an open GUI.
+- 156C-1 done: lean `WorkspaceLayout`, pure commands/revision, atomic `layout.json` with one-time
+  schema-4 import, protocol 3 `GetLayout`/`MutateLayout`, idempotency and tests. No user-visible
+  layout command yet.
+- 156C-2 next: layout change events, GUI adoption (single writer), then `nexus new|run|split`;
+  rebuild/reinstall remote helpers for protocol 3.
 - Exit gate: CLI-created layout survives GUI close/daemon restart; one layout writer; schema-4
   migration; protocol bump; no orphan/duplicate panes; 152 split feel and 155/156 restore tests pass.
-- Effort: 1–2 focused weeks. Recommended before 157. Do not fold into 158.
+- Effort: 1–2 focused weeks. Recommended before 157 (now landed first; reconcile in C4). Do not
+  fold into 158.
 
 ### 157 — Remote sessions over SSH (PARTIAL, in progress)
 

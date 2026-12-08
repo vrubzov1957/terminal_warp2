@@ -13,8 +13,8 @@ pub mod platform;
 
 use nexus_domain::config::VtEngineKind;
 use nexus_domain::{
-    BlockId, CommandSource, PaneId, PaneKind, ProjectionSnapshot, SessionId, ShellConfig,
-    ShellFamily, ShellRuntime, TerminalDimensions,
+    BlockId, CommandSource, LayoutCommand, LayoutResult, PaneId, PaneKind, ProjectionSnapshot,
+    SessionId, ShellConfig, ShellFamily, ShellRuntime, TerminalDimensions,
 };
 use nexus_session::{SessionChannelGauge, TerminalGridStats, TerminalSurfaceFrame};
 use serde::{Deserialize, Serialize};
@@ -24,7 +24,9 @@ use std::{
 };
 
 /// Bumped whenever a message's shape changes in a way an older peer cannot understand.
-pub const PROTOCOL_VERSION: u32 = 2;
+///
+/// 3 adds the daemon-owned layout reads and mutations; a 2 peer cannot decode them.
+pub const PROTOCOL_VERSION: u32 = 3;
 /// Hard ceiling for one frame. Frames carry bounded pane rows, never the raw PTY stream.
 pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 const LENGTH_PREFIX_BYTES: usize = 4;
@@ -226,6 +228,15 @@ pub enum Request {
     ServerStatus,
     ListSessions,
     ListPanes,
+    /// Read the daemon-owned workspace layout. Never attaches, resizes or focuses a pane.
+    GetLayout,
+    /// Apply one layout mutation. `expected_revision` makes a stale GUI/CLI conflict instead of
+    /// overwriting a newer change; `idempotency_key` makes a retried request safe.
+    MutateLayout {
+        expected_revision: Option<u64>,
+        idempotency_key: Option<String>,
+        command: LayoutCommand,
+    },
     CreateOrAttachPane {
         pane_key: String,
         spec: PaneSpawnSpec,
@@ -276,6 +287,7 @@ pub enum Response {
     ServerStatus(ServerStatus),
     Sessions(Vec<SessionInfo>),
     Panes(Vec<PaneInfo>),
+    Layout(Box<LayoutResult>),
     PaneAttached(Box<PaneAttached>),
     Capture(Box<PaneCapture>),
     Wait {
