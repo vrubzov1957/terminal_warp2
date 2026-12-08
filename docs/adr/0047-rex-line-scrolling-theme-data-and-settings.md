@@ -60,11 +60,21 @@ second pass converts the sentinel through `timeline_drag_scroll_anchor()` and ca
 `scroll_to(anchor.item_ix, 0)`, putting the first visible item's top at the viewport top. All
 subsequent output rows are row-height items, so they land on the grid.
 
-Non-tail wheel steps use `snap_scroll_offset`, which rounds the offset inside an item down to the
-row grid. This matters because block headers and footers have arbitrary heights, so item tops are
-not globally row-aligned.
+Non-tail wheel steps also use `snap_scroll_offset`, which rounds the offset inside an item down to
+the row grid. Every virtual item is now a whole number of rows, so this is a safety net for measured
+heights that lag rather than the only correction. The status band (`cwd · duration · exit`) is
+exactly one row, with its muted text nudged toward the bottom of the row and compact controls;
+the command container gets half a row of padding above and below (`row / 2 + row / 2 == row`), so
+the visible gap is half a row while the item grows by exactly one row. `timeline_row_span` keeps
+the diagnostics pill at one row, `timeline_chrome_height` rounds the footer/running reserve, and a
+plain completed block collapses its empty footer to 0. Hit-testing uses the same one-row status
+plus half-row command offsets. The old 40 px status band plus an 8 px `pb_2` command gap left every
+block body 8 px off the grid, which is what made a few pixels of drift turn into clipped rows at
+the viewport edges; the prepainted bounds now measure only 0/12/36 px items at row 12 (60 px for a
+wrapped three-row command), and 2x pixel measurements show command/output bands 36 device px apart
+(1.5 rows) with output rows exactly 24 device px apart.
 
-`timeline_at_tail` accepts the sub-row inset (and the short block footer) as the tail. Without that
+`timeline_at_tail` accepts the sub-row inset (and the one-row details footer) as the tail. Without that
 slack, the snapped position would look "scrolled up" to the new-output follower and auto-follow
 would stop after the first gesture.
 

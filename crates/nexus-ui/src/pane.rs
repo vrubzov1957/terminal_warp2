@@ -1173,16 +1173,27 @@ impl TerminalFontVariant {
     }
 }
 
-/// Quantize a pixel wheel delta to whole visual rows and carry the sub-row remainder.
-///
-/// The returned step is in [`ListState::scroll_by`] units: negative moves toward earlier history
-/// and positive moves toward the tail, matching GPUI's native wheel handler. `precise` is true
-/// for trackpad pixel deltas and false for classic notched wheels, where one reported line is a
-/// deliberate three-row step. Kept free of UI state so the behaviour is covered by a unit test.
+/// Round a chrome band up to a whole visual row so block headers, footers and the running
+/// reserve cannot shift the terminal row grid. The band is allowed to grow by less than one row.
+fn timeline_chrome_height(base: f32, row: Pixels) -> Pixels {
+    let row = f32::from(row).max(1.0);
+    px((base / row).ceil().max(1.0) * row)
+}
+
+/// Zero or more whole terminal rows as pixels. Chrome that is *by design* a number of rows
+/// (the block status band, the command/output gap, the diagnostics pill) must use this instead
+/// of a raw `pt_/pb_/py_` value: a few stray pixels above each body would shift every following
+/// block off the row grid and reintroduce the clipped rows line scrolling exists to remove.
+fn timeline_row_span(rows: u32, row: Pixels) -> Pixels {
+    let row = f32::from(row).max(1.0);
+    let rows = f32::from(u16::try_from(rows).unwrap_or(u16::MAX));
+    px(row * rows)
+}
+
 /// Round a scroll offset inside an item down to a whole visual row.
 ///
-/// Item tops are not necessarily row-aligned (a block header or footer has an arbitrary
-/// height), so the snap has to preserve the phase of the item itself.
+/// Item tops are row-aligned now that every virtual item is a whole number of rows, so this is
+/// a safety net for measured heights that lag behind the freshly rendered content.
 fn snap_scroll_offset(offset: Pixels, row: Pixels) -> Pixels {
     let row_px = f32::from(row);
     if row_px <= 0.0 {
@@ -1196,6 +1207,12 @@ fn snap_scroll_offset(offset: Pixels, row: Pixels) -> Pixels {
     }
 }
 
+/// Quantize a pixel wheel delta to whole visual rows and carry the sub-row remainder.
+///
+/// The returned step is in [`ListState::scroll_by`] units: negative moves toward earlier history
+/// and positive moves toward the tail, matching GPUI's native wheel handler. `precise` is true
+/// for trackpad pixel deltas and false for classic notched wheels, where one reported line is a
+/// deliberate three-row step. Kept free of UI state so the behaviour is covered by a unit test.
 fn line_scroll_step(remainder: f32, delta: Pixels, row: Pixels, precise: bool) -> (f32, Pixels) {
     let row_px = f32::from(row);
     if row_px <= 0.0 {
@@ -2911,6 +2928,16 @@ impl TimelineViewportPipeline {
     fn record_painted_item_bounds(&mut self, index: usize, bounds: gpui::Bounds<Pixels>) {
         if index >= self.known_item_count {
             return;
+        }
+        if std::env::var_os("NEXUS_TIMELINE_DEBUG_BOUNDS").is_some() {
+            // Iteration 154 spacing pass: the visual harness asserts every item height is an
+            // exact multiple of the terminal row. Log the prepainted bounds so the check uses
+            // real layout numbers instead of screenshot pixel guessing.
+            eprintln!(
+                "timeline-item index={index} y={:.3} h={:.3}",
+                f32::from(bounds.origin.y),
+                f32::from(bounds.size.height)
+            );
         }
         if let Some((_, cached)) = self
             .painted_item_bounds
@@ -13677,14 +13704,16 @@ impl PaneView {
                 let line_height = px((self.config.effective_terminal_font_size()
                     * self.config.terminal.line_height)
                     .max(1.0));
-                // The command text starts immediately below the header status row (8px top
-                // pad + 28px control + 4px bottom pad). The old
-                // `TIMELINE_BLOCK_HEADER_HEIGHT + 18.0` fudge landed ~16px BELOW the real
-                // first command row, so a press on the command itself was reported as
-                // "above the text" — and with the old `dragging.then_some` gate it then
-                // returned None while no selection existed yet, which is why a text
-                // selection could not be started from the command line (iteration 134).
-                let command_top = bounds.origin.y + px(TIMELINE_BLOCK_HEADER_COMMAND_TOP);
+                // The command text starts one status row plus half a row of command padding
+                // below the header top; hit-testing and rendering share these offsets. The old
+                // 56 px fudge landed ~16 px below the real first command row and broke
+                // command-line selection anchors (iteration 134).
+                let chrome_row = px((self.config.effective_terminal_font_size()
+                    * self.config.terminal.line_height)
+                    .max(8.0));
+                let command_top = bounds.origin.y
+                    + timeline_row_span(TIMELINE_BLOCK_HEADER_STATUS_ROWS, chrome_row)
+                    + chrome_row * 0.5;
                 let Some((line_index, row_range)) = header_command_visual_row_at(
                     &command_lines,
                     command_top,
@@ -16747,7 +16776,10 @@ impl PaneView {
             .mx_3()
             .mt_3()
             .when(warp_running_block, |this| {
-                this.min_h(px(WARP_RUNNING_BLOCK_MIN_HEIGHT))
+                let row = px((self.config.effective_terminal_font_size()
+                    * self.config.terminal.line_height)
+                    .max(8.0));
+                this.min_h(timeline_chrome_height(WARP_RUNNING_BLOCK_MIN_HEIGHT, row))
             })
             .rounded_lg()
             .border_1()
@@ -21334,6 +21366,14 @@ fn render_timeline_virtual_block_header(
 ) -> AnyElement {
     let record = block.record.as_ref();
     let id = record.id;
+    let chrome_row = px((state.font_size * state.line_height).max(8.0));
+    let status_height = timeline_row_span(TIMELINE_BLOCK_HEADER_STATUS_ROWS, chrome_row);
+    let command_gap = timeline_row_span(TIMELINE_BLOCK_COMMAND_GAP_ROWS, chrome_row);
+    // Half a row above and below the command block reads as a small gap, but the two halves
+    // add up to exactly one whole row, so the header item remains a row multiple.
+    let command_padding = px(f32::from(chrome_row) * 0.5);
+    let diagnostics_height = timeline_row_span(TIMELINE_BLOCK_DIAGNOSTICS_ROWS, chrome_row);
+    let compact_glyph = px((f32::from(chrome_row) * 0.8).max(8.0));
     let syntax_mode = if state.show_syntax_selector {
         state.syntax_modes.get(&id).copied().unwrap_or_default()
     } else {
@@ -21494,13 +21534,12 @@ fn render_timeline_virtual_block_header(
         .child(
             div()
                 .flex()
-                .items_start()
+                .items_center()
                 .justify_between()
                 .w_full()
                 .min_w_0()
+                .h(status_height)
                 .px_3()
-                .pt_2()
-                .pb_1()
                 .child(
                     div()
                         .id(SharedString::from(format!("virtual-block-focus-{id}")))
@@ -21511,10 +21550,18 @@ fn render_timeline_virtual_block_header(
                         .cursor_pointer()
                         .child(
                             div()
+                                // The service text is deliberately nudged toward the bottom of
+                                // its standard one-row band: a couple of pixels of air above it
+                                // separates the divider from the block/previous content, while
+                                // the band itself stays exactly one row and does not shift the
+                                // terminal grid. The 6 px command padding below absorbs the nudge.
+                                .relative()
+                                .top(px((f32::from(chrome_row) * 0.15).max(1.0)))
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_ellipsis()
                                 .text_size(px(9.5))
+                                .line_height(status_height)
                                 .text_color(Palette::muted())
                                 .child(format!("{cwd}  ·  {duration}  ·  {status_text}")),
                         ),
@@ -21525,14 +21572,14 @@ fn render_timeline_virtual_block_header(
                         .items_center()
                         .flex_shrink_0()
                         .gap_2()
-                        .child(div().size(px(6.0)).rounded_full().bg(status_color))
+                        .child(div().size(px(4.0)).rounded_full().bg(status_color))
                         .child(
                             div()
                                 .id(SharedString::from(format!("virtual-block-filter-{id}")))
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .size(px(28.0))
+                                .size(status_height)
                                 .rounded_md()
                                 .cursor_pointer()
                                 .on_mouse_down(
@@ -21552,7 +21599,7 @@ fn render_timeline_virtual_block_header(
                                         Palette::surface_raised()
                                     })
                                 })
-                                .child(funnel_icon(if filter_applied {
+                                .child(funnel_icon_compact(if filter_applied {
                                     Palette::background()
                                 } else if filter_regex_invalid {
                                     Palette::warning()
@@ -21593,12 +21640,13 @@ fn render_timeline_virtual_block_header(
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .h(px(24.0))
+                                    .h(status_height)
                                     .min_w(px(44.0))
                                     .rounded_md()
                                     .px_2()
                                     .cursor_pointer()
                                     .text_size(px(9.0))
+                                    .line_height(status_height)
                                     .text_color(if syntax_mode == BlockSyntaxMode::Text {
                                         Palette::faint()
                                     } else {
@@ -21637,10 +21685,11 @@ fn render_timeline_virtual_block_header(
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .size(px(28.0))
+                                .size(status_height)
                                 .rounded_md()
                                 .cursor_pointer()
-                                .text_size(px(17.0))
+                                .text_size(compact_glyph)
+                                .line_height(status_height)
                                 .text_color(Palette::muted())
                                 .hover(|this| {
                                     this.bg(Palette::surface_raised())
@@ -21684,19 +21733,26 @@ fn render_timeline_virtual_block_header(
                 .w_full()
                 .min_w_0()
                 .px_3()
-                .pb_2()
+                .py(command_padding)
+                .mb(command_gap)
                 .children(command_lines),
         )
         .when(!record.diagnostics.is_empty(), |this| {
             this.child(
                 div()
+                    .flex()
+                    .items_center()
                     .mx_3()
-                    .mb_2()
+                    .mb(chrome_row)
+                    .h(diagnostics_height)
+                    .overflow_hidden()
                     .rounded_md()
                     .bg(Palette::surface())
                     .px_2()
-                    .py_1()
                     .text_size(px(9.5))
+                    .line_height(diagnostics_height)
+                    .whitespace_nowrap()
+                    .text_ellipsis()
                     .text_color(Palette::warning())
                     .child(record.diagnostics.join(" · ")),
             )
@@ -23217,10 +23273,17 @@ fn render_timeline_virtual_block_footer(
     let has_details = !details.is_empty();
     let warp_running_block =
         record.is_running() && state.warp_running && state.active_block == Some(id);
+    let chrome_row = px((state.font_size * state.line_height).max(8.0));
     let height = if warp_running_block {
-        WARP_RUNNING_FOOTER_RESERVE
+        timeline_chrome_height(WARP_RUNNING_FOOTER_RESERVE, chrome_row)
+    } else if has_details {
+        // The ellipsis/tooltip needs a real row to live in.
+        chrome_row
     } else {
-        12.0
+        // A plain completed block has no footer content. Collapsing the blank band keeps the
+        // block compact while the command/output gap moves the visible separation to where it
+        // belongs; a zero-height item is still a whole multiple of the row.
+        px(0.0)
     };
 
     let pane_for_mouse = state.pane.clone();
@@ -23228,7 +23291,7 @@ fn render_timeline_virtual_block_footer(
         .id(SharedString::from(format!("virtual-block-footer-{id}")))
         .w_full()
         .min_w_0()
-        .h(px(height))
+        .h(height)
         .px_2()
         .flex()
         .items_center()
@@ -27385,6 +27448,35 @@ fn interrupt_action_button(
         .on_click(listener)
 }
 
+/// Compact funnel for the one-row status band: 10 px box, ~7 px of artwork, so the icon
+/// cannot force the band taller than a single terminal row.
+fn funnel_icon_compact(color: gpui::Rgba) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .w(px(10.0))
+        .h(px(10.0))
+        .child(div().w(px(8.0)).h(px(1.0)).rounded_sm().bg(color))
+        .child(
+            div()
+                .mt(px(1.0))
+                .w(px(6.0))
+                .h(px(1.0))
+                .rounded_sm()
+                .bg(color),
+        )
+        .child(
+            div()
+                .mt(px(1.0))
+                .w(px(3.0))
+                .h(px(3.0))
+                .rounded_sm()
+                .bg(color),
+        )
+}
+
 fn funnel_icon(color: gpui::Rgba) -> impl IntoElement {
     div()
         .flex()
@@ -27542,13 +27634,16 @@ const BLOCK_FILTER_CONTROL_HEIGHT: f32 = 18.0;
 const BLOCK_FILTER_TEXT_SIZE: f32 = 9.0;
 
 const TIMELINE_BLOCK_HEADER_HEIGHT: f32 = 38.0;
-/// Y offset of the first command-text row inside a virtualized block header. The status
-/// row is `pt_2` (8px) + 28px control + `pb_1` (4px); the command container has no top
-/// padding, so command text starts exactly at 40px. Hit-testing must agree with the
-/// rendered header — the old `TIMELINE_BLOCK_HEADER_HEIGHT + 18.0` = 56px fudge sat
-/// ~16px below the real first command row and broke selection anchors on the command
-/// line (iteration 134).
-const TIMELINE_BLOCK_HEADER_COMMAND_TOP: f32 = 40.0;
+/// Rows occupied by the block status band (`cwd · duration · exit`). Exactly one row: the band
+/// used to be a 40 px box rounded up to four rows (grid-aligned), but the 8 px `pb_2` command gap
+/// still shifted every block body 8 px off the terminal grid.
+const TIMELINE_BLOCK_HEADER_STATUS_ROWS: u32 = 1;
+/// Extra whole-row gap between the last command row and the first output row. The visible
+/// breathing room comes from half a row of padding above and below the command block instead:
+/// `row / 2 + row / 2 == row`, so the item stays on the grid while the gap looks like half a row.
+const TIMELINE_BLOCK_COMMAND_GAP_ROWS: u32 = 0;
+/// Whole-row height of the diagnostics pill.
+const TIMELINE_BLOCK_DIAGNOSTICS_ROWS: u32 = 1;
 const TIMELINE_BLOCK_TEXT_INSET: f32 = 16.0;
 const TIMELINE_TRANSCRIPT_LINE_HEIGHT: f32 = 19.0;
 const TIMELINE_TRANSCRIPT_CELL_WIDTH: f32 = 7.25;
@@ -33393,5 +33488,49 @@ mod tests {
         assert_eq!(super::snap_scroll_offset(px(31.0), row), px(16.0));
         assert_eq!(super::snap_scroll_offset(px(32.0), row), px(32.0));
         assert_eq!(super::snap_scroll_offset(px(7.0), px(0.0)), px(7.0));
+    }
+
+    #[test]
+    fn iteration_154_chrome_bands_round_up_to_whole_rows() {
+        // The footer and running reserve have arbitrary natural heights; they grow by less
+        // than one row instead of shifting the terminal row grid.
+        assert_eq!(super::timeline_chrome_height(12.0, px(12.0)), px(12.0));
+        assert_eq!(super::timeline_chrome_height(32.0, px(12.0)), px(36.0));
+        assert_eq!(super::timeline_chrome_height(40.0, px(12.0)), px(48.0));
+        assert_eq!(super::timeline_chrome_height(40.0, px(16.0)), px(48.0));
+        assert_eq!(super::timeline_chrome_height(40.0, px(20.0)), px(40.0));
+        assert_eq!(super::timeline_chrome_height(80.0, px(12.0)), px(84.0));
+    }
+
+    #[test]
+    fn iteration_154_chrome_rows_and_gaps_are_exact_row_multiples() {
+        // The status band and diagnostics pill are one whole row; the explicit command/output
+        // gap is zero. The visible command breathing room is half a row of padding above and
+        // below, whose two halves add up to exactly one row.
+        for row in [8.0, 10.0, 12.0, 12.5, 14.0, 16.0, 20.0] {
+            let row_px = px(row);
+            assert_eq!(
+                super::timeline_row_span(super::TIMELINE_BLOCK_HEADER_STATUS_ROWS, row_px),
+                row_px
+            );
+            assert_eq!(
+                super::timeline_row_span(super::TIMELINE_BLOCK_DIAGNOSTICS_ROWS, row_px),
+                row_px
+            );
+            assert_eq!(
+                super::timeline_row_span(super::TIMELINE_BLOCK_COMMAND_GAP_ROWS, row_px),
+                px(0.0)
+            );
+            let half = row_px * 0.5;
+            assert_eq!(half + half, row_px);
+        }
+        // One status row + one command row + one row of split padding = 3 whole rows, before
+        // any output; a completed plain block adds no footer row.
+        let row = px(12.0);
+        let header = super::timeline_row_span(super::TIMELINE_BLOCK_HEADER_STATUS_ROWS, row)
+            + row
+            + row * 0.5
+            + row * 0.5;
+        assert_eq!(header, row * 3.0);
     }
 }

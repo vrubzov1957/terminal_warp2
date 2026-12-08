@@ -41,9 +41,20 @@ evidence.
 8. **Pane chrome and headers — done.** Rounded cards, background gutter, fixed 28 px header slot
    shown only for the focused/hovered pane, dimmer inactive tones, and a Blocks/Classic label that
    reports the current mode.
-9. **Contracts — done.** `iteration_154_contracts()` guards the scroll mode, the theme file (41 Rex
+9. **Every block row is on the terminal grid — done.** The service band (`cwd · duration · exit`)
+   is exactly **one** terminal row; its muted text is nudged to the lower part of that row (15% of
+   the row, ≈2 px) so a couple of pixels of air sit above the divider. The command container gets
+   half a row of padding above and below; the two halves sum to exactly one whole row, so the
+   visible command/output gap is half a row instead of a too-tight zero or a too-airy full row.
+   `timeline_row_span` keeps the diagnostics pill at one row, `timeline_chrome_height` rounds the
+   footer/running reserve, and a plain completed block collapses its empty footer to 0. Hit-testing
+   uses the same one-row status plus half-row command offset. At row 12 the only measured item
+   heights are 0, 12 and 36, and a three-row wrapped command measures 60 — no virtual item is off
+   the grid. This mirrors modern terminal cell-height/leading controls while keeping the row unit
+   fixed for predictable scrolling.
+10. **Contracts — done.** `iteration_154_contracts()` guards the scroll mode, the theme file (41 Rex
    entries, 16 ANSI colors, UI tokens), the rails/mode cards/typography markers, the current-mode
-   label, the 12 icons and the row-grid markers.
+   label, the 12 icons and the row-grid/chrome markers.
 
 ## Verification
 
@@ -51,7 +62,7 @@ evidence.
 |---|---|
 | `cargo fmt --all -- --check` (1.99.1) | passed |
 | `cargo check --workspace --all-targets` | passed |
-| `cargo test --workspace` | 791 passed, 0 failed |
+| `cargo test --workspace` | 793 passed, 0 failed |
 | `cargo clippy --workspace --all-targets -- -D warnings` | passed |
 | `python3 scripts/static-validate.py` | passed, including `iteration_154_contracts()` |
 | Unit: `iteration_154_line_scroll_quantizes_and_carries_remainder` | passed; sign, remainder, notched ×3 and item-phase snap |
@@ -62,6 +73,13 @@ evidence.
 | Visual: Abyssal Trench live switch | `/tmp/nexus-visual-154n/theme-abyssal.png` |
 | Visual: active + hovered pane headers | `/tmp/nexus-visual-154o/pane-hover.png` |
 | Visual: row-aligned 20 000-line tail | `/tmp/nexus-visual-154z/tail.png` |
+| Visual: seven short outputs, low service text | `/tmp/nexus-visual-154av/short.png` |
+| Visual: mid-output scroll, no clipped edge row | `/tmp/nexus-visual-154au/scroll.png` |
+| Visual: wrapped command header (5 rows) | `/tmp/nexus-visual-154aw/wrap.png` |
+| Measured prepaint item heights (row 12) | only 0, 12 and 36 px; no non-row multiple |
+| Pixel rhythm (2x BMP, `scripts/measure-timeline-bands.py`) | command/output bands 36 px apart (1.5 rows), output rows exactly 24 px apart |
+| Unit: chrome bands round up to whole rows | passed (250 nexus-ui tests) |
+| Unit: status/gap/diagnostics are exact row spans | passed at 8–20 px rows |
 | Visual: auto-follow after the tail snap | `/tmp/nexus-visual-154ac/follow.png` (`TAIL-MARKER` visible) |
 | In-app synthetic wheel (`scroll:` input) | one 120 px event moved exactly 10 rows from item `19963`; an 8-event run moved 80 rows |
 | In-app synthetic wheel frame cost | 0.05–1.0 ms average depending on the sample window; max 8–12 ms during startup, sub-0.15 ms in the steady sample |
@@ -82,9 +100,10 @@ every event and moved whole rows. No dropped frames or stalls were recorded.
   gestures snap; this is deliberate for this iteration.
 - The classic/capture surface keeps its own alignment and scrolling; the row grid is a Blocks
   (timeline) property.
-- A short block footer may sit in the bottom inset; output rows never do.
-- The HISTORICAL blocks-mode short-content alignment is unchanged (empty at the bottom); the
-  classic surface was not re-aligned in this pass.
+- A plain completed block has a zero-height footer row; a block with details keeps one row and a
+  running block keeps the rounded reserve. Output rows always stay one full row.
+- A short session is bottom-pinned: the empty space sits above the content, not below. The
+  classic surface was not re-aligned in this pass; only the timeline viewport is quantized.
 
 ## Follow-ups
 

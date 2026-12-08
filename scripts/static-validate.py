@@ -519,6 +519,10 @@ def iteration_154_contracts() -> None:
         "snap_scroll_offset",
         "timeline_row_viewport",
         "schedule_row_snap",
+        "timeline_chrome_height",
+        "timeline_row_span",
+        "TIMELINE_BLOCK_HEADER_STATUS_ROWS",
+        "TIMELINE_BLOCK_COMMAND_GAP_ROWS",
     ):
         if marker not in pane:
             fail(f"iteration-154 contract: line scrolling marker lost ({marker!r})")
@@ -1298,7 +1302,7 @@ def iteration_26_contracts() -> None:
         "MAX_FOREGROUND_PASTE_BYTES",
         "WARP_RUNNING_BLOCK_MIN_HEIGHT",
         "let footer: Option<AnyElement> = if warp_running",
-        "this.min_h(px(WARP_RUNNING_BLOCK_MIN_HEIGHT))",
+        "timeline_chrome_height(WARP_RUNNING_BLOCK_MIN_HEIGHT",
         "InteractionMode::AlternateScreenCapture",
     ):
         if marker not in pane:

@@ -333,7 +333,7 @@ shell + animation.
 - `/tmp/nexus-visual-154i/terminal-settings.png` — Typography card and live terminal preview.
 - `/tmp/nexus-visual-154g/terminal.png` — terminal split cards, active header only, `Blocks` label.
 
-### 13.4 Closing pass (theme picker removal, mode cards, wheel direction, row grid)
+### 13.4 Closing pass (theme picker removal, mode cards, wheel direction, row grid, spacing)
 
 > Deferred out of 154: the separate Settings OS window (158-A), contrast helpers (158-B), P3/256
 > tokens (unscheduled). See `docs/working/nexus-terminal-iteration-158-working.md` for the ledger
@@ -346,8 +346,11 @@ shell + animation.
 | Wheel direction | fixed | `line_scroll_step` now returns `ListState::scroll_by` units (`-delta`), matching gpui's native handler (`scroll_top - delta.y`). Before the fix a two-finger swipe moved the viewport the opposite way from every other gpui list |
 | Whole-row viewport | done | `timeline_row_viewport` stores the timeline height rounded down to whole rows; the list is shorter than the card by less than one row, so the remainder becomes the bottom inset instead of a clipped line |
 | Tail row snap | done | `schedule_row_snap`/`maybe_snap_timeline_rows` convert the bottom sentinel to the first visible item and put its top at the viewport top; a two-pass countdown lets the pending tail scroll paint first. `timeline_at_tail` accepts the sub-row inset so new output keeps following |
-| Item-phase snap | done | `snap_scroll_offset` rounds the offset inside an item down to the row grid for non-tail wheel steps (block headers/footers are not row multiples) |
-| Short-content alignment | unchanged | Blocks keeps the content top-aligned with empty space below; the classic/capture surface is untouched and keeps its own alignment. Only the timeline viewport is quantized |
+| Item-phase snap | done | `snap_scroll_offset` rounds the offset inside an item down to the row grid for non-tail wheel steps. Now that every virtual item is a whole number of rows it is a safety net for measured heights that lag, not the only correction |
+| Short-content alignment | unchanged | the timeline still bottom-pins a short session; the classic/capture surface is untouched. Only the timeline viewport is quantized |
+| Service band is one row | done | the block status band (`cwd · duration · exit`) is exactly **one** terminal row (`TIMELINE_BLOCK_HEADER_STATUS_ROWS`). The muted service text is nudged to the lower part of its row (`15%` of the row, ≈2 px at the default 12 px row) so a couple of pixels of air sit above the divider; the status dot, compact funnel, syntax control and `⋮` menu stay centred in the same one-row band. The band height and the grid are unchanged |
+| Command breathing room is a whole row | done | the command container gets half a row of padding above and below (`row / 2 + row / 2 == row`), so the visible gap is half a row instead of the too-tight zero or the too-airy full row. The header item grows by exactly one whole row and stays on the grid. `TIMELINE_BLOCK_COMMAND_GAP_ROWS` remains `0` as an explicit no-op knob. The diagnostics pill is one row with a one-row bottom margin. This follows how modern terminals expose cell-height/leading with vertically centred glyphs (Ghostty `adjust-cell-height`, kitty `modify_font cell_height`) but keeps the row unit fixed and predictable for scrolling |
+| Footer/running reserve stay on the grid | done | a plain completed block has no footer content and its footer row collapses to **0**; a block with details keeps one row and a running block keeps the rounded reserve. `timeline_chrome_height` keeps those bands on whole rows, so neither the collapsed footer nor the running placeholder can shift the next block |
 | Static contract | done | `iteration_154_contracts` guards config, the theme JSON (41 Rex + 3 compatibility), the rails, the mode cards, the current-mode label, the 12 icons, and the line-scroll/row-grid markers |
 
 ### 13.5 Verification log (closing pass)
@@ -357,12 +360,20 @@ shell + animation.
 | `cargo fmt --all -- --check` | passed | pinned 1.99.1 toolchain |
 | `cargo check --workspace --all-targets` | passed | all members |
 | `cargo test -p nexus-domain` | passed | 77 tests |
-| `cargo test -p nexus-ui` | passed | 248 tests, including the sign/snap unit cases |
+| `cargo test -p nexus-ui` | passed | 250 tests, including the sign/snap/chrome-row cases |
+| `cargo test --workspace` | passed | 793 passed, 0 failed |
 | `cargo clippy --workspace --all-targets -- -D warnings` | passed | one pre-existing `map_unwrap_or` in `nexus-session` fixed mechanically |
 | `python3 scripts/static-validate.py` | passed | iteration-154 contract included |
 | visual harness, `seq 1 20000` | passed | `/tmp/nexus-visual-154z/tail.png`: first visible row `19963` is fully visible, last row `20000` is fully visible, no clipped row at either edge |
 | visual harness, in-app wheel input | passed | `/tmp/nexus-visual-154ae/wheel-up.png`, `/tmp/nexus-visual-154af/one-scroll.png`: 8 events moved 80 rows; a single event moved 10 rows; scrolled view `18852`…`18890` is row-aligned |
 | visual harness, delayed output after the snap | passed | `/tmp/nexus-visual-154ac/follow.png`: `TAIL-MARKER` printed 3 s after `seq` is visible, so the tail snap keeps follow-tail |
+| visual harness, many short outputs | passed | `/tmp/nexus-visual-154av/short.png`: seven short commands (`true`, `echo hi`, `pwd`, `uname`, `date`, `printf`, `echo done`) render with the service text low in its row, half-row breathing around each command and no clipped row |
+| visual harness, measured prepaint bounds | passed | `NEXUS_TIMELINE_DEBUG_BOUNDS=1` logs each item's prepainted `y`/`h`. At row 12 the only heights are **0** (collapsed plain footer), **12** (output / details footer) and **36** (status 12 + command 12 + split padding 12); not one item has a non-row-multiple height |
+| pixel measurement, command/output rhythm | passed | `scripts/measure-timeline-bands.py` (sips BMP + stdlib, no Pillow): **1 row = 24 device px**. The command and output text bands repeat at **36 device px** (1.5 rows, half a row each side) while consecutive output rows repeat at exactly **24 device px**; the status ink sits **4 device px** lower than before the bottom nudge |
+| long-output edge check | passed | `/tmp/nexus-visual-154au/scroll.png` after a wheel step: every `x` output band is the full **12 device px** high (first and last included) and starts every **24 device px**; no clipped row at either viewport edge |
+| visual harness, wrapped command | passed | `/tmp/nexus-visual-154aw/wrap.png`: a 300-character command wraps to three rows and the header item measures **60** (1 status row + 3 command rows + 1 row of split padding = 5 rows); output and footer stay at 12 |
+| unit, `iteration_154_chrome_bands_round_up_to_whole_rows` | passed | 250 nexus-ui tests; footer/reserve 12→12, 32→36, 40→48, 80→84 at row 12 and 40→40 at row 20 |
+| unit, `iteration_154_chrome_rows_and_gaps_are_exact_row_multiples` | passed | status/diagnostics are one row and the explicit gap is zero at 8–20 px rows; the two half-row padding halves sum to exactly one row |
 | wheel telemetry (in-app synthetic) | passed | `scroll:480,300,0,120` dispatches a real `ScrollWheelEvent`; the handler logged `before_item=19963`, `step=-120`, row 12 (10 rows) with no anchor jump. An 8-event run moved 80 rows. A live trackpad stream during the same run confirmed the direction and row alignment |
 
 ### 13.6 Visual evidence (final set)
@@ -370,6 +381,9 @@ shell + animation.
 - `/tmp/nexus-visual-154j/appearance.png` — Appearance page with the three mode cards (System selected).
 - `/tmp/nexus-visual-154k/themes-light.png` — Merino Light active, default-first light and dark rails.
 - `/tmp/nexus-visual-154l/themes-dark.png` — Merino Dark active and first in the dark rail.
+- `/tmp/nexus-visual-154av/short.png` — seven short outputs, low service text, half-row command breathing.
+- `/tmp/nexus-visual-154au/scroll.png` — mid-output wheel scroll; every first/last row is complete.
+- `/tmp/nexus-visual-154aw/wrap.png` — wrapped command: header is 5 whole rows, output rows stay 1 row.
 - `/tmp/nexus-visual-154m/theme-switch.png` — Alpine Milk selected in the light slot; the saved notice.
 - `/tmp/nexus-visual-154n/theme-abyssal.png` — Abyssal Trench selected; chrome accent changes live.
 - `/tmp/nexus-visual-154o/pane-hover.png` — active header plus the hovered inactive header, empty slot otherwise.
