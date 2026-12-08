@@ -271,6 +271,8 @@ def iteration_151_contracts() -> None:
         "finalize_pending_pane_closes",
         "seed_restore_springs",
         "closing_divider_factor",
+        "closing_tab_row",
+        "tab_widths",
     ):
         if marker not in workspace:
             fail(f"iteration-151 contract: chrome marker lost ({marker!r})")
@@ -283,6 +285,7 @@ def iteration_151_contracts() -> None:
         "open_git_review_at",
         "git_repository_root",
         "CACTUS_RECOMMENDATIONS",
+        "restored_session",
     ):
         if marker not in pane:
             fail(f"iteration-151 contract: pane marker lost ({marker!r})")

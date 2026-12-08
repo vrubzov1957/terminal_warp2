@@ -55,7 +55,13 @@ evidence.
    from the visible position instead of snapping when the window had been idle. Headers
    degrade by width with a strict cascade (path/git 460, Blocks 390, Duplicate 270, Maximize 240,
    splits 170): the left block shrinks and ellipsizes, the right block never shrinks, and the
-   close button is pinned last at every width.
+   close button is pinned last at every width. Restored sessions are marked by a compact `R`
+   badge immediately left of Blocks (tooltip keeps the previous CWD and command count); the old
+   "Reopened" banner is gone from both timeline paths. Tabs close with the same motion: the
+   removed pill keeps its title and shrinks/clips to zero while the surviving pills spring to
+   their new widths, replacing the old 24 px ghost slot that lingered for 1-2 seconds. Tab labels
+   are ellipsized against the settled width; the pill clips during motion, so the label string
+   and its shaped runs do not churn on every animation frame.
 9. **Every block row is on the terminal grid — done.** The service band (`cwd · duration · exit`)
    is exactly **one** terminal row; its muted text is nudged to the lower part of that row (15% of
    the row, ≈2 px) so a couple of pixels of air sit above the divider. The command container gets
@@ -117,6 +123,8 @@ evidence.
 | Unit: divider collapse | passed; only the two boundaries touching the closing child use the close progress |
 | Visual: close keeps content | `/tmp/nexus-visual-154bu/app-captures/app-0067…0069.png`; terminal text remains visible and clipped while the card shrinks |
 | Visual: restored-session layout | timeline no longer pins to the previous row-quantized height during `layout_animating`; row snap runs once on the settled frame |
+| Visual: restored badge | `/tmp/nexus-visual-154bz/restored.png`; `R` chip left of Blocks, no "Reopened" banner |
+| Visual: tab close | `/tmp/nexus-visual-154cb/app-captures/app-0049…0053.png`; titled ghost shrinks to zero, survivors expand, no empty slot |
 | Visual: row-aligned 20 000-line tail | `/tmp/nexus-visual-154z/tail.png` |
 | Visual: seven short outputs, low service text | `/tmp/nexus-visual-154av/short.png` |
 | Visual: mid-output scroll, no clipped edge row | `/tmp/nexus-visual-154au/scroll.png` |

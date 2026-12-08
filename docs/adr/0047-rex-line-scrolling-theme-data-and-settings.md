@@ -157,7 +157,11 @@ live session. The leaf is removed only after the fade, so no overlay or empty fr
 a neighbour. Unmaximizing seeds the same curve from the maximized ratios. Spring steps integrate at
 most one display frame, so an idle window cannot collapse a whole close into its first frame, and
 the timeline follows the live card height during the animation while row-snap waits for the
-settled frame. The header uses a width cascade: the left
+settled frame. Restored panes are marked by a compact `R` badge left of Blocks instead of a
+centered banner; the badge tooltip keeps the previous CWD and command count. Tabs use the same
+close idea: the removed pill keeps its title and width, fades and clips to zero on `close_config`,
+and the surviving pills spring to their new slot widths. A minimum ghost width is forbidden
+because it leaves a visible empty slot long after the title has gone. The header uses a width cascade: the left
 block shrinks and ellipsizes, while path/git, Blocks, Duplicate, Maximize and the split icons drop
 out in that order; the right block never shrinks and the close button is pinned last. The
 Blocks/Classic label shows the **current** mode.

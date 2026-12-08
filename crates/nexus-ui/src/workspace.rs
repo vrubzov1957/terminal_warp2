@@ -1055,6 +1055,10 @@ struct PaneCloseTransition {
 struct ClosingTabGhost {
     index: usize,
     color: TabColor,
+    title: SharedString,
+    /// Rendered pill width when the tab was removed. Width is animated to zero; without this the
+    /// ghost fell back to a 24 px minimum and left a small empty slot at the end of the strip.
+    width: f32,
     presence: SpringValue,
 }
 
@@ -1154,8 +1158,11 @@ pub struct WorkspaceView {
     command_palette: Option<Entity<CommandState>>,
     palette_opacity: SpringValue,
     tab_opacity: HashMap<TabId, SpringValue>,
-    /// Opening pills grow from 0; removed pills shrink in `closing_tabs` before they are dropped.
-    tab_presence: HashMap<TabId, SpringValue>,
+    /// Per-tab pill widths. The width target changes when the tab count changes, so the spring
+    /// makes remaining tabs grow while a removed pill shrinks, instead of snapping to the new
+    /// slot width on the next frame.
+    tab_widths: HashMap<TabId, SpringValue>,
+    tab_widths_seeded: bool,
     closing_tabs: Vec<ClosingTabGhost>,
     split_motion: HashMap<(SplitId, usize), SpringValue>,
     /// True from the split/close gesture until every split spring settles. The renderer
@@ -1639,7 +1646,8 @@ impl WorkspaceView {
             command_palette: None,
             palette_opacity: SpringValue::new(0.0, overlay_config()),
             tab_opacity: HashMap::new(),
-            tab_presence: HashMap::new(),
+            tab_widths: HashMap::new(),
+            tab_widths_seeded: false,
             closing_tabs: Vec::new(),
             split_motion: HashMap::new(),
             split_layout_animating: false,
@@ -2684,8 +2692,8 @@ impl WorkspaceView {
         let tab_id = self.tabs[index].id;
         self.tab_opacity
             .insert(tab_id, SpringValue::new(0.0, focus_config()));
-        self.tab_presence
-            .insert(tab_id, SpringValue::new(0.0, focus_config()));
+        self.tab_widths
+            .insert(tab_id, SpringValue::new(0.0, split_config()));
         self.tab_scroll.scroll_to_item(index);
         self.screen = WorkspaceScreen::Terminal;
         self.command_palette_open = false;
@@ -5538,10 +5546,25 @@ impl WorkspaceView {
             return;
         }
         let tab = self.tabs.remove(index);
+        let ghost_width = self
+            .tab_widths
+            .get(&tab.id)
+            .map_or(244.0 * self.config.appearance.zoom, SpringValue::position);
+        let ghost_title: SharedString = tab.active_pane().read(cx).title().into();
+        self.tab_widths.remove(&tab.id);
+        // Land the surviving pills on the same snappy curve as a closing pane; the target width
+        // changes on the next render because the visible tab count dropped.
+        let close = close_config();
+        for spring in self.tab_widths.values_mut() {
+            let position = spring.position();
+            *spring = SpringValue::new(position, close);
+        }
         self.closing_tabs.push(ClosingTabGhost {
             index,
             color: tab.color,
-            presence: SpringValue::new(1.0, focus_config()),
+            title: ghost_title,
+            width: ghost_width,
+            presence: SpringValue::new(1.0, close),
         });
         let (title, cwd, lineage, command_count, workspace_root) = {
             let pane = tab.active_pane().read(cx);
@@ -9251,28 +9274,6 @@ impl WorkspaceView {
                 (tab_id, spring.position().clamp(0.0, 1.0))
             })
             .collect();
-        // Opening pills grow from 0 %, which pushes the whole strip through a real width
-        // transition. Flex growth is proportional to this value, so no per-frame width is
-        // recomputed for the neighbours.
-        let tab_presences: HashMap<TabId, f32> = tab_ids
-            .iter()
-            .copied()
-            .map(|tab_id| {
-                let spring = self
-                    .tab_presence
-                    .entry(tab_id)
-                    .or_insert_with(|| SpringValue::new(1.0, focus_config()));
-                spring.set_target(1.0, reduce_motion);
-                tab_motion |= spring.step(reduce_motion);
-                (tab_id, spring.position().clamp(0.0, 1.0))
-            })
-            .collect();
-        // Keep only living presences so a long-lived window does not accumulate springs.
-        self.tab_presence
-            .retain(|tab_id, _| self.tabs.iter().any(|tab| tab.id == *tab_id));
-        if tab_motion {
-            window.request_animation_frame();
-        }
         let mascot_width = if cfg!(feature = "mascot") && self.config.mascot.enabled {
             74.0 * zoom
         } else {
@@ -9287,6 +9288,25 @@ impl WorkspaceView {
         let available_width = pixels_max(window.viewport_size().width - px(fixed_width), px(0.0));
         let visible_tab_count = self.tabs.len();
         let tab_width = tab_slot_width(visible_tab_count, available_width, zoom);
+        let seed_at_target = !self.tab_widths_seeded;
+        let mut tab_widths = HashMap::new();
+        for tab_id in &tab_ids {
+            let target = f32::from(tab_width);
+            let spring = self.tab_widths.entry(*tab_id).or_insert_with(|| {
+                let start = if seed_at_target { target } else { 0.0 };
+                SpringValue::new(start, split_config())
+            });
+            spring.set_target(target, reduce_motion);
+            tab_motion |= spring.step(reduce_motion);
+            tab_widths.insert(*tab_id, spring.position().clamp(0.0, target.max(0.0)));
+        }
+        // Keep only living widths so a long-lived window does not accumulate springs.
+        self.tab_widths
+            .retain(|tab_id, _| self.tabs.iter().any(|tab| tab.id == *tab_id));
+        self.tab_widths_seeded = true;
+        if tab_motion {
+            window.request_animation_frame();
+        }
         let tab_gutter = if tab_width < px(120.0 * zoom) {
             (24.0 * zoom, 26.0 * zoom)
         } else {
@@ -9506,12 +9526,22 @@ impl WorkspaceView {
                             }),
                             pane.tab_directory_name(),
                         );
+                        // Ellipsize against the settled slot width, never the spring position.
+                        // Recomputing the label from the animated width changed the string and
+                        // re-shaped its text runs on every frame of an open/close; the pill
+                        // clips red at its own overflow edge while it moves, and the label is
+                        // already correct when the strip settles. This keeps the text layout
+                        // stable (and cacheable) during motion.
                         let title = ellipsize_tab_title(
                             &title_source,
                             tab_width,
                             11.0 * zoom,
                             tab_gutter.0 + tab_gutter.1,
                         );
+                        let animated_width = px(tab_widths
+                            .get(&tab.id)
+                            .copied()
+                            .unwrap_or(f32::from(tab_width)));
                         let tooltip_cwd = pane.current_cwd().display().to_string();
                         let tooltip_command = pane.active_command_line();
                         let status = pane.status();
@@ -9556,8 +9586,7 @@ impl WorkspaceView {
                             .relative()
                             .flex()
                             .items_center()
-                            .w(px(f32::from(tab_width)
-                                * tab_presences.get(&tab.id).copied().unwrap_or(1.0)))
+                            .w(animated_width)
                             .max_w(px(244.0 * zoom))
                             .h_full()
                             .min_h(px(0.0))
@@ -10019,6 +10048,13 @@ impl WorkspaceView {
                 cx.notify();
             }));
         for (index, tab_id, title, color, pinned, icon_kind, leaf_count) in rows {
+            for ghost in self
+                .closing_tabs
+                .iter()
+                .filter(|ghost| ghost.index == index)
+            {
+                list = list.child(closing_tab_row(ghost, zoom));
+            }
             let selected = index == self.active_tab && self.screen == WorkspaceScreen::Terminal;
             list = list.child(
                 div()
@@ -10124,6 +10160,13 @@ impl WorkspaceView {
                         cx.notify();
                     })),
             );
+        }
+        for ghost in self
+            .closing_tabs
+            .iter()
+            .filter(|ghost| ghost.index >= self.tabs.len())
+        {
+            list = list.child(closing_tab_row(ghost, zoom));
         }
         #[cfg(feature = "side-panel")]
         let vertical_session_launcher: AnyElement = div()
@@ -10718,7 +10761,16 @@ impl WorkspaceView {
             .tabs
             .get(self.active_tab)
             .is_some_and(|tab| tab.ssh_host_id.is_some());
-        let (title, cwd, cwd_path, git_changes, running, force_classic, connection_id) = {
+        let (
+            title,
+            cwd,
+            cwd_path,
+            git_changes,
+            running,
+            force_classic,
+            connection_id,
+            restored_context,
+        ) = {
             let pane = pane.read(cx);
             (
                 pane.active_command_name()
@@ -10732,6 +10784,7 @@ impl WorkspaceView {
                     PaneKind::Ssh { connection_id, .. } => Some(connection_id),
                     PaneKind::LocalShell => None,
                 },
+                pane.restored_session().cloned(),
             )
         };
         let leaf_status = connection_id
@@ -10757,6 +10810,7 @@ impl WorkspaceView {
         let show_path = fit.path;
         let show_git = fit.git;
         let show_status = fit.status;
+        let show_restored = fit.restored && restored_context.is_some();
         let show_blocks = fit.blocks;
         let show_duplicate = fit.duplicate;
         let show_maximize = fit.maximize;
@@ -11010,6 +11064,41 @@ impl WorkspaceView {
                                                 });
                                             })),
                                     ),
+                            )
+                        })
+                        .when(show_restored, |this| {
+                            let restored = restored_context.clone();
+                            let badge_id = usize::try_from(pane_id.0).unwrap_or(usize::MAX);
+                            this.child(
+                                div()
+                                    .id(("pane-restored-badge", badge_id))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .h(px(18.0 * zoom))
+                                    .min_w(px(18.0 * zoom))
+                                    .px_1()
+                                    .rounded_sm()
+                                    .text_size(px(9.5 * zoom))
+                                    .text_color(Palette::accent())
+                                    .bg(rgba_opacity(Palette::accent(), 0.14))
+                                    .child("R")
+                                    .tooltip(move |window, cx| {
+                                        let previous_cwd = restored
+                                            .as_ref()
+                                            .and_then(|restored| restored.previous_cwd.as_ref())
+                                            .map_or_else(
+                                                || "not available".to_owned(),
+                                                |path| path.display().to_string(),
+                                            );
+                                        let command_count =
+                                            restored.as_ref().map_or(0, |restored| restored.command_count);
+                                        let text = format!(
+                                            "Restored session\nPrevious CWD: {previous_cwd}\n{command_count} commands · previous process not restored"
+                                        );
+                                        gpui_component::tooltip::Tooltip::element(move |_, _| text.clone())
+                                            .build(window, cx)
+                                    }),
                             )
                         })
                         .when(show_blocks, |this| this.child({
@@ -15255,6 +15344,7 @@ struct PaneHeaderFit {
     path: bool,
     git: bool,
     status: bool,
+    restored: bool,
     blocks: bool,
     duplicate: bool,
     maximize: bool,
@@ -15268,6 +15358,7 @@ fn pane_header_fit(width: f32, zoom: f32) -> PaneHeaderFit {
         path: at(460.0),
         git: at(460.0),
         status: at(390.0),
+        restored: at(240.0),
         blocks: at(390.0),
         duplicate: at(270.0),
         maximize: at(240.0),
@@ -15864,16 +15955,27 @@ fn tab_kind_icon(kind: TabKindIcon, leaf_count: usize, zoom: f32) -> impl IntoEl
 /// A removed tab pill during its close animation.
 fn closing_tab_slot(ghost: &ClosingTabGhost, zoom: f32) -> AnyElement {
     let presence = ghost.presence.position().clamp(0.0, 1.0);
+    let width = (ghost.width * presence).max(0.0);
     div()
-        .flex_grow(presence.max(0.001))
-        .flex_basis(px(0.0))
-        .min_w(px(24.0 * zoom))
+        .w(px(width))
         .h_full()
         .min_h(px(0.0))
-        .flex_shrink_1()
+        .flex_shrink_0()
+        .overflow_hidden()
+        .whitespace_nowrap()
         .rounded_md()
         .bg(Palette::surface())
         .opacity(presence)
+        .child(
+            div()
+                .h_full()
+                .flex()
+                .items_center()
+                .px(px(8.0 * zoom))
+                .text_size(px(11.0 * zoom))
+                .text_color(Palette::muted())
+                .child(ghost.title.clone()),
+        )
         .when_some(ghost.color.strip(), |this, strip| {
             this.child(
                 div()
@@ -15886,6 +15988,32 @@ fn closing_tab_slot(ghost: &ClosingTabGhost, zoom: f32) -> AnyElement {
                     .bg(strip),
             )
         })
+        .into_any_element()
+}
+
+/// A removed vertical-rail row during its close animation.
+fn closing_tab_row(ghost: &ClosingTabGhost, zoom: f32) -> AnyElement {
+    let presence = ghost.presence.position().clamp(0.0, 1.0);
+    let height = (28.0 * zoom * presence).max(0.0);
+    div()
+        .h(px(height))
+        .w_full()
+        .min_h(px(0.0))
+        .flex_shrink_0()
+        .overflow_hidden()
+        .rounded_md()
+        .bg(Palette::surface())
+        .opacity(presence)
+        .child(
+            div()
+                .h(px(28.0 * zoom))
+                .flex()
+                .items_center()
+                .px_2()
+                .text_size(px(11.0 * zoom))
+                .text_color(Palette::muted())
+                .child(ghost.title.clone()),
+        )
         .into_any_element()
 }
 
@@ -18060,6 +18188,7 @@ mod tests {
         assert!(
             !narrow.blocks
                 && !narrow.status
+                && narrow.restored
                 && narrow.duplicate
                 && narrow.maximize
                 && narrow.splits
@@ -18068,6 +18197,7 @@ mod tests {
         assert!(
             !very_narrow.duplicate
                 && !very_narrow.maximize
+                && !very_narrow.restored
                 && very_narrow.splits
                 && very_narrow.prompt
         );

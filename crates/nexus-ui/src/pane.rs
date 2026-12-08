@@ -608,7 +608,6 @@ impl TimelineVirtualBlock {
 
 #[derive(Clone, Debug)]
 enum TimelineVirtualItem {
-    Restored(RestoredSessionContext),
     StartupHeader(String),
     StartupLine {
         index: usize,
@@ -630,7 +629,6 @@ struct TerminalRowGeometry {
 
 #[derive(Clone, Debug, Default)]
 struct TimelineVirtualModel {
-    restored_context: Option<RestoredSessionContext>,
     startup_title: String,
     startup_lines: Arc<Vec<StyledLine>>,
     blocks: Vec<TimelineVirtualBlock>,
@@ -647,9 +645,7 @@ struct TimelineVirtualModel {
 
 impl TimelineVirtualModel {
     fn prefix_item_count(&self) -> usize {
-        usize::from(self.restored_context.is_some())
-            .saturating_add(usize::from(!self.startup_lines.is_empty()))
-            .saturating_add(self.startup_lines.len())
+        usize::from(!self.startup_lines.is_empty()).saturating_add(self.startup_lines.len())
     }
 
     fn recalculate_item_starts(&mut self) {
@@ -663,12 +659,6 @@ impl TimelineVirtualModel {
 
     fn item(&self, index: usize) -> Option<TimelineVirtualItem> {
         let mut prefix_index = 0usize;
-        if let Some(restored) = self.restored_context.as_ref() {
-            if index == prefix_index {
-                return Some(TimelineVirtualItem::Restored(restored.clone()));
-            }
-            prefix_index = prefix_index.saturating_add(1);
-        }
         if !self.startup_lines.is_empty() {
             if index == prefix_index {
                 return Some(TimelineVirtualItem::StartupHeader(
@@ -7792,6 +7782,12 @@ impl PaneView {
         self.force_classic
     }
 
+    /// Restored-session metadata for the pane header badge.
+    #[must_use]
+    pub fn restored_session(&self) -> Option<&RestoredSessionContext> {
+        self.restored_context.as_ref()
+    }
+
     pub fn interrupt_running(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.interrupt_running_command(&InterruptRunningCommand, window, cx);
     }
@@ -13640,8 +13636,7 @@ impl PaneView {
             self.selectable_timeline_blocks().len() > self.effective_materialized_block_limit(),
         );
         let startup_card = usize::from(self.should_render_startup_lines());
-        let restored_marker = usize::from(self.restored_context.is_some());
-        1 + omitted_notice + restored_marker + startup_card
+        1 + omitted_notice + startup_card
     }
 
     fn timeline_block_at_position(
@@ -13729,9 +13724,7 @@ impl PaneView {
         };
 
         match item {
-            TimelineVirtualItem::Restored(_)
-            | TimelineVirtualItem::StartupHeader(_)
-            | TimelineVirtualItem::StartupLine { .. } => None,
+            TimelineVirtualItem::StartupHeader(_) | TimelineVirtualItem::StartupLine { .. } => None,
             TimelineVirtualItem::BlockHeader(block) => {
                 let transcript_block = transcript.block(block.record.id)?;
                 let command_lines = transcript_block
@@ -14871,7 +14864,6 @@ impl PaneView {
             &self.timeline_virtual_model.borrow(),
         );
 
-        let restored_context = self.restored_context.clone();
         let startup_lines = if self.should_render_startup_lines() {
             Arc::new(self.snapshot.startup_lines.clone())
         } else {
@@ -14899,19 +14891,7 @@ impl PaneView {
             .iter()
             .map(|block| block.record.id)
             .collect::<Vec<_>>();
-        let prefix_changed = model.restored_context.as_ref().map(|value| {
-            (
-                &value.title,
-                value.previous_cwd.as_ref(),
-                value.command_count,
-            )
-        }) != restored_context.as_ref().map(|value| {
-            (
-                &value.title,
-                value.previous_cwd.as_ref(),
-                value.command_count,
-            )
-        }) || model.startup_title != startup_title
+        let prefix_changed = model.startup_title != startup_title
             || model.startup_lines.as_ref() != startup_lines.as_ref();
         let typography_changed = model.typography_signature != typography_signature;
         let same_order = old_order == desired_order;
@@ -14922,7 +14902,6 @@ impl PaneView {
 
         if prefix_changed || (!same_order && !append_only) {
             presentation_changed = true;
-            model.restored_context = restored_context;
             model.startup_title = startup_title;
             model.startup_lines = startup_lines;
             let mut cached_by_id = std::mem::take(&mut model.blocks)
@@ -14961,7 +14940,6 @@ impl PaneView {
                 );
             }
         } else {
-            model.restored_context = restored_context;
             model.startup_title = startup_title;
             model.startup_lines = startup_lines;
             let mut changed_from = None::<usize>;
@@ -15422,11 +15400,6 @@ impl PaneView {
                     .contains(&block.id)
                     .hash(&mut hasher);
             }
-        }
-        if let Some(restored) = self.restored_context.as_ref() {
-            restored.title.hash(&mut hasher);
-            restored.previous_cwd.hash(&mut hasher);
-            restored.command_count.hash(&mut hasher);
         }
         for id in &self.hidden_blocks {
             id.hash(&mut hasher);
@@ -16407,7 +16380,6 @@ impl PaneView {
             Vec::new()
         };
         let startup_card_title = self.startup_card_title();
-        let restored_context = self.restored_context.clone();
         let font_family: SharedString = self
             .config
             .terminal
@@ -16564,44 +16536,6 @@ impl PaneView {
                                 .child(format!(
                                     "{omitted_blocks} older blocks virtualized · use history search to retrieve commands"
                                 )),
-                        )
-                    })
-                    .when_some(restored_context, |this, restored| {
-                        let previous_cwd = restored
-                            .previous_cwd
-                            .as_ref()
-                            .map_or_else(
-                                || "not available".to_owned(),
-                                |path| path.display().to_string(),
-                            );
-                        this.child(
-                            div()
-                                .w_full()
-                                .mt_3()
-                                .px_6()
-                                .py_1()
-                                .flex()
-                                .flex_col()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .text_color(Palette::foreground())
-                                        .child(format!(
-                                            "Reopened {} as a new session",
-                                            restored.title
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .mt_1()
-                                        .text_size(px(9.5))
-                                        .text_color(Palette::faint())
-                                        .child(format!(
-                                            "Previous CWD: {previous_cwd} · {} commands · previous process not restored",
-                                            restored.command_count
-                                        )),
-                                ),
                         )
                     })
                     .when(!startup_lines.is_empty(), |this| {
@@ -21314,40 +21248,6 @@ fn render_timeline_virtual_item(
     cx: &mut App,
 ) -> AnyElement {
     match item {
-        TimelineVirtualItem::Restored(restored) => {
-            let previous_cwd = restored.previous_cwd.as_ref().map_or_else(
-                || "not available".to_owned(),
-                |path| path.display().to_string(),
-            );
-            div()
-                .w_full()
-                .mt_3()
-                .px_6()
-                .py_1()
-                .flex()
-                .flex_col()
-                .items_center()
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(Palette::foreground())
-                        .child(format!(
-                            "Reopened {} as a new session",
-                            restored.title
-                        )),
-                )
-                .child(
-                    div()
-                        .mt_1()
-                        .text_size(px(9.5))
-                        .text_color(Palette::faint())
-                        .child(format!(
-                            "Previous CWD: {previous_cwd} · {} commands · previous process not restored",
-                            restored.command_count
-                        )),
-                )
-                .into_any_element()
-        }
         TimelineVirtualItem::StartupHeader(title) => div()
             .mx_3()
             .mt_3()
