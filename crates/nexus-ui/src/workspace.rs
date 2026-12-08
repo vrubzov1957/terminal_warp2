@@ -292,6 +292,23 @@ struct AppNotification {
     unread: bool,
 }
 
+/// A transient in-app alert in the style of the Rex connection toast. Errors persist until the
+/// user closes or retries them; informational toasts expire.
+#[derive(Clone, Debug)]
+struct Toast {
+    id: u64,
+    title: String,
+    detail: String,
+    level: NotificationLevel,
+    action: Option<ToastAction>,
+}
+
+#[derive(Clone, Debug)]
+enum ToastAction {
+    /// Reconnect to a remote host and open its session.
+    RetryRemote { host_id: String },
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum SettingsSection {
     #[default]
@@ -1025,9 +1042,21 @@ impl Tab {
 
 #[derive(Clone, Debug)]
 enum ClosedTabKind {
-    Local { cwd: PathBuf },
-    Project { root: PathBuf },
-    Ssh { host_id: SshHostId },
+    Local {
+        cwd: PathBuf,
+    },
+    Project {
+        root: PathBuf,
+    },
+    Ssh {
+        host_id: SshHostId,
+    },
+    /// A tab owned by a remote `nexus-daemon`. Reopening reattaches the archived `pane_key` on
+    /// that host instead of spawning a local shell.
+    Remote {
+        host_id: String,
+        cwd: PathBuf,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -1291,6 +1320,14 @@ pub struct WorkspaceView {
     notifications: VecDeque<AppNotification>,
     notifications_open: bool,
     next_notification_id: u64,
+    toasts: VecDeque<Toast>,
+    next_toast_id: u64,
+    /// Remote hosts loaded from the inventory shared with `nexus hosts`.
+    remote_hosts: Vec<nexus_client::RemoteHost>,
+    remote_add_open: bool,
+    remote_add_label: Entity<InputState>,
+    remote_add_endpoint: Entity<InputState>,
+    remote_connecting: Option<String>,
     ssh_filter: Entity<InputState>,
     ssh_search_open: bool,
     ssh_form_open: bool,
@@ -1702,6 +1739,10 @@ impl WorkspaceView {
     ) {
         self.session_context_menu = None;
         self.session_rename_target = None;
+        // The CLI can add or remove a host while the app is open; refresh before showing it.
+        if let Ok(hosts) = self.services.remote_hosts.load() {
+            self.remote_hosts = hosts;
+        }
         self.session_switcher_index = self.active_session;
         self.session_filter
             .update(cx, |input, cx| input.set_value("", window, cx));
@@ -2338,6 +2379,27 @@ impl WorkspaceView {
             },
         )
         .detach();
+        let remote_add_label = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Label (optional)")
+                .clean_on_escape()
+        });
+        let remote_add_endpoint = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("ssh://me@host, user@host, or /sock")
+                .clean_on_escape()
+        });
+        for input in [&remote_add_label, &remote_add_endpoint] {
+            cx.subscribe_in(input, window, |this, _, event, window, cx| {
+                if let InputEvent::PressEnter {
+                    secondary: false, ..
+                } = event
+                {
+                    this.accept_remote_add(window, cx);
+                }
+            })
+            .detach();
+        }
         let archive_capacity = config.session_archive.max_archives;
         let initial_dark = matches!(
             window.appearance(),
@@ -2454,6 +2516,13 @@ impl WorkspaceView {
             notifications: VecDeque::new(),
             notifications_open: false,
             next_notification_id: 1,
+            toasts: VecDeque::new(),
+            next_toast_id: 1,
+            remote_hosts: Vec::new(),
+            remote_add_open: false,
+            remote_add_label,
+            remote_add_endpoint,
+            remote_connecting: None,
             ssh_filter,
             ssh_search_open: false,
             ssh_form_open: false,
@@ -2547,6 +2616,10 @@ impl WorkspaceView {
         });
         view.tasks.push(event_task);
         view.refresh_project_workspaces(window, cx);
+        match view.services.remote_hosts.load() {
+            Ok(hosts) => view.remote_hosts = hosts,
+            Err(error) => tracing::warn!(%error, "remote host inventory could not be loaded"),
+        }
 
         if let Ok(hosts) = services.ssh.list_hosts() {
             let host_task = cx.spawn_in(window, async move |this, cx| {
@@ -3385,6 +3458,10 @@ impl WorkspaceView {
             .as_ref()
             .is_some_and(|pending| pending.index == index)
         {
+            return;
+        }
+        if let Some(host_id) = self.session_remote_host(state.session_id.as_deref()) {
+            self.activate_remote_persisted_tab(index, &host_id, state, window, cx);
             return;
         }
         match state.pane_kind.clone() {
@@ -4890,6 +4967,559 @@ impl WorkspaceView {
         self.push_ssh_log(host_id, "Interactive terminal channel is ready");
         self.focus_active(window, cx);
         cx.notify();
+    }
+
+    fn reload_remote_hosts(&mut self, cx: &mut Context<Self>) {
+        match self.services.remote_hosts.load() {
+            Ok(hosts) => self.remote_hosts = hosts,
+            Err(error) => self.push_notification(
+                "Remote hosts",
+                format!("The host inventory could not be read: {error}"),
+                NotificationLevel::Warning,
+            ),
+        }
+        cx.notify();
+    }
+
+    fn open_remote_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.remote_add_open = true;
+        for input in [&self.remote_add_label, &self.remote_add_endpoint] {
+            input.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+            });
+        }
+        self.remote_add_endpoint
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    fn close_remote_add(&mut self, cx: &mut Context<Self>) {
+        self.remote_add_open = false;
+        cx.notify();
+    }
+
+    /// Normalise the add-dialog address. Bare `user@host` is ssh; `https://` is a deliberate
+    /// "not in 157" error rather than a silent fallback to ssh.
+    fn normalize_remote_endpoint(value: &str) -> Result<String, String> {
+        let value = value.trim();
+        if value.is_empty() {
+            return Err("Enter an ssh:// address, user@host, or a socket path".to_owned());
+        }
+        if value.starts_with("https://") || value.starts_with("http://") {
+            return Err(
+                "TLS listeners are not available in iteration 157; use ssh://user@host or a \
+                 socket path"
+                    .to_owned(),
+            );
+        }
+        if value.starts_with("ssh://") || value.starts_with("unix://") || value.starts_with('/') {
+            return Ok(value.to_owned());
+        }
+        if value.contains('@') && !value.contains(char::is_whitespace) {
+            return Ok(format!("ssh://{value}"));
+        }
+        Err("Use ssh://user@host, user@host, or an absolute socket path".to_owned())
+    }
+
+    fn accept_remote_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.remote_add_open {
+            return;
+        }
+        let label = self.remote_add_label.read(cx).value().trim().to_owned();
+        let endpoint = self.remote_add_endpoint.read(cx).value().trim().to_owned();
+        let endpoint = match Self::normalize_remote_endpoint(&endpoint) {
+            Ok(endpoint) => endpoint,
+            Err(message) => {
+                self.push_toast("Add remote host", message, NotificationLevel::Error, None);
+                return;
+            }
+        };
+        let label = if label.is_empty() {
+            endpoint
+                .trim_start_matches("ssh://")
+                .trim_start_matches("unix://")
+                .to_owned()
+        } else {
+            label
+        };
+        match self
+            .services
+            .remote_hosts
+            .add(&label, vec![endpoint.clone()])
+        {
+            Ok(host) => {
+                self.remote_add_open = false;
+                self.reload_remote_hosts(cx);
+                tracing::info!(host = %host.label, %endpoint, "added remote host");
+                self.open_remote_session(&host.id, window, cx);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                self.push_toast(
+                    "Add remote host",
+                    format!("A host labelled {label:?} already exists"),
+                    NotificationLevel::Warning,
+                    None,
+                );
+            }
+            Err(error) => {
+                self.push_toast(
+                    "Add remote host",
+                    format!("The inventory could not be updated: {error}"),
+                    NotificationLevel::Error,
+                    None,
+                );
+            }
+        }
+    }
+
+    /// Connect to a remote host off the UI thread, then create (or reuse) its session and tab.
+    fn open_remote_session(&mut self, host_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.remote_connecting.as_deref() == Some(host_id) {
+            return;
+        }
+        self.session_switcher = None;
+        let Some(host) = self
+            .remote_hosts
+            .iter()
+            .find(|host| host.id == host_id)
+            .cloned()
+        else {
+            self.push_toast(
+                "Remote host",
+                format!("Host {host_id} is no longer in the inventory"),
+                NotificationLevel::Error,
+                None,
+            );
+            return;
+        };
+        self.remote_connecting = Some(host.id.clone());
+        cx.notify();
+        let services = Arc::clone(&self.services);
+        let (sender, receiver) = flume::bounded(1);
+        let host_for_thread = host.clone();
+        let spawn = std::thread::Builder::new()
+            .name("nexus-remote-connect".to_owned())
+            .spawn(move || {
+                let _ = sender.send(services.remote_client(&host_for_thread));
+            });
+        if let Err(error) = spawn {
+            self.remote_connecting = None;
+            self.push_toast(
+                "Remote host",
+                format!("Could not start the connection worker: {error}"),
+                NotificationLevel::Error,
+                Some(ToastAction::RetryRemote {
+                    host_id: host.id.clone(),
+                }),
+            );
+            return;
+        }
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let outcome = receiver.recv_async().await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.remote_connecting = None;
+                match outcome {
+                    Ok(Ok(client)) => this.finish_remote_session(host, client, window, cx),
+                    Ok(Err(error)) => {
+                        this.services.invalidate_remote(&host.id);
+                        let detail = error.to_string();
+                        this.push_toast(
+                            format!("Couldn't connect to {}", host.label),
+                            format!("{} · {}", host.endpoint().unwrap_or("-"), detail),
+                            NotificationLevel::Error,
+                            Some(ToastAction::RetryRemote {
+                                host_id: host.id.clone(),
+                            }),
+                        );
+                    }
+                    Err(_) => {
+                        this.push_toast(
+                            format!("Couldn't connect to {}", host.label),
+                            "The connection worker stopped unexpectedly".to_owned(),
+                            NotificationLevel::Error,
+                            Some(ToastAction::RetryRemote {
+                                host_id: host.id.clone(),
+                            }),
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self.tasks.push(task);
+    }
+
+    #[allow(clippy::needless_pass_by_value)] // The async closure owns the host for its lifetime.
+    fn finish_remote_session(
+        &mut self,
+        host: nexus_client::RemoteHost,
+        client: nexus_client::DaemonClient,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let session_index = self
+            .sessions
+            .iter()
+            .position(|session| {
+                matches!(
+                    &session.endpoint,
+                    SessionEndpoint::RemoteDaemon { host_id } if host_id == &host.id
+                )
+            })
+            .unwrap_or_else(|| {
+                let mut record = SessionRecord::new_local(host.label.clone());
+                record.endpoint = SessionEndpoint::RemoteDaemon {
+                    host_id: host.id.clone(),
+                };
+                self.sessions.push(record);
+                self.sessions.len() - 1
+            });
+        self.active_session = session_index;
+        let session_id = self.sessions[session_index].id;
+        let backend = crate::services::SessionBackend::Remote(client);
+        let config = self.config.clone();
+        let services = Arc::clone(&self.services);
+        let pane = cx.new(|cx| {
+            PaneView::new_remote_at_cwd(window, cx, config, services, backend, PathBuf::new())
+        });
+        let index = self.active_tab.saturating_add(1).min(self.tabs.len());
+        self.tabs.insert(
+            index,
+            Tab {
+                id: TabId::new(),
+                session_id,
+                group: SplitTree::new(pane),
+                maximized: None,
+                pinned: false,
+                ssh_host_id: None,
+                ssh_title: Some(host.label.clone()),
+                project_workspace_id: None,
+                color: TabColor::Standard,
+                dormant: None,
+            },
+        );
+        self.activate_tab_index(index);
+        self.rebuild_session_links();
+        self.screen = WorkspaceScreen::Terminal;
+        self.session_switcher = None;
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    fn session_remote_host(&self, session_id: Option<&str>) -> Option<String> {
+        let id = session_id.and_then(|value| uuid::Uuid::parse_str(value).ok())?;
+        self.sessions
+            .iter()
+            .find(|session| session.id == SessionId(id))
+            .and_then(|session| match &session.endpoint {
+                SessionEndpoint::RemoteDaemon { host_id } => Some(host_id.clone()),
+                SessionEndpoint::Local => None,
+            })
+    }
+
+    /// Restore a dormant tab whose owning session lives on a remote daemon. The archived screen
+    /// is seeded as soon as the tunnel is up; the daemon owns the live PTY.
+    fn activate_remote_persisted_tab(
+        &mut self,
+        index: usize,
+        host_id: &str,
+        state: nexus_activity::PersistedTabState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.remote_connecting.as_deref() == Some(host_id) {
+            return;
+        }
+        let Some(host) = self
+            .remote_hosts
+            .iter()
+            .find(|host| host.id == host_id)
+            .cloned()
+        else {
+            self.settings_notice = Some(format!(
+                "The remote host for this tab is no longer in the inventory ({host_id})."
+            ));
+            cx.notify();
+            return;
+        };
+        self.pending_persisted_activation = Some(PendingPersistedActivation {
+            index,
+            state: state.clone(),
+        });
+        self.remote_connecting = Some(host.id.clone());
+        cx.notify();
+        let services = Arc::clone(&self.services);
+        let host_for_thread = host.clone();
+        let (sender, receiver) = flume::bounded(1);
+        if let Err(error) = std::thread::Builder::new()
+            .name("nexus-remote-restore".to_owned())
+            .spawn(move || {
+                let _ = sender.send(services.remote_client(&host_for_thread));
+            })
+        {
+            self.remote_connecting = None;
+            self.pending_persisted_activation = None;
+            self.settings_notice = Some(format!(
+                "Could not start the remote restore worker: {error}"
+            ));
+            cx.notify();
+            return;
+        }
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let outcome = receiver.recv_async().await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.remote_connecting = None;
+                match outcome {
+                    Ok(Ok(client)) => {
+                        let cwd = match &state.pane_kind {
+                            nexus_activity::PersistedPaneKind::Local { cwd } => cwd.clone(),
+                            _ => PathBuf::new(),
+                        };
+                        let restored_context = RestoredSessionContext {
+                            title: state.title.clone(),
+                            previous_cwd: Some(cwd.clone()),
+                            command_count: state.snapshot.blocks.len(),
+                        };
+                        let backend = crate::services::SessionBackend::Remote(client);
+                        let config = this.config.clone();
+                        let services = Arc::clone(&this.services);
+                        let pane_key = (!state.pane_key.is_empty()).then(|| state.pane_key.clone());
+                        let lineage = state.tab_lineage_id;
+                        let pane = cx.new(|cx| {
+                            PaneView::new_restored_remote(
+                                window,
+                                cx,
+                                config,
+                                services,
+                                backend,
+                                cwd,
+                                lineage,
+                                restored_context,
+                                pane_key,
+                            )
+                        });
+                        pane.update(cx, |pane, cx| {
+                            pane.seed_restored_snapshot(
+                                state.snapshot.clone(),
+                                state.draft.clone(),
+                                window,
+                                cx,
+                            );
+                        });
+                        if let Some(tab) = this.tabs.get_mut(index) {
+                            tab.group = SplitTree::new(pane);
+                            tab.maximized = None;
+                            tab.dormant = None;
+                        }
+                        this.pending_persisted_activation = None;
+                        this.activate_tab_index(index);
+                        this.focus_active(window, cx);
+                    }
+                    Ok(Err(error)) => {
+                        this.services.invalidate_remote(&host.id);
+                        this.pending_persisted_activation = None;
+                        this.push_toast(
+                            format!("Couldn't restore {}", host.label),
+                            format!("{} · {error}", host.endpoint().unwrap_or("-")),
+                            NotificationLevel::Error,
+                            Some(ToastAction::RetryRemote {
+                                host_id: host.id.clone(),
+                            }),
+                        );
+                    }
+                    Err(_) => {
+                        this.pending_persisted_activation = None;
+                        this.push_toast(
+                            format!("Couldn't restore {}", host.label),
+                            "The restore worker stopped unexpectedly".to_owned(),
+                            NotificationLevel::Error,
+                            Some(ToastAction::RetryRemote {
+                                host_id: host.id.clone(),
+                            }),
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self.tasks.push(task);
+    }
+
+    #[allow(clippy::needless_pass_by_value)] // The async closure owns the closed-tab record.
+    fn reopen_remote_tab(
+        &mut self,
+        closed: ClosedTab,
+        host_id: String,
+        cwd: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(host) = self
+            .remote_hosts
+            .iter()
+            .find(|host| host.id == host_id)
+            .cloned()
+        else {
+            self.settings_notice = Some(format!(
+                "The remote host for this tab is no longer in the inventory ({host_id})."
+            ));
+            cx.notify();
+            return;
+        };
+        if self.remote_connecting.as_deref() == Some(host.id.as_str()) {
+            self.pending_reopen = Some(closed);
+            return;
+        }
+        self.remote_connecting = Some(host.id.clone());
+        let services = Arc::clone(&self.services);
+        let host_for_thread = host.clone();
+        let (sender, receiver) = flume::bounded(1);
+        if let Err(error) = std::thread::Builder::new()
+            .name("nexus-remote-reopen".to_owned())
+            .spawn(move || {
+                let _ = sender.send(services.remote_client(&host_for_thread));
+            })
+        {
+            self.remote_connecting = None;
+            self.pending_reopen = Some(closed);
+            self.settings_notice =
+                Some(format!("Could not start the remote reopen worker: {error}"));
+            cx.notify();
+            return;
+        }
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let outcome = receiver.recv_async().await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.remote_connecting = None;
+                match outcome {
+                    Ok(Ok(client)) => {
+                        let session_id = if this
+                            .sessions
+                            .iter()
+                            .any(|session| session.id == closed.session_id)
+                        {
+                            closed.session_id
+                        } else {
+                            let mut record = SessionRecord::new_local(host.label.clone());
+                            record.id = closed.session_id;
+                            record.endpoint = SessionEndpoint::RemoteDaemon {
+                                host_id: host.id.clone(),
+                            };
+                            this.sessions.push(record);
+                            closed.session_id
+                        };
+                        let restored_context = RestoredSessionContext {
+                            title: closed.title.clone(),
+                            previous_cwd: Some(cwd.clone()),
+                            command_count: closed.command_count,
+                        };
+                        let backend = crate::services::SessionBackend::Remote(client);
+                        let config = this.config.clone();
+                        let services = Arc::clone(&this.services);
+                        let pane_key =
+                            (!closed.pane_key.is_empty()).then(|| closed.pane_key.clone());
+                        let lineage = closed.tab_lineage_id;
+                        let restore_cwd = cwd.clone();
+                        let pane = cx.new(|cx| {
+                            PaneView::new_restored_remote(
+                                window,
+                                cx,
+                                config,
+                                services,
+                                backend,
+                                restore_cwd,
+                                lineage,
+                                restored_context,
+                                pane_key,
+                            )
+                        });
+                        this.tabs.push(Tab {
+                            id: TabId::new(),
+                            session_id,
+                            group: SplitTree::new(pane),
+                            maximized: None,
+                            pinned: closed.pinned,
+                            ssh_host_id: None,
+                            ssh_title: Some(host.label.clone()),
+                            project_workspace_id: None,
+                            color: closed.color,
+                            dormant: None,
+                        });
+                        this.active_tab = this.tabs.len().saturating_sub(1);
+                        this.rebuild_session_links();
+                        this.scroll_active_tab_into_view();
+                        this.focus_active(window, cx);
+                        this.settings_notice = Some(format!(
+                            "Reopened “{}”; attached to the remote background session.",
+                            closed.title
+                        ));
+                    }
+                    Ok(Err(error)) => {
+                        this.services.invalidate_remote(&host.id);
+                        this.pending_reopen = Some(closed);
+                        this.push_toast(
+                            format!("Couldn't reopen {}", host.label),
+                            format!("{} · {error}", host.endpoint().unwrap_or("-")),
+                            NotificationLevel::Error,
+                            Some(ToastAction::RetryRemote {
+                                host_id: host.id.clone(),
+                            }),
+                        );
+                    }
+                    Err(_) => {
+                        this.pending_reopen = Some(closed);
+                        this.push_toast(
+                            format!("Couldn't reopen {}", host.label),
+                            "The reopen worker stopped unexpectedly".to_owned(),
+                            NotificationLevel::Error,
+                            Some(ToastAction::RetryRemote {
+                                host_id: host.id.clone(),
+                            }),
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self.tasks.push(task);
+    }
+
+    fn push_toast(
+        &mut self,
+        title: impl Into<String>,
+        detail: impl Into<String>,
+        level: NotificationLevel,
+        action: Option<ToastAction>,
+    ) {
+        let id = self.next_toast_id;
+        self.next_toast_id = self.next_toast_id.wrapping_add(1).max(1);
+        self.toasts.push_front(Toast {
+            id,
+            title: title.into(),
+            detail: detail.into(),
+            level,
+            action,
+        });
+        self.toasts.truncate(4);
+    }
+
+    fn dismiss_toast(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.toasts.retain(|toast| toast.id != id);
+        cx.notify();
+    }
+
+    fn run_toast_action(
+        &mut self,
+        action: ToastAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            ToastAction::RetryRemote { host_id } => {
+                self.services.invalidate_remote(&host_id);
+                self.open_remote_session(&host_id, window, cx);
+            }
+        }
     }
 
     fn push_notification(
@@ -6594,12 +7224,22 @@ impl WorkspaceView {
             )
         };
         if self.config.session_archive.enabled {
+            let remote_host_id = self
+                .sessions
+                .iter()
+                .find(|session| session.id == tab.session_id)
+                .and_then(|session| match &session.endpoint {
+                    SessionEndpoint::RemoteDaemon { host_id } => Some(host_id.clone()),
+                    SessionEndpoint::Local => None,
+                });
             let kind = if let Some(root) = workspace_root
                 && tab.project_workspace_id.is_some()
             {
                 ClosedTabKind::Project { root }
             } else if let Some(host_id) = tab.ssh_host_id {
                 ClosedTabKind::Ssh { host_id }
+            } else if let Some(host_id) = remote_host_id {
+                ClosedTabKind::Remote { host_id, cwd }
             } else {
                 ClosedTabKind::Local { cwd }
             };
@@ -6704,6 +7344,9 @@ impl WorkspaceView {
             ClosedTabKind::Ssh { host_id } => {
                 self.pending_reopen = Some(closed);
                 self.connect_ssh_host(host_id, window, cx);
+            }
+            ClosedTabKind::Remote { host_id, cwd } => {
+                self.reopen_remote_tab(closed, host_id, cwd, window, cx);
             }
         }
         self.screen = WorkspaceScreen::Terminal;
@@ -7125,12 +7768,13 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<PaneView> {
-        let (command, context, cwd) = {
+        let (command, context, cwd, backend) = {
             let pane = source.read(cx);
             (
                 pane.session_command().cloned(),
                 pane.workspace_context().cloned(),
                 pane.current_cwd(),
+                pane.backend().clone(),
             )
         };
         if let (Some(command), Some(context)) = (command, context) {
@@ -7142,6 +7786,10 @@ impl WorkspaceView {
         }
         let config = self.config.clone();
         let services = Arc::clone(&self.services);
+        if backend.is_remote() {
+            return cx
+                .new(|cx| PaneView::new_remote_at_cwd(window, cx, config, services, backend, cwd));
+        }
         cx.new(|cx| PaneView::new_local_at_cwd(window, cx, config, services, cwd))
     }
 
@@ -10376,6 +11024,130 @@ impl WorkspaceView {
     }
 
     #[allow(clippy::cast_possible_truncation)]
+    /// Bottom-right transient alerts, matching the Rex connection-failure toast: rounded card,
+    /// danger-tinted title, detail line, optional Retry and a close button.
+    fn render_toasts(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let toasts = self.toasts.iter().cloned().collect::<Vec<_>>();
+        div()
+            .id("nexus-toasts")
+            .absolute()
+            .right(px(18.0))
+            .bottom(px(18.0))
+            .w(px(390.0))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .children(toasts.into_iter().map(|toast| {
+                let color = match toast.level {
+                    NotificationLevel::Info => Palette::accent(),
+                    NotificationLevel::Success => Palette::success(),
+                    NotificationLevel::Warning => Palette::warning(),
+                    NotificationLevel::Error => Palette::danger(),
+                };
+                let id = toast.id;
+                let action = toast.action.clone();
+                div()
+                    .id(("nexus-toast", usize::try_from(id).unwrap_or(usize::MAX)))
+                    .flex()
+                    .items_start()
+                    .gap_3()
+                    .p_3()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(rgba_opacity(color, 0.38))
+                    .bg(Palette::surface_raised())
+                    .shadow_lg()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(rgba_opacity(color, 0.18))
+                            .text_color(color)
+                            .text_size(px(11.0))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child("!"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(color)
+                                    .child(toast.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(Palette::muted())
+                                    .child(toast.detail.clone()),
+                            ),
+                    )
+                    .when_some(action, |this, action| {
+                        this.child(
+                            div()
+                                .id((
+                                    "nexus-toast-retry",
+                                    usize::try_from(id).unwrap_or(usize::MAX),
+                                ))
+                                .flex_shrink_0()
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .bg(rgba_opacity(color, 0.16))
+                                .text_color(color)
+                                .text_size(px(10.5))
+                                .hover(|this| this.bg(rgba_opacity(color, 0.28)))
+                                .child("Retry")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.dismiss_toast(id, cx);
+                                        this.run_toast_action(action.clone(), window, cx);
+                                    }),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id((
+                                "nexus-toast-close",
+                                usize::try_from(id).unwrap_or(usize::MAX),
+                            ))
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .px_1()
+                            .rounded_md()
+                            .text_color(Palette::faint())
+                            .text_size(px(13.0))
+                            .hover(|this| {
+                                this.bg(Palette::surface())
+                                    .text_color(Palette::foreground())
+                            })
+                            .child("×")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.dismiss_toast(id, cx);
+                                }),
+                            ),
+                    )
+            }))
+    }
+
     fn render_notifications(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let items = self
             .notifications
@@ -10457,7 +11229,10 @@ impl WorkspaceView {
                             NotificationLevel::Error => Palette::danger(),
                         };
                         div()
-                            .id(("notification", item.id as usize))
+                            .id((
+                                "notification",
+                                usize::try_from(item.id).unwrap_or(usize::MAX),
+                            ))
                             .flex()
                             .cursor_pointer()
                             .items_start()
@@ -12791,6 +13566,146 @@ impl WorkspaceView {
             );
         }
 
+        let mut remote_rows: Vec<AnyElement> = Vec::new();
+        if self.remote_add_open {
+            remote_rows.push(
+                div()
+                    .id("session-switcher-remote-add")
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_2()
+                    .rounded_md()
+                    .bg(Palette::surface())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        Input::new(&self.remote_add_label)
+                            .appearance(false)
+                            .text_size(px(11.5)),
+                    )
+                    .child(
+                        Input::new(&self.remote_add_endpoint)
+                            .appearance(false)
+                            .text_size(px(11.5)),
+                    )
+                    .child(div().text_size(px(9.5)).text_color(Palette::faint()).child(
+                        "ssh:// user@host, a local socket path, or https:// \
+                                 (TLS arrives after 157)",
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .id("remote-add-cancel")
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .text_color(Palette::muted())
+                                    .hover(|this| this.bg(Palette::background()))
+                                    .child("Cancel")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.close_remote_add(cx);
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("remote-add-submit")
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .bg(rgba_opacity(Palette::accent(), 0.22))
+                                    .text_color(Palette::accent())
+                                    .hover(|this| this.bg(rgba_opacity(Palette::accent(), 0.32)))
+                                    .child("Add host")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.accept_remote_add(window, cx);
+                                        }),
+                                    ),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        } else {
+            for (position, host) in self.remote_hosts.clone().into_iter().enumerate() {
+                let host_id = host.id.clone();
+                let connecting = self.remote_connecting.as_deref() == Some(host.id.as_str());
+                remote_rows.push(
+                    div()
+                        .id(("remote-host-row", position))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .h(px(34.0))
+                        .px_2()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .hover(|this| this.bg(rgba_opacity(Palette::accent(), 0.14)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.open_remote_session(&host_id, window, cx);
+                            }),
+                        )
+                        .child(tab_kind_icon(TabKindIcon::Ssh, 1, 1.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(host.label.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(9.5))
+                                .text_color(if connecting {
+                                    Palette::accent()
+                                } else {
+                                    Palette::faint()
+                                })
+                                .child(if connecting {
+                                    "Connecting…".to_owned()
+                                } else {
+                                    host.endpoint().unwrap_or("no endpoint").to_owned()
+                                }),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+
+        let remote_section = if remote_rows.is_empty() {
+            div().into_any_element()
+        } else {
+            div()
+                .child(
+                    div()
+                        .mt_2()
+                        .px_2()
+                        .pb_1()
+                        .text_size(px(9.5))
+                        .text_color(Palette::faint())
+                        .child("Remote"),
+                )
+                .child(div().flex().flex_col().children(remote_rows))
+                .into_any_element()
+        };
+
         let separator = div()
             .h(px(1.0))
             .my_1()
@@ -12878,6 +13793,7 @@ impl WorkspaceView {
                     .overflow_y_scrollbar()
                     .children(rows),
             )
+            .child(remote_section)
             .child(separator)
             .child(
                 div()
@@ -12915,6 +13831,7 @@ impl WorkspaceView {
             .child(
                 div()
                     .id("session-switcher-remote")
+                    .when(self.remote_add_open, |this| this.opacity(0.45))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -12937,8 +13854,7 @@ impl WorkspaceView {
                         MouseButton::Left,
                         cx.listener(|this, _, window, cx| {
                             cx.stop_propagation();
-                            this.session_switcher = None;
-                            this.open_hosts_manager(window, cx);
+                            this.open_remote_add(window, cx);
                         }),
                     ),
             )
@@ -17669,6 +18585,9 @@ impl Render for WorkspaceView {
             })
             .when(self.notifications_open, |this| {
                 this.child(self.render_notifications(cx))
+            })
+            .when(!self.toasts.is_empty(), |this| {
+                this.child(self.render_toasts(cx))
             })
             .when(self.pending_project_workspace.is_some(), |this| {
                 this.child(self.render_project_workspace_review(cx))

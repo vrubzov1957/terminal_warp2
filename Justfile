@@ -150,6 +150,10 @@ release:
 package-macos:
     ./scripts/package-macos.sh
 
+# Static Linux helper copied to remote servers by `nexus server install ssh://...`.
+linux-helper:
+    ./scripts/build-linux-helper.sh
+
 # Windows counterpart of package-macos: builds the release binary, stages a runnable
 # portable folder under dist/ and zips it. Guards itself against running on the wrong OS.
 package-windows:

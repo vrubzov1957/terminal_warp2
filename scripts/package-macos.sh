@@ -78,6 +78,17 @@ cp -R assets/themes "$CONTENTS/Resources/themes"
 cp -R assets/shell-integration "$CONTENTS/Resources/shell-integration"
 cp -R assets/skills "$CONTENTS/Resources/skills"
 
+# The Linux helper is what `nexus server install ssh://...` uploads. It is built separately with
+# scripts/build-linux-helper.sh so packaging the macOS app does not require a cross toolchain.
+# Missing artifacts are a warning: the CLI can still point at --daemon-binary or target/release.
+if [[ -d dist/linux-helper ]]; then
+  mkdir -p "$CONTENTS/Resources/linux"
+  cp -R dist/linux-helper/. "$CONTENTS/Resources/linux/"
+else
+  echo "Warning: dist/linux-helper is missing; remote-install will need --daemon-binary" >&2
+  echo "         optional fix: scripts/build-linux-helper.sh" >&2
+fi
+
 # Local command tips are progressive enhancement. If the pinned Cactus/Needle
 # artifacts were prepared, bundle them; otherwise the app remains fully usable
 # and logs that the optional backend is unavailable.

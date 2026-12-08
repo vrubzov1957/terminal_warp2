@@ -427,6 +427,8 @@ fn main() {
     let mut data_dir: Option<std::path::PathBuf> = None;
     let mut socket_override: Option<String> = None;
     let mut log_file: Option<std::path::PathBuf> = None;
+    let mut print_endpoint = false;
+    let mut print_endpoint_file: Option<std::path::PathBuf> = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -452,13 +454,22 @@ fn main() {
             "--idle-timeout" => {
                 index += 1;
                 if let Some(seconds) = args.get(index).and_then(|value| value.parse::<u64>().ok()) {
+                    // `0` is the documented "never stop" value used by the remote systemd unit.
                     idle_timeout = Duration::from_secs(seconds);
+                }
+            }
+            "--print-endpoint" => print_endpoint = true,
+            "--print-endpoint-file" => {
+                index += 1;
+                if let Some(path) = args.get(index) {
+                    print_endpoint_file = Some(std::path::PathBuf::from(path));
                 }
             }
             "--help" | "-h" => {
                 println!(
                     "nexus-daemon [run] [--data-dir PATH] [--socket PATH] [--log-file PATH] \
-                     [--idle-timeout SECONDS]"
+                     [--idle-timeout SECONDS] [--print-endpoint] \
+                     [--print-endpoint-file PATH]"
                 );
                 return;
             }
@@ -483,6 +494,23 @@ fn main() {
         paths.endpoint = endpoint;
         // `--socket` means the caller owns the endpoint directory; do not remove it on exit.
         paths.endpoint_directory = None;
+    }
+    if print_endpoint {
+        // Remote clients use this to point `ssh -L` at the right socket without guessing the
+        // hashed data-directory path. A `--socket` value wins; otherwise the installer's marker
+        // file records the stable path used by the systemd unit. Keep stdout to one line.
+        let endpoint = if paths.endpoint_directory.is_none() {
+            paths.endpoint.clone()
+        } else {
+            print_endpoint_file
+                .or_else(default_endpoint_marker)
+                .and_then(|path| std::fs::read_to_string(path).ok())
+                .map(|value| value.lines().next().unwrap_or_default().trim().to_owned())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| paths.endpoint.clone())
+        };
+        println!("{endpoint}");
+        return;
     }
     if let Err(error) = paths.ensure_directory() {
         eprintln!("nexus-daemon: cannot create data directory: {error}");
@@ -588,7 +616,7 @@ fn run(paths: &DaemonPaths, idle_timeout: Duration) -> Result<(), Box<dyn std::e
             .read()
             .values()
             .any(|pane| pane.alive.load(Ordering::Acquire));
-        if no_clients && no_alive {
+        if no_clients && no_alive && state.idle_timeout > Duration::ZERO {
             let since = idle_since.get_or_insert_with(Instant::now);
             if since.elapsed() >= state.idle_timeout {
                 info!("idle timeout reached; stopping nexus-daemon");
@@ -606,6 +634,16 @@ fn run(paths: &DaemonPaths, idle_timeout: Duration) -> Result<(), Box<dyn std::e
     nexus_output_store::flush_global();
     info!("nexus-daemon stopped");
     Ok(())
+}
+
+/// Stable descriptor written by `nexus server install` on a remote host. The daemon reads it only
+/// for `--print-endpoint`; it never changes which socket `run` binds.
+fn default_endpoint_marker() -> Option<std::path::PathBuf> {
+    if let Some(path) = std::env::var_os("NEXUS_ENDPOINT_FILE") {
+        return Some(std::path::PathBuf::from(path));
+    }
+    std::env::var_os("HOME")
+        .map(|home| std::path::PathBuf::from(home).join(".config/nexus/remote-endpoint"))
 }
 
 fn remove_stale_endpoint(paths: &DaemonPaths) -> io::Result<()> {
@@ -1092,6 +1130,16 @@ fn spawn_pane(
             environment,
             environment_remove,
         } => {
+            // A remote client does not know this account's home. An empty cwd is the explicit
+            // "start in the daemon's home" request, not the filesystem root.
+            let cwd = if cwd.as_os_str().is_empty() {
+                std::env::var_os("HOME")
+                    .map(std::path::PathBuf::from)
+                    .or_else(|| std::env::current_dir().ok())
+                    .unwrap_or_else(|| std::path::PathBuf::from("/"))
+            } else {
+                cwd
+            };
             let command = ShellProfile::local_workspace(
                 &shell,
                 cwd,

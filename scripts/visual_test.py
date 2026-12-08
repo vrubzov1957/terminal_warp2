@@ -153,6 +153,42 @@ def seed_ssh_keys(home: Path, source: Path) -> None:
             destination.chmod(0o600)
 
 
+def seed_remote_host(home: Path, spec: str) -> None:
+    """Write one Nexus remote-host entry into the isolated `hosts.json`.
+
+    `spec` is `label=endpoint`, where the endpoint is `ssh://user@host` (or a socket path).
+    """
+    import json
+    import uuid
+
+    label, _, endpoint = spec.partition("=")
+    if not label or not endpoint:
+        raise SystemExit(f"invalid --seed-remote-host {spec!r}; expected label=endpoint")
+    data = (
+        home
+        / "Library"
+        / "Application Support"
+        / "dev.nexus.NexusTerminal"
+    )
+    data.mkdir(parents=True, exist_ok=True)
+    path = data / "hosts.json"
+    inventory = {"schema_version": 1, "hosts": []}
+    if path.is_file():
+        try:
+            inventory = json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            inventory = {"schema_version": 1, "hosts": []}
+    inventory.setdefault("hosts", []).append(
+        {
+            "id": str(uuid.uuid4()),
+            "label": label,
+            "endpoints": [endpoint],
+            "created_at_ms": 0,
+        }
+    )
+    path.write_text(json.dumps(inventory, indent=2) + "\n", encoding="utf-8")
+
+
 def seed_ssh_host(home: Path, spec: str) -> None:
     """Write one managed file-backed host into the isolated app data directory.
 
@@ -676,6 +712,13 @@ def main() -> int:
         help="copy SSH config/known_hosts/private keys from this directory into the isolated HOME",
     )
     parser.add_argument(
+        "--seed-remote-host",
+        action="append",
+        default=[],
+        metavar="LABEL=ENDPOINT",
+        help="write one Nexus remote host into the isolated HOME hosts.json (repeatable)",
+    )
+    parser.add_argument(
         "--seed-ssh-host",
         action="append",
         default=[],
@@ -819,6 +862,8 @@ def main() -> int:
         seed_ssh_keys(home, Path(args.seed_ssh).expanduser())
     for spec in args.seed_ssh_host:
         seed_ssh_host(home, spec)
+    for spec in args.seed_remote_host:
+        seed_remote_host(home, spec)
     seeded_project_workspaces = [
         str(seed_project_workspace(home, spec)) for spec in args.seed_project_workspace
     ]

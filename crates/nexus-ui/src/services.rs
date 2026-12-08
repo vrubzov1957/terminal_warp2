@@ -25,6 +25,9 @@ pub enum SessionBackend {
     InProc,
     /// Background daemon: the GUI attaches by stable `pane_key`.
     Daemon(nexus_client::DaemonClient),
+    /// A `nexus-daemon` on a remote host reached through the user's `ssh` tunnel. The protocol is
+    /// identical; only the transport and the host inventory entry differ.
+    Remote(nexus_client::DaemonClient),
 }
 
 impl SessionBackend {
@@ -32,13 +35,18 @@ impl SessionBackend {
     pub fn daemon(&self) -> Option<&nexus_client::DaemonClient> {
         match self {
             Self::InProc => None,
-            Self::Daemon(client) => Some(client),
+            Self::Daemon(client) | Self::Remote(client) => Some(client),
         }
     }
 
     #[must_use]
     pub fn is_daemon(&self) -> bool {
-        matches!(self, Self::Daemon(_))
+        !matches!(self, Self::InProc)
+    }
+
+    #[must_use]
+    pub fn is_remote(&self) -> bool {
+        matches!(self, Self::Remote(_))
     }
 }
 
@@ -64,6 +72,12 @@ pub struct AppServices {
     /// Mutable so the in-app Background Sessions commands can switch between inproc and a live
     /// daemon without restarting the GUI. Existing panes keep the backend they attached with.
     session_backend: std::sync::Arc<RwLock<SessionBackend>>,
+    /// Remote host inventory shared with the `nexus hosts` CLI.
+    pub remote_hosts: nexus_client::RemoteHostStore,
+    /// One tunnel/client per remote host id. A failed client is replaced on the next attempt.
+    remote_clients: std::sync::Arc<
+        parking_lot::Mutex<std::collections::HashMap<String, nexus_client::DaemonClient>>,
+    >,
     pub(crate) desktop_notifications: DesktopNotificationService,
 }
 
@@ -94,6 +108,13 @@ impl AppServices {
         let session_topology = SessionTopologyStore::open_default();
         let session_backend =
             nexus_client::global().map_or(SessionBackend::InProc, SessionBackend::Daemon);
+        let remote_hosts = nexus_client::RemoteHostStore::open_default().unwrap_or_else(|error| {
+            tracing::warn!(%error, "remote host inventory is unavailable");
+            nexus_client::RemoteHostStore::at(nexus_domain::AppConfig::data_dir().map_or_else(
+                |_| std::path::PathBuf::from("hosts.json"),
+                |directory| directory.join("hosts.json"),
+            ))
+        });
         let desktop_notifications = DesktopNotificationService::new();
         let mcp_runtime = match start_local_server(config.mcp.server.clone(), context.clone()) {
             Ok(runtime) => runtime,
@@ -121,8 +142,39 @@ impl AppServices {
             mcp_runtime,
             session_topology,
             session_backend: std::sync::Arc::new(RwLock::new(session_backend)),
+            remote_hosts,
+            remote_clients: std::sync::Arc::new(parking_lot::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
             desktop_notifications,
         }
+    }
+
+    /// Return a live remote client for `host`, opening a fresh `ssh -L` tunnel when the cached
+    /// one is closed or dead. This blocks on ssh and must run off the UI thread.
+    pub fn remote_client(
+        &self,
+        host: &nexus_client::RemoteHost,
+    ) -> Result<nexus_client::DaemonClient, nexus_client::DaemonError> {
+        if let Some(client) = self.remote_clients.lock().get(&host.id).cloned()
+            && client.status().is_ok()
+        {
+            return Ok(client);
+        }
+        self.remote_clients.lock().remove(&host.id);
+        let endpoint = host.endpoint().ok_or_else(|| {
+            nexus_client::DaemonError::Unavailable(format!("host {} has no endpoint", host.label))
+        })?;
+        let client = nexus_client::connect_endpoint(endpoint, "nexus-terminal")?;
+        self.remote_clients
+            .lock()
+            .insert(host.id.clone(), client.clone());
+        Ok(client)
+    }
+
+    /// Forget a cached tunnel so the next attempt opens a new one.
+    pub fn invalidate_remote(&self, host_id: &str) {
+        self.remote_clients.lock().remove(host_id);
     }
 
     /// Snapshot the backend for a new pane. Existing panes keep their own handles, so switching

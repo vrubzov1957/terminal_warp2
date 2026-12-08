@@ -4,6 +4,13 @@
 //! not depend on `nexus-ui` or GPUI: a headless test or a future remote transport can use the same
 //! client.
 
+pub mod remote;
+
+pub use remote::{
+    HostCheck, RemoteError, RemoteHost, RemoteHostStore, SshEndpoint, check_hosts,
+    connect_endpoint, connect_remote, host_matches, looks_like_endpoint,
+};
+
 use flume::{Receiver, Sender};
 use nexus_domain::{BlockId, CommandSource, ProjectionSnapshot, TerminalDimensions};
 use nexus_ipc::{
@@ -258,6 +265,8 @@ struct DaemonInner {
     next_id: AtomicU64,
     welcome: Welcome,
     closed: Arc<AtomicBool>,
+    /// Present for a client reached through `ssh -L`; closing the client closes the tunnel.
+    tunnel: Option<Arc<remote::SshTunnel>>,
 }
 
 /// Result of a blocking `WaitPane` request. `exit_code` is the child's code when the program
@@ -370,6 +379,14 @@ impl DaemonClient {
     /// Connect with a distinct client name so the daemon log and `nexus inspect` can tell the CLI
     /// apart from the GUI. The protocol is identical.
     pub fn connect_to_as(endpoint: &str, client_name: &str) -> Result<Self, DaemonError> {
+        Self::connect_to_as_with_tunnel(endpoint, client_name, None)
+    }
+
+    pub(crate) fn connect_to_as_with_tunnel(
+        endpoint: &str,
+        client_name: &str,
+        tunnel: Option<Arc<remote::SshTunnel>>,
+    ) -> Result<Self, DaemonError> {
         let mut stream = platform::connect(endpoint)?;
         platform::set_read_timeout(&stream, Some(HANDSHAKE_TIMEOUT))?;
         platform::set_write_timeout(&stream, Some(HANDSHAKE_TIMEOUT))?;
@@ -423,6 +440,7 @@ impl DaemonClient {
             next_id: AtomicU64::new(1),
             welcome,
             closed: Arc::clone(&closed),
+            tunnel,
         });
 
         spawn_writer_thread(stream, writer_rx);
@@ -436,6 +454,9 @@ impl DaemonClient {
         self.inner.closed.store(true, Ordering::Release);
         if let Some(socket) = self.inner.socket.lock().take() {
             let _ = platform::shutdown_stream(&socket);
+        }
+        if let Some(tunnel) = &self.inner.tunnel {
+            tunnel.kill();
         }
         self.inner.pending.lock().clear();
     }

@@ -1,4 +1,4 @@
-.PHONY: bootstrap setup-cactus static fmt check test clippy qa run release package-macos icons icons-check
+.PHONY: bootstrap setup-cactus static fmt check test clippy qa run release package-macos linux-helper icons icons-check
 
 bootstrap:
 	./scripts/bootstrap-macos.sh
@@ -22,6 +22,8 @@ release:
 	./scripts/cargo-nexus.sh build -p nexus-app --release
 package-macos:
 	./scripts/package-macos.sh
+linux-helper:
+	./scripts/build-linux-helper.sh
 icons:
 	uv run --project tools/icons python tools/icons/generate_icons.py
 icons-check:

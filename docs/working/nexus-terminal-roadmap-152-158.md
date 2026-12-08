@@ -2,8 +2,9 @@
 
 > **Document status: ACTIVE — 152 (`7c86022`), 153 (`f5758ee`, CI follow-ups `1864961`/`87d8c46`),
 > 154 (Rex feel, `05c98c5`), 155 and 156 are closed; 156A (CLI, `eded8d6` + `0ea7afe`) is closed.
-> 156B (tray) and 156C (daemon-owned layout + CLI mutation) are planned; 157 (remote) and 158
-> (cleanup) remain planned.**
+> 156B (tray) and 156C (daemon-owned layout + CLI mutation) are planned; 157 (remote) is
+> partially delivered (transport, install, CLI/GUI sessions, restore, Retry toast); 158 (cleanup)
+> remains planned.**
 > Written 2026-12-07 after `f8f5d26` (151 + split follow-up); revalidated after 152 and 156A. Each
 > iteration gets its own working document (152–158 exist, plus the 156A/B/C companions) and its own
 > report/ADR. Dates are expressed as order and effort, not calendar promises; a gate that fails
@@ -188,14 +189,18 @@ Rules:
   migration; protocol bump; no orphan/duplicate panes; 152 split feel and 155/156 restore tests pass.
 - Effort: 1–2 focused weeks. Recommended before 157. Do not fold into 158.
 
-### 157 — Remote sessions over SSH
+### 157 — Remote sessions over SSH (PARTIAL, in progress)
 
-- Working doc: `nexus-terminal-iteration-157-working.md`.
-- Goal: remote daemon via `ssh ... nexus-daemon stdio-bridge`; install/update over SFTP; reconnect;
-  traffic policy.
-- Exit gate: forced drop → reattach with the same screen; linger warning; classic SSH fallback;
-  budgets over a 50 ms RTT link.
-- Effort: 2–3 iterations.
+- Working doc: `nexus-terminal-iteration-157-working.md`; ADR-0051.
+- Delivered: `ssh -L` transport; `nexus-daemon --print-endpoint`; static Linux helper build and
+  bundle resource; `nexus server install|uninstall ssh://...` (copy + systemd user unit + linger);
+  `nexus hosts add|list|remove|check`; `--server`/`-S` label; remote `status|ls|capture|send`;
+  GUI add dialog, remote switcher rows, remote session/tab, dormant restore and danger toast with
+  Retry. Live-verified on an Ubuntu 24.04 x86_64 host.
+- Remaining: automatic reconnect/backoff, `aarch64` helper verification, remote checksum, TLS,
+  Windows server and the 50 ms RTT budget. Remote layout mutation remains 156C.
+- Excluded from 157: `nexus new|run|split` (156C), queue/traffic telemetry (measure after
+  reconnect), project workspaces on remote roots (later).
 
 ### 158 — Post-flip cleanup, performance and the deferred Settings window
 

@@ -14,6 +14,7 @@ mod target;
 use clap::{Args, Parser, Subcommand};
 use context::{Context, parse_duration};
 use error::Result;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 use target::Selection;
@@ -30,8 +31,8 @@ struct Cli {
     /// Machine-readable output. JSON is compact in a pipe and pretty in a terminal.
     #[arg(long, global = true)]
     json: bool,
-    /// Daemon endpoint (defaults to `NEXUS_SERVER`, then the local daemon path).
-    #[arg(long, global = true, value_name = "ENDPOINT")]
+    /// Daemon endpoint or host label (defaults to `NEXUS_SERVER`, then the local daemon path).
+    #[arg(long, short = 'S', global = true, value_name = "SERVER")]
     server: Option<String>,
     #[command(subcommand)]
     command: Command,
@@ -109,10 +110,15 @@ enum Command {
         #[arg(long)]
         frames: bool,
     },
-    /// Manage the local daemon.
+    /// Manage the local or remote daemon.
     Server {
         #[command(subcommand)]
         command: ServerCommand,
+    },
+    /// List or change the remote hosts reachable with `--server`.
+    Hosts {
+        #[command(subcommand)]
+        command: Option<HostsCommand>,
     },
     /// Generate shell completion.
     Completion {
@@ -129,6 +135,44 @@ enum ServerCommand {
     Status,
     /// Stop the daemon and end every pane it owns.
     Stop,
+    /// Install or update the helper on a remote Linux host over ssh.
+    Install {
+        /// Remote endpoint: ssh://[user@]host[:port].
+        endpoint: Option<String>,
+        /// Host label to add to the inventory (defaults to the ssh destination).
+        #[arg(long)]
+        label: Option<String>,
+        /// Static Linux nexus-daemon binary; defaults to the app bundle or target/release.
+        #[arg(long, value_name = "PATH")]
+        daemon_binary: Option<PathBuf>,
+        /// Start the service on login instead of at boot (accepted for parity).
+        #[arg(long)]
+        user: bool,
+        /// Do not prompt (installs are non-interactive today).
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Stop and remove the helper and user service from a remote host.
+    Uninstall {
+        /// Remote endpoint: ssh://[user@]host[:port].
+        endpoint: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum HostsCommand {
+    /// List the remote hosts.
+    List,
+    /// Add a host. Endpoints are tried in order.
+    Add {
+        label: String,
+        #[arg(value_name = "ENDPOINT", required = true)]
+        endpoints: Vec<String>,
+    },
+    /// Remove a host by label, id or endpoint.
+    Remove { target: String },
+    /// Test every stored host.
+    Check,
 }
 
 #[derive(Args, Debug, Default, Clone)]
@@ -221,6 +265,32 @@ fn run(context: &Context, command: Command) -> Result<i32> {
             ServerCommand::Start => commands::server::start(context),
             ServerCommand::Status => commands::status::run(context),
             ServerCommand::Stop => commands::server::stop(context),
+            ServerCommand::Install {
+                endpoint,
+                label,
+                daemon_binary,
+                user,
+                yes: _,
+            } => commands::server::install(
+                context,
+                &commands::server::InstallOptions {
+                    endpoint,
+                    label,
+                    daemon_binary,
+                    user_only: user,
+                },
+            ),
+            ServerCommand::Uninstall { endpoint } => {
+                commands::server::uninstall(context, &endpoint)
+            }
+        },
+        Command::Hosts { command } => match command.unwrap_or(HostsCommand::List) {
+            HostsCommand::List => commands::hosts::list(context),
+            HostsCommand::Add { label, endpoints } => {
+                commands::hosts::add(context, &label, &endpoints)
+            }
+            HostsCommand::Remove { target } => commands::hosts::remove(context, &target),
+            HostsCommand::Check => commands::hosts::check(context),
         },
         Command::Completion { shell } => {
             commands::misc::completion(shell);

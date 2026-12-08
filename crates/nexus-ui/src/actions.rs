@@ -439,6 +439,7 @@ pub fn dispatch_named_action(name: &str, window: &mut Window, cx: &mut App) -> b
         return true;
     }
     match name {
+        "open-session-switcher" => window.dispatch_action(Box::new(OpenSessionSwitcher), cx),
         "toggle-cwd-filter" => window.dispatch_action(Box::new(ToggleCwdFilter), cx),
         "toggle-repository-filter" => {
             window.dispatch_action(Box::new(ToggleRepositoryFilter), cx);

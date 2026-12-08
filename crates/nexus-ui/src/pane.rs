@@ -4895,6 +4895,9 @@ impl PathValidationCache {
 pub struct PaneView {
     config: AppConfig,
     services: Arc<AppServices>,
+    /// Backend captured at construction. A remote pane keeps its `ssh -L` client when the
+    /// global backend later switches between local daemon and in-process.
+    backend: SessionBackend,
     /// Stable identity shared with the daemon and persisted in the topology, so a relaunch
     /// reattaches the same live PTY instead of spawning a new one.
     pane_key: String,
@@ -5276,18 +5279,36 @@ fn spawn_pane_io(
     backend: &SessionBackend,
     config: &AppConfig,
     pane_key: &str,
+    cwd: PathBuf,
     session_command: Option<SessionCommand>,
     meta: PaneMeta,
 ) -> Result<PaneSpawnOutcome, String> {
     if let Some(client) = backend.daemon() {
-        // Clone so the original `SessionCommand` (and its cached shell-bootstrap `TempDir` guard)
-        // stays alive until the daemon has spawned the process. `pane_spawn_spec` cannot carry the
-        // guard across the IPC boundary.
-        let spec = pane_spawn_spec(config, session_command.clone());
         let launch = TerminalLaunchSettings {
             scrollback_lines: config.terminal.scrollback_lines,
             max_live_lines: config.blocks.max_live_lines,
             vt_engine: config.terminal.vt_engine,
+        };
+        let spec = if backend.is_remote() {
+            // A remote shell is resolved by the remote daemon from its own account, not from the
+            // client's shell configuration. An empty cwd means "the daemon's home".
+            PaneSpawnSpec::LocalShell {
+                shell: nexus_domain::ShellConfig::default(),
+                cwd,
+                environment: Vec::new(),
+                environment_remove: Vec::new(),
+            }
+        } else {
+            // Clone so the original `SessionCommand` (and its cached shell-bootstrap `TempDir`
+            // guard) stays alive until the daemon has spawned the process. `pane_spawn_spec`
+            // cannot carry the guard across the IPC boundary.
+            let mut spec = pane_spawn_spec(config, session_command.clone());
+            if let PaneSpawnSpec::LocalShell { cwd: spec_cwd, .. } = &mut spec
+                && spec_cwd.as_os_str().is_empty()
+            {
+                *spec_cwd = cwd;
+            }
+            spec
         };
         match client.attach_or_create(
             pane_key,
@@ -5303,8 +5324,13 @@ fn spawn_pane_io(
                     daemon: true,
                 });
             }
+            Err(error) if backend.is_remote() => {
+                // Never turn a failed remote attach into a local shell: the user asked for the
+                // remote host, and a silent local pane would be a data-loss surprise.
+                return Err(format!("remote session failed: {error}"));
+            }
             Err(error) => {
-                // A daemon that died after launch must not make new tabs fail. The pane runs
+                // A local daemon that died after launch must not make new tabs fail. The pane runs
                 // in-process for this attempt; the Background Sessions commands can repair the
                 // daemon for later panes.
                 tracing::warn!(
@@ -5313,6 +5339,9 @@ fn spawn_pane_io(
                 );
             }
         }
+    }
+    if backend.is_remote() {
+        return Err("remote session has no daemon client".to_owned());
     }
     match session_command {
         Some(command) => SessionManager::spawn_command(config, command),
@@ -5351,6 +5380,64 @@ impl PaneView {
         Self::new_with_command(
             window, cx, config, services, command, None, None, None, None, None, true,
         )
+    }
+
+    /// A shell owned by `nexus-daemon` on a remote host. `cwd` is a path on that host; an empty
+    /// path asks the daemon to start in its own home directory.
+    pub fn new_remote_at_cwd(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        config: AppConfig,
+        services: Arc<AppServices>,
+        backend: SessionBackend,
+        cwd: PathBuf,
+    ) -> Self {
+        let mut view = Self::new_with_command_and_backend(
+            window,
+            cx,
+            config,
+            services,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            true,
+            Some(backend),
+        );
+        view.session_start_cwd = cwd;
+        view
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_restored_remote(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        config: AppConfig,
+        services: Arc<AppServices>,
+        backend: SessionBackend,
+        cwd: PathBuf,
+        tab_lineage_id: TabLineageId,
+        restored_context: RestoredSessionContext,
+        pane_key: Option<String>,
+    ) -> Self {
+        let mut view = Self::new_with_command_and_backend(
+            window,
+            cx,
+            config,
+            services,
+            None,
+            None,
+            Some(tab_lineage_id),
+            Some(restored_context),
+            None,
+            pane_key,
+            true,
+            Some(backend),
+        );
+        view.session_start_cwd = cwd;
+        view
     }
 
     pub fn new_ssh(
@@ -5539,7 +5626,7 @@ impl PaneView {
     fn new_with_command(
         window: &mut Window,
         cx: &mut Context<Self>,
-        mut config: AppConfig,
+        config: AppConfig,
         services: Arc<AppServices>,
         session_command: Option<SessionCommand>,
         workspace_context: Option<WorkspacePaneContext>,
@@ -5549,6 +5636,38 @@ impl PaneView {
         pane_key: Option<String>,
         spawn_session: bool,
     ) -> Self {
+        Self::new_with_command_and_backend(
+            window,
+            cx,
+            config,
+            services,
+            session_command,
+            workspace_context,
+            tab_lineage_id,
+            restored_context,
+            archived_state,
+            pane_key,
+            spawn_session,
+            None,
+        )
+    }
+
+    #[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
+    fn new_with_command_and_backend(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        mut config: AppConfig,
+        services: Arc<AppServices>,
+        session_command: Option<SessionCommand>,
+        workspace_context: Option<WorkspacePaneContext>,
+        tab_lineage_id: Option<TabLineageId>,
+        restored_context: Option<RestoredSessionContext>,
+        archived_state: Option<(ProjectionSnapshot, String)>,
+        pane_key: Option<String>,
+        spawn_session: bool,
+        backend_override: Option<SessionBackend>,
+    ) -> Self {
+        let backend = backend_override.unwrap_or_else(|| services.session_backend());
         let pane_key = pane_key.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let terminal_fallback_fonts = apply_runtime_terminal_font_fallback(&mut config, window);
         if let Some(context) = workspace_context.as_ref()
@@ -5640,6 +5759,7 @@ impl PaneView {
             session_start_cwd,
             config: config.clone(),
             services,
+            backend,
             pane_key,
             session: None,
             resolved_shell_family: None,
@@ -5842,7 +5962,8 @@ impl PaneView {
             );
             let (spawn_tx, spawn_rx) = flume::bounded(1);
             let spawn_config = config.clone();
-            let backend = view.services.session_backend();
+            let backend = view.backend.clone();
+            let spawn_cwd = view.session_start_cwd.clone();
             let spawn_services = Arc::clone(&view.services);
             let spawn_pane_key = view.pane_key.clone();
             let restored_title = view
@@ -5862,11 +5983,15 @@ impl PaneView {
                         &backend,
                         &spawn_config,
                         &spawn_pane_key,
+                        spawn_cwd,
                         session_command,
                         spawn_meta,
                     )
                     .map(|outcome| {
-                        if daemon_requested && !outcome.daemon {
+                        // A local daemon failure may fall back to in-process panes; a remote
+                        // failure must stay an error, otherwise a remote session silently becomes
+                        // a local shell.
+                        if daemon_requested && !outcome.daemon && !backend.is_remote() {
                             spawn_services.set_session_backend(SessionBackend::InProc);
                         }
                         outcome.io
@@ -7130,6 +7255,12 @@ impl PaneView {
         &self.pane_key
     }
 
+    /// Backend this pane attached with. A split/duplicate copies it so a remote pane stays remote.
+    #[must_use]
+    pub fn backend(&self) -> &SessionBackend {
+        &self.backend
+    }
+
     /// Attach this pane to its workspace session and publish the presentation metadata to the
     /// daemon. Returns `true` when the identity actually changed, so callers can avoid redundant
     /// updates. Nothing is sent for in-process panes.
@@ -7479,7 +7610,7 @@ impl PaneView {
         // metadata and the 26 MB JSON shrinks to a few hundred kilobytes. A block whose import
         // fails keeps its in-memory output, so an unavailable database never loses the archive.
         migrate_restored_output_to_store(&mut snapshot.blocks);
-        if self.services.session_backend().is_daemon() {
+        if self.backend.is_daemon() {
             // In daemon mode the server owns session history. It reads the same topology archive,
             // marks the old running block interrupted and merges that history into the first
             // snapshot it broadcasts. Seeding the GUI copy as well would duplicate the archive

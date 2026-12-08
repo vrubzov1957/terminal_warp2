@@ -1,7 +1,7 @@
 //! Connection and output context shared by every command.
 
 use crate::error::{CliError, Result};
-use nexus_client::DaemonClient;
+use nexus_client::{DaemonClient, RemoteHostStore, connect_endpoint, looks_like_endpoint};
 use nexus_ipc::paths::DaemonPaths;
 use serde::Serialize;
 use std::{
@@ -21,12 +21,22 @@ pub struct Context {
 
 impl Context {
     pub fn new(json: bool, server: Option<String>) -> Result<Self> {
-        let endpoint = match server.clone().or_else(|| {
+        let requested = server.clone().or_else(|| {
             env::var("NEXUS_SERVER")
                 .ok()
                 .filter(|value| !value.is_empty())
-        }) {
-            Some(endpoint) => endpoint,
+        });
+        let endpoint = match requested {
+            Some(value) if looks_like_endpoint(&value) => value,
+            Some(label) => RemoteHostStore::open_default()
+                .ok()
+                .and_then(|store| store.resolve(&label))
+                .ok_or_else(|| {
+                    CliError::Target(format!(
+                        "no host named {label:?}; add it with `nexus hosts add {label} \
+                         ssh://user@host` or pass an ssh:// endpoint"
+                    ))
+                })?,
             None => {
                 DaemonPaths::resolve()
                     .map_err(|error| {
@@ -47,18 +57,26 @@ impl Context {
     /// Attach to a running daemon. Never starts one: a missing daemon is exit 4 with an
     /// actionable message, which is what scripts and agents need.
     pub fn connect(&self) -> Result<DaemonClient> {
-        DaemonClient::connect_to_as(&self.endpoint, CLIENT_NAME).map_err(|error| {
-            CliError::Unavailable(format!(
-                "cannot reach the Nexus daemon at {}: {error}. Start Nexus Terminal or run \
-                 `nexus server start`",
-                self.endpoint
-            ))
+        connect_endpoint(&self.endpoint, CLIENT_NAME).map_err(|error| {
+            if self.endpoint.starts_with("ssh://") {
+                CliError::Unavailable(format!(
+                    "cannot reach the remote Nexus daemon at {}: {error}. Install or update the \
+                     helper with `nexus server install {}`",
+                    self.endpoint, self.endpoint
+                ))
+            } else {
+                CliError::Unavailable(format!(
+                    "cannot reach the Nexus daemon at {}: {error}. Start Nexus Terminal or run \
+                     `nexus server start`",
+                    self.endpoint
+                ))
+            }
         })
     }
 
     /// Start a local daemon when none is running. Only `nexus server start` uses this.
     pub fn connect_or_start(&self) -> Result<DaemonClient> {
-        if self.server.is_some() {
+        if self.server.is_some() || self.endpoint.starts_with("ssh://") {
             return self.connect();
         }
         DaemonClient::connect_or_spawn().map_err(|error| {
