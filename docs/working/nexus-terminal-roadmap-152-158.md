@@ -1,8 +1,8 @@
 # Roadmap: iterations 152–158 (after 151 + follow-up)
 
 > **Document status: ACTIVE — 152 (`7c86022`) and 153 (`f5758ee`, CI follow-ups `1864961`/`87d8c46`)
-> are closed; 154 (Rex feel) is implemented locally and is pending commit. The sessions/daemon arc
-> (155–157) follows; 158 carries the cleanup plus the one explicitly deferred Settings window.**
+> are closed; 154 (Rex feel, `05c98c5`) is closed. The sessions/daemon arc (155–157) follows; 158
+> carries the cleanup plus the one explicitly deferred Settings window.**
 > Written 2026-12-07 after `f8f5d26` (151 + split follow-up); revalidated after 152. Each iteration
 > gets its own working document (152–157 exist) and its own report/ADR. Dates are expressed as order
 > and effort, not calendar promises; a gate that fails moves the iteration, it does not get skipped.
@@ -20,11 +20,11 @@ splits, click-focus ownership, the opt-in (`side-panel` feature) right panel, an
 latency pass. The default product build has no side panel; SSH goes through the full-screen Hosts
 page.
 
-Iteration 154 (Rex feel) is implemented in the working tree, not yet committed: line scrolling with
-the corrected direction and row grid, the 41 Rex themes in `assets/themes/nexus-themes.json`,
-Merino defaults with System/Light/Dark, and the Rex Settings layout in a full-window screen. The
-separate Settings **OS window** hit the 154 fallback gate; it is the single carried-over feature and
-is planned as 158-A in `nexus-terminal-iteration-158-working.md`.
+Iteration 154 (Rex feel, `05c98c5`) is closed: line scrolling with the corrected direction and row
+grid, the 41 Rex themes in `assets/themes/nexus-themes.json`, Merino defaults with
+System/Light/Dark, and the Rex Settings layout in a full-window screen. The separate Settings **OS
+window** hit the 154 fallback gate; it is the single carried-over feature and is planned as 158-A in
+`nexus-terminal-iteration-158-working.md`.
 
 Items from 151 and earlier that still have a home:
 

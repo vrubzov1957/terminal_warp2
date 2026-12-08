@@ -1,8 +1,9 @@
 # Working document: iteration 154 — Rex feel: line scrolling, Rex settings and themes
 
-> **Document status: IN PROGRESS.** Started 2026-12-08 after 153 was closed.
+> **Document status: CLOSED (commit `05c98c5`).** Started 2026-12-08 after 153 was closed.
 > Last implementation update: 2026-12-08, Stage 2/3 (settings shell, Themes rails, typography,
-> pane chrome, line-scroll handler). See section 13 for the state table and verification log.
+> pane chrome, line-scroll handler, row grid and wheel direction). See section 13 for the state
+> table and verification log.
 > Input: the shipped Rex app (Superlogical, libghostty core), its docs, the local settings
 > screenshots in `tmp/rex_settings/`, the color reference `tmp/rex-color-themes.md` +
 > `tmp/rex-color-themes.json`, and the current tree (`WorkspaceScreen::Settings`,
