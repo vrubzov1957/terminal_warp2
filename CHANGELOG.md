@@ -1,3 +1,12 @@
+# Iteration 156A — `nexus` CLI
+
+- **A thin `nexus` client now controls the daemon without the GUI.** New `crates/nexus-cli` binary (no GPUI, no PTY) with `version`, `status`, `whoami`, `ls [--panes]`, `inspect`, `send [--submit]`, `send-key`, `capture [text|html|vt]`, `wait`, `events [--json]`, `server start|status|stop` and `completion`. All requests use the same `nexus-ipc` protocol as the app.
+- **Stable automation contract.** Immutable ids are printed in full in JSON; target resolution is exact id → case-insensitive label → 1-based position → unique suffix (≥4 chars) and ambiguity exits `3` before mutation. Exit codes: `0` success, `1` command error, `2` bad command line, `3` target, `4` daemon unavailable. `events --json` is NDJSON flushed per line; `wait` returns the child's exit code.
+- **Read-only daemon operations.** `CapturePane` returns the viewport, active block and snapshot without attaching, stealing resize ownership or changing focus. `Subscribe` streams lifecycle events without viewport traffic unless `--frames` is requested. `WaitPane` keeps the last exit code, so waiting after a fast command still works. Protocol version is now 2.
+- **Context and PATH.** Daemon-owned shells export `NEXUS_PANE_KEY`, `NEXUS_TAB_ID`, `NEXUS_SERVER` and `NEXUS_BIN_DIR`, and prepend the binary directory to `PATH`. The installed macOS app publishes `~/.local/bin/nexus` on a background thread (without overwriting a real file); debug bundles leave the user's PATH alone.
+- **Portable first.** `nexus-cli` contains no GPUI, no UI and no PTY code; CI checks and unit-tests it natively on Linux and Windows. The macOS package is the first verified host; the Windows named-pipe transport and non-macOS installers remain follow-ups.
+- **Deferred:** layout mutation (`new`/`run`/`split`), rename/kill, remote/Tailscale targets, `api` and skills. The GUI still owns tab/split layout and does not yet publish a workspace session id in `PaneMeta`.
+
 # Iteration 156 — Background daemon, hot sessions and reattach
 
 - **PTYs and the VT model moved out of the GUI.** `nexus-daemon` is a headless local process that owns one `SessionIo` per pane, the authoritative terminal model, projection snapshots and the continuous durable-output writer. `nexus-terminal` attaches as a rendering client; closing, crashing or force-quitting the GUI no longer kills shells or TUIs.

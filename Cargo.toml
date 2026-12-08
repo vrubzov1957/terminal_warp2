@@ -31,6 +31,7 @@ members = [
   "crates/nexus-logging",
   "crates/nexus-ipc",
   "crates/nexus-client",
+  "crates/nexus-cli",
   "crates/nexus-daemon",
   "crates/nexus-platform-memory",
   "tools/nexus-mcp-stdio",
@@ -46,6 +47,8 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 anyhow = "1.0.100"
+clap = { version = "4.5", features = ["derive"] }
+clap_complete = "4.5"
 thiserror = "2.0.17"
 serde = { version = "1.0.228", features = ["derive", "rc"] }
 serde_json = "1.0.145"

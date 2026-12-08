@@ -1,0 +1,29 @@
+[package]
+name = "nexus-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Thin command-line client of the local Nexus daemon"
+
+[[bin]]
+name = "nexus"
+path = "src/main.rs"
+
+[dependencies]
+nexus-client = { path = "../nexus-client" }
+nexus-domain = { path = "../nexus-domain" }
+nexus-ipc = { path = "../nexus-ipc" }
+nexus-process = { path = "../nexus-process" }
+anyhow.workspace = true
+clap.workspace = true
+clap_complete.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+nexus-session = { path = "../nexus-session" }
+tempfile.workspace = true
+
+[lints]
+workspace = true

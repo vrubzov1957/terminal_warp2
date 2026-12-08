@@ -672,6 +672,114 @@ def iteration_156_contracts() -> None:
         fail("iteration-156 contract: visual harness must stop the isolated daemon")
 
 
+def iteration_156a_contracts() -> None:
+    """Guard the 156A CLI: thin client, read-only capture/watch, target and PATH contracts."""
+
+    cli = ROOT / "crates/nexus-cli"
+    for name in ("Cargo.toml", "src/main.rs", "src/target.rs", "src/commands/mod.rs"):
+        if not (cli / name).is_file():
+            fail(f"iteration-156A contract: missing CLI file crates/nexus-cli/{name}")
+
+    manifest = (cli / "Cargo.toml").read_text(encoding="utf-8", errors="replace")
+    for forbidden in ("nexus-ui", "gpui"):
+        if forbidden in manifest:
+            fail(
+                f"iteration-156A contract: the CLI must stay a thin client (found {forbidden!r})"
+            )
+
+    main = (cli / "src/main.rs").read_text(encoding="utf-8", errors="replace")
+    whoami = (cli / "src/commands/whoami.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in (
+        '"nexus"',
+        "Whoami",
+        "Capture",
+        "Wait",
+        "Events",
+        "Completion",
+        "NEXUS_PANE_KEY",
+    ):
+        if marker not in main and marker not in whoami:
+            fail(f"iteration-156A contract: CLI marker lost ({marker!r})")
+
+    ipc = (ROOT / "crates/nexus-ipc/src/lib.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in (
+        "pub struct PaneCapture",
+        "Subscribe {",
+        "CapturePane {",
+        "WaitPane {",
+        "Capture(Box<PaneCapture>)",
+    ):
+        if marker not in ipc:
+            fail(f"iteration-156A contract: IPC marker lost ({marker!r})")
+
+    client = (ROOT / "crates/nexus-client/src/lib.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in (
+        "connect_to_as",
+        "take_events",
+        "pub fn subscribe",
+        "pub fn capture_pane",
+        "pub fn wait_pane",
+        "pub fn submit",
+        "pub fn write_raw",
+    ):
+        if marker not in client:
+            fail(f"iteration-156A contract: client marker lost ({marker!r})")
+
+    daemon = (ROOT / "crates/nexus-daemon/src/main.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in (
+        "Request::Subscribe",
+        "Request::CapturePane",
+        "Request::WaitPane",
+        "last_exit",
+        "NEXUS_BIN_DIR",
+        "NEXUS_TAB_ID",
+        '"PATH"',
+    ):
+        if marker not in daemon:
+            fail(f"iteration-156A contract: daemon marker lost ({marker!r})")
+
+    packaging = (ROOT / "scripts/package-macos.sh").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in ("build -p nexus-cli", "MacOS/nexus", "SERVER_APP/Contents/MacOS/nexus"):
+        if marker not in packaging:
+            fail(f"iteration-156A contract: CLI packaging marker lost ({marker!r})")
+
+    app = (ROOT / "crates/nexus-app/src/main.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    if "cli_path::spawn_install" not in app:
+        fail("iteration-156A contract: app no longer publishes the CLI in PATH")
+
+    cli_path = (ROOT / "crates/nexus-app/src/cli_path.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in ('.local', 'join("bin")', "symlink"):
+        if marker not in cli_path:
+            fail(f"iteration-156A contract: PATH installer marker lost ({marker!r})")
+
+    ci = (ROOT / ".github/workflows/ci.yml").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in ("cli-portable", "check -p nexus-cli --all-targets"):
+        if marker not in ci:
+            fail(f"iteration-156A contract: cross-platform CLI CI marker lost ({marker!r})")
+
+    cli_daemon_test = (cli / "tests/cli_daemon.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    if "#![cfg(unix)]" not in cli_daemon_test:
+        fail("iteration-156A contract: the PTY e2e test must stay Unix-gated")
+
+
 def iteration_154_contracts() -> None:
     """Guard the Rex-feel pass: line scrolling, the theme data file, and the settings screens."""
     config = (ROOT / "crates/nexus-domain/src/config.rs").read_text(
@@ -1641,6 +1749,7 @@ def main() -> int:
     iteration_154_contracts()
     iteration_155_contracts()
     iteration_156_contracts()
+    iteration_156a_contracts()
     rust_source_sanity()
     required_assets()
     shell_syntax()

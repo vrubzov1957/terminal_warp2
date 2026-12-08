@@ -24,7 +24,7 @@ use std::{
 };
 
 /// Bumped whenever a message's shape changes in a way an older peer cannot understand.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 /// Hard ceiling for one frame. Frames carry bounded pane rows, never the raw PTY stream.
 pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 const LENGTH_PREFIX_BYTES: usize = 4;
@@ -132,6 +132,18 @@ pub struct PaneInfo {
     pub attached_clients: usize,
 }
 
+/// Read-only pane snapshot for the CLI. Unlike `PaneAttached` it never claims resize ownership or
+/// creates an attached-client record, so `nexus capture`/`nexus inspect` cannot disturb the GUI.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PaneCapture {
+    pub pane_key: String,
+    pub dimensions: TerminalDimensions,
+    pub viewport: Option<TerminalSurfaceFrame>,
+    pub active_block: Option<TerminalSurfaceFrame>,
+    pub snapshot: ProjectionSnapshot,
+    pub stats: TerminalGridStats,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PaneAttached {
     pub pane_key: String,
@@ -230,6 +242,22 @@ pub enum Request {
         pane_key: String,
         meta: PaneMeta,
     },
+    /// Read-only stream subscription. `all` watches every current and future pane; `frames` also
+    /// asks for `PaneFrame`/`PaneSnapshot` traffic. A watch never attaches or resizes a pane.
+    Subscribe {
+        pane_keys: Vec<String>,
+        all: bool,
+        frames: bool,
+    },
+    /// Read the current viewport and projection without attaching.
+    CapturePane {
+        pane_key: String,
+    },
+    /// Wait until the pane's child exits. `timeout_ms` of `None` waits indefinitely.
+    WaitPane {
+        pane_key: String,
+        timeout_ms: Option<u64>,
+    },
     ClosePane {
         pane_key: String,
     },
@@ -249,9 +277,18 @@ pub enum Response {
     Sessions(Vec<SessionInfo>),
     Panes(Vec<PaneInfo>),
     PaneAttached(Box<PaneAttached>),
+    Capture(Box<PaneCapture>),
+    Wait {
+        exit_code: Option<i32>,
+        timed_out: bool,
+        alive: bool,
+    },
     Command(PaneCommandResult),
     Ok,
-    Error { code: ErrorCode, message: String },
+    Error {
+        code: ErrorCode,
+        message: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

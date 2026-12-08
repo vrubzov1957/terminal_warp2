@@ -53,6 +53,9 @@ fi
 export NEXUS_LIBGHOSTTY_VT=1
 "$ROOT/scripts/cargo-nexus.sh" build -p nexus-app --release --features vt-ghostty
 "$ROOT/scripts/cargo-nexus.sh" build -p nexus-daemon --release --features vt-ghostty
+# The CLI is a thin client of the daemon; it ships in both bundle locations: next to the GUI (for
+# the stable ~/.local/bin symlink) and next to the daemon (NEXUS_BIN_DIR/PATH inside panes).
+"$ROOT/scripts/cargo-nexus.sh" build -p nexus-cli --release
 
 rm -rf "$BUNDLE"
 mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources"
@@ -60,12 +63,14 @@ cp target/release/nexus-terminal "$CONTENTS/MacOS/nexus-terminal"
 # The GUI looks for `nexus-daemon` next to its own executable, so the daemon ships inside
 # Contents/MacOS. It is a separate process and must be signed with the bundle.
 cp target/release/nexus-daemon "$CONTENTS/MacOS/nexus-daemon"
+cp target/release/nexus "$CONTENTS/MacOS/nexus"
 # The daemon is bootstrapped by a separate app bundle. macOS background-task permission is
 # keyed by the submitting app: a job submitted by the GUI is torn down when the GUI quits, while
 # `Nexus Server.app` has its own identity and survives exactly like Rex's server app.
 SERVER_APP="$CONTENTS/Resources/Nexus Server.app"
 mkdir -p "$SERVER_APP/Contents/MacOS"
 cp target/release/nexus-daemon "$SERVER_APP/Contents/MacOS/nexus-daemon"
+cp target/release/nexus "$SERVER_APP/Contents/MacOS/nexus"
 cp packaging/macos/NexusServer-Info.plist "$SERVER_APP/Contents/Info.plist"
 cp packaging/macos/Info.plist "$CONTENTS/Info.plist"
 cp assets/icons/NexusTerminal.icns "$CONTENTS/Resources/NexusTerminal.icns"
@@ -95,7 +100,9 @@ cp third_party/cactus/LICENSE-CACTUS "$CONTENTS/Resources/licenses/Cactus-Engine
 cp third_party/needle/LICENSE-NEEDLE "$CONTENTS/Resources/licenses/Needle-LICENSE.txt"
 
 codesign --force --sign - "$CONTENTS/MacOS/nexus-daemon"
+codesign --force --sign - "$CONTENTS/MacOS/nexus"
 codesign --force --sign - "$SERVER_APP/Contents/MacOS/nexus-daemon"
+codesign --force --sign - "$SERVER_APP/Contents/MacOS/nexus"
 codesign --force --sign - "$SERVER_APP"
 codesign --force --deep --sign - "$BUNDLE"
 mkdir -p dist

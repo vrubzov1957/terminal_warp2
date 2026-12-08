@@ -7,10 +7,10 @@
 use flume::{Receiver, Sender};
 use nexus_domain::{BlockId, CommandSource, ProjectionSnapshot, TerminalDimensions};
 use nexus_ipc::{
-    ClientInfo, ClientMessage, ErrorCode, PaneAttached, PaneCommand, PaneCommandResult, PaneInfo,
-    PaneMeta, PaneSpawnSpec, Request, Response, ServerEvent, ServerMessage, ServerStatus,
-    SessionInfo, TerminalLaunchSettings, Welcome, paths::DaemonPaths, paths::DaemonRecord,
-    platform, read_server_message, write_client_message,
+    ClientInfo, ClientMessage, ErrorCode, PaneAttached, PaneCapture, PaneCommand,
+    PaneCommandResult, PaneInfo, PaneMeta, PaneSpawnSpec, Request, Response, ServerEvent,
+    ServerMessage, ServerStatus, SessionInfo, TerminalLaunchSettings, Welcome, paths::DaemonPaths,
+    paths::DaemonRecord, platform, read_server_message, write_client_message,
 };
 use nexus_session::{
     PaneSurface, RemoteResizeOps, RemoteSessionOps, RemoteSurfaceHandle, ResizeHandle,
@@ -253,9 +253,20 @@ struct DaemonInner {
     socket: Mutex<Option<platform::LocalStream>>,
     pending: Arc<Mutex<HashMap<u64, Sender<Response>>>>,
     sinks: Arc<Mutex<HashMap<String, Arc<PaneSink>>>>,
+    /// Single-consumer stream of daemon events, taken by `nexus events`/`nexus wait`.
+    events: Mutex<Option<Receiver<ServerEvent>>>,
     next_id: AtomicU64,
     welcome: Welcome,
     closed: Arc<AtomicBool>,
+}
+
+/// Result of a blocking `WaitPane` request. `exit_code` is the child's code when the program
+/// finished normally; `timed_out` means the pane is still alive at the caller's deadline.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WaitOutcome {
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub alive: bool,
 }
 
 /// One pane's client-side channels and cached frame.
@@ -353,11 +364,17 @@ impl DaemonClient {
     /// Connect to an explicit endpoint without autostart. Used by integration tests and by the
     /// future SSH stdio bridge.
     pub fn connect_to(endpoint: &str) -> Result<Self, DaemonError> {
+        Self::connect_to_as(endpoint, "nexus-terminal")
+    }
+
+    /// Connect with a distinct client name so the daemon log and `nexus inspect` can tell the CLI
+    /// apart from the GUI. The protocol is identical.
+    pub fn connect_to_as(endpoint: &str, client_name: &str) -> Result<Self, DaemonError> {
         let mut stream = platform::connect(endpoint)?;
         platform::set_read_timeout(&stream, Some(HANDSHAKE_TIMEOUT))?;
         platform::set_write_timeout(&stream, Some(HANDSHAKE_TIMEOUT))?;
         let client = ClientInfo {
-            name: "nexus-terminal".to_owned(),
+            name: client_name.to_owned(),
             version: nexus_ipc::paths::product_version().to_owned(),
             platform: env::consts::OS.to_owned(),
             pid: std::process::id(),
@@ -396,18 +413,20 @@ impl DaemonClient {
         let pending = Arc::new(Mutex::new(HashMap::<u64, Sender<Response>>::new()));
         let sinks = Arc::new(Mutex::new(HashMap::<String, Arc<PaneSink>>::new()));
         let closed = Arc::new(AtomicBool::new(false));
+        let (events_tx, events_rx) = flume::bounded::<ServerEvent>(1024);
         let inner = Arc::new(DaemonInner {
             writer: writer_tx,
             socket: Mutex::new(Some(control)),
             pending: Arc::clone(&pending),
             sinks: Arc::clone(&sinks),
+            events: Mutex::new(Some(events_rx)),
             next_id: AtomicU64::new(1),
             welcome,
             closed: Arc::clone(&closed),
         });
 
         spawn_writer_thread(stream, writer_rx);
-        spawn_reader_thread(reader, pending, sinks, closed);
+        spawn_reader_thread(reader, pending, sinks, events_tx, closed);
         Ok(Self { inner })
     }
 
@@ -450,6 +469,119 @@ impl DaemonClient {
     pub fn list_panes(&self) -> Result<Vec<PaneInfo>, DaemonError> {
         match self.request(Request::ListPanes, Duration::from_secs(3))? {
             Response::Panes(panes) => Ok(panes),
+            Response::Error { code, message } => Err(DaemonError::Remote { code, message }),
+            _ => Err(DaemonError::Unexpected),
+        }
+    }
+
+    /// Take the single event stream. Returns `None` on the second call; commands that need a
+    /// stream create their own client. Events for panes without a local sink are forwarded here.
+    #[must_use]
+    pub fn take_events(&self) -> Option<Receiver<ServerEvent>> {
+        self.inner.events.lock().take()
+    }
+
+    /// Read-only subscription to lifecycle events (and optionally viewport frames). Never attaches
+    /// a pane, never changes focus or resize ownership.
+    pub fn subscribe(
+        &self,
+        pane_keys: Vec<String>,
+        all: bool,
+        frames: bool,
+    ) -> Result<(), DaemonError> {
+        match self.request(
+            Request::Subscribe {
+                pane_keys,
+                all,
+                frames,
+            },
+            Duration::from_secs(5),
+        )? {
+            Response::Ok => Ok(()),
+            Response::Error { code, message } => Err(DaemonError::Remote { code, message }),
+            _ => Err(DaemonError::Unexpected),
+        }
+    }
+
+    /// Current viewport and projection without claiming the pane.
+    pub fn capture_pane(&self, pane_key: &str) -> Result<PaneCapture, DaemonError> {
+        match self.request(
+            Request::CapturePane {
+                pane_key: pane_key.to_owned(),
+            },
+            Duration::from_secs(5),
+        )? {
+            Response::Capture(capture) => Ok(*capture),
+            Response::Error { code, message } => Err(DaemonError::Remote { code, message }),
+            _ => Err(DaemonError::Unexpected),
+        }
+    }
+
+    /// Block until the pane's child exits. The request timeout tracks the caller's deadline so a
+    /// long-running command is not cut off by the generic request timeout.
+    pub fn wait_pane(
+        &self,
+        pane_key: &str,
+        timeout: Option<Duration>,
+    ) -> Result<WaitOutcome, DaemonError> {
+        // Ten years is an effectively unbounded request while still letting a broken daemon time
+        // out instead of hanging the CLI forever.
+        const MAX_WAIT: Duration = Duration::from_hours(87_600);
+        let request_timeout = timeout.map_or(MAX_WAIT, |value| value + Duration::from_secs(5));
+        match self.request(
+            Request::WaitPane {
+                pane_key: pane_key.to_owned(),
+                timeout_ms: timeout.and_then(|value| u64::try_from(value.as_millis()).ok()),
+            },
+            request_timeout,
+        )? {
+            Response::Wait {
+                exit_code,
+                timed_out,
+                alive,
+            } => Ok(WaitOutcome {
+                exit_code,
+                timed_out,
+                alive,
+            }),
+            Response::Error { code, message } => Err(DaemonError::Remote { code, message }),
+            _ => Err(DaemonError::Unexpected),
+        }
+    }
+
+    /// Write exact bytes to a pane (the `nexus send` path).
+    pub fn write_raw(&self, pane_key: &str, bytes: Vec<u8>) -> Result<(), DaemonError> {
+        self.inner
+            .writer
+            .try_send(ClientMessage::Input {
+                pane_key: pane_key.to_owned(),
+                bytes,
+            })
+            .map_err(|error| match error {
+                flume::TrySendError::Full(_) => {
+                    DaemonError::Unavailable("daemon writer queue is full".to_owned())
+                }
+                flume::TrySendError::Disconnected(_) => {
+                    DaemonError::Unavailable("daemon writer is closed".to_owned())
+                }
+            })
+    }
+
+    /// Submit a line through the session's semantic command path (`nexus send --submit`). Returns
+    /// the new block id so callers can correlate the command with archive/events.
+    pub fn submit(&self, pane_key: &str, command: &str) -> Result<BlockId, DaemonError> {
+        match self.request(
+            Request::Command {
+                pane_key: pane_key.to_owned(),
+                command: PaneCommand::Submit {
+                    command: command.to_owned(),
+                    source: CommandSource::Typed,
+                    suppress_history: false,
+                },
+            },
+            Duration::from_secs(5),
+        )? {
+            Response::Command(PaneCommandResult::Block { block_id }) => Ok(block_id),
             Response::Error { code, message } => Err(DaemonError::Remote { code, message }),
             _ => Err(DaemonError::Unexpected),
         }
@@ -768,6 +900,7 @@ fn spawn_reader_thread(
     mut stream: platform::LocalStream,
     pending: Arc<Mutex<HashMap<u64, Sender<Response>>>>,
     sinks: Arc<Mutex<HashMap<String, Arc<PaneSink>>>>,
+    events_tx: Sender<ServerEvent>,
     closed: Arc<AtomicBool>,
 ) {
     let _ = std::thread::Builder::new()
@@ -786,7 +919,10 @@ fn spawn_reader_thread(
                             sink.apply_attached(&attached);
                         }
                     }
-                    Ok(Some(ServerMessage::Event(event))) => dispatch_event(&sinks, event),
+                    Ok(Some(ServerMessage::Event(event))) => {
+                        let _ = events_tx.try_send(event.clone());
+                        dispatch_event(&sinks, event);
+                    }
                     Ok(None) => break,
                     Err(error) => {
                         warn!(%error, "nexus-daemon client read failed");

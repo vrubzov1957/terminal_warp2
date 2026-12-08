@@ -12,8 +12,8 @@ use nexus_domain::{
     SessionStatus, TerminalDimensions,
 };
 use nexus_ipc::{
-    ClientMessage, ErrorCode, PaneAttached, PaneCommand, PaneCommandResult, PaneEvent, PaneInfo,
-    PaneMeta, PaneSpawnSpec, Request, Response, ServerEvent, ServerMessage, ServerStatus,
+    ClientMessage, ErrorCode, PaneAttached, PaneCapture, PaneCommand, PaneCommandResult, PaneEvent,
+    PaneInfo, PaneMeta, PaneSpawnSpec, Request, Response, ServerEvent, ServerMessage, ServerStatus,
     SessionInfo, ShutdownMode, TerminalLaunchSettings, Welcome,
     paths::{DaemonPaths, DaemonRecord, now_unix_ms, product_version},
     platform, read_client_message, write_server_message,
@@ -59,6 +59,9 @@ struct PaneHost {
     /// state. The field is empty for a pane that was created fresh or reused while alive.
     restored_snapshot: RwLock<Option<ProjectionSnapshot>>,
     alive: AtomicBool,
+    /// Last child exit code, retained after `alive` turns false so `nexus wait` can report it even
+    /// when it starts after the command already finished.
+    last_exit: RwLock<Option<i32>>,
     attached: Mutex<HashSet<u64>>,
     owner: Mutex<Option<u64>>,
 }
@@ -97,6 +100,18 @@ impl PaneHost {
         };
         live.blocks = merge_restored_blocks(std::mem::take(&mut live.blocks), &restored.blocks);
         live
+    }
+
+    fn capture_payload(&self) -> PaneCapture {
+        let _ = self.refresh_frames();
+        PaneCapture {
+            pane_key: self.key.clone(),
+            dimensions: *self.dimensions.read(),
+            viewport: self.latest_viewport.read().clone(),
+            active_block: self.latest_active.read().clone(),
+            snapshot: self.latest_snapshot.read().clone(),
+            stats: *self.latest_stats.read(),
+        }
     }
 
     fn attached_payload(&self, reused: bool, client_id: u64) -> PaneAttached {
@@ -158,8 +173,24 @@ struct ClientConn {
     id: u64,
     tx: Sender<ServerMessage>,
     panes: Mutex<HashSet<String>>,
+    /// A read-only `Subscribe` client: lifecycle events by default, frames only when requested.
+    watch_only: AtomicBool,
+    watch_all: AtomicBool,
+    watch_frames: AtomicBool,
     #[cfg_attr(not(unix), allow(dead_code))]
     peer_uid: Option<u32>,
+}
+
+impl ClientConn {
+    fn watches(&self, pane_key: &str) -> bool {
+        self.watch_all.load(Ordering::Acquire) || self.panes.lock().contains(pane_key)
+    }
+
+    /// Attached GUI clients always want frames. A read-only CLI subscriber opts in explicitly to
+    /// avoid copying the viewport on every PTY wakeup while it only watches lifecycle events.
+    fn wants_frames(&self) -> bool {
+        !self.watch_only.load(Ordering::Acquire) || self.watch_frames.load(Ordering::Acquire)
+    }
 }
 
 impl std::fmt::Debug for ClientConn {
@@ -183,19 +214,27 @@ struct DaemonState {
 }
 
 impl DaemonState {
-    fn has_subscribers(&self, pane_key: &str) -> bool {
+    fn has_frame_subscribers(&self, pane_key: &str) -> bool {
         self.clients
             .read()
             .values()
-            .any(|client| client.panes.lock().contains(pane_key))
+            .any(|client| client.watches(pane_key) && client.wants_frames())
     }
 
     fn broadcast_pane(&self, pane_key: &str, event: &ServerEvent) {
+        let sends_frames = matches!(
+            event,
+            ServerEvent::PaneFrame { .. } | ServerEvent::PaneSnapshot { .. }
+        );
         let clients = self.clients.read();
         for client in clients.values() {
-            if client.panes.lock().contains(pane_key) {
-                let _ = client.tx.try_send(ServerMessage::Event(event.clone()));
+            if !client.watches(pane_key) {
+                continue;
             }
+            if sends_frames && !client.wants_frames() {
+                continue;
+            }
+            let _ = client.tx.try_send(ServerMessage::Event(event.clone()));
         }
     }
 
@@ -234,14 +273,16 @@ impl DaemonState {
             } else {
                 meta.workspace_session_id.clone()
             };
-            let label = if meta.workspace_session_label.is_empty() {
-                if meta.workspace_session_id.is_empty() {
-                    "Daemon".to_owned()
-                } else {
-                    session_id.clone()
-                }
-            } else {
+            let label = if !meta.workspace_session_label.is_empty() {
                 meta.workspace_session_label.clone()
+            } else if !meta.tab_label.is_empty() {
+                // The GUI does not publish a workspace session label yet; the tab title is the
+                // closest stable human name and keeps `nexus ls` readable.
+                meta.tab_label.clone()
+            } else if meta.workspace_session_id.is_empty() {
+                "Daemon".to_owned()
+            } else {
+                session_id.clone()
             };
             let entry = grouped
                 .entry(session_id.clone())
@@ -648,6 +689,9 @@ fn handle_client(
         id: client_id,
         tx: tx.clone(),
         panes: Mutex::new(HashSet::new()),
+        watch_only: AtomicBool::new(false),
+        watch_all: AtomicBool::new(false),
+        watch_frames: AtomicBool::new(false),
         peer_uid,
     });
     state.clients.write().insert(client_id, Arc::clone(&client));
@@ -792,6 +836,7 @@ fn handle_request(
                     message: format!("pane {pane_key} is not running"),
                 };
             };
+            client.watch_only.store(false, Ordering::Release);
             client.panes.lock().insert(pane_key.clone());
             pane.attached.lock().insert(client.id);
             *pane.dimensions.write() = dimensions;
@@ -808,6 +853,63 @@ fn handle_request(
             };
             *pane.meta.write() = meta;
             Response::Ok
+        }
+        Request::Subscribe {
+            pane_keys,
+            all,
+            frames,
+        } => {
+            client.watch_only.store(true, Ordering::Release);
+            client.watch_all.store(all, Ordering::Release);
+            client.watch_frames.store(frames, Ordering::Release);
+            client.panes.lock().extend(pane_keys);
+            Response::Ok
+        }
+        Request::CapturePane { pane_key } => {
+            let Some(pane) = state.panes.read().get(&pane_key).cloned() else {
+                return Response::Error {
+                    code: ErrorCode::NotFound,
+                    message: format!("pane {pane_key} is not running"),
+                };
+            };
+            Response::Capture(Box::new(pane.capture_payload()))
+        }
+        Request::WaitPane {
+            pane_key,
+            timeout_ms,
+        } => {
+            let deadline = timeout_ms.map(|millis| Instant::now() + Duration::from_millis(millis));
+            loop {
+                let Some(pane) = state.panes.read().get(&pane_key).cloned() else {
+                    return Response::Wait {
+                        exit_code: None,
+                        timed_out: false,
+                        alive: false,
+                    };
+                };
+                if let Some(code) = *pane.last_exit.read() {
+                    return Response::Wait {
+                        exit_code: Some(code),
+                        timed_out: false,
+                        alive: false,
+                    };
+                }
+                if !pane.alive.load(Ordering::Acquire) {
+                    return Response::Wait {
+                        exit_code: None,
+                        timed_out: false,
+                        alive: false,
+                    };
+                }
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    return Response::Wait {
+                        exit_code: None,
+                        timed_out: true,
+                        alive: true,
+                    };
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
         }
         Request::ClosePane { pane_key } => {
             if state.panes.read().contains_key(&pane_key) {
@@ -851,6 +953,7 @@ fn create_or_attach(
 ) -> Response {
     if let Some(existing) = state.panes.read().get(&pane_key).cloned() {
         if existing.alive.load(Ordering::Acquire) {
+            client.watch_only.store(false, Ordering::Release);
             client.panes.lock().insert(pane_key.clone());
             existing.attached.lock().insert(client.id);
             *existing.dimensions.write() = dimensions;
@@ -875,6 +978,7 @@ fn create_or_attach(
                 .panes
                 .write()
                 .insert(pane_key.clone(), Arc::clone(&pane));
+            client.watch_only.store(false, Ordering::Release);
             client.panes.lock().insert(pane_key.clone());
             pane.attached.lock().insert(client.id);
             let attached = pane.attached_payload(false, client.id);
@@ -1029,13 +1133,31 @@ fn spawn_pane(
         .ok()
         .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
         .map_or_default(|path| path.display().to_string());
-    let extra_environment = [
+    // The CLI ships next to the daemon. Prepending that directory makes `nexus` resolve inside
+    // every daemon-owned shell even before the GUI installs the `~/.local/bin` symlink, and
+    // matches Rex's `REX_BIN_DIR` contract.
+    let path_value = {
+        let mut entries = Vec::from([std::path::PathBuf::from(&bin_dir)]);
+        if let Some(existing) = std::env::var_os("PATH") {
+            entries.extend(std::env::split_paths(&existing));
+        }
+        std::env::join_paths(entries).unwrap_or_else(|_| std::ffi::OsString::from(&bin_dir))
+    };
+    let mut extra_environment = vec![
         ("NEXUS_PANE_KEY".to_owned(), pane_key.clone()),
         ("NEXUS_SERVER".to_owned(), state.paths.endpoint.clone()),
         ("NEXUS_BIN_DIR".to_owned(), bin_dir),
-    ]
-    .into_iter()
-    .map(|(key, value)| (key.into(), value.into()));
+        ("PATH".to_owned(), path_value.to_string_lossy().into_owned()),
+    ];
+    // `NEXUS_SESSION_ID` is owned by the session runtime (the PTY/process session used by shell
+    // integration), so the daemon must not overwrite it with the workspace id. The tab id is the
+    // stable layout identity the CLI can expose from the environment.
+    if !meta.tab_id.is_empty() {
+        extra_environment.push(("NEXUS_TAB_ID".to_owned(), meta.tab_id.clone()));
+    }
+    let extra_environment = extra_environment
+        .into_iter()
+        .map(|(key, value)| (key.into(), value.into()));
 
     let io = SessionManager::spawn_command_with_environment(&config, command, extra_environment)
         .map_err(|error| format!("cannot spawn pane {pane_key}: {error}"))?;
@@ -1083,6 +1205,7 @@ fn spawn_pane(
         latest_snapshot: RwLock::new(snapshot),
         restored_snapshot: RwLock::new(restored),
         alive: AtomicBool::new(true),
+        last_exit: RwLock::new(None),
         attached: Mutex::new(HashSet::new()),
         owner: Mutex::new(None),
     });
@@ -1105,7 +1228,7 @@ fn spawn_wakeup_broadcaster(
         .name(format!("nexus-daemon-frames-{}", pane.key))
         .spawn(move || {
             while wakeups.recv().is_ok() {
-                if !state.has_subscribers(&pane.key) {
+                if !state.has_frame_subscribers(&pane.key) {
                     continue;
                 }
                 let Some((revision, viewport, active_block, grid_stats)) = pane.refresh_frames()
@@ -1138,7 +1261,7 @@ fn spawn_snapshot_broadcaster(
             while let Ok(snapshot) = snapshots.recv() {
                 let snapshot = pane.merged_snapshot(snapshot);
                 *pane.latest_snapshot.write() = snapshot.clone();
-                if state.has_subscribers(&pane.key) {
+                if state.has_frame_subscribers(&pane.key) {
                     state.broadcast_pane(
                         &pane.key,
                         &ServerEvent::PaneSnapshot {
@@ -1164,6 +1287,7 @@ fn spawn_event_broadcaster(
                 let exit_code = match &event {
                     SessionEvent::ChildExited(code) => {
                         pane.alive.store(false, Ordering::Release);
+                        *pane.last_exit.write() = *code;
                         *code
                     }
                     SessionEvent::ReaderClosed

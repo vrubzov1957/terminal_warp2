@@ -23,6 +23,8 @@ use nexus_ui::{
 };
 use std::{borrow::Cow, sync::Arc};
 
+mod cli_path;
+
 // `Result` is kept for process-exit semantics and future `?` propagation even though
 // every current path returns `Ok`.
 #[allow(clippy::unnecessary_wraps)]
@@ -38,6 +40,7 @@ fn main() -> anyhow::Result<()> {
         AppConfig::default()
     });
     init_tracing(&config);
+    cli_path::spawn_install();
     install_signal_watchdog();
 
     let launch = launch_request();

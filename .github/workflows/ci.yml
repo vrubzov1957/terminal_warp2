@@ -51,6 +51,35 @@ jobs:
           bash -n scripts/package-macos.sh
 
 
+  # The CLI is the first part of the product that is expected to build and run on every host.
+  # The macOS workspace job cannot catch a Linux/Windows-only break, so check the thin client
+  # natively on both. The Windows daemon transport is still `Unsupported`; the e2e test is
+  # Unix-gated, but the portable unit tests must compile and pass everywhere.
+  cli-portable:
+    name: nexus CLI (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.99.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Check the thin client
+        shell: bash
+        run: |
+          export PATH="$(dirname "$(rustup which cargo)"):$PATH"
+          scripts/cargo-nexus.sh check -p nexus-cli --all-targets
+      - name: Portable unit tests
+        shell: bash
+        run: |
+          export PATH="$(dirname "$(rustup which cargo)"):$PATH"
+          scripts/cargo-nexus.sh test -p nexus-cli --bin nexus
+
   vt-ghostty:
     name: libghostty-vt (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

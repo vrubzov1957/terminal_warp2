@@ -1,6 +1,7 @@
 # Working document: iteration 156A — `nexus` CLI: the public client of the daemon
 
-> **Document status: PLANNED (2026-12-08). Not started.**
+> **Document status: DONE (2026-12-09). CLI, protocol extension, PATH publish and packaging are
+> implemented and verified.**
 > Depends on 156 (`nexus-ipc`, `nexus-daemon`, stable pane keys, `server.status`/
 > `session.list`-style messages) and reuses the same protocol. The daemon and GUI must be stable
 > before the CLI becomes a public contract.
@@ -40,27 +41,30 @@ Copied from `tmp/REX_CLI_RESEARCH.md` with Nexus names:
    stderr. In a pipe, JSON is one line.
 5. **Context** is exported into every daemon-owned shell: `NEXUS_PANE_KEY`, `NEXUS_SESSION_ID`,
    `NEXUS_TAB_ID`, `NEXUS_SERVER`, `NEXUS_BIN_DIR`.
-6. **`--wait`** returns the child's exit code; `--focus=false` keeps the current focus.
+6. **`nexus wait`** returns the child's exit code and never changes focus; it is a dedicated
+   subcommand instead of a `--wait` flag so the exit-code contract has one implementation.
 7. **`send --submit`** writes text plus Enter as one ordered operation; `send` alone writes exactly
    the given bytes.
 8. **`capture`** supports `text`, `html` and `vt`; scrollback is fetched from the daemon, never
    re-parsed by the CLI.
-9. **`events --json`** is NDJSON and flushes after each event.
-10. **`api` is the escape hatch** for methods the typed commands do not cover.
+9. **`events --json`** is NDJSON and flushes after each event; frame traffic is opt-in with
+   `--frames`.
+10. **Typed commands only in 156A.** A generic `api` escape hatch and `nexus skill` are deferred
+    until they have their own schema/versioning decision.
 
 ## 3. MVP commands (156A)
 
 ```text
 nexus whoami [--json]
-nexus ls [--json]
+nexus ls [--panes] [--json]
 nexus inspect SESSION|PANE [--json]
-nexus send [-s SESSION] [-t TAB] [-p PANE] [--submit] [TEXT]
+nexus send [-s SESSION] [-t TAB] [-p PANE] [--submit|--stdin] [TEXT]
 nexus send-key KEY...
 nexus capture [-s SESSION] [-t TAB] [-p PANE] [--format text|html|vt] [--trim]
-nexus wait TARGET [--for DURATION] [--json]
-nexus events [--session SESSION] [--json]
+nexus wait [TARGET] [--for DURATION] [--json]
+nexus events [--session SESSION] [--frames] [--json]
 nexus status [--json]
-nexus server status|stop [--json]
+nexus server start|status|stop [--json]
 nexus version [--json]
 nexus completion bash|zsh|fish|powershell
 ```
@@ -144,29 +148,115 @@ Full IDs are never shortened in JSON. Human tables may shorten them.
 - Verify ordered input while a TUI is running; no focus steal.
 - Measure echo RTT from the CLI and record it.
 
-### Phase 3 — Agent layer and packaging
+### Phase 3 — Packaging and portability
 
-- `nexus skill` and `nexus __internal skill` guide (separate from the binary core; see
-  `tmp/REX_AGENT_INTEGRATION.md`).
 - Bundle `nexus` next to `nexus-daemon`; add `NEXUS_BIN_DIR` to `PATH` in daemon shells.
 - Shell completions and a man-page-style `--help`.
+- Publish `~/.local/bin/nexus` from the installed macOS app; add native Linux/Windows CI checks for
+  the thin client.
+
+`nexus skill` and the `nexus __internal skill` guide stay with the agent-integration follow-up (see
+`tmp/REX_AGENT_INTEGRATION.md`); they need a separate contract from the binary core.
 
 ## 6. Acceptance checklist
 
-- [ ] `nexus version --json` and `nexus status --json` work with no GUI running.
-- [ ] `nexus ls --json` returns full immutable IDs and labels.
-- [ ] A pane created by the GUI is visible to the CLI and vice versa.
-- [ ] `nexus send --submit` types, submits and returns before the program exits.
-- [ ] `nexus capture --format text` returns the live screen and scrollback.
-- [ ] `nexus wait` returns the child's exit code, including `2`.
-- [ ] `nexus events --json` is NDJSON and flushes per event.
-- [ ] Ambiguous target → exit `3`, nothing changed.
-- [ ] No daemon → exit `4`, actionable message.
-- [ ] `whoami` inside a Nexus shell returns the pane/session/tab IDs from the environment.
-- [ ] CLI never links GPUI and never opens a PTY.
-- [ ] Packaging, ADR, CHANGELOG, report and tests updated.
+- [x] `nexus version --json` and `nexus status --json` work with no GUI running — the CLI talks to
+      the daemon endpoint; `crates/nexus-cli/tests/cli_daemon.rs` runs a headless daemon.
+- [x] `nexus ls --json` returns full immutable IDs and labels; `--panes` lists pane keys.
+- [x] A pane created by the daemon is visible to the CLI and GUI through the same `ListPanes`;
+      the e2e test spawns the pane in the daemon and observes it from the CLI.
+- [x] `nexus send --submit` writes one semantic `PaneCommand::Submit` block and returns before the
+      program exits; plain `send` writes exact bytes.
+- [x] `nexus capture --format text|html|vt` returns the viewport, active block and snapshot from
+      the daemon; HTML/ANSI is rendered from `StyledLine`, not by re-parsing VT.
+- [x] `nexus wait` returns the child exit code, including `2` (verified after the CLI exit-code
+      contract was finalised; the exit-7 test was renamed to avoid confusing the two contracts).
+- [x] `nexus events --json` is compact NDJSON flushed per line; `--frames` is opt-in.
+- [x] Ambiguous target → exit `3` before any mutation; resolver unit tests cover exact id,
+      label, position and ≥4-character suffix.
+- [x] No daemon → exit `4` with an actionable endpoint message.
+- [x] `whoami` inside a Nexus shell reports pane/tab/endpoint context; the process session id is
+      left to the session runtime.
+- [x] CLI never links GPUI and never opens a PTY (`nexus-cli` depends only on `nexus-ipc`,
+      `nexus-client`, `nexus-domain`, `nexus-process`; `nexus-session` is a dev-dependency only).
+- [x] Packaging, ADR, CHANGELOG, report and tests updated.
 
-## 7. Risks
+## 7. Implementation record
+
+- **Protocol 2.** `Subscribe`, `CapturePane` and `WaitPane` requests; `Capture(Box<PaneCapture>)`
+  and `Wait { exit_code, timed_out, alive }` responses. `PROTOCOL_VERSION` was bumped because a
+  protocol-1 daemon cannot decode these requests.
+- **Read-only observation.** `Subscribe` never attaches and only streams frames/snapshots when
+  `frames=true`; `CapturePane` does not claim resize ownership or change focus.
+- **Exit history.** The daemon records `last_exit` per pane, so `nexus wait` still returns a code
+  when the child finished before the CLI connected.
+- **Environment.** Daemon-owned shells get `NEXUS_PANE_KEY`, `NEXUS_TAB_ID`, `NEXUS_SERVER` and
+  `NEXUS_BIN_DIR`, and the daemon prepends its own binary directory to `PATH`, so `nexus` resolves
+  before the `~/.local/bin` link is installed. `NEXUS_SESSION_ID` remains owned by
+  `SessionProfile::bind_runtime`; overwriting it with a workspace id would break shell integration.
+- **PATH publication.** `crates/nexus-app/src/cli_path.rs` runs on a short-lived thread at GUI
+  startup. It only acts for an app bundle under `Applications`, only replaces a symlink, and never
+  overwrites a real file or touches the PATH from a debug/unpacked build.
+- **Packaging.** `scripts/package-macos.sh` builds `nexus`, copies it next to the GUI and inside
+  `Nexus Server.app`, and signs both copies with the same identity.
+- **Listing readability.** Until the GUI publishes `workspace_session_label`, `nexus ls` falls back
+  to the tab label; full ids remain in JSON.
+- **Portable by construction.** `nexus-cli` has no GPUI, no `nexus-ui` and no PTY ownership; the
+  daemon transport is the only platform-specific layer. CI now checks and unit-tests the CLI
+  natively on `ubuntu-latest` and `windows-latest`, so a Linux/Windows-only break is caught even
+  though the product is verified on macOS first. The PTY/daemon e2e test is Unix-gated because the
+  Windows named-pipe transport is still `Unsupported`.
+
+## 8. Evidence
+
+| Check | Result | Where |
+|---|---|---|
+| CLI unit tests (`target`, `capture`, `keymap`) | 11 passed | `cargo test -p nexus-cli` |
+| CLI + daemon e2e (read, send, capture, wait, events, exit 4, whoami/PATH) | 3 passed | `crates/nexus-cli/tests/cli_daemon.rs` |
+| PATH installer unit tests | 2 passed | `crates/nexus-app/src/cli_path.rs` |
+| Workspace tests | 845 passed, 0 failed, 75 suites | `/tmp/nexus-test-156a.log` |
+| `cargo clippy --workspace --all-targets -- -D warnings` | passed | `/tmp/nexus-clippy-156a.log` |
+| `cargo fmt --all` | clean | project toolchain 1.99.1 |
+| `python3 scripts/static-validate.py` | passed (171,191 files) | `iteration_156a_contracts()` |
+| `scripts/package-macos.sh` | passed | Release bundle and zip in `dist/`. |
+| Live installed app | passed | `~/.local/bin/nexus` created in 2 s; CLI `status`/`ls`/`inspect`/`send`/`capture` against protocol-2 GUI daemon. |
+| Live shell PATH | passed | `command -v nexus` → `/Users/user/.local/bin/nexus`; `nexus version` → `nexus 0.3.0`, protocol 2. |
+
+## 9. Deviations and limitations
+
+- **`--wait` became the `wait` subcommand.** Keeping it as a flag on every mutating command would
+  duplicate the same code in `send`/`send-key`; a dedicated command has one implementation and a
+  clearer exit-code contract. ADR-0049.
+- **No `api` escape hatch and no `nexus skill`.** The typed commands are the contract now; an
+  untyped JSON-RPC surface needs its own schema/versioning decision. `nexus skill` belongs to the
+  agent-integration follow-up.
+- **Layout mutation (`new`, `run`, `split`, kill/rename) is deferred.** The GUI still owns layout,
+  so a daemon-created pane would need GUI adoption rules first.
+- **`-s` falls back to the process session id.** `PaneMeta.workspace_session_id` is still empty
+  from the GUI, so `ls` uses the tab label and `-s` cannot yet select by workspace session.
+- **Windows named-pipe transport remains `Unsupported`.** CLI code is portable, but the daemon
+  transport is compile-gated; Linux/Windows lifecycle was verified structurally only.
+- **`wait --for` timeout exits `1`.** It is a command error rather than a child code; a distinct
+  timeout code is a possible follow-up.
+
+## 10. Multiplatform readiness
+
+The target is a portable product with macOS as the first fully verified host.
+
+| Layer | macOS | Linux | Windows | Notes |
+|---|---|---|---|---|
+| `nexus-cli` source | verified | CI `check` + unit tests | CI `check` + unit tests | no GPUI, no PTY, no `cfg` behaviour in command code |
+| Target resolver / capture / keymap | verified | portable | portable | pure Rust, no OS calls |
+| Daemon transport | verified | Unix socket (structural) | **Unsupported** named pipe | `nexus-ipc::platform` compile gate |
+| Environment (`PATH`, `NEXUS_*`) | verified | portable `std::env` | portable `std::env` | `join_paths` uses the host separator |
+| `~/.local/bin/nexus` publish | verified | deferred | deferred | installed `.app` only; Linux/Windows installers are a packaging follow-up |
+| Packaging | `scripts/package-macos.sh` (macOS only) | not yet | not yet | script fails fast on a non-Darwin host |
+
+Nothing in the CLI assumes `/` in a path or a POSIX shell except the Unix-gated e2e fixture
+(`/bin/sh`). Windows command parsing, completion (`powershell`) and JSON output are already
+exercised by the portable unit tests.
+
+## 11. Risks
 
 | Risk | Handling |
 |---|---|
