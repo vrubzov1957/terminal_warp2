@@ -91,7 +91,7 @@ remaining manual item is four **mixed-kind** leaves, listed under limitations.
 - Second pass (synthetic input, no direct action calls):
   `/tmp/nex-152-quickopen-after` (Ctrl+T full-path ranking), `/tmp/nex-152-hosts-vtabs` (Hosts page
   under vertical tabs, no top bar, narrowed and taller), `/tmp/nex-152-ssh-two-panes4` and
-  `/tmp/nex-152-ssh-two-panes5` (real `root@82.114.226.178`: host seeded, clicked to connect,
+  `/tmp/nex-152-ssh-two-panes5` (real `root@203.0.113.11`: host seeded, clicked to connect,
   `cmd-d` split, `hostname` -> `112931.zetalink.ru`, `pwd` -> `/root` in two panes),
   `/tmp/nex-152-click-focus4` (click-left then type runs in the left pane; click-right then type
   runs in the right pane), `/tmp/nex-152-close-guard5` (running `sleep 30`, pane close shows

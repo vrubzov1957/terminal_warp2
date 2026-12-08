@@ -10,7 +10,7 @@ The screenshots are consistent with one buffer being represented by two differen
 
 The iteration-101 AutoGrow seam correctly made host semantic ranges visible outside CodeEditor, but it returned only the colored ranges. In pinned `gpui-component 0.5.1`, `TextElement` does not automatically insert base-style TextRuns for bytes missing from `highlight_styles`; it builds runs from the supplied range lengths. A command such as:
 
-`uv run summaries /Users/user/Desktop/Валом/subtitles/ --modes ...`
+`uv run summaries $HOME/Desktop/Валом/subtitles/ --modes ...`
 
 could therefore produce only `0..2`, `3..6` and `18..59` runs. Spaces, normal arguments and the tail were absent from the shaping run stream even though they remained in the Rope. Soft wrap and caret geometry then diverged from the real buffer.
 

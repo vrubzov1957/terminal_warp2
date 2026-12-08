@@ -86,7 +86,7 @@ Manual acceptance:
 1. Run a server that becomes quiet for at least 60 seconds. Confirm CPU returns close to ordinary idle and no 8 ms projection cadence exists.
 2. Scroll the same 1,500+ line transcript used for iterations 49–51. Confirm immediate input response and that `viewport_cache_items` remains bounded near the viewport instead of reaching `virtual_items`.
 3. Confirm `viewport_cache_evictions` increases while traversing a long transcript and maintenance remains quiet inside a stable window.
-4. Enter `uv run summaries /Users/user/Desktop/Валом/subtitles/ --modes ...`. Confirm normal Bash token colors remain visible and only the existing directory is muted green, with no underline.
+4. Enter `uv run summaries $HOME/Desktop/Валом/subtitles/ --modes ...`. Confirm normal Bash token colors remain visible and only the existing directory is muted green, with no underline.
 5. Change the directory to a missing path. Confirm it returns to normal syntax color.
 
 ## Known limitations

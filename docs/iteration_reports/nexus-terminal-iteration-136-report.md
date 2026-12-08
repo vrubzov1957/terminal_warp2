@@ -13,7 +13,7 @@ Decision record: `docs/adr/0027-shell-integration-bootstrap-directory-lifetime.m
 
 ## 1. Baseline and the role of the input material
 
-* **Source of truth:** the working tree at `/Users/user/Dev/terminal_warp2`, branch `main`, HEAD
+* **Source of truth:** the working tree at `$HOME/Dev/terminal_warp2`, branch `main`, HEAD
   `2f7d129`. Only `docs/working/`, `docs/adr/`, `docs/iteration_reports/`, `CHANGELOG.md`,
   `.llm/project.json` and `crates/nexus-session/src/bootstrap.rs` were touched.
 * **Input of this iteration (primary evidence):** the client's in-place directory `data-136/`,
@@ -30,7 +30,7 @@ Decision record: `docs/adr/0027-shell-integration-bootstrap-directory-lifetime.m
   wedged. `.llm/project.json` listed that as deferred work:
   *"frozen-tab / Warming-up hang remediation: the snapshot must be taken while a tab is wedged."*
   This iteration had exactly that capture, so iteration 133's deferred item is now actionable.
-* **Reference only:** the Warp sources at `/Users/user/Dev/warp` (consulted for context; no Warp code
+* **Reference only:** the Warp sources at `$HOME/Dev/warp` (consulted for context; no Warp code
   was copied).
 * **Not supplied:** a running application copy or a database; the Warp reference was not needed to
   decide anything.
@@ -203,7 +203,7 @@ evidence directory was left untouched (it is untracked; it is not committed).
 
 Toolchain: this host has Homebrew `cargo`/`clippy` 1.99.0 on `PATH`, which resolves past
 `rust-toolchain.toml`. Every gate below was therefore run with the pinned rustup toolchain first
-(`export PATH="/Users/user/.rustup/toolchains/1.97.1-aarch64-apple-darwin/bin:$PATH"` → `cargo
+(`export PATH="$HOME/.rustup/toolchains/1.97.1-aarch64-apple-darwin/bin:$PATH"` → `cargo
 1.97.1`, `clippy 0.1.97`), as `.llm/project.json` already prescribes.
 
 | Command | Result |

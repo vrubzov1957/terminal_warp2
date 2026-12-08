@@ -20,7 +20,7 @@ below.
 2. **Remote transport in `nexus-client`** — **done**. `SshEndpoint`, `SshTunnel`,
    `connect_remote`/`connect_endpoint`, host inventory and `check_hosts`; the tunnel process is
    owned by the client and killed on close. Evidence: `crates/nexus-client/src/remote.rs`,
-   `crates/nexus-client/tests/remote_ssh.rs` (passed against `ssh://root@95.182.114.99`).
+   `crates/nexus-client/tests/remote_ssh.rs` (passed against `ssh://root@203.0.113.10`).
 3. **Daemon support for remote clients** — **done**. `--print-endpoint` and
    `--print-endpoint-file`; `--idle-timeout 0` means never stop; an empty remote cwd starts in the
    daemon account's home. Evidence: `crates/nexus-daemon/src/main.rs`; `nexus -S nexus157 status`
@@ -104,12 +104,12 @@ below.
 | Command | Result | Reason or details |
 |---|---|---|
 | `scripts/build-linux-helper.sh` (via `cargo zigbuild`) | passed | 6.5 MB static `x86_64-unknown-linux-musl` ELF. |
-| `target/debug/nexus server install ssh://root@95.182.114.99 --label nexus157 --json` | passed | Installed helper, service and linger; `protocol 2`, `version 0.3.0`. |
+| `target/debug/nexus server install ssh://root@203.0.113.10 --label nexus157 --json` | passed | Installed helper, service and linger; `protocol 2`, `version 0.3.0`. |
 | `target/debug/nexus hosts check` | passed | `nexus157 reachable`, `nexus 0.3.0`. |
 | `target/debug/nexus -S nexus157 status --json` | passed | `idle_timeout_secs: 0`, `protocol 2`. |
-| `target/debug/nexus -S ssh://root@95.182.114.99 ls --json` | passed | Raw endpoint path works. |
+| `target/debug/nexus -S ssh://root@203.0.113.10 ls --json` | passed | Raw endpoint path works. |
 | `target/debug/nexus -S nexus157 send --submit ... && capture` | passed | `remote-cli-ok` echoed on the remote screen. |
-| `NEXUS_REMOTE_TEST_ENDPOINT=ssh://root@95.182.114.99 cargo test -p nexus-client --test remote_ssh -- --nocapture` | passed | 1 test: detach, reconnect, `reused`, capture. |
+| `NEXUS_REMOTE_TEST_ENDPOINT=ssh://root@203.0.113.10 cargo test -p nexus-client --test remote_ssh -- --nocapture` | passed | 1 test: detach, reconnect, `reused`, capture. |
 | `cargo clippy -p nexus-client -p nexus-cli -p nexus-ui -p nexus-app --all-targets -- -D warnings` | passed | No warnings. |
 | `cargo test -p nexus-client -p nexus-cli -p nexus-daemon` | passed | 29 tests across 6 binaries. |
 | `cargo test --workspace` | passed | 849 tests / 76 suites, 0 failed. |
@@ -137,7 +137,7 @@ below.
 scripts/build-linux-helper.sh
 
 # install over ssh
-target/debug/nexus server install ssh://root@95.182.114.99 --label nexus157 --json
+target/debug/nexus server install ssh://root@203.0.113.10 --label nexus157 --json
 
 # host inventory and remote CLI
 target/debug/nexus hosts list
@@ -146,12 +146,12 @@ target/debug/nexus -S nexus157 status --json
 target/debug/nexus -S nexus157 capture -p PANE_KEY --trim
 
 # remote pane lifecycle test
-NEXUS_REMOTE_TEST_ENDPOINT=ssh://root@95.182.114.99 \
+NEXUS_REMOTE_TEST_ENDPOINT=ssh://root@203.0.113.10 \
   cargo test -p nexus-client --test remote_ssh -- --nocapture
 
 # GUI visual run
 scripts/visual-test.sh --out /tmp/nexus-visual-157 \
-  --seed-ssh ~/.ssh --seed-remote-host 'nexus157=ssh://root@95.182.114.99' \
+  --seed-ssh ~/.ssh --seed-remote-host 'nexus157=ssh://root@203.0.113.10' \
   --input click:85,32 --input click:120,178 --wait 16 --relaunch --relaunch-wait 14
 ```
 

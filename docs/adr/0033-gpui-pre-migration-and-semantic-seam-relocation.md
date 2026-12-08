@@ -16,7 +16,7 @@ Three facts bounded the choice, all measured rather than assumed:
 - On crates.io the new line is published as **`gpui-pre`** (0.3.0 … 0.3.12), not as `gpui`. The crate
   *name* changes, the `use gpui::…` paths inside it do not.
 - `gpui-component 0.7.3` pins `gpui-pre =0.3.9` **exactly**, which is also the version the sibling
-  project `/Users/user/Dev/inkvault_obsidian1` migrated to (its iteration 111 has a written record of
+  project `$HOME/Dev/inkvault_obsidian1` migrated to (its iteration 111 has a written record of
   the eleven API changes that port required). `gpui-component 0.9.1` / `gpui-pre 0.3.12` is a second,
   undocumented delta.
 - Nexus' only use of `gpui-terminal 0.1.0` is `keystroke_to_bytes` and five `mouse::*` encoders — pure

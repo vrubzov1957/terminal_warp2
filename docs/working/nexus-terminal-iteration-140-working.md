@@ -16,7 +16,7 @@ Sources of truth, in priority order:
 2. The code and `git log` (iteration 139 is `d580f6d`).
 3. `docs/iteration_reports/nexus-terminal-iteration-139-report.md` and its ADR 0031.
 4. `tmp/nexus-rich-duplicates-20261028/` — logs, diagnostics snapshots, screenshots.
-5. `/Users/user/Dev/warp` — architectural reference for the block model.
+5. `$HOME/Dev/warp` — architectural reference for the block model.
 
 ### Material orientation (clarified by the user)
 

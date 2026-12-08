@@ -188,7 +188,7 @@ j run
 Проверка текущей Rich-программы:
 
 ```bash
-uv run summaries /Users/user/Desktop/Валом/subtitles/ --modes default#mistral#medium#1,socratic#5-mistral-medium
+uv run summaries $HOME/Desktop/Валом/subtitles/ --modes default#mistral#medium#1,socratic#5-mistral-medium
 ```
 
 Что проверить визуально относительно Warp:

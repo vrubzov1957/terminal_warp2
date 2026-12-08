@@ -16,7 +16,7 @@
 Главный acceptance-пример:
 
 ```text
-uv run summaries /Users/user/Desktop/subtitles/ --modes default#mistral#medium#1,socratic#5-mistral-medium
+uv run summaries $HOME/Desktop/subtitles/ --modes default#mistral#medium#1,socratic#5-mistral-medium
 ```
 
 Ожидаемая окраска Nexus:
@@ -26,8 +26,8 @@ uv run summaries /Users/user/Desktop/subtitles/ --modes default#mistral#medium#1
 | `uv` | существующая команда / бинарник | зелёный |
 | `run` | известный subcommand для `uv` | бирюзовый |
 | `summaries` | обычный positional argument | обычный foreground, белый/сероватый |
-| `/Users/user/Desktop/subtitles/` | путь существует полностью | бледно-зелёный |
-| `/Users/user/Desktop/subtitle` | путь не существует | обычный foreground |
+| `$HOME/Desktop/subtitles/` | путь существует полностью | бледно-зелёный |
+| `$HOME/Desktop/subtitle` | путь не существует | обычный foreground |
 | `--modes` и значение | обычный текст в рамках текущего требования | обычный foreground |
 
 Дополнительное обязательное правило для **первого command token каждого shell command segment**:
@@ -1110,7 +1110,7 @@ Unknown
 Требование пользователя:
 
 ```text
-/Users/user/Desktop/subtitles/
+$HOME/Desktop/subtitles/
 ```
 
 green только если **полностью введённая token value существует**.
@@ -1120,8 +1120,8 @@ Prefix filesystem completion сам по себе не означает pale gre
 То есть:
 
 ```text
-existing: /Users/user/Desktop/subtitles/
-typed:    /Users/user/Desktop/subtitle
+existing: $HOME/Desktop/subtitles/
+typed:    $HOME/Desktop/subtitle
 ```
 
 второй token остаётся neutral.
@@ -1651,7 +1651,7 @@ Existing `CommandTokenState::Dynamic` уже является хорошей б�
 
 ```text
 команда аргумент
-echo "/Users/user/Работа/file"
+echo "$HOME/Работа/file"
 emoji in argument
 combining characters
 ```
@@ -1692,7 +1692,7 @@ Visual soft wrap **не является** shell newline и не должен с
 ## 27.1. Основной example
 
 ```bash
-uv run summaries /Users/user/Desktop/subtitles/ --modes default#mistral#medium#1,socratic#5-mistral-medium
+uv run summaries $HOME/Desktop/subtitles/ --modes default#mistral#medium#1,socratic#5-mistral-medium
 ```
 
 Expected:
@@ -1782,15 +1782,15 @@ run       turquoise
 Given only:
 
 ```text
-/Users/user/Desktop/subtitles/
+$HOME/Desktop/subtitles/
 ```
 
 exists.
 
 ```text
-/Users/user/Desktop/subtitles/   pale green
-/Users/user/Desktop/subtitle     default
-/Users/user/Desktop/subtitles/x  default unless x exists
+$HOME/Desktop/subtitles/   pale green
+$HOME/Desktop/subtitle     default
+$HOME/Desktop/subtitles/x  default unless x exists
 ```
 
 ---

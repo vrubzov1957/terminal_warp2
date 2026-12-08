@@ -15,7 +15,7 @@
 идут через `scripts/cargo-nexus.sh`, который материализует пропатченный `gpui-component`.
 
 ```
-cd /Users/user/Dev/terminal_warp2
+cd $HOME/Dev/terminal_warp2
 export PATH="$HOME/.rustup/toolchains/1.97.1-aarch64-apple-darwin/bin:$PATH"
 export NEXUS_REAL_CARGO="$HOME/.rustup/toolchains/1.97.1-aarch64-apple-darwin/bin/cargo"
 ```

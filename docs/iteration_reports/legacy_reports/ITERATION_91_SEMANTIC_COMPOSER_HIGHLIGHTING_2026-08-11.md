@@ -7,7 +7,7 @@ Implement the semantic input-coloring contract from `NEXUS_SEMANTIC_INPUT_HIGHLI
 The target example is:
 
 ```text
-uv run summaries /Users/user/Desktop/subtitles/ --modes default#mistral#medium#1,socratic#5-mistral-medium
+uv run summaries $HOME/Desktop/subtitles/ --modes default#mistral#medium#1,socratic#5-mistral-medium
 ```
 
 with the roles:

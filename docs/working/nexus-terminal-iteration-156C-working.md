@@ -272,13 +272,15 @@ slips.
 | `cargo test -p nexus-daemon --test daemon_client layout_mutations` | 1 passed (restart persisted revision 4) |
 | `cargo clippy -p nexus-domain -p nexus-activity -p nexus-ipc -p nexus-daemon -p nexus-client -p nexus-cli -p nexus-ui -p nexus-app --all-targets -- -D warnings` | clean |
 | `cargo test --workspace` | 867 passed / 76 suites / 0 failed |
+| Protocol-3 remote helper | built 6.8 MB x86_64 musl (`68ec5248…`), installed on `root@203.0.113.10`; `-S nexus157 status` reports `protocol: 3`; remote pane e2e passed |
 
 ### Operational note
 
-Protocol 3 is a hard break. The daemon rejects a protocol-2 peer with a clear message. Remote
-helpers installed during 157 (protocol 2) must be rebuilt with
-`scripts/build-linux-helper.sh` and reinstalled with `nexus server install` before a protocol-3
-client can use them. Do this only after the GUI/CLI migration is ready to ship.
+Protocol 3 is a hard break. The daemon rejects a protocol-2 peer with a clear message. The 157 test
+host was rebuilt and reinstalled during 156C-1: helper 6.8 MB x86_64 musl, SHA256 `68ec5248…`,
+`nexus -S nexus157 status` reports `protocol: 3`, and the remote pane e2e passes. Any other host
+installed by 157 must run `scripts/build-linux-helper.sh` + `nexus server install` the same way
+before a protocol-3 client uses it.
 
 ### Out of scope: terminal color ownership
 

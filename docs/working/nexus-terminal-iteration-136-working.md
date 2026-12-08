@@ -19,7 +19,7 @@ Inputs supplied:
 | Diagnostics snapshot #1 (18:38 local) | `data-136/nexus-diagnostics-1791992364910.json` | primary evidence |
 | Diagnostics snapshot #2 (18:40 local) | `data-136/nexus-diagnostics-1791992445770.json` | primary evidence |
 | Application log (tail, 4.7 MB) | `data-136/nexus.log` (01:40:17Z → 15:40:54Z UTC) | primary evidence |
-| Warp reference sources | `/Users/user/Dev/warp` | reference only |
+| Warp reference sources | `$HOME/Dev/warp` | reference only |
 
 Acceptance criteria derived from the report:
 
@@ -264,7 +264,7 @@ it on the target machine.
 
 Toolchain note: this host has Homebrew `cargo`/`clippy` 1.99.0 on `PATH`, which resolves past
 `rust-toolchain.toml`. All gates below were run with the pinned rustup toolchain first:
-`export PATH="/Users/user/.rustup/toolchains/1.97.1-aarch64-apple-darwin/bin:$PATH"`
+`export PATH="$HOME/.rustup/toolchains/1.97.1-aarch64-apple-darwin/bin:$PATH"`
 (`cargo 1.97.1`, `clippy 0.1.97`). Under 1.99.0 clippy reported four extra lints
 (`assert_is_empty` in `terminal_surface.rs`/`session.rs`) plus one genuine one in the new code;
 the extra lints are a toolchain artifact and disappear under the pinned toolchain.

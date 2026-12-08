@@ -116,7 +116,7 @@ A future change may replace this bridge with a compile-verified upstream/local `
 4. Type a definitively missing command prefix such as a unique nonsense token.
    - expected: red only after command catalog truth is available.
 5. Type:
-   `uv run summaries /Users/user/Desktop/subtitles/ --modes default#mistral#medium#1,socratic#5-mistral-medium`
+   `uv run summaries $HOME/Desktop/subtitles/ --modes default#mistral#medium#1,socratic#5-mistral-medium`
    - `uv`: green;
    - `run`: turquoise;
    - `summaries`: normal foreground;

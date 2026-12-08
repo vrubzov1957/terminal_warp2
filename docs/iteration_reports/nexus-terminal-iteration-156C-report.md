@@ -77,6 +77,32 @@ daemon-created leaf would produce an invisible pane or a second layout writer.
 - **Protocol bump is explicit** — 3. A 2 peer is rejected with an actionable message; remote
   helpers from 157 must be rebuilt/reinstalled before a 3 client uses them.
 
+## Architecture review (156C-1)
+
+**Verdict: the foundation is sound for a small team, but 156C is not functionally complete.**
+
+- **Single writer is prepared, not switched.** `LayoutService` is the only component that mutates
+  `layout.json`, and handlers never touch it directly. However, the GUI still writes
+  `open-sessions.json`; until 156C-2 the daemon layout is a parallel, test-only store. This is safe
+  only because no CLI command is registered yet. Registering `new/run/split` before the GUI adapter
+  would create exactly the invisible-pane/second-writer failure ADR-0050 forbids.
+- **Transport-neutral identity.** Sessions carry `SessionEndpoint` and leaves carry `pane_key`, so
+  local and remote daemons use the same model and the 157 reconnect path reattaches the same key.
+  Output/drafts stay in the archive; the layout is a few kilobytes, not a second terminal store.
+- **Predictable concurrency.** One mutex, one revision, explicit commands, `Conflict` on a stale
+  writer, and a bounded idempotency cache. No CRDT, no merge, no event loop to reason about.
+- **Fail-closed persistence.** Atomic write before the in-memory swap; a corrupt file disables
+  mutation instead of erasing sessions. This is the right default for user data.
+- **Maintainability.** Roughly 900 lines across domain/activity/daemon including tests, with one
+  obvious seam per layer. A small team can debug it from `layout.json` plus the command enum.
+- **Why it is not Rex-functional yet.** Rex creates sessions/tabs/panes from the CLI and adopts
+  them in an open app. Nexus has the model, store and protocol calls, but no layout event, no GUI
+  reconciler and no `nexus new|run|split`. Those are C4/C5, and the report must stay PARTIAL until
+  they land.
+- **Next risks.** Live adoption in C4 is the hard part: map daemon leaves to existing pane entities
+  by `pane_key`, preserve split/close animation and drafts, and ignore the echo of a GUI-originated
+  command. Pane creation must be ordered with the layout write so a crash cannot orphan a leaf.
+
 ## Verification
 
 | Command | Result | Reason or details |
@@ -88,6 +114,7 @@ daemon-created leaf would produce an invisible pane or a second layout writer.
 | `cargo clippy -p nexus-domain -p nexus-activity -p nexus-ipc -p nexus-daemon -p nexus-client -p nexus-cli -p nexus-ui -p nexus-app --all-targets -- -D warnings` | passed | No warnings. |
 | `cargo test --workspace` | passed | 867 tests / 76 suites, 0 failed. |
 | `scripts/static-validate.py` | passed | Static contract checks. |
+| Protocol-3 helper rebuild + install on `root@203.0.113.10` | passed | 6.8 MB musl helper (`68ec5248…`), `-S nexus157 status` → `protocol: 3`, remote pane detach/reattach e2e passed. |
 | GUI visual run | not run | No GUI-visible change in 156C-1; the existing 152/155/156/157 tests are the gate for C4. |
 
 **Pre-existing errors:** none found in the touched crates on the base commit.

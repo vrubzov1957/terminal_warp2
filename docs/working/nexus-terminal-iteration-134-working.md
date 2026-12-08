@@ -11,7 +11,7 @@ Four items from the client's message:
 
 1. **Copying from the right-click context menu does not copy the contents of the current block** — it should copy normally.
 2. **Drag selection doesn't scroll**: if you drag the mouse (without releasing) toward the top/bottom edge — it should smoothly auto-scroll and continue selecting.
-3. **Tab**: when `./` or some directory has been typed and the caret is at the end — a suggestion popup should appear listing files/folders of the current directory. In general, work out the suggestion-selection algorithm like in Warp and partially oh-my-zsh; **oh-my-zsh is preferred** (there everything is text in the terminal; we have the ability to show popups). Investigate sources: `/Users/user/Dev/warp` (available), `~/.oh-my-zsh` (installed on the machine, zsh 5.9).
+3. **Tab**: when `./` or some directory has been typed and the caret is at the end — a suggestion popup should appear listing files/folders of the current directory. In general, work out the suggestion-selection algorithm like in Warp and partially oh-my-zsh; **oh-my-zsh is preferred** (there everything is text in the terminal; we have the ability to show popups). Investigate sources: `$HOME/Dev/warp` (available), `~/.oh-my-zsh` (installed on the machine, zsh 5.9).
 4. **cmd/ctrl+c in input mode** (when keystrokes are not forwarded to the command): if something is selected with the mouse — clear the selection; if nothing is selected — clear the input field. Currently it "sort of works, but unstable and not fully thought through (clearing selection, etc.)".
 
 Process: recon first → **this doc** → implementation → report at `docs/iteration_reports/nexus-terminal-iteration-134-report.md` → zip `<project-id>-iteration-134-result.zip` (excluding target/build/dist/node_modules/caches/secrets/agent logs).
@@ -19,7 +19,7 @@ Process: recon first → **this doc** → implementation → report at `docs/ite
 ## 2. Context and baseline
 
 - Project: `nexus-terminal` (`.llm/project.json`), Rust + GPUI 0.2.2 + gpui-component 0.5.1, a Warp analog.
-- Working tree: `/Users/user/Dev/terminal_warp2` (main branch), HEAD at recon time — `bea3638 fix(ui): stabilize timeline scroll position and selection hit-testing` (a fresh commit touching selection/hit-testing — keep in mind it may have introduced a regression in selection paths).
+- Working tree: `$HOME/Dev/terminal_warp2` (main branch), HEAD at recon time — `bea3638 fix(ui): stabilize timeline scroll position and selection hit-testing` (a fresh commit touching selection/hit-testing — keep in mind it may have introduced a regression in selection paths).
 - Iteration 133 reported (`docs/iteration_reports/nexus-terminal-iteration-133-report.md`); next report is **134**.
 - Directory `docs/working/` was created by this iteration (didn't exist before).
 - Native checks: `bash scripts/cargo-nexus.sh check/test/clippy ...`; bootstrap `bash scripts/prepare-gpui-component-semantic-patch.sh` (third-party already materialized in `target/nexus-third-party/gpui-component-0.5.1`, patched by `scripts/patch-gpui-component-semantic-input.py`).
@@ -97,7 +97,7 @@ All paths below are `crates/nexus-ui/src/pane.rs` unless stated otherwise.
 
 ## 5. References
 
-- Warp: `/Users/user/Dev/warp` (crates/, app/) — check completion widget / block copy behavior as needed.
+- Warp: `$HOME/Dev/warp` (crates/, app/) — check completion widget / block copy behavior as needed.
 - oh-my-zsh: `~/.oh-my-zsh` (looking for menu-select: `grep -rn "menu select\|menu-select\|_menu_complete" ~/.oh-my-zsh`); zsh 5.9 on the machine.
 - Termius screenshot — visual appearance reference (don't copy blindly).
 

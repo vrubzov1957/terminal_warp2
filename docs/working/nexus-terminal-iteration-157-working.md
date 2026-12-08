@@ -23,7 +23,7 @@
 ## 0. Research findings that revise the plan (2026-12-09)
 
 These were measured against Rex 1.0.1 on the research machine and an Ubuntu 24.04 x86_64 test
-host (`root@95.182.114.99`, systemd 255, `Linger=no` before install). They are recorded here so a
+host (`root@203.0.113.10`, systemd 255, `Linger=no` before install). They are recorded here so a
 later handoff does not have to repeat the experiments.
 
 ### 0.1 Rex transport is `ssh -L`, not a stdio bridge
@@ -34,7 +34,7 @@ later handoff does not have to repeat the experiments.
 ssh -N -T -o ExitOnForwardFailure=yes -o StreamLocalBindUnlink=yes
     -o StreamLocalBindMask=0177 -o ServerAliveInterval=15 -o ServerAliveCountMax=5
     -o ControlMaster=no -o ControlPath=none -o BatchMode=yes
-    -L <local-sock>:/run/user/0/rex/server.sock -- ssh://root@95.182.114.99
+    -L <local-sock>:/run/user/0/rex/server.sock -- ssh://root@203.0.113.10
 ```
 
 The client then speaks the ordinary server protocol over the forwarded local socket. Rex does not
@@ -336,23 +336,23 @@ scripts/build-linux-helper.sh
 # dist/linux-helper/x86_64/nexus-daemon + SHA256SUMS
 
 # install over the user's ssh (no apt, no root)
-target/debug/nexus server install ssh://root@95.182.114.99 --label nexus157 --json
+target/debug/nexus server install ssh://root@203.0.113.10 --label nexus157 --json
 
 # host inventory and transport
 target/debug/nexus hosts list
 target/debug/nexus hosts check
 target/debug/nexus -S nexus157 status --json
-target/debug/nexus -S ssh://root@95.182.114.99 ls --json
+target/debug/nexus -S ssh://root@203.0.113.10 ls --json
 target/debug/nexus -S nexus157 send --submit -p PANE_KEY 'echo remote-cli-ok'
 target/debug/nexus -S nexus157 capture -p PANE_KEY --trim
 
 # opt-in remote pane lifecycle (detach -> new connection -> same pane_key)
-NEXUS_REMOTE_TEST_ENDPOINT=ssh://root@95.182.114.99 \
+NEXUS_REMOTE_TEST_ENDPOINT=ssh://root@203.0.113.10 \
   cargo test -p nexus-client --test remote_ssh -- --nocapture
 
 # GUI: switcher, add form, remote tab, relaunch restore, failure toast
 scripts/visual-test.sh --out /tmp/nexus-visual-157 \
-  --seed-ssh ~/.ssh --seed-remote-host 'nexus157=ssh://root@95.182.114.99' \
+  --seed-ssh ~/.ssh --seed-remote-host 'nexus157=ssh://root@203.0.113.10' \
   --input click:85,32 --input click:120,178 --wait 16 --relaunch --relaunch-wait 14
 ```
 
@@ -383,7 +383,7 @@ scripts/visual-test.sh --out /tmp/nexus-visual-157 \
 | Decision | `docs/adr/0051-remote-daemon-ssh-socket-forward.md` | transport, install, scope, alternatives. |
 | Reconnect decision | `docs/adr/0052-remote-reconnect-and-toast-surface.md` | three attempts, epoch/reattach, single-flight per host, workspace-owned alert. |
 
-### Live evidence (test host `root@95.182.114.99`, Ubuntu 24.04 x86_64)
+### Live evidence (test host `root@203.0.113.10`, Ubuntu 24.04 x86_64)
 
 - Built helper: 6.5 MB, statically linked ELF x86_64; `scripts/build-linux-helper.sh` writes
   `dist/linux-helper/SHA256SUMS` (x86_64 = `93f6d7da…`).
@@ -405,7 +405,7 @@ scripts/visual-test.sh --out /tmp/nexus-visual-157 \
   `Couldn't reconnect to nexus157` with the ssh error, `Retry` and close.
 - Visual observations: the remote tab is in the native composer mode and its output area is empty
   until a command runs (same as a local native tab); the remote daemon pane title updates to
-  `root@usknz-4-min: ~`.
+  `root@remote-host: ~`.
 - Gates: `cargo test --workspace` → 849 passed / 76 suites / 0 failed; clippy
   `-p nexus-client -p nexus-cli -p nexus-ui -p nexus-app --all-targets -- -D warnings` clean;
   static validation passed; report checker clean.

@@ -16,7 +16,7 @@
 ### 1. Убраны явные semantic/input hot-path неоптимальности
 
 - По `it96run.md` подтверждено, что timeline renderer сам по себе не является узким местом: `render_average` около `0.142 ms`, `render_max` около `0.244 ms`, `direct_paint_average` около `0.120 ms`.
-- При этом 11 editor snapshots дали 22 semantic range publications, а один и тот же существующий путь `/Users/user/Desktop/Валом/subtitles/` валидировался 11 раз при изменениях текста после него.
+- При этом 11 editor snapshots дали 22 semantic range publications, а один и тот же существующий путь `$HOME/Desktop/Валом/subtitles/` валидировался 11 раз при изменениях текста после него.
 - Добавлен короткий exact-token `PathValidationCache`: если complete semantic `PathToken` set не изменился и недавний deterministic result ещё свеж, filesystem worker повторно не вызывается. Изменение token/range/path context по-прежнему приводит к normal async validation; stale generation protection сохранена.
 - Per-frame renderer logging окончательно отделён от обычного semantic DEBUG: `gpui input semantic paint pass/range` теперь принадлежат отдельному `nexus::composer_semantic_paint` TRACE target. `NEXUS_SEMANTIC_TRACE=1` остаётся change-driven; глубокий renderer trace требует `NEXUS_SEMANTIC_PAINT_TRACE=1`.
 - Исправлена причина, по которой target build iteration 96 всё ещё мог писать старый DEBUG paint spam: stamp prepared `gpui-component` dependency ранее зависел только от upstream source fingerprint. Теперь он включает и fingerprint Nexus patch implementation, поэтому изменение patcher гарантированно пересоздаёт prepared dependency.

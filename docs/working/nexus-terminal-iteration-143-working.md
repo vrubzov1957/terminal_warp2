@@ -6,7 +6,7 @@
 
 ## 1. Task
 
-The user asked to implement every recommended fix from `tmp/NEXUS_MEMORY_INVESTIGATION_2026-11-25_RU.md` so the process stays within a 512 MiB physical footprint (peak ≤1000 MiB), taking architectural ideas from `/Users/user/Dev/warp` where useful.
+The user asked to implement every recommended fix from `tmp/NEXUS_MEMORY_INVESTIGATION_2026-11-25_RU.md` so the process stays within a 512 MiB physical footprint (peak ≤1000 MiB), taking architectural ideas from `$HOME/Dev/warp` where useful.
 
 | # | Task item (report §) | Acceptance criterion (verifiable) | State | Evidence |
 |---|---|---|---|---|

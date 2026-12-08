@@ -45,7 +45,7 @@ The committed lock is therefore updated the way the prepare script fetches it: f
 workspace, so the repository-local patch config is not consulted.
 
 ```sh
-cd /tmp && cargo update --manifest-path /Users/user/Dev/terminal_warp2/Cargo.toml
+cd /tmp && cargo update --manifest-path $HOME/Dev/terminal_warp2/Cargo.toml
 ```
 
 Measured result: `Cargo.lock` +575 / −532 lines, 15 dependencies still behind latest (the exact pins and

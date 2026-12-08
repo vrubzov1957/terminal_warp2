@@ -7,7 +7,7 @@ Status: PARTIAL pending target-Mac native gates and live GPUI acceptance.
 
 The user-supplied `archive_v99.zip` is the sole authoritative source snapshot. The iteration uses `it100run.md` and `curresnt-100-1.png` as runtime/visual evidence. Earlier artifacts were not used as a replacement source; only previously requested history/AutoGrow behavioral invariants were reimplemented on top of the supplied snapshot where they were absent.
 
-The runtime trace establishes two important boundaries. First, after the shell catalog becomes ready the semantic classifier correctly produces `CommandExact` for `uv`, `Subcommand` for `run`, and `ExistingDirectory` for the real `/Users/user/Desktop/Валом/subtitles/` path, and it publishes the corresponding byte ranges. Therefore the missing colors are downstream of classification. Second, the same session later restores a history value containing `Ѓ�алом` and `у�...`, so the corruption exists in the input value before semantic classification and path validation.
+The runtime trace establishes two important boundaries. First, after the shell catalog becomes ready the semantic classifier correctly produces `CommandExact` for `uv`, `Subcommand` for `run`, and `ExistingDirectory` for the real `$HOME/Desktop/Валом/subtitles/` path, and it publishes the corresponding byte ranges. Therefore the missing colors are downstream of classification. Second, the same session later restores a history value containing `Ѓ�алом` and `у�...`, so the corruption exists in the input value before semantic classification and path validation.
 
 ## 1. One-row baseline alignment
 

@@ -137,7 +137,7 @@ just run
 **Manual verification:**
 
 1. Open a tab and let its scrollback fill (`seq 1 20000`). Run the reported command in that tab:
-   `cd /Users/user/Dev/yt_subs_api18 && uv run summaries /Users/user/Desktop/Валом/subtitles/ --modes default#mistral#medium#1,socratic#5-mistral-medium`.
+   `cd $HOME/Dev/yt_subs_api18 && uv run summaries $HOME/Desktop/Валом/subtitles/ --modes default#mistral#medium#1,socratic#5-mistral-medium`.
 2. While it runs, the block must show **one** live region: the `Общий прогресс …` header and the
    task lines, updating in place — not a growing column of repeated groups.
 3. Resize the window during the run: the region must stay one region (a reflow may re-shape rows).

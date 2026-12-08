@@ -228,7 +228,7 @@ Full IDs are never shortened in JSON. Human tables may shorten them.
 | `scripts/package-macos.sh` | passed | Release bundle and zip in `dist/`. |
 | Live installed app | passed | `~/.local/bin/nexus` created in 2 s; CLI `status`/`ls`/`inspect`/`send`/`capture` against protocol-2 GUI daemon. |
 | Live session identity | passed | `nexus ls` → `Main`/`00000000-…-0001`; `ls --panes` carries the same `session_id`; `inspect` and `capture -s` select that session; in-pane `whoami` reports it plus the separate process session. |
-| Live shell PATH | passed | `command -v nexus` → `/Users/user/.local/bin/nexus`; `nexus version` → `nexus 0.3.0`, protocol 2. |
+| Live shell PATH | passed | `command -v nexus` → `$HOME/.local/bin/nexus`; `nexus version` → `nexus 0.3.0`, protocol 2. |
 
 ## 9. Deviations and limitations
 

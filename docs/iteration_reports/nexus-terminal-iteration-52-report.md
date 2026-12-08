@@ -144,7 +144,7 @@ RUST_LOG=nexus_ui::pane=info,nexus_session::session=info,nexus_terminal::project
 3. Пролистать тот же transcript на 1 500–2 000 строк в одну сторону и обратно. `viewport_cache_items` не должен приближаться к `virtual_items`; ожидаемый hard limit — 256.
 4. Во время длинного прохода проверить рост `viewport_cache_evictions`; внутри небольшого стабильного диапазона `viewport_cache_maintenance_passes` не должен расти каждый frame.
 5. Сравнить iteration 49, 51 и 52 на одинаковых window size, display refresh rate и font settings. Измерить CPU, frame time и input latency через Instruments, а не только визуально.
-6. Ввести `uv run summaries /Users/user/Desktop/Валом/subtitles/ --modes ...`. Проверить раздельную Bash-подсветку tokens и приглушённо-зелёный цвет только существующего directory path без underline.
+6. Ввести `uv run summaries $HOME/Desktop/Валом/subtitles/ --modes ...`. Проверить раздельную Bash-подсветку tokens и приглушённо-зелёный цвет только существующего directory path без underline.
 7. Изменить path на несуществующий и проверить возврат к обычной Bash-подсветке.
 8. Проверить cursor, selection, IME, autocomplete, history, submit, SSH, classic fallback, ANSI backgrounds/inverse/underline и alternate screen.
 

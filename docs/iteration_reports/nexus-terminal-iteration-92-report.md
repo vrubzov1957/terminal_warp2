@@ -125,7 +125,7 @@ cargo run -p nexus-app
 6. Проверить acceptance:
 
 ```text
-uv run summaries /Users/user/Desktop/subtitles/ --modes default#mistral#medium#1,socratic#5-mistral-medium
+uv run summaries $HOME/Desktop/subtitles/ --modes default#mistral#medium#1,socratic#5-mistral-medium
 ```
 
 Ожидание: `uv` green; `run` turquoise; `summaries` normal; exact existing directory pale green; `--modes` + value normal.

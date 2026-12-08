@@ -15,13 +15,13 @@ Status: **DONE** — все четыре пункта задания реали�
 ## 1. Baseline и роль входных материалов
 
 - **Основной архив не передавался.** Источник истины — рабочее дерево
-  `/Users/user/Dev/terminal_warp2` (ветка `main`, git HEAD `bea3638 fix(ui): stabilize timeline
+  `$HOME/Dev/terminal_warp2` (ветка `main`, git HEAD `bea3638 fix(ui): stabilize timeline
   scroll position and selection hit-testing`).
 - **Вход этой итерации:** сообщение заказчика из четырёх пунктов (скопировано дословно по смыслу в
   §1 рабочего документа) **и** незакоммиченная работа предыдущего исполнителя, лежавшая в индексе
   (`crates/nexus-ergonomics/src/lib.rs`, `crates/nexus-ui/src/actions.rs`,
   `crates/nexus-ui/src/pane.rs`, `docs/working/nexus-terminal-iteration-134-working.md`).
-- **Роль референсов:** `/Users/user/Dev/warp` (доступен) и `~/.oh-my-zsh` (zsh 5.9) — как источник
+- **Роль референсов:** `$HOME/Dev/warp` (доступен) и `~/.oh-my-zsh` (zsh 5.9) — как источник
   модели поведения для пункта 3 (menu-select в oh-my-zsh). Код оттуда не переносился.
 - Прочих архивов в `incoming/` нет; вопроса о смешивании срезов не возникало.
 

@@ -125,16 +125,16 @@ just run
 В composer набрать:
 
 ```text
-uv run summaries /Users/user/Desktop/subtitles/ --modes default#mistral#medium#1,socratic#5-mistral-medium
+uv run summaries $HOME/Desktop/subtitles/ --modes default#mistral#medium#1,socratic#5-mistral-medium
 ```
 
-При условии, что `uv` доступен в активном PATH, а `/Users/user/Desktop/subtitles/` действительно существует:
+При условии, что `uv` доступен в активном PATH, а `$HOME/Desktop/subtitles/` действительно существует:
 
 1. `uv` — зелёный.
 2. `run` — бирюзовый.
 3. `summaries` — обычный белый/сероватый foreground.
-4. Полный существующий `/Users/user/Desktop/subtitles/` — бледно-зелёный.
-5. Изменить путь на несуществующий `/Users/user/Desktop/subtitle`: он должен сразу стать neutral и не ждать старого async green result.
+4. Полный существующий `$HOME/Desktop/subtitles/` — бледно-зелёный.
+5. Изменить путь на несуществующий `$HOME/Desktop/subtitle`: он должен сразу стать neutral и не ждать старого async green result.
 6. `--modes` и всё значение — обычный foreground.
 
 ### Prefix / missing

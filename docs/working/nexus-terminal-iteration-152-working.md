@@ -191,7 +191,7 @@ pane performance sample confirms `virtual_items=200002`, so the actions ran on t
 | Clicking a sibling split did not move keyboard focus | Fixed | Two independent focus steals were found. (1) `focus_pane_in_tab` returned early when `SplitTree::set_focused` reported "already focused", so a click that only changed real keyboard ownership never re-routed it; it now always routes focus to the clicked leaf. (2) `restore_prompt_focus_after_timeline_interaction` (timeline `capture_any_mouse_up`) re-focused its own composer from a **background** pane, pulling the keyboard back to the sibling. It is now gated on `tab_active`, like the mode-change routing. Live run `/tmp/nex-152-click-focus4`: clicking the left pane then typing `echo left-pane` runs in the left pane, clicking the right pane then typing `echo right-pane` runs in the right pane. |
 | Hosts page under vertical tabs | Verified | `/tmp/nex-152-hosts-vtabs`: with the vertical rail the Hosts page starts at the very top (no horizontal tab bar), is full height, and shrinks to the remaining width; the header/row layout stays inside it. The render shell already selected the right branch; the check is now in this document. |
 
-### Live evidence (real remote `root@82.114.226.178`, key auth)
+### Live evidence (real remote `root@203.0.113.11`, key auth)
 
 - `/tmp/nex-152-ssh-connect`: seeded host appears in Hosts (`1 saved`), click connects, the tab is
   `zetalink` with the SSH icon and the pane header reports `root /root`.
