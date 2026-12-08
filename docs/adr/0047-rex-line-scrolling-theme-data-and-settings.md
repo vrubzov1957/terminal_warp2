@@ -188,6 +188,37 @@ block shrinks and ellipsizes, while path/git, Blocks, Duplicate, Maximize and th
 out in that order; the right block never shrinks and the close button is pinned last. The
 Blocks/Classic label shows the **current** mode.
 
+### 6. Sessions are tab groups bound to an endpoint
+
+Rex's session is not a tab: it is a named workspace that owns a tab strip and lives on a specific
+host. Iteration 155 introduces that model without moving PTYs out of the process yet.
+
+- `SessionRecord` (in `nexus-domain`) carries `id`, `label`, `endpoint`, `root_cwd`, optional
+  project-workspace id, the tab ids and the active tab. `SessionEndpoint` is `Local` now and
+  `RemoteDaemon { host_id }` in 157; the endpoint lives on the record, so the daemon can reuse it
+  without `nexus-ui`.
+- The live UI keeps one flat `tabs: Vec<Tab>` and puts the ownership edge on `Tab.session_id`. The
+  render path filters by the active session, and `rebuild_session_links()` derives the record's tab
+  list after create/close/drag/restore. Keeping one storage vector avoids duplicating every tab
+  operation while still making session membership a first-class invariant.
+- Topology schema 4 adds `sessions` and `active_session`, and `PersistedTabState::session_id`.
+  `load()` migrates every older archive into one `Main` session; a tab with a corrupt owner is
+  re-homed on a real record instead of creating an unreachable one.
+- The session selector is the leftmost pill in the tab strip. Its dropdown follows the Rex shape:
+  anchored under the pill, `Filter or create…`, a `This Mac` group, checked active row, `⌘1…⌘8`,
+  New Session `⌘N`, Add Remote Host. The row context menu owns New Tab in Session, Rename, Move Up,
+  Move Down and Close.
+- New Session generates an `adjective-noun` label from a local 64 × 64 word table with collision
+  checking. Typing into the filter creates a named session when nothing matches.
+- Closing a session with live foreground work asks first and names the affected panes; only that
+  session's panes are terminated. Inactive sessions remain metadata-only until activated.
+- Project Workspace activation maps one workspace to one session: an existing binding is focused,
+  a missing one is created, and tabs restored without an owner are adopted instead of duplicated.
+
+Because `Cmd+Shift+N` already belongs to the Hosts/session launcher (iteration 18), Rex's Cmd+N is
+given to New Session and New Tab moves to `Cmd+Alt+N`. `Cmd+K` opens the switcher; Clear Terminal
+moves to `Cmd+Shift+K`.
+
 ## Measurements
 
 The scroll sample below comes from the real visual harness on a 20 000-line `seq` session. The

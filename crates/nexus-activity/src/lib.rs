@@ -178,9 +178,64 @@ mod tests {
 /// the file with no change in meaning; the reader accepts both versions.
 /// 2 → 3: a tab may carry a split tree and per-leaf pane state. Older files have no `panes`,
 /// `split` or `focused_pane`, so they restore as the original single leaf.
-pub const TOPOLOGY_SCHEMA_VERSION: u32 = 3;
+pub const TOPOLOGY_SCHEMA_VERSION: u32 = 4;
 const MAX_TOPOLOGY_FILE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_PERSISTED_TABS: usize = 500;
+
+/// Stable id of the implicit session that pre-schema-4 archives migrate into.
+pub const LEGACY_SESSION_ID: &str = "00000000-0000-0000-0000-000000000001";
+/// Label of the implicit migrated session.
+pub const LEGACY_SESSION_LABEL: &str = "Main";
+
+/// Persisted endpoint of a session. Only `local` is produced in 155; `remote_daemon` is the
+/// forward-compatible shape for 157.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum PersistedSessionEndpoint {
+    #[default]
+    Local,
+    RemoteDaemon {
+        host_id: String,
+    },
+}
+
+/// One persisted session: label, endpoint and the tabs it owns.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PersistedSessionState {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub endpoint: PersistedSessionEndpoint,
+    #[serde(default)]
+    pub root_cwd: Option<PathBuf>,
+    #[serde(default)]
+    pub project_workspace_id: Option<String>,
+    #[serde(default)]
+    pub tabs: Vec<TabId>,
+    #[serde(default)]
+    pub active_tab: Option<TabId>,
+    #[serde(default)]
+    pub created_at_ms: i64,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+}
+
+impl PersistedSessionState {
+    #[must_use]
+    pub fn legacy(tabs: Vec<TabId>) -> Self {
+        Self {
+            id: LEGACY_SESSION_ID.to_owned(),
+            label: LEGACY_SESSION_LABEL.to_owned(),
+            endpoint: PersistedSessionEndpoint::Local,
+            root_cwd: None,
+            project_workspace_id: None,
+            tabs,
+            active_tab: None,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
@@ -243,6 +298,9 @@ pub struct PersistedTabState {
     /// Index into [`Self::panes`] for the focused leaf.
     #[serde(default)]
     pub focused_pane: usize,
+    /// Owning session. Absent in schema ≤3, where every tab belongs to the migrated `Main`.
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -250,6 +308,12 @@ pub struct PersistedWorkspaceState {
     pub schema_version: u32,
     pub active_index: usize,
     pub tabs: Vec<PersistedTabState>,
+    /// Session records, added in schema 4. Empty for older archives and normalized on load.
+    #[serde(default)]
+    pub sessions: Vec<PersistedSessionState>,
+    /// Id of the active session. `None` selects the first record on load.
+    #[serde(default)]
+    pub active_session: Option<String>,
 }
 
 impl Default for PersistedWorkspaceState {
@@ -258,6 +322,8 @@ impl Default for PersistedWorkspaceState {
             schema_version: TOPOLOGY_SCHEMA_VERSION,
             active_index: 0,
             tabs: Vec::new(),
+            sessions: Vec::new(),
+            active_session: None,
         }
     }
 }
@@ -402,7 +468,7 @@ impl SessionTopologyStore {
                 "session topology contains too many tabs",
             )));
         }
-        Ok(state)
+        Ok(migrate_topology(state))
     }
 
     pub fn save(&self, state: &PersistedWorkspaceState) -> Result<(), SessionTopologyError> {
@@ -565,21 +631,181 @@ impl<W: Write> Write for CountingWriter<W> {
     }
 }
 
+/// Read-time migration to schema 4.
+///
+/// A schema-≤3 archive has no session records. Its tabs become the implicit `Main` session, which
+/// is exactly the behaviour a user expects after an update: nothing is lost and nothing is
+/// regrouped. Later schemas are rejected before this runs. The function also repairs partial or
+/// corrupt session ownership so a hand-edited file cannot make a tab unreachable.
+fn migrate_topology(mut state: PersistedWorkspaceState) -> PersistedWorkspaceState {
+    state.schema_version = TOPOLOGY_SCHEMA_VERSION;
+    normalize_sessions(&mut state);
+    state
+}
+
+fn normalize_sessions(state: &mut PersistedWorkspaceState) {
+    use std::collections::{HashMap, HashSet};
+
+    state.tabs.truncate(MAX_PERSISTED_TABS);
+
+    let mut by_id: HashMap<String, PersistedSessionState> = HashMap::new();
+    for session in state.sessions.drain(..) {
+        if session.id.is_empty() || by_id.contains_key(&session.id) {
+            continue;
+        }
+        by_id.insert(session.id.clone(), session);
+    }
+
+    // A schema-≤3 archive has no records, so the tab owners become the seed. A null owner is the
+    // implicit `Main`; a real owner id keeps its own session.
+    if by_id.is_empty() {
+        for tab in &state.tabs {
+            let owner = tab
+                .session_id
+                .clone()
+                .unwrap_or_else(|| LEGACY_SESSION_ID.to_owned());
+            by_id.entry(owner.clone()).or_insert_with(|| {
+                if owner == LEGACY_SESSION_ID {
+                    PersistedSessionState::legacy(Vec::new())
+                } else {
+                    let mut session = PersistedSessionState::legacy(Vec::new());
+                    session.id.clone_from(&owner);
+                    session
+                }
+            });
+        }
+        if by_id.is_empty() {
+            by_id.insert(
+                LEGACY_SESSION_ID.to_owned(),
+                PersistedSessionState::legacy(Vec::new()),
+            );
+        }
+    }
+
+    let fallback = if by_id.contains_key(LEGACY_SESSION_ID) {
+        LEGACY_SESSION_ID.to_owned()
+    } else {
+        by_id
+            .keys()
+            .next()
+            .cloned()
+            .unwrap_or_else(|| LEGACY_SESSION_ID.to_owned())
+    };
+
+    // A tab whose owner is not a real record is corrupt or half-written. Re-home it on an existing
+    // session instead of creating an unreachable owner from a stale id.
+    for tab in &mut state.tabs {
+        let owner = tab.session_id.clone().unwrap_or_else(|| fallback.clone());
+        let owner = if by_id.contains_key(&owner) {
+            owner
+        } else {
+            fallback.clone()
+        };
+        tab.session_id = Some(owner);
+    }
+
+    let mut owner_order: Vec<String> = Vec::new();
+    for tab in &state.tabs {
+        let owner = tab.session_id.clone().unwrap_or_else(|| fallback.clone());
+        if !owner_order.contains(&owner) {
+            owner_order.push(owner);
+        }
+    }
+
+    let mut sessions: Vec<PersistedSessionState> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for owner in owner_order {
+        let Some(mut session) = by_id.remove(&owner) else {
+            continue;
+        };
+        if !seen.insert(session.id.clone()) {
+            continue;
+        }
+        session.tabs = state
+            .tabs
+            .iter()
+            .filter(|tab| tab.session_id.as_deref() == Some(session.id.as_str()))
+            .map(|tab| tab.tab_id)
+            .collect();
+        if session.label.trim().is_empty() {
+            session.label = if session.id == LEGACY_SESSION_ID {
+                LEGACY_SESSION_LABEL.to_owned()
+            } else {
+                format!("Session {}", sessions.len() + 1)
+            };
+        }
+        session.active_tab = session
+            .active_tab
+            .filter(|tab_id| session.tabs.contains(tab_id))
+            .or_else(|| session.tabs.first().copied());
+        sessions.push(session);
+    }
+    // Any record that was present but is not referenced by a live tab still survives: a session may
+    // legitimately be empty while its single tab is being replaced.
+    let mut leftovers: Vec<PersistedSessionState> = by_id.into_values().collect();
+    leftovers.sort_by_key(|session| session.created_at_ms);
+    for mut session in leftovers {
+        if !seen.insert(session.id.clone()) {
+            continue;
+        }
+        session.tabs.clear();
+        session.active_tab = None;
+        if session.label.trim().is_empty() {
+            session.label = if session.id == LEGACY_SESSION_ID {
+                LEGACY_SESSION_LABEL.to_owned()
+            } else {
+                format!("Session {}", sessions.len() + 1)
+            };
+        }
+        sessions.push(session);
+    }
+
+    if sessions.is_empty() {
+        sessions.push(PersistedSessionState::legacy(
+            state.tabs.iter().map(|tab| tab.tab_id).collect(),
+        ));
+    }
+
+    state.active_session = state
+        .active_session
+        .clone()
+        .filter(|id| sessions.iter().any(|session| &session.id == id))
+        .or_else(|| sessions.first().map(|session| session.id.clone()));
+    state.sessions = sessions;
+    state.active_index = state.active_index.min(state.tabs.len().saturating_sub(1));
+}
+
 /// Applies the on-disk schema invariants, borrowing the caller's state whenever it already
 /// satisfies them so the common write path allocates no copy of the terminal output.
 fn normalize_for_write(state: &PersistedWorkspaceState) -> Cow<'_, PersistedWorkspaceState> {
     let schema_current = state.schema_version == TOPOLOGY_SCHEMA_VERSION;
     let tab_count_bounded = state.tabs.len() <= MAX_PERSISTED_TABS;
     let active_index_valid = state.active_index <= state.tabs.len().saturating_sub(1);
-    if schema_current && tab_count_bounded && active_index_valid {
+    let sessions_valid = !state.sessions.is_empty()
+        && state
+            .active_session
+            .as_ref()
+            .is_some_and(|id| state.sessions.iter().any(|session| &session.id == id))
+        && state.tabs.iter().all(|tab| {
+            tab.session_id
+                .as_ref()
+                .is_some_and(|id| state.sessions.iter().any(|session| &session.id == id))
+        })
+        && state.sessions.iter().all(|session| {
+            session.tabs
+                == state
+                    .tabs
+                    .iter()
+                    .filter(|tab| tab.session_id.as_deref() == Some(session.id.as_str()))
+                    .map(|tab| tab.tab_id)
+                    .collect::<Vec<_>>()
+        });
+    if schema_current && tab_count_bounded && active_index_valid && sessions_valid {
         return Cow::Borrowed(state);
     }
     let mut normalized = state.clone();
     normalized.schema_version = TOPOLOGY_SCHEMA_VERSION;
-    normalized.tabs.truncate(MAX_PERSISTED_TABS);
-    normalized.active_index = normalized
-        .active_index
-        .min(normalized.tabs.len().saturating_sub(1));
+    normalize_sessions(&mut normalized);
     Cow::Owned(normalized)
 }
 
@@ -642,6 +868,28 @@ mod topology_tests {
             schema_version: TOPOLOGY_SCHEMA_VERSION,
             active_index,
             tabs: Vec::new(),
+            sessions: vec![PersistedSessionState::legacy(Vec::new())],
+            active_session: Some(LEGACY_SESSION_ID.to_owned()),
+        }
+    }
+
+    fn tab_state() -> PersistedTabState {
+        let pane_id = nexus_domain::PaneId::new();
+        PersistedTabState {
+            tab_id: TabId::new(),
+            tab_lineage_id: nexus_domain::TabLineageId::new(),
+            title: "zsh".to_owned(),
+            pinned: false,
+            color: "standard".to_owned(),
+            pane_kind: PersistedPaneKind::Local {
+                cwd: PathBuf::from("/tmp"),
+            },
+            draft: String::new(),
+            snapshot: ProjectionSnapshot::empty(pane_id),
+            panes: Vec::new(),
+            split: None,
+            focused_pane: 0,
+            session_id: None,
         }
     }
 
@@ -682,12 +930,19 @@ mod topology_tests {
         let store = SessionTopologyStore::at_path(path);
         let decoded = store.load().expect("a version 1 archive must still load");
         assert_eq!(
-            decoded.schema_version, 1,
-            "the file reports what it was written as"
+            decoded.schema_version, TOPOLOGY_SCHEMA_VERSION,
+            "the reader migrates the in-memory archive to the current schema"
         );
         assert!(decoded.tabs.is_empty());
+        assert_eq!(decoded.sessions.len(), 1);
+        assert_eq!(decoded.sessions[0].label, LEGACY_SESSION_LABEL);
+        assert_eq!(
+            decoded.active_session.as_deref(),
+            Some(LEGACY_SESSION_ID),
+            "the implicit session is active"
+        );
 
-        // Saving it upgrades the version, so the next read is a version 2 file.
+        // Saving it keeps the current version, so the next read is a schema-4 file.
         store.save(&decoded).expect("save upgraded topology");
         let upgraded = store.load().expect("load upgraded topology");
         assert_eq!(upgraded.schema_version, TOPOLOGY_SCHEMA_VERSION);
@@ -728,6 +983,8 @@ mod topology_tests {
             schema_version: TOPOLOGY_SCHEMA_VERSION + 41,
             active_index: 0,
             tabs: Vec::new(),
+            sessions: Vec::new(),
+            active_session: None,
         };
         let normalized = normalize_for_write(&stale_schema);
         assert!(matches!(normalized, Cow::Owned(_)));
@@ -738,6 +995,110 @@ mod topology_tests {
         let out_of_range = normalize_for_write(&beyond_last_tab);
         assert!(matches!(out_of_range, Cow::Owned(_)));
         assert_eq!(out_of_range.active_index, 0);
+    }
+
+    #[test]
+    fn schema_3_tabs_migrate_into_one_main_session() {
+        let first = tab_state();
+        let second = tab_state();
+        let first_id = first.tab_id;
+        let second_id = second.tab_id;
+        let legacy = PersistedWorkspaceState {
+            schema_version: 3,
+            active_index: 1,
+            tabs: vec![first, second],
+            sessions: Vec::new(),
+            active_session: None,
+        };
+        let migrated = migrate_topology(legacy);
+        assert_eq!(migrated.schema_version, TOPOLOGY_SCHEMA_VERSION);
+        assert_eq!(migrated.sessions.len(), 1);
+        assert_eq!(migrated.sessions[0].label, LEGACY_SESSION_LABEL);
+        assert_eq!(migrated.sessions[0].tabs, vec![first_id, second_id]);
+        assert!(
+            migrated
+                .tabs
+                .iter()
+                .all(|tab| tab.session_id.as_deref() == Some(LEGACY_SESSION_ID))
+        );
+        assert_eq!(migrated.active_session.as_deref(), Some(LEGACY_SESSION_ID));
+    }
+
+    #[test]
+    fn session_ownership_active_tab_and_labels_round_trip() {
+        let alpha = PersistedSessionState {
+            id: "alpha".to_owned(),
+            label: "electric-oasis".to_owned(),
+            endpoint: PersistedSessionEndpoint::Local,
+            root_cwd: Some(PathBuf::from("/work/api")),
+            project_workspace_id: Some("workspace-1".to_owned()),
+            tabs: Vec::new(),
+            active_tab: None,
+            created_at_ms: 1,
+            updated_at_ms: 2,
+        };
+        let beta = PersistedSessionState {
+            id: "beta".to_owned(),
+            label: "morning-cove".to_owned(),
+            endpoint: PersistedSessionEndpoint::RemoteDaemon {
+                host_id: "host-7".to_owned(),
+            },
+            root_cwd: None,
+            project_workspace_id: None,
+            tabs: Vec::new(),
+            active_tab: None,
+            created_at_ms: 3,
+            updated_at_ms: 4,
+        };
+        let first = tab_state();
+        let second = tab_state();
+        let first_id = first.tab_id;
+        let second_id = second.tab_id;
+        let mut state = PersistedWorkspaceState {
+            schema_version: TOPOLOGY_SCHEMA_VERSION,
+            active_index: 1,
+            tabs: vec![first, second],
+            sessions: vec![alpha, beta],
+            active_session: Some("beta".to_owned()),
+        };
+        state.tabs[0].session_id = Some("alpha".to_owned());
+        state.tabs[1].session_id = Some("beta".to_owned());
+        let normalized = normalize_for_write(&state);
+        // The in-memory records did not carry their tab lists yet, so the writer repairs ownership.
+        assert!(matches!(normalized, Cow::Owned(_)));
+        let decoded: PersistedWorkspaceState =
+            serde_json::from_slice(&serde_json::to_vec(&*normalized).expect("serialize"))
+                .expect("deserialize");
+        assert_eq!(decoded.active_session.as_deref(), Some("beta"));
+        assert_eq!(decoded.sessions[0].label, "electric-oasis");
+        assert_eq!(decoded.sessions[0].tabs, vec![first_id]);
+        assert_eq!(decoded.sessions[1].tabs, vec![second_id]);
+        assert!(matches!(
+            decoded.sessions[1].endpoint,
+            PersistedSessionEndpoint::RemoteDaemon { .. }
+        ));
+    }
+
+    #[test]
+    fn a_tab_with_an_unknown_owner_falls_back_to_a_real_session() {
+        let mut tab = tab_state();
+        tab.session_id = Some("missing".to_owned());
+        let known = PersistedSessionState::legacy(Vec::new());
+        let known_id = known.id.clone();
+        let state = PersistedWorkspaceState {
+            schema_version: TOPOLOGY_SCHEMA_VERSION,
+            active_index: 0,
+            tabs: vec![tab],
+            sessions: vec![known],
+            active_session: Some(known_id.clone()),
+        };
+        let migrated = migrate_topology(state);
+        assert_eq!(
+            migrated.tabs[0].session_id.as_deref(),
+            Some(known_id.as_str())
+        );
+        assert_eq!(migrated.sessions.len(), 1);
+        assert_eq!(migrated.sessions[0].tabs, vec![migrated.tabs[0].tab_id]);
     }
 
     #[test]

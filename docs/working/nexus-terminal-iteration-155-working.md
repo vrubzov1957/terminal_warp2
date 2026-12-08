@@ -1,6 +1,6 @@
 # Working document: iteration 155 — Sessions as first-class workspaces (in-process)
 
-> **Document status: DRAFT.**
+> **Document status: DONE (2026-12-08).**
 > Started 2026-12-07 after 151. This iteration implements the **grouping model** from
 > `tmp/rec145-5.md` (Step 1) without moving PTYs out of the app: sessions own tabs, tabs own split
 > trees, leaves own sessions. The daemon (156) and remote daemon (157) build on this model.
@@ -31,11 +31,55 @@ User-visible contract:
 - It forces the tab-strip and palette to stop assuming a single flat tab list, which is the same
   refactor the daemon will need.
 
+## 2a. Recon after 154 and the Rex screenshots (2026-12-08)
+
+Revalidated against `main` at `b50ba9d`:
+
+- `WorkspaceView` still owns one flat `tabs: Vec<Tab>` plus a global `active_tab`; every tab
+  operation (render, drag, next/previous, palette, persistence) addresses that vector directly.
+  There is no session ownership edge yet.
+- Persistence is `nexus_activity::TOPOLOGY_SCHEMA_VERSION = 3`
+  (`PersistedWorkspaceState { schema_version, active_index, tabs }`, no session fields). The writer
+  is already coalescing and bounded, so sessions can extend the same archive.
+- `nexus-domain::SessionId` already exists in `ids.rs`; there is no session record type.
+- The project-workspace crate exposes `ProjectWorkspaceDefinition { id, name, root, ... }` and
+  `WorkspaceSessionPlan`; activation currently inserts one tab into the flat vector.
+- Cmd+N is `NewTab`, Cmd+K is `ClearVisualHistory`, Cmd+1..9 are unbound. `Cmd+Shift+N` is only
+  used by the optional side-panel build (`OpenSessionLauncher`).
+
+Rex screenshots supplied with this iteration show the exact shape to reproduce:
+
+- the session selector is a **pill immediately left of the tabs**, after the traffic lights and the
+  sidebar button; it shows a host icon and the session label;
+- clicking it opens a **dropdown anchored under the pill**, not a centred modal:
+  - a `Filter or create…` field at the top;
+  - a `This Mac` host group, then the local sessions, the active one checked;
+  - `⌘1`, `⌘2`, `⌘3`… shortcut hints on the session rows;
+  - a separator, then `New Session` with `⌘N`, and `Add Remote Host…`;
+- right-clicking a session row opens `New Tab in Session`, `Rename Session…`, `Move Session Up`,
+  `Move Session Down` (disabled at the edges), `Close Session`;
+- session names are memorable two-word slugs such as `electric-oasis` and `morning-cove`.
+
+Decisions taken from the additions:
+
+- A **session is a tab group bound to one endpoint** (`Local` now, `RemoteDaemon(host)` in 157).
+  Tabs remain the existing split trees; the ownership edge is `tab.session_id`. The daemon can
+  reuse `SessionRecord` unchanged because the endpoint lives on the record, not in the UI.
+- The switcher is the **pill dropdown**; Cmd+K opens the same dropdown. Cmd+N becomes New Session
+  (Rex parity), New Tab moves to Cmd+Shift+N, and Cmd+1..8 switch sessions. The palette also gains
+  New/Rename/Close/Next/Previous Session.
+- New sessions get a `word-word` label from a small local generator
+  (`adjective-noun`, 64 × 64 combinations, collision-checked); typed text in
+  `Filter or create…` can name a session explicitly.
+- `Add Remote Host…` opens the existing Hosts manager. It does not create a remote session in
+  155 because the remote daemon arrives in 157; the row and the endpoint field are the
+  architectural seam.
+
 ## 3. Code map and current state
 
 | Area | Today | Change |
 |---|---|---|
-| Tab storage | `WorkspaceView.tabs: Vec<Tab>`, `active_tab: usize` | Add `sessions: Vec<SessionRecord>` + `active_session`; keep one flat `tabs` vector with `tab.session_id`, or store tabs per session (decide by measurement) |
+| Tab storage | `WorkspaceView.tabs: Vec<Tab>`, `active_tab: usize` | Add `sessions: Vec<SessionRecord>` + `active_session: usize`; keep one flat `tabs` vector with `tab.session_id` (fewer call-site changes and the render path filters by session) |
 | Persistence | `nexus_activity::PersistedWorkspaceState { schema_version: 3, active_index, tabs }` | Schema 4: add `sessions` and `session_id` per tab; reader accepts ≤4 and assigns all v3 tabs to “Main” |
 | Tab strip | `render_top_bar` renders one flat list | Session pill + tabs of the active session |
 | Palette | `actions.rs` commands operate on the active tab | Add session commands; filter tab commands to the active session |
@@ -94,28 +138,35 @@ pub struct SessionRecord {
   activity dot (waiting = accent, done = muted accent, failed = error).
 - Click opens the session switcher; it is not a tab and never participates in tab overflow.
 
-### 6.2 Session switcher (`Cmd+K`)
+### 6.2 Session switcher (`Cmd+K` and a click on the pill)
 
-- Overlay modelled on the command palette (same focus ownership, same `Esc` handling, same theme
-  tokens).
-- Rows: active session, other local sessions, then a “New Session” row. Each row shows label, tab
-  count, root/cwd and activity summary.
-- Inactive sessions render from metadata only (no pane attach, no frame work).
-- Typing filters by label/root/tab titles; `Enter` switches; `Cmd+Enter` is reserved for “open in new
-  window” in a later iteration (no multi-window in 155).
+- A dropdown anchored under the session pill (Rex shape), same `Esc` and outside-click handling as
+  the tab menu, not a centred command palette.
+- `Filter or create…` field at the top. It filters by label, endpoint and tab titles. When the query
+  matches no session, `Enter` creates a session with that label; otherwise `Enter` switches to the
+  highlighted row.
+- `This Mac` group heading, then the local sessions. The active row is checked; each row shows the
+  label, tab count and `⌘1…⌘8`. Inactive sessions render from metadata only (no pane attach, no
+  frame work).
+- Right-click a row: `New Tab in Session`, `Rename Session…`, `Move Session Up`, `Move Session
+  Down` (disabled at the edges), `Close Session`.
+- Footer: `New Session` with `⌘N`, then `Add Remote Host…` (opens the Hosts manager; remote daemon
+  sessions arrive in 157).
 
 ### 6.3 Commands and shortcuts
 
 | Command | Behaviour |
 |---|---|
-| `New Session` (`Cmd+Shift+S`) | New local session with one local tab at the current cwd |
-| `Rename Session` | Inline input in the pill, or palette row action |
-| `Close Session` | Confirm if any leaf requires it; terminate that session's panes only |
-| `Next / Previous Session` | Cycle deterministically; palette + optional `Cmd+Alt+]`/`[` |
+| `New Session` (`Cmd+N`) | New local session with a generated `word-word` label and one local tab at the current cwd. New Tab moves to `Cmd+Alt+N`; `Cmd+Shift+N` stays with the existing Hosts/session launcher because iteration 18's contract owns it |
+| `Rename Session` | Rename mode inside the switcher filter; `Enter` commits |
+| `Close Session` | Confirm if any leaf requires it, naming the running panes; terminate only that session's panes |
+| `Next / Previous Session` | Cycle deterministically over local sessions; palette plus the switcher rows |
+| `Switch to Session 1…8` (`Cmd+1…8`) | Direct switch; inactive sessions stay dormant |
 | `Open Project Workspace` | Find a session bound to the workspace or create one, then switch |
+| `Go to Session` (`Cmd+K`) | Open the pill dropdown; `Clear Terminal` moves to `Cmd+Shift+K` |
 
-- `Cmd+K` is chosen because `Cmd+P` already owns the command palette; document the conflict with
-  any future “go to line”.
+- `Cmd+K` is chosen because `Cmd+P` owns the command palette; the old `Cmd+K` clear-terminal chord
+  is re-bound rather than silently dropped.
 - Session switching must not steal focus from a running TUI in the new session: reuse the existing
   `focus_active` path and the palette focus guard.
 
@@ -153,7 +204,18 @@ pub struct SessionRecord {
 - Map project workspace activation to a session; reuse `WorkspaceSessionPlan` for the initial tabs.
 - Activity aggregation per session; pill dot.
 
-### Stage 4 — Verification and docs
+### Stage 4 — Verification and docs (implementation status)
+
+- Domain: `nexus-domain/src/workspace_session.rs` — `SessionEndpoint`, `SessionRecord`,
+  `generated_session_label`.
+- Persistence: schema 4 (`sessions`, `active_session`, `PersistedTabState::session_id`) with a
+  load-time migration from ≤3 to one `Main` session.
+- UI: session pill left of the tabs, anchored switcher with filter/rows/hotkeys/context menu,
+  `Cmd+K`/`Cmd+N`/`Cmd+1..8`, palette commands, per-session closed-tab stack, session close guard,
+  project-workspace session mapping, activity dot from the existing pane running/failure signals.
+- Visual harness: session count/label/tab count in the topology manifest; new-session, next-session,
+  rename and close-guard runs.
+
 
 - Visual runs: two sessions with different tab counts; switch; rename; close guard; restart restore.
 - Manifest assertions for session label and tab counts (extend 152's harness mode).
@@ -162,14 +224,56 @@ pub struct SessionRecord {
 
 ## 8. Acceptance checklist
 
-- [ ] A window holds ≥2 local sessions; each keeps its own tabs, focus and closed-tab history.
-- [ ] The pill shows the active session and cross-session activity; the tab strip follows.
-- [ ] `Cmd+K` switches sessions; inactive sessions do no pane/frame work.
-- [ ] New/rename/close session work; close confirms and names live panes.
-- [ ] Project Workspace opens or focuses its session.
-- [ ] Restart restores sessions, tab ownership, active tab and drafts; v3 files migrate to “Main”.
-- [ ] No regression in 151 chrome, split motion, palette focus or 152 leaf kinds.
-- [ ] Gates, static validation and visual evidence updated.
+- [x] A window holds ≥2 local sessions; each keeps its own tabs, focus and closed-tab history.
+- [x] The pill shows the active session and cross-session activity; the tab strip follows.
+- [x] `Cmd+K` switches sessions; inactive sessions do no pane/frame work.
+- [x] New/rename/close session work; close confirms and names live panes.
+- [x] Project Workspace opens or focuses its session.
+- [x] Restart restores sessions, tab ownership, active tab and drafts; v3 files migrate to `Main`.
+- [x] No regression in 151 chrome, split motion, palette focus or 152 leaf kinds.
+- [x] Gates, static validation and visual evidence updated.
+
+## 12. Implementation ledger
+
+| Item | State | Evidence |
+|---|---|---|
+| Session record and endpoint | done | `nexus-domain/src/workspace_session.rs`: `SessionRecord`, `SessionEndpoint::{Local, RemoteDaemon}`, `generated_session_label` (64 × 64 adjective-noun pairs, collision-checked) |
+| Schema 4 and migration | done | `nexus-activity`: `TOPOLOGY_SCHEMA_VERSION = 4`, `PersistedSessionState`, `PersistedTabState::session_id`, `migrate_topology`; a v3 archive becomes one `Main` session and keeps every tab |
+| Tab ownership | done | `Tab.session_id`; the flat `tabs` vector stays authoritative, `rebuild_session_links()` derives `SessionRecord::tabs` after create/close/drag/restore |
+| Session pill | done | left of the tab strip, endpoint icon, semibold label, activity dot; no outline, rounded surface, Rex proportions |
+| Session switcher | done | anchored under the pill; `Filter or create…`, `This Mac` group, checked active row, `⌘1…⌘8`, New Session `⌘N`, Add Remote Host; right-click menu with New Tab in Session / Rename / Move Up / Move Down / Close |
+| Commands and chords | done | palette: Go to Session, New/Rename/Close/Next/Previous Session; `Cmd+K` switcher, `Cmd+N` new session, `Cmd+Alt+N` new tab, `Cmd+1…8` direct switch; Clear Terminal moves to `Cmd+Shift+K` |
+| Per-session closed tabs | done | `reopen_closed_tab` searches the active session's archive only |
+| Close guard | done | `render_session_close_confirmation` names affected panes and terminates only that session's tabs |
+| Project Workspace mapping | done | `create_project_workspace_tab` finds/creates a session bound to `ProjectWorkspaceId`, adopts tabs restored without an owner, and focuses it on later activation |
+| Restart | done | sessions, labels, endpoints, per-session tabs and active session persist; the visual harness compares `session_count`, `active_session_label`, `active_session_tab_count` |
+| Activity dot | done | aggregated from the existing pane running/close-confirmation/background-failure signals; OSC 7501 feeds the same point in 157 |
+
+### 12.1 Verification
+
+- `cargo test --workspace`: **811 passed, 0 failed**.
+- `cargo test -p nexus-activity -p nexus-domain`: 14 + 81 passed, including schema-3 migration, owner fallback, endpoint round-trip and the label generator.
+- `cargo clippy -p nexus-ui -p nexus-activity -p nexus-domain -p nexus-app --all-targets -- -D warnings`: clean.
+- `python3 scripts/static-validate.py`: passed with `iteration_155_contracts()`.
+- `/tmp/nexus-visual-155-final/app-captures/app-0008.png`: two sessions, second with two tabs, pill `bold-stream`, compact rounded switcher with `⌘1`/`⌘2`, New Session `⌘N`, Add Remote Host.
+- `/tmp/nexus-visual-155-rename/initial.png`: Rename Session typed `api-work` into the switcher filter and committed with Enter.
+- `/tmp/nexus-visual-155-guard/app-captures/app-0010.png`: close guard names `terminal_warp2` and offers Cancel / Terminate and close.
+- `/tmp/nexus-visual-155-relaunch/manifest.json`: three sessions (`Main` 1 tab, `amber-timber` 2 tabs, `brave-haven` 1 tab) restore identically; `matches_run1: true`.
+- `/tmp/nexus-visual-155-switch2/topology-run1.json`: `Cmd+1` returns to `Main`, `Cmd+2` selects the generated session; each keeps its own tab count.
+
+### 12.2 Deviations and limits
+
+- **New Tab chord.** `Cmd+Shift+N` belongs to the existing Hosts/session launcher (iteration 18
+  contract), so New Tab is `Cmd+Alt+N`. The session model and Rex switcher are unaffected.
+- **Remote sessions.** `SessionEndpoint::RemoteDaemon` and the `Add Remote Host…` row are the
+  architectural seam; no remote PTY is created until the daemon iterations (156/157). The row
+  opens the existing Hosts manager.
+- **Activity source.** The dot currently reflects running/close-confirmation/background-failure
+  signals. OSC 7501 agent states are not emitted by the current shell integration; the summary
+  function is the single place that will map them.
+- **Project Workspace visual run.** The registry/plan path is wired and compiled, but the harness
+  has no one-shot action for opening a seeded workspace; verification is by code inspection plus
+  the existing project-workspace tests.
 
 ## 9. Risks
 

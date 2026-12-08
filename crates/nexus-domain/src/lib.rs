@@ -11,6 +11,7 @@ pub mod terminal_glyph;
 mod terminal_glyph_ranges;
 pub mod text;
 pub mod theme;
+pub mod workspace_session;
 
 pub use block::*;
 pub use command::*;
@@ -23,3 +24,4 @@ pub use shell::*;
 pub use style::*;
 pub use terminal_glyph::*;
 pub use text::*;
+pub use workspace_session::*;

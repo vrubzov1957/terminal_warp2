@@ -110,6 +110,20 @@ actions!(
         SetThemeHorizon,
         SetThemeHorizonBright,
         SetThemeLegacy,
+        OpenSessionSwitcher,
+        NewSession,
+        RenameSession,
+        CloseSession,
+        NextSession,
+        PreviousSession,
+        SelectSession1,
+        SelectSession2,
+        SelectSession3,
+        SelectSession4,
+        SelectSession5,
+        SelectSession6,
+        SelectSession7,
+        SelectSession8,
     ]
 );
 
@@ -237,6 +251,37 @@ pub const COMMANDS: &[CommandSpec] = &[
         "Reset Composer Height",
         ["panel", "resize", "layout"],
         ResetComposerHeight
+    ),
+    command!(
+        "open-session-switcher",
+        "Go to Session",
+        ["workspace", "switch", "session"],
+        OpenSessionSwitcher
+    ),
+    command!(
+        "new-session",
+        "New Session",
+        ["workspace", "session", "group"],
+        NewSession
+    ),
+    command!(
+        "rename-session",
+        "Rename Session",
+        ["workspace", "session", "label"],
+        RenameSession
+    ),
+    command!(
+        "close-session",
+        "Close Session",
+        ["workspace", "session"],
+        CloseSession
+    ),
+    command!("next-session", "Next Session", ["switch"], NextSession),
+    command!(
+        "previous-session",
+        "Previous Session",
+        ["switch"],
+        PreviousSession
     ),
     command!("new-tab", "New Tab", ["session", "shell"], NewTab),
     command!("close-tab", "Close Tab", ["session"], CloseTab),
@@ -513,7 +558,46 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-alt-left", MoveTabLeft, Some("NexusWorkspace")),
         KeyBinding::new("cmd-alt-right", MoveTabRight, Some("NexusWorkspace")),
         KeyBinding::new("cmd-comma", OpenSettings, Some("NexusWorkspace")),
-        KeyBinding::new("cmd-k", ClearVisualHistory, Some("NexusWorkspace")),
+        // Iteration 155 moves Rex's `Go to Session` onto Cmd+K. The old clear-terminal chord is
+        // kept, one modifier up, instead of disappearing.
+        KeyBinding::new("cmd-k", OpenSessionSwitcher, Some("NexusWorkspace")),
+        KeyBinding::new("cmd-shift-k", ClearVisualHistory, Some("NexusWorkspace")),
+        // Session-first model: Cmd+N creates a session (Rex parity); a new tab inside the current
+        // session moves to Cmd+Shift+N.
+        KeyBinding::new("cmd-n", NewSession, Some("NexusWorkspace")),
+        KeyBinding::new("cmd-alt-n", NewTab, Some("NexusWorkspace")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-1", SelectSession1, Some("NexusWorkspace")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-2", SelectSession2, Some("NexusWorkspace")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-3", SelectSession3, Some("NexusWorkspace")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-4", SelectSession4, Some("NexusWorkspace")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-5", SelectSession5, Some("NexusWorkspace")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-6", SelectSession6, Some("NexusWorkspace")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-7", SelectSession7, Some("NexusWorkspace")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-8", SelectSession8, Some("NexusWorkspace")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-1", SelectSession1, Some("NexusWorkspace")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-2", SelectSession2, Some("NexusWorkspace")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-3", SelectSession3, Some("NexusWorkspace")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-4", SelectSession4, Some("NexusWorkspace")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-5", SelectSession5, Some("NexusWorkspace")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-6", SelectSession6, Some("NexusWorkspace")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-7", SelectSession7, Some("NexusWorkspace")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-8", SelectSession8, Some("NexusWorkspace")),
         KeyBinding::new("cmd-up", PreviousBlock, Some("NexusWorkspace")),
         KeyBinding::new("cmd-down", NextBlock, Some("NexusWorkspace")),
         #[cfg(feature = "side-panel")]
@@ -662,6 +746,21 @@ mod tests {
                 .iter()
                 .any(|command| command.id == "toggle-classic-terminal")
         );
+    }
+
+    #[test]
+    fn iteration_155_exposes_the_session_commands_and_keeps_the_shell_commands() {
+        for id in [
+            "open-session-switcher",
+            "new-session",
+            "rename-session",
+            "close-session",
+            "next-session",
+            "previous-session",
+            "new-tab",
+        ] {
+            assert!(command_for(id).is_some(), "{id}");
+        }
     }
 
     #[test]

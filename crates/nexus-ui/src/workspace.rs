@@ -1,14 +1,17 @@
 use crate::{
     LaunchRequest, PaneView, RestoredSessionContext,
     actions::{
-        ClearVisualHistory, ClosePane, CloseTab, DecreaseTextSize, DuplicateTab, FocusPaneDown,
-        FocusPaneLeft, FocusPaneRight, FocusPaneUp, IncreaseTextSize, MoveTabLeft, MoveTabRight,
-        NewTab, NextBlock, NextTab, OpenAiPanel, OpenCommandPalette, OpenHistory, OpenHostsManager,
-        OpenKeyboardShortcuts, OpenQuickOpen, OpenSessionLauncher, OpenSettings, PreviousBlock,
-        PreviousTab, ReopenClosedTab, ResetComposerHeight, ResetTextSize, SetThemeHorizon,
-        SetThemeHorizonBright, SetThemeLegacy, ShowTerminal, SplitDown, SplitRight,
-        ToggleClassicTerminal, ToggleFullScreen, ToggleMaximizePane, ToggleNotifications,
-        TogglePinTab, TogglePrivateMode, ToggleSidePanel, ToggleVerticalTabs,
+        ClearVisualHistory, ClosePane, CloseSession, CloseTab, DecreaseTextSize, DuplicateTab,
+        FocusPaneDown, FocusPaneLeft, FocusPaneRight, FocusPaneUp, IncreaseTextSize, MoveTabLeft,
+        MoveTabRight, NewSession, NewTab, NextBlock, NextSession, NextTab, OpenAiPanel,
+        OpenCommandPalette, OpenHistory, OpenHostsManager, OpenKeyboardShortcuts, OpenQuickOpen,
+        OpenSessionLauncher, OpenSessionSwitcher, OpenSettings, PreviousBlock, PreviousSession,
+        PreviousTab, RenameSession, ReopenClosedTab, ResetComposerHeight, ResetTextSize,
+        SelectSession1, SelectSession2, SelectSession3, SelectSession4, SelectSession5,
+        SelectSession6, SelectSession7, SelectSession8, SetThemeHorizon, SetThemeHorizonBright,
+        SetThemeLegacy, ShowTerminal, SplitDown, SplitRight, ToggleClassicTerminal,
+        ToggleFullScreen, ToggleMaximizePane, ToggleNotifications, TogglePinTab, TogglePrivateMode,
+        ToggleSidePanel, ToggleVerticalTabs,
     },
     font_family_available,
     motion::{SpringValue, close_config, focus_config, overlay_config, split_config},
@@ -24,7 +27,7 @@ use gpui::{
     AnimationExt, AnyElement, ClipboardItem, Context, DragMoveEvent, Entity, ExternalPaths,
     FocusHandle, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, Pixels,
     Point, Render, ScrollHandle, SharedString, Task, TextRun, Window, WindowControlArea, canvas,
-    div, font, prelude::*, px,
+    div, font, point, prelude::*, px,
 };
 use gpui_base::input::{InputBaseState, InputModeKind};
 use gpui_component::command::{Command, CommandItem, CommandState};
@@ -40,8 +43,9 @@ use nexus_ai::AiActivityState;
 use nexus_ai::{AiEvent, AiMessage, AiMessageRole, AiMode, AiTurnControl, AiTurnRequest};
 use nexus_domain::{
     AiProviderProfile, AiProviderProfileKind, AppConfig, PaneKind, RunningCommandPresentation,
-    SessionStatus, TERMINAL_LINE_HEIGHT_DEFAULT, TabId, TabLineageId, UpdatePolicy, VtEngineKind,
-    parse_terminal_line_height, step_terminal_line_height,
+    SessionEndpoint, SessionId, SessionRecord, SessionStatus, TERMINAL_LINE_HEIGHT_DEFAULT, TabId,
+    TabLineageId, UpdatePolicy, VtEngineKind, generated_session_label, parse_terminal_line_height,
+    step_terminal_line_height,
 };
 use nexus_history::HistoryClearScope;
 use nexus_intelligence::{TargetLocation, open_local_target};
@@ -966,6 +970,9 @@ struct TabMenuState {
 
 struct Tab {
     id: TabId,
+    /// Owning workspace session. Every tab belongs to exactly one session; the UI filters the flat
+    /// tab vector by this edge instead of duplicating tab storage per session.
+    session_id: SessionId,
     group: SplitTree,
     pinned: bool,
     ssh_host_id: Option<SshHostId>,
@@ -1024,11 +1031,27 @@ enum ClosedTabKind {
 #[derive(Clone, Debug)]
 struct ClosedTab {
     title: String,
+    session_id: SessionId,
     pinned: bool,
     color: TabColor,
     tab_lineage_id: TabLineageId,
     kind: ClosedTabKind,
     command_count: usize,
+}
+
+/// One open session dropdown. The anchor is the pointer position that opened it; Rex anchors the
+/// menu under the pill, so the pill passes its own lower-left corner.
+#[derive(Clone, Copy, Debug)]
+struct SessionSwitcherState {
+    anchor: Point<Pixels>,
+}
+
+/// The right-click menu on a session row. Kept separate from `TabMenuState` because session rows
+/// are not items in the tab strip.
+#[derive(Clone, Copy, Debug)]
+struct SessionContextMenuState {
+    session_id: SessionId,
+    anchor: Point<Pixels>,
 }
 
 #[derive(Clone, Debug)]
@@ -1054,6 +1077,7 @@ struct PaneCloseTransition {
 /// One removed tab's pill, shrinking in place while the remaining tabs expand.
 struct ClosingTabGhost {
     index: usize,
+    session_id: SessionId,
     color: TabColor,
     title: SharedString,
     /// Rendered pill width when the tab was removed. Width is animated to zero; without this the
@@ -1139,6 +1163,15 @@ pub struct WorkspaceView {
     install_mode: InstallMode,
     tabs: Vec<Tab>,
     active_tab: usize,
+    /// Named tab groups. Every local session has an endpoint; 155 only produces `Local`.
+    sessions: Vec<SessionRecord>,
+    active_session: usize,
+    session_switcher: Option<SessionSwitcherState>,
+    session_filter: Entity<InputState>,
+    session_switcher_index: usize,
+    session_rename_target: Option<SessionId>,
+    session_context_menu: Option<SessionContextMenuState>,
+    session_close_confirmation: Option<SessionId>,
     recently_closed: VecDeque<ClosedTab>,
     pending_reopen: Option<ClosedTab>,
     pending_persisted_activation: Option<PendingPersistedActivation>,
@@ -1296,11 +1329,486 @@ impl std::fmt::Debug for WorkspaceView {
 }
 
 impl WorkspaceView {
+    fn session_index_of(&self, id: SessionId) -> Option<usize> {
+        self.sessions.iter().position(|session| session.id == id)
+    }
+
+    fn active_session_record(&self) -> &SessionRecord {
+        self.sessions
+            .get(self.active_session)
+            .unwrap_or_else(|| &self.sessions[0])
+    }
+
+    fn active_session_id(&self) -> SessionId {
+        self.active_session_record().id
+    }
+
+    /// Global `tabs` indices owned by one session, in strip order.
+    fn session_tab_indices(&self, session_id: SessionId) -> Vec<usize> {
+        self.tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, tab)| tab.session_id == session_id)
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn visible_tab_indices(&self) -> Vec<usize> {
+        self.session_tab_indices(self.active_session_id())
+    }
+
+    /// Position of a global tab index inside the active session's strip.
+    fn visible_tab_position(&self, global_index: usize) -> Option<usize> {
+        self.visible_tab_indices()
+            .iter()
+            .position(|index| *index == global_index)
+    }
+
+    fn scroll_active_tab_into_view(&self) {
+        if let Some(position) = self.visible_tab_position(self.active_tab) {
+            self.tab_scroll.scroll_to_item(position);
+        }
+    }
+
+    fn scroll_tab_into_view(&self, global_index: usize) {
+        if let Some(position) = self.visible_tab_position(global_index) {
+            self.tab_scroll.scroll_to_item(position);
+        }
+    }
+
+    /// Rebuild the session→tab edge from the flat tab vector.
+    ///
+    /// `Tab::session_id` is the live source of truth; `SessionRecord::tabs` is the persisted and
+    /// daemon-facing copy. Rebuilding after create, close, drag or restore keeps the two from
+    /// drifting without a second mutation site for every tab operation.
+    fn rebuild_session_links(&mut self) {
+        for index in 0..self.sessions.len() {
+            let session_id = self.sessions[index].id;
+            let tabs: Vec<TabId> = self
+                .tabs
+                .iter()
+                .filter(|tab| tab.session_id == session_id)
+                .map(|tab| tab.id)
+                .collect();
+            let active_tab = self.sessions[index]
+                .active_tab
+                .filter(|tab_id| tabs.contains(tab_id))
+                .or_else(|| tabs.first().copied());
+            self.sessions[index].tabs = tabs;
+            self.sessions[index].active_tab = active_tab;
+        }
+        if self.sessions.is_empty() {
+            let mut session = SessionRecord::main();
+            session.tabs = self.tabs.iter().map(|tab| tab.id).collect();
+            session.active_tab = self.tabs.first().map(|tab| tab.id);
+            self.sessions.push(session);
+            self.active_session = 0;
+        }
+        self.active_session = self.active_session.min(self.sessions.len() - 1);
+        if let Some(tab) = self.tabs.get(self.active_tab)
+            && tab.session_id != self.sessions[self.active_session].id
+        {
+            self.active_session = self
+                .session_index_of(tab.session_id)
+                .unwrap_or(self.active_session);
+        }
+    }
+
+    /// Persist the active tab into its session before switching away or saving.
+    fn sync_active_session_tab(&mut self) {
+        if let Some(tab_id) = self.tabs.get(self.active_tab).map(|tab| tab.id)
+            && let Some(session) = self.sessions.get_mut(self.active_session)
+        {
+            session.active_tab = Some(tab_id);
+            session.touch();
+        }
+    }
+
+    fn session_label(session: &SessionRecord) -> String {
+        let label = session.label.trim();
+        if label.is_empty() {
+            "Session".to_owned()
+        } else {
+            label.to_owned()
+        }
+    }
+
+    /// Activity dot for sessions that are not active: a failed background job wins over running
+    /// work, which wins over anything that would ask for close confirmation. OSC 7501 agent states
+    /// will feed the same signal in 157.
+    fn session_activity_level(&self, session_id: SessionId, cx: &gpui::App) -> Option<bool> {
+        let mut running = false;
+        let mut failed = false;
+        for tab in self.tabs.iter().filter(|tab| tab.session_id == session_id) {
+            for (_, pane) in tab.panes() {
+                let pane = pane.read(cx);
+                running |= pane.has_running_job();
+                running |= pane.requires_close_confirmation();
+                failed |= pane.background_completion_failed().unwrap_or(false);
+            }
+        }
+        if failed {
+            Some(false)
+        } else if running {
+            Some(true)
+        } else {
+            None
+        }
+    }
+
+    fn create_session(
+        &mut self,
+        label: String,
+        cwd: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> SessionId {
+        self.sync_active_session_tab();
+        let mut session = SessionRecord::new_local(label);
+        session.root_cwd = Some(cwd.clone());
+        let session_id = session.id;
+        self.sessions.push(session);
+        self.active_session = self.sessions.len() - 1;
+        self.insert_local_tab(self.tabs.len(), false, cwd, window, cx);
+        // `insert_local_tab` assigns the active session, which is the record just pushed.
+        self.rebuild_session_links();
+        self.session_switcher = None;
+        self.session_rename_target = None;
+        self.session_context_menu = None;
+        self.session_filter
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        cx.notify();
+        session_id
+    }
+
+    fn create_generated_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let taken: Vec<String> = self
+            .sessions
+            .iter()
+            .map(|session| session.label.clone())
+            .collect();
+        let label = generated_session_label(taken.iter().map(String::as_str));
+        let cwd = self
+            .tabs
+            .get(self.active_tab)
+            .filter(|tab| tab.ssh_host_id.is_none())
+            .map(|tab| tab.active_pane().read(cx).current_cwd())
+            .or_else(|| self.config.shell.initial_cwd.clone())
+            .or_else(user_home_directory)
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("/"));
+        self.create_session(label, cwd, window, cx);
+    }
+
+    /// Switch the visible tab strip to another session.
+    ///
+    /// Inactive sessions stay metadata-only: no pane is attached or laid out until it becomes
+    /// active. An empty session receives a local tab on activation so the window never paints a
+    /// blank workspace with no composer.
+    fn switch_session(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index >= self.sessions.len() {
+            return;
+        }
+        if index == self.active_session {
+            self.session_switcher = None;
+            self.session_context_menu = None;
+            self.focus_active(window, cx);
+            cx.notify();
+            return;
+        }
+        self.sync_active_session_tab();
+        self.active_session = index;
+        let session_id = self.sessions[index].id;
+        let target = self.sessions[index]
+            .active_tab
+            .and_then(|tab_id| self.tabs.iter().position(|tab| tab.id == tab_id))
+            .filter(|tab_index| self.tabs[*tab_index].session_id == session_id)
+            .or_else(|| self.session_tab_indices(session_id).first().copied());
+        self.session_switcher = None;
+        self.session_rename_target = None;
+        self.session_context_menu = None;
+        self.screen = WorkspaceScreen::Terminal;
+        if let Some(target) = target {
+            self.active_tab = target;
+            self.scroll_active_tab_into_view();
+            self.activate_persisted_tab(self.active_tab, window, cx);
+        } else {
+            let cwd = self.sessions[index]
+                .root_cwd
+                .clone()
+                .or_else(user_home_directory)
+                .unwrap_or_else(|| PathBuf::from("/"));
+            self.insert_local_tab(self.tabs.len(), false, cwd, window, cx);
+        }
+        self.rebuild_session_links();
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    /// Make `index` the active tab, following it into its owning session.
+    fn activate_tab_index(&mut self, index: usize) {
+        if let Some(tab) = self.tabs.get(index) {
+            self.active_session = self
+                .session_index_of(tab.session_id)
+                .unwrap_or(self.active_session);
+        }
+        self.active_tab = index;
+        self.sync_active_session_tab();
+    }
+
+    fn next_session(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sessions.len() < 2 {
+            return;
+        }
+        let Ok(len) = isize::try_from(self.sessions.len()) else {
+            return;
+        };
+        let current = isize::try_from(self.active_session).unwrap_or(0);
+        let Ok(index) = usize::try_from((current + delta).rem_euclid(len)) else {
+            return;
+        };
+        self.switch_session(index, window, cx);
+    }
+
+    fn select_session_number(
+        &mut self,
+        number: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if number < self.sessions.len() {
+            self.switch_session(number, window, cx);
+        }
+    }
+
+    fn open_session_switcher(
+        &mut self,
+        anchor: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_context_menu = None;
+        self.session_rename_target = None;
+        self.session_switcher_index = self.active_session;
+        self.session_filter
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.session_switcher = Some(SessionSwitcherState { anchor });
+        let focus = self
+            .session_filter
+            .read(cx)
+            .presentation()
+            .focus_handle()
+            .clone();
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn filtered_session_indices(&self, cx: &gpui::App) -> Vec<usize> {
+        let query = self.session_filter.read(cx).value().trim().to_lowercase();
+        if query.is_empty() {
+            return (0..self.sessions.len()).collect();
+        }
+        self.sessions
+            .iter()
+            .enumerate()
+            .filter(|(_, session)| {
+                Self::session_label(session).to_lowercase().contains(&query)
+                    || session.root_cwd.as_ref().is_some_and(|cwd| {
+                        cwd.display().to_string().to_lowercase().contains(&query)
+                    })
+                    || self.tabs.iter().any(|tab| {
+                        tab.session_id == session.id
+                            && tab
+                                .active_pane()
+                                .read(cx)
+                                .title()
+                                .to_lowercase()
+                                .contains(&query)
+                    })
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn accept_session_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session_switcher.is_none() {
+            return;
+        }
+        if let Some(target) = self.session_rename_target.take() {
+            let label = self.session_filter.read(cx).value().trim().to_owned();
+            if !label.is_empty()
+                && let Some(index) = self.session_index_of(target)
+            {
+                self.sessions[index].label = label;
+                self.sessions[index].touch();
+            }
+            self.session_switcher = None;
+            self.session_context_menu = None;
+            self.focus_active(window, cx);
+            cx.notify();
+            return;
+        }
+        let filtered = self.filtered_session_indices(cx);
+        if filtered.is_empty() {
+            // `Filter or create…`: a query with no match becomes a named session.
+            let label = self.session_filter.read(cx).value().trim().to_owned();
+            if !label.is_empty() {
+                let cwd = self
+                    .tabs
+                    .get(self.active_tab)
+                    .filter(|tab| tab.ssh_host_id.is_none())
+                    .map(|tab| tab.active_pane().read(cx).current_cwd())
+                    .or_else(user_home_directory)
+                    .unwrap_or_else(|| PathBuf::from("/"));
+                self.create_session(label, cwd, window, cx);
+            }
+            return;
+        }
+        let index = self
+            .session_switcher_index
+            .min(filtered.len().saturating_sub(1));
+        self.switch_session(filtered[index], window, cx);
+    }
+
+    fn begin_session_rename(
+        &mut self,
+        session_id: SessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.session_index_of(session_id) else {
+            return;
+        };
+        let label = Self::session_label(&self.sessions[index]);
+        self.session_rename_target = Some(session_id);
+        self.session_context_menu = None;
+        let anchor = self
+            .session_switcher
+            .map_or_else(|| point(px(80.0), px(48.0)), |switcher| switcher.anchor);
+        self.session_switcher = Some(SessionSwitcherState { anchor });
+        self.session_filter
+            .update(cx, |input, cx| input.set_value(&label, window, cx));
+        let focus = self
+            .session_filter
+            .read(cx)
+            .presentation()
+            .focus_handle()
+            .clone();
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn move_session(&mut self, session_id: SessionId, delta: isize, cx: &mut Context<Self>) {
+        let Some(index) = self.session_index_of(session_id) else {
+            return;
+        };
+        let original = index;
+        let Ok(index) = isize::try_from(index) else {
+            return;
+        };
+        let Ok(len) = isize::try_from(self.sessions.len()) else {
+            return;
+        };
+        let target = index + delta;
+        if target < 0 || target >= len {
+            return;
+        }
+        let Ok(target) = usize::try_from(target) else {
+            return;
+        };
+        self.sync_active_session_tab();
+        let active_id = self.sessions[self.active_session].id;
+        self.sessions.swap(original, target);
+        self.active_session = self
+            .session_index_of(active_id)
+            .unwrap_or(self.active_session);
+        self.session_context_menu = None;
+        cx.notify();
+    }
+
+    /// Ask before closing a session whose panes run a foreground job.
+    fn request_close_session(&mut self, session_id: SessionId, cx: &mut Context<Self>) {
+        let requires_confirmation = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.session_id == session_id)
+            .any(|tab| tab.requires_close_confirmation(cx));
+        self.session_context_menu = None;
+        if requires_confirmation {
+            self.session_close_confirmation = Some(session_id);
+            cx.notify();
+        } else {
+            self.close_session(session_id, cx);
+        }
+    }
+
+    fn close_session(&mut self, session_id: SessionId, cx: &mut Context<Self>) {
+        if self.sessions.len() <= 1 {
+            // The window always owns at least one session. Closing the last one is a no-op rather
+            // than a state with no tab strip and no way back.
+            self.session_close_confirmation = None;
+            cx.notify();
+            return;
+        }
+        let Some(index) = self.session_index_of(session_id) else {
+            self.session_close_confirmation = None;
+            return;
+        };
+        let closing_tabs: Vec<usize> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, tab)| tab.session_id == session_id)
+            .map(|(index, _)| index)
+            .collect();
+        // Terminate only that session's panes; leave every other session untouched.
+        for tab_index in closing_tabs.into_iter().rev() {
+            let tab = self.tabs.remove(tab_index);
+            tab.terminate_all_sessions(cx);
+            self.tab_widths.remove(&tab.id);
+            self.tab_opacity.remove(&tab.id);
+            if tab_index < self.active_tab {
+                self.active_tab = self.active_tab.saturating_sub(1);
+            }
+        }
+        self.sessions.remove(index);
+        let old_active = self.active_session;
+        self.active_session = if index < old_active {
+            old_active - 1
+        } else {
+            old_active.min(self.sessions.len() - 1)
+        };
+        let target = self.sessions[self.active_session]
+            .active_tab
+            .and_then(|tab_id| self.tabs.iter().position(|tab| tab.id == tab_id))
+            .or_else(|| {
+                self.session_tab_indices(self.sessions[self.active_session].id)
+                    .first()
+                    .copied()
+            });
+        self.active_tab = target.unwrap_or(self.active_tab.min(self.tabs.len().saturating_sub(1)));
+        self.session_close_confirmation = None;
+        self.rebuild_session_links();
+        self.scroll_active_tab_into_view();
+        self.sync_tab_activity(cx);
+        cx.notify();
+    }
+
     fn move_tab_to_index(&mut self, source_id: TabId, target_index: usize) -> bool {
         let Some(from) = self.tabs.iter().position(|tab| tab.id == source_id) else {
             return false;
         };
-        let target_index = target_index.min(self.tabs.len().saturating_sub(1));
+        let session_id = self.tabs[from].session_id;
+        let mut target_index = target_index.min(self.tabs.len().saturating_sub(1));
+        // A session owns a contiguous slice of the strip; a drag cannot move a tab into a
+        // different session. Clamp to the last tab of the dragged tab's own session.
+        if self.tabs.get(target_index).map(|tab| tab.session_id) != Some(session_id) {
+            target_index = self
+                .session_tab_indices(session_id)
+                .last()
+                .copied()
+                .unwrap_or(from);
+        }
         if from == target_index {
             return false;
         }
@@ -1311,15 +1819,23 @@ impl WorkspaceView {
         if let Some(active_id) = active_id
             && let Some(index) = self.tabs.iter().position(|tab| tab.id == active_id)
         {
-            self.active_tab = index;
+            self.activate_tab_index(index);
         }
         true
     }
 
     fn close_other_tabs(&mut self, keep_id: TabId, cx: &mut Context<Self>) {
         let mut skipped = 0usize;
+        let session_id = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == keep_id)
+            .map(|tab| tab.session_id);
         for index in (0..self.tabs.len()).rev() {
             if self.tabs[index].id == keep_id {
+                continue;
+            }
+            if session_id.is_some_and(|session_id| self.tabs[index].session_id != session_id) {
                 continue;
             }
             // "Close other tabs" is already an explicit bulk-close intent. A connected SSH
@@ -1336,7 +1852,7 @@ impl WorkspaceView {
             self.close_tab_at(index, cx);
         }
         if let Some(index) = self.tabs.iter().position(|tab| tab.id == keep_id) {
-            self.active_tab = index;
+            self.activate_tab_index(index);
         }
         if skipped > 0 {
             self.settings_notice = Some(format!(
@@ -1349,8 +1865,12 @@ impl WorkspaceView {
         let Some(anchor) = self.tabs.iter().position(|tab| tab.id == anchor_id) else {
             return;
         };
+        let session_id = self.tabs[anchor].session_id;
+        let to_right: Vec<usize> = (anchor + 1..self.tabs.len())
+            .filter(|index| self.tabs[*index].session_id == session_id)
+            .collect();
         let mut skipped = 0usize;
-        for index in ((anchor + 1)..self.tabs.len()).rev() {
+        for index in to_right.into_iter().rev() {
             if self.tabs[index].ssh_host_id.is_none()
                 && self.tabs[index].requires_close_confirmation(cx)
             {
@@ -1428,6 +1948,34 @@ impl WorkspaceView {
             tracing::warn!(%error, "open-session topology could not be restored");
             PersistedWorkspaceState::default()
         });
+        // Session records arrive already migrated to schema 4 by the topology store. Parsing an
+        // id can still fail for a hand-edited file; that tab falls back to the first session.
+        let mut restored_sessions: Vec<SessionRecord> = persisted_topology
+            .sessions
+            .iter()
+            .map(|session| SessionRecord {
+                id: uuid::Uuid::parse_str(&session.id).map_or_else(|_| SessionId::new(), SessionId),
+                label: session.label.clone(),
+                endpoint: match &session.endpoint {
+                    nexus_activity::PersistedSessionEndpoint::Local => SessionEndpoint::Local,
+                    nexus_activity::PersistedSessionEndpoint::RemoteDaemon { host_id } => {
+                        SessionEndpoint::RemoteDaemon {
+                            host_id: host_id.clone(),
+                        }
+                    }
+                },
+                root_cwd: session.root_cwd.clone(),
+                project_workspace_id: session.project_workspace_id.clone(),
+                tabs: session.tabs.clone(),
+                active_tab: session.active_tab,
+                created_at_ms: session.created_at_ms,
+                updated_at_ms: session.updated_at_ms,
+            })
+            .collect();
+        if restored_sessions.is_empty() {
+            restored_sessions.push(SessionRecord::main());
+        }
+        let default_session_id = restored_sessions[0].id;
         let mut restored_tabs = Vec::new();
         for mut state in persisted_topology.tabs.iter().cloned() {
             // Move the old JSON payload into SQLite for dormant tabs too, not only the tab the
@@ -1459,8 +2007,16 @@ impl WorkspaceView {
                 }
                 PersistedPaneKind::Local { .. } | PersistedPaneKind::Project { .. } => None,
             };
+            let session_id = state
+                .session_id
+                .as_deref()
+                .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                .map(SessionId)
+                .filter(|id| restored_sessions.iter().any(|session| session.id == *id))
+                .unwrap_or(default_session_id);
             restored_tabs.push(Tab {
                 id: state.tab_id,
+                session_id,
                 group: SplitTree::new(pane),
                 maximized: None,
                 pinned: state.pinned,
@@ -1493,6 +2049,7 @@ impl WorkspaceView {
             };
             restored_tabs.push(Tab {
                 id: TabId::new(),
+                session_id: default_session_id,
                 group: SplitTree::new(pane),
                 maximized: None,
                 pinned: false,
@@ -1503,9 +2060,34 @@ impl WorkspaceView {
                 dormant: None,
             });
         }
+        let restored_active_session = persisted_topology
+            .active_session
+            .as_deref()
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            .map(SessionId)
+            .and_then(|id| {
+                restored_sessions
+                    .iter()
+                    .position(|session| session.id == id)
+            })
+            .unwrap_or(0);
         let restored_active_tab = persisted_topology
             .active_index
             .min(restored_tabs.len().saturating_sub(1));
+        let restored_active_tab = restored_tabs
+            .get(restored_active_tab)
+            .filter(|tab| tab.session_id == restored_sessions[restored_active_session].id)
+            .map_or_else(
+                || {
+                    restored_tabs
+                        .iter()
+                        .position(|tab| {
+                            tab.session_id == restored_sessions[restored_active_session].id
+                        })
+                        .unwrap_or(0)
+                },
+                |_| restored_active_tab,
+            );
         let settings_search = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Search settings")
@@ -1616,6 +2198,33 @@ impl WorkspaceView {
             window,
             cx,
         );
+        let session_filter = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Filter or create…")
+                .clean_on_escape()
+        });
+        cx.subscribe_in(
+            &session_filter,
+            window,
+            |this, _, event, window, cx| match event {
+                InputEvent::Change => {
+                    this.session_switcher_index = 0;
+                    cx.notify();
+                }
+                InputEvent::PressEnter {
+                    secondary: false,
+                    shift: _,
+                } => {
+                    this.accept_session_switcher(window, cx);
+                }
+                InputEvent::Focus
+                | InputEvent::Blur
+                | InputEvent::PressEnter {
+                    secondary: true, ..
+                } => {}
+            },
+        )
+        .detach();
         let archive_capacity = config.session_archive.max_archives;
         let initial_dark = matches!(
             window.appearance(),
@@ -1627,6 +2236,14 @@ impl WorkspaceView {
             install_mode,
             tabs: restored_tabs,
             active_tab: restored_active_tab,
+            sessions: restored_sessions,
+            active_session: restored_active_session,
+            session_switcher: None,
+            session_filter,
+            session_switcher_index: 0,
+            session_rename_target: None,
+            session_context_menu: None,
+            session_close_confirmation: None,
             recently_closed: VecDeque::with_capacity(archive_capacity),
             pending_reopen: None,
             pending_persisted_activation: None,
@@ -1774,6 +2391,8 @@ impl WorkspaceView {
                 })
             }),
         };
+
+        view.rebuild_session_links();
 
         // Follow the OS without polling: gpui calls this immediately and again on every
         // appearance change. The shared cell lets the immediate call return without
@@ -2296,9 +2915,20 @@ impl WorkspaceView {
     fn topology_signature(&self, cx: &gpui::App) -> u64 {
         let mut hasher = DefaultHasher::new();
         self.active_tab.hash(&mut hasher);
+        self.active_session.hash(&mut hasher);
         self.tabs.len().hash(&mut hasher);
+        for session in &self.sessions {
+            session.id.to_string().hash(&mut hasher);
+            session.label.hash(&mut hasher);
+            session.endpoint.group_label().hash(&mut hasher);
+            session
+                .active_tab
+                .map(|id| id.to_string())
+                .hash(&mut hasher);
+        }
         for tab in &self.tabs {
             tab.id.to_string().hash(&mut hasher);
+            tab.session_id.to_string().hash(&mut hasher);
             tab.pinned.hash(&mut hasher);
             tab.color.storage_name().hash(&mut hasher);
             tab.ssh_host_id.map(|id| id.to_string()).hash(&mut hasher);
@@ -2355,6 +2985,7 @@ impl WorkspaceView {
                 serde_json::json!({
                     "index": index,
                     "active": index == self.active_tab,
+                    "session_id": tab.session_id.to_string(),
                     "title": title,
                     "pinned": tab.pinned,
                     "ssh_host_id": tab.ssh_host_id.map(|id| id.to_string()),
@@ -2364,9 +2995,30 @@ impl WorkspaceView {
                 })
             })
             .collect::<Vec<_>>();
+        let sessions = self
+            .sessions
+            .iter()
+            .enumerate()
+            .map(|(index, session)| {
+                serde_json::json!({
+                    "index": index,
+                    "id": session.id.to_string(),
+                    "label": session.label,
+                    "endpoint": session.endpoint.group_label(),
+                    "active": index == self.active_session,
+                    "tab_count": self.tabs.iter().filter(|tab| tab.session_id == session.id).count(),
+                    "active_tab": session.active_tab.map(|id| id.to_string()),
+                })
+            })
+            .collect::<Vec<_>>();
         let payload = serde_json::json!({
             "schema": "nexus-terminal.topology/1",
             "active_tab": self.active_tab,
+            "active_session": self
+                .sessions
+                .get(self.active_session)
+                .map(|session| session.id.to_string()),
+            "sessions": sessions,
             "tabs": tabs,
         });
         if let Some(parent) = path.parent() {
@@ -2496,6 +3148,47 @@ impl WorkspaceView {
                     panes,
                     split,
                     focused_pane,
+                    session_id: Some(tab.session_id.to_string()),
+                }
+            })
+            .collect();
+        let active_session_id = self
+            .sessions
+            .get(self.active_session)
+            .map(|session| session.id);
+        let sessions = self
+            .sessions
+            .iter()
+            .map(|session| {
+                // The active session's tab focus lives in `active_tab`; every other session keeps
+                // the tab it had when it was last visible.
+                let active_tab = if Some(session.id) == active_session_id {
+                    self.tabs.get(self.active_tab).map(|tab| tab.id)
+                } else {
+                    session.active_tab
+                };
+                nexus_activity::PersistedSessionState {
+                    id: session.id.to_string(),
+                    label: session.label.clone(),
+                    endpoint: match &session.endpoint {
+                        SessionEndpoint::Local => nexus_activity::PersistedSessionEndpoint::Local,
+                        SessionEndpoint::RemoteDaemon { host_id } => {
+                            nexus_activity::PersistedSessionEndpoint::RemoteDaemon {
+                                host_id: host_id.clone(),
+                            }
+                        }
+                    },
+                    root_cwd: session.root_cwd.clone(),
+                    project_workspace_id: session.project_workspace_id.clone(),
+                    tabs: self
+                        .tabs
+                        .iter()
+                        .filter(|tab| tab.session_id == session.id)
+                        .map(|tab| tab.id)
+                        .collect(),
+                    active_tab,
+                    created_at_ms: session.created_at_ms,
+                    updated_at_ms: session.updated_at_ms,
                 }
             })
             .collect();
@@ -2505,6 +3198,8 @@ impl WorkspaceView {
             schema_version: nexus_activity::TOPOLOGY_SCHEMA_VERSION,
             active_index: self.active_tab,
             tabs,
+            sessions,
+            active_session: active_session_id.map(|id| id.to_string()),
         }
     }
 
@@ -2678,6 +3373,7 @@ impl WorkspaceView {
             index,
             Tab {
                 id: TabId::new(),
+                session_id: self.active_session_id(),
                 group: SplitTree::new(pane),
                 maximized: None,
                 pinned,
@@ -2688,13 +3384,14 @@ impl WorkspaceView {
                 dormant: None,
             },
         );
-        self.active_tab = index;
+        self.activate_tab_index(index);
         let tab_id = self.tabs[index].id;
         self.tab_opacity
             .insert(tab_id, SpringValue::new(0.0, focus_config()));
         self.tab_widths
             .insert(tab_id, SpringValue::new(0.0, split_config()));
-        self.tab_scroll.scroll_to_item(index);
+        self.rebuild_session_links();
+        self.scroll_active_tab_into_view();
         self.screen = WorkspaceScreen::Terminal;
         self.command_palette_open = false;
         self.focus_active(window, cx);
@@ -3482,6 +4179,70 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Project Workspace activation is session activation. A workspace owns one named session;
+        // opening it again focuses that session instead of scattering its tabs through `Main`.
+        let project_key = definition.id.to_string();
+        if let Some(index) = self
+            .sessions
+            .iter()
+            .position(|session| session.project_workspace_id.as_deref() == Some(&project_key))
+        {
+            let has_tabs = !self.session_tab_indices(self.sessions[index].id).is_empty();
+            if has_tabs {
+                self.switch_session(index, window, cx);
+                self.pending_project_workspace = None;
+                self.project_workspace_notice =
+                    Some(format!("Focused project workspace {}", definition.name));
+                clear_input(&self.project_workspace_path, window, cx);
+                clear_input(&self.project_workspace_name, window, cx);
+                self.focus_active(window, cx);
+                return;
+            }
+            self.sync_active_session_tab();
+            self.active_session = index;
+        } else {
+            self.sync_active_session_tab();
+            let mut session = SessionRecord::new_local(definition.name.clone());
+            session.root_cwd = Some(definition.root.clone());
+            session.project_workspace_id = Some(project_key);
+            self.sessions.push(session);
+            self.active_session = self.sessions.len() - 1;
+        }
+        let project_session_id = self.active_session_id();
+        // A tab restored from an earlier build has no session edge yet; adopt it instead of
+        // opening a duplicate.
+        for tab in &mut self.tabs {
+            let same_project = tab.project_workspace_id == Some(definition.id)
+                || tab.dormant.as_ref().is_some_and(|state| {
+                    matches!(
+                        &state.pane_kind,
+                        PersistedPaneKind::Project { root } if *root == definition.root
+                    )
+                });
+            if same_project {
+                tab.session_id = project_session_id;
+            }
+        }
+        self.rebuild_session_links();
+        if let Some(index) = self
+            .session_tab_indices(project_session_id)
+            .first()
+            .copied()
+        {
+            self.activate_tab_index(index);
+            self.activate_persisted_tab(index, window, cx);
+            self.scroll_active_tab_into_view();
+            self.screen = WorkspaceScreen::Terminal;
+            self.pending_project_workspace = None;
+            self.project_workspace_notice =
+                Some(format!("Focused project workspace {}", definition.name));
+            clear_input(&self.project_workspace_path, window, cx);
+            clear_input(&self.project_workspace_name, window, cx);
+            self.focus_active(window, cx);
+            cx.notify();
+            return;
+        }
+
         if self.pending_persisted_activation.is_none()
             && let Some((index, state)) = self.tabs.iter().enumerate().find_map(|(index, tab)| {
                 let state = tab.dormant.as_ref()?;
@@ -3522,8 +4283,8 @@ impl WorkspaceView {
                 );
                 self.project_workspace_notice = Some(conflict);
             } else if self.restore_project_split_tab(pending, &definition, &plan, window, cx) {
-                self.active_tab = pending.index;
-                self.tab_scroll.scroll_to_item(self.active_tab);
+                self.activate_tab_index(pending.index);
+                self.scroll_active_tab_into_view();
                 self.screen = WorkspaceScreen::Terminal;
                 self.pending_project_workspace = None;
                 self.project_workspace_form_open = false;
@@ -3552,8 +4313,8 @@ impl WorkspaceView {
                 .iter()
                 .position(|tab| tab.project_workspace_id == Some(definition.id))
         {
-            self.active_tab = index;
-            self.tab_scroll.scroll_to_item(index);
+            self.activate_tab_index(index);
+            self.scroll_active_tab_into_view();
             self.pending_project_workspace = None;
             self.project_workspace_form_open = false;
             self.project_workspace_editing = None;
@@ -3625,6 +4386,7 @@ impl WorkspaceView {
                 .map_or(pending.state.tab_id, |tab| tab.id);
             self.tabs[pending.index] = Tab {
                 id: tab_id,
+                session_id: self.active_session_id(),
                 group: SplitTree::new(pane),
                 maximized: None,
                 pinned: pending.state.pinned,
@@ -3634,10 +4396,11 @@ impl WorkspaceView {
                 color: TabColor::from_storage(&pending.state.color),
                 dormant: None,
             };
-            self.active_tab = pending.index;
+            self.activate_tab_index(pending.index);
         } else {
             self.tabs.push(Tab {
                 id: TabId::new(),
+                session_id: self.active_session_id(),
                 group: SplitTree::new(pane),
                 maximized: None,
                 pinned: restored.as_ref().is_some_and(|closed| closed.pinned),
@@ -3649,9 +4412,9 @@ impl WorkspaceView {
                     .map_or(TabColor::Standard, |closed| closed.color),
                 dormant: None,
             });
-            self.active_tab = self.tabs.len().saturating_sub(1);
+            self.activate_tab_index(self.tabs.len().saturating_sub(1));
         }
-        self.tab_scroll.scroll_to_item(self.active_tab);
+        self.scroll_active_tab_into_view();
         self.screen = WorkspaceScreen::Terminal;
         self.pending_project_workspace = None;
         self.project_workspace_form_open = false;
@@ -3832,7 +4595,7 @@ impl WorkspaceView {
                 self.push_ssh_log(host_id, format!("Warning: {conflict}"));
             } else if self.restore_ssh_split_tab(pending, &command, window, cx) {
                 self.active_tab = pending.index;
-                self.tab_scroll.scroll_to_item(self.active_tab);
+                self.scroll_active_tab_into_view();
                 self.screen = WorkspaceScreen::Terminal;
                 self.ssh_connecting = None;
                 self.ssh_status.insert(host_id, ConnectionStatus::Connected);
@@ -3913,6 +4676,7 @@ impl WorkspaceView {
                 .map_or(pending.state.tab_id, |tab| tab.id);
             self.tabs[pending.index] = Tab {
                 id: tab_id,
+                session_id: self.active_session_id(),
                 group: SplitTree::new(pane),
                 maximized: None,
                 pinned: pending.state.pinned,
@@ -3926,6 +4690,7 @@ impl WorkspaceView {
         } else {
             self.tabs.push(Tab {
                 id: TabId::new(),
+                session_id: self.active_session_id(),
                 group: SplitTree::new(pane),
                 maximized: None,
                 pinned: restored.as_ref().is_some_and(|closed| closed.pinned),
@@ -3939,7 +4704,7 @@ impl WorkspaceView {
             });
             self.active_tab = self.tabs.len().saturating_sub(1);
         }
-        self.tab_scroll.scroll_to_item(self.active_tab);
+        self.scroll_active_tab_into_view();
         self.screen = WorkspaceScreen::Terminal;
         self.ssh_connecting = None;
         self.ssh_status.insert(host_id, ConnectionStatus::Connected);
@@ -4070,7 +4835,7 @@ impl WorkspaceView {
         tab.ssh_host_id = Some(host_id);
         tab.ssh_title = Some(ssh_title);
         tab.project_workspace_id = None;
-        self.active_tab = index;
+        self.activate_tab_index(index);
         self.screen = WorkspaceScreen::Terminal;
         self.ssh_connecting = None;
         self.ssh_status.insert(host_id, ConnectionStatus::Connected);
@@ -4492,11 +5257,11 @@ impl WorkspaceView {
         let Some(index) = preferred else {
             return false;
         };
-        self.active_tab = index;
+        self.activate_tab_index(index);
         self.screen = WorkspaceScreen::Terminal;
         self.command_palette_open = false;
         self.tab_menu = None;
-        self.tab_scroll.scroll_to_item(index);
+        self.scroll_active_tab_into_view();
         if self
             .tabs
             .get(index)
@@ -5460,6 +6225,71 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    fn select_session_1(
+        &mut self,
+        _: &SelectSession1,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_session_action(1, window, cx);
+    }
+    fn select_session_2(
+        &mut self,
+        _: &SelectSession2,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_session_action(2, window, cx);
+    }
+    fn select_session_3(
+        &mut self,
+        _: &SelectSession3,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_session_action(3, window, cx);
+    }
+    fn select_session_4(
+        &mut self,
+        _: &SelectSession4,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_session_action(4, window, cx);
+    }
+    fn select_session_5(
+        &mut self,
+        _: &SelectSession5,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_session_action(5, window, cx);
+    }
+    fn select_session_6(
+        &mut self,
+        _: &SelectSession6,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_session_action(6, window, cx);
+    }
+    fn select_session_7(
+        &mut self,
+        _: &SelectSession7,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_session_action(7, window, cx);
+    }
+    fn select_session_8(
+        &mut self,
+        _: &SelectSession8,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_session_action(8, window, cx);
+    }
+
     fn close_tab_action(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
         if self.screen == WorkspaceScreen::Settings {
             self.close_settings(window, cx);
@@ -5493,6 +6323,9 @@ impl WorkspaceView {
             return true;
         };
         self.window_close_pending = true;
+        self.active_session = self
+            .session_index_of(self.tabs[index].session_id)
+            .unwrap_or(self.active_session);
         self.active_tab = index;
         self.screen = WorkspaceScreen::Terminal;
         self.close_confirmation = Some(self.tabs[index].id);
@@ -5511,6 +6344,9 @@ impl WorkspaceView {
             window.remove_window();
             return;
         };
+        self.active_session = self
+            .session_index_of(self.tabs[index].session_id)
+            .unwrap_or(self.active_session);
         self.active_tab = index;
         self.screen = WorkspaceScreen::Terminal;
         self.close_confirmation = Some(self.tabs[index].id);
@@ -5561,6 +6397,7 @@ impl WorkspaceView {
         }
         self.closing_tabs.push(ClosingTabGhost {
             index,
+            session_id: tab.session_id,
             color: tab.color,
             title: ghost_title,
             width: ghost_width,
@@ -5589,6 +6426,7 @@ impl WorkspaceView {
             };
             self.recently_closed.push_front(ClosedTab {
                 title,
+                session_id: tab.session_id,
                 pinned: tab.pinned,
                 color: tab.color,
                 tab_lineage_id: lineage,
@@ -5599,7 +6437,17 @@ impl WorkspaceView {
                 .truncate(self.config.session_archive.max_archives);
         }
         tab.terminate_all_sessions(cx);
-        self.active_tab = self.active_tab.min(self.tabs.len().saturating_sub(1));
+        let session_id = self.active_session_id();
+        let visible = self.session_tab_indices(session_id);
+        self.active_tab = if visible.contains(&self.active_tab) {
+            self.active_tab
+        } else {
+            visible
+                .first()
+                .copied()
+                .unwrap_or_else(|| self.active_tab.min(self.tabs.len().saturating_sub(1)))
+        };
+        self.rebuild_session_links();
         self.sync_tab_activity(cx);
         self.close_confirmation = None;
         cx.notify();
@@ -5611,9 +6459,20 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(closed) = self.recently_closed.pop_front() else {
-            self.settings_notice = Some("No recently closed tab is available.".to_owned());
+        // Closed-tab history is per session: reopening in `electric-oasis` must not resurrect a
+        // tab that belonged to `morning-cove`.
+        let active_id = self.active_session_id();
+        let Some(position) = self
+            .recently_closed
+            .iter()
+            .position(|closed| closed.session_id == active_id)
+        else {
+            self.settings_notice =
+                Some("No recently closed tab is available in this session.".to_owned());
             cx.notify();
+            return;
+        };
+        let Some(closed) = self.recently_closed.remove(position) else {
             return;
         };
         let title = closed.title.clone();
@@ -5638,6 +6497,7 @@ impl WorkspaceView {
                 });
                 self.tabs.push(Tab {
                     id: TabId::new(),
+                    session_id: active_id,
                     group: SplitTree::new(pane),
                     maximized: None,
                     pinned: closed.pinned,
@@ -5648,7 +6508,8 @@ impl WorkspaceView {
                     dormant: None,
                 });
                 self.active_tab = self.tabs.len().saturating_sub(1);
-                self.tab_scroll.scroll_to_item(self.active_tab);
+                self.rebuild_session_links();
+                self.scroll_active_tab_into_view();
                 self.focus_active(window, cx);
             }
             ClosedTabKind::Project { root } => {
@@ -5668,28 +6529,39 @@ impl WorkspaceView {
     }
 
     fn next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.tabs.is_empty() {
-            self.active_tab = (self.active_tab + 1) % self.tabs.len();
-            self.tab_scroll.scroll_to_item(self.active_tab);
-            self.screen = WorkspaceScreen::Terminal;
-            self.activate_persisted_tab(self.active_tab, window, cx);
-            self.focus_active(window, cx);
-            cx.notify();
+        let visible = self.visible_tab_indices();
+        if visible.is_empty() {
+            return;
         }
+        let position = self
+            .visible_tab_position(self.active_tab)
+            .map_or(0, |position| (position + 1) % visible.len());
+        self.active_tab = visible[position];
+        self.scroll_active_tab_into_view();
+        self.screen = WorkspaceScreen::Terminal;
+        self.activate_persisted_tab(self.active_tab, window, cx);
+        self.sync_active_session_tab();
+        self.focus_active(window, cx);
+        cx.notify();
     }
 
     fn previous_tab(&mut self, _: &PreviousTab, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.tabs.is_empty() {
-            self.active_tab = self
-                .active_tab
-                .checked_sub(1)
-                .unwrap_or(self.tabs.len() - 1);
-            self.tab_scroll.scroll_to_item(self.active_tab);
-            self.screen = WorkspaceScreen::Terminal;
-            self.activate_persisted_tab(self.active_tab, window, cx);
-            self.focus_active(window, cx);
-            cx.notify();
+        let visible = self.visible_tab_indices();
+        if visible.is_empty() {
+            return;
         }
+        let position = self
+            .visible_tab_position(self.active_tab)
+            .map_or(0, |position| {
+                position.checked_sub(1).unwrap_or(visible.len() - 1)
+            });
+        self.active_tab = visible[position];
+        self.scroll_active_tab_into_view();
+        self.screen = WorkspaceScreen::Terminal;
+        self.activate_persisted_tab(self.active_tab, window, cx);
+        self.sync_active_session_tab();
+        self.focus_active(window, cx);
+        cx.notify();
     }
 
     fn duplicate_tab(&mut self, _: &DuplicateTab, window: &mut Window, cx: &mut Context<Self>) {
@@ -5711,20 +6583,87 @@ impl WorkspaceView {
     }
 
     fn move_tab_left(&mut self, _: &MoveTabLeft, _: &mut Window, cx: &mut Context<Self>) {
-        if self.active_tab > 0 {
-            self.tabs.swap(self.active_tab, self.active_tab - 1);
-            self.active_tab -= 1;
-            self.tab_scroll.scroll_to_item(self.active_tab);
+        let visible = self.visible_tab_indices();
+        let Some(position) = self.visible_tab_position(self.active_tab) else {
+            return;
+        };
+        if position > 0 {
+            let target = visible[position - 1];
+            self.tabs.swap(self.active_tab, target);
+            self.active_tab = target;
+            self.scroll_active_tab_into_view();
             cx.notify();
         }
     }
 
     fn move_tab_right(&mut self, _: &MoveTabRight, _: &mut Window, cx: &mut Context<Self>) {
-        if self.active_tab + 1 < self.tabs.len() {
-            self.tabs.swap(self.active_tab, self.active_tab + 1);
-            self.active_tab += 1;
-            self.tab_scroll.scroll_to_item(self.active_tab);
+        let visible = self.visible_tab_indices();
+        let Some(position) = self.visible_tab_position(self.active_tab) else {
+            return;
+        };
+        if position + 1 < visible.len() {
+            let target = visible[position + 1];
+            self.tabs.swap(self.active_tab, target);
+            self.active_tab = target;
+            self.scroll_active_tab_into_view();
             cx.notify();
+        }
+    }
+
+    fn open_session_switcher_action(
+        &mut self,
+        _: &OpenSessionSwitcher,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let zoom = self.config.appearance.zoom;
+        self.open_session_switcher(point(px(96.0 * zoom), px(44.0 * zoom)), window, cx);
+    }
+
+    fn new_session_action(&mut self, _: &NewSession, window: &mut Window, cx: &mut Context<Self>) {
+        self.create_generated_session(window, cx);
+    }
+
+    fn rename_session_action(
+        &mut self,
+        _: &RenameSession,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.begin_session_rename(self.active_session_id(), window, cx);
+    }
+
+    fn close_session_action(&mut self, _: &CloseSession, _: &mut Window, cx: &mut Context<Self>) {
+        self.request_close_session(self.active_session_id(), cx);
+    }
+
+    fn next_session_action(
+        &mut self,
+        _: &NextSession,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.next_session(1, window, cx);
+    }
+
+    fn previous_session_action(
+        &mut self,
+        _: &PreviousSession,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.next_session(-1, window, cx);
+    }
+
+    fn select_session_action(
+        &mut self,
+        number: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Hotkeys are 1-based (`⌘1` is the first session); the vector is 0-based.
+        if let Some(index) = number.checked_sub(1) {
+            self.select_session_number(index, window, cx);
         }
     }
 
@@ -7248,7 +8187,7 @@ impl WorkspaceView {
                                     this.settings_section = SettingsSection::Ai;
                                     this.side_panel_open = false;
                                     this.open_settings(cx);
-                                    this.tab_scroll.scroll_to_item(this.tabs.len());
+                                    this.scroll_active_tab_into_view();
                                 }),
                             )),
                     )
@@ -9255,11 +10194,110 @@ impl WorkspaceView {
     }
 
     #[allow(clippy::cast_precision_loss)]
+    fn session_pill_width(&self, zoom: f32) -> f32 {
+        let label = self
+            .sessions
+            .get(self.active_session)
+            .map_or("Session", |session| session.label.as_str());
+        let characters = label.chars().count().min(22) as f32;
+        (characters * 7.2 + 74.0).clamp(122.0, 246.0) * zoom
+    }
+
+    /// Rex-style session selector: the leftmost pill in the tab strip. Clicking it opens the
+    /// switcher; the activity dot summarises sessions that are not currently visible.
+    fn render_session_pill(
+        &mut self,
+        zoom: f32,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let session = self.active_session_record().clone();
+        let label = Self::session_label(&session);
+        let width = self.session_pill_width(zoom);
+        let active_id = session.id;
+        let dot = self
+            .sessions
+            .iter()
+            .filter(|candidate| candidate.id != active_id)
+            .find_map(|candidate| self.session_activity_level(candidate.id, cx));
+        let dot_color = if dot == Some(false) {
+            Palette::danger()
+        } else {
+            Palette::accent()
+        };
+        div()
+            .id("workspace-session-pill")
+            .group("workspace-session-pill")
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .h(px(30.0 * zoom))
+            .w(px(width))
+            .max_w(px(width))
+            .my(px(5.0 * zoom))
+            .mr(px(6.0 * zoom))
+            .px(px(9.0 * zoom))
+            .flex_shrink_0()
+            .rounded_lg()
+            .bg(Palette::surface_muted())
+            .cursor_pointer()
+            .hover(|this| this.bg(Palette::surface()))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    native_window::set_titlebar_window_movable(false);
+                    if this.session_switcher.is_some() {
+                        this.close_session_switcher(window, cx);
+                    } else {
+                        this.open_session_switcher(event.position, window, cx);
+                    }
+                }),
+            )
+            .child(div().flex_shrink_0().child(tab_kind_icon(
+                TabKindIcon::Terminal,
+                1,
+                zoom * 0.92,
+            )))
+            .child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_size(px(12.5 * zoom))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(Palette::foreground())
+                    .child(label),
+            )
+            .when_some(dot, |this, _| {
+                this.child(
+                    div()
+                        .flex_shrink_0()
+                        .size(px(6.0 * zoom))
+                        .rounded_full()
+                        .bg(dot_color),
+                )
+            })
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(10.0 * zoom))
+                    .text_color(Palette::faint())
+                    .child("⌄"),
+            )
+            .into_any_element()
+    }
+
     fn render_top_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let active_tab = self.active_tab;
         let zoom = self.config.appearance.zoom;
         let reduce_motion = self.config.appearance.reduced_motion;
-        let tab_ids: Vec<TabId> = self.tabs.iter().map(|tab| tab.id).collect();
+        let visible_tabs = self.visible_tab_indices();
+        let tab_ids: Vec<TabId> = visible_tabs
+            .iter()
+            .map(|index| self.tabs[*index].id)
+            .collect();
         let mut tab_motion = false;
         let tab_opacities: HashMap<TabId, f32> = tab_ids
             .iter()
@@ -9281,12 +10319,14 @@ impl WorkspaceView {
         };
         let traffic_inset = traffic_light_inset(window, zoom);
         let side_button_width = 38.0 * zoom;
+        let session_pill_width = px(self.session_pill_width(zoom));
         let fixed_width = traffic_inset
+            + f32::from(session_pill_width)
             + (38.0 + 38.0 + 34.0 + 34.0) * zoom
             + mascot_width
             + windows_caption_buttons_width(zoom);
         let available_width = pixels_max(window.viewport_size().width - px(fixed_width), px(0.0));
-        let visible_tab_count = self.tabs.len();
+        let visible_tab_count = visible_tabs.len();
         let tab_width = tab_slot_width(visible_tab_count, available_width, zoom);
         let seed_at_target = !self.tab_widths_seeded;
         let mut tab_widths = HashMap::new();
@@ -9375,6 +10415,7 @@ impl WorkspaceView {
                         native_window::set_titlebar_window_movable(true);
                     }),
             )
+            .child(self.render_session_pill(zoom, window, cx))
             .child(
                 div()
                     .id("workspace-tab-scroll")
@@ -9424,34 +10465,36 @@ impl WorkspaceView {
                                 cx.notify();
                             }
 
-                            if this.tabs.len() < 2 {
+                            let visible = this.visible_tab_indices();
+                            if visible.len() < 2 {
                                 return;
                             }
 
                             let pointer_x = event.event.position.x;
                             let strip_left = event.bounds.origin.x;
                             let mut terminal_right = strip_left;
-                            for _ in 0..this.tabs.len() {
+                            for _ in 0..visible.len() {
                                 terminal_right += tab_width;
                             }
 
                             // Clamp to the first/last terminal-tab slot so dragging slightly past
                             // the strip edge still gives the familiar browser-style end insertion.
-                            let target_index = if pointer_x < strip_left {
+                            let target_visible = if pointer_x < strip_left {
                                 0
                             } else if pointer_x >= terminal_right {
-                                this.tabs.len().saturating_sub(1)
+                                visible.len().saturating_sub(1)
                             } else {
-                                let mut target_index = 0usize;
+                                let mut target_visible = 0usize;
                                 let mut boundary = strip_left + tab_width;
-                                while target_index + 1 < this.tabs.len()
+                                while target_visible + 1 < visible.len()
                                     && pointer_x >= boundary
                                 {
-                                    target_index += 1;
+                                    target_visible += 1;
                                     boundary += tab_width;
                                 }
-                                target_index
+                                target_visible
                             };
+                            let target_index = visible[target_visible];
 
                             let from = this.tabs.iter().position(|tab| tab.id == dragged_tab_id);
                             if this.move_tab_to_index(dragged_tab_id, target_index) {
@@ -9468,7 +10511,7 @@ impl WorkspaceView {
                                 if let Some(index) =
                                     this.tabs.iter().position(|tab| tab.id == dragged_tab_id)
                                 {
-                                    this.tab_scroll.scroll_to_item(index);
+                                    this.scroll_tab_into_view(index);
                                 }
                                 cx.notify();
                             }
@@ -9495,12 +10538,12 @@ impl WorkspaceView {
                     ))
                     .children({
                         let mut tab_slots: Vec<AnyElement> = Vec::new();
-                        for (index, tab) in self.tabs.iter().enumerate() {
-                            for ghost in self
-                                .closing_tabs
-                                .iter()
-                                .filter(|ghost| ghost.index == index)
-                            {
+                        let session_id = self.active_session_id();
+                        for index in self.visible_tab_indices() {
+                            let tab = &self.tabs[index];
+                            for ghost in self.closing_tabs.iter().filter(|ghost| {
+                                ghost.index == index && ghost.session_id == session_id
+                            }) {
                                 tab_slots.push(closing_tab_slot(ghost, zoom));
                             }
                             tab_slots.push({
@@ -9654,11 +10697,11 @@ impl WorkspaceView {
                                     else {
                                         return;
                                     };
-                                    this.active_tab = index;
+                                    this.activate_tab_index(index);
                                     this.screen = WorkspaceScreen::Terminal;
                                     this.command_palette_open = false;
                                     this.tab_menu = None;
-                                    this.tab_scroll.scroll_to_item(index);
+                                    this.scroll_tab_into_view(index);
                                     this.activate_persisted_tab(index, window, cx);
                                     this.focus_active(window, cx);
                                     cx.notify();
@@ -9858,7 +10901,7 @@ impl WorkspaceView {
                             window,
                             cx,
                         );
-                        this.tab_scroll.scroll_to_item(this.active_tab);
+                        this.scroll_active_tab_into_view();
                     })),
             )
             .child(
@@ -9897,7 +10940,7 @@ impl WorkspaceView {
                                     window,
                                     cx,
                                 );
-                                this.tab_scroll.scroll_to_item(this.active_tab);
+                                this.scroll_active_tab_into_view();
                             }
                         }),
                     ),
@@ -9981,10 +11024,10 @@ impl WorkspaceView {
             .vertical_tabs_width
             .clamp(140.0, 360.0);
         let rows = self
-            .tabs
-            .iter()
-            .enumerate()
-            .map(|(index, tab)| {
+            .visible_tab_indices()
+            .into_iter()
+            .map(|index| {
+                let tab = &self.tabs[index];
                 let pane = tab.active_pane().read(cx);
                 let running_command = pane.active_command_name();
                 // Same contract as the horizontal strip: the rail row names the focused pane.
@@ -10017,6 +11060,7 @@ impl WorkspaceView {
                 )
             })
             .collect::<Vec<_>>();
+        let session_pill = self.render_session_pill(zoom, window, cx);
         let mut list = div()
             .id("vertical-tab-list")
             .flex()
@@ -10033,11 +11077,16 @@ impl WorkspaceView {
                     let pitch = 32.0 * zoom;
                     let top = event.bounds.origin.y + px(8.0 * zoom);
                     let offset = f32::from(event.event.position.y - top);
-                    let index = vertical_tab_drop_index(offset, pitch, this.tabs.len());
+                    let visible = this.visible_tab_indices();
+                    let index = vertical_tab_drop_index(offset, pitch, visible.len());
+                    let target = visible
+                        .get(index)
+                        .copied()
+                        .unwrap_or_else(|| visible.last().copied().unwrap_or(0));
                     let dragged = event.drag(cx).tab_id;
-                    if this.move_tab_to_index(dragged, index) {
+                    if this.move_tab_to_index(dragged, target) {
                         if let Some(index) = this.tabs.iter().position(|tab| tab.id == dragged) {
-                            this.tab_scroll.scroll_to_item(index);
+                            this.scroll_tab_into_view(index);
                         }
                         cx.notify();
                     }
@@ -10045,15 +11094,17 @@ impl WorkspaceView {
             ))
             .on_drop::<TabDragPayload>(cx.listener(|this, dragged: &TabDragPayload, _, cx| {
                 if let Some(index) = this.tabs.iter().position(|tab| tab.id == dragged.tab_id) {
-                    this.tab_scroll.scroll_to_item(index);
+                    this.scroll_tab_into_view(index);
                 }
                 cx.notify();
-            }));
+            }))
+            .child(session_pill);
+        let session_id = self.active_session_id();
         for (index, tab_id, title, color, pinned, icon_kind, leaf_count) in rows {
             for ghost in self
                 .closing_tabs
                 .iter()
-                .filter(|ghost| ghost.index == index)
+                .filter(|ghost| ghost.index == index && ghost.session_id == session_id)
             {
                 list = list.child(closing_tab_row(ghost, zoom));
             }
@@ -10153,7 +11204,7 @@ impl WorkspaceView {
                         },
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.active_tab = index;
+                        this.activate_tab_index(index);
                         this.screen = WorkspaceScreen::Terminal;
                         this.command_palette_open = false;
                         this.tab_menu = None;
@@ -11237,6 +12288,614 @@ impl WorkspaceView {
         self.apply_split_outcome(index, &outcome, window, cx);
     }
 
+    fn session_shortcut_label(index: usize) -> Option<String> {
+        (index < 8).then(|| format!("⌘{}", index + 1))
+    }
+
+    /// The anchored session dropdown: filter, `This Mac` group, rows, then New Session and the
+    /// remote-host seam. Layout follows the supplied Rex screenshots.
+    fn render_session_switcher(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(switcher) = self.session_switcher else {
+            return div().into_any_element();
+        };
+        let viewport = window.viewport_size();
+        let width = px(238.0);
+        let estimated_height = px(420.0);
+        let left = clamp_pixels(
+            switcher.anchor.x - px(14.0),
+            px(8.0),
+            pixels_max(px(8.0), viewport.width - width - px(8.0)),
+        );
+        let top = clamp_pixels(
+            switcher.anchor.y + px(8.0),
+            px(42.0),
+            pixels_max(px(42.0), viewport.height - estimated_height - px(8.0)),
+        );
+        let filtered = self.filtered_session_indices(cx);
+        let highlighted = self
+            .session_switcher_index
+            .min(filtered.len().saturating_sub(1));
+        let query = self.session_filter.read(cx).value().trim().to_owned();
+        let renaming = self.session_rename_target;
+        let active_id = self.active_session_id();
+
+        let mut rows: Vec<AnyElement> = Vec::new();
+        if let Some(target) = renaming {
+            rows.push(
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_size(px(10.0))
+                    .text_color(Palette::accent())
+                    .child(format!(
+                        "Renaming “{}” — Enter saves, Esc cancels",
+                        self.sessions
+                            .iter()
+                            .find(|session| session.id == target)
+                            .map_or("session", |session| session.label.as_str())
+                    ))
+                    .into_any_element(),
+            );
+        }
+        if filtered.is_empty() {
+            let label = if query.is_empty() {
+                "No local session matches".to_owned()
+            } else {
+                format!("Create session “{query}”")
+            };
+            rows.push(
+                div()
+                    .id("session-switcher-create")
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .h(px(34.0))
+                    .px_2()
+                    .rounded_md()
+                    .when(!query.is_empty(), |this| {
+                        this.cursor_pointer()
+                            .hover(|this| this.bg(Palette::surface()))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.accept_session_switcher(window, cx);
+                                }),
+                            )
+                    })
+                    .child(label)
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(Palette::faint())
+                            .child("⌘N"),
+                    )
+                    .into_any_element(),
+            );
+        }
+        for (position, index) in filtered.iter().copied().enumerate() {
+            let session = self.sessions[index].clone();
+            let label = Self::session_label(&session);
+            let is_active = session.id == active_id;
+            let selected = position == highlighted;
+            let shortcut = Self::session_shortcut_label(index);
+            let session_id = session.id;
+            let endpoint_remote = !session.endpoint.is_local();
+            rows.push(
+                div()
+                    .id(("session-switcher-row", index))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .h(px(34.0))
+                    .px_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .when(selected || is_active, |this| {
+                        this.bg(rgba_opacity(
+                            Palette::accent(),
+                            if selected { 0.22 } else { 0.10 },
+                        ))
+                    })
+                    .hover(|this| this.bg(rgba_opacity(Palette::accent(), 0.18)))
+                    .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                        if this.session_switcher.is_some()
+                            && this.session_switcher_index != position
+                        {
+                            this.session_switcher_index = position;
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            if let Some(index) = this.session_index_of(session_id) {
+                                this.switch_session(index, window, cx);
+                            }
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.session_context_menu = Some(SessionContextMenuState {
+                                session_id,
+                                anchor: event.position,
+                            });
+                            cx.notify();
+                        }),
+                    )
+                    .text_size(px(12.5))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .child(div().flex_shrink_0().child(if endpoint_remote {
+                        tab_kind_icon(TabKindIcon::Ssh, 1, 1.0)
+                    } else {
+                        tab_kind_icon(TabKindIcon::Terminal, 1, 1.0)
+                    }))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(14.0))
+                            .text_color(Palette::accent())
+                            .child(if is_active { "✓" } else { "" }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .flex_shrink_0()
+                            .when_some(shortcut, |this, shortcut| {
+                                this.child(
+                                    div()
+                                        .w(px(26.0))
+                                        .text_right()
+                                        .text_size(px(10.0))
+                                        .text_color(Palette::faint())
+                                        .child(shortcut),
+                                )
+                            }),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        let separator = div()
+            .h(px(1.0))
+            .my_1()
+            .mx_1()
+            .bg(rgba_opacity(Palette::foreground(), 0.08));
+        div()
+            .id("session-switcher")
+            .absolute()
+            .left(left)
+            .top(top)
+            .w(width)
+            .max_h(px(460.0))
+            .rounded_xl()
+            .overflow_hidden()
+            .border_1()
+            .border_color(rgba_opacity(Palette::foreground(), 0.12))
+            .bg(Palette::background())
+            .shadow_lg()
+            .p_1()
+            .occlude()
+            .text_size(px(11.5))
+            .text_color(Palette::foreground())
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "up" => {
+                        cx.stop_propagation();
+                        this.session_switcher_index = this.session_switcher_index.saturating_sub(1);
+                        cx.notify();
+                    }
+                    "down" => {
+                        cx.stop_propagation();
+                        this.session_switcher_index = this.session_switcher_index.saturating_add(1);
+                        cx.notify();
+                    }
+                    "escape" => {
+                        cx.stop_propagation();
+                        this.close_session_switcher(window, cx);
+                    }
+                    _ => {}
+                }
+            }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .h(px(30.0))
+                    .rounded_md()
+                    .bg(Palette::surface())
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .text_color(Palette::muted())
+                            .child("⌕"),
+                    )
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.session_filter)
+                                .appearance(false)
+                                .text_size(px(11.5)),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .mt_2()
+                    .px_2()
+                    .pb_1()
+                    .text_size(px(9.5))
+                    .text_color(Palette::faint())
+                    .child("This Mac"),
+            )
+            .child(
+                div()
+                    .id("session-switcher-rows")
+                    .flex()
+                    .flex_col()
+                    .h(px(
+                        f32::from(u16::try_from(rows.len().min(9)).unwrap_or(9)) * 34.0
+                    ))
+                    .overflow_y_scrollbar()
+                    .children(rows),
+            )
+            .child(separator)
+            .child(
+                div()
+                    .id("session-switcher-new")
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .h(px(32.0))
+                    .px_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|this| this.bg(Palette::surface()))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(tab_kind_icon(TabKindIcon::Terminal, 1, 0.92))
+                            .child("New Session"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(Palette::faint())
+                            .child("⌘N"),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.create_generated_session(window, cx);
+                        }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("session-switcher-remote")
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .h(px(32.0))
+                    .px_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|this| this.bg(Palette::surface()))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(tab_kind_icon(TabKindIcon::Ssh, 1, 0.92))
+                            .text_size(px(12.5))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .child("Add Remote Host…"),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.session_switcher = None;
+                            this.open_hosts_manager(window, cx);
+                        }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn close_session_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.session_switcher = None;
+        self.session_context_menu = None;
+        self.session_rename_target = None;
+        self.session_filter
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        if self.screen == WorkspaceScreen::Terminal {
+            self.focus_active(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn session_menu_row(
+        id: &'static str,
+        text: &'static str,
+        enabled: bool,
+        hint: Option<&'static str>,
+        cx: &mut Context<Self>,
+        handler: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
+        let mut row = div()
+            .id(id)
+            .flex()
+            .items_center()
+            .justify_between()
+            .h(px(32.0))
+            .px_2()
+            .rounded_md()
+            .child(text)
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(Palette::faint())
+                    .child(hint.unwrap_or("")),
+            );
+        if enabled {
+            row = row
+                .cursor_pointer()
+                .hover(|this| this.bg(Palette::surface()))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        handler(this, window, cx);
+                    }),
+                );
+        } else {
+            row = row.text_color(Palette::faint());
+        }
+        row.into_any_element()
+    }
+
+    fn render_session_context_menu(
+        &mut self,
+        menu: SessionContextMenuState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let viewport = window.viewport_size();
+        let width = px(214.0);
+        let height = px(196.0);
+        let left = clamp_pixels(
+            menu.anchor.x,
+            px(8.0),
+            pixels_max(px(8.0), viewport.width - width - px(8.0)),
+        );
+        let top = clamp_pixels(
+            menu.anchor.y,
+            px(42.0),
+            pixels_max(px(42.0), viewport.height - height - px(8.0)),
+        );
+        let Some(index) = self.session_index_of(menu.session_id) else {
+            self.session_context_menu = None;
+            return div().into_any_element();
+        };
+        let label = Self::session_label(&self.sessions[index]);
+        let can_move_up = index > 0;
+        let can_move_down = index + 1 < self.sessions.len();
+        let can_close = self.sessions.len() > 1;
+        let session_id = menu.session_id;
+
+        div()
+            .id("session-context-menu")
+            .absolute()
+            .left(left)
+            .top(top)
+            .w(width)
+            .rounded_lg()
+            .border_1()
+            .border_color(Palette::border())
+            .bg(Palette::surface_raised())
+            .shadow_lg()
+            .p_1()
+            .occlude()
+            .text_size(px(11.5))
+            .text_color(Palette::foreground())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(
+                div()
+                    .px_2()
+                    .pb_1()
+                    .text_size(px(9.5))
+                    .text_color(Palette::faint())
+                    .child(label),
+            )
+            .child(Self::session_menu_row(
+                "session-context-new-tab",
+                "New Tab in Session",
+                true,
+                Some("⌥⌘N"),
+                cx,
+                move |this, window, cx| {
+                    this.session_context_menu = None;
+                    if let Some(index) = this.session_index_of(session_id) {
+                        this.switch_session(index, window, cx);
+                        this.create_tab(this.active_tab.saturating_add(1), false, window, cx);
+                    }
+                },
+            ))
+            .child(Self::session_menu_row(
+                "session-context-rename",
+                "Rename Session…",
+                true,
+                None,
+                cx,
+                move |this, window, cx| {
+                    this.begin_session_rename(session_id, window, cx);
+                },
+            ))
+            .child(Self::session_menu_row(
+                "session-context-move-up",
+                "Move Session Up",
+                can_move_up,
+                None,
+                cx,
+                move |this, _, cx| {
+                    this.move_session(session_id, -1, cx);
+                },
+            ))
+            .child(Self::session_menu_row(
+                "session-context-move-down",
+                "Move Session Down",
+                can_move_down,
+                None,
+                cx,
+                move |this, _, cx| {
+                    this.move_session(session_id, 1, cx);
+                },
+            ))
+            .child(
+                div()
+                    .h(px(1.0))
+                    .my_1()
+                    .mx_1()
+                    .bg(rgba_opacity(Palette::foreground(), 0.08)),
+            )
+            .child(Self::session_menu_row(
+                "session-context-close",
+                "Close Session",
+                can_close,
+                None,
+                cx,
+                move |this, _, cx| {
+                    this.request_close_session(session_id, cx);
+                },
+            ))
+            .into_any_element()
+    }
+
+    fn render_session_close_confirmation(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let session_id = self.session_close_confirmation.or_else(|| {
+            self.sessions
+                .get(self.active_session)
+                .map(|session| session.id)
+        });
+        let mut affected = Vec::new();
+        let mut label = "Session".to_owned();
+        if let Some(session) = self
+            .sessions
+            .iter()
+            .find(|session| Some(session.id) == session_id)
+        {
+            label.clone_from(&session.label);
+            for tab in self.tabs.iter().filter(|tab| tab.session_id == session.id) {
+                for (_, pane) in tab.panes() {
+                    let pane = pane.read(cx);
+                    if pane.requires_close_confirmation() {
+                        let title = pane.title();
+                        if !affected.contains(&title) {
+                            affected.push(title);
+                        }
+                    }
+                }
+            }
+        }
+        let affected = affected.into_iter().take(4).collect::<Vec<_>>().join(", ");
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::rgba(0x0000_0099))
+            .child(
+                div()
+                    .w(px(440.0))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(Palette::border())
+                    .bg(Palette::surface_raised())
+                    .p_5()
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .text_color(Palette::foreground())
+                            .child(format!("Close session “{label}”?")),
+                    )
+                    .child(
+                        div()
+                            .mt_2()
+                            .text_size(px(11.0))
+                            .text_color(Palette::muted())
+                            .child(
+                                "Every tab and PTY in this session will be terminated. Other sessions keep running.",
+                            ),
+                    )
+                    .when(!affected.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .mt_2()
+                                .text_size(px(10.5))
+                                .text_color(Palette::accent())
+                                .child(format!("Affected: {affected}")),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .mt_5()
+                            .child(dialog_button(
+                                "cancel-close-session",
+                                "Cancel",
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.session_close_confirmation = None;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(dialog_button(
+                                "confirm-close-session",
+                                "Terminate and close",
+                                true,
+                                cx.listener(move |this, _, _, cx| {
+                                    if let Some(session_id) = session_id {
+                                        this.close_session(session_id, cx);
+                                    }
+                                    this.session_close_confirmation = None;
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
+            )
+    }
+
     fn render_command_palette(
         &mut self,
         window: &mut Window,
@@ -11370,12 +13029,12 @@ impl WorkspaceView {
                     .rounded_md()
                     .cursor_pointer()
                     .hover(|this| this.bg(Palette::surface()))
-                    .child("New session tab")
+                    .child("New Tab in Session")
                     .child(
                         div()
                             .text_size(px(10.0))
                             .text_color(Palette::faint())
-                            .child("⌘N"),
+                            .child("⌥⌘N"),
                     )
                     .on_mouse_down(
                         MouseButton::Left,
@@ -11383,7 +13042,7 @@ impl WorkspaceView {
                             cx.stop_propagation();
                             this.tab_menu = None;
                             this.create_tab(tab_index.saturating_add(1), false, window, cx);
-                            this.tab_scroll.scroll_to_item(this.active_tab);
+                            this.scroll_active_tab_into_view();
                         }),
                     ),
             )
@@ -11399,7 +13058,7 @@ impl WorkspaceView {
                     .rounded_md()
                     .cursor_pointer()
                     .hover(|this| this.bg(Palette::surface()))
-                    .child("Close session tab")
+                    .child("Close Tab")
                     .child(
                         div()
                             .text_size(px(10.0))
@@ -15459,6 +17118,20 @@ impl Render for WorkspaceView {
                 }
             }))
             .on_action(cx.listener(Self::new_tab_action))
+            .on_action(cx.listener(Self::open_session_switcher_action))
+            .on_action(cx.listener(Self::new_session_action))
+            .on_action(cx.listener(Self::rename_session_action))
+            .on_action(cx.listener(Self::close_session_action))
+            .on_action(cx.listener(Self::next_session_action))
+            .on_action(cx.listener(Self::previous_session_action))
+            .on_action(cx.listener(Self::select_session_1))
+            .on_action(cx.listener(Self::select_session_2))
+            .on_action(cx.listener(Self::select_session_3))
+            .on_action(cx.listener(Self::select_session_4))
+            .on_action(cx.listener(Self::select_session_5))
+            .on_action(cx.listener(Self::select_session_6))
+            .on_action(cx.listener(Self::select_session_7))
+            .on_action(cx.listener(Self::select_session_8))
             .on_action(cx.listener(Self::close_tab_action))
             .on_action(cx.listener(Self::reopen_closed_tab))
             .on_action(cx.listener(Self::next_tab))
@@ -15514,6 +17187,15 @@ impl Render for WorkspaceView {
                     if this.screen == WorkspaceScreen::Terminal {
                         this.focus_active(window, cx);
                     }
+                    cx.notify();
+                }
+                if this.session_switcher.is_some() && event.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    this.close_session_switcher(window, cx);
+                }
+                if this.session_context_menu.is_some() && event.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    this.session_context_menu = None;
                     cx.notify();
                 }
             }))
@@ -15624,6 +17306,41 @@ impl Render for WorkspaceView {
                 self.tab_menu.filter(|menu| menu.color_submenu_open),
                 |this, menu| this.child(self.render_tab_color_submenu_overlay(menu, window, cx)),
             )
+            .when(
+                self.session_switcher.is_some() || self.session_context_menu.is_some(),
+                |this| {
+                    this.child(
+                        div()
+                            .id("session-overlay-dismiss")
+                            .absolute()
+                            .inset_0()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.close_session_switcher(window, cx);
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(|this, _, _, cx| {
+                                    this.session_switcher = None;
+                                    this.session_context_menu = None;
+                                    this.session_rename_target = None;
+                                    cx.notify();
+                                }),
+                            ),
+                    )
+                },
+            )
+            .when_some(self.session_switcher, |this, _| {
+                this.child(self.render_session_switcher(window, cx))
+            })
+            .when_some(self.session_context_menu, |this, menu| {
+                this.child(self.render_session_context_menu(menu, window, cx))
+            })
+            .when(self.session_close_confirmation.is_some(), |this| {
+                this.child(self.render_session_close_confirmation(cx))
+            })
             .when(self.command_palette_open, |this| {
                 this.child(self.render_command_palette(window, cx))
             })
@@ -18654,6 +20371,7 @@ mod tests {
                 .collect(),
             split: None,
             focused_pane: 0,
+            session_id: None,
         }
     }
 

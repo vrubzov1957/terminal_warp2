@@ -476,6 +476,81 @@ def iteration_153_contracts() -> None:
             fail(f"iteration-153 contract: Settings engine marker lost ({marker!r})")
 
 
+def iteration_155_contracts() -> None:
+    """Guard session-first workspaces: the record, schema 4, pill, switcher and shortcuts."""
+
+    domain = (ROOT / "crates/nexus-domain/src/workspace_session.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in (
+        "pub struct SessionRecord",
+        "pub enum SessionEndpoint",
+        "RemoteDaemon",
+        "generated_session_label",
+        "tabs: Vec<TabId>",
+        "active_tab: Option<TabId>",
+    ):
+        if marker not in domain:
+            fail(f"iteration-155 contract: session record marker lost ({marker!r})")
+
+    activity = (ROOT / "crates/nexus-activity/src/lib.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in (
+        "TOPOLOGY_SCHEMA_VERSION: u32 = 4",
+        "pub struct PersistedSessionState",
+        "pub active_session: Option<String>",
+        "session_id: Option<String>",
+        "fn migrate_topology",
+        "LEGACY_SESSION_ID",
+    ):
+        if marker not in activity:
+            fail(f"iteration-155 contract: session persistence marker lost ({marker!r})")
+
+    actions = (ROOT / "crates/nexus-ui/src/actions.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in (
+        "OpenSessionSwitcher",
+        "NewSession",
+        "RenameSession",
+        "CloseSession",
+        "SelectSession1",
+        '"open-session-switcher"',
+        '"new-session"',
+        'KeyBinding::new("cmd-k", OpenSessionSwitcher',
+        'KeyBinding::new("cmd-n", NewSession',
+        'KeyBinding::new("cmd-alt-n", NewTab',
+    ):
+        if marker not in actions:
+            fail(f"iteration-155 contract: session command marker lost ({marker!r})")
+
+    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in (
+        "workspace-session-pill",
+        "render_session_switcher",
+        "render_session_context_menu",
+        "render_session_close_confirmation",
+        "fn switch_session",
+        "fn create_generated_session",
+        "generated_session_label",
+        "session_id: SessionId",
+        "This Mac",
+        "Add Remote Host…",
+    ):
+        if marker not in workspace:
+            fail(f"iteration-155 contract: session UI marker lost ({marker!r})")
+
+    visual = (ROOT / "scripts/visual_test.py").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in ("active_session_label", "active_session_tab_count", "session_count"):
+        if marker not in visual:
+            fail(f"iteration-155 contract: visual harness marker lost ({marker!r})")
+
+
 def iteration_154_contracts() -> None:
     """Guard the Rex-feel pass: line scrolling, the theme data file, and the settings screens."""
     config = (ROOT / "crates/nexus-domain/src/config.rs").read_text(
@@ -1441,6 +1516,7 @@ def main() -> int:
     iteration_152_contracts()
     iteration_153_contracts()
     iteration_154_contracts()
+    iteration_155_contracts()
     rust_source_sanity()
     required_assets()
     shell_syntax()

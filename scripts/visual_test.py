@@ -500,9 +500,23 @@ def topology_summary(topology: dict | None) -> dict | None:
     active_index = topology.get("active_tab", 0)
     active = next((tab for tab in tabs if tab.get("index") == active_index), None)
     panes = active.get("panes", []) if active else []
+    sessions = topology.get("sessions", [])
+    active_session_id = topology.get("active_session")
+    active_session = next(
+        (session for session in sessions if session.get("id") == active_session_id),
+        sessions[0] if sessions else None,
+    )
     return {
         "tab_count": len(tabs),
         "active_tab": active_index,
+        "session_count": len(sessions),
+        "active_session": active_session_id,
+        "active_session_label": (
+            active_session.get("label") if active_session else None
+        ),
+        "active_session_tab_count": (
+            active_session.get("tab_count") if active_session else None
+        ),
         "active_title": active.get("title") if active else None,
         "active_pinned": active.get("pinned") if active else None,
         "pane_count": len(panes),
