@@ -270,6 +270,7 @@ def iteration_151_contracts() -> None:
         "pane_header_fit",
         "finalize_pending_pane_closes",
         "seed_restore_springs",
+        "closing_divider_factor",
     ):
         if marker not in workspace:
             fail(f"iteration-151 contract: chrome marker lost ({marker!r})")

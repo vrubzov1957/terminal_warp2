@@ -11,7 +11,7 @@ use crate::{
         TogglePinTab, TogglePrivateMode, ToggleSidePanel, ToggleVerticalTabs,
     },
     font_family_available,
-    motion::{SpringValue, focus_config, overlay_config, split_config},
+    motion::{SpringValue, close_config, focus_config, overlay_config, split_config},
     native_window, normalized_font_family_names,
     pane::migrate_snapshot_output_to_store,
     resolve_runtime_terminal_font_family,
@@ -859,6 +859,19 @@ fn seed_restore_springs(node: &SplitNode, focused: PaneId, seeds: &mut Vec<(Spli
     }
 }
 
+/// Whether a divider touches the closing child and should shrink with it.
+///
+/// Divider `index` sits before child `index`. The close removes the divider before the closing
+/// child and the one after it; collapsing both to zero before removal keeps the survivors from
+/// gaining the 17 px boundary in one frame at the end of the animation.
+fn closing_divider_factor(divider_index: usize, closing_index: usize, remaining: f32) -> f32 {
+    if divider_index == closing_index || divider_index == closing_index.saturating_add(1) {
+        remaining
+    } else {
+        1.0
+    }
+}
+
 fn split_node_contains(node: &SplitNode, pane_id: PaneId) -> bool {
     match node {
         SplitNode::Leaf { pane_id: id, .. } => *id == pane_id,
@@ -1033,6 +1046,8 @@ struct PaneCloseTransition {
     pane_id: PaneId,
     split_id: SplitId,
     axis: SplitAxis,
+    index: usize,
+    start_flex: f32,
     content_size: Option<gpui::Size<Pixels>>,
 }
 
@@ -1148,6 +1163,10 @@ pub struct WorkspaceView {
     /// the motion instead of a delayed second jump.
     split_layout_animating: bool,
     pane_opacity: HashMap<PaneId, SpringValue>,
+    /// Whole-card fade for a closing pane, including its border and background. Kept separate
+    /// from `pane_opacity` so the inactive dim does not leak into the close and the fade uses the
+    /// snappier `close_config` rather than the slower focus spring.
+    pane_close_opacity: HashMap<PaneId, SpringValue>,
     pane_bounds: Rc<RefCell<HashMap<PaneId, gpui::Bounds<Pixels>>>>,
     hovered_pane: Option<PaneId>,
     pending_pane_closes: Vec<PaneCloseTransition>,
@@ -1625,6 +1644,7 @@ impl WorkspaceView {
             split_motion: HashMap::new(),
             split_layout_animating: false,
             pane_opacity: HashMap::new(),
+            pane_close_opacity: HashMap::new(),
             pane_bounds: Rc::new(RefCell::new(HashMap::new())),
             hovered_pane: None,
             pending_pane_closes: Vec::new(),
@@ -6210,10 +6230,23 @@ impl WorkspaceView {
             cx.notify();
             return;
         };
-        tab.maximized = None;
-        if let Some(pane) = &pane {
-            pane.update(cx, |pane, _| pane.terminate_session());
+        // Replace the soft split springs on this axis with the close curve. Reusing the split
+        // springs leaves an overdamped tail: the last few percent of the travel takes hundreds of
+        // milliseconds, so the card lingers as a thin strip and the layout moves again later.
+        let close = close_config();
+        for (index, previous) in outcome.previous_flexes.iter().enumerate() {
+            let target = outcome
+                .target_flexes
+                .get(index)
+                .copied()
+                .unwrap_or(*previous);
+            let mut spring = SpringValue::new(*previous, close);
+            spring.set_target(target, false);
+            self.split_motion.insert((outcome.split_id, index), spring);
         }
+        tab.maximized = None;
+        // Keep the session alive until the card has faded. Terminating it now clears the terminal,
+        // which makes the shrinking card look like an empty gray strip on the right edge.
         // The card stays linked while its flex animates to zero, so its opacity spring and frozen
         // content size keep working until `finish_pane_layout_animation` removes the leaf.
         self.pending_pane_closes.push(PaneCloseTransition {
@@ -6221,6 +6254,8 @@ impl WorkspaceView {
             pane_id,
             split_id: outcome.split_id,
             axis: outcome.axis,
+            index: outcome.index,
+            start_flex: outcome.start_flex,
             content_size,
         });
         self.sync_tab_activity(cx);
@@ -6240,24 +6275,30 @@ impl WorkspaceView {
         }
         let transitions = std::mem::take(&mut self.pending_pane_closes);
         for transition in &transitions {
-            let Some(index) = self.tabs.iter().position(|tab| tab.id == transition.tab_id) else {
-                continue;
-            };
-            let panes = {
-                let tab = &mut self.tabs[index];
-                let _ = tab.group.remove(transition.pane_id);
-                tab.group
-                    .panes()
-                    .into_iter()
-                    .map(|(_, pane)| pane)
-                    .collect::<Vec<_>>()
-            };
-            // The tab may not be the active one any more; release its survivors' deferred PTY
-            // resize anyway so they do not keep waiting for a later animation.
-            for pane in panes {
-                pane.update(cx, |pane, cx| pane.set_layout_animating(false, cx));
+            if let Some(index) = self.tabs.iter().position(|tab| tab.id == transition.tab_id) {
+                let (panes, closed_pane) = {
+                    let tab = &mut self.tabs[index];
+                    let closed_pane = tab.group.pane(transition.pane_id).cloned();
+                    let _ = tab.group.remove(transition.pane_id);
+                    let panes = tab
+                        .group
+                        .panes()
+                        .into_iter()
+                        .map(|(_, pane)| pane)
+                        .collect::<Vec<_>>();
+                    (panes, closed_pane)
+                };
+                if let Some(closed_pane) = closed_pane {
+                    closed_pane.update(cx, |pane, _| pane.terminate_session());
+                }
+                // The tab may not be the active one any more; release its survivors' deferred
+                // PTY resize anyway so they do not keep waiting for a later animation.
+                for pane in panes {
+                    pane.update(cx, |pane, cx| pane.set_layout_animating(false, cx));
+                }
             }
             self.pane_opacity.remove(&transition.pane_id);
+            self.pane_close_opacity.remove(&transition.pane_id);
             self.pane_bounds.borrow_mut().remove(&transition.pane_id);
             self.split_motion
                 .retain(|(split_id, _), _| *split_id != transition.split_id);
@@ -6298,7 +6339,7 @@ impl WorkspaceView {
         if let Some(root) = root {
             let mut seeds = Vec::new();
             seed_restore_springs(&root, focused, &mut seeds);
-            let config = split_config();
+            let config = close_config();
             for (split_id, index, start) in seeds {
                 self.split_motion
                     .insert((split_id, index), SpringValue::new(start, config));
@@ -10258,6 +10299,9 @@ impl WorkspaceView {
             )
         };
         let body = self.render_split_node(&root, focused, maximized, chrome, window, cx);
+        if !self.pending_pane_closes.is_empty() {
+            window.request_animation_frame();
+        }
         div()
             .relative()
             .flex()
@@ -10302,6 +10346,11 @@ impl WorkspaceView {
             } => {
                 let reduce_motion = self.config.appearance.reduced_motion;
                 let config = split_config();
+                let closing_axis = self
+                    .pending_pane_closes
+                    .iter()
+                    .find(|transition| transition.split_id == *id)
+                    .copied();
                 let mut moving = false;
                 let weights: Vec<f32> = flexes
                     .iter()
@@ -10313,7 +10362,15 @@ impl WorkspaceView {
                             .or_insert_with(|| SpringValue::new(*flex, config));
                         spring.set_target(*flex, reduce_motion);
                         moving |= spring.step(reduce_motion);
-                        spring.position().max(0.001)
+                        // The closing slot must be allowed to reach a true zero: a 0.001 floor
+                        // leaves a ~2 px empty sliver that disappears in one step at removal.
+                        let floor =
+                            if closing_axis.is_some_and(|transition| transition.index == index) {
+                                0.0
+                            } else {
+                                0.001
+                            };
+                        spring.position().max(floor)
                     })
                     .collect();
                 // Layout gets normalized factors, never the raw spring positions: two springs that
@@ -10323,13 +10380,18 @@ impl WorkspaceView {
                 if moving {
                     window.request_animation_frame();
                 }
+                let settle_epsilon = if self.pending_pane_closes.is_empty() {
+                    0.004
+                } else {
+                    0.0005
+                };
                 if self.split_layout_animating
                     && self
                         .split_motion
                         .values()
-                        .all(|spring| spring.near_target(0.004))
+                        .all(|spring| spring.near_target(settle_epsilon))
                     && self.pending_pane_closes.iter().all(|transition| {
-                        self.pane_opacity
+                        self.pane_close_opacity
                             .get(&transition.pane_id)
                             .is_none_or(|opacity| opacity.near_target(0.01))
                     })
@@ -10346,9 +10408,13 @@ impl WorkspaceView {
                     .h_full()
                     .min_w_0()
                     .min_h_0()
-                    .gap(px(7.0))
                     .when(axis.is_horizontal(), gpui::Styled::flex_row)
                     .when(!axis.is_horizontal(), gpui::Styled::flex_col);
+                let close_remaining = closing_axis.map_or(1.0, |transition| {
+                    weights.get(transition.index).map_or(0.0, |weight| {
+                        (weight / transition.start_flex).clamp(0.0, 1.0)
+                    })
+                });
                 let visible_total = children
                     .iter()
                     .filter(|child| maximized.is_none_or(|pane| split_node_contains(child, pane)))
@@ -10365,7 +10431,15 @@ impl WorkspaceView {
                         grows.get(index).copied().unwrap_or(SPLIT_GROW_TOTAL)
                     };
                     if visible_children > 1 {
-                        container = container.child(Self::render_split_divider(*id, index, *axis));
+                        let divider_factor = closing_axis.map_or(1.0, |transition| {
+                            closing_divider_factor(index, transition.index, close_remaining)
+                        });
+                        container = container.child(Self::render_split_divider(
+                            *id,
+                            index,
+                            *axis,
+                            divider_factor,
+                        ));
                     }
                     container =
                         container.child(
@@ -10420,20 +10494,36 @@ impl WorkspaceView {
         }
     }
 
-    fn render_split_divider(split_id: SplitId, index: usize, axis: SplitAxis) -> AnyElement {
+    fn render_split_divider(
+        split_id: SplitId,
+        index: usize,
+        axis: SplitAxis,
+        factor: f32,
+    ) -> AnyElement {
         let divider_id = usize::try_from(split_id.0)
             .unwrap_or(usize::MAX / 16)
             .saturating_mul(16)
             .saturating_add(index);
-        div()
+        let factor = factor.clamp(0.0, 1.0);
+        let line = 3.0 * factor;
+        let span = line + 14.0 * factor;
+        let mut divider = div()
             .id(("split-divider", divider_id))
             .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
             .when(axis.is_horizontal(), |this| {
-                this.w(px(3.0)).h_full().cursor_col_resize()
+                this.w(px(span)).h_full().cursor_col_resize()
             })
             .when(!axis.is_horizontal(), |this| {
-                this.h(px(3.0)).w_full().cursor_row_resize()
-            })
+                this.h(px(span)).w_full().cursor_row_resize()
+            });
+        let mut line_element = div()
+            .id(("split-divider-handle", divider_id))
+            .flex_shrink_0()
+            .when(axis.is_horizontal(), |this| this.w(px(line)).h_full())
+            .when(!axis.is_horizontal(), |this| this.h(px(line)).w_full())
             .bg(Palette::background())
             .hover(|this| this.bg(Palette::accent()))
             .on_drag(
@@ -10443,8 +10533,14 @@ impl WorkspaceView {
                     axis,
                 },
                 |_, _, _, cx| cx.new(|_| SplitDragPreview),
-            )
-            .into_any_element()
+            );
+        if factor <= 0.0 {
+            // A zero-width flex item still leaves the two gaps that taffy would otherwise draw
+            // around it; make it truly absent so removal is not a jump.
+            line_element = line_element.w(px(0.0)).h(px(0.0));
+        }
+        divider = divider.child(line_element);
+        divider.into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -10463,23 +10559,27 @@ impl WorkspaceView {
             .iter()
             .find(|transition| transition.pane_id == pane_id)
             .copied();
-        let target_opacity = if closing.is_some() {
-            0.0
-        } else if active {
-            1.0
-        } else {
-            0.58
-        };
+        let target_opacity = if active { 1.0 } else { 0.58 };
         let opacity = self
             .pane_opacity
             .entry(pane_id)
             .or_insert_with(|| SpringValue::new(target_opacity, focus_config()));
         opacity.set_target(target_opacity, reduce_motion);
-        let moving = opacity.step(reduce_motion);
+        let mut moving = opacity.step(reduce_motion);
+        let content_opacity = opacity.position().clamp(0.0, 1.0);
+        let mut card_opacity = 1.0;
+        if closing.is_some() {
+            let close = self
+                .pane_close_opacity
+                .entry(pane_id)
+                .or_insert_with(|| SpringValue::new(1.0, close_config()));
+            close.set_target(0.0, reduce_motion);
+            moving |= close.step(reduce_motion);
+            card_opacity = close.position().clamp(0.0, 1.0);
+        }
         if moving {
             window.request_animation_frame();
         }
-        let content_opacity = opacity.position().clamp(0.0, 1.0);
         // The command palette lives outside this pane, so a running TUI must be told to stop
         // re-asserting focus while the palette owns the keyboard.
         let chrome_overlay_open = self.command_palette_open;
@@ -10505,7 +10605,11 @@ impl WorkspaceView {
                 &pane,
                 active,
                 (active || hovered) && closing.is_none(),
-                content_opacity,
+                if closing.is_some() {
+                    1.0
+                } else {
+                    content_opacity
+                },
                 frozen_width,
                 zoom,
                 cx,
@@ -10557,6 +10661,11 @@ impl WorkspaceView {
                 })
                 .bg(Palette::surface());
         }
+        if closing.is_some() {
+            // Fade the border, background and header together. Without this, the shrinking card
+            // ends as an opaque empty frame on the right/bottom edge after its content is clipped.
+            card = card.opacity(card_opacity);
+        }
         if let Some(header) = header {
             card = card.child(header);
         }
@@ -10568,7 +10677,11 @@ impl WorkspaceView {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
-            .opacity(content_opacity);
+            .opacity(if closing.is_some() {
+                1.0
+            } else {
+                content_opacity
+            });
         if let Some(size) = frozen_size {
             content = content.flex_none().w(size.width).h(size.height);
         } else {
@@ -17846,13 +17959,13 @@ mod tests {
     };
     use super::{
         SettingsSection, SshTabPresence, TabColor, ai_provider_selection_label,
-        displayed_ssh_host_platform, ellipsize_end, ellipsize_middle, ellipsize_tab_title,
-        focused_pane_tab_title, format_bytes, human_bytes, inferred_ssh_host_platform,
-        pane_header_fit, parse_ssh_tags, persisted_split_kind_conflict, px, remote_path_display,
-        resolve_user_home, resolved_ssh_host_platform, settings_section_matches,
-        side_panel_visible_for_terminal_surface, split_grow_factors, ssh_host_matches_query,
-        ssh_host_platform_from_remote, ssh_presence_status, tab_slot_width, tail_tab_title,
-        vertical_tab_drop_index,
+        closing_divider_factor, displayed_ssh_host_platform, ellipsize_end, ellipsize_middle,
+        ellipsize_tab_title, focused_pane_tab_title, format_bytes, human_bytes,
+        inferred_ssh_host_platform, pane_header_fit, parse_ssh_tags, persisted_split_kind_conflict,
+        px, remote_path_display, resolve_user_home, resolved_ssh_host_platform,
+        settings_section_matches, side_panel_visible_for_terminal_surface, split_grow_factors,
+        ssh_host_matches_query, ssh_host_platform_from_remote, ssh_presence_status, tab_slot_width,
+        tail_tab_title, vertical_tab_drop_index,
     };
     use nexus_activity::{PersistedPaneKind, PersistedPaneState, PersistedTabState};
     use nexus_domain::{
@@ -17909,6 +18022,16 @@ mod tests {
         assert_eq!(grows.len(), 3);
         assert!(grows.iter().sum::<f32>() >= 1.0);
         assert!(split_grow_factors(&[]).is_empty());
+    }
+
+    #[test]
+    fn closing_dividers_collapse_with_the_closing_child() {
+        assert_eq!(closing_divider_factor(0, 0, 0.4), 0.4);
+        assert_eq!(closing_divider_factor(1, 0, 0.4), 0.4);
+        assert_eq!(closing_divider_factor(1, 1, 0.4), 0.4);
+        assert_eq!(closing_divider_factor(2, 1, 0.4), 0.4);
+        assert_eq!(closing_divider_factor(0, 1, 0.4), 1.0);
+        assert_eq!(closing_divider_factor(3, 1, 0.4), 1.0);
     }
 
     #[test]

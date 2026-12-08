@@ -46,8 +46,13 @@ evidence.
    children of its axis equally: 3 → 2 panes is 50/50, not a stale 2/3 + 1/3. The close itself is
    a spring transition: `begin_close` keeps the leaf with a zero flex target, survivors flow to
    their equal shares, and the card fades while clipping a frozen pre-close content size until
-   the springs settle. Unmaximizing seeds the same springs from the maximized ratios, so the exit
-   shrinks the wide pane and grows its siblings without cross-fading one over another. Headers
+   the springs settle. The closing axis uses the snappier critical `close_config` (≈200 ms), the
+   session stays alive until the fade ends, and the two dividers touching the closing child
+   collapse with it; otherwise the card lingered as an empty gray strip and its 17 px boundary
+   disappeared in one frame. Unmaximizing seeds the same curve from the maximized ratios, so the
+   exit shrinks the wide pane and grows its siblings without cross-fading one over another.
+   `SpringValue::step` clamps a stale idle delta to one display frame, so a close always starts
+   from the visible position instead of snapping when the window had been idle. Headers
    degrade by width with a strict cascade (path/git 460, Blocks 390, Duplicate 270, Maximize 240,
    splits 170): the left block shrinks and ellipsizes, the right block never shrinks, and the
    close button is pinned last at every width.
@@ -108,6 +113,10 @@ evidence.
 | Visual: unmaximize springs | `/tmp/nexus-visual-154bs/app-captures/app-0080.png`, `restored.png`; siblings grow from the maximized pane with no ghost |
 | Unit: 3 → 2 and 4 → 3 close shares | passed; remaining panes are equal (50/50, 1/3 each) |
 | Unit: header width cascade | passed; `pane_header_fit` hides path/git → Blocks → Duplicate → Maximize → splits in order, close always rendered |
+| Unit: animation timing | passed; `close_spring_reaches_the_target_without_a_long_tail` and `idle_gap_does_not_snap_a_retargeted_spring` |
+| Unit: divider collapse | passed; only the two boundaries touching the closing child use the close progress |
+| Visual: close keeps content | `/tmp/nexus-visual-154bu/app-captures/app-0067…0069.png`; terminal text remains visible and clipped while the card shrinks |
+| Visual: restored-session layout | timeline no longer pins to the previous row-quantized height during `layout_animating`; row snap runs once on the settled frame |
 | Visual: row-aligned 20 000-line tail | `/tmp/nexus-visual-154z/tail.png` |
 | Visual: seven short outputs, low service text | `/tmp/nexus-visual-154av/short.png` |
 | Visual: mid-output scroll, no clipped edge row | `/tmp/nexus-visual-154au/scroll.png` |

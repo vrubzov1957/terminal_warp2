@@ -150,10 +150,14 @@ right-side controls render only for the focused pane or the pane under the point
 never reflows the PTY. Both states keep the normal terminal-background header colour; an inactive
 pane no longer swaps in a gray surface strip. Closing a pane re-balances the remaining children of
 its axis to equal shares, so closing one of three equal panes leaves a 50/50 split rather than
-2/3 + 1/3. The close is animated in place: the leaf keeps a zero flex target while the split
-springs move the survivors, and its card fades and clips a frozen pre-close content size until it
-is removed, so no overlay can paint over a neighbour. Unmaximizing seeds the same springs from the
-maximized ratios to animate the shrink back to the tree. The header uses a width cascade: the left
+2/3 + 1/3. The close is animated in place: the leaf keeps a zero flex target, the closing axis is
+retuned to the critical `close_config` (≈200 ms) and its two touching dividers collapse with the
+slot, while the whole card (border, background, header and frozen content) fades over the still
+live session. The leaf is removed only after the fade, so no overlay or empty frame can paint over
+a neighbour. Unmaximizing seeds the same curve from the maximized ratios. Spring steps integrate at
+most one display frame, so an idle window cannot collapse a whole close into its first frame, and
+the timeline follows the live card height during the animation while row-snap waits for the
+settled frame. The header uses a width cascade: the left
 block shrinks and ellipsizes, while path/git, Blocks, Duplicate, Maximize and the split icons drop
 out in that order; the right block never shrinks and the close button is pinned last. The
 Blocks/Classic label shows the **current** mode.

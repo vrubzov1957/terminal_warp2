@@ -6171,6 +6171,10 @@ impl PaneView {
         self.layout_animating.store(animating, Ordering::Relaxed);
         if !animating {
             self.flush_pending_pty_resize(cx);
+            // The list followed the live height during the animation; do the one row-grid snap
+            // now that the final height is known.
+            self.schedule_row_snap();
+            cx.notify();
         }
     }
 
@@ -13299,8 +13303,14 @@ impl PaneView {
         let quantized = px(rows * row_px);
         if self.timeline_row_viewport != Some(quantized) {
             self.timeline_row_viewport = Some(quantized);
-            self.schedule_row_snap();
-            cx.notify();
+            // While a split spring moves the card, the height changes every frame. Scheduling a
+            // row snap on each whole-row crossing quantizes the content position and makes the
+            // bottom-anchored timeline (and the restored-session banner) move in row jumps. Keep
+            // the measurement fresh, but snap once on the settled frame.
+            if !self.layout_animating.load(Ordering::Relaxed) {
+                self.schedule_row_snap();
+                cx.notify();
+            }
         }
     }
 
@@ -16011,7 +16021,15 @@ impl PaneView {
         .flex_1()
         .w_full()
         .min_h_0();
-        if let Some(height) = self.timeline_row_viewport {
+        // During a split/maximize/close spring the container moves every frame. Pinning the list
+        // to the row-quantized height from the previous frame makes its content (and the centered
+        // restored-session banner) advance only when a whole row is crossed, which reads as a
+        // 5-10 FPS stutter against the smoothly moving card. Let the list follow the live height
+        // while the animation runs; the PTY resize itself is still deferred, and the row-snapped
+        // height returns on the settled frame.
+        if let Some(height) = self.timeline_row_viewport
+            && !self.layout_animating.load(Ordering::Relaxed)
+        {
             virtual_list = virtual_list.h(height).flex_none();
         }
         let terminal_viewport_scene = render_terminal_viewport_scene_overlay(

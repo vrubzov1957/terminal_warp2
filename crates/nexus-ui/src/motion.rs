@@ -9,6 +9,15 @@ use std::time::Instant;
 
 use gpui::{SpringConfig, SpringState};
 
+/// Longest simulated step for a spring.
+///
+/// A spring that sat at its target while the window was idle keeps `last_step` from the last
+/// painted frame. When a new target arrives seconds later, integrating that whole gap in one call
+/// lands the spring on the new target immediately: the split spring snapped instead of animating,
+/// which is why a close sometimes looked instant and sometimes ran its full 180 ms. Clamping the
+/// first step to one display frame makes every retarget start from the visible position.
+const MAX_SPRING_STEP: f32 = 1.0 / 60.0;
+
 /// Frame-rate independent damped spring for one scalar.
 #[derive(Clone, Copy, Debug)]
 pub struct SpringValue {
@@ -68,12 +77,23 @@ impl SpringValue {
             return false;
         }
         let now = Instant::now();
-        let delta = now.saturating_duration_since(self.last_step).as_secs_f32();
+        let delta = now
+            .saturating_duration_since(self.last_step)
+            .as_secs_f32()
+            .min(MAX_SPRING_STEP);
         self.last_step = now;
         if delta <= 0.0 {
             return !self.settled();
         }
-        self.state = self.config.step(self.state, self.target, delta);
+        self.advance(delta)
+    }
+
+    /// Integrate one clamped step. Kept separate from `step` so tests can simulate a long idle
+    /// gap without sleeping.
+    fn advance(&mut self, delta: f32) -> bool {
+        self.state = self
+            .config
+            .step(self.state, self.target, delta.min(MAX_SPRING_STEP));
         !self.settled()
     }
 
@@ -104,6 +124,17 @@ pub fn split_config() -> SpringConfig {
     SpringConfig::new(300.0, 38.0, 1.0)
 }
 
+/// Pane close and maximize-restore motion.
+///
+/// The split spring is deliberately soft for opening, but its overdamped tail holds the last
+/// ~10% of the travel for several hundred milliseconds. On a close that tail reads as a thin
+/// empty card lingering at the edge and then jumping when the leaf is removed. This critical
+/// spring reaches a pixel of travel in roughly 200 ms without overshooting.
+#[must_use]
+pub fn close_config() -> SpringConfig {
+    SpringConfig::new(1600.0, 80.0, 1.0)
+}
+
 /// Focus dimming is quicker and critically damped.
 #[must_use]
 pub fn focus_config() -> SpringConfig {
@@ -119,6 +150,40 @@ pub fn overlay_config() -> SpringConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_gap_does_not_snap_a_retargeted_spring() {
+        let mut spring = SpringValue::new(0.0, split_config());
+        spring.set_target(1.0, false);
+        // A five-second idle gap is simulated as one display frame, not as five seconds of motion.
+        spring.advance(5.0);
+        assert!(
+            spring.position() < 0.1,
+            "retarget jumped to {} after a long idle gap",
+            spring.position()
+        );
+        for _ in 0..600 {
+            spring.advance(1.0 / 60.0);
+        }
+        assert!(spring.near_target(0.01));
+    }
+
+    #[test]
+    fn close_spring_reaches_the_target_without_a_long_tail() {
+        let mut spring = SpringValue::new(1.0 / 3.0, close_config());
+        spring.set_target(0.0, false);
+        let mut elapsed = 0.0_f32;
+        while spring.position() > 0.0005 && elapsed < 1.0 {
+            spring.advance(1.0 / 60.0);
+            elapsed += 1.0 / 60.0;
+        }
+        assert!(
+            elapsed < 0.35,
+            "close spring still {:.5} away after {elapsed:.3}s",
+            spring.position()
+        );
+        assert!(spring.position() >= 0.0, "close spring overshot below zero");
+    }
 
     #[test]
     fn split_spring_approaches_the_centre_without_twitching() {

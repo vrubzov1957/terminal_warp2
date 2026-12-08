@@ -131,10 +131,17 @@ pub struct SplitOutcome {
 /// The leaf stays in the tree while the closing flex animates to zero; the caller then calls
 /// [`SplitTree::remove`]. The axis tells the renderer which dimension to freeze inside the
 /// shrinking, clipped card so the terminal never reflows mid-close.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct PaneCloseOutcome {
     pub split_id: SplitId,
     pub axis: SplitAxis,
+    /// Child slot that is closing and its flex before the close began. The renderer divides the
+    /// current spring position by `start_flex` to collapse the divider gap in step with the card.
+    pub index: usize,
+    pub start_flex: f32,
+    /// Flexes before the close and the equal-share targets after it, in child order.
+    pub previous_flexes: Vec<f32>,
+    pub target_flexes: Vec<f32>,
 }
 
 #[derive(Clone, Debug)]
@@ -502,10 +509,18 @@ fn prepare_closing_leaf(node: &mut SplitNode, target: PaneId) -> Option<PaneClos
         if targets.is_empty() {
             return None;
         }
-        *flexes = targets;
+        #[allow(clippy::cast_precision_loss)]
+        let equal = 1.0 / children.len() as f32;
+        let start_flex = flexes.get(index).copied().unwrap_or(equal).max(0.001);
+        let previous_flexes = flexes.clone();
+        flexes.clone_from(&targets);
         return Some(PaneCloseOutcome {
             split_id: *id,
             axis: *axis,
+            index,
+            start_flex,
+            previous_flexes,
+            target_flexes: targets,
         });
     }
     for child in children {
