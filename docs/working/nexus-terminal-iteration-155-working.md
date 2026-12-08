@@ -260,6 +260,7 @@ pub struct SessionRecord {
 - `/tmp/nexus-visual-155-guard/app-captures/app-0010.png`: close guard names `terminal_warp2` and offers Cancel / Terminate and close.
 - `/tmp/nexus-visual-155-relaunch/manifest.json`: three sessions (`Main` 1 tab, `amber-timber` 2 tabs, `brave-haven` 1 tab) restore identically; `matches_run1: true`.
 - `/tmp/nexus-visual-155-switch2/topology-run1.json`: `Cmd+1` returns to `Main`, `Cmd+2` selects the generated session; each keeps its own tab count.
+- `/tmp/nexus-visual-155-chords/topology-run1.json`: a real `Cmd+N` key event creates `dawn-ember`, and `Cmd+Alt+N` adds its second tab without touching `Main`.
 
 ### 12.2 Deviations and limits
 

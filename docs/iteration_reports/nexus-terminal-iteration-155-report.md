@@ -96,6 +96,7 @@ them from the Rex-shaped pill dropdown, and restore them across a restart.
 | Visual: rename to `api-work` | passed | `/tmp/nexus-visual-155-rename/initial.png` |
 | Visual: close guard names running pane | passed | `/tmp/nexus-visual-155-guard/app-captures/app-0010.png` |
 | Visual: `Cmd+1`/`Cmd+2` switching | passed | `/tmp/nexus-visual-155-switch2/topology-run1.json` |
+| Visual: real `Cmd+N` / `Cmd+Alt+N` key events | passed | `/tmp/nexus-visual-155-chords/topology-run1.json`: new session with two tabs, `Main` untouched |
 | Relaunch restore | passed | `/tmp/nexus-visual-155-relaunch/manifest.json`, `matches_run1: true` |
 
 **Pre-existing errors:** none observed on the base commit.
