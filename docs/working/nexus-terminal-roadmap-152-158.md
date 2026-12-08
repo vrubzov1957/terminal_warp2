@@ -204,10 +204,11 @@ Rules:
   correct; the adapters/IPC flatten it.
 - Goal: `TerminalColor::{Indexed(u8), Rgb}` in `TextStyle`; alacritty/transcript preserve indices;
   Ghostty returns palette indices where its API allows; the GUI resolves indices through its own
-  theme at paint time. No old-client compatibility required; a one-way legacy archive read shim
-  preserves existing history. Protocol bump to 4 (or share 156C-2's bump).
-- Effort: 2–3 focused days. Orthogonal to 156C-2; schedule before shipping remote themes broadly or
-  immediately after 156C-2.
+  theme at paint time. No old-client compatibility required and no in-app migrator: a one-off
+  local script (or deleting the archive) migrates `open-sessions.json` and the SQLite output store,
+  with a backup and a clear refusal if skipped. Protocol bump to 4 (or share 156C-2's bump).
+- Effort: 2–3 focused days plus the migration tool. Orthogonal to 156C-2; schedule before shipping
+  remote themes broadly or immediately after 156C-2.
 
 ### 157 — Remote sessions over SSH (PARTIAL, in progress)
 

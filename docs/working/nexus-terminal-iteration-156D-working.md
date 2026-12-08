@@ -40,10 +40,12 @@ No forced compatibility with old clients is required. We do not need to keep a d
 or parallel `foreground`/`foreground_index` fields just so a hypothetical old peer still works.
 The clean model may replace the old one directly.
 
-Old *archives* are data, not clients. We will keep a one-way read shim that accepts a legacy
-`{r,g,b}` object as a truecolor color, so existing `open-sessions.json` history keeps its exact
-appearance. New writes use only the new model. If we decide saved history does not matter, even
-this shim can be deleted; it is not a runtime compatibility layer.
+Old *archives* are data, not clients, and the user accepts a **manual local migration** as the
+priority. There will be no in-app migrator and no runtime legacy-style read shim on the new path.
+A one-off migration script rewrites `open-sessions.json` and the SQLite output store on this
+machine before the new build first opens them. If the archive is disposable, deleting it is also
+acceptable; the product must not silently drop history, so an unmigrated store fails with a clear
+"run the migration" message instead of loading half the colors wrong.
 
 ## 3. Target model
 
@@ -79,23 +81,52 @@ Serialized form (compact, tagged):
 {"kind":"rgb","r":233,"g":86,"b":120}
 ```
 
-The legacy read shim accepts `{"r":233,"g":86,"b":120}` as `Rgb`. New serialization never emits
-that shape. No dual fields.
+New serialization emits only the tagged shape. The migration script converts the old
+`{"r":233,"g":86,"b":120}` object to `{"kind":"rgb","r":233,"g":86,"b":120}`; it does not keep a
+dual representation or a runtime fallback. No dual fields.
 
 ## 4. Stages
 
 | Stage | Work | Exit gate |
 |---|---|---|
 | D0 | Reproduce the leak: same indexed cell under two themes; assert the daemon snapshot currently carries the first theme's RGB. Inventory every producer/consumer of `TextStyle.foreground/background` and every `TerminalPalette` use. | A failing/red test or a measured before/after note; complete call-site list. |
-| D1 | `TerminalColor` in `nexus-domain`: enum, resolver (`resolve_fg`/`resolve_bg`), serde tagged + legacy RGB read shim, `TextStyle` fields changed. Unit tests for 0–15, 16–255, truecolor and legacy JSON. | Domain tests pass; no parallel index fields. |
+| D1 | `TerminalColor` in `nexus-domain`: enum, resolver (`resolve_fg`/`resolve_bg`), tagged serde, `TextStyle` fields changed. Unit tests for 0–15, 16–255 and truecolor. No legacy variant. | Domain tests pass; no parallel index fields and no legacy serde arm. |
 | D2 | Alacritty adapter maps `Color::Spec` → `Rgb`, `Color::Indexed`/`Named` → `Indexed`; transcript ANSI parser emits `Indexed` for 30–37/90–97/38;5, `Rgb` for 38;2; keep bold semantics (no automatic brightening). | Adapter/transcript tests assert indices, not theme RGB. |
 | D3 | Ghostty: return `VtColor::Palette(index)` from the palette style tag, map it through `ghostty_surface::text_style`; update the parity corpus to compare color *references* (`Default`/`Palette`/`Rgb`) rather than resolved RGB. Verify the Ghostty C API really exposes the index; if it only exposes RGB, keep the alacritty path exact and record a Ghostty limitation. | Engine parity passes for both engines; ADR-0043 updated where its "resolved RGB" wording is superseded. |
 | D4 | UI: resolve `TerminalColor` via `Palette/active_theme()` at paint; replace every `run.style.foreground.map(domain_color)` with a resolver; theme change repaints the pane and re-resolves history and live rows without a daemon round-trip. Selection/cursor colors continue to use theme tokens. | A visual theme switch changes ANSI text in place; light/dark clients show their own colors for one pane. |
-| D5 | Wire/archive: bump `PROTOCOL_VERSION` to 4 (a 3 peer cannot decode the new style), keep the legacy archive read shim, and write only the new model. Rebuild/reinstall remote helpers. | Old `open-sessions.json` restores with the same colors; a 3 peer is rejected clearly; 4↔4 works. |
-| D6 | Tests and visual evidence: domain serde/migration, alacritty frame, transcript, both engines, remote daemon with a deliberately different theme, theme toggle on a live pane, 16/256/truecolor. | Evidence in the working doc; no daemon restart needed for a GUI theme switch. |
+| D5 | Wire/archive: bump `PROTOCOL_VERSION` to 4 (a 3 peer cannot decode the new style), bump the output codec to `nexus-binary-deflate/2` with a color tag, and write only the new model. Rebuild/reinstall remote helpers. Add the one-off local migration script described in §5; no in-app migrator. | New archives: 4↔4 works and a 3 peer is rejected clearly. Old local data: the script rewrites both stores; an unmigrated store is detected and refused with an actionable message. |
+| D6 | Tests and visual evidence: domain serde, alacritty frame, transcript, both engines, remote daemon with a deliberately different theme, theme toggle on a live pane, 16/256/truecolor, migration fixture. | Evidence in the working doc; no daemon restart needed for a GUI theme switch. |
 | D7 | Docs: ADR-0054, CHANGELOG, roadmap, report/checker. | Report checker clean. |
 
-## 5. Scope decisions
+## 5. Archive migration (manual, local)
+
+No in-app migrator. The priority is a one-off local operation with a backup, not a compatibility
+layer that every future launch carries.
+
+Two stores contain old colors:
+
+1. **`open-sessions.json`** — the GUI topology embeds `ProjectionSnapshot` → `StyledLine` →
+   `StyledRun.style.foreground/background` as `{"r":..,"g":..,"b":..}` objects. Rewrite each one to
+   `{"kind":"rgb","r":..,"g":..,"b":..}`. A small Python/jq script with a backup copy is enough.
+2. **Output store SQLite** — each chunk body is `nexus-binary-deflate/1`: a 1-byte present flag and
+   three RGB bytes per color. Codec 2 replaces that with a tag (`0` none, `1` indexed + `u8`,
+   `2` RGB + three bytes). Migration decodes every chunk, rewrites the color records, re-encodes,
+   recomputes the stored CRC, and updates the encoding string to `/2`. A Rust one-off tool under
+   `scripts/` can reuse `nexus-output-store::codec`; a standalone Python tool would reimplement the
+   small format. Prefer the Rust tool so encode/decode stay single-sourced.
+
+Rules:
+
+- Back up both files (or copy the data directory) before running the script.
+- Run the migration **before** the new build opens the stores. If it is skipped, the app reports
+  "this archive uses the old color encoding; run `scripts/migrate-terminal-colors`" and refuses to
+  load it rather than showing partially wrong colors.
+- If saved history is not needed, deleting the output store / `open-sessions.json` is an accepted
+  alternative; document it in the release notes.
+- The script is not shipped as a daemon command or an automatic startup step. It is a developer/
+  user operation on the local machine, matching the priority stated on 2026-12-09.
+
+## 6. Scope decisions
 
 - **Do not port the extended 256-color theme palette in 156D.** The wire type supports it; the
   shipped themes only define 16 ANSI colors. Extended palette and contrast correction are a later
@@ -109,18 +140,18 @@ that shape. No dual fields.
 - **One protocol bump, not two.** If 156C-2 and 156D ship together, bump 3 → 4 once and rebuild the
   helpers. If 156C-2 ships first, it can carry 3; 156D then carries 4.
 
-## 6. Risks
+## 7. Risks
 
 | Risk | Handling |
 |---|---|
 | Ghostty's API exposes only RGB for some style tags | Verify in D0/D3. If an index is unavailable, mark Ghostty as truecolor for that source and keep alacritty exact; never guess a theme index from RGB. |
-| Old archive colors look different after migration | Legacy `{r,g,b}` becomes truecolor, preserving exact appearance. Test with a real schema-4 archive fixture. |
+| Old archive colors look different after migration | The script maps old RGB to `Rgb`, preserving exact appearance; test it on a copied schema-4 archive and an output-store fixture. Back up before running; unmigrated data is refused, not guessed. |
 | Theme switch leaves stale glyph colors | Resolution is per paint, not cached in the model. Invalidate the surface row memo on theme change (already done for Ghostty; extend to alacritty if needed). |
 | 256-color output changes between xterm and a future extended palette | 156D pins 16–255 to xterm; extended palette is an explicit later theme option. |
 | UI has ~30 `foreground` call sites; a missed one keeps daemon colors | D0 inventory plus a compile-time type change (no `.map(domain_color)` on `RgbColor` anymore) forces every site to choose a resolver. |
 | Bold/dim double-brightening | Preserve SGR semantics; indices 0–7 stay normal, 8–15 stay bright, no implicit swap. Covered by adapter tests. |
 
-## 7. Effort and order
+## 8. Effort and order
 
 - **Effort: 2–3 focused days** now that old-client compatibility is dropped. D1/D2 are mechanical;
   D3 is the only unknown (Ghostty API); D4 is the visual gate.
@@ -129,7 +160,7 @@ that shape. No dual fields.
 - 156D is not folded into 156C: it changes the frame/archive color contract, while 156C changes
   layout ownership. Separate reports and gates keep both reviewable.
 
-## 8. Acceptance checklist
+## 9. Acceptance checklist
 
 - [ ] The same pane shown by two clients with different themes renders ANSI 1 as each client's
       theme red.
@@ -137,6 +168,6 @@ that shape. No dual fields.
 - [ ] A GUI theme switch recolors live and archived ANSI text without restarting the daemon.
 - [ ] Truecolor output is identical under every theme.
 - [ ] 16-color, 256-color and truecolor frames round-trip through the daemon.
-- [ ] A schema-4 archive restores with its original colors via the legacy read shim.
+- [ ] `scripts/migrate-terminal-colors` rewrites a copied schema-4 archive and output store; the new build restores the same colors; an unmigrated store is refused with the migration hint.
 - [ ] Both VT engines pass the parity corpus with color references, not resolved RGB.
 - [ ] Protocol 3 peers are rejected with a clear message after the bump to 4.
