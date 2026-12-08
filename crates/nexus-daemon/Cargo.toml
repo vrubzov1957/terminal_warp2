@@ -13,6 +13,7 @@ path = "src/main.rs"
 vt-ghostty = ["nexus-session/vt-ghostty", "nexus-domain/vt-ghostty"]
 
 [dependencies]
+nexus-activity = { path = "../nexus-activity" }
 nexus-domain = { path = "../nexus-domain" }
 nexus-ipc = { path = "../nexus-ipc" }
 nexus-session = { path = "../nexus-session" }

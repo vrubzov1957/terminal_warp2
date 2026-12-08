@@ -46,6 +46,9 @@ pub trait RemoteSessionOps: Send + Sync {
 
     fn terminate(&self) -> io::Result<()>;
 
+    /// Detach this client without terminating the pane on the server.
+    fn detach(&self) -> io::Result<()>;
+
     fn channel_gauges(&self) -> Vec<SessionChannelGauge>;
 }
 

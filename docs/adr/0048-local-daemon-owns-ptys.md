@@ -83,8 +83,11 @@ same screen" work without a separate reconnect protocol.
 
 | Event | Behaviour |
 |---|---|
-| Window close, `Cmd+Q`, last window closed | close the client socket; daemon detaches but keeps PTYs |
-| **Quit & Kill Background Sessions** | `Shutdown { KillAll }`, wait for the reply, then quit |
+| Window close, `Cmd+Q`, Dock → Quit, last window closed | close the client socket; daemon detaches but keeps PTYs |
+| Close a tab/pane/session (daemon-backed) | detach that pane; the PTY and scrollback stay in the daemon |
+| Reopen a closed daemon tab | reattach by the captured `pane_key` |
+| Close a tab/pane/session (in-process) | keep the destructive confirmation, then terminate the PTY |
+| **Quit & Kill Background Sessions** | `Shutdown { KillAll }`, wait for the reply, remove the launchd job, then quit |
 | Last client disconnects, no live panes | 15 s idle timer, then a clean daemon exit |
 | Last client disconnects, live panes | daemon stays alive |
 | Daemon unavailable / protocol mismatch | log, keep the old daemon untouched, fall back to inproc |
@@ -94,6 +97,24 @@ Autostart is deliberately **"start when the application opens"**, not a login it
 or always-on service. `nexus-app` calls `initialize_global()` once before the first window, which
 connects to an existing socket or starts a detached daemon. If no pane is ever attached, the idle
 timer removes it again.
+
+### 4.1 macOS: escape the app's process lifetime
+
+A plain `setsid` child is not enough on macOS. When a GUI app quits (including Dock → Quit),
+`loginwindow` sends `SIGTERM` to the app's process tree; the daemon received that signal about a
+second after the last client disconnected and stopped, which is why every background PTY died with
+the GUI. `spawn_daemon` therefore submits the daemon as a **transient launchd job** on macOS:
+`/bin/launchctl submit -l dev.nexus.NexusTerminal.daemon.<hash> -- /usr/bin/env HOME=… <daemon> run
+--data-dir … --log-file … --idle-timeout 15`. The job is owned by launchd, not by the GUI's
+loginwindow session, so the app can quit without reaping it. `HOME`, `TMPDIR` and the XDG variables
+are forwarded explicitly because launchd otherwise resets them to the login session; that keeps
+isolated visual-test HOMEs and `--data-dir` runs independent. The job has no `KeepAlive`; a clean
+idle exit stays stopped, while an abnormal exit is restarted by launchd with the same data directory
+and socket. `Stop`/`Restart`/`Quit & Kill` remove the job after the daemon replies.
+
+On Linux the `setsid` direct spawn is already outside the GUI's lifetime; on Windows the existing
+`DETACHED_PROCESS` flag does the same. Both platforms share the same `spawn_direct` path and the
+same idle/`KillAll` semantics, so only the macOS launcher is platform-specific.
 
 The GUI calls `client.close()` on both the explicit Quit action and the last-window-closed path.
 Dropping a `PaneView` does not terminate a remote session; only the explicit close-tab path calls
@@ -142,13 +163,22 @@ autostart. If an attach fails after launch (daemon crashed, socket vanished), th
 to in-process execution and the backend is switched to inproc so later panes do not repeat the
 failure. The palette's **Reconnect** or **Start** repairs it for subsequent panes.
 
-### 6. Archive ownership
+### 6. Archive ownership and cold restore
 
 The daemon installs the global `nexus-output-store` and is the only continuous writer. The GUI also
 installs the store so it can page old blocks and migrate archived JSON output during restore; those
 are occasional writes, and both connections use WAL with a busy timeout. The invariant that
 matters is that the GUI never drives block writes from a remote session: the daemon owns the PTY
 stream, so `nexus-session`'s local writer never runs in the GUI in daemon mode.
+
+The daemon also owns **cold history restore**. When `CreateOrAttachPane` has no live PTY for a key,
+the daemon opens the session-topology archive under its `--data-dir`, finds the pane by `pane_key`,
+marks the old running block `Interrupted` and merges that history into the first snapshot it
+broadcasts. The GUI no longer seeds archived blocks in daemon mode (it only restores the draft);
+the first paint comes from the daemon. An `interrupted` status therefore means exactly one thing:
+the daemon was force-killed and the shell had to be recreated. A graceful GUI close never produces
+it. The yellow "application closed before this command completed" diagnostic was removed; the
+block's service band already reports `interrupted` next to the duration and exit code.
 
 A dedicated read-only connection was considered. It would make the one-time migration fail
 silently and requires a split between "database exists" and "writer available" throughout the

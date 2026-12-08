@@ -95,6 +95,36 @@ the debug/fallback path.
    `nexus_client` and `nexus_daemon`; without those targets the daemon's own lifecycle messages were
    filtered out by the global `warn` floor, which made a failed attach look silent.
 
+## Lifecycle hardening (same iteration)
+
+The first delivered build still lost background panes when the app was quit from the Dock. The
+daemon was a `setsid` child, but macOS `loginwindow` sent it `SIGTERM` about a second after the
+last client disconnected, so the PTY died and the next launch fell back to the archived
+`Interrupted` block. The audit found and fixed every component's lifetime:
+
+1. **macOS daemon launch is a transient launchd job.** `nexus-client` submits
+   `/bin/launchctl submit -l dev.nexus.NexusTerminal.daemon.<hash> -- /usr/bin/env HOME=… <daemon>
+   run --data-dir … --log-file … --idle-timeout 15`. The job is outside the GUI's loginwindow
+   cleanup, forwards the caller's `HOME`/`TMPDIR`/XDG variables for isolated runs, and has no
+   `KeepAlive`; a clean idle exit stays stopped, an abnormal exit is restarted with the same
+   paths. `Stop`, `Restart` and `Quit & Kill` remove the job. Linux and Windows keep the direct
+   `setsid`/`DETACHED_PROCESS` spawn; only the macOS launcher differs.
+2. **The daemon is the only cold-restore path.** On a missing live `pane_key`, the daemon reads the
+   session topology from its `--data-dir`, marks the old running block `Interrupted` and merges
+   that history into the first snapshot it broadcasts. The GUI no longer seeds archived blocks in
+   daemon mode, so the first paint is server-authored. `interrupted` now means only "the daemon
+   was force-killed"; a graceful close never produces it.
+3. **The yellow diagnostic sentence is gone.** The block's service band already shows
+   `interrupted` beside the duration/exit code.
+4. **Close means detach for daemon-backed panes.** Tab/pane/session close and window close no
+   longer show the destructive confirmation for a remote pane: the GUI sends `DetachPane` and the
+   daemon keeps the PTY. In-process panes keep the confirmation because closing them really kills
+   the process. `ClosedTab` captures the `pane_key`, so reopening a closed daemon tab attaches to
+   the same live shell instead of spawning a new one.
+5. **Idle semantics stay conservative.** A daemon exits only after 15 seconds with no clients and
+   no live pane; a detached shell or a running command keeps it alive. A clean idle exit is not
+   restarted by launchd. An empty daemon therefore does not linger forever.
+
 ## Key decisions
 
 - **The daemon owns the PTY, VT model, projection and continuous archive; the GUI only renders.**
@@ -124,7 +154,7 @@ the debug/fallback path.
 | Command | Result |
 |---|---|
 | `scripts/cargo-nexus.sh fmt --all -- --check` | pass |
-| `scripts/cargo-nexus.sh test --workspace` | 821 passed / 0 failed (73 suites) |
+| `scripts/cargo-nexus.sh test --workspace` | 825 passed / 0 failed (73 suites) |
 | `scripts/cargo-nexus.sh clippy --workspace --all-targets -- -D warnings` | pass |
 | `python3 scripts/static-validate.py` | pass (`iteration_156_contracts()`) |
 | `cargo test -p nexus-daemon --test daemon_client` | 2 passed (reattach + idle exit) |
@@ -143,19 +173,23 @@ shutdown without a GUI.
 
 ### Visual evidence
 
-`/tmp/nexus-visual-156-final2` (harness exit 0, isolated `HOME`, `NEXUS_SESSION_BACKEND=daemon`,
-command `printf 'ATTACH-156-LIVE\n'; sleep 60`, `--relaunch`):
+Two harness runs share the same isolated `HOME` and `NEXUS_SESSION_BACKEND=daemon`:
 
-- **Run 1 (`attached.png`)** shows the Blocks timeline with a live `Running` block:
-  `$ printf 'ATTACH-156-LIVE\n'; sleep 60` and the `ATTACH-156-LIVE` output. `application.log`
-  records `session backend selected backend=Daemon`, `attached terminal runtime ... backend_ms=3`
-  for session `d580dcf3-3962-4971-b2b6-455017201420`.
-- **Run 2 (`restored.png`)** attaches to the same daemon (PID `61567`, `daemon_pid_reused: true`)
-  and shows the same block still `Running` with `Interrupt`, not the archived "The application
-  closed before this command completed" copy. The `R` badge marks the restored pane.
-- **State proof:** `matches_run1: true`, `differences: []`; topology run 1 and run 2 both report one
-  `Main` session, one `terminal_warp2` tab and one live local pane. The harness then stops the
-  isolated daemon and removes its `HOME` (`home_retained: false`), leaving no process behind.
+- `/tmp/nexus-visual-156-final2` proves kill/relaunch: harness exit 0, command
+  `printf 'ATTACH-156-LIVE\n'; sleep 60`, `--relaunch`. Run 1 (`attached.png`) shows the live
+  `Running` block; run 2 (`restored.png`) attaches to the same daemon (PID `61567`,
+  `daemon_pid_reused: true`) and shows the same block still `Running` with `Interrupt`, never the
+  archived "application closed" copy. `matches_run1: true`, `differences: []`; both topology files
+  report one `Main` session, one `terminal_warp2` tab and one live local pane.
+- `/tmp/nexus-visual-156-final3` proves a **real application quit**, not a harness `SIGTERM`:
+  `--quit-after-ms 14000` asks the GUI to leave through AppKit's terminate path (the same path as
+  Dock → Quit), while `ping -i 1 127.0.0.1` runs. The daemon log shows `client disconnected`,
+  then `client connected` for the relaunch, with no termination signal in between; the harness
+  cleanup signal is 15 s later. Run 2 attaches to the same daemon PID `81561`
+  (`daemon_pid_reused: true`, `matches_run1: true`, `differences: []`) and `restored.png` shows
+  the ping block still `Running` with more `icmp_seq` lines than `attached.png`, i.e. the PTY kept
+  producing output while the GUI was gone. No launchctl job or daemon process remains after
+  cleanup.
 
 ## Not done and limitations
 

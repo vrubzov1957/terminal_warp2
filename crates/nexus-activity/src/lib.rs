@@ -425,7 +425,15 @@ impl SessionTopologyStore {
         self.path.as_deref()
     }
 
-    #[cfg(test)]
+    /// Open the topology stored under an explicit Nexus data directory. The daemon gets its data
+    /// directory from `--data-dir`; using the same explicit path keeps isolated test HOMEs and
+    /// the production directory independent of how launchd normalizes `HOME`.
+    #[must_use]
+    pub fn at_data_dir(data_dir: &std::path::Path) -> Self {
+        Self::at_path(data_dir.join("open-sessions.json"))
+    }
+
+    #[must_use]
     fn at_path(path: PathBuf) -> Self {
         Self {
             path: Some(path),

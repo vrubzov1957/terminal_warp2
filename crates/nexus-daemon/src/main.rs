@@ -6,8 +6,10 @@
 //! (Windows named pipe is compile-gated in `nexus-ipc::platform`).
 
 use flume::{Receiver, Sender};
+use nexus_activity::SessionTopologyStore;
 use nexus_domain::{
-    AppConfig, PaneId, PaneKind, ProjectionSnapshot, SessionId, TerminalDimensions,
+    AppConfig, BlockRecord, BlockStatus, PaneId, PaneKind, ProjectionSnapshot, SessionId,
+    SessionStatus, TerminalDimensions,
 };
 use nexus_ipc::{
     ClientMessage, ErrorCode, PaneAttached, PaneCommand, PaneCommandResult, PaneEvent, PaneInfo,
@@ -52,6 +54,10 @@ struct PaneHost {
     latest_active: RwLock<Option<TerminalSurfaceFrame>>,
     latest_stats: RwLock<TerminalGridStats>,
     latest_snapshot: RwLock<ProjectionSnapshot>,
+    /// Cold history loaded from the session topology when this pane had no live PTY. The daemon,
+    /// not the GUI, owns this merge so a reattached client renders the server's authoritative
+    /// state. The field is empty for a pane that was created fresh or reused while alive.
+    restored_snapshot: RwLock<Option<ProjectionSnapshot>>,
     alive: AtomicBool,
     attached: Mutex<HashSet<u64>>,
     owner: Mutex<Option<u64>>,
@@ -78,6 +84,19 @@ impl PaneHost {
         self.latest_active.write().clone_from(&active);
         *self.latest_stats.write() = stats;
         Some((revision, viewport, active, stats))
+    }
+
+    /// Prefer the live daemon blocks and keep archived cold history that the live engine does not
+    /// yet know about. The archived copy of a block that is still running wins only if the live
+    /// snapshot lacks that id (for example immediately after a force-kill, before the replacement
+    /// shell has produced its first prompt).
+    fn merged_snapshot(&self, mut live: ProjectionSnapshot) -> ProjectionSnapshot {
+        let restored = self.restored_snapshot.read();
+        let Some(restored) = restored.as_ref() else {
+            return live;
+        };
+        live.blocks = merge_restored_blocks(std::mem::take(&mut live.blocks), &restored.blocks);
+        live
     }
 
     fn attached_payload(&self, reused: bool, client_id: u64) -> PaneAttached {
@@ -283,6 +302,7 @@ impl DaemonState {
         if self.shutdown.swap(true, Ordering::AcqRel) {
             return;
         }
+        info!(%reason, "nexus-daemon shutdown requested");
         self.broadcast_all(&ServerEvent::ServerShuttingDown {
             reason: reason.to_owned(),
         });
@@ -299,22 +319,30 @@ fn main() {
         println!("nexus-daemon {}", product_version());
         return;
     }
-    let mut paths = match DaemonPaths::resolve() {
-        Ok(paths) => paths,
-        Err(error) => {
-            eprintln!("nexus-daemon: cannot resolve data directory: {error}");
-            std::process::exit(2);
-        }
-    };
     let mut idle_timeout = Duration::from_secs(15);
+    let mut data_dir: Option<std::path::PathBuf> = None;
+    let mut socket_override: Option<String> = None;
+    let mut log_file: Option<std::path::PathBuf> = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
             "run" => {}
+            "--data-dir" => {
+                index += 1;
+                if let Some(directory) = args.get(index) {
+                    data_dir = Some(std::path::PathBuf::from(directory));
+                }
+            }
             "--socket" => {
                 index += 1;
                 if let Some(endpoint) = args.get(index) {
-                    paths.endpoint.clone_from(endpoint);
+                    socket_override = Some(endpoint.clone());
+                }
+            }
+            "--log-file" => {
+                index += 1;
+                if let Some(path) = args.get(index) {
+                    log_file = Some(std::path::PathBuf::from(path));
                 }
             }
             "--idle-timeout" => {
@@ -324,7 +352,10 @@ fn main() {
                 }
             }
             "--help" | "-h" => {
-                println!("nexus-daemon [run] [--socket PATH] [--idle-timeout SECONDS]");
+                println!(
+                    "nexus-daemon [run] [--data-dir PATH] [--socket PATH] [--log-file PATH] \
+                     [--idle-timeout SECONDS]"
+                );
                 return;
             }
             other => {
@@ -333,6 +364,33 @@ fn main() {
             }
         }
         index += 1;
+    }
+    let mut paths = match data_dir {
+        Some(directory) => DaemonPaths::under(directory),
+        None => match DaemonPaths::resolve() {
+            Ok(paths) => paths,
+            Err(error) => {
+                eprintln!("nexus-daemon: cannot resolve data directory: {error}");
+                std::process::exit(2);
+            }
+        },
+    };
+    if let Some(endpoint) = socket_override {
+        paths.endpoint = endpoint;
+        // `--socket` means the caller owns the endpoint directory; do not remove it on exit.
+        paths.endpoint_directory = None;
+    }
+    if let Err(error) = paths.ensure_directory() {
+        eprintln!("nexus-daemon: cannot create data directory: {error}");
+        std::process::exit(2);
+    }
+    if let Some(log_file) = log_file
+        && let Err(error) = nexus_process::redirect_stderr_to(&log_file)
+    {
+        eprintln!(
+            "nexus-daemon: cannot redirect stderr to {}: {error}",
+            log_file.display()
+        );
     }
     if let Err(error) = run(&paths, idle_timeout) {
         eprintln!("nexus-daemon: {error}");
@@ -364,12 +422,17 @@ fn run(paths: &DaemonPaths, idle_timeout: Duration) -> Result<(), Box<dyn std::e
     let shutdown = Arc::new(AtomicBool::new(false));
     #[cfg(unix)]
     {
-        let term = Arc::clone(&shutdown);
-        let _ = signal_hook::flag::register(signal_hook::consts::SIGTERM, term);
-        let int = Arc::clone(&shutdown);
-        let _ = signal_hook::flag::register(signal_hook::consts::SIGINT, int);
-        let hup = Arc::clone(&shutdown);
-        let _ = signal_hook::flag::register(signal_hook::consts::SIGHUP, hup);
+        use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+        let mut signals = signal_hook::iterator::Signals::new([SIGHUP, SIGINT, SIGTERM])?;
+        let shutdown = Arc::clone(&shutdown);
+        std::thread::Builder::new()
+            .name("nexus-daemon-signals".to_owned())
+            .spawn(move || {
+                if let Some(signo) = signals.forever().next() {
+                    warn!(signo, "nexus-daemon received a termination signal");
+                    shutdown.store(true, Ordering::Release);
+                }
+            })?;
     }
 
     let started_unix_ms = now_unix_ms();
@@ -762,6 +825,74 @@ fn create_or_attach(
     }
 }
 
+/// Load the last archived snapshot for `pane_key` and normalize it for a fresh PTY.
+///
+/// The daemon owns session history. The GUI still owns the tab/split topology file, but a cold
+/// pane no longer depends on the GUI to seed its view: the daemon reads the same archive, marks
+/// the old running block as interrupted (without a wall of diagnostic text) and merges that
+/// history into the first snapshot it broadcasts.
+fn archived_pane_snapshot(
+    pane_key: &str,
+    pane_id: PaneId,
+    data_dir: &std::path::Path,
+) -> Option<ProjectionSnapshot> {
+    let store = SessionTopologyStore::at_data_dir(data_dir);
+    let state = match store.load() {
+        Ok(state) => state,
+        Err(error) => {
+            tracing::warn!(%error, "cannot read the archived pane snapshot");
+            return None;
+        }
+    };
+    let archived = state.tabs.iter().find_map(|tab| {
+        if tab.pane_key == pane_key {
+            return Some(tab.snapshot.clone());
+        }
+        tab.panes
+            .iter()
+            .find(|pane| pane.pane_key == pane_key)
+            .map(|pane| pane.snapshot.clone())
+    })?;
+    let archived = normalize_archived_snapshot(archived, pane_id);
+    tracing::info!(
+        %pane_key,
+        blocks = archived.blocks.len(),
+        "restored cold pane history from the session archive"
+    );
+    Some(archived)
+}
+
+/// Live blocks win by id, archived blocks stay as history, and restored `Running` records become
+/// `Interrupted`. This is the server-side twin of the GUI merge used before the daemon owned
+/// history; keeping it here means a reattached client never has to reconstruct archive state.
+fn merge_restored_blocks(live: Vec<BlockRecord>, restored: &[BlockRecord]) -> Vec<BlockRecord> {
+    if restored.is_empty() {
+        return live;
+    }
+    let mut blocks = live;
+    blocks.extend(restored.iter().cloned());
+    blocks.sort_by_key(|block| block.created_at);
+    blocks.dedup_by_key(|block| block.id);
+    blocks
+}
+
+fn normalize_archived_snapshot(
+    mut archived: ProjectionSnapshot,
+    pane_id: PaneId,
+) -> ProjectionSnapshot {
+    archived.pane_id = pane_id;
+    archived.active_block = None;
+    archived.status = SessionStatus::Exited;
+    for block in &mut archived.blocks {
+        if block.is_running() {
+            block.status = BlockStatus::Interrupted;
+            block.flags.interrupted = true;
+            block.flags.metadata_unreliable = true;
+        }
+    }
+    archived
+}
+
 #[allow(clippy::needless_pass_by_value)]
 fn spawn_pane(
     state: &Arc<DaemonState>,
@@ -863,6 +994,12 @@ fn spawn_pane(
     let PaneSurface::Local(surface) = terminal else {
         return Err("daemon received a non-local surface".to_owned());
     };
+    let data_dir = state
+        .paths
+        .directory
+        .parent()
+        .map_or_else(|| std::path::Path::new("/"), |parent| parent);
+    let restored = archived_pane_snapshot(&pane_key, pane_id, data_dir);
     let snapshot = ProjectionSnapshot::empty(pane_id);
     let pane = Arc::new(PaneHost {
         key: pane_key.clone(),
@@ -882,6 +1019,7 @@ fn spawn_pane(
         latest_active: RwLock::new(None),
         latest_stats: RwLock::new(surface.grid_stats()),
         latest_snapshot: RwLock::new(snapshot),
+        restored_snapshot: RwLock::new(restored),
         alive: AtomicBool::new(true),
         attached: Mutex::new(HashSet::new()),
         owner: Mutex::new(None),
@@ -936,6 +1074,7 @@ fn spawn_snapshot_broadcaster(
         .name(format!("nexus-daemon-snapshots-{}", pane.key))
         .spawn(move || {
             while let Ok(snapshot) = snapshots.recv() {
+                let snapshot = pane.merged_snapshot(snapshot);
                 *pane.latest_snapshot.write() = snapshot.clone();
                 if state.has_subscribers(&pane.key) {
                     state.broadcast_pane(
@@ -1093,4 +1232,63 @@ fn current_uid() -> Option<u32> {
 #[cfg(not(unix))]
 fn current_uid() -> Option<u32> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nexus_domain::{CommandSource, PaneId};
+
+    fn archive_with_running_block() -> ProjectionSnapshot {
+        let session = SessionId::new();
+        let pane = PaneId::new();
+        let block = BlockRecord::submitted(
+            session,
+            pane,
+            "ping -i 1 127.0.0.1".to_owned(),
+            CommandSource::Typed,
+            None,
+            1,
+        );
+        let mut snapshot = ProjectionSnapshot::empty(pane);
+        snapshot.active_block = Some(block.id);
+        snapshot.status = SessionStatus::Ready;
+        snapshot.blocks = vec![block];
+        snapshot
+    }
+
+    #[test]
+    fn normalizing_cold_history_turns_a_running_block_into_an_interruption_without_a_diagnostic() {
+        let archived = archive_with_running_block();
+        let normalized = normalize_archived_snapshot(archived, PaneId::new());
+        assert_eq!(normalized.blocks.len(), 1);
+        assert_eq!(normalized.blocks[0].status, BlockStatus::Interrupted);
+        assert!(normalized.blocks[0].flags.interrupted);
+        assert!(normalized.blocks[0].diagnostics.is_empty());
+        assert!(normalized.active_block.is_none());
+    }
+
+    #[test]
+    fn a_live_block_replaces_the_archived_copy_but_other_history_survives() {
+        let archived = archive_with_running_block();
+        let mut live = ProjectionSnapshot::empty(PaneId::new());
+        let mut live_block = archived.blocks[0].clone();
+        live_block.status = BlockStatus::Running;
+        live_block.diagnostics.clear();
+        let live_id = live_block.id;
+        live.blocks = vec![live_block];
+
+        let merged = merge_restored_blocks(live.blocks.clone(), &archived.blocks);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].id, live_id);
+        assert_eq!(merged[0].status, BlockStatus::Running);
+
+        let different = archive_with_running_block();
+        let merged = merge_restored_blocks(live.blocks, &different.blocks);
+        assert_eq!(
+            merged.len(),
+            2,
+            "unrelated archived history must stay visible"
+        );
+    }
 }

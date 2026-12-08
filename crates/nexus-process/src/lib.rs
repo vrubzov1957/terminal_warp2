@@ -119,6 +119,31 @@ pub fn current_uid() -> Option<u32> {
     Some(uid)
 }
 
+/// Redirect this process's stderr to `path` (append), so a daemon started by `launchd` still
+/// writes its tracing output to the product log instead of the unified system log.
+///
+/// The duplicated descriptor owns the file after the returned `File` is dropped.
+#[cfg(unix)]
+pub fn redirect_stderr_to(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    // SAFETY: `dup2` atomically replaces STDERR_FILENO with a duplicate of an open descriptor.
+    // Both descriptors are valid, and the process keeps the duplicate after `file` drops.
+    if unsafe { libc::dup2(file.as_raw_fd(), libc::STDERR_FILENO) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Windows keeps the direct `Command` stdio redirection; `launchctl` does not exist there.
+#[cfg(windows)]
+pub fn redirect_stderr_to(_path: &std::path::Path) -> std::io::Result<()> {
+    Ok(())
+}
+
 /// Restore kernel-default dispositions for the given termination signals.
 ///
 /// A launcher may start this process with `SIG_IGN` inherited (async job control does

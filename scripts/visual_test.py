@@ -242,19 +242,37 @@ def daemon_record(home: Path) -> Path:
     return app_data_dir(home) / "daemon" / "daemon.json"
 
 
+def daemon_job_label(endpoint: str) -> str:
+    """The launchctl label the client derives from the endpoint (FNV-1a, 64-bit)."""
+    value = 0xCBF29CE484222325
+    for byte in endpoint.encode("utf-8"):
+        value ^= byte
+        value = (value * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return f"dev.nexus.NexusTerminal.daemon.{value:016x}"
+
+
 def stop_daemon(home: Path) -> None:
     """Stop the isolated background daemon so a visual run leaves no process behind.
 
     The daemon intentionally outlives the GUI, but the harness owns its isolated HOME and must
-    reclaim it. SIGTERM makes the daemon broadcast shutdown and reap every PTY.
+    reclaim it. On macOS the daemon runs as a transient launchd job (that is what lets it survive
+    the GUI's loginwindow cleanup), so remove the job as well as signalling the recorded PID.
     """
     record = daemon_record(home)
     if not record.is_file():
         return
     try:
-        pid = int(json.loads(record.read_text(encoding="utf-8"))["pid"])
+        payload = json.loads(record.read_text(encoding="utf-8"))
+        pid = int(payload["pid"])
+        endpoint = str(payload["endpoint"])
     except (OSError, ValueError, KeyError, TypeError):
         return
+    if sys.platform == "darwin":
+        subprocess.run(
+            ["/bin/launchctl", "remove", daemon_job_label(endpoint)],
+            capture_output=True,
+            check=False,
+        )
     try:
         os.kill(pid, signal.SIGTERM)
     except ProcessLookupError:
@@ -382,6 +400,10 @@ class Session:
     action_startup_ms: int = 2500
     action_delay_ms: int = 1500
     topology_path: Path | None = None
+    # >0 asks the GUI to perform a normal application quit (AppKit terminate) after this delay.
+    # 0 keeps the harness-owned SIGTERM stop used by every run before iteration 156's lifecycle
+    # fix. The app-quit path is the one that used to reap the daemon through loginwindow.
+    quit_after_ms: int = 0
     chunks: list[bytes] = field(default_factory=list)
     capture_interval_ms: int = 500
     capture_limit: int = 240
@@ -430,6 +452,11 @@ class Session:
             NEXUS_VISUAL_TEST_INPUT_DELAY_MS=str(self.input_delay_ms),
             **({"NEXUS_VISUAL_TEST_RESIZE": self.resize_spec} if self.resize_spec else {}),
             **(
+                {"NEXUS_VISUAL_TEST_QUIT_AFTER_MS": str(self.quit_after_ms)}
+                if self.quit_after_ms > 0
+                else {}
+            ),
+            **(
                 {"NEXUS_VISUAL_TEST_TOPOLOGY_PATH": str(self.topology_path)}
                 if self.topology_path
                 else {}
@@ -474,14 +501,20 @@ class Session:
         while time.monotonic() < deadline:
             joined = b"".join(self.chunks)
             if any(marker in joined for marker in STARTUP_MARKERS):
+                # The daemon record can appear a few milliseconds after the first window
+                # marker; poll briefly instead of recording a misleading None.
                 record = daemon_record(self.home)
-                if record.is_file():
-                    try:
-                        self.daemon_pid = int(
-                            json.loads(record.read_text(encoding="utf-8"))["pid"]
-                        )
-                    except (OSError, ValueError, KeyError, TypeError):
-                        self.daemon_pid = None
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    if record.is_file():
+                        try:
+                            self.daemon_pid = int(
+                                json.loads(record.read_text(encoding="utf-8"))["pid"]
+                            )
+                            break
+                        except (OSError, ValueError, KeyError, TypeError):
+                            pass
+                    time.sleep(0.1)
                 return True
             if self.pid > 0 and os.waitpid(self.pid, os.WNOHANG)[0] == self.pid:
                 return False
@@ -489,9 +522,24 @@ class Session:
         return False
 
     def stop(self) -> int | None:
-        self.done.set()
         if self.pid <= 0:
+            self.done.set()
             return None
+        if self.quit_after_ms > 0:
+            # The GUI was asked to quit through the same AppKit path as Dock → Quit. Let it
+            # finish and reap it; a timeout falls back to SIGTERM so a broken build cannot hang CI.
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                try:
+                    waited, status = os.waitpid(self.pid, os.WNOHANG)
+                except ChildProcessError:
+                    self.done.set()
+                    return None
+                if waited == self.pid:
+                    self.done.set()
+                    return status
+                time.sleep(0.1)
+        self.done.set()
         try:
             os.kill(self.pid, signal.SIGTERM)
         except ProcessLookupError:
@@ -706,6 +754,15 @@ def main() -> int:
         default=8.0,
         help="seconds before the restored-run screenshot",
     )
+    parser.add_argument(
+        "--quit-after-ms",
+        type=int,
+        default=0,
+        help=(
+            "ask the GUI to perform a normal application quit after N ms instead of stopping it "
+            "with SIGTERM; the daemon must survive this path"
+        ),
+    )
     parser.add_argument("--keep-home", action="store_true", help="keep the isolated HOME tree")
     parser.add_argument(
         "--capture-interval-ms",
@@ -806,6 +863,7 @@ def main() -> int:
         action_startup_ms=max(0, args.action_startup_ms),
         action_delay_ms=max(50, args.action_delay_ms),
         topology_path=out / "topology-run1.json",
+        quit_after_ms=max(0, args.quit_after_ms),
         capture_interval_ms=max(1, args.capture_interval_ms),
         capture_limit=max(1, args.capture_limit),
     )
@@ -892,6 +950,7 @@ def main() -> int:
             action_startup_ms=max(0, args.action_startup_ms),
             action_delay_ms=max(50, args.action_delay_ms),
             topology_path=out / "topology-run2.json",
+            quit_after_ms=max(0, args.quit_after_ms),
             capture_interval_ms=max(1, args.capture_interval_ms),
             capture_limit=max(1, args.capture_limit),
         )

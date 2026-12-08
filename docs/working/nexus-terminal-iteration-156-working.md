@@ -351,6 +351,25 @@ NEXUS_REAL_CARGO="$(rustup which cargo --toolchain 1.99.1)" scripts/cargo-nexus.
 python3 scripts/static-validate.py
 ```
 
+### 12.4.1 Lifecycle hardening discovered by the delivered build
+
+The first installed build still lost panes on Dock → Quit. Root cause: `loginwindow` sent
+`SIGTERM` to the daemon (a `setsid` child of the GUI) about a second after the last client
+disconnected. The fix is architectural, not a signal ignore:
+
+- macOS: `nexus-client` submits the daemon as a transient launchd job with a stable per-endpoint
+  label, forwards `HOME`/`TMPDIR`/XDG variables, and removes the job on Stop/Restart/Quit & Kill.
+  No `KeepAlive`: idle exit stays stopped, crashes restart with the same data dir.
+- Linux/other Unix: the existing `setsid` direct spawn already outlives the GUI.
+- Windows: `DETACHED_PROCESS` direct spawn; the named-pipe transport remains compile-gated.
+- The daemon, not the GUI, restores cold history: it reads the topology under `--data-dir`, marks
+  the old running block `interrupted`, and merges it into its first snapshot. In daemon mode the
+  GUI skips archived-block seeding.
+- Close = detach for daemon-backed panes (tab/pane/session/window), no destructive popup; a closed
+  tab records `pane_key` and reopens by reattaching. In-process panes keep the popup.
+- The yellow "application closed before this command completed" diagnostic was removed; the block
+  service band reports `interrupted` only after a force-killed daemon.
+
 ### 12.5 Compression-safe resume point
 
 Iteration 156 is complete; the ledger above is the historical build order. The end-to-end evidence
@@ -363,11 +382,12 @@ is in §12.6 and in `docs/iteration_reports/nexus-terminal-iteration-156-report.
 |---|---|
 | `cargo fmt --all -- --check` | pass |
 | workspace clippy `-D warnings` | pass |
-| `cargo test --workspace` | 821 passed / 0 failed (73 suites) |
+| `cargo test --workspace` | 825 passed / 0 failed (73 suites) |
 | `nexus-daemon --test daemon_client` | 2 passed (reattach + idle exit) |
 | `nexus-ipc` | 5 passed (round-trip, truncation, version, theme frame, `sockaddr_un` length) |
 | `static-validate.py` | pass (`iteration_156_contracts()`) |
 | visual proof `/tmp/nexus-visual-156-final2` | exit 0; daemon PID `61567` reused; `matches_run1: true`; `differences: []` |
+| app-quit proof `/tmp/nexus-visual-156-final3` | exit 0; Dock-style quit (`NEXUS_VISUAL_TEST_QUIT_AFTER_MS`); same daemon PID; live ping block |
 
 The visual proof's run 1 and run 2 both show the live `Running` block for
 `printf 'ATTACH-156-LIVE\n'; sleep 60`. Run 2 renders the daemon's record rather than the archive's

@@ -506,6 +506,23 @@ impl SessionHandle {
         }
     }
 
+    #[must_use]
+    pub fn is_remote(&self) -> bool {
+        matches!(self, Self::Remote(_))
+    }
+
+    /// Leave the session running and drop this client's interest in it.
+    ///
+    /// Local sessions have no owner to detach from, so "detach" means "close": the PTY and its
+    /// process group must not outlive a session that only exists inside this process. Remote
+    /// sessions send `DetachPane` to the daemon, which keeps the PTY alive.
+    pub fn detach(&self) -> io::Result<()> {
+        if let Self::Remote(remote) = self {
+            return remote.detach();
+        }
+        self.terminate()
+    }
+
     pub fn submit(&self, command: &str) -> io::Result<BlockId> {
         if let Self::Remote(remote) = self {
             return remote.submit(command, CommandSource::Typed, false);

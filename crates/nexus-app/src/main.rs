@@ -512,6 +512,8 @@ fn open_main_window(
                 });
                 #[cfg(feature = "visual-test-capture")]
                 spawn_visual_test_commands(workspace.downgrade(), cx);
+                #[cfg(feature = "visual-test-capture")]
+                spawn_visual_test_quit(cx);
                 let weak_workspace = workspace.downgrade();
                 window.on_window_should_close(cx, move |_window, cx| {
                     weak_workspace
@@ -899,6 +901,34 @@ fn spawn_visual_test_commands(workspace: gpui::WeakEntity<WorkspaceView>, cx: &m
                 .timer(Duration::from_millis(delay_ms))
                 .await;
         }
+    })
+    .detach();
+}
+
+/// Ask the GUI to perform a normal application quit after a delay. This is the visual-test twin
+/// of the Dock/menu Quit path, which closes windows and asks AppKit to terminate the process; it
+/// is deliberately not `SIGTERM`, so the daemon's detached lifetime is exercised for real.
+#[cfg(feature = "visual-test-capture")]
+fn spawn_visual_test_quit(cx: &mut App) {
+    use std::time::Duration;
+
+    let Some(milliseconds) = std::env::var("NEXUS_VISUAL_TEST_QUIT_AFTER_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| *value > 0)
+    else {
+        return;
+    };
+    cx.spawn(async move |cx| {
+        cx.background_executor()
+            .timer(Duration::from_millis(milliseconds))
+            .await;
+        cx.update(|cx| {
+            if let Some(client) = nexus_client::global() {
+                client.close();
+            }
+            cx.quit();
+        });
     })
     .detach();
 }

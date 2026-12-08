@@ -1012,9 +1012,9 @@ impl Tab {
         required
     }
 
-    fn terminate_all_sessions(&self, cx: &mut gpui::App) {
+    fn close_all_sessions(&self, cx: &mut gpui::App) {
         for (_, pane) in self.group.panes() {
-            pane.update(cx, |pane, _| pane.terminate_session());
+            pane.update(cx, |pane, _| pane.close_session());
         }
     }
 
@@ -1037,6 +1037,9 @@ struct ClosedTab {
     pinned: bool,
     color: TabColor,
     tab_lineage_id: TabLineageId,
+    /// Stable daemon identity captured before the pane is detached. Reopening a local daemon tab
+    /// attaches to the same live PTY instead of spawning a new shell.
+    pane_key: String,
     kind: ClosedTabKind,
     command_count: usize,
 }
@@ -1871,7 +1874,7 @@ impl WorkspaceView {
         // Terminate only that session's panes; leave every other session untouched.
         for tab_index in closing_tabs.into_iter().rev() {
             let tab = self.tabs.remove(tab_index);
-            tab.terminate_all_sessions(cx);
+            tab.close_all_sessions(cx);
             self.tab_widths.remove(&tab.id);
             self.tab_opacity.remove(&tab.id);
             if tab_index < self.active_tab {
@@ -6531,7 +6534,7 @@ impl WorkspaceView {
             width: ghost_width,
             presence: SpringValue::new(1.0, close),
         });
-        let (title, cwd, lineage, command_count, workspace_root) = {
+        let (title, cwd, lineage, command_count, workspace_root, pane_key) = {
             let pane = tab.active_pane().read(cx);
             let context = pane.context_snapshot();
             (
@@ -6540,6 +6543,7 @@ impl WorkspaceView {
                 pane.tab_lineage_id(),
                 pane.completed_command_count(),
                 context.workspace_root,
+                pane.pane_key().to_owned(),
             )
         };
         if self.config.session_archive.enabled {
@@ -6558,13 +6562,14 @@ impl WorkspaceView {
                 pinned: tab.pinned,
                 color: tab.color,
                 tab_lineage_id: lineage,
+                pane_key,
                 kind,
                 command_count,
             });
             self.recently_closed
                 .truncate(self.config.session_archive.max_archives);
         }
-        tab.terminate_all_sessions(cx);
+        tab.close_all_sessions(cx);
         let session_id = self.active_session_id();
         let visible = self.session_tab_indices(session_id);
         self.active_tab = if visible.contains(&self.active_tab) {
@@ -6604,6 +6609,10 @@ impl WorkspaceView {
             return;
         };
         let title = closed.title.clone();
+        let can_reattach =
+            !closed.pane_key.is_empty() && self.services.session_backend().is_daemon();
+        let is_local_reattach = can_reattach && matches!(closed.kind, ClosedTabKind::Local { .. });
+        let reopen_pane_key = (!closed.pane_key.is_empty()).then(|| closed.pane_key.clone());
         match closed.kind.clone() {
             ClosedTabKind::Local { cwd } => {
                 let restored_context = RestoredSessionContext {
@@ -6621,7 +6630,7 @@ impl WorkspaceView {
                         cwd,
                         lineage,
                         restored_context,
-                        None,
+                        reopen_pane_key,
                     )
                 });
                 self.tabs.push(Tab {
@@ -6651,9 +6660,11 @@ impl WorkspaceView {
             }
         }
         self.screen = WorkspaceScreen::Terminal;
-        self.settings_notice = Some(format!(
-            "Reopening “{title}” as a new session; the previous process is not restored."
-        ));
+        self.settings_notice = Some(if is_local_reattach {
+            format!("Reopened “{title}”; attached to its background session.")
+        } else {
+            format!("Reopening “{title}” as a new session; the previous process is not restored.")
+        });
         cx.notify();
     }
 
@@ -7442,7 +7453,7 @@ impl WorkspaceView {
             // A lone leaf has no parent axis; fall back to the immediate path.
             tab.group.remove(pane_id);
             if let Some(pane) = &pane {
-                pane.update(cx, |pane, _| pane.terminate_session());
+                pane.update(cx, |pane, _| pane.close_session());
             }
             self.pane_opacity.remove(&pane_id);
             self.pane_bounds.borrow_mut().remove(&pane_id);
@@ -7510,7 +7521,7 @@ impl WorkspaceView {
                     (panes, closed_pane)
                 };
                 if let Some(closed_pane) = closed_pane {
-                    closed_pane.update(cx, |pane, _| pane.terminate_session());
+                    closed_pane.update(cx, |pane, _| pane.close_session());
                 }
                 // The tab may not be the active one any more; release its survivors' deferred
                 // PTY resize anyway so they do not keep waiting for a later animation.

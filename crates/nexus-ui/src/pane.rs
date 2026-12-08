@@ -7398,12 +7398,11 @@ impl PaneView {
                 continue;
             }
             if block.is_running() {
+                // The service band already reports `interrupted`; a yellow diagnostic sentence
+                // in the output was noise. Interruption now means only "the daemon was killed".
                 block.status = BlockStatus::Interrupted;
                 block.flags.interrupted = true;
                 block.flags.metadata_unreliable = true;
-                block
-                    .diagnostics
-                    .push("The application closed before this command completed".to_owned());
             }
             let bytes = block
                 .plain_output_cache
@@ -7434,6 +7433,20 @@ impl PaneView {
         // metadata and the 26 MB JSON shrinks to a few hundred kilobytes. A block whose import
         // fails keeps its in-memory output, so an unavailable database never loses the archive.
         migrate_restored_output_to_store(&mut snapshot.blocks);
+        if self.services.session_backend().is_daemon() {
+            // In daemon mode the server owns session history. It reads the same topology archive,
+            // marks the old running block interrupted and merges that history into the first
+            // snapshot it broadcasts. Seeding the GUI copy as well would duplicate the archive
+            // and make a cold archive look like the source of truth again.
+            if !draft.is_empty() {
+                self.composer.update(cx, |input, cx| {
+                    set_input_value(input, &draft, window, cx);
+                });
+                self.last_editor_text = draft;
+                self.update_editor_snapshot(window, cx);
+            }
+            return;
+        }
         // Bound what a restored archive can re-materialize. The archive itself is written at
         // 100 blocks/tab, but an older file may carry more; keeping every record here would put
         // the process above its budget before the user types a single character.
@@ -7489,6 +7502,11 @@ impl PaneView {
 
     #[must_use]
     pub fn requires_close_confirmation(&self) -> bool {
+        // A daemon-backed pane is detached, not destroyed, by closing its tab or window. The
+        // confirmation exists to protect in-process PTYs, whose close really is destructive.
+        if self.is_background_backed() {
+            return false;
+        }
         self.has_running_job()
             || matches!(
                 self.effective_mode(),
@@ -7501,6 +7519,21 @@ impl PaneView {
                 ))
     }
 
+    /// Whether the daemon, not this GUI process, owns the PTY and its scrollback.
+    #[must_use]
+    pub fn is_background_backed(&self) -> bool {
+        self.session.as_ref().is_some_and(SessionHandle::is_remote)
+    }
+
+    /// Close the GUI's relationship with the session. A daemon pane is detached and keeps
+    /// running; an in-process pane is terminated because nobody else owns its PTY.
+    pub fn close_session(&mut self) {
+        if let Some(session) = self.session.take() {
+            let _ = session.detach();
+        }
+    }
+
+    /// Explicitly destroy the session. Used only where replacement (not user close) is intended.
     pub fn terminate_session(&mut self) {
         if let Some(session) = self.session.take() {
             let _ = session.terminate();

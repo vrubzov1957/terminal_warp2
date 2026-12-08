@@ -135,6 +135,7 @@ pub fn stop_global(kill_all: bool) -> Result<(), DaemonError> {
         *global_slot().lock() = None;
         if kill_all {
             wait_for_endpoint_close(&paths, Duration::from_secs(5));
+            remove_daemon_job(&paths);
         }
         result?;
         return Ok(());
@@ -150,6 +151,7 @@ pub fn stop_global(kill_all: bool) -> Result<(), DaemonError> {
                     let result = client.kill_all();
                     client.close();
                     wait_for_endpoint_close(&paths, Duration::from_secs(5));
+                    remove_daemon_job(&paths);
                     result?;
                 }
                 Err(error) => {
@@ -728,6 +730,11 @@ impl RemoteSessionOps for RemoteSessionOpsImpl {
         Ok(())
     }
 
+    fn detach(&self) -> io::Result<()> {
+        self.client.detach_pane(&self.pane_key);
+        Ok(())
+    }
+
     fn channel_gauges(&self) -> Vec<SessionChannelGauge> {
         Vec::new()
     }
@@ -851,16 +858,124 @@ fn spawn_daemon(paths: &DaemonPaths) -> Result<(), DaemonError> {
         )
     })?;
     paths.ensure_directory()?;
+    rotate_daemon_log(&paths.log);
+    launch_daemon(paths, &binary)?;
+    if paths.read_record().is_some_and(|record| record.pid == 0) {
+        paths.remove_record();
+    }
+    Ok(())
+}
+
+/// Arguments every platform uses to start the daemon. The daemon derives its own record, log
+/// and (short) socket paths from `--data-dir`, so it can clean the runtime directory on exit
+/// even though the GUI started it.
+fn daemon_arguments(paths: &DaemonPaths) -> Vec<String> {
+    let data_dir = paths
+        .directory
+        .parent()
+        .map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
+    vec![
+        "run".to_owned(),
+        "--data-dir".to_owned(),
+        data_dir.display().to_string(),
+        "--log-file".to_owned(),
+        paths.log.display().to_string(),
+        "--idle-timeout".to_owned(),
+        "15".to_owned(),
+    ]
+}
+
+fn rotate_daemon_log(path: &Path) {
+    if path
+        .metadata()
+        .is_ok_and(|metadata| metadata.len() > MAX_DAEMON_LOG_BYTES)
+    {
+        let _ = fs::remove_file(path);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn daemon_job_label(paths: &DaemonPaths) -> String {
+    // FNV-1a keeps concurrent isolated HOMEs on distinct jobs without a random hash that would
+    // change between launches.
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in paths.endpoint.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("dev.nexus.NexusTerminal.daemon.{hash:016x}")
+}
+
+/// macOS terminates the children of a GUI app when the app quits, even when they called `setsid`.
+/// `loginwindow` sends the `SIGTERM` that used to kill every background PTY. Submitting the daemon
+/// as a transient launchd job reparents it outside that app-lifetime cleanup; the job is one-shot
+/// (`launchctl submit` has no `KeepAlive`), so the daemon still exits on its own idle timer.
+#[cfg(target_os = "macos")]
+fn launch_daemon(paths: &DaemonPaths, binary: &Path) -> Result<(), DaemonError> {
+    let label = daemon_job_label(paths);
+    let _ = std::process::Command::new("/bin/launchctl")
+        .args(["remove", &label])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    let mut command = std::process::Command::new("/bin/launchctl");
+    command
+        .arg("submit")
+        .arg("-l")
+        .arg(&label)
+        .arg("--")
+        .arg("/usr/bin/env");
+    // launchd resets HOME/TMPDIR to the login session. Isolated runs and `--data-dir` isolation
+    // still need the caller's values, so pass them explicitly to the daemon process.
+    for key in [
+        "HOME",
+        "TMPDIR",
+        "XDG_DATA_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "RUST_LOG",
+    ] {
+        if let Some(value) = env::var_os(key) {
+            let mut pair = std::ffi::OsString::from(key);
+            pair.push("=");
+            pair.push(value);
+            command.arg(pair);
+        }
+    }
+    command
+        .arg(binary)
+        .args(daemon_arguments(paths))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let status = command.status().map_err(|error| {
+        DaemonError::Unavailable(format!("cannot run launchctl submit: {error}"))
+    })?;
+    if status.success() {
+        info!(%label, binary = %binary.display(), "submitted detached daemon job");
+        Ok(())
+    } else {
+        // A developer run outside a GUI login session may have no launchd domain. The daemon
+        // still works for this app lifetime, but a graceful quit will reap it; say so.
+        warn!(%label, %status, "launchctl submit failed; falling back to a direct child");
+        spawn_direct(paths, binary)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn launch_daemon(paths: &DaemonPaths, binary: &Path) -> Result<(), DaemonError> {
+    // Linux and the other Unixes do not reap a `setsid` child when the GUI exits, so the plain
+    // detached spawn is the correct lifetime. Windows uses `DETACHED_PROCESS` in
+    // `nexus_process::detach_daemon_command`; its named-pipe transport is still compile-gated.
+    spawn_direct(paths, binary)
+}
+
+fn spawn_direct(paths: &DaemonPaths, binary: &Path) -> Result<(), DaemonError> {
     let log = open_daemon_log(&paths.log)?;
     let stderr = log.try_clone()?;
     let stdout = log.try_clone()?;
-    let mut command = std::process::Command::new(&binary);
+    let mut command = std::process::Command::new(binary);
     command
-        .arg("run")
-        .arg("--socket")
-        .arg(&paths.endpoint)
-        .arg("--idle-timeout")
-        .arg("15")
+        .args(daemon_arguments(paths))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::from(stdout))
         .stderr(std::process::Stdio::from(stderr));
@@ -869,11 +984,21 @@ fn spawn_daemon(paths: &DaemonPaths) -> Result<(), DaemonError> {
     info!(pid = child.id(), binary = %binary.display(), "spawned nexus-daemon");
     // Keep no child handle: the daemon is deliberately detached and owns its own lifetime.
     drop(child);
-    if paths.read_record().is_some_and(|record| record.pid == 0) {
-        paths.remove_record();
-    }
     Ok(())
 }
+
+#[cfg(target_os = "macos")]
+fn remove_daemon_job(paths: &DaemonPaths) {
+    let label = daemon_job_label(paths);
+    let _ = std::process::Command::new("/bin/launchctl")
+        .args(["remove", &label])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+#[cfg(not(target_os = "macos"))]
+fn remove_daemon_job(_paths: &DaemonPaths) {}
 
 fn open_daemon_log(path: &Path) -> io::Result<fs::File> {
     if path
@@ -930,6 +1055,35 @@ mod tests {
             backend_mode(),
             BackendMode::InProc | BackendMode::Daemon
         ));
+    }
+
+    #[test]
+    fn daemon_arguments_keep_path_ownership_inside_the_daemon() {
+        let paths = DaemonPaths::under("/tmp/nexus-client-test-data");
+        let args = daemon_arguments(&paths);
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--data-dir" && pair[1].ends_with("nexus-client-test-data")),
+            "the daemon must resolve record/log/socket paths from an explicit data directory"
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--log-file" && pair[1] == paths.log.display().to_string())
+        );
+        assert!(
+            !args.iter().any(|arg| arg == "--socket"),
+            "passing --socket makes the daemon treat the endpoint as caller-owned and leak its runtime directory"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn daemon_job_labels_are_stable_and_per_endpoint() {
+        let first = DaemonPaths::under("/tmp/nexus-job-a");
+        let second = DaemonPaths::under("/tmp/nexus-job-b");
+        assert_eq!(daemon_job_label(&first), daemon_job_label(&first));
+        assert_ne!(daemon_job_label(&first), daemon_job_label(&second));
+        assert!(daemon_job_label(&first).starts_with("dev.nexus.NexusTerminal.daemon."));
     }
 
     #[test]
