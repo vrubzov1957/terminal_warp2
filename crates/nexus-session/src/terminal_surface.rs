@@ -982,8 +982,15 @@ impl AlacrittySurface {
                     .row_memo
                     .mark_damage(damage_full, damaged_rows_absolute.iter().copied());
             }
-            let reached_absolute = damaged_max_absolute
-                .map_or(cursor_absolute, |damaged| damaged.max(cursor_absolute));
+            let reached_absolute = if scrolled > 0 || damage_full {
+                // Every visible row is dirty after a scroll or a full redraw. Folding that batch
+                // into the extent would make the block own the blank rows below the cursor and
+                // the rows that had already scrolled above it; the cursor covers everything this
+                // write produced.
+                cursor_absolute
+            } else {
+                damaged_max_absolute.map_or(cursor_absolute, |damaged| damaged.max(cursor_absolute))
+            };
             let reached_min_absolute = damaged_min_absolute
                 .map_or(cursor_absolute, |damaged| damaged.min(cursor_absolute));
             if let Some(block_id) = state.active_block
@@ -1015,7 +1022,17 @@ impl AlacrittySurface {
                     } else {
                         anchor.absolute_line
                     };
-                    anchor.min_absolute_line = anchor.min_absolute_line.min(reached_min_output);
+                    // A screen scroll or a full damage report marks every viewport row dirty. Rows
+                    // that merely moved up (or are blank below the cursor) are not output of this
+                    // block, and folding them into the extent makes a running command absorb every
+                    // earlier command still on screen. Partial, in-place damage may still grow
+                    // upward.
+                    if !damage_full && scrolled == 0 {
+                        anchor.min_absolute_line = anchor
+                            .min_absolute_line
+                            .min(reached_min_output)
+                            .min(anchor.absolute_line);
+                    }
                 }
             }
             state.capture = capture;

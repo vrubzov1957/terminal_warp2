@@ -49,34 +49,56 @@ Consequences:
 
 - a bottom-pinned tail starts on a row boundary and leaves the remainder below the last row;
 - a row only appears when the height grows past the next row boundary, matching Rex;
-- Blocks mode keeps its top-aligned short-content layout (empty space below); the classic/capture
-  surface is a different render path and is untouched, so its own alignment is preserved.
+- a short Blocks session is bottom-pinned: the empty space sits above the content. The classic/
+  capture surface is a different render path and is untouched, so its own alignment is preserved.
 
-### 3. The tail and explicit jumps snap to the first visible row
+### 3. The tail follows the newest block; only non-tail offsets snap
 
-The bottom sentinel has no viewport-top anchor. `schedule_row_snap` arms a two-pass snap whenever
-the pane pins to the tail, submits a command, reveals a block footer or resizes the viewport. The
-second pass converts the sentinel through `timeline_drag_scroll_anchor()` and calls
-`scroll_to(anchor.item_ix, 0)`, putting the first visible item's top at the viewport top. All
-subsequent output rows are row-height items, so they land on the grid.
+The list is a bottom-aligned `ListState`, but Warp's default is stronger than static bottom
+alignment: it is `FollowsBottomOfMostRecentBlock`. The timeline therefore enables
+`FollowMode::Tail`. Layout pins the bottom of the newest item to the viewport bottom on every
+frame, so a running command grows upward from the bottom and new output never needs a manual
+`scroll_to_end`.
 
-Non-tail wheel steps also use `snap_scroll_offset`, which rounds the offset inside an item down to
-the row grid. Every virtual item is now a whole number of rows, so this is a safety net for measured
-heights that lag rather than the only correction. The status band (`cwd · duration · exit`) is
-exactly one row, with its muted text nudged toward the bottom of the row and compact controls;
-the command container gets half a row of padding above and below (`row / 2 + row / 2 == row`), so
-the visible gap is half a row while the item grows by exactly one row. `timeline_row_span` keeps
-the diagnostics pill at one row, `timeline_chrome_height` rounds the footer/running reserve, and a
-plain completed block collapses its empty footer to 0. Hit-testing uses the same one-row status
-plus half-row command offsets. The old 40 px status band plus an 8 px `pb_2` command gap left every
-block body 8 px off the grid, which is what made a few pixels of drift turn into clipped rows at
-the viewport edges; the prepainted bounds now measure only 0/12/36 px items at row 12 (60 px for a
-wrapped three-row command), and 2x pixel measurements show command/output bands 36 device px apart
-(1.5 rows) with output rows exactly 24 device px apart.
+Consequences:
 
-`timeline_at_tail` accepts the sub-row inset (and the one-row details footer) as the tail. Without that
-slack, the snapped position would look "scrolled up" to the new-output follower and auto-follow
-would stop after the first gesture.
+- the tail sentinel must stay a sentinel. `schedule_row_snap` still snaps a concrete, non-tail
+  sub-row offset with `snap_scroll_offset`, but `maybe_snap_timeline_rows` never converts the
+  sentinel to `{first_visible, 0}`. That conversion (the first 154 implementation) silently
+  stopped tail following after submit; the PTY wakeup gate then saw "not at tail" and dropped
+  every redraw until the user scrolled.
+- `timeline_at_tail` and the PTY wakeup gate treat `is_following_tail()` as authoritative, with
+  `is_scrolled_to_end()` and the measured last item as fallbacks.
+- submitting a command, the latest-block jump button and tab activation re-engage follow; an
+  explicit wheel gesture stops following, and revealing an older block's footer pauses it so the
+  next layout cannot snap the viewport back to the newest block.
+- every virtual item is a whole number of rows, so the row-quantized list height already gives a
+  row-aligned viewport at the tail. The status band (`cwd · duration · exit`) is exactly one row,
+  the command container gets half a row of padding above and below, `timeline_row_span` keeps the
+  diagnostics pill at one row, and a plain completed block collapses its footer to 0.
+
+### 3-live. A running block owns only the rows its command wrote
+
+Warp's blocks own their content model. The authoritative terminal surface has to derive the live
+extent from a grid instead, and that requires discipline around damage. Ghostty reports damage in
+viewport rows; a screen scroll or a full repaint marks every visible row dirty even though only the
+cursor row was written. Folding that batch into the block made a running `ping` own the previous
+`ls` command and its listing, grow to the blank rows below the cursor, duplicate the command in its
+output, and push the real divider off screen.
+
+The invariant is: a block's output starts at or below the row after the prompt/command row and ends
+at or above the cursor. Concretely:
+
+- `BlockAnchor` keeps `floor_absolute_line` from submit; trusted `C`/resize re-anchoring is clamped
+  to it, so the prompt and the PTY echo can never become output row zero.
+- a partial, non-scrolling write may grow the extent from its damaged rows (cursor-addressed
+  redraws still work);
+- a scroll or `VtDirty::Full` bounds the extent by the cursor only; blank screen rows and content
+  that merely shifted upward are not output;
+- the alacritty surface applies the same `scrolled`/`damage_full` guard to its parser damage.
+
+This keeps the running block equal to the command's own rows, so the divider between command and
+output is stable and the next command cannot steal the previous transcript.
 
 ### 3-normalized. One row height, normalized to the layout grid
 

@@ -548,9 +548,33 @@ def iteration_154_contracts() -> None:
         "terminal_scene_row_clip",
         "TIMELINE_BLOCK_HEADER_STATUS_ROWS",
         "TIMELINE_BLOCK_COMMAND_GAP_ROWS",
+        "set_follow_mode",
+        "is_following_tail",
+        "pause_following_tail",
     ):
         if marker not in pane:
             fail(f"iteration-154 contract: line scrolling marker lost ({marker!r})")
+
+    ghostty = (ROOT / "crates/nexus-session/src/ghostty_surface.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in (
+        "floor_absolute_line",
+        "trust_damage_rows",
+        "scrolling_output_never_steals_rows_above_the_command",
+    ):
+        if marker not in ghostty:
+            fail(f"iteration-154 contract: running-block extent marker lost ({marker!r})")
+
+    terminal_surface = (ROOT / "crates/nexus-session/src/terminal_surface.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in (
+        "scrolled > 0 || damage_full",
+        "!damage_full && scrolled == 0",
+    ):
+        if marker not in terminal_surface:
+            fail(f"iteration-154 contract: alacritty extent guard lost ({marker!r})")
 
     workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(
         encoding="utf-8", errors="replace"

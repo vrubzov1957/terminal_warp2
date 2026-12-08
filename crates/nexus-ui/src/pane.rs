@@ -26,8 +26,8 @@ use alacritty_terminal::index::Point as AlacPoint;
 use alacritty_terminal::term::TermMode;
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, ContentMask, Context, DispatchPhase, DragMoveEvent,
-    Entity, EntityInputHandler, ExternalPaths, FocusHandle, FontId, FontWeight, GlyphId,
-    HighlightStyle, Hsla, IntoElement, KeyDownEvent, Keystroke, ListAlignment, ListOffset,
+    Entity, EntityInputHandler, ExternalPaths, FocusHandle, FollowMode, FontId, FontWeight,
+    GlyphId, HighlightStyle, Hsla, IntoElement, KeyDownEvent, Keystroke, ListAlignment, ListOffset,
     ListState, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
     Render, ScrollHandle, ScrollWheelEvent, SharedString, Subscription, Task, TextRun,
     UniformListScrollHandle, Window, bounds, canvas, deferred, div, fill, font, list, point,
@@ -5580,14 +5580,23 @@ impl PaneView {
             pending_block_click: None,
             pending_timeline_pointer_origin: None,
             timeline_scroll: ScrollHandle::new(),
-            timeline_list: ListState::new(
-                0,
-                ListAlignment::Bottom,
-                timeline_overdraw_pixels(
-                    config.effective_terminal_font_size(),
-                    config.terminal.line_height,
-                ),
-            ),
+            timeline_list: {
+                let list = ListState::new(
+                    0,
+                    ListAlignment::Bottom,
+                    timeline_overdraw_pixels(
+                        config.effective_terminal_font_size(),
+                        config.terminal.line_height,
+                    ),
+                );
+                // Warp's default scroll position is `FollowsBottomOfMostRecentBlock`: the running
+                // command is pinned to the viewport bottom and grows upward while new output
+                // arrives. GPUI models that exactly in `Tail` mode; without it the list only keeps
+                // the bottom until something converts the sentinel to a concrete item top, after
+                // which the viewport silently stops following and PTY wakeups are gated off.
+                list.set_follow_mode(FollowMode::Tail);
+                list
+            },
             line_scroll_remainder: 0.0,
             terminal_row_height: px(0.0),
             timeline_row_viewport: None,
@@ -13242,15 +13251,18 @@ impl PaneView {
         let top = self.timeline_list.logical_scroll_top();
         if top.item_ix >= item_count {
             // The tail sentinel has no viewport-top anchor; convert it before the relative step
-            // or an upward gesture lands a viewport below the true position and snaps back.
-            // Anchor at a row boundary so the first line is not left half-clipped at rest.
-            if step < px(0.0)
-                && let Some(anchor) = self.timeline_drag_scroll_anchor()
-            {
+            // or an upward gesture lands a viewport below the true position and snaps back. A
+            // downward gesture at the tail has nothing to move and must keep following.
+            if step >= px(0.0) {
+                return true;
+            }
+            if let Some(anchor) = self.timeline_drag_scroll_anchor() {
                 self.timeline_list.scroll_to(ListOffset {
                     item_ix: anchor.item_ix,
                     offset_in_item: px(0.0),
                 });
+            } else {
+                return true;
             }
         } else {
             // Smooth scrolling and click-to-focus can leave a sub-row phase. Snap it here so
@@ -13310,9 +13322,11 @@ impl PaneView {
         }
     }
 
-    /// Consume one scheduled snap pass. The tail sentinel is converted to the first visible
-    /// item, whose top becomes the viewport top; every row below it is then fully visible and
-    /// the sub-row remainder stays below the list as the Rex-style bottom inset.
+    /// Consume one scheduled snap pass. A tail sentinel is left alone: `FollowMode::Tail` keeps
+    /// the bottom of the last item on the bottom edge, and every virtual item is a whole number
+    /// of rows, so the visible top is already row-aligned. Converting the sentinel to a concrete
+    /// item top (the old behaviour) silently disabled tail following, which froze a running
+    /// command until the user scrolled and made the next wakeup look like a jump.
     fn maybe_snap_timeline_rows(&mut self, cx: &mut Context<Self>) {
         if self.row_snap_passes == 0 {
             return;
@@ -13330,25 +13344,19 @@ impl PaneView {
             return;
         }
         let item_count = self.timeline_list.item_count();
-        if item_count == 0 {
+        if item_count == 0 || self.timeline_list.is_following_tail() {
             return;
         }
         let top = self.timeline_list.logical_scroll_top();
-        let (item_ix, offset, snapped) = if top.item_ix >= item_count {
-            let Some(anchor) = self.timeline_drag_scroll_anchor() else {
-                return;
-            };
-            (anchor.item_ix, anchor.offset_in_item, px(0.0))
-        } else {
-            (
-                top.item_ix,
-                top.offset_in_item,
-                snap_scroll_offset(top.offset_in_item, row),
-            )
-        };
-        if snapped != offset {
+        if top.item_ix >= item_count {
+            // Still the tail sentinel (follow layout has not run yet). Leave it untouched so the
+            // next layout can keep following the growing block.
+            return;
+        }
+        let snapped = snap_scroll_offset(top.offset_in_item, row);
+        if snapped != top.offset_in_item {
             self.timeline_list.scroll_to(ListOffset {
-                item_ix,
+                item_ix: top.item_ix,
                 offset_in_item: snapped,
             });
             cx.notify();
@@ -15634,6 +15642,7 @@ impl PaneView {
             self.pending_scroll_to_tail = false;
             if let Some(offset) = exact_timeline_tail_offset(self.timeline_list.item_count()) {
                 self.timeline_list.scroll_to(offset);
+                self.timeline_list.set_follow_mode(FollowMode::Tail);
                 self.schedule_row_snap();
             }
             cx.notify();
@@ -15641,6 +15650,9 @@ impl PaneView {
         }
 
         self.pending_scroll_to_tail = false;
+        // An older block's footer is a fixed historical position; leaving Tail follow engaged
+        // would make the next layout snap the viewport straight back to the newest block.
+        self.timeline_list.pause_following_tail();
 
         if self.timeline_list.bounds_for_item(footer_index).is_some() {
             self.pending_block_footer_reveal = None;
@@ -15703,6 +15715,15 @@ impl PaneView {
     }
 
     fn timeline_at_tail(&self) -> bool {
+        // `Tail` follow is authoritative: the list layout pins the viewport to the end of the
+        // newest item every frame, even while a running block grows. Measuring the last item's
+        // bounds can lag a frame (or be absent before prepaint) and must not turn follow off.
+        if self.timeline_list.is_following_tail() {
+            return true;
+        }
+        if self.timeline_list.is_scrolled_to_end() == Some(true) {
+            return true;
+        }
         let item_count = self.timeline_list.item_count();
         if item_count == 0 {
             return true;
@@ -15773,6 +15794,7 @@ impl PaneView {
             // last variable-height item. This is O(1), preserves ListState as the sole scroll
             // model, and lets subsequently appended running output inherit bottom-follow.
             self.timeline_list.scroll_to(offset);
+            self.timeline_list.set_follow_mode(FollowMode::Tail);
             self.pending_submission_scroll_to_tail = false;
             self.pending_scroll_to_tail = false;
             self.schedule_row_snap();
@@ -15787,6 +15809,7 @@ impl PaneView {
                 self.timeline_list.scroll_to_end();
                 self.schedule_row_snap();
             }
+            self.timeline_list.set_follow_mode(FollowMode::Tail);
             self.pending_scroll_to_tail = false;
         }
 
@@ -16812,7 +16835,11 @@ impl PaneView {
                                 div()
                                     .text_size(px(10.0))
                                     .text_color(Palette::muted())
-                                    .child(format!("{cwd}  ·  {duration}  ·  {status_text}")),
+                                    .child(if block.is_running() {
+                                        format!("{cwd}  ·  {status_text}")
+                                    } else {
+                                        format!("{cwd}  ·  {duration}  ·  {status_text}")
+                                    }),
                             ),
                     )
                     .child(
@@ -21478,7 +21505,11 @@ fn render_timeline_virtual_block_header(
                                 .text_size(px(9.5))
                                 .line_height(status_height)
                                 .text_color(Palette::muted())
-                                .child(format!("{cwd}  ·  {duration}  ·  {status_text}")),
+                                .child(if record.is_running() {
+                                    format!("{cwd}  ·  {status_text}")
+                                } else {
+                                    format!("{cwd}  ·  {duration}  ·  {status_text}")
+                                }),
                         ),
                 )
                 .child(

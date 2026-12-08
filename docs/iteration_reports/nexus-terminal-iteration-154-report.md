@@ -99,6 +99,20 @@ evidence.
 12. **Contracts — done.** `iteration_154_contracts()` guards the scroll mode, the theme file (41 Rex
     entries, 16 ANSI colors, UI tokens), the rails/mode cards/typography markers, the current-mode
     label, the 12 icons and the row-grid/chrome/overlay-clip/row-normalization markers.
+13. **Running blocks are bounded and follow the tail — fixed.** The post-delivery `ping 8.8.8.8`
+    report exposed two coupled defects. Ghostty reports damage in viewport rows, and a scroll or a
+    full repaint marks every visible row dirty; folding that batch into the live block extent made
+    the block start on the previous command (`❯ ls` plus its listing) and end on the blank rows
+    below the cursor. The prompt/echo could also become output row zero when the trusted `C`
+    boundary landed before the echo newline. Blocks now keep a submit-time floor (the row after the
+    prompt), trust partial damage only when the write neither scrolled nor reported full damage,
+    and otherwise bound the extent by the cursor. The same guard is applied to the alacritty
+    surface. Separately, the virtual timeline never enabled GPUI `FollowMode::Tail`; after submit,
+    the row-snap converted the tail sentinel to a concrete item top, so new rows stopped moving the
+    viewport and PTY wakeups were gated off until the user scrolled. The list now owns follow mode:
+    the sentinel is left alone at the tail, `timeline_at_tail` and the wakeup gate consult
+    `is_following_tail()`, the latest-block jump re-engages follow, and only an older block's footer
+    reveal pauses it.
 
 ## Verification
 
@@ -106,7 +120,7 @@ evidence.
 |---|---|
 | `cargo fmt --all -- --check` (1.99.1) | passed |
 | `cargo check --workspace --all-targets` | passed |
-| `cargo test --workspace` | 795 passed, 0 failed |
+| `cargo test --workspace` | 803 passed, 0 failed |
 | `cargo clippy --workspace --all-targets -- -D warnings` | passed |
 | `python3 scripts/static-validate.py` | passed, including `iteration_154_contracts()` |
 | Unit: `iteration_154_line_scroll_quantizes_and_carries_remainder` | passed; sign, remainder, notched ×3 and item-phase snap |
@@ -145,6 +159,12 @@ evidence.
 | Visual: partial row with the real 14.5 px row | `/tmp/nexus-visual-154bk/shot.png`; bands 29 device px apart, last full band `1048..1067`, divider `1106`, blank inset |
 | Visual: scrollbar click reproduction | before `/tmp/nexus-visual-154bb/shot.png` (`302` cut); after `/tmp/nexus-visual-154bc/shot.png` (`301` whole, blank inset) |
 | Visual: tail and wheel regression | `/tmp/nexus-visual-154bd/tail.png`, `/tmp/nexus-visual-154be/wheel.png`; last band ≈15 device px above the divider, rows 24 px apart |
+| Session extent tests (alacritty) | 73 passed; scroll/full-damage batches no longer extend the anchor |
+| Session extent tests (vt-ghostty) | 84 passed, including `scrolling_output_never_steals_rows_above_the_command` and `confirmed_boundary_cannot_move_above_the_submit_floor` |
+| Visual: live ping tail | `/tmp/nexus-visual-154ping5/app-captures/app-0006…0014.png`; `icmp_seq=2 → 9 → 12` at the 300 ms capture cadence, block grows upward from the bottom |
+| Visual: completed ping separation | `/tmp/nexus-visual-154ping5/initial.png`; independent `ls`/`ping` dividers, ping starts at the `PING` line, no repeated command |
+| Output store: ping block | `/tmp/nexus-visual-154ping7/home/.../output.sqlite3`; rows start at `PING 8.8.8.8`, contain five replies + stats, no `❯`, no `ls` listing |
+| Visual: wheel-up during ping | `/tmp/nexus-visual-154ping6/app-captures/app-0006…0010.png`; one 120 px event moves to earlier history without a jump |
 | Pixel measurement after the fix | last output band `1073..1088`, divider `1104`; no band crosses the edge; top row `264` whole |
 | Visual: auto-follow after the tail snap | `/tmp/nexus-visual-154ac/follow.png` (`TAIL-MARKER` visible) |
 | In-app synthetic wheel (`scroll:` input) | one 120 px event moved exactly 10 rows from item `19963`; an 8-event run moved 80 rows |

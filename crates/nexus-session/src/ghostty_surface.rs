@@ -74,12 +74,20 @@ pub(crate) struct GhosttySurface {
 
 #[derive(Clone, Copy, Debug)]
 struct BlockAnchor {
-    /// First logical output row.
+    /// First logical output row. A trusted OSC 133;C boundary may move it down to the exact
+    /// output row, but it can never move above [`Self::floor_absolute_line`].
     absolute_line: i64,
     /// Furthest row reached while the block is live.
     max_absolute_line: i64,
-    /// Earliest row touched (may move above the anchor after a trusted boundary).
+    /// Earliest row touched. Bounded below by [`Self::floor_absolute_line`]: the prompt and the
+    /// PTY echo of the submitted command are never block output, even when a scroll makes the
+    /// engine mark every viewport row dirty.
     min_absolute_line: i64,
+    /// First row after the prompt/command row at submit time. Warp models the command as block
+    /// chrome, so output can only start at or below this row; without the floor a viewport-wide
+    /// damage batch (a screen scroll) collapses the active extent onto the whole visible screen
+    /// and the next block "steals" every command above it.
+    floor_absolute_line: i64,
     confirmed: bool,
 }
 
@@ -89,6 +97,7 @@ impl BlockAnchor {
             absolute_line,
             max_absolute_line: absolute_line,
             min_absolute_line: absolute_line,
+            floor_absolute_line: absolute_line,
             confirmed,
         }
     }
@@ -281,10 +290,14 @@ impl GhosttySurface {
             state.rebalance_grid_budget();
             let alt_before = state.vt.alternate_screen();
             let cursor_before = state.cursor_screen_y();
-            state.write_tracked(bytes);
+            let scrolled_rows = state.write_tracked(bytes);
             let (dirty, dirty_rows) = state.vt.dirty().unwrap_or((VtDirty::Full, Vec::new()));
             let alt_after = state.vt.alternate_screen();
             let cursor_after = state.cursor_screen_y();
+            // A partial report that covers the whole viewport is a redraw/scroll in disguise; it
+            // must be treated like `Full` so the block extent stays cursor-bounded.
+            let damage_full =
+                matches!(dirty, VtDirty::Full) || dirty_rows.len() >= usize::from(state.vt.rows());
             state.damage = damage_from_dirty(dirty, &dirty_rows, state.vt.columns());
             state.invalidate_damage(&dirty_rows);
             state.update_extent(
@@ -293,6 +306,8 @@ impl GhosttySurface {
                 alt_before,
                 alt_after,
                 cursor_before,
+                scrolled_rows,
+                damage_full,
             );
             state.revision = state.revision.wrapping_add(1).max(1);
             state.revision
@@ -614,11 +629,16 @@ impl GhosttySurfaceState {
     /// Feed one PTY batch, splitting it at newline boundaries so a single write cannot scroll
     /// more rows than the history keeps. The tracked bottom row separates appended rows from
     /// trimmed rows even when the scrollback ring is at its cap.
-    fn write_tracked(&mut self, bytes: &[u8]) {
+    ///
+    /// Returns how many rows the primary screen scrolled during the batch. A scroll makes the
+    /// engine mark the whole viewport dirty; callers must not interpret those rows as output
+    /// written above the command anchor.
+    fn write_tracked(&mut self, bytes: &[u8]) -> usize {
         if self.vt.alternate_screen() {
             self.vt.write(bytes);
-            return;
+            return 0;
         }
+        let mut scrolled_total = 0usize;
         for chunk in newline_chunks(bytes, GHOSTTY_WRITE_CHUNK_LINES) {
             if self.vt.alternate_screen() {
                 self.vt.write(chunk);
@@ -647,6 +667,7 @@ impl GhosttySurfaceState {
                 }
             };
             let appended = usize::try_from(appended).unwrap_or(usize::MAX);
+            scrolled_total = scrolled_total.saturating_add(appended);
             let trimmed = history_before
                 .saturating_add(appended)
                 .saturating_sub(history_after);
@@ -658,6 +679,7 @@ impl GhosttySurfaceState {
                     .retain(|absolute, _| *absolute >= self.trimmed_total);
             }
         }
+        scrolled_total
     }
 
     fn cursor_screen_y(&self) -> i64 {
@@ -682,6 +704,7 @@ impl GhosttySurfaceState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn update_extent(
         &mut self,
         damaged_rows: impl Iterator<Item = u16>,
@@ -689,6 +712,8 @@ impl GhosttySurfaceState {
         alt_before: bool,
         alt_after: bool,
         cursor_before: i64,
+        scrolled_rows: usize,
+        damage_full: bool,
     ) {
         let Some(block_id) = self.active_block else {
             return;
@@ -698,12 +723,20 @@ impl GhosttySurfaceState {
         let cursor_absolute = trimmed_total.saturating_add(cursor_after);
         let mut min = cursor_absolute;
         let mut max = cursor_absolute;
-        for row in damaged_rows {
-            let absolute = trimmed_total
-                .saturating_add(i64::try_from(history).unwrap_or(i64::MAX))
-                .saturating_add(i64::from(row));
-            min = min.min(absolute);
-            max = max.max(absolute);
+        // A full damage report (startup resize/reflow or a screen clear) marks the whole viewport,
+        // not the rows this write produced. A scroll does the same. In both cases the cursor is the
+        // only trustworthy bound: folding the viewport in made a running block own the blank rows
+        // down to the bottom of the screen, so its short output looked top-aligned and the list
+        // reserved a large empty tail.
+        let trust_damage_rows = !damage_full && scrolled_rows == 0;
+        if trust_damage_rows {
+            for row in damaged_rows {
+                let absolute = trimmed_total
+                    .saturating_add(i64::try_from(history).unwrap_or(i64::MAX))
+                    .saturating_add(i64::from(row));
+                min = min.min(absolute);
+                max = max.max(absolute);
+            }
         }
         let Some(anchor) = self.anchors.get_mut(&block_id) else {
             return;
@@ -714,28 +747,47 @@ impl GhosttySurfaceState {
             // extent is what used to corrupt finished TUI blocks.
             return;
         }
+        // On a scroll the engine marks every viewport row dirty, including the blank rows below
+        // the cursor; folding that range into the extent made a running block own the rest of
+        // the screen. The cursor already covers every row this write produced.
         anchor.max_absolute_line = anchor.max_absolute_line.max(max);
-        let min_output = if anchor.confirmed {
-            min
-        } else {
-            anchor.absolute_line
-        };
-        anchor.min_absolute_line = anchor.min_absolute_line.min(min_output);
+        // A screen scroll marks the entire viewport dirty. Those rows were already on screen
+        // above the command; they are not output of this block. Only an in-place redraw (no
+        // scroll) can legitimately have touched a row earlier than the previous minimum, and
+        // even then the prompt/command row is chrome, never output.
+        if scrolled_rows == 0 {
+            let in_place_min = min.max(anchor.floor_absolute_line);
+            anchor.min_absolute_line = anchor.min_absolute_line.min(in_place_min);
+        }
+        anchor.min_absolute_line = anchor
+            .min_absolute_line
+            .max(anchor.floor_absolute_line)
+            .min(anchor.absolute_line);
     }
 
     fn reanchor(&mut self, block_id: BlockId, confirmed: bool) {
         let cursor = self.cursor_screen_y();
-        let absolute = self.trimmed_total.saturating_add(cursor);
+        let candidate = self.trimmed_total.saturating_add(cursor);
         let existing = self.anchors.get(&block_id).copied();
+        let floor = existing.map_or(candidate, |anchor| anchor.floor_absolute_line);
+        // The prompt/command row can still own the cursor when the trusted boundary arrives in
+        // the same PTY batch as the echo. The submit floor keeps that row out of the block.
+        let absolute = candidate.max(floor);
         let anchor = match existing {
             Some(mut anchor) => {
                 anchor.absolute_line = absolute;
                 anchor.max_absolute_line = anchor.max_absolute_line.max(absolute);
-                anchor.min_absolute_line = anchor.min_absolute_line.min(absolute);
+                anchor.min_absolute_line = anchor.min_absolute_line.min(absolute).max(floor);
                 anchor.confirmed = confirmed;
                 anchor
             }
-            None => BlockAnchor::at(absolute, confirmed),
+            None => BlockAnchor {
+                absolute_line: absolute,
+                max_absolute_line: absolute,
+                min_absolute_line: absolute,
+                floor_absolute_line: floor,
+                confirmed,
+            },
         };
         self.anchors.insert(block_id, anchor);
         self.active_block = Some(block_id);
@@ -1038,6 +1090,55 @@ mod tests {
         assert!(lines.iter().any(|line| line == "one"), "{lines:?}");
         assert!(lines.iter().any(|line| line == "two"), "{lines:?}");
         assert!(lines.iter().any(|line| line == "three"), "{lines:?}");
+    }
+
+    #[test]
+    fn scrolling_output_never_steals_rows_above_the_command() {
+        let surface = surface();
+        // Fill the visible screen with an earlier command's transcript.
+        surface.advance(b"old-one\r\nold-two\r\nold-three\r\nold-four\r\nold-five\r\n");
+        let block = BlockId::new();
+        surface.begin_block(block);
+        surface.advance(b"$ ping\r\n");
+        surface.confirm_active_block_output_boundary_at_cursor();
+        // Enough output to scroll the whole viewport several times. The engine marks every
+        // viewport row dirty when it scrolls; those rows must not extend the block upward.
+        let mut output = String::new();
+        for index in 0..20 {
+            let _ = write!(output, "reply {index}\r\n");
+        }
+        surface.advance(output.as_bytes());
+        let frame = surface.frame_for_completed_block(5_000, None, false);
+        let lines = plain_lines(&frame);
+        assert!(!lines.iter().any(|line| line.contains("old-")), "{lines:?}");
+        assert!(
+            !lines.iter().any(|line| line.contains("$ ping")),
+            "{lines:?}"
+        );
+        assert!(lines.iter().any(|line| line == "reply 19"), "{lines:?}");
+    }
+
+    #[test]
+    fn confirmed_boundary_cannot_move_above_the_submit_floor() {
+        let surface = surface();
+        let block = BlockId::new();
+        surface.begin_block(block);
+        // The echo is still on the prompt row when the private C marker lands in the same
+        // batch. The trusted boundary must not fold the command text into the output.
+        surface.advance(b"$ ping");
+        surface.confirm_active_block_output_boundary_at_cursor();
+        surface.advance(b"\r\nreply one\r\nreply two\r\n");
+        let frame = surface.frame_for_completed_block(5_000, None, false);
+        let lines = plain_lines(&frame);
+        assert!(
+            !lines.iter().any(|line| line.contains("$ ping")),
+            "{lines:?}"
+        );
+        assert_eq!(
+            lines.first().map(String::as_str),
+            Some("reply one"),
+            "{lines:?}"
+        );
     }
 
     #[test]
