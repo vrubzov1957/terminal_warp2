@@ -14486,31 +14486,8 @@ impl PaneView {
             .min_h_0()
             .overflow_hidden()
             .bg(Palette::background())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .flex_shrink_0()
-                    .border_b_1()
-                    .border_color(Palette::border())
-                    .bg(Palette::surface_muted())
-                    .px_3()
-                    .py_2()
-                    .child(
-                        div()
-                            .text_size(px(10.0))
-                            .text_color(Palette::muted())
-                            .child("Classic terminal · keyboard input is sent directly to the PTY"),
-                    )
-                    .child(action_button(
-                        "return-to-block-mode",
-                        "Blocks",
-                        cx.listener(|this, _, window, cx| {
-                            this.set_force_classic(false, window, cx);
-                        }),
-                    )),
-            )
+            // The pane header already owns the Blocks/Classic toggle, so the old explanatory
+            // strip and its duplicate Blocks button were only stealing rows from the terminal.
             .child(self.render_capture(window, cx))
     }
 

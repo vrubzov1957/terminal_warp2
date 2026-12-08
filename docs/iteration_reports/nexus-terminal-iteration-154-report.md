@@ -63,7 +63,9 @@ evidence.
    are ellipsized against the settled width; the pill clips during motion, so the label string
    and its shaped runs do not churn on every animation frame. Per-child trailing margins replace
    the container gap, and the ghost's margin fades with it, so the `+` button does not jump one
-   gap when the ghost is finally removed.
+   gap when the ghost is finally removed. Classic mode no longer renders the explanatory
+   "Classic terminal · keyboard input is sent directly to the PTY" strip or its duplicate Blocks
+   button; the pane header already reports the current state and owns the toggle.
 9. **Every block row is on the terminal grid — done.** The service band (`cwd · duration · exit`)
    is exactly **one** terminal row; its muted text is nudged to the lower part of that row (15% of
    the row, ≈2 px) so a couple of pixels of air sit above the divider. The command container gets
@@ -127,6 +129,7 @@ evidence.
 | Visual: restored-session layout | timeline no longer pins to the previous row-quantized height during `layout_animating`; row snap runs once on the settled frame |
 | Visual: restored badge | `/tmp/nexus-visual-154bz/restored.png`; `R` chip left of Blocks, no "Reopened" banner |
 | Visual: tab close | `/tmp/nexus-visual-154cb/app-captures/app-0049…0053.png`; titled ghost shrinks to zero, survivors expand, no empty slot |
+| Visual: classic mode | `/tmp/nexus-visual-154ce/classic.png`; `Classic` in the header, capture starts directly under it, no banner |
 | Visual: row-aligned 20 000-line tail | `/tmp/nexus-visual-154z/tail.png` |
 | Visual: seven short outputs, low service text | `/tmp/nexus-visual-154av/short.png` |
 | Visual: mid-output scroll, no clipped edge row | `/tmp/nexus-visual-154au/scroll.png` |
