@@ -61,7 +61,9 @@ evidence.
    removed pill keeps its title and shrinks/clips to zero while the surviving pills spring to
    their new widths, replacing the old 24 px ghost slot that lingered for 1-2 seconds. Tab labels
    are ellipsized against the settled width; the pill clips during motion, so the label string
-   and its shaped runs do not churn on every animation frame.
+   and its shaped runs do not churn on every animation frame. Per-child trailing margins replace
+   the container gap, and the ghost's margin fades with it, so the `+` button does not jump one
+   gap when the ghost is finally removed.
 9. **Every block row is on the terminal grid — done.** The service band (`cwd · duration · exit`)
    is exactly **one** terminal row; its muted text is nudged to the lower part of that row (15% of
    the row, ≈2 px) so a couple of pixels of air sit above the divider. The command container gets

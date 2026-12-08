@@ -9389,7 +9389,6 @@ impl WorkspaceView {
                     .h(px(30.0 * zoom))
                     .my(px(5.0 * zoom))
                     .p(px(2.0 * zoom))
-                    .gap(px(2.0 * zoom))
                     .rounded_lg()
                     .bg(Palette::surface_muted())
                     .border_1()
@@ -9591,6 +9590,9 @@ impl WorkspaceView {
                             .h_full()
                             .min_h(px(0.0))
                             .flex_shrink_0()
+                            // The strip no longer uses `gap`: each child owns its trailing gap so a
+                            // closing ghost can fade that gap to zero in step with its width.
+                            .mr(px(2.0 * zoom))
                             .overflow_hidden()
                             .rounded_md()
                             .cursor_pointer()
@@ -15961,6 +15963,9 @@ fn closing_tab_slot(ghost: &ClosingTabGhost, zoom: f32) -> AnyElement {
         .h_full()
         .min_h(px(0.0))
         .flex_shrink_0()
+        // The tab before the ghost keeps its trailing gap after the ghost is gone; only the
+        // ghost's own gap disappears, so the plus button does not jump on the final removal.
+        .mr(px(2.0 * zoom * presence))
         .overflow_hidden()
         .whitespace_nowrap()
         .rounded_md()
