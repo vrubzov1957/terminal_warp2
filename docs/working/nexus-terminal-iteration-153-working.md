@@ -359,7 +359,8 @@ Decision: treat it as an opt-in feature first, not a renderer rewrite.
 - Plan: the work lands as **iteration 154 "Rex feel"** behind
   `terminal.scrolling.mode = line|smooth`, together with the settings rebuild and the Rex theme
   port. Iterations 154–157 were renumbered to 155–158 to make room; the A2 visible-row canvas stays
-  conditional at 158.
+  conditional at 158. The deferred item is tracked in
+  `docs/working/nexus-terminal-iteration-158-working.md` so it is not lost between reports.
 - Measurements: frame p50/p95/max, dropped frames, glyph rasterisations, CPU/GPU, RSS; 60 and
   120 Hz; 10k/100k/200k history; streaming output; A/B on a trackpad and a Magic Mouse.
 - Acceptance for the flag: line mode never shows a sub-row offset at rest, preserves momentum,

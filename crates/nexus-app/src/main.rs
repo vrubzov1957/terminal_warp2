@@ -8,8 +8,8 @@
 )]
 
 use gpui::{
-    App, AppContext, Menu, MenuItem, SystemMenuType, TitlebarOptions, WindowBounds, WindowHandle,
-    WindowOptions, actions, px, size,
+    App, AppContext, Menu, MenuItem, SystemMenuType, TitlebarOptions, WindowAppearance,
+    WindowBounds, WindowHandle, WindowOptions, actions, px, size,
 };
 use gpui_component::{Root, Theme, ThemeMode, highlighter::HighlightTheme};
 use nexus_domain::AppConfig;
@@ -433,9 +433,10 @@ fn open_main_window(
         tracing::warn!(%error, "using default configuration");
         AppConfig::default()
     });
-    // Install the product theme before the first frame: chrome and terminal ANSI both read
-    // the domain registry while rendering.
-    nexus_domain::theme::set_active_theme_by_name(&config.appearance.theme);
+    // Install a first theme before the window exists so `configure_theme` and the very first
+    // frame read a Rex palette. A System-mode window is corrected to the real OS appearance
+    // inside the window closure as soon as `Window::appearance()` is available.
+    let _ = nexus_domain::theme::set_active_theme_key(config.appearance.resolved_theme_key(true));
     configure_theme(&config, cx);
 
     let bounds = WindowBounds::centered(size(px(960.0), px(600.0)), cx);
@@ -461,6 +462,14 @@ fn open_main_window(
             let config = config.clone();
             let launch = launch.clone();
             move |window, cx| {
+                let os_dark = matches!(
+                    window.appearance(),
+                    WindowAppearance::Dark | WindowAppearance::VibrantDark
+                );
+                let _ = nexus_domain::theme::set_active_theme_key(
+                    config.appearance.resolved_theme_key(os_dark),
+                );
+                nexus_ui::apply_component_theme(cx);
                 let workspace = cx.new(|cx| {
                     let mut workspace =
                         WorkspaceView::new_for_launch(window, cx, config.clone(), &launch);
@@ -658,7 +667,8 @@ fn install_visual_test_actions(handle: WindowHandle<Root>, cx: &mut App) {
 /// Synthesise pointer and keyboard input for the visual harness.
 ///
 /// `NEXUS_VISUAL_TEST_INPUT` is newline-separated and supports:
-/// `key:ctrl-t`, `type:src/workspace`, `click:720,350`, `move:720,350`.
+/// `key:ctrl-t`, `type:src/workspace`, `click:720,350`, `move:720,350`,
+/// `scroll:480,300,0,120` (pixel delta) and `scroll:480,300,0,1,lines` (notched wheel lines).
 /// Coordinates are GPUI window points (the self-capture image is 2x on Retina). This exercises
 /// the real hit-testing/focus/keybinding paths instead of calling action handlers directly.
 ///
@@ -720,7 +730,10 @@ fn install_visual_test_input(handle: WindowHandle<Root>, cx: &mut App) {
 
 #[cfg(feature = "visual-test-capture")]
 fn dispatch_visual_input(kind: &str, payload: &str, window: &mut gpui::Window, cx: &mut gpui::App) {
-    use gpui::{Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
+    use gpui::{
+        Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput,
+        ScrollDelta, ScrollWheelEvent, TouchPhase,
+    };
 
     match kind {
         "key" => match Keystroke::parse(payload) {
@@ -777,6 +790,34 @@ fn dispatch_visual_input(kind: &str, payload: &str, window: &mut gpui::Window, c
                     cx,
                 );
             }
+        }
+        "scroll" => {
+            let mut parts = payload.split(',').map(str::trim);
+            let parse = |value: Option<&str>| value.and_then(|value| value.parse::<f32>().ok());
+            let x = parse(parts.next());
+            let y = parse(parts.next());
+            let dx = parse(parts.next());
+            let dy = parse(parts.next());
+            let units = parts.next().unwrap_or("pixels");
+            let (Some(x), Some(y), Some(dx), Some(dy)) = (x, y, dx, dy) else {
+                tracing::warn!(%payload, "invalid scroll payload");
+                return;
+            };
+            let position = gpui::point(gpui::px(x), gpui::px(y));
+            let delta = if units == "lines" {
+                ScrollDelta::Lines(gpui::point(dx, dy))
+            } else {
+                ScrollDelta::Pixels(gpui::point(gpui::px(dx), gpui::px(dy)))
+            };
+            window.dispatch_event(
+                PlatformInput::ScrollWheel(ScrollWheelEvent {
+                    position,
+                    delta,
+                    modifiers: Modifiers::none(),
+                    touch_phase: TouchPhase::Moved,
+                }),
+                cx,
+            );
         }
         other => tracing::warn!(%other, "unknown visual-test input kind"),
     }

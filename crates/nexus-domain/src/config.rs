@@ -245,6 +245,8 @@ pub struct TerminalConfig {
     #[serde(skip_serializing)]
     pub keep_command_bar_for_short_commands: Option<bool>,
     pub term: String,
+    /// Wheel behaviour: whole rows by default, pixel-smooth as an opt-in.
+    pub scroll_mode: ScrollMode,
     /// VT engine for new panes.
     pub vt_engine: VtEngineKind,
     /// True after the user explicitly chooses an engine in Settings. Older configs do not
@@ -267,6 +269,7 @@ impl Default for TerminalConfig {
             running_command_presentation: RunningCommandPresentation::PersistentComposer,
             keep_command_bar_for_short_commands: None,
             term: "xterm-256color".to_owned(),
+            scroll_mode: ScrollMode::Line,
             vt_engine: default_vt_engine(),
             vt_engine_explicit: false,
         }
@@ -330,13 +333,77 @@ pub enum CursorStyle {
     Underline,
 }
 
+/// Terminal wheel behaviour. Rex defaults to whole-row scrolling and exposes a pixel-smooth
+/// opt-in; the same contract is used here.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScrollMode {
+    /// Whole visual rows, with momentum settled onto the nearest row. The default.
+    #[default]
+    Line,
+    /// Pixel offset with no row snapping (the pre-154 behaviour).
+    Smooth,
+}
+
+impl ScrollMode {
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "line" => Some(Self::Line),
+            "smooth" => Some(Self::Smooth),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn config_name(self) -> &'static str {
+        match self {
+            Self::Line => "line",
+            Self::Smooth => "smooth",
+        }
+    }
+}
+
+/// Which of the two configured themes is active.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppearanceMode {
+    /// Follow the operating system appearance.
+    #[default]
+    System,
+    /// Always use `light_theme`.
+    Light,
+    /// Always use `dark_theme`.
+    Dark,
+}
+
+impl AppearanceMode {
+    #[must_use]
+    pub const fn config_name(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct AppearanceConfig {
-    /// `"horizon"` for new installs; `"nexus-eva-dim"` maps to the Legacy palette.
+    /// Legacy single-theme key. Read once for migration; never written again.
+    #[serde(skip_serializing)]
     pub theme: String,
+    /// Legacy OS-follow flag, folded into `appearance_mode` during migration.
+    #[serde(skip_serializing)]
     pub sync_with_os: bool,
+    /// System / Light / Dark selection.
+    pub appearance_mode: AppearanceMode,
+    /// Theme used when the resolved appearance is dark.
+    pub dark_theme: String,
+    /// Theme used when the resolved appearance is light.
+    pub light_theme: String,
     pub window_opacity: f32,
     pub window_blur_radius: f32,
     /// Proportional font used by tabs, settings and application chrome.
@@ -359,8 +426,11 @@ pub struct AppearanceConfig {
 impl Default for AppearanceConfig {
     fn default() -> Self {
         Self {
-            theme: "horizon".to_owned(),
+            theme: String::new(),
             sync_with_os: false,
+            appearance_mode: AppearanceMode::System,
+            dark_theme: crate::theme::DEFAULT_DARK_THEME.to_owned(),
+            light_theme: crate::theme::DEFAULT_LIGHT_THEME.to_owned(),
             window_opacity: 1.0,
             window_blur_radius: 1.0,
             ui_font_family: ".SystemUIFont".to_owned(),
@@ -384,6 +454,44 @@ impl AppConfig {
     #[must_use]
     pub fn effective_ui_font_size(&self) -> f32 {
         (self.appearance.ui_font_size * self.appearance.zoom).clamp(6.0, 72.0)
+    }
+}
+
+impl AppearanceConfig {
+    /// Theme key for a resolved dark/light appearance, ignoring explicit mode overrides.
+    #[must_use]
+    pub fn theme_key_for(&self, dark: bool) -> &str {
+        if dark {
+            &self.dark_theme
+        } else {
+            &self.light_theme
+        }
+    }
+
+    /// Resolve the active theme key. `os_dark` is the operating system appearance.
+    #[must_use]
+    pub fn resolved_theme_key(&self, os_dark: bool) -> &str {
+        match self.appearance_mode {
+            AppearanceMode::Dark => &self.dark_theme,
+            AppearanceMode::Light => &self.light_theme,
+            AppearanceMode::System => self.theme_key_for(os_dark),
+        }
+    }
+
+    /// Resolve the appearance that the active theme belongs to.
+    #[must_use]
+    pub fn resolved_appearance(&self, os_dark: bool) -> crate::theme::ThemeAppearance {
+        match self.appearance_mode {
+            AppearanceMode::Dark => crate::theme::ThemeAppearance::Dark,
+            AppearanceMode::Light => crate::theme::ThemeAppearance::Light,
+            AppearanceMode::System => {
+                if os_dark {
+                    crate::theme::ThemeAppearance::Dark
+                } else {
+                    crate::theme::ThemeAppearance::Light
+                }
+            }
+        }
     }
 }
 
@@ -1342,6 +1450,52 @@ impl AppConfig {
         config.validated()
     }
 
+    /// Fold the pre-154 single-theme fields into the Dark/Light pair.
+    ///
+    /// A known historical key keeps its palette and pins the mode to that appearance unless the
+    /// user had asked to follow the OS. An unknown/empty value keeps the Legacy palette exactly
+    /// as it rendered before the registry existed. The legacy fields are cleared so a second
+    /// validation pass cannot overwrite a choice made in the new UI.
+    fn migrate_appearance(&mut self) {
+        let legacy = std::mem::take(&mut self.appearance.theme);
+        let follow_os = std::mem::take(&mut self.appearance.sync_with_os);
+        if !legacy.trim().is_empty() {
+            if let Some(theme) = crate::theme::theme_by_key(&legacy) {
+                match theme.appearance {
+                    crate::theme::ThemeAppearance::Dark => {
+                        theme.key.clone_into(&mut self.appearance.dark_theme);
+                        self.appearance.appearance_mode = if follow_os {
+                            AppearanceMode::System
+                        } else {
+                            AppearanceMode::Dark
+                        };
+                    }
+                    crate::theme::ThemeAppearance::Light => {
+                        theme.key.clone_into(&mut self.appearance.light_theme);
+                        self.appearance.appearance_mode = if follow_os {
+                            AppearanceMode::System
+                        } else {
+                            AppearanceMode::Light
+                        };
+                    }
+                }
+            } else {
+                crate::theme::ThemeId::Legacy
+                    .config_name()
+                    .clone_into(&mut self.appearance.dark_theme);
+                self.appearance.appearance_mode = AppearanceMode::Dark;
+            }
+        } else if follow_os {
+            self.appearance.appearance_mode = AppearanceMode::System;
+        }
+        if !crate::theme::theme_key_exists(&self.appearance.dark_theme) {
+            crate::theme::DEFAULT_DARK_THEME.clone_into(&mut self.appearance.dark_theme);
+        }
+        if !crate::theme::theme_key_exists(&self.appearance.light_theme) {
+            crate::theme::DEFAULT_LIGHT_THEME.clone_into(&mut self.appearance.light_theme);
+        }
+    }
+
     pub fn validated(mut self) -> Result<Self, ConfigError> {
         // Iteration 153 one-time default flip. A config written before the flip has no
         // `vt_engine_explicit` key, so it parses `false` and follows the build default. A user
@@ -1395,6 +1549,12 @@ impl AppConfig {
             );
         if !self.appearance.typography_customized && self.terminal.font_size >= 11.5 {
             self.terminal.font_size = 10.0;
+        }
+        self.migrate_appearance();
+        if let Ok(value) = std::env::var("NEXUS_SCROLL_MODE")
+            && let Some(mode) = ScrollMode::from_name(&value)
+        {
+            self.terminal.scroll_mode = mode;
         }
         self.appearance.window_opacity = self.appearance.window_opacity.clamp(0.25, 1.0);
         if self.appearance.ui_font_family.trim().is_empty() {
@@ -1946,19 +2106,68 @@ keep_command_bar_for_short_commands = false
     }
 
     #[test]
-    fn iteration_148_appearance_defaults_to_horizon_and_keeps_legacy_names() {
+    fn iteration_154_defaults_use_merino_and_line_scrolling() {
         let config = AppConfig::default();
-        assert_eq!(config.appearance.theme, "horizon");
+        assert!(config.appearance.theme.is_empty());
+        assert_eq!(config.appearance.appearance_mode, AppearanceMode::System);
+        assert_eq!(config.appearance.dark_theme, "merino-dark");
+        assert_eq!(config.appearance.light_theme, "merino-light");
+        assert_eq!(config.terminal.scroll_mode, ScrollMode::Line);
+        assert!(!config.appearance.sync_with_os);
         assert!(!config.appearance.vertical_tabs);
         assert!((config.appearance.vertical_tabs_width - 200.0).abs() < f32::EPSILON);
         assert!(!config.skills.enabled);
         assert_eq!(
-            crate::theme::ThemeId::from_name(&config.appearance.theme),
-            crate::theme::ThemeId::Horizon
-        );
-        assert_eq!(
             crate::theme::ThemeId::from_name("nexus-eva-dim"),
             crate::theme::ThemeId::Legacy
+        );
+    }
+
+    #[test]
+    fn iteration_154_legacy_theme_migrates_into_the_matching_slot() {
+        let mut config = AppConfig::default();
+        config.appearance.theme = "horizon".to_owned();
+        let config = config.validated().expect("legacy horizon config");
+        assert_eq!(config.appearance.dark_theme, "horizon");
+        assert_eq!(config.appearance.appearance_mode, AppearanceMode::Dark);
+        assert!(config.appearance.theme.is_empty());
+        assert!(!config.appearance.sync_with_os);
+
+        let mut config = AppConfig::default();
+        config.appearance.theme = "horizon-bright".to_owned();
+        config.appearance.sync_with_os = true;
+        let config = config.validated().expect("legacy bright config");
+        assert_eq!(config.appearance.light_theme, "horizon-bright");
+        assert_eq!(config.appearance.appearance_mode, AppearanceMode::System);
+    }
+
+    #[test]
+    fn iteration_154_unknown_legacy_theme_keeps_the_legacy_palette() {
+        let mut config = AppConfig::default();
+        config.appearance.theme = "some-removed-theme".to_owned();
+        let config = config.validated().expect("unknown legacy theme config");
+        assert_eq!(config.appearance.dark_theme, "nexus-eva-dim");
+        assert_eq!(config.appearance.appearance_mode, AppearanceMode::Dark);
+    }
+
+    #[test]
+    fn iteration_154_theme_keys_resolve_for_system_light_and_dark() {
+        let mut config = AppConfig::default();
+        config.appearance.dark_theme = "porcelain-morning".to_owned();
+        config.appearance.light_theme = "buttercream-diner".to_owned();
+        config.appearance.appearance_mode = AppearanceMode::System;
+        assert_eq!(
+            config.appearance.resolved_theme_key(true),
+            "porcelain-morning"
+        );
+        assert_eq!(
+            config.appearance.resolved_theme_key(false),
+            "buttercream-diner"
+        );
+        config.appearance.appearance_mode = AppearanceMode::Light;
+        assert_eq!(
+            config.appearance.resolved_theme_key(true),
+            "buttercream-diner"
         );
     }
 

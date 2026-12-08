@@ -448,8 +448,7 @@ fn path_match_score(query: &str, relative_path: &Path) -> Option<i64> {
     let leaf = relative_path
         .file_name()
         .and_then(|value| value.to_str())
-        .map(str::to_lowercase)
-        .unwrap_or_default();
+        .map_or_else(String::new, str::to_lowercase);
     let stem = relative_path
         .file_stem()
         .and_then(|value| value.to_str())

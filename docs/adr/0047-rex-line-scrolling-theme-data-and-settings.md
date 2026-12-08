@@ -1,0 +1,156 @@
+# ADR 0047 — Rex-grade line scrolling, theme data and the Settings surface
+
+- **Status:** accepted (iteration 154)
+- **Date:** 2026-12-08
+- **Supersedes:** none
+- **Related:** ADR 0041 (theme registry), ADR 0042 (line-exact timeline), ADR 0044 (Rex chrome),
+  iteration 154 working document and report
+
+## Context
+
+Iteration 154 had to close three product gaps against Rex:
+
+1. terminal scrolling moved by pixels, so every rest position could show a clipped top or bottom
+   row and a trackpad swipe felt opposite to the familiar terminal direction;
+2. themes lived partly in Rust and there was no dark/light pair or default;
+3. Settings did not read as a Rex screen: no theme rails, no interface-mode cards and no
+   typography preview block.
+
+The implementation keeps one scroll model (`ListState`, ADR 0042), one theme registry
+(`nexus-domain::theme`, ADR 0041) and the full-window Settings fallback chosen for this iteration.
+
+## Decision
+
+### 1. Line scrolling is the default, pixel smoothness is opt-in
+
+`TerminalConfig::scroll_mode` is `Line` by default. A capture-phase `window.on_mouse_event`
+listener on the timeline consumes wheel events in line mode and returns `false` in `Smooth` mode,
+where gpui's native pixel scroll stays untouched. `NEXUS_SCROLL_MODE=smooth|line` is a support
+override.
+
+`line_scroll_step` quantizes the pixel delta to whole visual rows and carries the sub-row
+remainder between events, so momentum frames keep accumulating. A notched wheel reports lines and
+is multiplied by three rows; a trackpad reports pixels and keeps its native momentum.
+
+The step is returned in `ListState::scroll_by` units: **negative moves toward earlier history**.
+GPUI's native list handler computes `new_scroll_top = scroll_top - delta.y`, so a wheel-up gesture
+is a negative relative step. The first implementation forwarded the delta without the sign flip
+and scrolled opposite to every other gpui list; iteration 154's closing pass fixes that.
+
+### 2. The viewport is an integer number of rows
+
+`timeline_row_viewport` stores the timeline height measured by the overlay canvas, rounded down to
+a whole number of rows. The virtual list is rendered with that explicit height and `flex_none`;
+the card keeps the sub-row remainder as a bottom inset instead of stretching the list into a
+clipped row. Because the height is measured from the container, not from the list, shrinking the
+list cannot feed the measurement back.
+
+Consequences:
+
+- a bottom-pinned tail starts on a row boundary and leaves the remainder below the last row;
+- a row only appears when the height grows past the next row boundary, matching Rex;
+- Blocks mode keeps its top-aligned short-content layout (empty space below); the classic/capture
+  surface is a different render path and is untouched, so its own alignment is preserved.
+
+### 3. The tail and explicit jumps snap to the first visible row
+
+The bottom sentinel has no viewport-top anchor. `schedule_row_snap` arms a two-pass snap whenever
+the pane pins to the tail, submits a command, reveals a block footer or resizes the viewport. The
+second pass converts the sentinel through `timeline_drag_scroll_anchor()` and calls
+`scroll_to(anchor.item_ix, 0)`, putting the first visible item's top at the viewport top. All
+subsequent output rows are row-height items, so they land on the grid.
+
+Non-tail wheel steps use `snap_scroll_offset`, which rounds the offset inside an item down to the
+row grid. This matters because block headers and footers have arbitrary heights, so item tops are
+not globally row-aligned.
+
+`timeline_at_tail` accepts the sub-row inset (and the short block footer) as the tail. Without that
+slack, the snapped position would look "scrolled up" to the new-output follower and auto-follow
+would stop after the first gesture.
+
+### 4. Themes are data, with a dark/light pair and a system mode
+
+`assets/themes/nexus-themes.json` (`nexus-terminal-themes/1`) is the only runtime source: the three
+historical palettes followed by the 41 Rex themes, each with UI tokens, terminal tokens and 16 ANSI
+colors. `scripts/port-rex-themes.py` regenerates it deterministically from the Rex export and keeps
+edited legacy entries.
+
+`nexus-domain::theme` embeds the file with `include_str!`, parses it once into a `OnceLock`, and
+exposes `theme_list`, `theme_by_key` and `set_active_theme_key`. Parsed key/name strings are leaked
+once (bounded, 88 short strings) so `Theme` stays `Copy` and accessors remain allocation-free.
+
+`AppearanceConfig` gains `appearance_mode` (`system|light|dark`), `dark_theme` and `light_theme`.
+The default pair is `merino-dark`/`merino-light`. The old `theme`/`sync_with_os` keys are read once,
+mapped into the matching slot and cleared; an unknown legacy value keeps the Legacy palette. In
+System mode the window appearance selects the slot; choosing a theme never forces the mode.
+
+### 5. Settings follows Rex
+
+The Settings tab is gone; Settings is a full-window screen with a slim titlebar and the Settings
+section removed from the tab strip. The sidebar uses 12 white SVG icons on saturated gradient tiles
+interpolated with `gpui::ColorSpace::Oklab`. The Appearance section uses three large interface-mode
+cards with miniature window previews, an accent ring and a caption (System/Light/Dark), replacing the
+segmented pill row.
+
+Themes are two horizontal rails (Light Mode, Dark Mode) with large live preview cards (`Aa`, a
+terminal thumbnail, ten ANSI dots), a visible horizontal scrollbar and an accent ring on the active
+card. The default theme sorts first, Rex themes follow alphabetically and the three compatibility
+palettes sit last.
+
+The Terminal section has a Rex typography block: a searchable font chooser, Font style / Font size /
+Weight / Line height columns and a live terminal preview in the configured face and active theme.
+
+Pane chrome is rounded to 10 px with a background gutter and an invisible divider. The pane header
+is a fixed 28 px slot: controls render only for the focused pane or the pane under the pointer, and
+inactive non-hovered panes keep an empty strip so hovering never reflows the PTY. The Blocks/Classic
+label shows the **current** mode.
+
+## Measurements
+
+The scroll sample below comes from the real visual harness on a 20 000-line `seq` session. The
+harness gained an in-app `scroll:X,Y,DX,DY[,lines]` input that dispatches a real `ScrollWheelEvent`
+without OS Accessibility permissions.
+
+| Metric | Value |
+|---|---|
+| A single 120 px event at the tail | 10 rows (row height 12), no anchor jump |
+| Eight 120 px events | 80 rows |
+| `render_average_ms` (steady scroll sample) | 0.038–0.052 |
+| `render_max_ms` (steady scroll sample) | ≈0.1 |
+| Live trackpad stream during the run | `19963` → `18852` → later events; rows aligned |
+
+Direction is verified twice: `line_scroll_step` pins the sign against GPUI's `scroll_top - delta.y`
+convention, and the in-app wheel input moves the viewport toward earlier history for a positive
+delta. A live trackpad stream during the same run reproduced the same direction and kept every row
+aligned.
+
+Visual evidence: `/tmp/nexus-visual-154z/tail.png` shows `19963` fully visible at the top and
+`20000` fully visible at the bottom of a 20 000-line session.
+
+## Consequences
+
+- Trackpads and notched wheels now scroll in the same direction as every other gpui list and as
+  conventional terminals.
+- Line mode never rests with a clipped row at the top or bottom of the viewport. The only content
+  allowed in the bottom inset is a short block footer, which is chrome rather than output.
+- Resizing changes the row count only when the viewport crosses a row boundary.
+- Smooth mode still exists, but inside the row-quantized viewport; switching back to line mode
+  snaps on the next wheel event.
+- Drag scrolling and keyboard paging remain pixel-based; they do not snap at rest. This is a known
+  limitation, not a regression.
+- The classic/capture surface keeps its own alignment and scrolling; the row grid is a timeline
+  (Blocks) property.
+- A separate Settings window remains deferred to **158-A**. Iteration 154 ships the full-window
+  fallback: `Cmd+,` swaps `WorkspaceScreen::Settings` into the main window, the tab is gone, and
+  Done/Esc returns to the terminal. 158-A extracts `SettingsView`, opens a real second window,
+  moves config to a shared store and adds a harness window selector; the current screen stays as
+  the headless fallback. The plan and acceptance criteria live in
+  `docs/working/nexus-terminal-iteration-158-working.md`.
+
+## Rollback
+
+1. Set `NEXUS_SCROLL_MODE=smooth` for a single session; no rebuild.
+2. Revert `timeline_row_viewport`/`schedule_row_snap` to the plain `scroll_to_end` path if the
+   viewport inset is undesirable; the theme work is independent.
+3. Theme data can be regenerated with `scripts/port-rex-themes.py`; the registry tolerates missing
+   entries by falling back to the Legacy palette.

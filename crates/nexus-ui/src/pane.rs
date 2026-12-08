@@ -25,12 +25,13 @@ use crate::{
 use alacritty_terminal::index::Point as AlacPoint;
 use alacritty_terminal::term::TermMode;
 use gpui::{
-    AnyElement, App, Bounds, ClipboardItem, ContentMask, Context, DragMoveEvent, Entity,
-    EntityInputHandler, ExternalPaths, FocusHandle, FontId, FontWeight, GlyphId, HighlightStyle,
-    Hsla, IntoElement, KeyDownEvent, Keystroke, ListAlignment, ListOffset, ListState, Modifiers,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle,
-    ScrollWheelEvent, SharedString, Subscription, Task, TextRun, UniformListScrollHandle, Window,
-    bounds, canvas, deferred, div, fill, font, list, point, prelude::*, px, size, uniform_list,
+    AnyElement, App, Bounds, ClipboardItem, ContentMask, Context, DispatchPhase, DragMoveEvent,
+    Entity, EntityInputHandler, ExternalPaths, FocusHandle, FontId, FontWeight, GlyphId,
+    HighlightStyle, Hsla, IntoElement, KeyDownEvent, Keystroke, ListAlignment, ListOffset,
+    ListState, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    Render, ScrollHandle, ScrollWheelEvent, SharedString, Subscription, Task, TextRun,
+    UniformListScrollHandle, Window, bounds, canvas, deferred, div, fill, font, list, point,
+    prelude::*, px, size, uniform_list,
 };
 use gpui_base::input::{InputBaseState, InputModeKind};
 use gpui_component::input::{
@@ -1170,6 +1171,43 @@ impl TerminalFontVariant {
             italic: style.italic,
         }
     }
+}
+
+/// Quantize a pixel wheel delta to whole visual rows and carry the sub-row remainder.
+///
+/// The returned step is in [`ListState::scroll_by`] units: negative moves toward earlier history
+/// and positive moves toward the tail, matching GPUI's native wheel handler. `precise` is true
+/// for trackpad pixel deltas and false for classic notched wheels, where one reported line is a
+/// deliberate three-row step. Kept free of UI state so the behaviour is covered by a unit test.
+/// Round a scroll offset inside an item down to a whole visual row.
+///
+/// Item tops are not necessarily row-aligned (a block header or footer has an arbitrary
+/// height), so the snap has to preserve the phase of the item itself.
+fn snap_scroll_offset(offset: Pixels, row: Pixels) -> Pixels {
+    let row_px = f32::from(row);
+    if row_px <= 0.0 {
+        return offset;
+    }
+    let remainder = f32::from(offset) % row_px;
+    if remainder == 0.0 {
+        offset
+    } else {
+        offset - px(remainder)
+    }
+}
+
+fn line_scroll_step(remainder: f32, delta: Pixels, row: Pixels, precise: bool) -> (f32, Pixels) {
+    let row_px = f32::from(row);
+    if row_px <= 0.0 {
+        return (remainder, px(0.0));
+    }
+    let delta = if precise { delta } else { delta * 3.0 };
+    let total = remainder + f32::from(delta);
+    let rows = (total / row_px).trunc();
+    // GPUI's native list subtracts a positive wheel delta from the scroll top, so a wheel-up
+    // gesture (positive delta) must become a negative `scroll_by` step. Keeping the sign here
+    // means trackpads scroll in the same direction as every other gpui list.
+    (total - rows * row_px, row * -rows)
 }
 
 #[cfg(test)]
@@ -3824,6 +3862,8 @@ struct PanePerformanceMetrics {
     terminal_model_revision_after_snapshot: u64,
     terminal_revision_changed_during_snapshot: u64,
     output_damage_rows: u64,
+    scroll_events: u64,
+    scroll_rows: u64,
     last_item_count: usize,
     materialized_items: usize,
     visible_items: usize,
@@ -3905,6 +3945,8 @@ impl Default for PanePerformanceMetrics {
             snapshot_unchanged_presentation_updates: 0,
             snapshot_semantic_refreshes: 0,
             snapshot_output_only_updates: 0,
+            scroll_events: 0,
+            scroll_rows: 0,
             terminal_frame_requests: 0,
             terminal_frame_requests_coalesced: 0,
             terminal_wakeup_output: 0,
@@ -4393,6 +4435,8 @@ impl PanePerformanceMetrics {
                 terminal_model_revision_after_snapshot = self.terminal_model_revision_after_snapshot,
                 terminal_revision_changed_during_snapshot = self.terminal_revision_changed_during_snapshot,
                 output_damage_rows = self.output_damage_rows,
+                scroll_events = self.scroll_events,
+                scroll_rows = self.scroll_rows,
                 pty_cols = dimensions.map_or(0, |value| value.cols),
                 pty_rows = dimensions.map_or(0, |value| value.rows),
                 "pane performance sample"
@@ -4485,6 +4529,8 @@ impl PanePerformanceMetrics {
                 terminal_paint_revision = self.terminal_paint_revision,
                 terminal_model_revision_after_snapshot = self.terminal_model_revision_after_snapshot,
                 terminal_revision_changed_during_snapshot = self.terminal_revision_changed_during_snapshot,
+                scroll_events = self.scroll_events,
+                scroll_rows = self.scroll_rows,
                 "pane performance sample"
             );
         }
@@ -4928,6 +4974,14 @@ pub struct PaneView {
     pending_timeline_pointer_origin: Option<Point<Pixels>>,
     timeline_scroll: ScrollHandle,
     timeline_list: ListState,
+    /// Sub-row pixels carried between wheel events in `line` scroll mode.
+    line_scroll_remainder: f32,
+    /// Available timeline height rounded down to whole visual rows. The list is shorter than
+    /// the card by less than one row, so a bottom-pinned tail always starts on a row boundary
+    /// and the remainder becomes the Rex-style bottom inset instead of a clipped line.
+    timeline_row_viewport: Option<Pixels>,
+    /// Countdown that lets a pending programmatic scroll paint before the row snap measures it.
+    row_snap_passes: u8,
     timeline_virtual_model: Rc<RefCell<TimelineVirtualModel>>,
     timeline_viewport_pipeline: Rc<RefCell<TimelineViewportPipeline>>,
     performance_metrics: PanePerformanceMetrics,
@@ -5362,8 +5416,7 @@ impl PaneView {
             .and_then(|context| WorkspaceBootstrapRuntime::new(context.startup.clone()));
         let archived_draft = archived_state
             .as_ref()
-            .map(|(_, draft)| draft.clone())
-            .unwrap_or_default();
+            .map_or_default(|(_, draft)| draft.clone());
         let mut initial_snapshot = archived_state.as_ref().map_or_else(
             || ProjectionSnapshot::empty(nexus_domain::PaneId::new()),
             |(snapshot, _)| snapshot.clone(),
@@ -5495,6 +5548,9 @@ impl PaneView {
                     config.terminal.line_height,
                 ),
             ),
+            line_scroll_remainder: 0.0,
+            timeline_row_viewport: None,
+            row_snap_passes: 0,
             timeline_virtual_model: Rc::new(RefCell::new(TimelineVirtualModel::default())),
             timeline_viewport_pipeline: Rc::new(RefCell::new(TimelineViewportPipeline::default())),
             performance_metrics: PanePerformanceMetrics::default(),
@@ -9010,7 +9066,7 @@ impl PaneView {
             let remote_receivers = uuid::Uuid::parse_str(host_id)
                 .ok()
                 .map(SshHostId)
-                .map(|host_id| {
+                .map_or_default(|host_id| {
                     [
                         (".bash_history", ShellHistorySource::Bash),
                         (".zsh_history", ShellHistorySource::Zsh),
@@ -9024,8 +9080,7 @@ impl PaneView {
                             .map(|receiver| (source, path, receiver))
                     })
                     .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
+                });
             let task = cx.spawn_in(window, async move |this, cx| {
                 let mut commands = Vec::new();
                 if let Ok(Ok(result)) = receiver.recv_async().await {
@@ -12525,8 +12580,7 @@ impl PaneView {
         let mut active_match_ids = self
             .overlay
             .as_ref()
-            .map(|overlay| workspace_search_active_match_ids(&overlay.picker))
-            .unwrap_or_default();
+            .map_or_default(|overlay| workspace_search_active_match_ids(&overlay.picker));
         active_match_ids.insert(path.clone(), next_id);
         let items =
             workspace_search_overlay_items(&self.workspace_search_matches, &active_match_ids);
@@ -13093,6 +13147,154 @@ impl PaneView {
         // The first line is the only content edge for an upward drag; stop the loop instead of
         // ticking a no-op every frame (the tail edge is handled above).
         !(step < px(0.0) && drag_scroll_reached_top(after.item_ix, after.offset_in_item))
+    }
+
+    /// Consume a wheel gesture in `line` mode: accumulate pixels, move the timeline by whole
+    /// visual rows and carry the remainder into the next event. Momentum frames arrive as
+    /// ordinary `Moved` events on macOS, so the visible offset stays row-aligned throughout the
+    /// gesture without a timer or a gpui patch. Returns `false` when smooth mode should keep the
+    /// native pixel scroll.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn handle_line_wheel(&mut self, event: &ScrollWheelEvent, cx: &mut Context<Self>) -> bool {
+        if self.config.terminal.scroll_mode != nexus_domain::config::ScrollMode::Line
+            || self.overlay.is_some()
+            || self.open_block_menu.is_some()
+        {
+            return false;
+        }
+        let row = self.timeline_row_height();
+        let row_px = f32::from(row);
+        if row_px <= 0.0 {
+            return false;
+        }
+        // A classic notched wheel reports lines; one notch is a deliberate three-row step.
+        // Trackpads report pixels and keep their native momentum.
+        let (remainder, step) = line_scroll_step(
+            self.line_scroll_remainder,
+            event.delta.pixel_delta(row).y,
+            row,
+            event.delta.precise(),
+        );
+        self.line_scroll_remainder = remainder;
+        if step == px(0.0) {
+            return true;
+        }
+        // An explicit wheel gesture is user navigation: the tail follow that the newest output
+        // requested must not pull the viewport back while the gesture is in flight. Without
+        // this, the render that `cx.notify()` schedules sees the previous frame's tail bounds
+        // and calls `scroll_to_end` again, so a trackpad gesture at the tail appears stuck.
+        self.pending_scroll_to_tail = false;
+        self.pending_submission_scroll_to_tail = false;
+
+        let item_count = self.timeline_list.item_count();
+        let top = self.timeline_list.logical_scroll_top();
+        if top.item_ix >= item_count {
+            // The tail sentinel has no viewport-top anchor; convert it before the relative step
+            // or an upward gesture lands a viewport below the true position and snaps back.
+            // Anchor at a row boundary so the first line is not left half-clipped at rest.
+            if step < px(0.0)
+                && let Some(anchor) = self.timeline_drag_scroll_anchor()
+            {
+                self.timeline_list.scroll_to(ListOffset {
+                    item_ix: anchor.item_ix,
+                    offset_in_item: px(0.0),
+                });
+            }
+        } else {
+            // Smooth scrolling and click-to-focus can leave a sub-row phase. Snap it here so
+            // every rest position in line mode lands on a whole visual row.
+            let snapped = snap_scroll_offset(top.offset_in_item, row);
+            if snapped != top.offset_in_item {
+                self.timeline_list.scroll_to(ListOffset {
+                    item_ix: top.item_ix,
+                    offset_in_item: snapped,
+                });
+            }
+        }
+        let before = self.timeline_list.logical_scroll_top();
+        self.timeline_list.scroll_by(step);
+        let after = self.timeline_list.logical_scroll_top();
+        let moved =
+            after.item_ix != before.item_ix || after.offset_in_item != before.offset_in_item;
+        self.performance_metrics.scroll_events =
+            self.performance_metrics.scroll_events.saturating_add(1);
+        if moved {
+            self.performance_metrics.scroll_rows = self
+                .performance_metrics
+                .scroll_rows
+                .saturating_add((step / row).abs() as u64);
+            cx.notify();
+        }
+        true
+    }
+
+    /// Request a row-grid snap after a programmatic scroll. Two passes let the list paint its
+    /// pending tail/reveal offset first, so the visible anchor is measured on the new frame.
+    fn schedule_row_snap(&mut self) {
+        self.row_snap_passes = 2;
+    }
+
+    /// Remember the usable timeline height rounded down to whole rows. The measured height is
+    /// the container, not the list, so shrinking the list cannot feed back into the measurement.
+    fn note_timeline_row_viewport(&mut self, available: Pixels, cx: &mut Context<Self>) {
+        let row = self.timeline_row_height();
+        let row_px = f32::from(row);
+        let available_px = f32::from(available);
+        if row_px <= 0.0 || available_px <= 0.0 {
+            return;
+        }
+        let rows = (available_px / row_px).floor().max(1.0);
+        let quantized = px(rows * row_px);
+        if self.timeline_row_viewport != Some(quantized) {
+            self.timeline_row_viewport = Some(quantized);
+            self.schedule_row_snap();
+            cx.notify();
+        }
+    }
+
+    /// Consume one scheduled snap pass. The tail sentinel is converted to the first visible
+    /// item, whose top becomes the viewport top; every row below it is then fully visible and
+    /// the sub-row remainder stays below the list as the Rex-style bottom inset.
+    fn maybe_snap_timeline_rows(&mut self, cx: &mut Context<Self>) {
+        if self.row_snap_passes == 0 {
+            return;
+        }
+        self.row_snap_passes -= 1;
+        if self.row_snap_passes > 0 {
+            cx.notify();
+            return;
+        }
+        if self.config.terminal.scroll_mode != nexus_domain::config::ScrollMode::Line {
+            return;
+        }
+        let row = self.timeline_row_height();
+        if f32::from(row) <= 0.0 {
+            return;
+        }
+        let item_count = self.timeline_list.item_count();
+        if item_count == 0 {
+            return;
+        }
+        let top = self.timeline_list.logical_scroll_top();
+        let (item_ix, offset, snapped) = if top.item_ix >= item_count {
+            let Some(anchor) = self.timeline_drag_scroll_anchor() else {
+                return;
+            };
+            (anchor.item_ix, anchor.offset_in_item, px(0.0))
+        } else {
+            (
+                top.item_ix,
+                top.offset_in_item,
+                snap_scroll_offset(top.offset_in_item, row),
+            )
+        };
+        if snapped != offset {
+            self.timeline_list.scroll_to(ListOffset {
+                item_ix,
+                offset_in_item: snapped,
+            });
+            cx.notify();
+        }
     }
 
     fn timeline_row_height(&self) -> Pixels {
@@ -15420,6 +15622,7 @@ impl PaneView {
             self.pending_scroll_to_tail = false;
             if let Some(offset) = exact_timeline_tail_offset(self.timeline_list.item_count()) {
                 self.timeline_list.scroll_to(offset);
+                self.schedule_row_snap();
             }
             cx.notify();
             return;
@@ -15431,6 +15634,7 @@ impl PaneView {
             self.pending_block_footer_reveal = None;
             self.pending_block_footer_reveal_passes = 0;
             self.timeline_list.scroll_to_reveal_item(footer_index);
+            self.schedule_row_snap();
         } else {
             // `ListState::scroll_to_reveal_item` depends on variable-height measurements. A
             // footer beyond the current materialized window may therefore have no useful height
@@ -15441,6 +15645,7 @@ impl PaneView {
                 item_ix: staging_index,
                 offset_in_item: px(0.0),
             });
+            self.schedule_row_snap();
             self.pending_block_footer_reveal = Some(block_id);
             self.pending_block_footer_reveal_passes = 0;
         }
@@ -15472,6 +15677,7 @@ impl PaneView {
 
         let footer_measured = self.timeline_list.bounds_for_item(footer_index).is_some();
         self.timeline_list.scroll_to_reveal_item(footer_index);
+        self.schedule_row_snap();
         if footer_measured || self.pending_block_footer_reveal_passes >= 2 {
             self.pending_block_footer_reveal = None;
             self.pending_block_footer_reveal_passes = 0;
@@ -15492,8 +15698,12 @@ impl PaneView {
         let last_index = item_count.saturating_sub(1);
         let viewport = self.timeline_list.viewport_bounds();
         if let Some(bounds) = self.timeline_list.bounds_for_item(last_index) {
+            // Line mode pins the viewport to a row boundary, leaving less than one row (plus a
+            // short block footer) below the list. That inset is still the tail; without the
+            // slack, new output would stop following after the first wheel gesture.
+            let slack = self.timeline_row_height().max(px(16.0));
             return bounds.origin.y + bounds.size.height
-                <= viewport.origin.y + viewport.size.height + px(1.0);
+                <= viewport.origin.y + viewport.size.height + slack;
         }
         if self
             .timeline_viewport_pipeline
@@ -15506,6 +15716,7 @@ impl PaneView {
     }
 
     fn render_timeline(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let wheel_pane = cx.entity().downgrade();
         if std::env::var_os("NEXUS_LEGACY_TIMELINE").is_some() {
             return self.render_legacy_timeline(window, cx).into_any_element();
         }
@@ -15552,6 +15763,7 @@ impl PaneView {
             self.timeline_list.scroll_to(offset);
             self.pending_submission_scroll_to_tail = false;
             self.pending_scroll_to_tail = false;
+            self.schedule_row_snap();
         }
         if self.pending_scroll_to_tail {
             if item_count > 0 && !self.timeline_at_tail() {
@@ -15561,6 +15773,7 @@ impl PaneView {
                 // count and lets the layout pass walk backwards from a growing tail; that is the
                 // exact-bottom contract the jump button and new-output following need.
                 self.timeline_list.scroll_to_end();
+                self.schedule_row_snap();
             }
             self.pending_scroll_to_tail = false;
         }
@@ -15665,7 +15878,7 @@ impl PaneView {
                 .clone(),
             fallback_item_height,
         );
-        let virtual_list = list(list_state, move |index, window, cx: &mut App| {
+        let mut virtual_list = list(list_state, move |index, window, cx: &mut App| {
             let (item, output_presentation) = {
                 let model = model.borrow();
                 let mut viewport = viewport_pipeline.borrow_mut();
@@ -15748,6 +15961,9 @@ impl PaneView {
         .flex_1()
         .w_full()
         .min_h_0();
+        if let Some(height) = self.timeline_row_viewport {
+            virtual_list = virtual_list.h(height).flex_none();
+        }
         let terminal_viewport_scene = render_terminal_viewport_scene_overlay(
             Rc::clone(&self.timeline_viewport_pipeline),
             Arc::clone(&render_state),
@@ -15946,6 +16162,46 @@ impl PaneView {
                         ))
                     })
                     .child(virtual_list)
+                    // Capture-phase owner for Rex-style line scrolling. The list registers its
+                    // own bubble listener during prepaint; capture runs first, so consuming the
+                    // event here keeps gpui's pixel scroll from also applying. In smooth mode
+                    // the handler returns false and the native list behaviour is unchanged.
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, (), window, cx| {
+                                if let Some(pane) = wheel_pane.upgrade() {
+                                    pane.update(cx, |this, cx| {
+                                        this.note_timeline_row_viewport(bounds.size.height, cx);
+                                        this.maybe_snap_timeline_rows(cx);
+                                    });
+                                }
+                                let pane = wheel_pane.clone();
+                                window.on_mouse_event(
+                                    move |event: &ScrollWheelEvent,
+                                          phase: DispatchPhase,
+                                          _window,
+                                          cx| {
+                                        if phase != DispatchPhase::Capture
+                                            || !bounds.contains(&event.position)
+                                        {
+                                            return;
+                                        }
+                                        let consumed = pane
+                                            .update(cx, |this, cx| {
+                                                this.handle_line_wheel(event, cx)
+                                            })
+                                            .unwrap_or(false);
+                                        if consumed {
+                                            cx.stop_propagation();
+                                        }
+                                    },
+                                );
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
                     .child(terminal_viewport_scene)
                     .child(
                         Scrollbar::vertical(&timeline_scrollbar_handle)
@@ -20235,21 +20491,18 @@ impl PaneView {
         let warning = snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.warning.clone());
-        let files = snapshot
-            .as_ref()
-            .map(|snapshot| {
-                snapshot
-                    .files
-                    .iter()
-                    .map(|file| GitReviewFileEntry {
-                        path: file.display_path().display().to_string(),
-                        status: file.status,
-                        additions: file.additions,
-                        deletions: file.deletions,
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        let files = snapshot.as_ref().map_or_default(|snapshot| {
+            snapshot
+                .files
+                .iter()
+                .map(|file| GitReviewFileEntry {
+                    path: file.display_path().display().to_string(),
+                    status: file.status,
+                    additions: file.additions,
+                    deletions: file.deletions,
+                })
+                .collect::<Vec<_>>()
+        });
         let diff_rows = self.git_review_render_rows.clone();
 
         let diff_view: AnyElement = match selected_file.as_ref() {
@@ -21100,8 +21353,7 @@ fn render_timeline_virtual_block_header(
     let filter_query = state
         .search_queries
         .get(&id)
-        .map(|query| query.trim())
-        .unwrap_or_default();
+        .map_or_default(|query| query.trim());
     let filter_requested = !filter_query.is_empty();
     let filter_case_sensitive = state.filter_case_sensitive.contains(&id);
     let filter_regex = state.filter_regex.contains(&id);
@@ -24496,11 +24748,7 @@ fn render_git_diff_line(
                 .border_color(Palette::border())
                 .text_size(px(9.0))
                 .text_color(Palette::faint())
-                .child(
-                    line.old_line
-                        .map(|line| line.to_string())
-                        .unwrap_or_default(),
-                ),
+                .child(line.old_line.map_or_default(|line| line.to_string())),
         )
         .child(
             div()
@@ -24514,11 +24762,7 @@ fn render_git_diff_line(
                 .border_color(Palette::border())
                 .text_size(px(9.0))
                 .text_color(Palette::faint())
-                .child(
-                    line.new_line
-                        .map(|line| line.to_string())
-                        .unwrap_or_default(),
-                ),
+                .child(line.new_line.map_or_default(|line| line.to_string())),
         )
         .child(
             div()
@@ -24764,8 +25008,7 @@ fn completion_item(candidate: CompletionCandidate) -> OverlayItem {
         secondary: candidate
             .description
             .as_ref()
-            .map(ToString::to_string)
-            .unwrap_or_default(),
+            .map_or_default(ToString::to_string),
         badge,
         badge_tone: OverlayBadgeTone::Neutral,
         payload: OverlayPayload::Completion(candidate),
@@ -25934,8 +26177,7 @@ fn typed_directory_prefix(value: &str) -> &str {
 fn file_name_query(value: &str) -> String {
     Path::new(strip_matching_quotes(value))
         .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default()
+        .map_or_default(|name| name.to_string_lossy().into_owned())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -33126,5 +33368,30 @@ mod tests {
         )
         .expect("DECSET 1003 reports motion with a button");
         assert_eq!(String::from_utf8(dragged).unwrap(), "\x1b[<34;4;2M");
+    }
+
+    #[test]
+    fn iteration_154_line_scroll_quantizes_and_carries_remainder() {
+        let row = px(16.0);
+        assert_eq!(
+            super::line_scroll_step(0.0, px(5.0), row, true),
+            (5.0, px(0.0))
+        );
+        assert_eq!(
+            super::line_scroll_step(5.0, px(13.0), row, true),
+            (2.0, px(-16.0))
+        );
+        assert_eq!(
+            super::line_scroll_step(0.0, px(16.0), row, false),
+            (0.0, px(-48.0))
+        );
+        assert_eq!(
+            super::line_scroll_step(10.0, px(-32.0), row, true),
+            (-6.0, px(16.0))
+        );
+        // Item-internal offsets snap down to the row grid; a zero row is a no-op.
+        assert_eq!(super::snap_scroll_offset(px(31.0), row), px(16.0));
+        assert_eq!(super::snap_scroll_offset(px(32.0), row), px(32.0));
+        assert_eq!(super::snap_scroll_offset(px(7.0), px(0.0)), px(7.0));
     }
 }

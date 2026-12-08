@@ -8,6 +8,7 @@ packaging errors before the Rust toolchain is invoked.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import plistlib
 import re
@@ -450,6 +451,101 @@ def iteration_153_contracts() -> None:
     for marker in ("terminal-vt-engine-toggle", "VtEngineKind", "libghostty-vt engine"):
         if marker not in workspace:
             fail(f"iteration-153 contract: Settings engine marker lost ({marker!r})")
+
+
+def iteration_154_contracts() -> None:
+    """Guard the Rex-feel pass: line scrolling, the theme data file, and the settings screens."""
+    config = (ROOT / "crates/nexus-domain/src/config.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in (
+        "pub enum ScrollMode",
+        "scroll_mode",
+        "NEXUS_SCROLL_MODE",
+        "pub enum AppearanceMode",
+        "appearance_mode",
+        "dark_theme",
+        "light_theme",
+    ):
+        if marker not in config:
+            fail(f"iteration-154 contract: config marker lost ({marker!r})")
+
+    theme = (ROOT / "crates/nexus-domain/src/theme.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in (
+        "include_str!",
+        "nexus-terminal-themes/1",
+        '"merino-dark"',
+        '"merino-light"',
+        "pub fn theme_list",
+        "pub fn theme_by_key",
+        "pub fn set_active_theme_key",
+    ):
+        if marker not in theme:
+            fail(f"iteration-154 contract: theme registry marker lost ({marker!r})")
+
+    theme_data = json.loads(
+        (ROOT / "assets/themes/nexus-themes.json").read_text(
+            encoding="utf-8", errors="replace"
+        )
+    )
+    if theme_data.get("schema") != "nexus-terminal-themes/1":
+        fail("iteration-154 contract: theme data schema changed")
+    entries = theme_data.get("themes", [])
+    legacy = {"nexus-eva-dim", "horizon", "horizon-bright"}
+    rex = [entry for entry in entries if entry.get("key") not in legacy]
+    if len(rex) != 41:
+        fail(f"iteration-154 contract: expected 41 Rex themes, found {len(rex)}")
+    keys = {entry.get("key") for entry in entries}
+    missing_legacy = legacy - keys
+    if missing_legacy:
+        fail(f"iteration-154 contract: compatibility palettes lost ({sorted(missing_legacy)!r})")
+    for entry in entries:
+        if entry.get("appearance") not in {"dark", "light"}:
+            fail(f"iteration-154 contract: theme {entry.get('key')!r} has no appearance")
+        if len(entry.get("terminal", {}).get("ansi", [])) != 16:
+            fail(f"iteration-154 contract: theme {entry.get('key')!r} lost its 16 ANSI colors")
+        if not entry.get("ui"):
+            fail(f"iteration-154 contract: theme {entry.get('key')!r} lost its UI tokens")
+
+    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in (
+        "line_scroll_step",
+        "handle_line_wheel",
+        "line_scroll_remainder",
+        "snap_scroll_offset",
+        "timeline_row_viewport",
+        "schedule_row_snap",
+    ):
+        if marker not in pane:
+            fail(f"iteration-154 contract: line scrolling marker lost ({marker!r})")
+
+    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in (
+        "render_theme_rail",
+        "theme-rail-dark",
+        "theme-rail-light",
+        "render_terminal_typography",
+        "appearance_mode_card",
+        "appearance_mode_preview",
+        "SettingsSection::Themes =>",
+        "settings_section_icon",
+        'if force_classic { "Classic" } else { "Blocks" }',
+    ):
+        if marker not in workspace:
+            fail(f"iteration-154 contract: settings marker lost ({marker!r})")
+
+    icons = sorted((ROOT / "crates/nexus-ui/assets/icons").glob("settings-*.svg"))
+    if len(icons) != 12:
+        fail(f"iteration-154 contract: expected 12 settings icons, found {len(icons)}")
+    for icon in icons:
+        if "<svg" not in icon.read_text(encoding="utf-8", errors="replace"):
+            fail(f"iteration-154 contract: {icon.relative_to(ROOT)} is not an SVG")
 
 
 def rust_source_sanity() -> None:
@@ -945,6 +1041,9 @@ def iteration_22_contracts() -> None:
     pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(encoding="utf-8", errors="replace")
     workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(encoding="utf-8", errors="replace")
     theme = (ROOT / "crates/nexus-ui/src/theme.rs").read_text(encoding="utf-8", errors="replace")
+    theme_data = (ROOT / "assets/themes/nexus-themes.json").read_text(
+        encoding="utf-8", errors="replace"
+    )
     transcript = (ROOT / "crates/nexus-terminal/src/transcript.rs").read_text(encoding="utf-8", errors="replace")
     domain_style = (ROOT / "crates/nexus-domain/src/style.rs").read_text(encoding="utf-8", errors="replace")
     domain_theme = (ROOT / "crates/nexus-domain/src/theme.rs").read_text(encoding="utf-8", errors="replace")
@@ -984,8 +1083,12 @@ def iteration_22_contracts() -> None:
     # Iteration 148 moved the literal token values into the domain theme registry; the shared
     # palette now delegates to `active_theme()`. Follow the values across both files so the
     # no-drift guarantee still covers the registry seam.
-    for marker in ("pub struct TerminalPalette", "0x007b_ad9b", "0x0017_e1dc"):
-        if marker not in domain_style and marker not in domain_theme:
+    for marker in ("pub struct TerminalPalette", "7bad9b", "17e1dc"):
+        if (
+            marker not in domain_style
+            and marker not in domain_theme
+            and marker not in theme_data
+        ):
             fail(f"iteration-22/47/119 contract: shared terminal palette lost marker {marker!r}")
     if "TerminalPalette::ansi" not in transcript:
         fail("iteration-119 contract: completed transcript no longer consumes the shared ANSI palette")
@@ -1284,6 +1387,7 @@ def main() -> int:
     iteration_151_contracts()
     iteration_152_contracts()
     iteration_153_contracts()
+    iteration_154_contracts()
     rust_source_sanity()
     required_assets()
     shell_syntax()

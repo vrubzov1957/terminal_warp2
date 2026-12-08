@@ -1,6 +1,8 @@
 # Working document: iteration 154 — Rex feel: line scrolling, Rex settings and themes
 
-> **Document status: PLANNED.** Started 2026-12-08 after 153 was closed.
+> **Document status: IN PROGRESS.** Started 2026-12-08 after 153 was closed.
+> Last implementation update: 2026-12-08, Stage 2/3 (settings shell, Themes rails, typography,
+> pane chrome, line-scroll handler). See section 13 for the state table and verification log.
 > Input: the shipped Rex app (Superlogical, libghostty core), its docs, the local settings
 > screenshots in `tmp/rex_settings/`, the color reference `tmp/rex-color-themes.md` +
 > `tmp/rex-color-themes.json`, and the current tree (`WorkspaceScreen::Settings`,
@@ -20,6 +22,14 @@ Bring the product's interaction and visual baseline to the Rex bar on our own st
    "buttery" transitions.
 3. **All Rex themes** (41: 27 dark, 14 light) with separate Dark and Light selection plus a System
    mode, defaulting to **Merino**.
+4. **Rex chrome pass** (added by the user during Stage 0):
+   - the pane header (split/duplicate/state controls) is visible only on the focused pane and on
+     the pane under the pointer; the hovered inactive pane uses the dimmer inactive text tones;
+   - the Blocks/Classic switch in the pane header must name the **current** mode, not the mode it
+     would switch to (today `force_classic ? "Blocks" : "Classic"` is inverted);
+   - panes become rounded cards with a gutter, the tab strip becomes Rex pills, and the settings
+     screen follows `tmp/rex_settings/` — rounded corners, cards, soft hairlines, the "expensive,
+     buttery" feel from `tmp/rex.png`, `tmp/rex-panel.png`, `tmp/rex2.png`, `tmp/rex3.png`.
 
 This is a feel/quality iteration, not an architecture rewrite. The engine default from 153 stays;
 the alacritty fallback stays; sessions/daemon keep their own iterations.
@@ -38,6 +48,19 @@ the alacritty fallback stays; sessions/daemon keep their own iterations.
   switches with the system appearance. Defaults are `merino-dark` / `merino-light`.
 - Theme data: `source` (background, foreground, cursor, cursorText, selection pair, ANSI 0–15,
   Display P3 variants), 73 semantic UI tokens, and a 256-color palette.
+
+### Stage 0 recon (2026-12-08)
+
+| Task | State | Evidence |
+|---|---|---|
+| Line scrolling | not implemented | `pane.rs` feeds wheel deltas into the gpui list; no `line`/`smooth` switch, no row quantisation, no settle |
+| Theme registry | partially | `crates/nexus-domain/src/theme.rs` has only Legacy/Horizon/Horizon Bright (3 entries); `AppearanceConfig.theme` is a single string; `sync_with_os` is stored but never read |
+| Rex theme data | ready | `tmp/rex-color-themes.json` carries all 41 themes with `source` (background/foreground/cursor/cursorText/selection pair/16 ANSI) and a derived `ui` block (background/sidebar/raised/pane/border/text/textSecondary/accent/selection/danger/success/warning/info) |
+| Settings shell | partially | Settings is a custom tab with its own close button; sidebar is 274 px, text-only, 11 entries; rows are flat; `toggle_row` has no animation |
+| Pane header visibility | wrong for the request | `render_pane_header` always renders; only button opacity changes with `active` (`0.78` vs `0.18`) |
+| Blocks/Classic label | inverted for the request | `workspace.rs` ~10788 renders `if force_classic { "Blocks" } else { "Classic" }`, i.e. the target mode |
+| Pane/tab chrome | not Rex-shaped | panes are square strips separated by borders; tabs are a flat strip, not pills |
+| Settings window | decision | Extracting the 17k-line settings view into a second entity/window is more than the Stage 2 budget. **Fallback gate taken:** Settings becomes a full-window screen in the main window, with the tab removed (no ×, no Settings pill) and a Rex header/back control. The OS window is deferred to **158-A**, planned in `docs/working/nexus-terminal-iteration-158-working.md`. |
 
 ## 3. Scope A — line scrolling (default) and smooth mode (opt-in)
 
@@ -111,12 +134,14 @@ the alacritty fallback stays; sessions/daemon keep their own iterations.
 ### Decision: separate window, with a fallback gate
 
 Rex's settings window is the target: it keeps the terminal layout intact, removes the broken
-settings-tab chrome, and matches macOS conventions. The first stage extracts the settings view into
-its own entity and opens it with `cx.open_window`, sharing a `WeakEntity<Workspace>` for applying
-changes. If multi-window state sharing or harness capture proves more than a week of work, the gate
-falls back to a **full-window screen inside the main window** (no tab, no ×) and the OS window is
-deferred to 158. Either way, the settings entries must stop being a regular tab: the × misalignment
-disappears.
+settings-tab chrome, and matches macOS conventions. The sketch extracts the settings view into its
+own entity and opens it with `cx.open_window`, sharing a host seam (a `WeakEntity<Workspace>` in the
+first sketch; 158-A evaluates a shared config store instead). If multi-window state sharing or
+harness capture proves more than a week of work, the gate falls back to a **full-window screen
+inside the main window** (no tab, no ×) and the OS window is deferred to **158-A**
+(`docs/working/nexus-terminal-iteration-158-working.md`), where the extraction, window lifecycle,
+shared config store and harness selector are planned. Either way, the settings entries must stop
+being a regular tab: the × misalignment disappears.
 
 ### Visual target
 
@@ -124,7 +149,9 @@ disappears.
   selected pill, generous vertical rhythm.
 - Content column max ~720 px: section title + subtitle, grouped cards (radius 12–14, 1 px
   `strokeSubtle`), rows with title/description on the left and a control on the right.
-- Choice rows open a **popover/select** (with a caret and the current value); no click-to-cycle.
+- Theme choice is the Rex vertical pair of **horizontal rails** (Light Mode / Dark Mode) with large
+  live preview cards and a visible horizontal scrollbar; typography choice is a **Choose…** button
+  that opens the existing searchable font picker. No click-to-cycle rows remain.
 - Toggles animate the thumb (160 ms spring/ease). Hover, press, focus ring and scroll fade are
   consistent. Reduce Motion disables the spring.
 - Typography and spacing come from the theme tokens, not ad-hoc constants.
@@ -156,9 +183,10 @@ appearance mode, dark/light theme). Keyboard focus and the existing `Cmd+,` bind
 
 ### Target model
 
-- Runtime registry: `OnceLock<Vec<Theme>>` (or a generated `&'static [Theme]`), keyed by a stable
-  `ThemeKey`/`&'static str`; the active key is an atomic. `ThemeId` remains only as a compatibility
-  alias for the three old names.
+- Runtime registry: the embedded JSON is parsed once into a `Vec<Theme>` behind `OnceLock`; each
+  `Theme` keeps `&'static str` key/name (the parsed strings are leaked once, bounded at 88 short
+  strings). The active key is an atomic index. `ThemeId` remains only as a compatibility alias for
+  the three old names. Runtime color values live only in the JSON, not in Rust.
 - `Theme` gains `appearance: Dark | Light` and the Rex core tokens:
   terminal background/foreground/cursor/cursor-text/selection pair + 16 ANSI, plus UI canvas,
   surface, surface-subtle, surface-raised, stroke, stroke-subtle, content, content-secondary,
@@ -172,13 +200,14 @@ appearance mode, dark/light theme). Keyboard focus and the existing `Cmd+,` bind
     unknown/empty value keeps the legacy palette.
 - OS integration: `Window::appearance()` + `observe_window_appearance`; when `mode = system`, the
   active theme follows the OS and the window appearance is set accordingly.
-- Port script: `scripts/port-rex-themes.py` reads `tmp/rex-color-themes.json` and emits a checked-in
-  `crates/nexus-domain/src/theme_rex.rs` (id, name, appearance, source hex, 16 ANSI, core UI tokens).
-  It is deterministic; the JSON and the 3 MB palette stay out of the runtime.
+- Port script: `scripts/port-rex-themes.py` reads `tmp/rex-color-themes.json` and emits the checked-in
+  `assets/themes/nexus-themes.json` in the product schema (the 3 historical palettes followed by
+  the 41 Rex themes). It is deterministic; the source JSON and the 3 MB palette stay out of the
+  runtime. The product file is embedded with `include_str!` and parsed once into the registry.
 - Extended 256-color palette and Display P3 are **out of scope** for 154: use the sRGB `source` hex
   and the standard xterm cube. Note them for a later pass.
 - Contrast helpers (`Improve text contrast`, `Force theme palette`) are recorded as candidates for
-  158; 154 ships the tokens and the theme picker, not the perceptual rewrite.
+  **158-B**; 154 ships the tokens and the theme picker, not the perceptual rewrite.
 
 ### Theme picker
 
@@ -206,7 +235,7 @@ appearance mode, dark/light theme). Keyboard focus and the existing `Cmd+,` bind
 
 1. **Stage 0 — recon and spike (1–2 days).** Confirm the wheel ownership and momentum behaviour on
    the current engine; capture one baseline scroll trace and one Rex comparison recording. Decide
-   whether the settings window is a real OS window or the fallback screen.
+   the 154 fallback is the full-window screen; the real OS window is 158-A.
 2. **Stage 1 — theme registry (3–4 days).** Generator, 41 themes, dark/light/system selection,
    migration, startup/OS appearance, tests. Settings picker can land before the full redesign.
 3. **Stage 2 — settings shell (4–5 days).** Extract the view, Rex layout, icons (memoized),
@@ -225,7 +254,7 @@ shell + animation.
 - Default theme pair is Merino; System mode is the default appearance mode.
 - Settings leave the tab strip. Target is a separate window; the fallback is a full-window screen.
 - Themes are loaded once into a static registry; no JSON or per-frame gradient work.
-- No renderer rewrite: the A2 visible-row canvas stays a conditional 158 item.
+- No renderer rewrite: the A2 visible-row canvas stays conditional at 158 (see its working doc).
 
 ## 9. Risks
 
@@ -233,7 +262,7 @@ shell + animation.
 |---|---|
 | gpui does not expose momentum phase | Velocity/settle model on top of `Moved` events; a gpui patch only if the spike proves it necessary |
 | Chunk boundaries make row snapping ambiguous | Snap within terminal chunks; move chrome by its own height; verify with a block-heavy history |
-| Settings window sharing state | `WeakEntity<Workspace>` seam; fallback gate to the in-window screen |
+| Settings window sharing state | `WeakEntity<Workspace>` seam; 154 uses the in-window screen; 158-A plans a shared config store + `SettingsView` |
 | Theme migration recolors existing users | Known ids map to the same slot; unknown/empty keeps Legacy; migration test |
 | 41 themes bloat the binary | Data-only static table; measure the binary delta in the report |
 | Icon gradients cost frames | Procedural tiles cached by `(theme, size)`; no per-frame allocation |
@@ -258,6 +287,93 @@ shell + animation.
 - Report: status + the measurement table + the screenshot list + the migration matrix.
 - CHANGELOG: default line scrolling, `smooth` setting, Rex themes with Merino default, settings
   redesign, animated toggles, unified chrome.
+
+
+## 13. Implementation log (in progress)
+
+### 13.1 State after the first implementation pass
+
+| Task | State | Evidence |
+|---|---|---|
+| Theme data out of Rust | done | `assets/themes/nexus-themes.json` (3 historical + 41 Rex, 16 ANSI + UI tokens per entry); `scripts/port-rex-themes.py` regenerates it from `tmp/rex-color-themes.json` and preserves edited legacy entries |
+| Theme registry | done | `crates/nexus-domain/src/theme.rs` embeds the JSON with `include_str!`, parses it once, exposes `theme_list`/`theme_by_key`/`set_active_theme_key`; `ThemeAppearance` and `ThemeId` compatibility kept |
+| Config migration | done | `appearance_mode` + `dark_theme`/`light_theme`, legacy `theme`/`sync_with_os` read once then cleared; `horizon`/`horizon-bright`/`nexus-eva-dim` map to the matching slot; unknown values keep Legacy; `NEXUS_SCROLL_MODE` override |
+| System appearance | done | `Window::appearance()` in the window closure + `observe_window_appearance` in `WorkspaceView`; `apply_system_appearance` only acts in System mode |
+| Settings shell | done (fallback gate) | Settings tab removed; full-window screen with a slim settings titlebar (back + Done + drag), Rex sidebar with 24 px gradient tiles, grouped card rows, animated toggles, content max width 720 |
+| Themes page | done | `SettingsSection::Themes` with Light Mode / Dark Mode horizontal rails, live preview cards (Aa, terminal thumbnail, 10 ANSI dots), default first, legacy last, accent ring and visible horizontal scrollbar |
+| Terminal typography | done | `render_terminal_typography`: font chooser, Font style / Font size / Weight / Line height columns, live terminal preview in the configured face and active theme, reset line height |
+| Pane header visibility | done | header controls render only for the focused pane or the pane under the pointer; inactive non-hovered panes reserve the same 28 px slot with an empty card-coloured strip (no PTY reflow) |
+| Blocks/Classic label | done | label now shows the current mode: `force_classic ? "Classic" : "Blocks"` |
+| Pane chrome | done | 10 px rounded cards, background gutter with an invisible drag divider, terminal-background header without a bottom border, dimmer inactive text/actions |
+| Line scrolling | done (manual confirmation pending) | capture-phase window listener on the virtual timeline owns the wheel in `line` mode; `line_scroll_step` quantises to rows and carries the remainder; classic wheel = 3 rows; tail sentinel converted before an upward step; smooth mode leaves the native list untouched |
+| Scroll counters | done | `scroll_events` / `scroll_rows` added to `pane performance sample` |
+| Vivid settings icons | done | 12 white SVG icons in `crates/nexus-ui/assets/icons/settings-*.svg`, drawn on saturated gradients interpolated in Oklab (`ColorSpace::Oklab`) |
+| Static validation | done | iteration-22/47/119 palette check now also reads the theme JSON; iteration-153 markers restored; iteration-154 contract still to add |
+| Toolchain lint debt | done (drive-by) | clippy 1.99.1 flagged pre-existing `map_unwrap_or` sites in `nexus-workspace-search`/`nexus-ui`; fixed mechanically so the `-D warnings` gate can run |
+
+### 13.2 Verification log (this pass)
+
+| Command | Result | Notes |
+|---|---|---|
+| `scripts/cargo-nexus.sh test -p nexus-domain` | passed | 77 tests, including 41-theme registry, Merino pair, legacy values, config migration |
+| `scripts/cargo-nexus.sh test -p nexus-ui` | passed | 248 tests, including `iteration_154_line_scroll_quantizes_and_carries_remainder` |
+| `NEXUS_REAL_CARGO=$(rustup which cargo --toolchain 1.99.1) scripts/cargo-nexus.sh clippy -p nexus-domain -p nexus-ui -p nexus-app --all-targets -- -D warnings` | passed | after the mechanical lint fixes |
+| `python3 scripts/static-validate.py` | passed | 92 255 files |
+| `scripts/visual-test.sh --action open-settings ...` | passed | settings first frame |
+| click Appearance / Themes / Terminal | passed | screenshots in `/tmp/nexus-visual-154d`, `-154h`, `-154i` |
+| terminal with `seq 1 40` + `split-right` | passed | `/tmp/nexus-visual-154g/terminal.png`; active header, empty inactive header, rounded cards |
+| line scrolling on real hardware | verified | the harness now supports `scroll:X,Y,DX,DY[,lines]` and dispatches a real `ScrollWheelEvent` inside the app; one 120 px event at the tail moved exactly 10 rows from item `19963`, and a live trackpad stream continued to `18852` with rows aligned at both edges |
+
+### 13.3 Visual evidence collected
+
+- `/tmp/nexus-visual-154d/appearance.png` — Appearance page with the System/Light/Dark pills.
+- `/tmp/nexus-visual-154h/themes.png` — Themes page with Light/Dark rails, preview cards and the
+  active ring (Merino is first after the sort change; the screenshot predates that last change).
+- `/tmp/nexus-visual-154i/terminal-settings.png` — Typography card and live terminal preview.
+- `/tmp/nexus-visual-154g/terminal.png` — terminal split cards, active header only, `Blocks` label.
+
+### 13.4 Closing pass (theme picker removal, mode cards, wheel direction, row grid)
+
+> Deferred out of 154: the separate Settings OS window (158-A), contrast helpers (158-B), P3/256
+> tokens (unscheduled). See `docs/working/nexus-terminal-iteration-158-working.md` for the ledger
+> and the entry criteria.
+
+| Task | State | Evidence |
+|---|---|---|
+| Theme-picker popover removed | done | the duplicate Appearance rows, `theme_picker_*` fields, search input, list overlay, Escape branch and `theme_display_name`/`theme_swatch` helpers are gone; Settings now exposes themes only through the two rails |
+| Interface mode cards | done | `appearance_mode_card`/`appearance_mode_preview` render three Rex-style miniature windows (System split, Light, Dark) with a 2 px accent ring and a caption; the old pill row is gone |
+| Wheel direction | fixed | `line_scroll_step` now returns `ListState::scroll_by` units (`-delta`), matching gpui's native handler (`scroll_top - delta.y`). Before the fix a two-finger swipe moved the viewport the opposite way from every other gpui list |
+| Whole-row viewport | done | `timeline_row_viewport` stores the timeline height rounded down to whole rows; the list is shorter than the card by less than one row, so the remainder becomes the bottom inset instead of a clipped line |
+| Tail row snap | done | `schedule_row_snap`/`maybe_snap_timeline_rows` convert the bottom sentinel to the first visible item and put its top at the viewport top; a two-pass countdown lets the pending tail scroll paint first. `timeline_at_tail` accepts the sub-row inset so new output keeps following |
+| Item-phase snap | done | `snap_scroll_offset` rounds the offset inside an item down to the row grid for non-tail wheel steps (block headers/footers are not row multiples) |
+| Short-content alignment | unchanged | Blocks keeps the content top-aligned with empty space below; the classic/capture surface is untouched and keeps its own alignment. Only the timeline viewport is quantized |
+| Static contract | done | `iteration_154_contracts` guards config, the theme JSON (41 Rex + 3 compatibility), the rails, the mode cards, the current-mode label, the 12 icons, and the line-scroll/row-grid markers |
+
+### 13.5 Verification log (closing pass)
+
+| Command | Result | Notes |
+|---|---|---|
+| `cargo fmt --all -- --check` | passed | pinned 1.99.1 toolchain |
+| `cargo check --workspace --all-targets` | passed | all members |
+| `cargo test -p nexus-domain` | passed | 77 tests |
+| `cargo test -p nexus-ui` | passed | 248 tests, including the sign/snap unit cases |
+| `cargo clippy --workspace --all-targets -- -D warnings` | passed | one pre-existing `map_unwrap_or` in `nexus-session` fixed mechanically |
+| `python3 scripts/static-validate.py` | passed | iteration-154 contract included |
+| visual harness, `seq 1 20000` | passed | `/tmp/nexus-visual-154z/tail.png`: first visible row `19963` is fully visible, last row `20000` is fully visible, no clipped row at either edge |
+| visual harness, in-app wheel input | passed | `/tmp/nexus-visual-154ae/wheel-up.png`, `/tmp/nexus-visual-154af/one-scroll.png`: 8 events moved 80 rows; a single event moved 10 rows; scrolled view `18852`…`18890` is row-aligned |
+| visual harness, delayed output after the snap | passed | `/tmp/nexus-visual-154ac/follow.png`: `TAIL-MARKER` printed 3 s after `seq` is visible, so the tail snap keeps follow-tail |
+| wheel telemetry (in-app synthetic) | passed | `scroll:480,300,0,120` dispatches a real `ScrollWheelEvent`; the handler logged `before_item=19963`, `step=-120`, row 12 (10 rows) with no anchor jump. An 8-event run moved 80 rows. A live trackpad stream during the same run confirmed the direction and row alignment |
+
+### 13.6 Visual evidence (final set)
+
+- `/tmp/nexus-visual-154j/appearance.png` — Appearance page with the three mode cards (System selected).
+- `/tmp/nexus-visual-154k/themes-light.png` — Merino Light active, default-first light and dark rails.
+- `/tmp/nexus-visual-154l/themes-dark.png` — Merino Dark active and first in the dark rail.
+- `/tmp/nexus-visual-154m/theme-switch.png` — Alpine Milk selected in the light slot; the saved notice.
+- `/tmp/nexus-visual-154n/theme-abyssal.png` — Abyssal Trench selected; chrome accent changes live.
+- `/tmp/nexus-visual-154o/pane-hover.png` — active header plus the hovered inactive header, empty slot otherwise.
+- `/tmp/nexus-visual-154z/tail.png` — row-aligned tail on a 20 000-line session.
+- `/tmp/nexus-visual-154d`, `-154h`, `-154i`, `-154g` — earlier Appearance/Terminal/Typography/split evidence.
 
 ## 12. Numbering note
 

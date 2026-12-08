@@ -1,7 +1,8 @@
 # Roadmap: iterations 152–158 (after 151 + follow-up)
 
 > **Document status: ACTIVE — 152 (`7c86022`) and 153 (`f5758ee`, CI follow-ups `1864961`/`87d8c46`)
-> are closed; 154 (Rex feel) is next, then the sessions/daemon arc.**
+> are closed; 154 (Rex feel) is implemented locally and is pending commit. The sessions/daemon arc
+> (155–157) follows; 158 carries the cleanup plus the one explicitly deferred Settings window.**
 > Written 2026-12-07 after `f8f5d26` (151 + split follow-up); revalidated after 152. Each iteration
 > gets its own working document (152–157 exist) and its own report/ADR. Dates are expressed as order
 > and effort, not calendar promises; a gate that fails moves the iteration, it does not get skipped.
@@ -19,6 +20,12 @@ splits, click-focus ownership, the opt-in (`side-panel` feature) right panel, an
 latency pass. The default product build has no side panel; SSH goes through the full-screen Hosts
 page.
 
+Iteration 154 (Rex feel) is implemented in the working tree, not yet committed: line scrolling with
+the corrected direction and row grid, the 41 Rex themes in `assets/themes/nexus-themes.json`,
+Merino defaults with System/Light/Dark, and the Rex Settings layout in a full-window screen. The
+separate Settings **OS window** hit the 154 fallback gate; it is the single carried-over feature and
+is planned as 158-A in `nexus-terminal-iteration-158-working.md`.
+
 Items from 151 and earlier that still have a home:
 
 | Item | Origin | Where it lands |
@@ -26,11 +33,11 @@ Items from 151 and earlier that still have a home:
 | Harness pointer/key injection (cwd click, Git pill, palette typing/`Esc`) | 151 report | 152 (harness mode) |
 | Vertical rail row add/close width animation | 151 report | 152B (tab/tab-slot rewrite) |
 | Tab group overflow with many tabs (content-sized group clips) | 151 report | 152B (content-sized strip + overflow affordance) |
-| Fullscreen traffic-light inset exercised by the harness | 151 report | 158 (needs a fullscreen harness mode) |
+| Fullscreen traffic-light inset exercised by the harness | 151 report | 158-C (needs a fullscreen harness mode) |
 | Split end-flicker frame assertion in CI | 151 follow-up | 153 CI job (layout unit tests already exist) |
 | Cross-OS Ghostty corpus | 150 report | 153 Stage 1 |
 | Ghostty `GridBudget`, selection parity, B2 bulk snapshot, shrink anchor, archive tail | 150 report | 153 Stage 2 |
-| Logical-line store / A2 canvas decision | 149/ADR 0042 | 158, only if 153 measurements demand it |
+| Logical-line store / A2 canvas decision | 149/ADR 0042 | 158, conditional (see the 158 working doc) |
 | Rex line-scrolling feature flag (`line` default, `smooth` opt-in) | Rex evaluation 2026-12-08 | 154 (Rex feel) |
 | CI beyond the manual macOS workflow | ADR 0039/0043 | 153 Stage 1 (blocks the Ghostty flip) |
 
@@ -51,7 +58,7 @@ Items from 151 and earlier that still have a home:
                         157 remote daemon over SSH
                               │
                               ▼
-                        158 post-flip cleanup / perf / CI polish
+                        158 cleanup / perf / CI polish + 158-A Settings window
 ```
 
 Rules:
@@ -66,7 +73,9 @@ Rules:
   bumps to 5 for session ownership. 155 Stage 0 reads the committed constant and does not assume 4.
   154 does not touch the topology schema; it migrates `AppearanceConfig` only.
 - **156 before 157:** the remote daemon is the same protocol over a different transport.
-- **158 is not a feature iteration:** it is the cleanup/perf pass that the previous reports schedule.
+- **158 is primarily a cleanup/perf iteration:** it closes the budgets and regressions named by the
+  153/154 reports. Its single carried-over feature is the separate Settings window (158-A); it is
+  called out explicitly so it cannot disappear into “cleanup”.
 
 ## 3. Iterations
 
@@ -141,17 +150,27 @@ Rules:
   budgets over a 50 ms RTT link.
 - Effort: 2–3 iterations.
 
-### 158 — Post-flip cleanup and performance
+### 158 — Post-flip cleanup, performance and the deferred Settings window
 
+- Working doc: `nexus-terminal-iteration-158-working.md` (created 2026-12-08 while closing 154).
+- Carried-over feature — **158-A separate Settings window:** 154 shipped the full-window fallback
+  (`Cmd+,` swaps `WorkspaceScreen::Settings` into the main window, no tab, Done/Esc returns). 158-A
+  extracts `SettingsView`, opens it with `cx.open_window`, moves config to a shared store, keeps the
+  in-window screen as the headless fallback, and adds a harness window selector. Acceptance and
+  risks are in the working doc; do not start it before phase 0 (harness) can see a second window.
 - Candidate scope (pull only what reports demand):
+  - 158-A: separate Settings window (the only carried feature);
+  - 158-B: “Improve text contrast” and “Force theme palette”;
+  - 158-C: fullscreen traffic-light inset in the visual harness;
   - A2: visible-row canvas if `ListState` cost is still above budget after 153;
   - logical-line store + reflow-on-read if resize p95 misses;
   - GridBudget retirement/accounting trait;
   - selection parity and copy semantics;
-  - fullscreen and pointer/keys in the visual harness;
   - tab overflow (horizontal scroller or min-width floor) and vertical-row motion;
   - CI coverage for the app build on macOS/Windows/Linux.
-- Exit gate: the specific budgets/regressions named in the 153–158 reports are closed.
+- Exit gate: the specific budgets/regressions named in the 153–158 reports are closed; 158-A meets
+  the acceptance checklist in its working doc or is explicitly moved to a numbered feature
+  iteration (do not leave it as an unowned “later”).
 
 ## 4. What "done" means for this arc
 

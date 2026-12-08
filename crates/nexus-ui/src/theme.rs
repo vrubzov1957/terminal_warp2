@@ -34,6 +34,11 @@ impl Palette {
     }
 
     #[must_use]
+    pub fn terminal_background() -> Rgba {
+        from_rgb(active_theme().terminal_background)
+    }
+
+    #[must_use]
     pub fn terminal_foreground() -> Rgba {
         from_rgb(active_theme().terminal_foreground)
     }
@@ -132,6 +137,16 @@ impl Palette {
 /// near-black even on Horizon Bright and ignored the product accent. Call after every product
 /// theme switch, before the next frame.
 pub fn apply_component_theme(cx: &mut gpui::App) {
+    // Light Rex themes need the component library's light mode for the widgets whose
+    // defaults are not overwritten below (focus rings, disabled states, text selection).
+    let mode = if nexus_domain::theme::active_theme().appearance
+        == nexus_domain::theme::ThemeAppearance::Light
+    {
+        gpui_component::ThemeMode::Light
+    } else {
+        gpui_component::ThemeMode::Dark
+    };
+    gpui_component::Theme::change(mode, None, cx);
     let surface = Palette::surface();
     let foreground = Palette::foreground();
     let accent = Palette::accent();

@@ -549,7 +549,8 @@ def main() -> int:
         action="append",
         default=[],
         help=(
-            "synthetic input item, repeatable: key:ctrl-t, type:query, click:X,Y, move:X,Y "
+            "synthetic input item, repeatable: key:ctrl-t, type:query, click:X,Y, move:X,Y, "
+            "scroll:X,Y,DX,DY[,lines] (pixels by default) "
             "(coordinates are GPUI window points, screenshot pixels / 2 on Retina)"
         ),
     )

@@ -1,0 +1,95 @@
+# Iteration 154 report: Rex line scrolling, theme data and the Settings surface
+
+**Project:** Nexus Terminal · **Date:** 2026-12-08 · **Working document:**
+`docs/working/nexus-terminal-iteration-154-working.md`
+**ADR:** `docs/adr/0047-rex-line-scrolling-theme-data-and-settings.md`
+
+## Status
+
+**SUCCESS**, with one accepted scope decision: Settings is the full-window fallback rather than a
+separate OS window (deferred to **158-A**, planned in
+`docs/working/nexus-terminal-iteration-158-working.md`). The wheel direction, row grid and tail
+alignment are covered by the in-app `scroll:` harness input, the unit tests and the visual
+evidence.
+
+## What was done
+
+1. **Line scrolling is the default — done.** `TerminalConfig::scroll_mode = Line`; the timeline
+   consumes wheel events in a capture-phase listener, quantizes to whole rows, carries the
+   remainder and treats a notched line as three rows. `smooth` remains available and is off by
+   default; `NEXUS_SCROLL_MODE` is the support override.
+2. **Wheel direction corrected — done.** `line_scroll_step` now returns `ListState::scroll_by`
+   units by negating the wheel delta, matching GPUI's native `scroll_top - delta.y`. The previous
+   pass forwarded the delta directly, so trackpads scrolled opposite to every other gpui list.
+3. **Row-quantized viewport — done.** `timeline_row_viewport` measures the timeline and renders the
+   list shorter than the card by less than one row. The remainder is the bottom inset; the first
+   visible row starts at a fixed top position and no row is clipped at either edge.
+4. **Tail and jump snapping — done.** `schedule_row_snap`/`maybe_snap_timeline_rows` convert the
+   bottom sentinel to the first visible item after two paint passes; non-tail wheel steps use
+   `snap_scroll_offset` for item-internal phases. `timeline_at_tail` tolerates the inset so
+   new-output follow survives the first gesture.
+5. **Themes are data — done.** `assets/themes/nexus-themes.json` contains 3 compatibility palettes
+   and 41 Rex themes; `scripts/port-rex-themes.py` regenerates it. `nexus-domain::theme` parses the
+   embedded file once and exposes the registry; no runtime palette table remains in Rust.
+6. **Dark/light pair and System mode — done.** `appearance_mode`, `dark_theme`, `light_theme`;
+   Merino is the default pair. Legacy keys migrate once; unknown legacy values keep the Legacy
+   palette. Window appearance selects the slot in System mode.
+7. **Settings redesign — done.** Full-window screen, slim titlebar, 12 white SVG icons on saturated
+   Oklab gradients, grouped cards, animated toggles, three interface-mode cards with miniature
+   windows, Light/Dark theme rails with live preview cards (default first, visible scrollbar) and a
+   typography block with a live terminal preview.
+8. **Pane chrome and headers — done.** Rounded cards, background gutter, fixed 28 px header slot
+   shown only for the focused/hovered pane, dimmer inactive tones, and a Blocks/Classic label that
+   reports the current mode.
+9. **Contracts — done.** `iteration_154_contracts()` guards the scroll mode, the theme file (41 Rex
+   entries, 16 ANSI colors, UI tokens), the rails/mode cards/typography markers, the current-mode
+   label, the 12 icons and the row-grid markers.
+
+## Verification
+
+| Command / check | Result |
+|---|---|
+| `cargo fmt --all -- --check` (1.99.1) | passed |
+| `cargo check --workspace --all-targets` | passed |
+| `cargo test --workspace` | 791 passed, 0 failed |
+| `cargo clippy --workspace --all-targets -- -D warnings` | passed |
+| `python3 scripts/static-validate.py` | passed, including `iteration_154_contracts()` |
+| Unit: `iteration_154_line_scroll_quantizes_and_carries_remainder` | passed; sign, remainder, notched ×3 and item-phase snap |
+| Visual: Appearance mode cards | `/tmp/nexus-visual-154j/appearance.png` |
+| Visual: sorted light rail, Merino Light active | `/tmp/nexus-visual-154k/themes-light.png` |
+| Visual: sorted dark rail, Merino Dark active | `/tmp/nexus-visual-154l/themes-dark.png` |
+| Visual: light-slot switch | `/tmp/nexus-visual-154m/theme-switch.png` |
+| Visual: Abyssal Trench live switch | `/tmp/nexus-visual-154n/theme-abyssal.png` |
+| Visual: active + hovered pane headers | `/tmp/nexus-visual-154o/pane-hover.png` |
+| Visual: row-aligned 20 000-line tail | `/tmp/nexus-visual-154z/tail.png` |
+| Visual: auto-follow after the tail snap | `/tmp/nexus-visual-154ac/follow.png` (`TAIL-MARKER` visible) |
+| In-app synthetic wheel (`scroll:` input) | one 120 px event moved exactly 10 rows from item `19963`; an 8-event run moved 80 rows |
+| In-app synthetic wheel frame cost | 0.05–1.0 ms average depending on the sample window; max 8–12 ms during startup, sub-0.15 ms in the steady sample |
+| Live trackpad stream during the run | moved the view to `18852` and back; rows stayed aligned at both edges |
+
+## Measurements
+
+The handler is cheap: the steady-state scroll sample shows 0.038–0.052 ms average and ≈0.1 ms max
+render; the 1 ms average in one sample includes startup. The row counters prove the handler consumed
+every event and moved whole rows. No dropped frames or stalls were recorded.
+
+## Deviations and known limitations
+
+- Settings is the accepted full-window fallback. The separate OS window is 158-A; its plan,
+  phases, acceptance criteria and risks are in
+  `docs/working/nexus-terminal-iteration-158-working.md`.
+- Drag scrolling and keyboard paging remain pixel-based and do not snap at rest. Only wheel
+  gestures snap; this is deliberate for this iteration.
+- The classic/capture surface keeps its own alignment and scrolling; the row grid is a Blocks
+  (timeline) property.
+- A short block footer may sit in the bottom inset; output rows never do.
+- The HISTORICAL blocks-mode short-content alignment is unchanged (empty at the bottom); the
+  classic surface was not re-aligned in this pass.
+
+## Follow-ups
+
+- Iteration 155 (sessions), 156 (local daemon), 157 (remote daemon) keep their shifted numbering;
+  158 is the cleanup/perf pass with the separate Settings window as its single carried-over feature
+  (158-A), planned in `docs/working/nexus-terminal-iteration-158-working.md`.
+- A manual trackpad run on a visible Space is still worth doing once for the momentum feel; the
+  code path and direction are already covered.

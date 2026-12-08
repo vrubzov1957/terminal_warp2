@@ -3153,8 +3153,7 @@ mod tests {
         let last = frame
             .lines
             .last()
-            .map(|line| line.plain_text().trim_end().to_owned())
-            .unwrap_or_default();
+            .map_or_else(String::new, |line| line.plain_text().trim_end().to_owned());
         assert!(
             last.contains("line 9999"),
             "{engine:?} tail ended at {last:?}"

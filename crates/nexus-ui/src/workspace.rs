@@ -21,15 +21,15 @@ use crate::{
     theme::Palette,
 };
 use gpui::{
-    AnyElement, ClipboardItem, Context, DragMoveEvent, Entity, ExternalPaths, FocusHandle,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, Render,
-    ScrollHandle, SharedString, Task, TextRun, Window, WindowControlArea, canvas, div, font, point,
-    prelude::*, px,
+    AnimationExt, AnyElement, ClipboardItem, Context, DragMoveEvent, Entity, ExternalPaths,
+    FocusHandle, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, Pixels,
+    Point, Render, ScrollHandle, SharedString, Task, TextRun, Window, WindowControlArea, canvas,
+    div, font, point, prelude::*, px,
 };
 use gpui_base::input::{InputBaseState, InputModeKind};
 use gpui_component::command::{Command, CommandItem, CommandState};
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_component::scroll::ScrollableElement;
+use gpui_component::scroll::{ScrollableElement, Scrollbar, ScrollbarMode};
 use gpui_component::spinner::Spinner;
 use nexus_activity::{
     PersistedPaneKind, PersistedPaneState, PersistedSplitAxis, PersistedSplitNode,
@@ -293,6 +293,7 @@ enum SettingsSection {
     Terminal,
     ShellIntegration,
     Appearance,
+    Themes,
     Ergonomics,
     ReviewSearch,
     Ai,
@@ -303,11 +304,12 @@ enum SettingsSection {
 }
 
 impl SettingsSection {
-    const ALL: [(Self, &'static str); 11] = [
+    const ALL: [(Self, &'static str); 12] = [
         (Self::General, "General"),
         (Self::Terminal, "Terminal"),
         (Self::ShellIntegration, "Shell integration"),
         (Self::Appearance, "Appearance"),
+        (Self::Themes, "Themes"),
         (Self::Ergonomics, "Ergonomics"),
         (Self::ReviewSearch, "Review & search"),
         (Self::Ai, "AI & Cactus"),
@@ -323,6 +325,7 @@ impl SettingsSection {
             Self::Terminal => "Terminal",
             Self::ShellIntegration => "Shell integration",
             Self::Appearance => "Appearance",
+            Self::Themes => "Themes",
             Self::Ergonomics => "Ergonomics",
             Self::ReviewSearch => "Review & search",
             Self::Ai => "AI & Cactus",
@@ -474,6 +477,11 @@ const SETTINGS_SEARCH_ENTRIES: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         section: SettingsSection::Terminal,
+        title: "Smooth scrolling",
+        keywords: "line pixel wheel momentum scroll history",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Terminal,
         title: "Block syntax selector",
         keywords: "text bash python presentation header control",
     },
@@ -504,13 +512,18 @@ const SETTINGS_SEARCH_ENTRIES: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         section: SettingsSection::Appearance,
-        title: "Sync with OS",
-        keywords: "system appearance theme dark light",
+        title: "Appearance mode",
+        keywords: "system appearance follow os dark light",
     },
     SettingsSearchEntry {
-        section: SettingsSection::Appearance,
-        title: "Theme",
-        keywords: "horizon legacy colors appearance palette",
+        section: SettingsSection::Themes,
+        title: "Dark theme",
+        keywords: "rex merino colors appearance palette",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Themes,
+        title: "Light theme",
+        keywords: "rex merino colors appearance palette",
     },
     SettingsSearchEntry {
         section: SettingsSection::Appearance,
@@ -1085,7 +1098,7 @@ pub struct WorkspaceView {
     tab_drag: Option<TabDragState>,
     last_tab_gap_click: Option<Instant>,
     screen: WorkspaceScreen,
-    settings_tab_open: bool,
+    appearance_subscription: Option<gpui::Subscription>,
     command_palette_open: bool,
     command_palette: Option<Entity<CommandState>>,
     palette_opacity: SpringValue,
@@ -1100,9 +1113,12 @@ pub struct WorkspaceView {
     split_layout_animating: bool,
     pane_opacity: HashMap<PaneId, SpringValue>,
     pane_bounds: Rc<RefCell<HashMap<PaneId, gpui::Bounds<Pixels>>>>,
+    hovered_pane: Option<PaneId>,
     tab_area_bounds: Rc<Cell<Option<gpui::Bounds<Pixels>>>>,
     closing_panes: Vec<ClosingPaneOverlay>,
     settings_search: Entity<InputState>,
+    theme_dark_scroll: ScrollHandle,
+    theme_light_scroll: ScrollHandle,
     terminal_font_search: Entity<InputState>,
     terminal_line_height_input: Entity<InputState>,
     terminal_font_picker_open: bool,
@@ -1540,6 +1556,10 @@ impl WorkspaceView {
             cx,
         );
         let archive_capacity = config.session_archive.max_archives;
+        let initial_dark = matches!(
+            window.appearance(),
+            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+        );
         let mut view = Self {
             config,
             services: Arc::clone(&services),
@@ -1560,7 +1580,7 @@ impl WorkspaceView {
             tab_drag: None,
             last_tab_gap_click: None,
             screen: WorkspaceScreen::Terminal,
-            settings_tab_open: false,
+            appearance_subscription: None,
             command_palette_open: false,
             command_palette: None,
             palette_opacity: SpringValue::new(0.0, overlay_config()),
@@ -1571,9 +1591,12 @@ impl WorkspaceView {
             split_layout_animating: false,
             pane_opacity: HashMap::new(),
             pane_bounds: Rc::new(RefCell::new(HashMap::new())),
+            hovered_pane: None,
             tab_area_bounds: Rc::new(Cell::new(None)),
             closing_panes: Vec::new(),
             settings_search,
+            theme_dark_scroll: ScrollHandle::new(),
+            theme_light_scroll: ScrollHandle::new(),
             terminal_font_search,
             terminal_line_height_input,
             terminal_font_picker_open: false,
@@ -1689,6 +1712,27 @@ impl WorkspaceView {
                 })
             }),
         };
+
+        // Follow the OS without polling: gpui calls this immediately and again on every
+        // appearance change. The shared cell lets the immediate call return without
+        // re-entering the entity while it is still being constructed.
+        let last_dark = Rc::new(Cell::new(initial_dark));
+        let weak = cx.entity().downgrade();
+        let last_dark_for_observer = Rc::clone(&last_dark);
+        view.appearance_subscription = Some(window.observe_window_appearance(move |window, cx| {
+            let dark = matches!(
+                window.appearance(),
+                gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+            );
+            if last_dark_for_observer.replace(dark) == dark {
+                return;
+            }
+            if let Some(workspace) = weak.upgrade() {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.apply_system_appearance(dark, window, cx);
+                });
+            }
+        }));
 
         let events = services.ssh.events();
         let event_task = cx.spawn_in(window, async move |this, cx| {
@@ -3010,15 +3054,11 @@ impl WorkspaceView {
         if self.ai_mode == AiMode::Ask && !self.ai_include_latest_block {
             return nexus_ai::AiContextSnapshot::default();
         }
-        let mut context = self
-            .tabs
-            .get(self.active_tab)
-            .map(|tab| {
-                tab.active_pane()
-                    .read(cx)
-                    .ai_context_snapshot(self.ai_include_latest_block)
-            })
-            .unwrap_or_default();
+        let mut context = self.tabs.get(self.active_tab).map_or_default(|tab| {
+            tab.active_pane()
+                .read(cx)
+                .ai_context_snapshot(self.ai_include_latest_block)
+        });
         if self.ai_mode == AiMode::Ask {
             context.workspace_root = None;
             context.current_directory = None;
@@ -3036,7 +3076,6 @@ impl WorkspaceView {
         }
         let Some(runtime_config) = self.config.ai.selected_chat_runtime() else {
             self.settings_section = SettingsSection::Ai;
-            self.settings_tab_open = true;
             self.screen = WorkspaceScreen::Settings;
             self.side_panel_open = false;
             self.ai_notice = Some("Select an AI provider before sending a message".to_owned());
@@ -3045,7 +3084,6 @@ impl WorkspaceView {
         };
         if !self.config.ai.enabled {
             self.settings_section = SettingsSection::Ai;
-            self.settings_tab_open = true;
             self.screen = WorkspaceScreen::Settings;
             self.side_panel_open = false;
             self.ai_notice = Some("Enable AI assistance before sending a message".to_owned());
@@ -4089,11 +4127,86 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        nexus_domain::theme::set_active_theme(theme);
+        let key = theme.key();
+        match nexus_domain::theme::theme(theme).appearance {
+            nexus_domain::theme::ThemeAppearance::Dark => {
+                key.clone_into(&mut self.config.appearance.dark_theme);
+                self.config.appearance.appearance_mode = nexus_domain::config::AppearanceMode::Dark;
+            }
+            nexus_domain::theme::ThemeAppearance::Light => {
+                key.clone_into(&mut self.config.appearance.light_theme);
+                self.config.appearance.appearance_mode =
+                    nexus_domain::config::AppearanceMode::Light;
+            }
+        }
+        let _ = nexus_domain::theme::set_active_theme_key(key);
         crate::theme::apply_component_theme(cx);
-        theme
-            .config_name()
-            .clone_into(&mut self.config.appearance.theme);
+        self.save_config(window, cx);
+        cx.notify();
+    }
+
+    fn apply_system_appearance(
+        &mut self,
+        dark: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.config.appearance.appearance_mode != nexus_domain::config::AppearanceMode::System {
+            return;
+        }
+        let key = self.config.appearance.theme_key_for(dark).to_owned();
+        if nexus_domain::theme::active_theme_key() == key {
+            return;
+        }
+        if nexus_domain::theme::set_active_theme_key(&key) {
+            crate::theme::apply_component_theme(cx);
+            cx.notify();
+        }
+    }
+
+    /// Select a theme into its Dark/Light slot and apply it when it is the resolved one.
+    fn select_theme_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(theme) = nexus_domain::theme::theme_by_key(key) else {
+            return;
+        };
+        match theme.appearance {
+            nexus_domain::theme::ThemeAppearance::Dark => {
+                key.clone_into(&mut self.config.appearance.dark_theme);
+            }
+            nexus_domain::theme::ThemeAppearance::Light => {
+                key.clone_into(&mut self.config.appearance.light_theme);
+            }
+        }
+        let os_dark = matches!(
+            window.appearance(),
+            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+        );
+        if self.config.appearance.resolved_theme_key(os_dark) == key {
+            let _ = nexus_domain::theme::set_active_theme_key(key);
+            crate::theme::apply_component_theme(cx);
+        }
+        self.save_config(window, cx);
+        cx.notify();
+    }
+
+    fn set_appearance_mode(
+        &mut self,
+        mode: nexus_domain::config::AppearanceMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.config.appearance.appearance_mode = mode;
+        let os_dark = matches!(
+            window.appearance(),
+            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+        );
+        let key = self
+            .config
+            .appearance
+            .resolved_theme_key(os_dark)
+            .to_owned();
+        let _ = nexus_domain::theme::set_active_theme_key(&key);
+        crate::theme::apply_component_theme(cx);
         self.save_config(window, cx);
         cx.notify();
     }
@@ -4489,8 +4602,7 @@ impl WorkspaceView {
         let mut draft = self
             .ssh_editing_host
             .and_then(|host_id| self.ssh_hosts.iter().find(|host| host.id == host_id))
-            .map(ssh_host_draft_from_existing)
-            .unwrap_or_default();
+            .map_or_default(ssh_host_draft_from_existing);
         draft.id = self.ssh_editing_host;
         draft.label = label;
         draft.hostname = hostname;
@@ -5984,8 +6096,7 @@ impl WorkspaceView {
         let panes: Vec<Entity<PaneView>> = self
             .tabs
             .get(self.active_tab)
-            .map(|tab| tab.panes().into_iter().map(|(_, pane)| pane).collect())
-            .unwrap_or_default();
+            .map_or_default(|tab| tab.panes().into_iter().map(|(_, pane)| pane).collect());
         if panes.is_empty() {
             return;
         }
@@ -6010,8 +6121,7 @@ impl WorkspaceView {
         let panes: Vec<Entity<PaneView>> = self
             .tabs
             .get(self.active_tab)
-            .map(|tab| tab.panes().into_iter().map(|(_, pane)| pane).collect())
-            .unwrap_or_default();
+            .map_or_default(|tab| tab.panes().into_iter().map(|(_, pane)| pane).collect());
         for pane in panes {
             pane.update(cx, |pane, cx| pane.set_layout_animating(false, cx));
         }
@@ -6196,7 +6306,6 @@ impl WorkspaceView {
     }
 
     fn open_settings(&mut self, cx: &mut Context<Self>) {
-        self.settings_tab_open = true;
         self.screen = WorkspaceScreen::Settings;
         self.command_palette_open = false;
         self.sync_tab_activity(cx);
@@ -6211,7 +6320,6 @@ impl WorkspaceView {
     }
 
     fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings_tab_open = false;
         self.show_terminal(window, cx);
     }
 
@@ -9007,7 +9115,7 @@ impl WorkspaceView {
             + mascot_width
             + windows_caption_buttons_width(zoom);
         let available_width = pixels_max(window.viewport_size().width - px(fixed_width), px(0.0));
-        let visible_tab_count = self.tabs.len() + usize::from(self.settings_tab_open);
+        let visible_tab_count = self.tabs.len();
         let tab_width = tab_slot_width(visible_tab_count, available_width, zoom);
         let tab_gutter = if tab_width < px(120.0 * zoom) {
             (24.0 * zoom, 26.0 * zoom)
@@ -9522,141 +9630,6 @@ impl WorkspaceView {
                         }
                         tab_slots
                     })
-                    .when(self.settings_tab_open, |this| {
-                        let selected = self.screen == WorkspaceScreen::Settings;
-                        let settings_group: SharedString = "settings-tab-group".into();
-                        let settings_title = ellipsize_tab_title(
-                            "Settings",
-                            tab_width,
-                            11.0 * zoom,
-                            tab_gutter.0 + tab_gutter.1,
-                        );
-                        this.child(
-                            div()
-                                .id("settings-tab")
-                                .group(settings_group.clone())
-                                .relative()
-                                .flex()
-                                .items_center()
-                                .w(px(f32::from(tab_width)))
-                                .max_w(px(244.0 * zoom))
-                                .h_full()
-                                .min_h(px(0.0))
-                                .flex_shrink_0()
-                                .overflow_hidden()
-                                .rounded_md()
-                                .cursor_pointer()
-                                .text_size(px(11.0 * zoom))
-                                .text_color(if selected {
-                                    Palette::foreground()
-                                } else {
-                                    Palette::muted()
-                                })
-                                .when(selected, |this| {
-                                    this.bg(Palette::surface())
-                                        .border_1()
-                                        .border_color(rgba_opacity(Palette::foreground(), 0.10))
-                                })
-                                .hover(|this| this.bg(rgba_opacity(Palette::foreground(), 0.06)))
-                                .child(
-                                    div()
-                                        .id("select-settings-tab")
-                                        .absolute()
-                                        .inset_0()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .pl(px(tab_gutter.0))
-                                        .pr(px(tab_gutter.1))
-                                        .overflow_hidden()
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .text_ellipsis()
-                                                .child(settings_title),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .left(px(0.0))
-                                        .top_0()
-                                        .bottom_0()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .w(px(tab_gutter.0))
-                                        .px_1()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .w(px(16.0 * zoom))
-                                                .text_size(px(9.5 * zoom))
-                                                .text_color(Palette::muted())
-                                                .child("⚙"),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .right_0()
-                                        .top_0()
-                                        .bottom_0()
-                                        .flex()
-                                        .items_center()
-                                        .justify_end()
-                                        .gap_1()
-                                        .min_w(px(tab_gutter.1))
-                                        .pl(px(2.0 * zoom))
-                                        .pr(px(2.0 * zoom))
-                                        .child(
-                                            div()
-                                                .id("close-settings-tab")
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .size(px(22.0 * zoom))
-                                                .rounded_md()
-                                                .text_size(px(15.0 * zoom))
-                                                .text_color(Palette::faint())
-                                                .opacity(if selected { 0.72 } else { 0.0 })
-                                                .group_hover(settings_group, |this| {
-                                                    this.opacity(1.0)
-                                                        .text_color(Palette::foreground())
-                                                })
-                                                .hover(|this| {
-                                                    this.bg(rgba_opacity(
-                                                        Palette::background(),
-                                                        0.65,
-                                                    ))
-                                                })
-                                                .child("×")
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|_, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                    }),
-                                                )
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    cx.stop_propagation();
-                                                    this.close_settings(window, cx);
-                                                })),
-                                        ),
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.open_settings(cx);
-                                    this.tab_scroll.scroll_to_item(this.tabs.len());
-                                })),
-                        )
-                    })
             )
             .child(
                 div()
@@ -9982,42 +9955,6 @@ impl WorkspaceView {
                     })),
             );
         }
-        if self.settings_tab_open {
-            let selected = self.screen == WorkspaceScreen::Settings;
-            list = list.child(
-                div()
-                    .id("vertical-settings-tab")
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .h(px(28.0 * zoom))
-                    .px_2()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .text_size(px(11.0 * zoom))
-                    .text_color(if selected {
-                        Palette::foreground()
-                    } else {
-                        Palette::muted()
-                    })
-                    .bg(if selected {
-                        Palette::surface_raised()
-                    } else {
-                        Palette::surface_muted()
-                    })
-                    .hover(|this| this.bg(Palette::surface_raised()))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_color(Palette::faint())
-                            .child("⚙"),
-                    )
-                    .child("Settings")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.open_settings(cx);
-                    })),
-            );
-        }
         #[cfg(feature = "side-panel")]
         let vertical_session_launcher: AnyElement = div()
             .id("vertical-session-launcher")
@@ -10319,7 +10256,7 @@ impl WorkspaceView {
                     .h_full()
                     .min_w_0()
                     .min_h_0()
-                    .gap(px(6.0))
+                    .gap(px(7.0))
                     .when(axis.is_horizontal(), gpui::Styled::flex_row)
                     .when(!axis.is_horizontal(), gpui::Styled::flex_col);
                 let visible_total = children
@@ -10407,7 +10344,7 @@ impl WorkspaceView {
             .when(!axis.is_horizontal(), |this| {
                 this.h(px(3.0)).w_full().cursor_row_resize()
             })
-            .bg(Palette::border())
+            .bg(Palette::background())
             .hover(|this| this.bg(Palette::accent()))
             .on_drag(
                 SplitDragPayload {
@@ -10450,8 +10387,29 @@ impl WorkspaceView {
         let zoom = self.config.appearance.zoom;
         let index = self.active_tab;
         let bounds_map = Rc::clone(&self.pane_bounds);
-        let header = chrome.then(|| self.render_pane_header(pane_id, &pane, active, zoom, cx));
+        let hovered = self.hovered_pane == Some(pane_id);
+        // The header slot always exists, so revealing the controls on hover never reflows the
+        // terminal (a height change here would resize the PTY on every pointer move). Inactive,
+        // non-hovered panes render an empty strip in the card colour instead of the controls.
+        let header = if chrome {
+            Some(if active || hovered {
+                self.render_pane_header(pane_id, &pane, active, zoom, cx)
+            } else {
+                div()
+                    .w_full()
+                    .h(px(28.0 * zoom))
+                    .flex_shrink_0()
+                    .bg(Palette::surface())
+                    .into_any_element()
+            })
+        } else {
+            None
+        };
         let mut card = div()
+            .id((
+                "pane-card",
+                usize::try_from(pane_id.0).unwrap_or(usize::MAX),
+            ))
             .relative()
             .flex()
             .flex_col()
@@ -10461,6 +10419,19 @@ impl WorkspaceView {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                let next = if *hovered {
+                    Some(pane_id)
+                } else if this.hovered_pane == Some(pane_id) {
+                    None
+                } else {
+                    this.hovered_pane
+                };
+                if next != this.hovered_pane {
+                    this.hovered_pane = next;
+                    cx.notify();
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
@@ -10469,7 +10440,7 @@ impl WorkspaceView {
             );
         if chrome {
             card = card
-                .rounded_lg()
+                .rounded(px(10.0 * zoom))
                 .border_1()
                 .border_color(if active {
                     Palette::active_border()
@@ -10541,7 +10512,7 @@ impl WorkspaceView {
         let (cwd, _) = tail_tab_title(&cwd, 40);
         let index = self.active_tab;
         let tab_id = self.tabs.get(index).map(|tab| tab.id);
-        let button_opacity = if active { 0.78 } else { 0.18 };
+        let button_opacity = if active { 0.82 } else { 0.52 };
         let icon = |data: &'static [u8],
                     id: (&'static str, usize),
                     action: PaneHeaderAction,
@@ -10588,9 +10559,7 @@ impl WorkspaceView {
             .w_full()
             .h(px(28.0 * zoom))
             .flex_shrink_0()
-            .border_b_1()
-            .border_color(Palette::border())
-            .bg(Palette::surface_muted())
+            .bg(Palette::terminal_background())
             .pl_2()
             .pr_1()
             .child(
@@ -10785,7 +10754,7 @@ impl WorkspaceView {
                                 this.bg(Palette::surface_raised())
                                     .text_color(Palette::foreground())
                             })
-                            .child(if force_classic { "Blocks" } else { "Classic" })
+                            .child(if force_classic { "Classic" } else { "Blocks" })
                             .on_click(cx.listener(move |_, _, window, cx| {
                                 cx.stop_propagation();
                                 pane.update(cx, |pane, cx| {
@@ -12085,7 +12054,7 @@ impl WorkspaceView {
         let content = if search.is_empty() {
             self.render_settings_content(cx)
         } else {
-            self.render_settings_search_results(&search, cx)
+            Self::render_settings_search_results(&search, cx)
         };
 
         div()
@@ -12097,19 +12066,20 @@ impl WorkspaceView {
                 div()
                     .flex()
                     .flex_col()
-                    .w(px(274.0))
+                    .w(px(252.0))
+                    .h_full()
                     .border_r_1()
                     .border_color(Palette::border())
                     .bg(Palette::surface_muted())
-                    .p_4()
+                    .p_3()
                     .child(
                         div()
-                            .rounded_md()
+                            .rounded_lg()
+                            .bg(Palette::surface())
                             .border_1()
                             .border_color(Palette::border())
-                            .bg(Palette::background())
-                            .px_3()
-                            .py_2()
+                            .px_2()
+                            .py_1()
                             .child(Input::new(&self.settings_search).appearance(false)),
                     )
                     .child(
@@ -12121,21 +12091,20 @@ impl WorkspaceView {
                                     let active = section == selected;
                                     div()
                                         .id(("settings-nav", index))
-                                        .rounded_md()
-                                        .px_3()
-                                        .py_2()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .h(px(32.0))
+                                        .px_2()
+                                        .rounded_lg()
                                         .cursor_pointer()
-                                        .text_size(px(11.5))
+                                        .text_size(px(12.0))
                                         .text_color(if active {
-                                            Palette::background()
+                                            Palette::foreground()
                                         } else {
                                             Palette::muted()
                                         })
-                                        .bg(if active {
-                                            Palette::accent()
-                                        } else {
-                                            Palette::surface_muted()
-                                        })
+                                        .when(active, |this| this.bg(Palette::surface_raised()))
                                         .hover(|this| {
                                             if active {
                                                 this
@@ -12144,6 +12113,7 @@ impl WorkspaceView {
                                                     .text_color(Palette::foreground())
                                             }
                                         })
+                                        .child(settings_section_icon(section))
                                         .child(label)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.settings_section = section;
@@ -12157,10 +12127,11 @@ impl WorkspaceView {
                     .child(
                         div()
                             .id("save-settings-file")
-                            .rounded_md()
-                            .border_1()
-                            .border_color(Palette::border())
-                            .px_3()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .rounded_lg()
+                            .px_2()
                             .py_2()
                             .cursor_pointer()
                             .text_size(px(10.5))
@@ -12169,7 +12140,13 @@ impl WorkspaceView {
                                 this.bg(Palette::surface_raised())
                                     .text_color(Palette::foreground())
                             })
-                            .child("</> Save settings file")
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_color(Palette::accent())
+                                    .child("</>"),
+                            )
+                            .child("Save settings file")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.save_config(window, cx);
                             })),
@@ -12183,16 +12160,508 @@ impl WorkspaceView {
                     .overflow_y_scroll()
                     .px_10()
                     .py_8()
-                    .child(content),
+                    .child(div().w_full().max_w(px(720.0)).mx_auto().child(content)),
             )
     }
 
-    #[allow(clippy::unused_self)]
-    fn render_settings_search_results(
+    /// Slim title bar used while Settings owns the window. It keeps the native drag region and
+    /// the traffic-light inset but drops the terminal tab pills, so the screen reads as a
+    /// dedicated settings page rather than a tab.
+    fn render_settings_titlebar(
         &mut self,
-        search: &str,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let zoom = self.config.appearance.zoom;
+        let inset = traffic_light_inset(window, zoom);
+        div()
+            .id("settings-titlebar")
+            .flex()
+            .items_center()
+            .w_full()
+            .h(px(40.0 * zoom))
+            .flex_shrink_0()
+            .bg(Palette::background())
+            .child(
+                div()
+                    .id("settings-titlebar-drag")
+                    .w(px(inset))
+                    .h_full()
+                    .flex_shrink_0()
+                    .window_control_area(WindowControlArea::Drag),
+            )
+            .child(
+                div()
+                    .id("settings-back")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(24.0 * zoom))
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_size(px(16.0 * zoom))
+                    .text_color(Palette::muted())
+                    .hover(|this| {
+                        this.bg(Palette::surface_raised())
+                            .text_color(Palette::foreground())
+                    })
+                    .child("‹")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_settings(window, cx);
+                    })),
+            )
+            .child(
+                div()
+                    .ml_2()
+                    .text_size(px(13.0 * zoom))
+                    .text_color(Palette::foreground())
+                    .child("Settings"),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id("settings-titlebar-done")
+                    .mr_3()
+                    .rounded_md()
+                    .bg(Palette::surface_raised())
+                    .px_3()
+                    .py_1()
+                    .cursor_pointer()
+                    .text_size(px(10.5 * zoom))
+                    .text_color(Palette::muted())
+                    .hover(|this| {
+                        this.text_color(Palette::foreground())
+                            .bg(Palette::surface())
+                    })
+                    .child("Done")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_settings(window, cx);
+                    })),
+            )
+            .into_any_element()
+    }
+
+    /// Rex-style typography block: font chooser, the four compact controls and a live terminal
+    /// preview drawn with the active theme and the configured monospace face.
+    fn render_terminal_typography(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let family = self.config.terminal.resolved_font_family().to_owned();
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .child(
+                div()
+                    .px_4()
+                    .pt_3()
+                    .pb_1()
+                    .text_size(px(10.0))
+                    .text_color(Palette::muted())
+                    .child("Typography"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_4()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(Palette::border())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(11.5))
+                            .text_color(Palette::foreground())
+                            .child("Terminal font"),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(11.0))
+                            .text_color(Palette::muted())
+                            .child(family),
+                    )
+                    .child(settings_action_button(
+                        "terminal-font-family-picker",
+                        "Choose…",
+                        false,
+                        cx.listener(|this, _, window, cx| {
+                            this.terminal_font_picker_open = !this.terminal_font_picker_open;
+                            this.terminal_font_picker_index = 0;
+                            if this.terminal_font_picker_open {
+                                this.terminal_font_search
+                                    .update(cx, |input, cx| input.focus(window, cx));
+                            }
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap_3()
+                    .px_4()
+                    .py_3()
+                    .border_b_1()
+                    .border_color(Palette::border())
+                    .child(typography_column(
+                        "Font style",
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(Palette::foreground())
+                            .child("Regular")
+                            .into_any_element(),
+                    ))
+                    .child(typography_column(
+                        "Font size",
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(9.0))
+                                    .text_color(Palette::muted())
+                                    .child("Aa"),
+                            )
+                            .child(tiny_step_button(
+                                "terminal-font-size-minus",
+                                "−",
+                                cx.listener(|this, _, window, cx| {
+                                    this.config.terminal.font_size =
+                                        (this.config.terminal.font_size - 1.0).clamp(8.0, 24.0);
+                                    this.config.appearance.typography_customized = true;
+                                    this.save_config(window, cx);
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .min_w(px(34.0))
+                                    .text_size(px(10.5))
+                                    .text_color(Palette::foreground())
+                                    .child(format!("{:.0}", self.config.terminal.font_size)),
+                            )
+                            .child(tiny_step_button(
+                                "terminal-font-size-plus",
+                                "+",
+                                cx.listener(|this, _, window, cx| {
+                                    this.config.terminal.font_size =
+                                        (this.config.terminal.font_size + 1.0).clamp(8.0, 24.0);
+                                    this.config.appearance.typography_customized = true;
+                                    this.save_config(window, cx);
+                                }),
+                            ))
+                            .into_any_element(),
+                    ))
+                    .child(typography_column(
+                        "Weight",
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(Palette::muted())
+                            .child("400")
+                            .into_any_element(),
+                    ))
+                    .child(typography_column(
+                        "Line height",
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(tiny_step_button(
+                                "terminal-line-height-minus",
+                                "−",
+                                cx.listener(|this, _, window, cx| {
+                                    let value = step_terminal_line_height(
+                                        this.config.terminal.line_height,
+                                        -1,
+                                    );
+                                    this.config.terminal.line_height = value;
+                                    set_input_value(
+                                        &this.terminal_line_height_input,
+                                        format!("{value:.2}"),
+                                        window,
+                                        cx,
+                                    );
+                                    this.save_config(window, cx);
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .w(px(52.0))
+                                    .capture_key_down(cx.listener(
+                                        |this, event: &KeyDownEvent, window, cx| {
+                                            if event.keystroke.key.eq_ignore_ascii_case("escape") {
+                                                set_input_value(
+                                                    &this.terminal_line_height_input,
+                                                    format!(
+                                                        "{:.2}",
+                                                        this.config.terminal.line_height
+                                                    ),
+                                                    window,
+                                                    cx,
+                                                );
+                                                this.settings_notice = None;
+                                                cx.stop_propagation();
+                                                cx.notify();
+                                            }
+                                        },
+                                    ))
+                                    .child(Input::new(&self.terminal_line_height_input)),
+                            )
+                            .child(tiny_step_button(
+                                "terminal-line-height-plus",
+                                "+",
+                                cx.listener(|this, _, window, cx| {
+                                    let value = step_terminal_line_height(
+                                        this.config.terminal.line_height,
+                                        1,
+                                    );
+                                    this.config.terminal.line_height = value;
+                                    set_input_value(
+                                        &this.terminal_line_height_input,
+                                        format!("{value:.2}"),
+                                        window,
+                                        cx,
+                                    );
+                                    this.save_config(window, cx);
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .id("terminal-line-height-reset")
+                                    .cursor_pointer()
+                                    .rounded_sm()
+                                    .px_1()
+                                    .text_size(px(12.0))
+                                    .text_color(Palette::faint())
+                                    .hover(|this| this.text_color(Palette::foreground()))
+                                    .child("↺")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.config.terminal.line_height =
+                                            TERMINAL_LINE_HEIGHT_DEFAULT;
+                                        set_input_value(
+                                            &this.terminal_line_height_input,
+                                            format!("{TERMINAL_LINE_HEIGHT_DEFAULT:.2}"),
+                                            window,
+                                            cx,
+                                        );
+                                        this.save_config(window, cx);
+                                    })),
+                            )
+                            .into_any_element(),
+                    )),
+            )
+            .child(terminal_text_preview(&self.config))
+            .into_any_element()
+    }
+
+    /// One horizontal theme rail, modelled on Rex's Themes page: large live preview cards,
+    /// the active theme ringed in the accent colour, a name under each card and a horizontal
+    /// scrollbar. Selecting a card writes the matching Dark/Light slot and applies it when it is
+    /// the resolved appearance.
+    fn render_theme_rail(&mut self, dark: bool, cx: &mut Context<Self>) -> AnyElement {
+        let appearance = if dark {
+            nexus_domain::theme::ThemeAppearance::Dark
+        } else {
+            nexus_domain::theme::ThemeAppearance::Light
+        };
+        let current = if dark {
+            self.config.appearance.dark_theme.clone()
+        } else {
+            self.config.appearance.light_theme.clone()
+        };
+        let active = nexus_domain::theme::active_theme_appearance() == appearance;
+        let scroll = if dark {
+            self.theme_dark_scroll.clone()
+        } else {
+            self.theme_light_scroll.clone()
+        };
+        let default_key = if dark {
+            nexus_domain::theme::DEFAULT_DARK_THEME
+        } else {
+            nexus_domain::theme::DEFAULT_LIGHT_THEME
+        };
+        let mut themes = nexus_domain::theme::theme_list()
+            .iter()
+            .copied()
+            .filter(|theme| theme.appearance == appearance)
+            .collect::<Vec<_>>();
+        // Default first (Rex shows Merino as the first card), Rex themes alphabetically, then
+        // the three compatibility palettes at the end of the rail.
+        themes.sort_by(|a, b| {
+            let rank = |theme: &nexus_domain::theme::Theme| {
+                if theme.key == default_key {
+                    0
+                } else if matches!(theme.key, "nexus-eva-dim" | "horizon" | "horizon-bright") {
+                    2
+                } else {
+                    1
+                }
+            };
+            rank(a).cmp(&rank(b)).then_with(|| a.name.cmp(b.name))
+        });
+        let cards = themes.into_iter().map(|theme| {
+            let key = theme.key;
+            let selected = key == current;
+            let background = crate::theme::domain_color(theme.terminal_background);
+            let border = crate::theme::domain_color(theme.ui.border);
+            let foreground = crate::theme::domain_color(theme.terminal_foreground);
+            let accent = crate::theme::domain_color(theme.terminal_cursor);
+            let thumbnail = crate::theme::domain_color(theme.ui.surface);
+            div()
+                .id(SharedString::from(format!(
+                    "theme-card-{}-{key}",
+                    if dark { "dark" } else { "light" }
+                )))
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .w(px(148.0))
+                .gap_1()
+                .cursor_pointer()
+                .child(
+                    div()
+                        .rounded(px(12.0))
+                        .p(px(1.5))
+                        .bg(if selected {
+                            Palette::accent()
+                        } else {
+                            gpui::rgba(0x0000_0000)
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .rounded(px(10.0))
+                                .border_1()
+                                .border_color(border)
+                                .bg(background)
+                                .p_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_size(px(20.0))
+                                                .text_color(foreground)
+                                                .child("Aa"),
+                                        )
+                                        .child(div().flex_1())
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .w(px(46.0))
+                                                .h(px(24.0))
+                                                .px_1()
+                                                .rounded(px(5.0))
+                                                .border_1()
+                                                .border_color(border)
+                                                .bg(thumbnail)
+                                                .child(
+                                                    div()
+                                                        .text_size(px(6.5))
+                                                        .text_color(foreground)
+                                                        .child("~/ "),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w(px(2.0))
+                                                        .h(px(10.0))
+                                                        .rounded_full()
+                                                        .bg(accent),
+                                                ),
+                                        ),
+                                )
+                                .child(div().mt_2().flex().gap(px(2.0)).children(
+                                    (0usize..10).map(|index| {
+                                        div()
+                                            .size(px(6.0))
+                                            .rounded_full()
+                                            .bg(crate::theme::domain_color(theme.ansi[index]))
+                                    }),
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .px_1()
+                        .text_size(px(9.5))
+                        .text_color(if selected {
+                            Palette::accent()
+                        } else {
+                            Palette::muted()
+                        })
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(theme.name),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.select_theme_key(key, window, cx);
+                }))
+        });
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .px_4()
+            .py_3()
+            .border_b_1()
+            .border_color(Palette::border())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .mb_2()
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(Palette::foreground())
+                            .child(if dark { "Dark Mode" } else { "Light Mode" }),
+                    )
+                    .when(active, |this| {
+                        this.child(
+                            div()
+                                .text_size(px(9.5))
+                                .text_color(Palette::accent())
+                                .child("— Active"),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .id(if dark {
+                        "theme-rail-dark"
+                    } else {
+                        "theme-rail-light"
+                    })
+                    .flex()
+                    .gap_3()
+                    .pb_2()
+                    .track_scroll(&scroll)
+                    .overflow_x_scrollbar()
+                    .children(cards),
+            )
+            .child(
+                Scrollbar::horizontal(&scroll)
+                    .id(if dark {
+                        "theme-rail-dark-scrollbar"
+                    } else {
+                        "theme-rail-light-scrollbar"
+                    })
+                    .mode(ScrollbarMode::Always),
+            )
+            .into_any_element()
+    }
+
+    fn render_settings_search_results(search: &str, cx: &mut Context<Self>) -> AnyElement {
         let results = SETTINGS_SEARCH_ENTRIES
             .iter()
             .copied()
@@ -12287,14 +12756,26 @@ impl WorkspaceView {
 
     fn render_settings_content(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let section = self.settings_section;
-        let header = div().child(section_title(section.title())).child(
+        let heading = div().child(section_title(section.title())).child(
             div()
-                .mt_2()
+                .mt_1()
                 .mb_5()
-                .text_size(px(10.5))
-                .text_color(Palette::faint())
+                .max_w(px(620.0))
+                .text_size(px(11.0))
+                .text_color(Palette::muted())
                 .child(settings_section_description(section)),
         );
+        // Rows are appended to this card by every section below, so the existing 11 sections
+        // share one Rex-style grouped surface without repeating the container in each arm.
+        let header = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .rounded_xl()
+            .border_1()
+            .border_color(Palette::border())
+            .bg(Palette::surface())
+            .p_1();
 
         let ai_profiles = self.config.ai.providers.clone();
         let chat_provider_label =
@@ -12532,41 +13013,23 @@ impl WorkspaceView {
                     "assets/mascot/nexus-mascot.toml".to_owned(),
                 )),
             SettingsSection::Terminal => header
-                .child(setting_choice_row(
-                    "Monospace font",
-                    self.config.terminal.resolved_font_family().to_owned(),
-                    "terminal-font-family-picker",
+                .child(self.render_terminal_typography(cx))
+                .child(toggle_row(
+                    "Smooth scrolling",
+                    "Move through terminal history by pixels instead of whole lines. Off keeps Rex-style line scrolling with momentum.",
+                    self.config.terminal.scroll_mode == nexus_domain::config::ScrollMode::Smooth,
+                    "terminal-smooth-scroll-toggle",
                     cx.listener(|this, _, window, cx| {
-                        this.terminal_font_picker_open = !this.terminal_font_picker_open;
-                        this.terminal_font_picker_index = 0;
-                        if this.terminal_font_picker_open {
-                            this.terminal_font_search
-                                .update(cx, |input, cx| input.focus(window, cx));
-                        }
-                        cx.notify();
-                    }),
-                ))
-                .child(setting_stepper_row(
-                    "Terminal font size",
-                    format!("{:.1} px", self.config.terminal.font_size),
-                    "terminal-font-size-minus",
-                    "terminal-font-size-plus",
-                    cx.listener(|this, _, window, cx| {
-                        this.config.terminal.font_size =
-                            (this.config.terminal.font_size - 1.0).clamp(8.0, 24.0);
-                        this.config.appearance.typography_customized = true;
+                        this.config.terminal.scroll_mode =
+                            if this.config.terminal.scroll_mode
+                                == nexus_domain::config::ScrollMode::Smooth
+                            {
+                                nexus_domain::config::ScrollMode::Line
+                            } else {
+                                nexus_domain::config::ScrollMode::Smooth
+                            };
                         this.save_config(window, cx);
                     }),
-                    cx.listener(|this, _, window, cx| {
-                        this.config.terminal.font_size =
-                            (this.config.terminal.font_size + 1.0).clamp(8.0, 24.0);
-                        this.config.appearance.typography_customized = true;
-                        this.save_config(window, cx);
-                    }),
-                ))
-                .child(setting_value_row(
-                    "TERM",
-                    self.config.terminal.term.clone(),
                 ))
                 .child(toggle_row(
                     "libghostty-vt engine",
@@ -12600,114 +13063,7 @@ impl WorkspaceView {
                         self.config.terminal.scrollback_max_estimated_mib
                     ),
                 ))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .w_full()
-                        .min_w_0()
-                        .gap_4()
-                        .mt_5()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(11.5))
-                                .text_color(Palette::foreground())
-                                .child("Line height"),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .child(settings_action_button(
-                                    "terminal-line-height-minus",
-                                    "−",
-                                    false,
-                                    cx.listener(|this, _, window, cx| {
-                                        let value = step_terminal_line_height(
-                                            this.config.terminal.line_height,
-                                            -1,
-                                        );
-                                        this.config.terminal.line_height = value;
-                                        set_input_value(
-                                            &this.terminal_line_height_input,
-                                            format!("{value:.2}"),
-                                            window,
-                                            cx,
-                                        );
-                                        this.save_config(window, cx);
-                                    }),
-                                ))
-                                .child(
-                                    div()
-                                        .w(px(82.0))
-                                        .capture_key_down(cx.listener(
-                                            |this, event: &KeyDownEvent, window, cx| {
-                                                if event.keystroke.key.eq_ignore_ascii_case("escape") {
-                                                    set_input_value(
-                                                        &this.terminal_line_height_input,
-                                                        format!("{:.2}", this.config.terminal.line_height),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                    this.settings_notice = None;
-                                                    cx.stop_propagation();
-                                                    cx.notify();
-                                                }
-                                            },
-                                        ))
-                                        .child(Input::new(&self.terminal_line_height_input)),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(10.0))
-                                        .text_color(Palette::muted())
-                                        .child("×"),
-                                )
-                                .child(settings_action_button(
-                                    "terminal-line-height-plus",
-                                    "+",
-                                    false,
-                                    cx.listener(|this, _, window, cx| {
-                                        let value = step_terminal_line_height(
-                                            this.config.terminal.line_height,
-                                            1,
-                                        );
-                                        this.config.terminal.line_height = value;
-                                        set_input_value(
-                                            &this.terminal_line_height_input,
-                                            format!("{value:.2}"),
-                                            window,
-                                            cx,
-                                        );
-                                        this.save_config(window, cx);
-                                    }),
-                                )),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .justify_end()
-                        .mt_2()
-                        .child(settings_action_button(
-                            "terminal-line-height-reset",
-                            "Reset line height",
-                            false,
-                            cx.listener(|this, _, window, cx| {
-                                this.config.terminal.line_height = TERMINAL_LINE_HEIGHT_DEFAULT;
-                                set_input_value(
-                                    &this.terminal_line_height_input,
-                                    format!("{TERMINAL_LINE_HEIGHT_DEFAULT:.2}"),
-                                    window,
-                                    cx,
-                                );
-                                this.save_config(window, cx);
-                            }),
-                        )),
-                )
+                .child(setting_value_row("TERM", self.config.terminal.term.clone()))
                 .child(toggle_row(
                     "Blink cursor",
                     "Animate the terminal cursor while the pane owns keyboard focus.",
@@ -12797,65 +13153,28 @@ impl WorkspaceView {
                     )
             }
             SettingsSection::Appearance => header
-                .child(
-                    div()
-                        .rounded_lg()
-                        .bg(Palette::surface())
-                        .border_1()
-                        .border_color(Palette::border())
-                        .p_5()
-                        .child(
-                            div()
-                                .text_size(px(10.5))
-                                .text_color(Palette::faint())
-                                .child("Current theme"),
-                        )
-                        .child(
-                            div()
-                                .mt_2()
-                                .flex()
-                                .items_center()
-                                .gap_4()
-                                .child(theme_preview())
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .text_size(px(12.5))
-                                                .text_color(Palette::foreground())
-                                                .child(nexus_domain::theme::active_theme().name),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(9.5))
-                                                .text_color(Palette::muted())
-                                                .child(
-                                                    "Horizon is the default for new installs; Legacy keeps the pre-148 Eva Dim palette.",
-                                                ),
-                                        ),
-                                ),
-                        ),
-                )
-                .child(setting_choice_row(
-                    "Theme",
-                    nexus_domain::theme::active_theme().name.to_owned(),
-                    "appearance-theme-cycle",
+                .child(appearance_mode_row(
+                    self.config.appearance.appearance_mode,
                     cx.listener(|this, _, window, cx| {
-                        let next = match nexus_domain::theme::active_theme_id() {
-                            nexus_domain::theme::ThemeId::Horizon => {
-                                nexus_domain::theme::ThemeId::HorizonBright
-                            }
-                            nexus_domain::theme::ThemeId::HorizonBright => {
-                                nexus_domain::theme::ThemeId::Legacy
-                            }
-                            nexus_domain::theme::ThemeId::Legacy => {
-                                nexus_domain::theme::ThemeId::Horizon
-                            }
-                        };
-                        this.apply_product_theme(next, window, cx);
+                        this.set_appearance_mode(
+                            nexus_domain::config::AppearanceMode::System,
+                            window,
+                            cx,
+                        );
+                    }),
+                    cx.listener(|this, _, window, cx| {
+                        this.set_appearance_mode(
+                            nexus_domain::config::AppearanceMode::Light,
+                            window,
+                            cx,
+                        );
+                    }),
+                    cx.listener(|this, _, window, cx| {
+                        this.set_appearance_mode(
+                            nexus_domain::config::AppearanceMode::Dark,
+                            window,
+                            cx,
+                        );
                     }),
                 ))
                 .child(setting_choice_row(
@@ -12905,7 +13224,10 @@ impl WorkspaceView {
                     div()
                         .flex()
                         .justify_end()
-                        .mt_2()
+                        .px_4()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(Palette::border())
                         .child(settings_action_button(
                             "window-zoom-reset",
                             "Reset zoom",
@@ -12916,17 +13238,6 @@ impl WorkspaceView {
                             }),
                         )),
                 )
-                .child(toggle_row(
-                    "Sync with OS",
-                    "Automatically follow the system appearance setting.",
-                    self.config.appearance.sync_with_os,
-                    "sync-os",
-                    cx.listener(|this, _, window, cx| {
-                        this.config.appearance.sync_with_os =
-                            !this.config.appearance.sync_with_os;
-                        this.save_config(window, cx);
-                    }),
-                ))
                 .child(toggle_row(
                     "Vertical tabs",
                     "Use a resizable left tab rail. The terminal and composers shrink to make room.",
@@ -12942,6 +13253,9 @@ impl WorkspaceView {
                     "Window close behavior",
                     "Keep in Dock; reopen on Dock click".to_owned(),
                 )),
+            SettingsSection::Themes => header
+                .child(self.render_theme_rail(false, cx))
+                .child(self.render_theme_rail(true, cx)),
             SettingsSection::Ergonomics => header
                 .child(toggle_row(
                     "Enable ergonomics layer",
@@ -13544,7 +13858,9 @@ impl WorkspaceView {
         };
 
         div()
-            .max_w(px(900.0))
+            .flex()
+            .flex_col()
+            .child(heading)
             .child(page)
             .when_some(self.settings_notice.clone(), |this, notice| {
                 this.child(
@@ -14772,6 +15088,11 @@ impl Render for WorkspaceView {
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 // Escape must always close the palette, even when a foreground program had
                 // managed to keep focus. Capture runs root-first so the TUI never sees it.
+                if this.screen == WorkspaceScreen::Settings && event.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    this.close_settings(window, cx);
+                    return;
+                }
                 if this.command_palette_open && event.keystroke.key == "escape" {
                     cx.stop_propagation();
                     this.command_palette_open = false;
@@ -14836,7 +15157,11 @@ impl Render for WorkspaceView {
                         .flex_1()
                         .w_full()
                         .min_h_0()
-                        .child(self.render_top_bar(window, cx))
+                        .child(if self.screen == WorkspaceScreen::Settings {
+                            self.render_settings_titlebar(window, cx)
+                        } else {
+                            self.render_top_bar(window, cx)
+                        })
                         .child(
                             div()
                                 .flex()
@@ -15374,8 +15699,9 @@ fn settings_section_description(section: SettingsSection) -> &'static str {
         SettingsSection::ShellIntegration => {
             "Manage the explicit shell integration used for semantic blocks and CWD metadata."
         }
-        SettingsSection::Appearance => {
-            "Theme, macOS application presence and visual motion preferences."
+        SettingsSection::Appearance => "Appearance mode, typography, zoom and window composition.",
+        SettingsSection::Themes => {
+            "Dark and light terminal themes with live previews. The Merino pair is the default."
         }
         SettingsSection::Ergonomics => {
             "Native history, completion, suggestions, path highlighting and Git context."
@@ -15445,10 +15771,304 @@ fn shortcut_row(title: &'static str, shortcut: &'static str) -> impl IntoElement
 
 fn section_title(label: &'static str) -> impl IntoElement {
     div()
-        .mt_2()
-        .text_size(px(16.0))
+        .text_size(px(20.0))
         .text_color(Palette::foreground())
         .child(label)
+}
+
+fn settings_section_icon(section: SettingsSection) -> impl IntoElement {
+    // Saturated, fixed gradient pairs rather than theme-muted tokens: these are the app's
+    // identity marks, and they should stay vivid on every theme. Oklab interpolation keeps the
+    // midpoint from turning grey the way sRGB does.
+    let (from, to, data): (u32, u32, &'static [u8]) = match section {
+        SettingsSection::General => (
+            0x6d_5ef8,
+            0x22_d3ee,
+            include_bytes!("../assets/icons/settings-general.svg"),
+        ),
+        SettingsSection::Terminal => (
+            0x10_b981,
+            0x3b_82f6,
+            include_bytes!("../assets/icons/settings-terminal.svg"),
+        ),
+        SettingsSection::ShellIntegration => (
+            0xf4_72b6,
+            0x8b_5cf6,
+            include_bytes!("../assets/icons/settings-shell.svg"),
+        ),
+        SettingsSection::Appearance => (
+            0xf5_9e0b,
+            0xec_4899,
+            include_bytes!("../assets/icons/settings-appearance.svg"),
+        ),
+        SettingsSection::Themes => (
+            0x06_b6d4,
+            0xa8_55f7,
+            include_bytes!("../assets/icons/settings-themes.svg"),
+        ),
+        SettingsSection::Ergonomics => (
+            0x63_66f1,
+            0x06_b6d4,
+            include_bytes!("../assets/icons/settings-ergonomics.svg"),
+        ),
+        SettingsSection::ReviewSearch => (
+            0x14_b8a6,
+            0x63_66f1,
+            include_bytes!("../assets/icons/settings-search.svg"),
+        ),
+        SettingsSection::Ai => (
+            0xfb_7185,
+            0xf5_9e0b,
+            include_bytes!("../assets/icons/settings-ai.svg"),
+        ),
+        SettingsSection::HistoryPrivacy => (
+            0x3b_82f6,
+            0x8b_5cf6,
+            include_bytes!("../assets/icons/settings-history.svg"),
+        ),
+        SettingsSection::Debug => (
+            0xef_4444,
+            0xf9_730e,
+            include_bytes!("../assets/icons/settings-debug.svg"),
+        ),
+        SettingsSection::KeyboardShortcuts => (
+            0x64_748b,
+            0x94_a3b8,
+            include_bytes!("../assets/icons/settings-shortcuts.svg"),
+        ),
+        SettingsSection::About => (
+            0x0e_a5e9,
+            0x63_66f1,
+            include_bytes!("../assets/icons/settings-about.svg"),
+        ),
+    };
+    div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(24.0))
+        .rounded(px(7.0))
+        .bg(gpui::linear_gradient(
+            135.0,
+            gpui::linear_color_stop(gpui::rgba((from << 8) | 0xff), 0.0),
+            gpui::linear_color_stop(gpui::rgba((to << 8) | 0xff), 1.0),
+        )
+        .color_space(gpui::ColorSpace::Oklab))
+        .child(
+            gpui::svg()
+                .data(data)
+                .w(px(14.0))
+                .h(px(14.0))
+                .text_color(gpui::rgba(0xffff_ffff)),
+        )
+}
+
+fn appearance_mode_row(
+    selected: nexus_domain::config::AppearanceMode,
+    system: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    light: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    dark: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    use nexus_domain::config::AppearanceMode;
+    div()
+        .flex()
+        .flex_col()
+        .gap_4()
+        .px_4()
+        .py_4()
+        .border_b_1()
+        .border_color(Palette::border())
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(Palette::foreground())
+                        .child("Appearance"),
+                )
+                .child(
+                    div()
+                        .max_w(px(460.0))
+                        .text_size(px(10.5))
+                        .text_color(Palette::muted())
+                        .child(
+                            "System follows the macOS appearance; Light and Dark pin one theme.",
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .gap_3()
+                .child(appearance_mode_card(
+                    "appearance-mode-system",
+                    "System",
+                    AppearanceMode::System,
+                    selected == AppearanceMode::System,
+                    system,
+                ))
+                .child(appearance_mode_card(
+                    "appearance-mode-light",
+                    "Light",
+                    AppearanceMode::Light,
+                    selected == AppearanceMode::Light,
+                    light,
+                ))
+                .child(appearance_mode_card(
+                    "appearance-mode-dark",
+                    "Dark",
+                    AppearanceMode::Dark,
+                    selected == AppearanceMode::Dark,
+                    dark,
+                )),
+        )
+}
+
+fn appearance_mode_card(
+    id: &'static str,
+    label: &'static str,
+    mode: nexus_domain::config::AppearanceMode,
+    active: bool,
+    listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap_2()
+        .cursor_pointer()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(172.0))
+                .h(px(98.0))
+                .rounded_lg()
+                .border_2()
+                .border_color(if active {
+                    Palette::accent()
+                } else {
+                    Palette::border()
+                })
+                .bg(if active {
+                    Palette::accent_soft()
+                } else {
+                    Palette::surface()
+                })
+                .when(!active, |this| {
+                    this.hover(|this| this.border_color(Palette::active_border()))
+                })
+                .child(appearance_mode_preview(mode)),
+        )
+        .child(
+            div()
+                .text_size(px(10.5))
+                .text_color(if active {
+                    Palette::foreground()
+                } else {
+                    Palette::muted()
+                })
+                .child(label),
+        )
+        .on_click(listener)
+}
+
+/// Rex-style miniature window for the three appearance cards: a framed window with traffic
+/// lights and two content panes. System shows the light/dark split, Light and Dark show one mode.
+fn appearance_mode_preview(mode: nexus_domain::config::AppearanceMode) -> impl IntoElement {
+    use nexus_domain::config::AppearanceMode;
+    let window_bg = match mode {
+        AppearanceMode::System => gpui::rgb(0x0014_1618),
+        AppearanceMode::Light => gpui::rgb(0x00f7_f7f5),
+        AppearanceMode::Dark => gpui::rgb(0x0012_1416),
+    };
+    let bar_bg = match mode {
+        AppearanceMode::System => gpui::rgb(0x0020_2427),
+        AppearanceMode::Light => gpui::rgb(0x00ea_eae6),
+        AppearanceMode::Dark => gpui::rgb(0x001e_2225),
+    };
+    let left_bg = match mode {
+        AppearanceMode::System => gpui::rgb(0x00f2_f2ef),
+        AppearanceMode::Light => gpui::rgb(0x00ff_ffff),
+        AppearanceMode::Dark => gpui::rgb(0x0017_1b1e),
+    };
+    let right_bg = match mode {
+        AppearanceMode::System => gpui::rgb(0x0010_1214),
+        AppearanceMode::Light => gpui::rgb(0x00f4_f4f1),
+        AppearanceMode::Dark => gpui::rgb(0x000c_0e10),
+    };
+    let line = if matches!(mode, AppearanceMode::Light) {
+        gpui::rgb(0x00d8_d8d2)
+    } else if matches!(mode, AppearanceMode::Dark) {
+        gpui::rgb(0x002b_3034)
+    } else {
+        gpui::rgb(0x007a_8288)
+    };
+    div()
+        .flex()
+        .flex_col()
+        .w(px(108.0))
+        .h(px(68.0))
+        .overflow_hidden()
+        .rounded_md()
+        .border_1()
+        .border_color(Palette::border())
+        .bg(window_bg)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .h(px(13.0))
+                .w_full()
+                .px(px(6.0))
+                .bg(bar_bg)
+                .child(dot(gpui::rgb(0x00ff_5f57)))
+                .child(dot(gpui::rgb(0x00fe_bc2e)))
+                .child(dot(gpui::rgb(0x0028_c840))),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_1()
+                .w_full()
+                .child(pane_preview(left_bg, line))
+                .child(
+                    div()
+                        .w(px(2.0))
+                        .h_full()
+                        .bg(if matches!(mode, AppearanceMode::System) {
+                            Palette::accent()
+                        } else {
+                            line
+                        }),
+                )
+                .child(pane_preview(right_bg, line)),
+        )
+}
+
+fn dot(color: gpui::Rgba) -> impl IntoElement {
+    div().w(px(3.5)).h(px(3.5)).rounded_full().bg(color)
+}
+
+fn pane_preview(background: gpui::Rgba, line: gpui::Rgba) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(3.0))
+        .flex_1()
+        .h_full()
+        .bg(background)
+        .p(px(5.0))
+        .child(div().h(px(2.0)).w(px(20.0)).rounded_full().bg(line))
+        .child(div().h(px(2.0)).w(px(14.0)).rounded_full().bg(line))
+        .child(div().h(px(2.0)).w(px(17.0)).rounded_full().bg(line))
 }
 
 fn theme_preview() -> impl IntoElement {
@@ -15491,7 +16111,10 @@ fn running_command_layout_row(
         .items_center()
         .justify_between()
         .gap_6()
-        .mt_5()
+        .px_4()
+        .py_3()
+        .border_b_1()
+        .border_color(Palette::border())
         .child(
             div()
                 .flex()
@@ -15642,7 +16265,10 @@ fn setting_choice_row(
         .w_full()
         .min_w_0()
         .gap_4()
-        .mt_5()
+        .px_4()
+        .py_3()
+        .border_b_1()
+        .border_color(Palette::border())
         .child(
             div()
                 .flex_1()
@@ -15683,7 +16309,7 @@ fn setting_choice_row(
                     div()
                         .flex_shrink_0()
                         .text_color(Palette::accent())
-                        .child("↻"),
+                        .child("⌄"),
                 )
                 .on_click(listener),
         )
@@ -15703,7 +16329,10 @@ fn setting_stepper_row(
         .w_full()
         .min_w_0()
         .gap_4()
-        .mt_5()
+        .px_4()
+        .py_3()
+        .border_b_1()
+        .border_color(Palette::border())
         .child(
             div()
                 .flex_1()
@@ -15760,6 +16389,95 @@ fn setting_stepper_row(
         )
 }
 
+fn typography_column(label: &'static str, control: AnyElement) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w_0()
+        .gap_1()
+        .child(
+            div()
+                .text_size(px(9.5))
+                .text_color(Palette::muted())
+                .child(label),
+        )
+        .child(control)
+}
+
+fn tiny_step_button(
+    id: &'static str,
+    label: &'static str,
+    listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(20.0))
+        .rounded_md()
+        .border_1()
+        .border_color(Palette::border())
+        .bg(Palette::surface_raised())
+        .cursor_pointer()
+        .text_size(px(10.0))
+        .text_color(Palette::muted())
+        .hover(|this| {
+            this.text_color(Palette::foreground())
+                .bg(Palette::surface())
+        })
+        .child(label)
+        .on_click(listener)
+}
+
+/// Live sample drawn with the configured monospace face and the active theme's terminal colors.
+/// This is the same palette the grid uses, so changing the font or theme updates the preview
+/// immediately.
+fn terminal_text_preview(config: &AppConfig) -> impl IntoElement {
+    let theme = nexus_domain::theme::active_theme();
+    let family = config.terminal.resolved_font_family().to_owned();
+    let size_value = config.effective_terminal_font_size().clamp(9.0, 13.0);
+    let size = px(size_value);
+    let accent = crate::theme::domain_color(theme.ui.accent);
+    let success = crate::theme::domain_color(theme.ui.success);
+    let foreground = crate::theme::domain_color(theme.terminal_foreground);
+    let muted = crate::theme::domain_color(theme.ui.muted);
+    div()
+        .mx_4()
+        .my_3()
+        .rounded(px(9.0))
+        .border_1()
+        .border_color(crate::theme::domain_color(theme.ui.border))
+        .bg(crate::theme::domain_color(theme.terminal_background))
+        .p_3()
+        .font_family(family)
+        .text_size(size)
+        .line_height(px(size_value * config.terminal.line_height))
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().text_color(accent).child("~/dev/terminal_warp2"))
+                .child(div().text_color(success).child("main")),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().text_color(muted).child("$"))
+                .child(div().text_color(foreground).child("seq 1 3")),
+        )
+        .child(div().text_color(foreground).child("1"))
+        .child(div().text_color(foreground).child("2"))
+        .child(div().text_color(foreground).child("3"))
+}
+
 fn toggle_row(
     title: &'static str,
     description: &'static str,
@@ -15767,13 +16485,17 @@ fn toggle_row(
     id: impl Into<gpui::ElementId>,
     listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
+    let id: gpui::ElementId = id.into();
     div()
         .flex()
         .items_center()
         .w_full()
         .min_w_0()
         .gap_4()
-        .mt_5()
+        .px_4()
+        .py_3()
+        .border_b_1()
+        .border_color(Palette::border())
         .child(
             div()
                 .flex()
@@ -15801,7 +16523,7 @@ fn toggle_row(
         )
         .child(
             div()
-                .id(id)
+                .id(id.clone())
                 .relative()
                 .flex_shrink_0()
                 .w(px(42.0))
@@ -15811,16 +16533,28 @@ fn toggle_row(
                 .bg(if enabled {
                     Palette::accent()
                 } else {
-                    Palette::faint()
+                    Palette::surface_raised()
                 })
                 .child(
                     div()
                         .absolute()
                         .top(px(2.0))
-                        .left(if enabled { px(22.0) } else { px(2.0) })
                         .size(px(18.0))
                         .rounded_full()
-                        .bg(Palette::foreground()),
+                        .bg(if enabled {
+                            gpui::rgba(0xffff_ffff)
+                        } else {
+                            Palette::muted()
+                        })
+                        .with_animation(
+                            (id, if enabled { "on" } else { "off" }),
+                            gpui::Animation::new(Duration::from_millis(160))
+                                .with_easing(gpui::ease_out_quint()),
+                            move |this, delta| {
+                                let progress = if enabled { delta } else { 1.0 - delta };
+                                this.left(px(2.0 + 20.0 * progress))
+                            },
+                        ),
                 )
                 .on_click(listener),
         )
@@ -15833,7 +16567,10 @@ fn setting_value_row(title: &'static str, value: String) -> impl IntoElement {
         .w_full()
         .min_w_0()
         .gap_4()
-        .mt_5()
+        .px_4()
+        .py_3()
+        .border_b_1()
+        .border_color(Palette::border())
         .child(
             div()
                 .flex_1()
